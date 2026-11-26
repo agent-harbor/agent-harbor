@@ -474,13 +474,27 @@ Configuration keys (re-read on every scheduler tick):
 ### 6b-cloud. Cloud-Session Registry (ah-config-types, ah-cli crates)
 
 **Primary Crate**: `ah-config-types` (`cloud::CloudConfig`); read by `ah-cli`'s
-`cloud::registry` (`configured_registry_server`)
+`cloud::registry` (`configured_registry_server`, `configured_cloud_section`) and `cloud::watch`
 
 - `cloud.registry-server` (string, default empty) - The `[servers.<name>]` whose cloud-session
   registry (`/api/v1/cloud-sessions`) this device shares its records with; empty is local only.
   User configuration only; a catalog name, never a URL
   - **Sources**: Configuration.md §"`[cloud]` Section", 3rd-Party-Agents/Claude-Code-Web.md
     §"Registry (CLD-AREQ1)"
+- `cloud.events.silent-after` (duration, default `30m`) - How long a running cloud session may show
+  no new event before `ah cloud watch` publishes `cloud.silent`. User configuration only
+- `cloud.events.coordinator-command` (array of strings, default `ai --record-event …` when `ai` is
+  on `PATH`; `[]` is off) - The coordinator sink: run once per watcher event with no shell, the
+  event JSON on stdin. User configuration only
+- `cloud.events.attention-log` (string path, default none) - The fleet-attention sink: an
+  `events.log` the watcher appends routed events to. User configuration only
+- `cloud.events.limit-follow-up` (boolean, default `true`) - Whether a `waiting-limit` session gets
+  the follow-up message once its reset time passed
+- `cloud.approval.rules` (array of tables `{repo, tools, commands, auto}`, default none) - The
+  repository policy of `ah cloud approve` and of the watcher's automatic answers. User
+  configuration only
+  - **Sources**: Configuration.md §"`[cloud]` Section", 3rd-Party-Agents/Claude-Code-Web.md
+    §"Design: events and waiting states (CLD-M4)"
 
 **Subsystem Config Type**: `CloudConfig`
 
@@ -686,7 +700,7 @@ off (logged with the key) and the rest of the daemon runs.
 shared machine-wide reader `host_section`); applied to
 `ah_rest_server::badge_periodic_merge::DetectorSettings` by `with_badges_settings`, which the REST
 server's TOML file (`[badges]`, unknown keys refused) and the daemon's own configuration
-(`ah-cli` `badges_config`) both use (badge milestone M6, D7; approval pending)
+(`ah-cli` `badges_config`) both use (badge milestone M6, D7; approved 2026-11-26 by operator, relayed by fm-mgr)
 
 Configuration keys (both security-critical, `TrustedScopesOnly`; `host` scope in the Key scopes
 proposal; the daemon and `ah server start` read the section only from the system, managed and user

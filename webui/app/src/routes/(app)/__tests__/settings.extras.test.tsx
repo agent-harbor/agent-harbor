@@ -14,6 +14,9 @@ const getUserPreferences = vi.hoisted(() => vi.fn());
 const getVoiceTtsBackends = vi.hoisted(() => vi.fn());
 
 vi.mock('~/lib/api', () => ({
+  // The Telemetry and Public Badge tabs' clients (live services); unused here.
+  telemetryHealthClient: {},
+  telemetryBadgeClient: {},
   apiClient: {
     listExtras,
     addExtra,

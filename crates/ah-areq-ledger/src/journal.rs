@@ -165,6 +165,76 @@ fn collect_org_files(dir: &Path, out: &mut Vec<PathBuf>, errors: &mut Vec<AreqLe
     }
 }
 
+/// A Manager Journal entry in the form the journal schema validates: one
+/// heading, a drawer of `:SCOPE:` (`fleet`, `campaign` or `repo`),
+/// `:CAMPAIGN:` (campaign scope), `:REPOS:` (repo scope) and `:REFS:`, and a
+/// 2-6 line pointer-rich body (`specs/Manager-Agent.md` `FM-AREQ22`,
+/// `FM-AREQ26`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub title: String,
+    pub scope: String,
+    pub campaign: Option<String>,
+    pub repos: Vec<String>,
+    /// Artifact coordinates; none may contain a comma.
+    pub refs: Vec<String>,
+    /// The body lines, 2 to 6.
+    pub body: Vec<String>,
+}
+
+impl Entry {
+    /// The entry as Org text.
+    pub fn render(&self) -> String {
+        let mut out = format!(
+            "* {}\n  :PROPERTIES:\n  :SCOPE: {}\n",
+            self.title.trim(),
+            self.scope
+        );
+        if let Some(campaign) = &self.campaign {
+            out.push_str(&format!("  :CAMPAIGN: {campaign}\n"));
+        }
+        if !self.repos.is_empty() {
+            out.push_str(&format!("  :REPOS: {}\n", self.repos.join(", ")));
+        }
+        out.push_str(&format!("  :REFS: {}\n  :END:\n\n", self.refs.join(", ")));
+        for line in &self.body {
+            out.push_str(&format!("  {}\n", line.trim()));
+        }
+        out
+    }
+}
+
+/// Append `entry` to the journal under `root`, dated `now`, named by `slug`
+/// (made filename-safe); a name already taken gets a numeric suffix.
+pub fn append_entry(
+    root: &Path,
+    entry: &Entry,
+    slug: &str,
+    now: DateTime<Utc>,
+) -> std::io::Result<PathBuf> {
+    let base: String = slug
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let mut path = entry_path(root, now, &base);
+    let mut n = 2;
+    while path.exists() {
+        path = entry_path(root, now, &format!("{base}-{n}"));
+        n += 1;
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&path, entry.render())?;
+    Ok(path)
+}
+
 /// Append a tracking entry for `tracking` (the whole current set), dated
 /// `now`, and return its path. A file of that name already there (two
 /// entries for one AREQ in one second) gets a numeric suffix.

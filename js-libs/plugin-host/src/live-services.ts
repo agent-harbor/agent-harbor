@@ -20,7 +20,7 @@
  * difference is that dispatch travels the wire to a live worker instead of calling
  * an in-process handler.
  *
- * **Core providers (protocol 1.5).** A provider may also be the server itself
+ * **Core providers (protocol 1.6).** A provider may also be the server itself
  * (`core:github`, the server's `forge.provider@1.1` for GitHub, which holds the
  * server's own token): it is listed to a consumer beside the plugin providers,
  * but only to one whose `consumes` entry requires minor 1 or later of the
@@ -38,6 +38,7 @@ import { CapabilityBroker, type CallContext, type TenancyScope } from './capabil
 import type {
   ContributionEvent,
   HostToWorker,
+  IntentsErrorCode,
   PluginSession,
   SessionsErrorCode,
   SessionsQuery,
@@ -49,6 +50,7 @@ import {
   coreProvidersFromEnv,
   recordedCoreServicesFromEnv,
 } from './core-services.js';
+import { isViewerId } from './viewer-opens.js';
 import { type PanelSpan, PanelSpans } from './panel-span.js';
 import {
   type PluginOptionDecl,
@@ -250,7 +252,7 @@ export interface LiveServiceHostOptions {
    */
   sessionsSource?: (request: SessionsRequest) => Promise<SessionsAnswer>;
   /**
-   * The providers the core implements (protocol 1.5), listed to consumers that
+   * The providers the core implements (protocol 1.6), listed to consumers that
    * require the interface at minor 1 or later. Default: the recorded
    * `core:github` when the environment selects one (tests), else the core
    * providers the supervisor named in `AH_PLUGIN_HOST_CORE_PROVIDERS`.
@@ -262,6 +264,45 @@ export interface LiveServiceHostOptions {
    * `core:github` when the environment selects one.
    */
   coreServiceSource?: CoreServiceSource;
+  /**
+   * Where a plugin's `ctx.intents.run` is decided (protocol 1.5,
+   * specs/Intents.md § Capabilities, "Using"): the live host (`serve.ts`)
+   * asks the core over its `intent/run` → `intent/result` round-trip, and the
+   * core checks the Extension's grant. Never called for a shared-tier worker.
+   * Without it every intent is refused as `unavailable`.
+   */
+  intentsSource?: (request: IntentRequest) => Promise<IntentAnswer>;
+}
+
+/**
+ * One intent the host forwards to the core (protocol 1.5): the plugin, the
+ * tenant its worker runs for, the URL and, when the plugin acts for one, the
+ * viewer it was told of. The core, not the host, checks the grant.
+ */
+export interface IntentRequest {
+  pluginId: string;
+  tenant: string;
+  url: string;
+  viewer?: string;
+}
+
+/** The core's answer to an {@link IntentRequest}. */
+export type IntentAnswer = { ok: true } | { ok: false; code: IntentsErrorCode; error: string };
+
+/** The longest intent URL a plugin may send, in bytes (the protocol's limit). */
+export const INTENT_URL_MAX_BYTES = 2048;
+
+/**
+ * Whether `url` can be an intent URL: a string of at most
+ * {@link INTENT_URL_MAX_BYTES} bytes naming the `agent-harbor` scheme. The
+ * core parses it; this only keeps an oversized or foreign value off the wire.
+ */
+export function isIntentUrl(url: unknown): url is string {
+  return (
+    typeof url === 'string' &&
+    Buffer.byteLength(url, 'utf8') <= INTENT_URL_MAX_BYTES &&
+    /^agent-harbor:\/\//i.test(url)
+  );
 }
 
 /**
@@ -330,6 +371,7 @@ export class LiveServiceHost {
     | undefined;
   private readonly coreProviders: CoreProviderDecl[];
   private readonly coreServiceSource: CoreServiceSource | undefined;
+  private readonly intentsSource: ((request: IntentRequest) => Promise<IntentAnswer>) | undefined;
   /**
    * The configured option values per `(tenant, plugin)`: the tenant's
    * `extensions.<name>.options` object, unresolved (protocol 1.2).
@@ -374,6 +416,7 @@ export class LiveServiceHost {
         : undefined;
     this.coreProviders = opts.coreProviders ?? recorded?.providers ?? coreProvidersFromEnv();
     this.coreServiceSource = opts.coreServiceSource ?? recorded?.source;
+    this.intentsSource = opts.intentsSource;
   }
 
   /**
@@ -787,6 +830,10 @@ export class LiveServiceHost {
       case 'sessionsQuery':
         void this.answerSessions(rec, m.reqId, m.query);
         break;
+      // --- Protocol 1.5: the intents layer ---
+      case 'intentRun':
+        void this.answerIntent(rec, m.reqId, m.url, m.viewer);
+        break;
       // --- F3: live event subscriptions ---
       case 'subscribe':
         this.openSubscription(rec, m.reqId, m.interface, m.provider, m.repo);
@@ -917,6 +964,56 @@ export class LiveServiceHost {
     this.post(rec, { type: 'sessionsResult', reqId, ok: true, sessions: answer.sessions });
   }
 
+  /**
+   * Answer a worker's `ctx.intents.run` (protocol 1.5, specs/Intents.md §
+   * Capabilities, "Using"): a shared-tier worker is refused before anything
+   * is asked (an intent names tenant data), a URL or viewer of the wrong
+   * shape is `invalid`, and otherwise the {@link intentsSource} asks the core,
+   * which checks the Extension's grant. Every outcome answers the worker
+   * exactly once.
+   */
+  private async answerIntent(
+    rec: WorkerRec,
+    reqId: string,
+    url: unknown,
+    viewer: unknown,
+  ): Promise<void> {
+    const refuse = (code: IntentsErrorCode, error: string) =>
+      this.post(rec, { type: 'intentResult', reqId, ok: false, code, error });
+    const tenant = rec.ctx.tenant;
+    if (rec.scope === 'shared' || tenant === undefined) {
+      return refuse(
+        'not-granted',
+        `plugin ${rec.pluginId} sent an intent from its shared-tier execution, which holds no tenant's grants`,
+      );
+    }
+    if (!isIntentUrl(url)) {
+      return refuse(
+        'invalid',
+        `plugin ${rec.pluginId} sent an intent that is not an agent-harbor:// URL of at most ${INTENT_URL_MAX_BYTES} bytes`,
+      );
+    }
+    if (viewer !== undefined && !isViewerId(viewer)) {
+      return refuse('invalid', `plugin ${rec.pluginId} named a viewer that is not a viewer id`);
+    }
+    if (!this.intentsSource) {
+      return refuse('unavailable', 'this plugin host has no intents layer to ask');
+    }
+    let answer: IntentAnswer;
+    try {
+      answer = await this.intentsSource({
+        pluginId: rec.pluginId,
+        tenant,
+        url,
+        ...(viewer !== undefined ? { viewer } : {}),
+      });
+    } catch (err) {
+      return refuse('unavailable', `asking the intents layer failed: ${String(err)}`);
+    }
+    if (!answer.ok) return refuse(answer.code, answer.error);
+    this.post(rec, { type: 'intentResult', reqId, ok: true });
+  }
+
   /** The providers of `iface` a consumer is bound to, negotiated + repo-filtered. */
   private resolveProviders(consumer: WorkerRec, iface: string, repo?: RepoRef): ProviderRef[] {
     const binding = (consumer.consumes ?? []).find(c => c.interface === iface);
@@ -935,7 +1032,7 @@ export class LiveServiceHost {
       });
     }
     out.sort((a, b) => a.plugin.localeCompare(b.plugin));
-    // Core providers (1.5) after the plugin ones, for a tenant-tier consumer
+    // Core providers (1.6) after the plugin ones, for a tenant-tier consumer
     // that requires minor 1 or later.
     if (consumer.ctx.tenant !== undefined) {
       for (const core of this.coreProviders) {
@@ -965,7 +1062,7 @@ export class LiveServiceHost {
   }
 
   /**
-   * Broker a call to a core provider (protocol 1.5): the same enablement,
+   * Broker a call to a core provider (protocol 1.6): the same enablement,
    * consume and rate checks as a plugin provider, then the
    * {@link coreServiceSource} with the consumer's own tenant. The answer's
    * error code reaches the consumer beside the message.
@@ -1100,7 +1197,7 @@ export class LiveServiceHost {
     if (!this.caps.isEnabled(tenant, consumer.pluginId)) {
       return deny('denied-not-enabled', `consumer ${consumer.pluginId} not enabled`, 'not-granted');
     }
-    // 1b. A core provider (protocol 1.5): the server answers, not a worker.
+    // 1b. A core provider (protocol 1.6): the server answers, not a worker.
     const core = this.coreProviders.find(c => c.id === providerId);
     if (core) {
       return this.brokerCoreCall(consumer, callId, core, method, args, tenant, deny);

@@ -4,7 +4,7 @@
  *
  * Sparkline -- a word-sized time series (specs/Fleet-Balance/Fleet-Summary.md
  * § Charts): one 1.5 px line (or a step line for counts) in the current text
- * colour, an optional faint area under it, an optional thin solid reference line, further series on the same scale
+ * colour, an optional faint area under it, an optional thin reference line (solid for an ideal, dashed for a target), further series on the same scale
  * (a target), and a 3 px dot on the latest sample. Gaps (`null` samples) break
  * the line. It stretches to its box (`preserveAspectRatio="none"` with
  * non-scaling strokes), so the caller sizes it with classes.
@@ -14,9 +14,10 @@
  * dialog's plots have a table).
  */
 
-import { For, Show, createMemo, type JSX } from 'solid-js';
+import { For, Show, createMemo, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 
 import {
+  crispPosition,
   seriesAreaPath,
   seriesPath,
   valueDomain,
@@ -38,6 +39,22 @@ export interface SparklineProps {
    */
   reference?: number | null;
   /**
+   * Draw the reference dashed: a target (the burn's), as against an ideal
+   * (the CPU's 75 %), which stays solid, so the two rules never look alike.
+   */
+  referenceDashed?: boolean;
+  /**
+   * Draw the reference at half its strength: small multiples, about 16 px
+   * of plot, where a series a few percent off the rule would otherwise merge
+   * with it into one grey line. The rule stays under the series.
+   */
+  referenceFaint?: boolean;
+  /**
+   * The scale's top at least this: small multiples pass one top so every
+   * row is drawn on the same scale (a load of 172 % next to one of 64 %).
+   */
+  top?: number;
+  /**
    * Further series drawn on the same scale (the waiting sessions beside the
    * working ones), each in its own colour class; dashed when `dashed`.
    */
@@ -49,6 +66,8 @@ export interface SparklineProps {
   }>;
   /** A step line (counts that hold until the next sample). */
   step?: boolean;
+  /** A monotone cubic curve (a rate): through every sample, never overshooting. */
+  smooth?: boolean;
   /** A faint fill under the line. */
   area?: boolean;
   /**
@@ -77,7 +96,10 @@ export function Sparkline(props: SparklineProps): JSX.Element {
   ]);
   const rawDomain = () => {
     const ref = props.reference ?? 0;
-    const base = valueDomain(allPoints(), ref > 0 ? (ref * 1.5) / 1.1 : 0);
+    const base = valueDomain(
+      allPoints(),
+      Math.max(ref > 0 ? (ref * 1.5) / 1.1 : 0, (props.top ?? 0) / 1.1),
+    );
     if (!props.fit) return base;
     const values = allPoints().flatMap(p => (p.v === null ? [] : [p.v]));
     if (values.length === 0) return base;
@@ -100,12 +122,29 @@ export function Sparkline(props: SparklineProps): JSX.Element {
   }, undefined);
   // Inset 1.5 units top and bottom so the stroke and the dot are not clipped.
   const box = { width: W, height: H - 3 };
-  const line = createMemo(() =>
-    seriesPath(props.points, box, span(), domain(), { step: !!props.step }),
-  );
+  const curve = () => ({ step: !!props.step, smooth: !!props.smooth });
+  const line = createMemo(() => seriesPath(props.points, box, span(), domain(), curve()));
   const fill = createMemo(() =>
-    props.area ? seriesAreaPath(props.points, box, span(), domain(), { step: !!props.step }) : '',
+    props.area ? seriesAreaPath(props.points, box, span(), domain(), curve()) : '',
   );
+  // The box stretches (preserveAspectRatio="none"), so a user unit is not a
+  // pixel: the reference rule is placed on whole device pixels from the
+  // rendered height (Fleet-Summary.md § Charts → Rendering).
+  let svg: SVGSVGElement | undefined;
+  // Its rendered height and the fraction of a pixel its top sits at: a rule
+  // is snapped where it lands on the screen, not within the drawing.
+  const [rendered, setRendered] = createSignal({ height: 0, top: 0 });
+  onMount(() => {
+    if (!svg || typeof ResizeObserver === 'undefined') return;
+    const measure = () => {
+      const r = svg?.getBoundingClientRect();
+      if (r) setRendered({ height: r.height, top: r.top - Math.floor(r.top) });
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(svg);
+    onCleanup(() => observer.disconnect());
+  });
   const last = createMemo(() => {
     for (let i = props.points.length - 1; i >= 0; i--) {
       const p = props.points[i]!;
@@ -123,10 +162,13 @@ export function Sparkline(props: SparklineProps): JSX.Element {
     const ref = props.reference;
     if (ref == null || !(ref > 0)) return null;
     const d = domain();
-    return box.height - ((ref - d.min) / (d.max - d.min || 1)) * box.height + 1.5;
+    const y = box.height - ((ref - d.min) / (d.max - d.min || 1)) * box.height + 1.5;
+    const { height: px, top } = rendered();
+    return px > 0 ? (crispPosition(top + (y * px) / H) - top) * (H / px) : y;
   });
   return (
     <svg
+      ref={svg}
       role="img"
       aria-label={props.label}
       viewBox={`0 0 ${W} ${H}`}
@@ -144,8 +186,9 @@ export function Sparkline(props: SparklineProps): JSX.Element {
           y1={refY()!}
           y2={refY()!}
           stroke="var(--text-secondary)"
-          stroke-opacity="0.75"
+          stroke-opacity={props.referenceFaint ? '0.35' : '0.75'}
           stroke-width="1"
+          stroke-dasharray={props.referenceDashed ? '3 2' : undefined}
           vector-effect="non-scaling-stroke"
           data-testid={props.testId ? `${props.testId}-reference` : undefined}
         />

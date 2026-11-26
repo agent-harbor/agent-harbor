@@ -6,6 +6,12 @@
 // Note: Using u32 for serialization instead of c_int to work with SSZ
 use ssz_derive::{Decode, Encode};
 
+/// The `version` of a `branch.list` / `snapshot.list` request that asks for
+/// the genesis facts (WA3b D1). Every other request, and these two at
+/// version `1`, keep their version-1 replies
+/// (`specs/AgentHarborFS/AgentHarborFS-Control-Messages.md` § Versioning).
+pub const LIST_WITH_GENESIS_VERSION: &[u8] = b"2";
+
 // SSZ Union-based request/response types for type-safe communication
 // Using Vec<u8> for strings as SSZ supports variable-length byte vectors
 
@@ -338,6 +344,18 @@ pub enum Request {
     /// Added at the END of the union so existing variant selectors are
     /// byte-stable.
     BranchEndpoint((Vec<u8>, BranchEndpointRequest)),
+    /// `snapshot.delete { snapshot } -> { snapshot, bytes_reclaimed }`:
+    /// delete a snapshot and reclaim what only it held
+    /// (`specs/AgentHarborFS/AgentHarborFS-Control-Messages.md`
+    /// § Operations). Refused with `EBUSY` while a live branch was made from
+    /// the snapshot; an orphan snapshot (its source branch deleted) is
+    /// deleted the same way once its last dependent is gone. Deleting a
+    /// snapshot the server does not hold succeeds and reclaims nothing.
+    ///
+    /// Added at the END of the union so existing variant selectors are
+    /// byte-stable (§ Versioning): an older server answers it as an unknown
+    /// request, never as another operation.
+    SnapshotDelete((Vec<u8>, SnapshotDeleteRequest)),
 }
 
 /// Response union - operation-specific success responses or errors
@@ -558,6 +576,15 @@ pub enum Response {
     HostIdentity(HostIdentityResponse),
     /// Reply to [`Request::BranchEndpoint`].
     BranchEndpoint(BranchEndpointResponse),
+    /// Reply to a version-2 [`Request::BranchList`]: the branches with
+    /// their genesis parents. Appended, so older clients never receive it
+    /// (they send version 1) and no selector of theirs changes.
+    BranchListWithGenesis(BranchListWithGenesisResponse),
+    /// Reply to a version-2 [`Request::SnapshotList`]: the snapshots with
+    /// their source branch and orphan flag. Appended like the above.
+    SnapshotListWithGenesis(SnapshotListWithGenesisResponse),
+    /// Reply to [`Request::SnapshotDelete`]. Appended like the above.
+    SnapshotDelete(SnapshotDeleteResponse),
 }
 
 /// Error response
@@ -685,6 +712,76 @@ pub struct BranchListResponse {
     pub branches: Vec<BranchInfo>,
 }
 
+/// A listed branch with its genesis facts: the reply to a version-2
+/// `branch.list` ([`Request::branch_list_with_genesis`]).
+///
+/// [`BranchInfo`] keeps its version-1 layout: SSZ containers have no room
+/// for an unknown field, so adding one to it would break every daemon/client
+/// pair of different builds
+/// (`specs/AgentHarborFS/AgentHarborFS-Control-Messages.md` § Versioning).
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct BranchGenesisInfo {
+    pub id: Vec<u8>,
+    pub name: Option<Vec<u8>>,
+    pub parent: Vec<u8>,
+    /// The branch's genesis parent, the branch its snapshot was taken of
+    /// (16 hex characters), or empty for a root. It is recorded once and may
+    /// name a branch that no longer exists
+    /// (`specs/AgentHarborFS/AgentHarborFS-Control-Messages.md`, `branch.list`
+    /// "with `parent`").
+    pub parent_branch: Vec<u8>,
+}
+
+impl BranchGenesisInfo {
+    /// The version-1 [`BranchInfo`] of this branch, for a version-1 request.
+    pub fn into_v1(self) -> BranchInfo {
+        BranchInfo {
+            id: self.id,
+            name: self.name,
+            parent: self.parent,
+        }
+    }
+}
+
+/// Version-2 branch list response payload.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct BranchListWithGenesisResponse {
+    pub branches: Vec<BranchGenesisInfo>,
+}
+
+/// A listed snapshot with its genesis facts: the reply to a version-2
+/// `snapshot.list` ([`Request::snapshot_list_with_genesis`]).
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct SnapshotGenesisInfo {
+    pub id: Vec<u8>,
+    pub name: Option<Vec<u8>>,
+    /// The branch the snapshot was taken of (16 hex characters), or empty
+    /// for a snapshot of the lower layer.
+    pub source_branch: Vec<u8>,
+    /// The source branch was deleted: the snapshot is an orphan, kept for
+    /// the branches made from it or until `snapshot.delete` removes it
+    /// (`specs/AgentHarborFS/AgentHarborFS-Snapshots-and-Branching.md`,
+    /// Branch Identification).
+    pub orphaned: bool,
+}
+
+impl SnapshotGenesisInfo {
+    /// The version-1 [`SnapshotInfo`] of this snapshot, for a version-1
+    /// request.
+    pub fn into_v1(self) -> SnapshotInfo {
+        SnapshotInfo {
+            id: self.id,
+            name: self.name,
+        }
+    }
+}
+
+/// Version-2 snapshot list response payload.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct SnapshotListWithGenesisResponse {
+    pub snapshots: Vec<SnapshotGenesisInfo>,
+}
+
 /// Branch bind request payload - Interpose mode only
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 pub struct BranchBindRequest {
@@ -730,6 +827,23 @@ pub struct BranchDeleteResponse {
     /// Branch ID that was deleted
     pub branch: Vec<u8>,
     /// Number of bytes reclaimed
+    pub bytes_reclaimed: u64,
+}
+
+/// `snapshot.delete` request payload: the snapshot to delete.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct SnapshotDeleteRequest {
+    /// Snapshot id, as `snapshot.create` and `snapshot.list` report it.
+    pub snapshot: Vec<u8>,
+}
+
+/// `snapshot.delete` response payload.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct SnapshotDeleteResponse {
+    /// The snapshot id the request named.
+    pub snapshot: Vec<u8>,
+    /// Bytes of content reclaimed (0 for a snapshot the server did not hold,
+    /// or whose content another snapshot or branch still references).
     pub bytes_reclaimed: u64,
 }
 
@@ -2691,6 +2805,14 @@ impl Request {
         Self::SnapshotList(b"1".to_vec())
     }
 
+    /// `snapshot.list` at version 2: a newer server answers
+    /// [`Response::SnapshotListWithGenesis`]; a server that predates it
+    /// answers the version-1 [`Response::SnapshotList`] or refuses the
+    /// version, and the caller then has no genesis facts to report.
+    pub fn snapshot_list_with_genesis() -> Self {
+        Self::SnapshotList(LIST_WITH_GENESIS_VERSION.to_vec())
+    }
+
     /// Create a snapshot export request.
     ///
     /// # Arguments
@@ -2746,6 +2868,23 @@ impl Request {
 
     pub fn branch_list() -> Self {
         Self::BranchList(b"1".to_vec())
+    }
+
+    /// `branch.list` at version 2: a newer server answers
+    /// [`Response::BranchListWithGenesis`]; one that predates it answers the
+    /// version-1 [`Response::BranchList`] or refuses the version.
+    pub fn branch_list_with_genesis() -> Self {
+        Self::BranchList(LIST_WITH_GENESIS_VERSION.to_vec())
+    }
+
+    /// Whether this `branch.list` or `snapshot.list` asks for the version-2
+    /// reply that carries genesis facts.
+    pub fn wants_genesis(&self) -> bool {
+        matches!(
+            self,
+            Self::BranchList(version) | Self::SnapshotList(version)
+                if version.as_slice() == LIST_WITH_GENESIS_VERSION
+        )
     }
 
     pub fn branch_bind(branch: String, pid: Option<u32>) -> Self {
@@ -3553,6 +3692,16 @@ impl Request {
 
     /// [`Request::BranchEndpoint`]: open (or look up) the scoped endpoint of
     /// `branch`.
+    /// [`Request::SnapshotDelete`] of `snapshot`.
+    pub fn snapshot_delete(snapshot: String) -> Self {
+        Self::SnapshotDelete((
+            b"1".to_vec(),
+            SnapshotDeleteRequest {
+                snapshot: snapshot.into_bytes(),
+            },
+        ))
+    }
+
     pub fn branch_endpoint(branch: String) -> Self {
         Self::BranchEndpoint((
             b"1".to_vec(),
@@ -3628,6 +3777,34 @@ impl Response {
 
     pub fn branch_list(branches: Vec<BranchInfo>) -> Self {
         Self::BranchList(BranchListResponse { branches })
+    }
+
+    pub fn branch_list_with_genesis(branches: Vec<BranchGenesisInfo>) -> Self {
+        Self::BranchListWithGenesis(BranchListWithGenesisResponse { branches })
+    }
+
+    pub fn snapshot_list_with_genesis(snapshots: Vec<SnapshotGenesisInfo>) -> Self {
+        Self::SnapshotListWithGenesis(SnapshotListWithGenesisResponse { snapshots })
+    }
+
+    /// The `branch.list` reply for a request at the version it asked for
+    /// ([`Request::wants_genesis`]): version 2 with the genesis parents,
+    /// version 1 in its original layout.
+    pub fn branch_list_reply(with_genesis: bool, branches: Vec<BranchGenesisInfo>) -> Self {
+        if with_genesis {
+            Self::branch_list_with_genesis(branches)
+        } else {
+            Self::branch_list(branches.into_iter().map(BranchGenesisInfo::into_v1).collect())
+        }
+    }
+
+    /// The `snapshot.list` reply for a request at the version it asked for.
+    pub fn snapshot_list_reply(with_genesis: bool, snapshots: Vec<SnapshotGenesisInfo>) -> Self {
+        if with_genesis {
+            Self::snapshot_list_with_genesis(snapshots)
+        } else {
+            Self::snapshot_list(snapshots.into_iter().map(SnapshotGenesisInfo::into_v1).collect())
+        }
     }
 
     pub fn branch_bind(branch: Vec<u8>, pid: u32) -> Self {
@@ -4094,6 +4271,14 @@ impl Response {
     }
 
     /// [`Response::BranchEndpoint`]: the scoped endpoint of `branch`.
+    /// Successful [`Response::SnapshotDelete`].
+    pub fn snapshot_delete(snapshot: Vec<u8>, bytes_reclaimed: u64) -> Self {
+        Self::SnapshotDelete(SnapshotDeleteResponse {
+            snapshot,
+            bytes_reclaimed,
+        })
+    }
+
     pub fn branch_endpoint(branch: Vec<u8>, path: Vec<u8>) -> Self {
         Self::BranchEndpoint(BranchEndpointResponse { branch, path })
     }

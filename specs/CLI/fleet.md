@@ -56,11 +56,16 @@ macos-arm64          18        2        5         8           2  compute        
 
 Operator: ok · answers in 6m50s (median, present; target 15m) · oldest wait 21m
 Perishable: 31.5 session-hours of quota on acc_01H… reset unused at 2026-11-10 07:00
+Backlog low: since 11:20 (ready work 0.55 × room, after 61 h of plenty) · conversation c_01J…
 ```
 
 Sessions are shown rounded to whole numbers. The `OPERATOR` column and the
 `Operator:` line are proposed (2026-11-24,
-[Operator-Capacity.md](../Fleet-Balance/Operator-Capacity.md)).
+[Operator-Capacity.md](../Fleet-Balance/Operator-Capacity.md)). The
+`Backlog low:` line, printed only while the
+[`fleet.backlog_low`](../Fleet-Balance/Backlog-Remedies.md#the-low-backlog-condition-fleetbacklog_low)
+alert holds, is proposed (2026-11-26); its data is
+`GET /api/v1/fleet/backlog-low`.
 
 ## `ah fleet remedy`
 
@@ -86,7 +91,7 @@ SUBCOMMANDS:
 OPTIONS (list):
   --status <STATUS>       offered (default), accepted, in_progress,
                           waiting_on_person, done, all
-  --kind <KIND>           inference, compute, backlog, release
+  --kind <KIND>           inference, compute, backlog, operator, release
 ```
 
 Exit status: 0 on success, 2 for usage errors, 3 when a remedy is not found or
@@ -97,6 +102,37 @@ Automatic renting is not a remedy subcommand. It is a configuration policy,
 for example `ah config set fleet.remedies.rent.policy automatic --scope user`
 ([Compute-Remedies.md → Rental policy](../Fleet-Balance/Compute-Remedies.md#rental-policy)).
 
+## `ah fleet away`
+
+☐ Proposed 2026-11-25 ([Away-Hours.md](../Fleet-Balance/Away-Hours.md)).
+
+```text
+ah fleet away [OPTIONS]
+
+DESCRIPTION: Capacity while the operator is away: the away condition now
+             (fleet.away_spare) and the away-capacity-unused evidence over a
+             span: away hours, compute and inference offered and unused, the
+             session-hours worked by origin, ready work that waited, quota
+             reset unused, and whether the evidence holds.
+
+OPTIONS:
+  --span <DURATION>       The evidence's span (default: fleet.balance.away.span, 7d)
+  --windows               Add one row per away window of the span
+  --now                   Only the away condition now
+```
+
+Default output:
+
+```text
+Away now: no (present since 08:05)
+Last 7d: 71.5 h away · unused: compute 82 % (331 sh), inference 64 % (121 sh), both 41 sh
+Worked while away: operator 60 sh, manager 3.5 sh · quota reset unused 12 sh
+Evidence: holds (raise at 50 %, clear under 30 %) · remedy rem_01J… offered
+```
+
+`sh` is session-hours. The data is `GET /api/v1/fleet/away` and
+`GET /api/v1/fleet/away/evidence`.
+
 ## `ah fleet hunt`
 
 ```text
@@ -105,14 +141,15 @@ ah fleet hunt list [OPTIONS]
 ah fleet hunt stop <CAMPAIGN-ID> [OPTIONS]
 
 DESCRIPTION: Issue-hunting campaigns, started by hand or listed with the
-             ones the backlog.hunt remedy started.
+             ones the fleet manager's hunting triggers started.
 
 OPTIONS (start):
   --workspace <WS>        Workspace to hunt in
   --kind <KIND>           spec-review, conformance-audit, review-sweep, test-gap,
                           qa-session, confirmation (default: chosen by yield)
-  --budget <HOURS>        Session-hours the campaign may spend (default: the hunt
-                          budget)
+  --budget <HOURS>        Session-hours the campaign may spend (default: the
+                          execution profile's budget, else
+                          fleet.balance.hunt.campaign-budget, 8)
   --scope <PATH>...       Restrict to these spec sections, modules or PRDs; for
                           a confirmation campaign, to these issues
   --confirm <WHEN>        inline: confirm each finding as soon as it is filed;

@@ -28,9 +28,11 @@ dependencies = [
  "ah-agent-activity",
  "ah-agents",
  "ah-analytics",
+ "ah-cache-algebra",
  "ah-cli",
  "ah-config-types",
  "ah-core",
+ "ah-credentials",
  "ah-domain-types",
  "ah-egress-broker",
  "ah-execution-profiles",
@@ -45,6 +47,7 @@ dependencies = [
  "ah-manager-agent",
  "ah-migrate",
  "ah-mux-core",
+ "ah-named-starting-points",
  "ah-notification-routing",
  "ah-platform-api",
  "ah-proc-contain",
@@ -61,6 +64,7 @@ dependencies = [
  "ah-scenario-format",
  "ah-scheduled-tasks-runtime",
  "ah-server",
+ "ah-session-view",
  "ah-sudo-broker",
  "ah-tui",
  "ah-tui-multiplexer",
@@ -268,6 +272,7 @@ dependencies = [
  "anti-halting-recorded-harness",
  "anyhow",
  "async-trait",
+ "ci-skip-tracker",
  "regex",
  "serde",
  "serde_json",
@@ -680,6 +685,7 @@ dependencies = [
  "agentharborfs-proto",
  "ah-ipc",
  "ah-process-output",
+ "ah-unix-image",
  "ah-win-device-map",
  "ah-win-image",
  "ah-win-short-names",
@@ -965,6 +971,7 @@ dependencies = [
  "exec-image-compat",
  "flate2",
  "fs2",
+ "fsevent-sys 4.1.0",
  "futures",
  "hex",
  "inotify",
@@ -1212,6 +1219,7 @@ dependencies = [
  "ashpd",
  "async-trait",
  "block2 0.6.2",
+ "chrono",
  "config-core",
  "dirs 5.0.1",
  "futures",
@@ -1495,6 +1503,7 @@ dependencies = [
  "ah-history-adapters",
  "ah-hub-metrics",
  "ah-identity-provider",
+ "ah-intents",
  "ah-ipc",
  "ah-key-custody",
  "ah-lib-loader",
@@ -1547,6 +1556,7 @@ dependencies = [
  "ah-scheduled-tasks-runtime",
  "ah-screen-activity",
  "ah-screen-archive",
+ "ah-secret-prompt",
  "ah-semantic-index",
  "ah-server",
  "ah-session-supervision",
@@ -1561,6 +1571,7 @@ dependencies = [
  "ah-test-process-tree",
  "ah-tui",
  "ah-tui-multiplexer",
+ "ah-unix-image",
  "ah-vault",
  "ah-vault-crypto",
  "ah-vault-sync-client",
@@ -1944,6 +1955,13 @@ dependencies = [
 [[package]]
 name = "ah-command-trace-shim-static"
 version = "0.6.17"
+
+[[package]]
+name = "ah-composer-complete"
+version = "0.6.17"
+dependencies = [
+ "nucleo-matcher",
+]
 
 [[package]]
 name = "ah-config-types"
@@ -2496,6 +2514,7 @@ dependencies = [
  "ah-lib-loader",
  "ah-org-context",
  "ah-process-output",
+ "ah-rest-api-contract",
  "ah-vault-crypto",
  "anyhow",
  "blake3",
@@ -4256,6 +4275,7 @@ dependencies = [
  "ah-cache-algebra",
  "ah-cli",
  "ah-command-trace-proto",
+ "ah-composer-complete",
  "ah-config-types",
  "ah-connectivity",
  "ah-context-channel",
@@ -4690,6 +4710,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-secret-prompt"
+version = "0.6.17"
+dependencies = [
+ "libc",
+ "nix 0.30.1",
+ "windows-sys 0.60.2",
+ "zeroize",
+]
+
+[[package]]
 name = "ah-semantic-index"
 version = "0.1.0"
 dependencies = [
@@ -4713,6 +4743,8 @@ name = "ah-server"
 version = "0.6.17"
 dependencies = [
  "ah-activation-store",
+ "ah-agent-activity",
+ "ah-agents",
  "ah-badge-attribution",
  "ah-config-types",
  "ah-connectivity",
@@ -4723,6 +4755,7 @@ dependencies = [
  "ah-ipc",
  "ah-local-db",
  "ah-logging",
+ "ah-memory-guard",
  "ah-notification-routing",
  "ah-passthrough-protocol",
  "ah-proc-contain",
@@ -4758,6 +4791,7 @@ dependencies = [
  "serde_json",
  "serial_test",
  "sha2 0.10.9",
+ "sqlx",
  "sysinfo",
  "tempfile",
  "tokio",
@@ -5052,6 +5086,7 @@ dependencies = [
  "ah-client-api",
  "ah-command-trace-proto",
  "ah-command-trace-server",
+ "ah-composer-complete",
  "ah-config-types",
  "ah-context-channel",
  "ah-core",
@@ -5171,6 +5206,13 @@ dependencies = [
  "tokio",
  "tracing",
  "which 8.0.3",
+]
+
+[[package]]
+name = "ah-unix-image"
+version = "0.6.17"
+dependencies = [
+ "tempfile",
 ]
 
 [[package]]

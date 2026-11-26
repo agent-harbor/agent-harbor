@@ -164,3 +164,7 @@
   =experimental.plugins.forgeProviders.github.tokenFile= named above was never
   usable (=experimental.plugins= is a boolean in a section that denies unknown
   fields) and is no longer read.
+
+  Note (2026-11-26, at landing): the core providers land as protocol minor 1.6,
+  not 1.4 or 1.5 as written above: the per-viewer status row content and then
+  the intents layer took those minors first.

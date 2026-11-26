@@ -255,11 +255,12 @@ pub(crate) fn write_owner_only_file(path: &Path, contents: impl AsRef<[u8]>) -> 
 ///    Back-compat with the pre-`balanced` behaviour.
 /// 2. Effective strategy = `balanced` (`auto` is its alias; from `--accounts-strategy`,
 ///    configured credentials strategy, or the `review codebase` default)
-///    AND the registry has 2+ active accounts for `common.agent` → call
-///    `select_assignments` with
-///    `slots_needed = reviewers.len()`. The policy fans the reviewers
-///    out across accounts in score order (which, with no telemetry
-///    adapter wired, reduces to round-robin + concurrency cap).
+///    AND the registry has 2+ active accounts for `common.agent` → the
+///    launcher's admission-aware selection with one slot per reviewer
+///    ([`fan_out_accounts_via_policy`]): the reviewers spread across the
+///    accounts in score order, each account's live sessions and the
+///    reviewers placed before it counted against its concurrency bound, and
+///    no reviewer placed on an account the admission gate refused.
 /// 3. Otherwise → return all `None`s. The per-launcher resolver handles
 ///    single-account selection for each reviewer independently.
 ///
@@ -277,7 +278,6 @@ pub(crate) async fn resolve_per_reviewer_accounts(
     mode: ReviewSubjectKind,
     common: &ReviewCommonArgs,
     reviewers: &[String],
-    now: chrono::DateTime<chrono::Utc>,
     repo_policy: Option<&ah_credentials::config::EffectiveRepoLlmPolicy>,
 ) -> anyhow::Result<Vec<Option<String>>> {
     // Rule 1: explicit --account pins every reviewer — if the reviewed
@@ -344,26 +344,21 @@ pub(crate) async fn resolve_per_reviewer_accounts(
     }
 
     let active_accounts = registry.active_accounts_for_agent(&common.agent).await;
-    let rotation = match ah_credentials::load_rotation_state(&credentials_config).await {
-        Ok(state) => state,
-        Err(err) => {
-            // Classification only, never the rendered error: `Error::Toml`
-            // quotes the offending line of `rotation-state.toml` verbatim. That
-            // file holds agent names and rotation indices rather than secrets,
-            // so this is lower severity than the `accounts.toml` sites, but the
-            // rule is the same one and there is no reason to spell it
-            // differently here.
-            tracing::debug!(
-                error_kind = err.public_classification(),
-                "rotation state load failed; using fresh RotationState for this run"
-            );
-            ah_credentials::RotationState::new()
-        }
-    };
-    let weights = ah_credentials::PolicyWeights::default();
+    // The live sessions per account, as a launch reads them: this device's
+    // daemon session registry and the load other devices report for the same
+    // accounts (decision Q86). Without a daemon database the counts are
+    // empty, as for a lone launcher.
+    let affinity = crate::agent::session_affinity::LaunchAccountAffinity::open(
+        crate::agent::session_affinity::LaunchAccountAffinity::daemon_db_path().as_deref(),
+        None,
+    )
+    .await;
+    let mut live_session_counts = affinity.live_session_counts(None).await;
+    affinity.add_other_devices_load(&mut live_session_counts, common.agent).await;
     // The accounts' usage windows (the daemon database's account limits
     // store, AL9). Like the registry, best effort: without them the policy
-    // scores as it does with no telemetry.
+    // scores as it does with no telemetry, and the admission stage holds an
+    // account with no reading to the smaller of the configured cap and 2.
     let limits = match ah_local_db::Database::default_daemon_path() {
         Ok(path) => ah_credentials::StoreLimitSnapshots::load_daemon_database(&path)
             .await
@@ -377,15 +372,15 @@ pub(crate) async fn resolve_per_reviewer_accounts(
         Err(_) => ah_credentials::StoreLimitSnapshots::default(),
     };
     let result = fan_out_accounts_via_policy(
+        &credentials_config,
         &common.agent,
         reviewers,
         &active_accounts,
+        &live_session_counts,
         &limits,
-        &rotation,
-        &weights,
-        now,
         repo_policy,
-    )?;
+    )
+    .await?;
     tracing::info!(
         reviewers = reviewers.len(),
         active_accounts = active_accounts.len(),
@@ -413,69 +408,78 @@ pub(crate) fn effective_review_account_strategy(
     configured_strategy
 }
 
-/// Pure helper: given the agent and the *already-loaded* active accounts,
-/// fan reviewers out across accounts via the scored selection policy and
-/// return a per-reviewer assignment vector. Extracted so the policy
-/// branch is unit-testable without setting up an AccountRegistry on disk.
+/// Given the agent and the *already-loaded* active accounts, fan the
+/// reviewers out across accounts and return a per-reviewer assignment
+/// vector. Extracted so the policy branch is testable without setting up an
+/// AccountRegistry or a daemon database on disk.
+///
+/// The assignment is an implicit choice, planned once before any reviewer
+/// starts; the reviewers' launchers receive it as `--account-hint`
+/// ([`super::dispatch::launch_envelope_with_accounts`]) and re-check it at
+/// their own bind, since the review loop starts reviewers in waves. It is
+/// bounded here too, exactly as a launch's own choice is
+/// (`specs/Credentials-Management.md` § Five-hour admission, "Every binding
+/// path", `MAS-INV7`, `MAS-CON1`): the admission-aware selection of the
+/// launcher for one slot per reviewer
+/// ([`crate::agent::credential_selection::select_credentials_for_slots`]),
+/// with the accounts' live sessions (`live_session_counts`), their usage
+/// windows (`limits`, the 5-hour and weekly gates) and the operator's
+/// `[credentials.selection]` in `config` (the configured cap and the overdue
+/// boost). Each reviewer's slot counts the reviewers placed before it; none is
+/// bound to an account at its concurrency bound or to one the gate refused.
+/// The fan-out is the operator's launch of `ah review codebase` in a terminal,
+/// so it selects as an interactive launch (an assumption pending approval,
+/// EWS9 S3): a reviewer that no account can take within its bound goes above
+/// one only by the logged `cap_override` (or the gate's logged override when
+/// the gate refuses every account), never silently.
 ///
 /// With a repository policy the accounts it excludes are removed before the
 /// fan-out (so a reviewer is never assigned one), `preferred-accounts` rank
 /// first, and an account list the policy filters to nothing is the
 /// fail-closed [`ah_credentials::NoPermittedAccountError`].
-// Each argument is one independent input of the pure policy (the accounts,
-// their usage, the rotation, the weights, the clock and the repository
-// policy); bundling them would only move the list into a struct literal.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn fan_out_accounts_via_policy(
+pub(crate) async fn fan_out_accounts_via_policy(
+    config: &ah_credentials::CredentialsConfig,
     agent: &ah_credentials::AgentSoftware,
     reviewers: &[String],
     active_accounts: &[ah_credentials::Account],
+    live_session_counts: &ah_credentials::LiveSessionCounts,
     limits: &dyn ah_credentials::LimitSnapshotSource,
-    rotation: &ah_credentials::RotationState,
-    weights: &ah_credentials::PolicyWeights,
-    now: chrono::DateTime<chrono::Utc>,
     repo_policy: Option<&ah_credentials::config::EffectiveRepoLlmPolicy>,
-) -> Result<Vec<Option<String>>, ah_credentials::NoPermittedAccountError> {
-    let candidates = ah_credentials::candidates_with_live_counts(
-        active_accounts,
-        &ah_credentials::LiveSessionCounts::new(),
-        limits,
-    );
+) -> anyhow::Result<Vec<Option<String>>> {
     let permitted = match repo_policy {
         Some(policy) => {
-            ah_credentials::filter_candidates_by_repo_policy(&candidates, policy, agent)?.candidates
+            let candidates = ah_credentials::candidates_with_live_counts(
+                active_accounts,
+                live_session_counts,
+                limits,
+            );
+            ah_credentials::filter_candidates_by_repo_policy(&candidates, policy, agent)?
+                .candidates
+                .len()
         }
-        None => candidates,
+        None => active_accounts.len(),
     };
     // With 0 or 1 (permitted) active accounts there's nothing to fan out;
     // single-account semantics are simpler to reason about via the
-    // per-launcher resolver, which applies the same policy.
-    if permitted.len() < 2 {
+    // per-launcher resolver, which applies the same policy and bound.
+    if permitted < 2 {
         return Ok(vec![None; reviewers.len()]);
     }
-    let assignments = match repo_policy {
-        Some(policy) => ah_credentials::select_assignments_with_repo_policy(
-            &permitted,
-            reviewers.len(),
-            weights,
-            rotation,
-            agent,
-            now,
-            policy,
-        )?,
-        None => ah_credentials::select_assignments(
-            &permitted,
-            reviewers.len(),
-            weights,
-            rotation,
-            agent,
-            now,
-        ),
-    };
+    let selected = crate::agent::credential_selection::select_credentials_for_slots(
+        config,
+        agent,
+        active_accounts,
+        repo_policy,
+        live_session_counts,
+        limits,
+        ah_credentials::LaunchClass::Interactive,
+        reviewers.len(),
+    )
+    .await?;
     let mut result = vec![None; reviewers.len()];
-    for assignment in assignments {
-        if assignment.slot < result.len() {
-            result[assignment.slot] = Some(assignment.account_name);
+    for (slot, choice) in selected.into_iter().enumerate() {
+        if slot < result.len() {
+            result[slot] = Some(choice.account.name);
         }
     }
     Ok(result)
@@ -1371,10 +1375,6 @@ mod tests {
         account
     }
 
-    fn fan_out_now() -> chrono::DateTime<chrono::Utc> {
-        chrono::DateTime::parse_from_rfc3339("2026-06-01T12:00:00Z").unwrap().into()
-    }
-
     #[test]
     #[serial_test::parallel(env)]
     fn codebase_default_account_strategy_is_auto_without_override() {
@@ -1432,66 +1432,62 @@ mod tests {
         );
     }
 
-    #[test]
+    /// A credentials configuration over a fresh AH home (the rotation state
+    /// the scored selection reads), with no `[credentials.selection]`: the
+    /// launcher's cap of 2.
+    fn fan_out_config(home: &tempfile::TempDir) -> ah_credentials::CredentialsConfig {
+        ah_credentials::CredentialsConfig {
+            ah_home_override: Some(home.path().to_path_buf()),
+            ..ah_credentials::CredentialsConfig::default()
+        }
+    }
+
+    /// The fan-out of `reviewers` over `accounts` with no live session and no
+    /// reading.
+    async fn fan_out_unloaded(
+        reviewers: &[String],
+        accounts: &[ah_credentials::Account],
+        repo_policy: Option<&ah_credentials::config::EffectiveRepoLlmPolicy>,
+    ) -> anyhow::Result<Vec<Option<String>>> {
+        let home = tempfile::tempdir().expect("tempdir");
+        fan_out_accounts_via_policy(
+            &fan_out_config(&home),
+            &ah_credentials::AgentSoftware::Claude,
+            reviewers,
+            accounts,
+            &ah_credentials::LiveSessionCounts::new(),
+            &ah_credentials::InMemoryLimitSnapshots::new(),
+            repo_policy,
+        )
+        .await
+    }
+
+    #[tokio::test]
     #[serial_test::parallel(env)]
-    fn fan_out_returns_all_none_when_fewer_than_two_active_accounts() {
+    async fn fan_out_returns_all_none_when_fewer_than_two_active_accounts() {
         let reviewers = vec!["r1".to_string(), "r2".to_string(), "r3".to_string()];
-        let weights = ah_credentials::PolicyWeights::default();
-        let rotation = ah_credentials::RotationState::new();
 
         // Empty registry → all None (per-launcher path handles single-account).
-        let result = fan_out_accounts_via_policy(
-            &ah_credentials::AgentSoftware::Claude,
-            &reviewers,
-            &[],
-            &ah_credentials::InMemoryLimitSnapshots::new(),
-            &rotation,
-            &weights,
-            fan_out_now(),
-            None,
-        )
-        .expect("no policy, nothing refused");
+        let result = fan_out_unloaded(&reviewers, &[], None).await.expect("nothing refused");
         assert_eq!(result, vec![None, None, None]);
 
         // Single account → still all None (the per-launcher OnlyAccount
         // fast path will pick it).
         let one = vec![make_active_account("solo")];
-        let result = fan_out_accounts_via_policy(
-            &ah_credentials::AgentSoftware::Claude,
-            &reviewers,
-            &one,
-            &ah_credentials::InMemoryLimitSnapshots::new(),
-            &rotation,
-            &weights,
-            fan_out_now(),
-            None,
-        )
-        .expect("no policy, nothing refused");
+        let result = fan_out_unloaded(&reviewers, &one, None).await.expect("nothing refused");
         assert_eq!(result, vec![None, None, None]);
     }
 
-    #[test]
+    #[tokio::test]
     #[serial_test::parallel(env)]
-    fn fan_out_distributes_six_reviewers_across_three_accounts_two_each() {
+    async fn fan_out_distributes_six_reviewers_across_three_accounts_two_each() {
         let reviewers: Vec<String> = (0..6).map(|i| format!("reviewer-{i}")).collect();
         let accounts = vec![
             make_active_account("a"),
             make_active_account("b"),
             make_active_account("c"),
         ];
-        let weights = ah_credentials::PolicyWeights::default();
-        let rotation = ah_credentials::RotationState::new();
-        let result = fan_out_accounts_via_policy(
-            &ah_credentials::AgentSoftware::Claude,
-            &reviewers,
-            &accounts,
-            &ah_credentials::InMemoryLimitSnapshots::new(),
-            &rotation,
-            &weights,
-            fan_out_now(),
-            None,
-        )
-        .expect("no policy, nothing refused");
+        let result = fan_out_unloaded(&reviewers, &accounts, None).await.expect("nothing refused");
         assert_eq!(result.len(), 6);
         // Each named account should receive exactly two slots (cap=2 by
         // default, three accounts, six slots → 2-2-2).
@@ -1505,32 +1501,192 @@ mod tests {
         assert_eq!(counts.get("c"), Some(&2), "{counts:?}");
     }
 
-    #[test]
+    // =========================================================================
+    // SEL-T-136 at the `ah review codebase` fan-out (EWS9 S3, MUT-120). The
+    // fan-out plans each reviewer's account (which its launcher re-checks at
+    // its bind as `--account-hint`; `account_resolution`'s
+    // `a_later_wave_reviewer_rechecks_its_planned_account_at_its_bind`), and
+    // the plan itself places no reviewer above an account's concurrency bound
+    // (the configured `max-concurrent-per-account`, 2 when unset as here;
+    // each reviewer placed counting against it) and none onto an account the
+    // 5-hour or the weekly gate refused; a reviewer no account can take within
+    // its bound goes above one only by the logged `cap_override` (an
+    // interactive launch, the operator's `ah review codebase`).
+    //
+    // No mocks: the production fan-out and selection library over readings
+    // seeded in memory, the live counts as the daemon registry reports them,
+    // and a temporary AH home for the rotation state.
+    // =========================================================================
+
+    /// The fan-out of `reviewers` over `accounts` under `live` and `limits`,
+    /// with what it logged at WARN.
+    async fn fan_out_logged(
+        config: &ah_credentials::CredentialsConfig,
+        reviewers: usize,
+        accounts: &[ah_credentials::Account],
+        live: &[(&str, u32)],
+        limits: &ah_credentials::InMemoryLimitSnapshots,
+    ) -> (Vec<String>, String) {
+        let reviewers: Vec<String> = (0..reviewers).map(|i| format!("reviewer-{i}")).collect();
+        let live: ah_credentials::LiveSessionCounts =
+            live.iter().map(|(name, count)| ((*name).to_string(), *count)).collect();
+        let (result, logged) =
+            crate::agent::credential_selection::warnings_while(fan_out_accounts_via_policy(
+                config,
+                &ah_credentials::AgentSoftware::Claude,
+                &reviewers,
+                accounts,
+                &live,
+                limits,
+                None,
+            ))
+            .await;
+        let assigned = result
+            .expect("the fan-out assigns")
+            .into_iter()
+            .map(|account| account.expect("every reviewer is assigned"))
+            .collect();
+        (assigned, logged)
+    }
+
+    /// How many of `assigned` went to `name`.
+    fn reviewers_on(assigned: &[String], name: &str) -> usize {
+        assigned.iter().filter(|account| *account == name).count()
+    }
+
+    /// The fan-out binds no reviewer to an account at its bound, to one the
+    /// 5-hour gate refuses or to one the weekly gate refuses: the four
+    /// reviewers go two by two to the two accounts with room, and nothing is
+    /// overridden. Control: below its bound the account that was at it takes
+    /// a reviewer again (one slot, its bound counting the session it holds).
+    #[tokio::test]
     #[serial_test::parallel(env)]
-    fn fan_out_caps_assignment_when_slots_exceed_capacity() {
-        // 8 reviewers, 2 accounts at cap=2 → only 4 assignments; the
-        // remaining 4 slots are None so the per-launcher path will
-        // surface "no eligible account" for them.
-        let reviewers: Vec<String> = (0..8).map(|i| format!("reviewer-{i}")).collect();
+    async fn the_review_fan_out_keeps_the_cap_and_the_gate() {
+        use crate::agent::credential_selection::binding_path_fixtures::*;
+        let home = tempfile::tempdir().expect("tempdir");
+        let config = fan_out_config(&home);
+        let mut limits = ah_credentials::InMemoryLimitSnapshots::new();
+        let accounts = [
+            with_room(&mut limits, "at-cap"),
+            refused_by_the_five_hour_gate(&mut limits, "refused-5h"),
+            refused_by_the_weekly_gate(&mut limits, "refused-weekly"),
+            with_room(&mut limits, "room-1"),
+            with_room(&mut limits, "room-2"),
+        ];
+        let live = [("at-cap", 2), ("refused-5h", 1), ("refused-weekly", 1)];
+        let counts: ah_credentials::LiveSessionCounts =
+            live.iter().map(|(name, count)| ((*name).to_string(), *count)).collect();
+        // The premises, through the scored selection: each account stops a
+        // scheduled launch for the reason it stands for, and the accounts with
+        // room take one.
+        let causes = [
+            (
+                "at-cap",
+                Some(ah_credentials::CONCURRENCY_CAP_DEFERRED_CAUSE),
+            ),
+            ("refused-5h", Some("five_hour_admission")),
+            ("refused-weekly", Some("weekly_admission")),
+            ("room-1", None),
+            ("room-2", None),
+        ];
+        for (account, (name, cause)) in accounts.iter().zip(causes) {
+            assert_eq!(account.name, name);
+            assert_eq!(
+                scheduled_wait_cause(&config, account, &counts, &limits).await,
+                cause,
+                "{name}"
+            );
+        }
+
+        let (assigned, logged) = fan_out_logged(&config, 4, &accounts, &live, &limits).await;
+        assert_eq!(assigned.len(), 4, "vacuity: every reviewer was placed");
+        assert_eq!(reviewers_on(&assigned, "room-1"), 2, "{assigned:?}");
+        assert_eq!(reviewers_on(&assigned, "room-2"), 2, "{assigned:?}");
+        for refused in ["at-cap", "refused-5h", "refused-weekly"] {
+            assert_eq!(
+                reviewers_on(&assigned, refused),
+                0,
+                "{refused}: {assigned:?}"
+            );
+        }
+        assert!(!logged.contains("override"), "{logged}");
+
+        // Control: with one session (below its bound of 2) the same account
+        // takes a reviewer, and only one.
+        let below = [("at-cap", 1), ("refused-5h", 1), ("refused-weekly", 1)];
+        let (assigned, logged) = fan_out_logged(&config, 5, &accounts, &below, &limits).await;
+        assert_eq!(reviewers_on(&assigned, "at-cap"), 1, "{assigned:?}");
+        assert_eq!(reviewers_on(&assigned, "room-1"), 2, "{assigned:?}");
+        assert_eq!(reviewers_on(&assigned, "room-2"), 2, "{assigned:?}");
+        assert!(!logged.contains("override"), "{logged}");
+    }
+
+    /// More reviewers than the bounds hold: each reviewer counts the ones
+    /// placed before it, so the accounts fill to their bound (the configured
+    /// cap, 3 here, not the shipped 2) and every reviewer past it is bound
+    /// only by the logged `cap_override`. (With an account the gate refuses
+    /// among them, the gate's own logged override applies instead, as for any
+    /// interactive launch nothing admits: `#mas-admission` § When no account
+    /// passes.)
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_review_fan_out_goes_past_the_bound_only_by_the_logged_cap_override() {
+        use crate::agent::credential_selection::binding_path_fixtures::*;
+        let home = tempfile::tempdir().expect("tempdir");
+        let mut config = fan_out_config(&home);
+        config.selection = Some(ah_credentials::config::CredentialSelectionConfig {
+            max_concurrent_per_account: Some(3),
+            ..Default::default()
+        });
+        let mut limits = ah_credentials::InMemoryLimitSnapshots::new();
+        let accounts = [with_room(&mut limits, "x"), with_room(&mut limits, "y")];
+        // Room for 3 + 1 = 4 reviewers within the bounds.
+        let live = [("y", 2)];
+        let (assigned, logged) = fan_out_logged(&config, 6, &accounts, &live, &limits).await;
+        assert_eq!(assigned.len(), 6, "vacuity: every reviewer was placed");
+        assert_eq!(
+            reviewers_on(&assigned, "x") + reviewers_on(&assigned, "y"),
+            6,
+            "{assigned:?}"
+        );
+        // The first four fill the bounds: 3 on x, 1 on y.
+        assert_eq!(reviewers_on(&assigned[..4], "x"), 3, "{assigned:?}");
+        assert_eq!(reviewers_on(&assigned[..4], "y"), 1, "{assigned:?}");
+        // The other two each went past a bound with a logged cap_override.
+        let overrides: Vec<&str> =
+            logged.lines().filter(|line| line.contains("cap_override")).collect();
+        assert_eq!(overrides.len(), 2, "{logged}");
+        assert!(
+            overrides.iter().all(|line| line.contains("WARN")),
+            "{logged}"
+        );
+    }
+
+    /// An excess slot the fan-out cannot place within any bound is overridden,
+    /// not silently dropped: 8 reviewers over 2 accounts at the cap of 2 bind
+    /// 4 within the bounds and 4 above them, each above-bound one logged.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn fan_out_overrides_the_cap_for_slots_beyond_capacity() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let config = fan_out_config(&home);
         let accounts = vec![make_active_account("a"), make_active_account("b")];
-        let weights = ah_credentials::PolicyWeights::default();
-        let rotation = ah_credentials::RotationState::new();
-        let result = fan_out_accounts_via_policy(
-            &ah_credentials::AgentSoftware::Claude,
-            &reviewers,
+        let (assigned, logged) = fan_out_logged(
+            &config,
+            8,
             &accounts,
+            &[],
             &ah_credentials::InMemoryLimitSnapshots::new(),
-            &rotation,
-            &weights,
-            fan_out_now(),
-            None,
         )
-        .expect("no policy, nothing refused");
-        assert_eq!(result.len(), 8);
-        let assigned = result.iter().filter(|x| x.is_some()).count();
-        assert_eq!(assigned, 4, "max 2 accounts * cap 2 = 4 assignments");
-        let unassigned = result.iter().filter(|x| x.is_none()).count();
-        assert_eq!(unassigned, 4);
+        .await;
+        assert_eq!(assigned.len(), 8);
+        assert_eq!(reviewers_on(&assigned[..4], "a"), 2, "{assigned:?}");
+        assert_eq!(reviewers_on(&assigned[..4], "b"), 2, "{assigned:?}");
+        assert_eq!(
+            logged.lines().filter(|line| line.contains("cap_override")).count(),
+            4,
+            "{logged}"
+        );
     }
 
     /// RAR3 (`RAR-AREQ4`, `ah review`): reviewers are only ever assigned
@@ -1563,17 +1719,9 @@ mod tests {
         )
         .expect("permits the corporate accounts");
         let reviewers: Vec<String> = (0..4).map(|i| format!("reviewer-{i}")).collect();
-        let result = fan_out_accounts_via_policy(
-            &ah_credentials::AgentSoftware::Claude,
-            &reviewers,
-            &accounts,
-            &ah_credentials::InMemoryLimitSnapshots::new(),
-            &ah_credentials::RotationState::new(),
-            &ah_credentials::PolicyWeights::default(),
-            fan_out_now(),
-            Some(&policy),
-        )
-        .expect("two permitted accounts");
+        let result = fan_out_unloaded(&reviewers, &accounts, Some(&policy))
+            .await
+            .expect("two permitted accounts");
         let assigned: Vec<&str> = result.iter().map(|a| a.as_deref().expect("assigned")).collect();
         assert!(!assigned.contains(&"personal-claude"), "{assigned:?}");
         assert_eq!(assigned.iter().filter(|a| **a == "corp-claude").count(), 2);
@@ -1583,17 +1731,12 @@ mod tests {
         );
 
         // Only the excluded account is active: refused, not deferred.
-        let refused = fan_out_accounts_via_policy(
-            &ah_credentials::AgentSoftware::Claude,
-            &reviewers,
-            &accounts[..1],
-            &ah_credentials::InMemoryLimitSnapshots::new(),
-            &ah_credentials::RotationState::new(),
-            &ah_credentials::PolicyWeights::default(),
-            fan_out_now(),
-            Some(&policy),
-        )
-        .expect_err("no permitted account");
+        let refused = fan_out_unloaded(&reviewers, &accounts[..1], Some(&policy))
+            .await
+            .expect_err("no permitted account");
+        let refused = refused
+            .downcast_ref::<ah_credentials::NoPermittedAccountError>()
+            .expect("the fail-closed policy refusal");
         assert_eq!(refused.candidates, vec!["personal-claude"]);
 
         // An explicit --account outside the policy is refused up front.
@@ -1603,7 +1746,6 @@ mod tests {
             ReviewSubjectKind::Codebase,
             &common,
             &reviewers,
-            fan_out_now(),
             Some(&policy),
         )
         .await
@@ -1618,7 +1760,6 @@ mod tests {
                 ReviewSubjectKind::Codebase,
                 &common,
                 &reviewers,
-                fan_out_now(),
                 Some(&policy),
             )
             .await

@@ -279,7 +279,7 @@ export const ChannelOnboardingWizard = (props: ChannelOnboardingWizardProps) => 
               {channel => (
                 <button
                   type="button"
-                  class="group flex flex-col items-center gap-2 rounded-lg border border-bdr-interactive p-4 text-center transition-colors duration-150 hover:border-brand-primary hover:bg-surface-hover"
+                  class="group flex flex-col items-center gap-2 rounded-lg border border-bdr-interactive p-4 text-center transition-colors duration-fast hover:border-brand-primary hover:bg-surface-hover"
                   onClick={() => handleSelectType(channel.id)}
                 >
                   <svg

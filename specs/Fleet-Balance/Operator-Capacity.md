@@ -1,11 +1,13 @@
 ---
 status: Draft
-last_updated: 2026-11-24
+last_updated: 2026-11-25
 ---
 
 # Operator Capacity
 
-> **Status:** ☐ Proposed, 2026-11-24, awaiting the operator. Nothing here is
+> **Status:** ☐ Proposed 2026-11-24. Operator decisions 2026-11-25: the
+> configuration defaults stay ("Keep the guesses"); the gaze reading estimate
+> is approved (Eye-Tracking.md, "Approve the amendment"). Nothing here is
 > implemented. Serves
 > [FBAL-AREQ12](Fleet-Balance.md#fbal-areq12-operator-capacity-is-the-fourth-capacity)
 > and [FBAL-AREQ14](Fleet-Balance.md#fbal-areq14-the-capacity-metrics-are-ready-for-prometheus-and-grafana).
@@ -214,6 +216,9 @@ signals, presence is inferred from responses alone. Presence history, by hour
 of the week over `fleet.balance.footprint-window`, gives the probability that
 the operator is present in each hour of the coming horizon. Quiet hours set in
 [Notification-Routing.md](../Notification-Routing.md) count as absent.
+Absences of two hours or more are **away windows**, in which unused compute
+and inference are measured and away-hours work runs
+([Away-Hours.md](Away-Hours.md#away-windows), proposed 2026-11-25).
 
 ## The verdict
 
@@ -297,6 +302,10 @@ viewport = false
 gaze = false
 cap-wpm = 300
 ```
+
+The operator kept these guesses as the defaults (2026-11-25: "Keep the
+guesses (Recommended)"); `min-observed-hours` replaces them with measured
+values.
 
 ## Testing Strategy
 

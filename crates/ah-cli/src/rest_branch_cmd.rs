@@ -392,6 +392,227 @@ fn branch_listing_json(listing: &BranchListing) -> serde_json::Value {
     })
 }
 
+// ---------------------------------------------------------------------------
+// Branch trees (WA3b D1, D5)
+// ---------------------------------------------------------------------------
+
+/// The branch this process runs inside, when an outer launcher exported its
+/// branch context (`AH_BRANCH_ID` and its paths) and the claim is confirmed
+/// here (`crate::branch_context::claim_presence`). An unconfirmed claim is no
+/// enclosing branch: it proves nothing about where the process is.
+pub(crate) fn enclosing_branch_id() -> Option<String> {
+    let id = std::env::var(crate::branch_context::ENV_BRANCH_ID)
+        .ok()
+        .filter(|id| !id.trim().is_empty())?;
+    let view = crate::branch_context::inherited_branch_view()?;
+    matches!(
+        crate::branch_context::claim_presence(&view),
+        crate::branch_context::ViewPresence::Inside
+    )
+    .then_some(id)
+}
+
+/// The session that is creating a branch, when `ah` runs inside one.
+fn creating_session_id() -> Option<String> {
+    std::env::var("AH_SESSION_ID").ok().filter(|id| !id.trim().is_empty())
+}
+
+/// Whether `branch` lies below `ancestor` in the tree of genesis recorded in
+/// the branch catalog (deleted branches included, since parentage outlives
+/// them). `branch == ancestor` counts only when `or_self`.
+async fn branch_descends_from(
+    catalog: &BranchWorkspaceStore<'_>,
+    branch: &str,
+    ancestor: &str,
+    or_self: bool,
+) -> Result<bool> {
+    if branch == ancestor {
+        return Ok(or_self);
+    }
+    let mut current = branch.to_string();
+    // Bounded: a corrupt record must not loop.
+    for _ in 0..4096 {
+        let Some(row) = catalog
+            .get(&current)
+            .await
+            .with_context(|| format!("Failed to look up branch {current} in the branch catalog"))?
+        else {
+            return Ok(false);
+        };
+        match row.parent_branch_id {
+            Some(parent) if parent == ancestor => return Ok(true),
+            Some(parent) => current = parent,
+            None => return Ok(false),
+        }
+    }
+    Ok(false)
+}
+
+/// Inside branch `B`, `ah branch exec`/`enter` accept `B` and its
+/// descendants and `ah branch delete` only its strict descendants
+/// (`specs/CLI/snapshot.md`, "Branches inside branches"). Outside any branch
+/// every branch is reachable.
+async fn refuse_outside_enclosing_subtree(
+    catalog: &BranchWorkspaceStore<'_>,
+    target: &str,
+    verb: &str,
+    or_self: bool,
+) -> Result<()> {
+    let Some(enclosing) = enclosing_branch_id() else {
+        return Ok(());
+    };
+    if branch_descends_from(catalog, target, &enclosing, or_self).await? {
+        return Ok(());
+    }
+    let reach = if or_self {
+        "that branch and its descendants"
+    } else {
+        "that branch's descendants only"
+    };
+    bail!(
+        "`ah branch {verb}` run inside branch {enclosing} reaches {reach}; branch {target} is \
+         not among them"
+    )
+}
+
+/// The genesis parent recorded for `branch_id`: the catalog's, or for a
+/// branch the catalog does not hold, the ledger obligation's.
+async fn recorded_parent(
+    store: &ResourceIntentStore,
+    workspace: Option<&BranchWorkspace>,
+    branch_id: &str,
+) -> Option<String> {
+    match workspace.and_then(|w| w.parent_branch_id.clone()) {
+        Some(parent) => Some(parent),
+        None => store.branch_parent(branch_id).await.unwrap_or(None),
+    }
+}
+
+/// Every live branch on this host (each ledger branch and each catalog-only
+/// one, as `list` shows them) with its recorded parent.
+async fn live_branch_parents(
+    store: &ResourceIntentStore,
+    catalog: &BranchWorkspaceStore<'_>,
+) -> Result<Vec<(String, Option<String>)>> {
+    let recorded = catalog.list_live().await.context("Failed to list this host's branches")?;
+    let mut live = Vec::new();
+    for listing in ledger_branch_listings(store, DEFAULT_ABANDONED_AFTER_DAYS).await? {
+        let workspace = recorded.iter().find(|row| row.branch_id == listing.branch_id);
+        let parent = recorded_parent(store, workspace, &listing.branch_id).await;
+        live.push((listing.branch_id, parent));
+    }
+    for row in &recorded {
+        if !live.iter().any(|(id, _)| id == &row.branch_id) {
+            live.push((row.branch_id.clone(), row.parent_branch_id.clone()));
+        }
+    }
+    Ok(live)
+}
+
+/// What `ah branch show` adds about the tree (`specs/CLI/snapshot.md`,
+/// `list`): the recorded parent, whether it is gone, and the live children.
+struct TreeFacts {
+    parent: Option<String>,
+    parent_deleted: bool,
+    children: Vec<String>,
+}
+
+impl TreeFacts {
+    async fn of(
+        store: &ResourceIntentStore,
+        catalog: &BranchWorkspaceStore<'_>,
+        workspace: Option<&BranchWorkspace>,
+        branch_id: &str,
+    ) -> Result<Self> {
+        let parent = recorded_parent(store, workspace, branch_id).await;
+        let live = live_branch_parents(store, catalog).await?;
+        let parent_deleted = parent.as_ref().is_some_and(|p| !live.iter().any(|(id, _)| id == p));
+        let children = live
+            .into_iter()
+            .filter(|(_, p)| p.as_deref() == Some(branch_id))
+            .map(|(id, _)| id)
+            .collect();
+        Ok(Self {
+            parent,
+            parent_deleted,
+            children,
+        })
+    }
+
+    fn add_to_json(&self, row: &mut serde_json::Value) {
+        if let Some(object) = row.as_object_mut() {
+            object.insert("parent_branch_id".into(), json!(self.parent));
+            object.insert("parent_deleted".into(), json!(self.parent_deleted));
+            object.insert("children".into(), json!(self.children));
+        }
+    }
+
+    fn write_lines(&self) -> Result<()> {
+        if let Some(parent) = &self.parent {
+            let gone = if self.parent_deleted {
+                " (deleted)"
+            } else {
+                ""
+            };
+            write_stdout_line(format!("    parent: {parent}{gone}"))?;
+        }
+        if !self.children.is_empty() {
+            write_stdout_line(format!("    children: {}", self.children.join(", ")))?;
+        }
+        Ok(())
+    }
+}
+
+/// One branch of `ah branch list`, with what places it in the tree.
+struct TreeEntry {
+    branch_id: String,
+    parent: Option<String>,
+    created_by_session: Option<String>,
+    lines: Vec<String>,
+    json: serde_json::Value,
+}
+
+/// Order `entries` depth first, each child after its parent, and return each
+/// with its depth. A branch whose parent is not listed (deleted, or outside
+/// the subtree shown) is a root. With `subtree_of`, only that branch and its
+/// descendants are kept.
+fn order_branch_tree(entries: Vec<TreeEntry>, subtree_of: Option<&str>) -> Vec<(usize, TreeEntry)> {
+    use std::collections::{BTreeMap, HashSet};
+    let ids: HashSet<String> = entries.iter().map(|e| e.branch_id.clone()).collect();
+    let mut children: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut roots = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        match &entry.parent {
+            Some(parent)
+                if ids.contains(parent) && Some(entry.branch_id.as_str()) != subtree_of =>
+            {
+                children.entry(parent.clone()).or_default().push(index)
+            }
+            _ => roots.push(index),
+        }
+    }
+    if let Some(top) = subtree_of {
+        roots.retain(|&index| entries[index].branch_id == top);
+    }
+    let mut order = Vec::with_capacity(entries.len());
+    let mut stack: Vec<(usize, usize)> = roots.into_iter().rev().map(|i| (0, i)).collect();
+    let mut seen = HashSet::new();
+    while let Some((depth, index)) = stack.pop() {
+        if !seen.insert(index) {
+            continue;
+        }
+        order.push((depth, index));
+        if let Some(kids) = children.get(&entries[index].branch_id) {
+            stack.extend(kids.iter().rev().map(|&kid| (depth + 1, kid)));
+        }
+    }
+    let mut slots: Vec<Option<TreeEntry>> = entries.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .filter_map(|(depth, index)| slots[index].take().map(|entry| (depth, entry)))
+        .collect()
+}
+
 /// Header above the local ledger's branch lines, and what it says when the
 /// ledger owns nothing. Shared so `resources` and `list` stay one vocabulary.
 const LEDGER_BRANCHES_HEADER: &str = "Resource branches:";
@@ -614,6 +835,17 @@ async fn reap_ledger_branch(branch_id: &str, json_output: bool) -> Result<()> {
     let db = crate::agent::branch::open_branch_intent_db().await?;
     let store = ResourceIntentStore::new(db.pool());
     let mut executed = cleanup_durable_zfs_branch(branch_id, &store).await?;
+    let binding = BranchWorkspaceStore::new(db.pool())
+        .get(branch_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|workspace| {
+            workspace
+                .interpose_binding()
+                .map(|(endpoint, branch)| (PathBuf::from(endpoint), branch.to_string()))
+        });
+    executed.extend(cleanup_agentharborfs_ledger_branch(branch_id, &store, binding).await?);
     let providers: Vec<_> = local_resource_providers()
         .into_iter()
         .filter(|provider| provider.kind() != ResourceProviderKind::Zfs)
@@ -774,6 +1006,151 @@ async fn cleanup_durable_zfs_branch(
     Ok(executed)
 }
 
+/// Discharge the AgentHarborFS obligations of `branch_id`: each live
+/// `agentharborfs-branch` ledger row whose identity is the branch's cleanup
+/// token is torn down through that token (which deletes the AgentHarborFS
+/// branch over its mount's control file, `snapshot.md` § `delete`) and then
+/// closed.
+///
+/// The shared closure reaper cannot do this: it inventories AgentHarborFS
+/// branches only through a control transport injected for one mount
+/// ([`ah_fs_snapshots::resource_provider::local_resource_providers_with_branch_control`]),
+/// while a branch made by `ah branch create` lives on the on-demand mount of
+/// its own workspace. Without this, `ah branch delete` of such a branch
+/// reported "No resources found", deleted nothing and left the row
+/// `running`, so the branch stayed listed and its children never showed
+/// their parent as deleted.
+///
+/// An interpose branch (`interpose`: its recorded daemon endpoint and daemon
+/// branch id) is deleted through `branch.delete` on that endpoint **without
+/// force**: while a live process is bound to it the daemon refuses
+/// (`EBUSY`), the obligation stays open and the branch stays enterable, and
+/// `ah branch delete` exits 1 naming it (`specs/CLI/snapshot.md`
+/// § `delete`). Its daemon session goes with the branch; the daemon itself
+/// is long-lived and keeps serving every other branch.
+async fn cleanup_agentharborfs_ledger_branch(
+    branch_id: &str,
+    store: &ResourceIntentStore,
+    interpose: Option<(PathBuf, String)>,
+) -> Result<Vec<CleanupExecution>> {
+    let mut executed = Vec::new();
+    for intent in store.list_for_branch(branch_id).await? {
+        if intent.provider != LedgerProvider::AgentHarborFsBranch
+            || !matches!(
+                intent.state,
+                ResourceIntentState::Running | ResourceIntentState::Terminating
+            )
+        {
+            continue;
+        }
+        let Some(token) = intent
+            .resource_identity
+            .clone()
+            .filter(|identity| identity.starts_with("agentharborfs:"))
+        else {
+            continue;
+        };
+        if let (Some((endpoint, daemon_branch)), true) =
+            (&interpose, token.starts_with("agentharborfs:interpose:"))
+        {
+            // Asked before the row is marked terminating: a refusal (a live
+            // process is bound) must leave the branch usable, and a delete
+            // the daemon already performed is found gone on the next try.
+            delete_interpose_branch_at(branch_id, endpoint, daemon_branch).await?;
+            if intent.state == ResourceIntentState::Running {
+                store.mark_terminating(&intent.id).await?;
+            }
+            store.mark_terminated(&intent.id, true).await?;
+            executed.push(CleanupExecution {
+                provider: ResourceProviderKind::AgentHarborFsBranch,
+                identity: token,
+                outcome: DestroyOutcome::Destroyed,
+            });
+            continue;
+        }
+        if intent.state == ResourceIntentState::Running {
+            store.mark_terminating(&intent.id).await?;
+        }
+        WorkspaceCleanupArgs {
+            cleanup_token: token.clone(),
+            exec_path: PathBuf::from("."),
+        }
+        .run(None)
+        .await
+        .with_context(|| format!("Failed to delete the AgentHarborFS branch of {branch_id}"))?;
+        // The teardown deletes the branch over the control file and fails
+        // unless the daemon answered; its success is the observation that it
+        // is gone.
+        store.mark_terminated(&intent.id, true).await?;
+        executed.push(CleanupExecution {
+            provider: ResourceProviderKind::AgentHarborFsBranch,
+            identity: token,
+            outcome: DestroyOutcome::Destroyed,
+        });
+    }
+    Ok(executed)
+}
+
+/// Why `ah branch create` refuses to make an AgentHarborFS interpose branch
+/// on this platform, or `None` when it may.
+///
+/// On Windows an interpose branch needs a long-lived per-user interpose
+/// daemon that the shim's hooks redirect to (A6: "Windows interpose does not
+/// involve WinFSP"). Until WA3d provides one, naming the transport fails
+/// closed: the old path mounted a WinFsp volume as a safety net, or served a
+/// branch that went with its creator (`specs/Workspace-Repositories.md`
+/// § "Preparing a session subset", step 2, the Windows interpose paragraph;
+/// `specs/AgentHarborFS/AgentHarborFS.md` § Interpose). `auto` and the
+/// kernel transports are unaffected. `windows` is the target platform, a
+/// parameter so the rule is tested on every host.
+pub(crate) fn windows_interpose_refusal(
+    fs_snapshots: Option<FsSnapshotsType>,
+    windows: bool,
+) -> Option<&'static str> {
+    (windows && fs_snapshots == Some(FsSnapshotsType::AgentHarborFsInterpose)).then_some(
+        "AgentHarborFS interpose branches on Windows need a long-lived interpose daemon, which \
+         is not available yet",
+    )
+}
+
+/// `branch.delete` (no force) of the interpose branch `daemon_branch` that
+/// serves `branch_id`, on the daemon at `endpoint`.
+async fn delete_interpose_branch_at(
+    branch_id: &str,
+    endpoint: &Path,
+    daemon_branch: &str,
+) -> Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let endpoint = endpoint.to_path_buf();
+        let daemon_branch = daemon_branch.to_string();
+        let shown = endpoint.display().to_string();
+        tokio::task::spawn_blocking(move || {
+            ah_fs_snapshots::delete_interpose_branch(&endpoint, &daemon_branch)?;
+            // The session's last branch ends it, and the supervisor reclaims
+            // its runtime directory; a session still holding a child branch
+            // or a snapshot keeps running.
+            ah_fs_snapshots::release_interpose_session_if_empty(&endpoint)
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("interpose branch delete worker failed: {error}"))?
+        .with_context(|| {
+            format!(
+                "branch {branch_id}: the AgentHarborFS daemon at {shown} did not delete its \
+                 interpose branch"
+            )
+        })?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (endpoint, daemon_branch);
+        bail!(
+            "branch {branch_id} is an AgentHarborFS interpose branch, which this platform does not serve"
+        )
+    }
+}
+
 impl RestBranchListArgs {
     async fn run(self, config: &Config, json: bool) -> Result<()> {
         if targets_local_ledger(&self.rest, config) {
@@ -851,25 +1228,75 @@ impl RestBranchListArgs {
             .filter(|row| !rows.iter().any(|(listing, _, _)| listing.branch_id == row.branch_id))
             .collect();
 
+        // The tree of genesis (WA3b D1): each branch's recorded parent, from
+        // the catalog or, for a branch it does not hold, the ledger.
+        let mut entries = Vec::with_capacity(rows.len() + catalog_only.len());
+        for (listing, resources, workspace) in &rows {
+            let parent = recorded_parent(&store, workspace.as_ref(), &listing.branch_id).await;
+            let mut lines = vec![branch_listing_line(listing)];
+            lines.extend(workspace.iter().map(workspace_line));
+            lines.extend(resources.iter().map(intent_line));
+            entries.push(TreeEntry {
+                branch_id: listing.branch_id.clone(),
+                parent,
+                created_by_session: workspace.as_ref().and_then(|w| w.created_by_session.clone()),
+                lines,
+                json: branch_with_resources_json(listing, resources, workspace.as_ref()),
+            });
+        }
+        for row in &catalog_only {
+            entries.push(TreeEntry {
+                branch_id: row.branch_id.clone(),
+                parent: row.parent_branch_id.clone(),
+                created_by_session: row.created_by_session.clone(),
+                lines: vec![
+                    format!("  {} — no owned resources", row.branch_id),
+                    workspace_line(row),
+                ],
+                json: catalog_only_branch_json(row),
+            });
+        }
+        let live: std::collections::HashSet<String> =
+            entries.iter().map(|e| e.branch_id.clone()).collect();
+        // Inside a branch, `list` shows that branch's subtree.
+        let enclosing = enclosing_branch_id();
+        let ordered = order_branch_tree(entries, enclosing.as_deref());
+
         if json {
-            let mut branches: Vec<_> = rows
-                .iter()
-                .map(|(listing, resources, workspace)| {
-                    branch_with_resources_json(listing, resources, workspace.as_ref())
+            let branches: Vec<_> = ordered
+                .into_iter()
+                .map(|(_, mut entry)| {
+                    let deleted = entry.parent.as_ref().is_some_and(|p| !live.contains(p));
+                    if let Some(object) = entry.json.as_object_mut() {
+                        object.insert("parent_branch_id".into(), json!(entry.parent));
+                        object.insert("parent_deleted".into(), json!(deleted));
+                        object.insert("created_by_session".into(), json!(entry.created_by_session));
+                    }
+                    entry.json
                 })
                 .collect();
-            branches.extend(catalog_only.iter().map(|row| catalog_only_branch_json(row)));
             print_json(&json!({ "branches": branches, "count": branches.len() }))
-        } else if rows.is_empty() && catalog_only.is_empty() {
+        } else if ordered.is_empty() {
             write_stdout_line(NO_LEDGER_BRANCHES)
         } else {
             write_stdout_line(LEDGER_BRANCHES_HEADER)?;
-            for (listing, resources, workspace) in &rows {
-                write_branch_with_resources(listing, resources, workspace.as_ref())?;
-            }
-            for row in &catalog_only {
-                write_stdout_line(format!("  {} — no owned resources", row.branch_id))?;
-                write_stdout_line(workspace_line(row))?;
+            for (depth, entry) in ordered {
+                let indent = "  ".repeat(depth);
+                for (index, line) in entry.lines.iter().enumerate() {
+                    let mut line = format!("{indent}{line}");
+                    if index == 0 {
+                        // An orphan: a root whose recorded parent is gone. It
+                        // is an obligation like any branch, closed by whoever
+                        // decides it is stale (HC1).
+                        if let Some(parent) = entry.parent.as_ref().filter(|p| !live.contains(*p)) {
+                            line.push_str(&format!(" — parent {parent} (deleted)"));
+                        }
+                        if let Some(session) = &entry.created_by_session {
+                            line.push_str(&format!(" — created by session {session}"));
+                        }
+                    }
+                    write_stdout_line(line)?;
+                }
             }
             Ok(())
         }
@@ -976,6 +1403,12 @@ impl RestBranchCreateArgs {
         let source_dir = dunce::canonicalize(&source_dir)
             .with_context(|| format!("resolve branch source {}", source_dir.display()))?;
 
+        // Refused before any hook runs, any id is reserved or anything is
+        // allocated (WA3b A6, until WA3d).
+        if let Some(refusal) = windows_interpose_refusal(self.fs_snapshots, cfg!(windows)) {
+            bail!("{refusal}");
+        }
+
         // Resolve the two lifecycle hooks with trust-tiering. Flag/env overrides
         // are explicit at invocation and therefore trusted; config-file hooks are
         // gated on their introducing scope.
@@ -1033,11 +1466,38 @@ impl RestBranchCreateArgs {
         let fs_snapshots = self.fs_snapshots.unwrap_or(FsSnapshotsType::Auto);
         let uses_agentharborfs = create_uses_agentharborfs(fs_snapshots, working_copy, &source_dir);
         let session_owned = std::env::var_os("AH_BRANCH_EPHEMERAL_OWNER").is_some();
+        // The branch's genesis parent (`specs/CLI/snapshot.md` § `ah branch
+        // create`, "Parent"): the confirmed enclosing branch when it branches
+        // that branch's current state; for a `--from-snapshot` branch, the
+        // branch the snapshot was taken of (recorded with a local snapshot,
+        // `ah snapshot create`), or none for one taken of a plain directory.
+        let parent_branch_id = match self.from_snapshot.as_deref() {
+            None => enclosing_branch_id(),
+            Some(selector) => {
+                crate::agent::workspace::resolve_starting_point_record(selector, &source_dir)
+                    .await?
+                    .as_ref()
+                    .and_then(crate::snapshot_cmd::local::source_branch)
+            }
+        };
+        let created_by_session = creating_session_id();
+        // What the provider snapshots. A branch made inside branch `B` holds
+        // `B`'s current state ("Parent"), but inside a branch bound over its
+        // source the source path is `B` only in this process's mount
+        // namespace: the Btrfs daemon, outside it, and AgentHarborFS, whose
+        // branches are directories of one mount, would capture the source
+        // `B` was made from. So they are given `B`'s provider path. The
+        // branch is still recorded at the visible `source_dir`, where
+        // `exec`/`enter` bind it.
+        let snapshot_source = parent_branch_id
+            .as_ref()
+            .and_then(|_| crate::branch_context::enclosing_provider_path(&source_dir))
+            .unwrap_or_else(|| source_dir.clone());
 
         let prepare_args = WorkspacePrepareArgs {
             working_copy,
             fs_snapshots,
-            cwd: Some(source_dir.clone()),
+            cwd: Some(snapshot_source),
             from_snapshot: self.from_snapshot.clone(),
             json: false,
             task_id: self.task_id.clone(),
@@ -1059,14 +1519,23 @@ impl RestBranchCreateArgs {
             .with_context(|| format!("resolve workspace root for {}", source_dir.display()))?;
 
         // --- allocation ---
+        //
+        // A provider that records a ledger obligation commits the branch's
+        // genesis parent with it, before allocating (`specs/CLI/snapshot.md`
+        // § `ah branch create`, "Parent"); see `genesis_store`.
         let (mut output, owns_zfs_workspace) = if uses_agentharborfs {
             (
-                provision_agentharborfs_branch_with_obligation(&branch_id, prepare_args).await?,
+                provision_agentharborfs_branch_with_obligation(
+                    &branch_id,
+                    parent_branch_id.as_deref(),
+                    prepare_args,
+                )
+                .await?,
                 false,
             )
         } else {
             let db = crate::agent::branch::open_branch_intent_db().await?;
-            let store = ResourceIntentStore::new(db.pool());
+            let store = genesis_store(db.pool(), &branch_id, parent_branch_id.as_deref());
             let prepared = if session_owned {
                 prepare_args.prepare_with_zfs_intent(&branch_id, &store).await
             } else {
@@ -1077,6 +1546,17 @@ impl RestBranchCreateArgs {
             (prepared.output, owns_zfs)
         };
         output.branch_id = Some(branch_id.clone());
+        // An interpose branch is entered by binding to it, at the source path
+        // (`specs/CLI/snapshot.md` § `ah branch exec`, "Branches isolated by
+        // process interposition"): the post-create hook and `--exec` run
+        // bound, as `ah branch exec` does.
+        let interposed =
+            output.interpose.as_ref().map(|binding| crate::branch_context::InterposeView {
+                source_path: source_dir.clone(),
+                upper_path: output.exec_path.clone(),
+                endpoint: binding.endpoint.clone(),
+                daemon_branch_id: binding.branch_id.clone(),
+            });
 
         if owns_zfs_workspace
             && session_owned
@@ -1095,12 +1575,15 @@ impl RestBranchCreateArgs {
 
         // --- post-create hook (INSIDE the new branch, AFTER allocation) ---
         if let Some(resolved) = &post_hook {
-            let ctx = BranchContext::at_provider_path(
+            let mut ctx = BranchContext::at_provider_path(
                 &branch_id,
                 &output.exec_path,
                 &output.provider,
                 output.task_branch.as_deref().or(self.task_id.as_deref()),
             );
+            if let Some(view) = &interposed {
+                ctx.branch_path = Some(&view.source_path);
+            }
             // An untrusted (repo/repo-user) post-create is confined to the
             // branch's write policy when a session sandbox is active, so a
             // hostile hook is boxed into the same isolation the agent gets
@@ -1116,13 +1599,22 @@ impl RestBranchCreateArgs {
                     &hook_shell,
                 )
             } else {
-                run_branch_hook(
-                    "post-create",
-                    &resolved.hook,
-                    &output.exec_path,
-                    &ctx,
-                    &hook_shell,
-                )
+                match &interposed {
+                    Some(view) => run_branch_hook_bound(
+                        "post-create",
+                        &resolved.hook,
+                        view,
+                        &ctx,
+                        &hook_shell,
+                    ),
+                    None => run_branch_hook(
+                        "post-create",
+                        &resolved.hook,
+                        &output.exec_path,
+                        &ctx,
+                        &hook_shell,
+                    ),
+                }
             };
             if let Err(err) = result {
                 // A failed bootstrap must not leave a half-prepared branch behind:
@@ -1150,6 +1642,10 @@ impl RestBranchCreateArgs {
                 &source_dir,
                 &workspace_root,
                 &output,
+                BranchGenesis {
+                    parent_branch_id: parent_branch_id.as_deref(),
+                    created_by_session: created_by_session.as_deref(),
+                },
             )
             .await
             {
@@ -1170,12 +1666,15 @@ impl RestBranchCreateArgs {
         if !self.exec.is_empty() {
             let argv: Vec<std::ffi::OsString> =
                 self.exec.iter().map(std::ffi::OsString::from).collect();
-            let view = crate::branch_context::plan_recorded_workspace_branch_view(
-                &output.exec_path,
-                &source_dir,
-                &output.provider,
-                Some(&workspace_root),
-            )?;
+            let view = match interposed {
+                Some(view) => crate::branch_context::BranchView::Interposed(view),
+                None => crate::branch_context::plan_recorded_workspace_branch_view(
+                    &output.exec_path,
+                    &source_dir,
+                    &output.provider,
+                    Some(&workspace_root),
+                )?,
+            };
             let ctx = BranchContext {
                 branch_id: &branch_id,
                 branch_path: Some(view.visible_path()),
@@ -1194,24 +1693,8 @@ async fn spawn_branch_owner_heartbeat(
     branch_id: &str,
     workspace: &WorkspacePrepareOutput,
 ) -> Result<()> {
-    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-
-    let mut system = System::new();
-    let current = Pid::from_u32(std::process::id());
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[current]),
-        true,
-        ProcessRefreshKind::everything(),
-    );
-    let parent = system
-        .process(current)
-        .and_then(|process| process.parent())
+    let parent = ah_proc_contain::identity::parent_pid(std::process::id())
         .ok_or_else(|| anyhow::anyhow!("cannot identify branch owner process"))?;
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[parent]),
-        true,
-        ProcessRefreshKind::everything(),
-    );
     let cleanup_token = workspace
         .cleanup_token
         .as_deref()
@@ -1219,7 +1702,7 @@ async fn spawn_branch_owner_heartbeat(
         .ok_or_else(|| anyhow::anyhow!("ZFS branch owner heartbeat requires a cleanup token"))?;
     crate::agent::workspace::spawn_workspace_owner_heartbeat(
         branch_id,
-        parent.as_u32(),
+        parent,
         Some((cleanup_token, &workspace.exec_path)),
     )
     .await
@@ -1705,6 +2188,41 @@ fn run_branch_hook(
     Ok(())
 }
 
+/// [`run_branch_hook`] for an interpose branch: the hook runs bound to the
+/// branch at the source path, as `ah branch exec` runs a command
+/// ([`crate::branch_interpose::bind_command`]), so what it writes goes into
+/// the branch and not into the source.
+fn run_branch_hook_bound(
+    label: &str,
+    hook: &CommandHook,
+    view: &crate::branch_context::InterposeView,
+    ctx: &BranchContext<'_>,
+    shell: &BuildShell,
+) -> Result<()> {
+    let mut command = build_hook_command(hook, shell);
+    apply_branch_env(&mut command, ctx);
+    let program = command.get_program().to_os_string();
+    crate::branch_interpose::bind_command(
+        ctx.branch_id,
+        view,
+        &view.source_path,
+        &program,
+        &mut command,
+    )
+    .with_context(|| format!("cannot run the branch {label} hook bound to the branch"))?;
+    let status = command.status().with_context(|| {
+        format!(
+            "failed to spawn branch {label} hook under {}. {}",
+            shell.describe(),
+            shell.hint()
+        )
+    })?;
+    if !status.success() {
+        bail!("branch {label} hook exited with status {status}");
+    }
+    Ok(())
+}
+
 /// Build the process that runs a `[branch]` lifecycle hook.
 ///
 /// The `Argv` form is spawned directly — no interpreter is involved, which is
@@ -1767,12 +2285,28 @@ fn create_uses_agentharborfs(
 /// NOTE: durable-ledger recording for the *non-AgentHarborFS* providers (git/zfs/
 /// Other providers retain their cleanup-token contract. ZFS write-ahead is
 /// handled by `WorkspacePrepareArgs::prepare_with_zfs_intent` (M19).
+/// The ledger store a branch's allocation commits its obligation through:
+/// one that commits `parent`, the branch's genesis parent, with the
+/// branch's ownership root ([`ResourceIntentStore::with_branch_parent`]).
+fn genesis_store(
+    pool: &sqlx::AnyPool,
+    branch_id: &str,
+    parent: Option<&str>,
+) -> ResourceIntentStore {
+    let store = ResourceIntentStore::new(pool);
+    match parent {
+        Some(parent) => store.with_branch_parent(branch_id, parent),
+        None => store,
+    }
+}
+
 async fn provision_agentharborfs_branch_with_obligation(
     owner_id: &str,
+    parent: Option<&str>,
     prepare_args: WorkspacePrepareArgs,
 ) -> Result<WorkspacePrepareOutput> {
     let db = crate::agent::branch::open_branch_intent_db().await?;
-    let store = ResourceIntentStore::new(db.pool());
+    let store = genesis_store(db.pool(), owner_id, parent);
     let provider = crate::agent::branch::branch_ledger_provider();
 
     let out_slot: std::sync::Arc<std::sync::Mutex<Option<WorkspacePrepareOutput>>> =
@@ -2082,9 +2616,10 @@ impl UnenterableBranch {
             ),
             UnenterableBranch::Interposed { path } => format!(
                 "branch '{named}' isolates by process interposition: its working copy is the \
-                 source path {} itself, and only processes the provider binds see the branch. \
-                 `ah branch exec` launches a plain process, so running there would modify the \
-                 source — use `ah agent start` for this branch",
+                 source path {} itself, and only processes bound to the branch see it. Its \
+                 record names no interpose binding (it was created before branches recorded \
+                 one), so `ah branch exec` cannot bind to it and a plain process there would \
+                 modify the source — delete it with `ah branch delete {arg}` and create a new one",
                 path.display()
             ),
         }
@@ -2102,6 +2637,16 @@ struct EnterableBranch {
 impl EnterableBranch {
     /// How to present this branch's working copy to the command.
     fn view(&self) -> Result<BranchView> {
+        if let Some((endpoint, daemon_branch_id)) = self.workspace.interpose_binding() {
+            return Ok(BranchView::Interposed(
+                crate::branch_context::InterposeView {
+                    source_path: PathBuf::from(&self.workspace.source_path),
+                    upper_path: PathBuf::from(&self.workspace.exec_path),
+                    endpoint: PathBuf::from(endpoint),
+                    daemon_branch_id: daemon_branch_id.to_string(),
+                },
+            ));
+        }
         crate::branch_context::plan_recorded_workspace_branch_view(
             Path::new(&self.workspace.exec_path),
             Path::new(&self.workspace.source_path),
@@ -2240,6 +2785,12 @@ fn unenterable_reason(
     // user asked for exactly that.
     let uninsulated_by_design = matches!(workspace.working_copy.as_str(), "in_place" | "in-place")
         || workspace.provider == "none";
+    // A branch whose record names its interpose binding is entered by binding
+    // to it ([`crate::branch_interpose`]); interposition is never inferred
+    // from the paths, and a record without a binding is never entered as one.
+    if workspace.interpose_binding().is_some() {
+        return None;
+    }
     if !uninsulated_by_design && workspace.exec_path == workspace.source_path {
         return Some(UnenterableBranch::Interposed {
             path: PathBuf::from(&workspace.exec_path),
@@ -2329,16 +2880,35 @@ async fn ensure_branch_name_available(name: &str) -> Result<()> {
 }
 
 /// Record the locator for a freshly created branch.
+/// Where a branch came from: the branch it was created inside and the
+/// session that created it (WA3b D1).
+#[derive(Clone, Copy, Default)]
+struct BranchGenesis<'a> {
+    parent_branch_id: Option<&'a str>,
+    created_by_session: Option<&'a str>,
+}
+
 async fn record_branch_workspace(
     branch_id: &str,
     name: Option<&str>,
     source_dir: &Path,
     workspace_root: &Path,
     output: &WorkspacePrepareOutput,
+    genesis: BranchGenesis<'_>,
 ) -> Result<()> {
     let source_path = absolute_utf8_path(source_dir, "--cwd")?;
     let workspace_root = absolute_utf8_path(workspace_root, "workspace root")?;
     let exec_path = absolute_utf8_path(&output.exec_path, "the prepared workspace path")?;
+    // The binding of an interpose branch, which only bound processes see
+    // (`specs/CLI/snapshot.md` § `ah branch exec`): `exec` binds to it by
+    // what is recorded here, not by comparing paths.
+    let interpose = match &output.interpose {
+        Some(binding) => Some((
+            absolute_utf8_path(&binding.endpoint, "the AgentHarborFS daemon endpoint")?,
+            binding.branch_id.clone(),
+        )),
+        None => None,
+    };
     let db = crate::agent::branch::open_branch_intent_db().await?;
     let catalog = BranchWorkspaceStore::new(db.pool());
     catalog
@@ -2352,10 +2922,17 @@ async fn record_branch_workspace(
             working_copy: &output.working_copy,
             cleanup_token: output.cleanup_token.as_deref().filter(|token| !token.is_empty()),
             task_branch: output.task_branch.as_deref(),
+            parent_branch_id: genesis.parent_branch_id,
+            created_by_session: genesis.created_by_session,
+            interpose: interpose
+                .as_ref()
+                .map(|(endpoint, branch)| (endpoint.as_str(), branch.as_str())),
         })
         .await
         .map_err(anyhow::Error::from)
         .with_context(|| format!("Failed to record the working copy of branch {branch_id}"))?;
+    // The ledger obligation, when the provider holds one, already carries
+    // the parent: it was committed with it, before allocation.
     Ok(())
 }
 
@@ -2464,6 +3041,7 @@ async fn prepare_branch_launch(
     let intents = ResourceIntentStore::new(db.pool());
     let branch =
         resolve_enterable_branch(&catalog, &intents, arg, remote_target_configured).await?;
+    refuse_outside_enclosing_subtree(&catalog, &branch.workspace.branch_id, "exec", true).await?;
 
     // A ZFS branch's recorded path can exist as a bare directory while the clone
     // that gives it content is unmounted; running there would be unisolated.
@@ -2697,17 +3275,19 @@ impl RestBranchShowArgs {
             .into_iter()
             .find(|listing| listing.branch_id == branch_id);
 
+        // Its place in the tree of genesis (WA3b D1).
+        let tree = TreeFacts::of(&store, &catalog, workspace.as_ref(), &branch_id).await?;
         match (listing, workspace) {
             (Some(listing), workspace) => {
                 let resources = ledger_branch_resources(&store, &branch_id).await?;
                 if json {
-                    print_json(&branch_with_resources_json(
-                        &listing,
-                        &resources,
-                        workspace.as_ref(),
-                    ))
+                    let mut row =
+                        branch_with_resources_json(&listing, &resources, workspace.as_ref());
+                    tree.add_to_json(&mut row);
+                    print_json(&row)
                 } else {
-                    write_branch_with_resources(&listing, &resources, workspace.as_ref())
+                    write_branch_with_resources(&listing, &resources, workspace.as_ref())?;
+                    tree.write_lines()
                 }
             }
             // A branch whose provider records no ledger obligation still exists,
@@ -2715,10 +3295,13 @@ impl RestBranchShowArgs {
             // heard of the id `ah branch list` just printed.
             (None, Some(workspace)) => {
                 if json {
-                    print_json(&catalog_only_branch_json(&workspace))
+                    let mut row = catalog_only_branch_json(&workspace);
+                    tree.add_to_json(&mut row);
+                    print_json(&row)
                 } else {
                     write_stdout_line(format!("  {} — no owned resources", workspace.branch_id))?;
-                    write_stdout_line(workspace_line(&workspace))
+                    write_stdout_line(workspace_line(&workspace))?;
+                    tree.write_lines()
                 }
             }
             (None, None) => bail!("{}", unknown_local_branch(&branch_id)),
@@ -2781,7 +3364,11 @@ async fn reclaim_local_branch(branch_ref: &str, json: bool) -> Result<()> {
         // name and cannot delete it by name has to go and look the id up.
         let (branch_id, recorded) = {
             let catalog = BranchWorkspaceStore::new(db.pool());
-            resolve_branch_ref(&catalog, branch_ref).await?
+            let resolved = resolve_branch_ref(&catalog, branch_ref).await?;
+            // Inside a branch only its strict descendants may be deleted:
+            // the branch itself and anything above or beside it are refused.
+            refuse_outside_enclosing_subtree(&catalog, &resolved.0, "delete", false).await?;
+            resolved
         };
 
         let in_ledger = store.branch_exists(&branch_id).await.with_context(|| {
@@ -2890,7 +3477,12 @@ async fn reclaim_catalog_only_branch(workspace: &BranchWorkspace, json_output: b
     // An in-place branch owns no separate working copy: there is nothing to tear
     // down, and "no resources" is the honest report.
     let token = workspace.cleanup_token.clone().filter(|token| !token.is_empty());
-    if let Some(token) = &token {
+    if let Some((endpoint, daemon_branch)) = workspace.interpose_binding() {
+        // An interpose branch is deleted through the daemon its record
+        // names, without force (see `cleanup_agentharborfs_ledger_branch`).
+        delete_interpose_branch_at(&workspace.branch_id, Path::new(endpoint), daemon_branch)
+            .await?;
+    } else if let Some(token) = &token {
         (WorkspaceCleanupArgs {
             cleanup_token: token.clone(),
             exec_path: PathBuf::from(&workspace.exec_path),
@@ -3062,6 +3654,39 @@ mod tests {
         ));
         std::fs::write(&path, format!("test={name}\n")).expect("create unique test log");
         path
+    }
+
+    /// WA3b D1: an `ah branch create` whose provider holds a ledger
+    /// obligation commits the genesis parent with it: when allocation
+    /// starts, the obligation row already names the parent
+    /// (`specs/CLI/snapshot.md` § `ah branch create`, "Parent"). Red before:
+    /// the parent was written after allocation, so a crash in between lost it.
+    #[tokio::test]
+    async fn the_parent_is_on_the_obligation_before_allocation() {
+        let db = ah_local_db::Database::open_in_memory().await.expect("db");
+        let store = genesis_store(db.pool(), "branch-child", Some("branch-parent"));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (probe, seen_in) = (store.clone(), seen.clone());
+        crate::agent::branch::provision_branch_intent(
+            &store,
+            "branch-child",
+            crate::agent::branch::branch_ledger_provider(),
+            move |_intent| async move {
+                *seen_in.lock().unwrap() = probe.branch_parent("branch-child").await?;
+                Ok("agentharborfs-branch-child".to_string())
+            },
+        )
+        .await
+        .expect("provision");
+        assert_eq!(
+            seen.lock().unwrap().as_deref(),
+            Some("branch-parent"),
+            "the parent is committed before the allocation runs"
+        );
+        // A root records none.
+        let root = genesis_store(db.pool(), "branch-root", None);
+        root.ensure_branch("branch-root").await.unwrap();
+        assert_eq!(root.branch_parent("branch-root").await.unwrap(), None);
     }
 
     /// A reaped branch (every resource `terminated`) must drop out of the
@@ -4070,6 +4695,9 @@ mod tests {
                 working_copy: "cow-overlay",
                 cleanup_token: None,
                 task_branch: None,
+                parent_branch_id: None,
+                created_by_session: None,
+                interpose: None,
             })
             .await
             .unwrap();
@@ -4152,6 +4780,11 @@ mod tests {
             created_at: "2026-09-30T00:00:00Z".to_string(),
             last_entered_at: None,
             deleted_at: None,
+            parent_branch_id: None,
+            created_by_session: None,
+            binding: None,
+            interpose_endpoint: None,
+            interpose_branch_id: None,
         }
     }
 
@@ -4306,7 +4939,7 @@ mod tests {
         assert!(
             message.contains("process interposition")
                 && message.contains("would modify the source")
-                && message.contains("ah agent start"),
+                && message.contains("names no interpose binding"),
             "the refusal must explain the hazard and the alternative, got {message}; log={}",
             log.display()
         );
@@ -4318,6 +4951,104 @@ mod tests {
             "an in-place branch legitimately has exec_path == source_path; log={}",
             log.display()
         );
+    }
+
+    /// WA3b A6: on Windows, naming the interpose transport is refused with
+    /// the approved message before anything is allocated (the call site
+    /// checks it first); `auto`, the kernel transports and every other
+    /// platform are untouched. The Windows end-to-end cell
+    /// (`wa3b_windows_interpose_branch_create_fails_closed`) runs the CLI on a
+    /// Windows host.
+    #[test]
+    fn wa3b_windows_interpose_create_is_refused_before_allocation() {
+        let refusal =
+            windows_interpose_refusal(Some(FsSnapshotsType::AgentHarborFsInterpose), true)
+                .expect("Windows interpose is refused");
+        assert_eq!(
+            refusal,
+            "AgentHarborFS interpose branches on Windows need a long-lived interpose daemon, \
+             which is not available yet"
+        );
+        for other in [
+            None,
+            Some(FsSnapshotsType::Auto),
+            Some(FsSnapshotsType::AgentHarborFs),
+            Some(FsSnapshotsType::Git),
+        ] {
+            assert_eq!(
+                windows_interpose_refusal(other, true),
+                None,
+                "{other:?} on Windows"
+            );
+        }
+        assert_eq!(
+            windows_interpose_refusal(Some(FsSnapshotsType::AgentHarborFsInterpose), false),
+            None,
+            "interpose elsewhere"
+        );
+    }
+
+    /// WA3b F1: a branch record with an interpose binding and `exec_path` ≠
+    /// `source_path` (the daemon's path-mirrored upper) is launched bound at
+    /// the source path, never as a plain process in `exec_path`. Red before:
+    /// interposition was inferred from `exec_path == source_path`, so this
+    /// record was planned as a plain view of `exec_path`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn f1_branch_exec_recognizes_a_store_backed_interpose_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("ws");
+        let upper = dir.path().join("upper");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&upper).unwrap();
+        let mut record = workspace("branch-i", None);
+        record.provider = "agentharborfs".to_string();
+        record.working_copy = "cow-overlay".to_string();
+        record.source_path = source.to_string_lossy().into_owned();
+        record.exec_path = upper.to_string_lossy().into_owned();
+        record.binding = Some(ah_local_db::branch_workspaces::BINDING_INTERPOSE.to_string());
+        record.interpose_endpoint = Some("/run/agentharborfs.sock".to_string());
+        record.interpose_branch_id = Some("00000000000000a1".to_string());
+        assert!(
+            unenterable_reason(&record, &[]).is_none(),
+            "a bound branch is enterable"
+        );
+        let branch = EnterableBranch {
+            workspace: record.clone(),
+            has_ledger_row: true,
+        };
+        let view = branch.view().unwrap();
+        assert_eq!(
+            view,
+            BranchView::Interposed(crate::branch_context::InterposeView {
+                source_path: source.clone(),
+                upper_path: upper.clone(),
+                endpoint: PathBuf::from("/run/agentharborfs.sock"),
+                daemon_branch_id: "00000000000000a1".to_string(),
+            })
+        );
+        assert_eq!(
+            view.visible_path(),
+            source.as_path(),
+            "it runs at the source path"
+        );
+        assert_eq!(
+            view.working_directory(&upper).unwrap(),
+            source,
+            "the recorded cwd maps to the source path"
+        );
+        // The same record without its binding is never entered as a
+        // directory view of the upper either: it is planned from the paths,
+        // and only a recorded binding makes it interposed.
+        let mut unbound = record;
+        unbound.binding = None;
+        let plain = EnterableBranch {
+            workspace: unbound,
+            has_ledger_row: true,
+        }
+        .view()
+        .unwrap();
+        assert!(!matches!(plain, BranchView::Interposed(_)));
     }
 
     /// A recorded working copy that is not on disk is refused with a hint about
@@ -4440,6 +5171,9 @@ mod tests {
                     working_copy: "worktree",
                     cleanup_token: None,
                     task_branch: None,
+                    parent_branch_id: None,
+                    created_by_session: None,
+                    interpose: None,
                 })
                 .await
                 .expect("record");

@@ -46,6 +46,7 @@ mod always_on;
 mod animation;
 mod audio;
 pub mod autostart;
+pub mod fleet_popup;
 mod mentions;
 mod notifications;
 pub mod shortcuts;
@@ -80,6 +81,16 @@ pub use autostart::{
     render_windows_run_value, status_for_current_platform, uninstall_for_current_platform,
     uninstall_linux, uninstall_macos, uninstall_windows, windows_install_command,
     windows_uninstall_command,
+};
+pub use fleet_popup::{
+    DEFAULT_POPUP_KEEP, FLEET_POPUP_CAPTURE_THEMES, FleetPopupController, MAX_POPUP_KEEP,
+    POPUP_KEEP_SECS_ENV_VAR, apply_popup_view, fleet_popup_capture_file_name, parse_popup_keep,
+    popup_keep_from_env, popup_metrics, popup_width,
+    reads::{PopupInput, fixtures_root, fleet_popup_case, fleet_popup_case_names},
+    view_model::{
+        Indicator, LineWeight, PlotLine, PopupMetrics, PopupRow, PopupTarget, PopupView, Role,
+        RowKind, build_popup_view,
+    },
 };
 pub use tray::{
     RgbaColor, TRAY_ICON_SIZE, TRAY_MENU_NEW_CHAT_ID, TRAY_MENU_NEW_TASK_ID, TRAY_MENU_OPEN_APP_ID,
@@ -244,6 +255,9 @@ pub enum Tier1Mode {
     PreviewNotification { link: String },
     /// Render every tray activity state into one PNG sprite sheet.
     CaptureTrayGallery { output: PathBuf },
+    /// Render every Fleet popup case of the shared fixtures, dark and light,
+    /// to PNG files (STL-M12).
+    CaptureFleetPopup { output_dir: PathBuf },
     /// Install per-user login autostart: for `binary_path` (default: this
     /// executable), or for a packaged AppImage, `appimage`
     /// ([`autostart::appimage_background_spec`]). At most one is set.
@@ -436,6 +450,9 @@ Diagnostic modes (at most one):
       Render the visual review matrix to PNG files in DIR.
   --capture-tray-gallery <PNG>
       Render every tray activity state into one PNG sprite sheet.
+  --capture-fleet-popup <DIR>
+      Render every Fleet popup case of specs/Fleet-Balance/fixtures (under
+      the current directory), dark and light, to PNG files in DIR.
   --preview <SCENARIO>
       Show the launcher with one visual review scenario applied.
   --preview-notification <LINK>
@@ -444,6 +461,9 @@ Diagnostic modes (at most one):
 Other environment:
   AH_BACKGROUND_APP_BIN  The Agent Harbor app executable that the tray's
                          \"Open Agent Harbor\" starts (set by the app).
+  AH_BACKGROUND_POPUP_KEEP_SECS
+                         Seconds a hidden Fleet popup window is kept before it
+                         is destroyed. Default: 300.
 
 -h or --help anywhere on the command line prints this help and exits 0,
 ignoring every other argument.
@@ -700,6 +720,13 @@ impl Tier1Config {
                     .ok_or_else(|| anyhow!("--capture-tray-gallery requires an output PNG path"))?;
                 config.set_mode(Tier1Mode::CaptureTrayGallery {
                     output: PathBuf::from(value),
+                })?;
+            } else if arg == "--capture-fleet-popup" {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--capture-fleet-popup requires an output directory"))?;
+                config.set_mode(Tier1Mode::CaptureFleetPopup {
+                    output_dir: PathBuf::from(value),
                 })?;
             } else if arg == "--preview-notification" {
                 let value = args
@@ -2263,6 +2290,7 @@ pub fn run(config: Tier1Config) -> anyhow::Result<()> {
         Tier1Mode::Preview { scenario } => preview_scenario(&scenario),
         Tier1Mode::PreviewNotification { link } => preview_notification(link),
         Tier1Mode::CaptureTrayGallery { output } => capture_tray_gallery(&output),
+        Tier1Mode::CaptureFleetPopup { output_dir } => fleet_popup::capture_fleet_popup(output_dir),
         Tier1Mode::Install {
             binary_path,
             appimage,
@@ -2328,10 +2356,7 @@ fn tier1_announced_feedback_path() -> PathBuf {
 /// Where the resident launcher records that an instance is running: next
 /// to the daemon's PID file, or `AH_BACKGROUND_INSTANCE_LOCK`.
 fn tier1_instance_lock_path() -> PathBuf {
-    env::var_os("AH_BACKGROUND_INSTANCE_LOCK")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| tier1_daemon_pid_file_path().with_file_name("ah-background.lock"))
+    ah_server::paths::background_instance_lock_path()
 }
 
 /// Take the resident launcher's instance lock, or `None` when another
@@ -2401,6 +2426,7 @@ fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
     );
 
     let _hotkeys = RegisteredLauncherShortcuts::new(
+        shortcuts::read_quick_launch(),
         config.coding_hotkey()?,
         config.chat_hotkey()?,
         config.hold_to_talk_hotkey()?,
@@ -2413,6 +2439,27 @@ fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
         },
         &tray_update_tx,
     );
+
+    // `ah server show-launcher` (the GNOME keybinding fallback, and the way in
+    // when quick-launch shortcuts are off). Not fatal: without it the tray and
+    // the shortcuts still open the launcher.
+    let _launcher_control = match ah_core::resident::launcher_control::LauncherControlServer::start(
+        &ah_server::paths::background_launcher_socket_path(),
+        launcher_show_handler(
+            controller.weak(),
+            controller.visible_state(),
+            controller.animation_state(),
+        ),
+    ) {
+        Ok(server) => Some(server),
+        Err(err) => {
+            write_diagnostic(format_args!(
+                "ah-background could not open its launcher control endpoint: {err}; \
+                 `ah server show-launcher` will not reach this process"
+            ));
+            None
+        }
+    };
 
     let (tray_action_tx, tray_action_rx) = mpsc::channel();
     let _tray_action_thread = spawn_tray_action_dispatcher(
@@ -4104,6 +4151,19 @@ fn run_ttfp_driver(driver: TtfpDriver) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What a `show-launcher` request does: queue the show on Slint's event loop
+/// and wait for it, so the answer says whether the window was shown.
+fn launcher_show_handler(
+    launcher: slint::Weak<LauncherWindow>,
+    visible: Arc<AtomicBool>,
+    animation: Arc<Mutex<LauncherAnimationController>>,
+) -> Arc<ah_core::resident::launcher_control::ShowHandler> {
+    Arc::new(move || {
+        invoke_show_for_measurement(&launcher, &visible, &animation, Duration::from_secs(5))
+            .map_err(|err| format!("{err:#}"))
+    })
+}
+
 fn invoke_show_for_measurement(
     launcher: &slint::Weak<LauncherWindow>,
     visible: &Arc<AtomicBool>,
@@ -4180,6 +4240,9 @@ fn write_diagnostic(args: std::fmt::Arguments<'_>) {
 
 #[allow(dead_code)]
 enum RegisteredLauncherShortcuts {
+    /// `background.quick-launch-shortcuts` is off: nothing is registered. The
+    /// launcher stays reachable from the tray and `ah server show-launcher`.
+    Off,
     Global(RegisteredLauncherHotKeys),
     #[cfg(target_os = "linux")]
     Portal(LinuxPortalLauncherHotKeys),
@@ -4196,12 +4259,31 @@ struct LauncherShortcutContext {
 
 impl RegisteredLauncherShortcuts {
     fn new(
+        quick_launch: bool,
         coding_hotkey: HotKey,
         chat_hotkey: HotKey,
         hold_to_talk_hotkey: HotKey,
         context: LauncherShortcutContext,
         tray_updates: &mpsc::Sender<tray::TrayUpdate>,
     ) -> Self {
+        // Off registers nothing: no OS hotkey manager, no Wayland portal
+        // session (specs/Slint-Tier1-Launcher-PRD.md, "Quick-launch mode").
+        let requested = shortcuts::requested_shortcuts(
+            quick_launch,
+            vec![
+                (ShortcutKind::Coding, coding_hotkey),
+                (ShortcutKind::WebChat, chat_hotkey),
+                (ShortcutKind::HoldToTalk, hold_to_talk_hotkey),
+            ],
+        );
+        if requested.is_empty() {
+            write_diagnostic(format_args!(
+                "ah-background: {} is off; no global shortcuts are registered \
+                 (the tray and `ah server show-launcher` still open the launcher)",
+                shortcuts::QUICK_LAUNCH_SHORTCUTS_KEY
+            ));
+            return Self::Off;
+        }
         #[cfg(target_os = "linux")]
         if env::var_os("WAYLAND_DISPLAY").is_some() {
             match LinuxPortalLauncherHotKeys::new(

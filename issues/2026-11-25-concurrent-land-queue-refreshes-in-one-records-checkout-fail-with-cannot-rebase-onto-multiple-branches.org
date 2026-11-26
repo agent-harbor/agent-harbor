@@ -1,0 +1,89 @@
+#+TITLE: Concurrent land-queue refreshes in one records checkout fail with "Cannot rebase onto multiple branches"
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-11-25
+  :resolved: 2026-11-25
+  :observed_in: home-pc, workspace /home/zahary/ah/bg-packaging, shared .repro/records checkout
+  :area: scripts/land_queue.py (Store.refresh and the write loop)
+  :END:
+
+* Observed
+
+  - On 2026-11-25 =just land-status= failed in this workspace with
+    =fatal: Cannot rebase onto multiple branches= from the
+    =git pull --rebase= the script runs in =.repro/records=. A rerun a few
+    minutes later succeeded.
+  - The checkout's configuration is correct: one remote and one merge ref
+    (=branch.latest.merge = refs/heads/latest=).
+  - Several sessions of this workspace use the same =.repro/records= checkout
+    at once. They register, check status and close entries through
+    =land_queue.py=, while =repro='s own hooks fetch in the same checkout.
+
+* Reproduction
+
+  - In a scratch clone of the record store, three concurrent
+    =git pull -q --rebase --autostash origin latest= loops ran for 15 rounds.
+    They failed 35 times with =fatal: Cannot rebase onto multiple branches=.
+    A single pull never fails.
+  - Cause: =git pull= writes =FETCH_HEAD= and then rebases onto what it lists.
+    When two fetches overlap in one checkout, =FETCH_HEAD= can hold two
+    =latest= entries, and the rebase refuses.
+
+* Where
+
+  - =scripts/land_queue.py=, =Store.refresh= (line 328):
+    =git(self.path, "pull", "-q", "--rebase", "--autostash", self.remote, self.branch())=
+  - =scripts/land_queue.py=, the write-and-push loop (line 380): the same
+    =pull= before each retry.
+
+* Expected
+
+  Any number of =land_queue.py= invocations from sessions of one workspace
+  can share the records checkout. A refresh either succeeds or fails only for
+  a reason about the store itself, never because another session refreshed at
+  the same moment. The landing-queue pilot (policy §8) has every session of a
+  workspace register, query and close through this one checkout.
+
+* Proposed
+
+  - Fetch into the remote-tracking ref and rebase onto it, so the rebase never
+    reads =FETCH_HEAD=:
+    =git fetch -q origin latest= then =git rebase -q --autostash origin/latest=.
+  - Or serialise refreshes and writes with an advisory lock in the checkout,
+    for example =flock= on =.git/land-queue.lock=. A lock also prevents two
+    sessions committing to the checkout at the same moment.
+  - Test: run concurrent =Store.refresh= calls against a local bare store and
+    assert that none fails.
+
+* Notes
+
+  - This is unrelated to lock-record publication, which was investigated at
+    the same time.
+  - The landing queue's owner should fix it in that plan. It is recorded here
+    from BPP, which hit it.
+
+* Resolution (2026-11-25, landing-queue owner)
+
+  Fixed in =scripts/land_queue.py= by =b60fe198c4= (branch =land-queue=),
+  taking both proposals:
+
+  - =Store.refresh= and =Store.write= sync by fetching into the
+    remote-tracking ref with an explicit refspec and rebasing onto that ref.
+    They no longer run =git pull=, so =FETCH_HEAD= is never read.
+  - Each refresh and each write holds an =flock= on a file in the checkout's
+    git directory (=land-queue-store.lock=), released when its holder dies,
+    so writers in one checkout no longer rebase or =reset --hard= the work
+    tree under each other. Windows takes no lock: only the clippy gate reads
+    the store there.
+
+  The regression test
+  =test_writers_sharing_one_store_checkout_do_not_break_each_others_refresh=
+  runs six processes against one shared checkout while the remote moves.
+  Against the old code it fails with "Cannot rebase onto multiple branches"
+  in three runs out of three; with the fix it passes three out of three.
+  The policy states the rule in metacraft-dev-guidelines
+  =policies/agents-landing-queue.md= §1 (=48888d7=). The fix reaches a
+  workspace's own =land-status= and =register= once its checkout has
+  =agents= with it; the queue on the gate host takes it at its next restart.

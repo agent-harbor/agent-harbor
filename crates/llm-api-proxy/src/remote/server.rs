@@ -193,6 +193,36 @@ pub const AUTH_REALM: &str = "agent-harbor-llm-proxy";
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a client may take to send its request head and body.
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a connection kept alive after a capture-records read waits for
+/// the device's next request before it is closed. A device relay reads
+/// every 15 s (`traffic_report::REPORT_INTERVAL`), so its one connection
+/// stays open while the agent runs; one idle for longer is closed without an
+/// answer, and the relay dials again on its next read
+/// (`specs/LLM-Traffic-Sources.md` § "Proxy capture records").
+const CAPTURE_READ_KEEP_ALIVE: Duration = Duration::from_secs(60);
+/// The most connections the server keeps alive after capture-records reads
+/// at once, over every device. A relay holds one per session, so a fleet of
+/// a few hundred sessions stays well under it; past it, a read is answered
+/// `connection: close` as before keep-alive existed, so the bound costs a
+/// handshake per read, never a refused read. With the 60 s idle bound it
+/// caps the tasks and descriptors that idle or stuck clients can hold.
+const MAX_KEPT_CAPTURE_CONNECTIONS: usize = 1024;
+
+/// The slots for connections kept alive after a capture-records read
+/// ([`MAX_KEPT_CAPTURE_CONNECTIONS`]). A connection takes one with its first
+/// keep-alive answer and holds it until it closes.
+struct KeptConnections(Arc<tokio::sync::Semaphore>);
+
+impl KeptConnections {
+    fn new(capacity: usize) -> Self {
+        Self(Arc::new(tokio::sync::Semaphore::new(capacity)))
+    }
+
+    /// A slot, or `None` when every slot is held.
+    fn try_keep(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.0).try_acquire_owned().ok()
+    }
+}
 
 /// An upstream override for one intercepted host (`--route HOST=URL`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -518,9 +548,10 @@ impl Generation {
     }
 }
 
-/// The file in the state directory that holds the account cache ledger the
-/// cold-cache loss counters derive from (LOSS-AREQ3, LOSS-INV2).
-const COLD_CACHE_LEDGER_FILE: &str = "cold-cache-ledger.jsonl";
+// The file in the state directory that holds the account cache ledger the
+// cold-cache loss counters derive from (LOSS-AREQ3, LOSS-INV2); the offline
+// report reads the same name (`llm-api-proxy cold-cache-ledger report`).
+use crate::cold_cache_loss::COLD_CACHE_LEDGER_FILE;
 
 /// Open the cold-cache feed on the state directory's ledger, rebuilding its
 /// counters from what an earlier process wrote.
@@ -570,6 +601,8 @@ struct Shared {
     /// The device tokens of the connections open now (see
     /// [`LiveTokens`]).
     live_tokens: Arc<LiveTokens>,
+    /// The slots of the connections kept alive after capture-records reads.
+    kept_connections: KeptConnections,
     /// Who may read the admin surface.
     admin: Arc<AdminAuth>,
     /// The unspent-limits-loss counters of the metrics exposition
@@ -860,6 +893,7 @@ impl RemoteProxyServer {
                 second_ca,
                 settings,
                 live_tokens: Arc::new(LiveTokens::new(config.verifier.clone())),
+                kept_connections: KeptConnections::new(MAX_KEPT_CAPTURE_CONNECTIONS),
                 verifier: config.verifier,
                 capture_sessions,
                 accounts,
@@ -1126,116 +1160,176 @@ async fn handle_connection(
     .map_err(|_| anyhow!("listener TLS handshake timed out"))?
     .context("listener TLS handshake")?;
 
-    // The head and the body share one deadline. Only the head is read before
-    // the token is checked, so an unauthenticated client cannot make the
-    // proxy buffer a request body.
-    let read_deadline = tokio::time::Instant::now() + REQUEST_READ_TIMEOUT;
-    let read = tokio::time::timeout_at(read_deadline, read_http11_head(&mut tls)).await;
-    let head = request_read_step(&mut tls, read).await?;
-
-    // The admin surface: decided by the admin authentication alone, never
-    // by the device verifier (module documentation, "The admin surface").
-    if let Some(route) = AdminRoute::of_well_known_target(&head.target) {
-        return serve_admin_route(&shared, &generation, &mut tls, &head, route, peer).await;
-    }
-
-    // Public, token-free: the CA certificate and its metadata. Never the key.
-    if head.method.eq_ignore_ascii_case("GET") {
-        if head.target == WELL_KNOWN_CA_PEM {
-            let body = generation.ca.cert_pem().as_bytes();
-            return respond(
-                &mut tls,
-                200,
-                "OK",
-                &[("content-type", "application/x-pem-file")],
-                body,
-            )
-            .await;
-        }
-        if head.target == WELL_KNOWN_CA_JSON {
-            return respond(
-                &mut tls,
-                200,
-                "OK",
-                &[("content-type", "application/json")],
-                &generation.ca_json,
-            )
-            .await;
-        }
-    }
-
-    // An admin token never launches or carries a session, even when an
-    // operator listed the same value as a device token; it is refused before
-    // the device verifier (or the server's introspection) ever sees it.
-    if shared.admin.headers_carry_admin_token(
-        head.headers.iter().map(|(name, value)| (name.as_str(), value.as_str())),
-    ) {
-        tracing::warn!(%peer, "refused an admin token presented to a device endpoint");
-        return respond_admin_refusal(&mut tls, &AdminRefusal::admin_token_on_session_endpoint())
-            .await;
-    }
-
-    // Everything else is authenticated before its body is read and before
-    // any route lookup or dial.
-    let device = match authenticate(shared.verifier.as_ref(), &head.headers).await {
-        Ok(device) => device,
-        Err(failure) => {
-            if matches!(failure, AuthFailure::Unavailable) {
-                // The verifier could not decide: not the client's fault, and
-                // the verifier's own failure is already logged at WARN.
-                tracing::info!(%peer, reason = failure.code(), "refused a request while the verifier is unavailable");
+    // One request per connection, except that a capture-records read which
+    // asks for it is answered keep-alive and the connection then carries the
+    // device's next request (`CAPTURE_READ_KEEP_ALIVE`). Each request on it
+    // goes through every check below again, its token included, so a
+    // connection kept alive grants nothing a new one would not. Every other
+    // answer closes the connection, as it always did.
+    let mut kept_alive = false;
+    // This connection's keep-alive slot, held from its first keep-alive
+    // answer until it closes.
+    let mut kept_slot = None;
+    loop {
+        // The head and the body share one deadline. Only the head is read before
+        // the token is checked, so an unauthenticated client cannot make the
+        // proxy buffer a request body. On a connection kept alive the deadline
+        // also bounds the wait for the next request, and running out of it, or
+        // the device closing, ends the connection without an answer.
+        let read_deadline = tokio::time::Instant::now()
+            + if kept_alive {
+                CAPTURE_READ_KEEP_ALIVE
             } else {
-                // specs/Fleet-Observability.md § 3.5: the token did not resolve
-                // to a device, so the refusal names a prefix of its digest.
-                let token_sha256 = proxy_credentials(&head.headers)
-                    .ok()
-                    .map(|credentials| credentials.token.sha256_hex());
-                crate::log_events::log_request_refused(
-                    &peer,
-                    failure.code(),
-                    token_sha256.as_deref().map_or(
-                        crate::log_events::RefusedClient::NoCredential,
-                        crate::log_events::RefusedClient::CredentialSha256,
-                    ),
-                );
+                REQUEST_READ_TIMEOUT
+            };
+        let read = tokio::time::timeout_at(read_deadline, read_http11_head(&mut tls)).await;
+        let head = if kept_alive {
+            match read {
+                Ok(Ok(head)) => head,
+                _ => return Ok(()),
             }
-            if let AuthFailure::Rejected(rejection) = &failure {
-                // The token is revoked, expired or unknown now: whatever was
-                // issued under it stops (module documentation, "Revocation").
-                if let Ok(credentials) = proxy_credentials(&head.headers) {
-                    close_sessions_of_token(
-                        &shared,
-                        &credentials.token.sha256_hex(),
-                        rejection_reason(*rejection),
+        } else {
+            request_read_step(&mut tls, read).await?
+        };
+
+        // The admin surface: decided by the admin authentication alone, never
+        // by the device verifier (module documentation, "The admin surface").
+        if let Some(route) = AdminRoute::of_well_known_target(&head.target) {
+            return serve_admin_route(&shared, &generation, &mut tls, &head, route, peer).await;
+        }
+
+        // Public, token-free: the CA certificate and its metadata. Never the key.
+        if head.method.eq_ignore_ascii_case("GET") {
+            if head.target == WELL_KNOWN_CA_PEM {
+                let body = generation.ca.cert_pem().as_bytes();
+                return respond(
+                    &mut tls,
+                    200,
+                    "OK",
+                    &[("content-type", "application/x-pem-file")],
+                    body,
+                )
+                .await;
+            }
+            if head.target == WELL_KNOWN_CA_JSON {
+                return respond(
+                    &mut tls,
+                    200,
+                    "OK",
+                    &[("content-type", "application/json")],
+                    &generation.ca_json,
+                )
+                .await;
+            }
+        }
+
+        // An admin token never launches or carries a session, even when an
+        // operator listed the same value as a device token; it is refused before
+        // the device verifier (or the server's introspection) ever sees it.
+        if shared.admin.headers_carry_admin_token(
+            head.headers.iter().map(|(name, value)| (name.as_str(), value.as_str())),
+        ) {
+            tracing::warn!(%peer, "refused an admin token presented to a device endpoint");
+            return respond_admin_refusal(
+                &mut tls,
+                &AdminRefusal::admin_token_on_session_endpoint(),
+            )
+            .await;
+        }
+
+        // Everything else is authenticated before its body is read and before
+        // any route lookup or dial.
+        let device = match authenticate(shared.verifier.as_ref(), &head.headers).await {
+            Ok(device) => device,
+            Err(failure) => {
+                if matches!(failure, AuthFailure::Unavailable) {
+                    // The verifier could not decide: not the client's fault, and
+                    // the verifier's own failure is already logged at WARN.
+                    tracing::info!(%peer, reason = failure.code(), "refused a request while the verifier is unavailable");
+                } else {
+                    // specs/Fleet-Observability.md § 3.5: the token did not resolve
+                    // to a device, so the refusal names a prefix of its digest.
+                    let token_sha256 = proxy_credentials(&head.headers)
+                        .ok()
+                        .map(|credentials| credentials.token.sha256_hex());
+                    crate::log_events::log_request_refused(
+                        &peer,
+                        failure.code(),
+                        token_sha256.as_deref().map_or(
+                            crate::log_events::RefusedClient::NoCredential,
+                            crate::log_events::RefusedClient::CredentialSha256,
+                        ),
                     );
                 }
+                if let AuthFailure::Rejected(rejection) = &failure {
+                    // The token is revoked, expired or unknown now: whatever was
+                    // issued under it stops (module documentation, "Revocation").
+                    if let Ok(credentials) = proxy_credentials(&head.headers) {
+                        close_sessions_of_token(
+                            &shared,
+                            &credentials.token.sha256_hex(),
+                            rejection_reason(*rejection),
+                        );
+                    }
+                }
+                return respond_auth_failure(&mut tls, &failure).await;
             }
-            return respond_auth_failure(&mut tls, &failure).await;
-        }
-    };
-    // Held for the connection's lifetime, so the revalidation task can ask
-    // about this token again while its tunnel is open.
-    let _live = proxy_credentials(&head.headers)
-        .ok()
-        .map(|credentials| shared.live_tokens.register(credentials.token));
-    // Counted as in flight until the request (an open tunnel: the tunnel)
-    // ends.
-    let _in_flight = shared.accounts.traffic.in_flight();
-    tracing::debug!(%peer, device_id = %device.identity.device_id, method = %head.method, "authenticated request");
+        };
+        // Held for the connection's lifetime, so the revalidation task can ask
+        // about this token again while its tunnel is open.
+        let _live = proxy_credentials(&head.headers)
+            .ok()
+            .map(|credentials| shared.live_tokens.register(credentials.token));
+        // Counted as in flight until the request (an open tunnel: the tunnel)
+        // ends.
+        let _in_flight = shared.accounts.traffic.in_flight();
+        tracing::debug!(%peer, device_id = %device.identity.device_id, method = %head.method, "authenticated request");
 
-    let read = tokio::time::timeout_at(read_deadline, read_http11_body(&mut tls, head)).await;
-    let request = request_read_step(&mut tls, read).await?;
-    if request.target == WELL_KNOWN_CAPTURE_SESSIONS {
-        serve_capture_session_request(&shared, &generation, tls, &request, &device).await
-    } else if let Some((id, after)) = capture_requests_route(&request.target) {
-        serve_capture_requests(&shared, tls, &request, &device, id, after).await
-    } else if request.target == super::shim_link::CREDENTIAL_SHIM_PATH {
-        serve_credential_shim(&shared, tls, &request, &device).await
-    } else if request.method.eq_ignore_ascii_case("CONNECT") {
-        serve_connect(&shared, &generation, tls, &request, &device).await
-    } else {
-        serve_base_url(&shared, &generation, tls, request, &device).await
+        let read = tokio::time::timeout_at(read_deadline, read_http11_body(&mut tls, head)).await;
+        let request = request_read_step(&mut tls, read).await?;
+        return if request.target == WELL_KNOWN_CAPTURE_SESSIONS {
+            serve_capture_session_request(&shared, &generation, tls, &request, &device).await
+        } else if let Some((id, after)) = capture_requests_route(&request.target) {
+            // Kept only when asked, and only while a slot is free; otherwise
+            // answered and closed, as every read was before keep-alive.
+            let keep_alive = asks_keep_alive(&request.headers)
+                && (kept_slot.is_some()
+                    || {
+                        kept_slot = shared.kept_connections.try_keep();
+                        if kept_slot.is_none() {
+                            tracing::debug!(%peer, "every keep-alive slot is held; closing after this read");
+                        }
+                        kept_slot.is_some()
+                    });
+            if serve_capture_requests(&shared, &mut tls, &request, &device, id, after, keep_alive)
+                .await?
+            {
+                kept_alive = true;
+                continue;
+            }
+            Ok(())
+        } else if request.target == super::shim_link::CREDENTIAL_SHIM_PATH {
+            serve_credential_shim(&shared, tls, &request, &device).await
+        } else if request.method.eq_ignore_ascii_case("CONNECT") {
+            serve_connect(&shared, &generation, tls, &request, &device).await
+        } else {
+            serve_base_url(&shared, &generation, tls, request, &device).await
+        };
     }
+}
+
+/// Whether a request asks for its connection to be kept alive: a
+/// `Connection` header naming `keep-alive`
+/// (<https://www.rfc-editor.org/rfc/rfc9112#section-9.3>). HTTP/1.1 keeps a
+/// connection by default, but this server has always closed after one
+/// answer and a client may read a body to the end of the connection, so it
+/// keeps one only when asked.
+fn asks_keep_alive(headers: &[(String, String)]) -> bool {
+    headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("connection"))
+        .flat_map(|(_, value)| value.split(','))
+        .any(|option| option.trim().eq_ignore_ascii_case("keep-alive"))
 }
 
 /// Serve one plain-HTTP connection of the admin socket: its admin routes in
@@ -1803,6 +1897,9 @@ fn capture_requests_route(target: &str) -> Option<(&str, u64)> {
 /// issued under only ([`CaptureSessions::read_requests`]). The device
 /// delivers them into the session's events, which is how a hub that cannot
 /// read this host's files shows them.
+///
+/// With `keep_alive`, a page is answered `connection: keep-alive` and the
+/// connection stays open; returns whether it did. A refusal always closes.
 async fn serve_capture_requests<S>(
     shared: &Shared,
     mut stream: S,
@@ -1810,19 +1907,21 @@ async fn serve_capture_requests<S>(
     device: &AuthenticatedDevice,
     id: &str,
     after: u64,
-) -> anyhow::Result<()>
+    keep_alive: bool,
+) -> anyhow::Result<bool>
 where
     S: tokio::io::AsyncRead + AsyncWrite + Unpin,
 {
     if !request.method.eq_ignore_ascii_case("GET") {
-        return respond(
+        respond(
             &mut stream,
             405,
             "Method Not Allowed",
             &[("allow", "GET")],
             b"capture-session request records are read with GET",
         )
-        .await;
+        .await?;
+        return Ok(false);
     }
     // The log is read from disk: off the async workers, so a long log does
     // not stall the connections sharing them.
@@ -1850,10 +1949,15 @@ where
                 code = error.code(),
                 "refused a capture-session records read"
             );
-            return Refusal::capture_session(&error).send(&mut stream).await;
+            Refusal::capture_session(&error).send(&mut stream).await?;
+            return Ok(false);
         }
     };
     let body = serde_json::to_vec(&page).context("serialise capture-session records")?;
+    if keep_alive {
+        respond_keep_alive(&mut stream, "application/json", &body).await?;
+        return Ok(true);
+    }
     respond(
         &mut stream,
         200,
@@ -1861,7 +1965,8 @@ where
         &[("content-type", "application/json")],
         &body,
     )
-    .await
+    .await?;
+    Ok(false)
 }
 
 /// How often an attached shim link checks that its capture session is still
@@ -2346,9 +2451,65 @@ where
     Ok(())
 }
 
+/// Write a `200` answer that keeps the connection open for the next
+/// request: [`respond`] without `connection: close` and without shutting
+/// the stream down.
+async fn respond_keep_alive<W>(
+    writer: &mut W,
+    content_type: &str,
+    body: &[u8],
+) -> anyhow::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let head = format!(
+        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: keep-alive\r\n\
+         content-type: {content_type}\r\n\r\n",
+        body.len()
+    );
+    writer.write_all(head.as_bytes()).await?;
+    writer.write_all(body).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// AD-AREQ9 (R7): keep-alive slots run out at their capacity, so the
+    /// next read is answered and closed, and a connection that closes frees
+    /// its slot for the next one.
+    #[test]
+    fn kept_connections_are_bounded_and_freed_on_close() {
+        let kept = KeptConnections::new(2);
+        let first = kept.try_keep().expect("a first slot");
+        let second = kept.try_keep().expect("a second slot");
+        assert!(kept.try_keep().is_none(), "past the cap the read is closed");
+        drop(first);
+        let third = kept.try_keep();
+        assert!(third.is_some(), "a closed connection frees its slot");
+        drop((second, third));
+        assert!(kept.try_keep().is_some());
+    }
+
+    /// AD-AREQ9 (R7): a connection is kept only when the request names
+    /// `keep-alive` in a `Connection` header; HTTP/1.1's default, and
+    /// `close`, end it after the answer, as this server always did.
+    #[test]
+    fn a_connection_is_kept_only_when_asked() {
+        let headers = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect()
+        };
+        assert!(asks_keep_alive(&headers(&[("Connection", "keep-alive")])));
+        assert!(asks_keep_alive(&headers(&[(
+            "connection",
+            "Upgrade, Keep-Alive"
+        )])));
+        assert!(!asks_keep_alive(&headers(&[])));
+        assert!(!asks_keep_alive(&headers(&[("Connection", "close")])));
+        assert!(!asks_keep_alive(&headers(&[("Keep-Alive", "timeout=5")])));
+    }
 
     /// Decision Q117: revalidation closes a token's sessions only on the
     /// server's answer of revoked, expired or unknown, never because the

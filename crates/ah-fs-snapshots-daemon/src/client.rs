@@ -614,6 +614,32 @@ impl DaemonClient {
         self.zfs_delete_response(response)
     }
 
+    /// Make the exact workspace clone `clone` deletable without touching a
+    /// branch that depends on it, promoting the dependent clone of its
+    /// newest depended-on snapshot (`Request::PrepareZfsCloneTeardownExact`).
+    /// Returns what the teardown must delete besides the token's closure.
+    pub fn prepare_zfs_clone_teardown_exact(
+        &self,
+        clone: &str,
+        policy: crate::types::ZfsExactResourcePolicy,
+    ) -> Result<crate::types::ZfsCloneTeardownPlan, DaemonError> {
+        let response = self.send_request(Request::prepare_zfs_clone_teardown_exact(
+            clone.to_string(),
+            policy,
+        ))?;
+        match response {
+            Response::SuccessWithList(data) => serde_json::from_slice(&data).map_err(|e| {
+                DaemonError::CommunicationError(format!("Failed to parse the teardown plan: {e}"))
+            }),
+            Response::Error(msg) => Err(DaemonError::DaemonError(
+                String::from_utf8_lossy(&msg).to_string(),
+            )),
+            _ => Err(DaemonError::ProtocolError(
+                "Unexpected response to prepare_zfs_clone_teardown_exact".to_string(),
+            )),
+        }
+    }
+
     /// Require an exact production target to be authoritatively absent. The
     /// daemon performs this probe under the same mutation fence as renewal and
     /// deletion; a present target or a control-plane error is an error.
@@ -1030,6 +1056,39 @@ impl DaemonClient {
             )),
             _ => Err(DaemonError::ProtocolError(
                 "Unexpected response to AgentHarborFS interpose unmount".to_string(),
+            )),
+        }
+    }
+
+    /// Unmount only the interpose session whose socket is `socket`.
+    pub fn unmount_agentharborfs_interpose_at(
+        &self,
+        socket: &std::path::Path,
+    ) -> Result<(), DaemonError> {
+        match self.send_request(Request::unmount_agentharborfs_interpose_at(socket))? {
+            Response::Success(_) => Ok(()),
+            Response::Error(msg) => Err(DaemonError::DaemonError(
+                String::from_utf8_lossy(&msg).to_string(),
+            )),
+            _ => Err(DaemonError::ProtocolError(
+                "Unexpected response to AgentHarborFS interpose unmount".to_string(),
+            )),
+        }
+    }
+
+    /// The status of the interpose session whose socket is `socket`
+    /// (`Unmounted` when none runs there).
+    pub fn status_agentharborfs_interpose_at(
+        &self,
+        socket: &std::path::Path,
+    ) -> Result<AgentHarborFsInterposeStatusData, DaemonError> {
+        match self.send_request(Request::status_agentharborfs_interpose_at(socket))? {
+            Response::AgentHarborFsInterposeStatus(status) => Ok(status),
+            Response::Error(msg) => Err(DaemonError::DaemonError(
+                String::from_utf8_lossy(&msg).to_string(),
+            )),
+            _ => Err(DaemonError::ProtocolError(
+                "Unexpected response to AgentHarborFS interpose status".to_string(),
             )),
         }
     }

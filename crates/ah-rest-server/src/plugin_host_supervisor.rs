@@ -26,7 +26,7 @@
 //!     tenant's `hello` declared and answered with one `sessions/result` line
 //!     on the child's stdin, from the server's session store for that tenant
 //!     only ([`crate::plugin_sessions`]); and a `service/invoke` line whose
-//!     provider is a core provider (protocol 1.5, `core:github`) is decided
+//!     provider is a core provider (protocol 1.6, `core:github`) is decided
 //!     against the `consumes` the tenant's `hello` declared, answered by the
 //!     server's own provider with the server's own credential, and its
 //!     `service/result` written back the same way
@@ -329,7 +329,7 @@ fn build_command(config: &PluginHostConfig) -> Command {
     // Nor a GitHub token the operator's shell holds: the server rule passes
     // these generic names on to agents, but a plugin reaches GitHub only
     // through the core's provider, which holds the server's own token
-    // (protocol 1.5, `crate::plugin_core_services`).
+    // (protocol 1.6, `crate::plugin_core_services`).
     for name in PLUGIN_HOST_REMOVED_ENV_VARS {
         cmd.env_remove(name);
     }
@@ -780,7 +780,7 @@ where
 /// `sessions/result` line is sent on `replies`, which the supervisor writes to
 /// the child's stdin. The read runs in its own task, so a slow store never
 /// holds back the frames behind it. Without `replies` a query is not answered.
-/// A `service/invoke` line to a core provider (protocol 1.5) is decided against
+/// A `service/invoke` line to a core provider (protocol 1.6) is decided against
 /// the `consumes` of this generation's `hello` lines ([`CoreServiceGrants`]) and
 /// answered the same way, from its own task.
 async fn pump_stdout_with_replies<R>(
@@ -803,7 +803,7 @@ async fn pump_stdout_with_replies<R>(
     let mut activity: HashMap<String, Vec<(String, ActivityItem)>> = HashMap::new();
     // The plugins each tenant's `hello` granted `sessions.read` (protocol 1.3).
     let mut sessions_grants = SessionsGrants::default();
-    // The consumers each tenant's `hello` declared (protocol 1.5 core providers).
+    // The consumers each tenant's `hello` declared (protocol 1.6 core providers).
     let mut core_grants = CoreServiceGrants::default();
     let core_calls = std::sync::Arc::new(tokio::sync::Semaphore::new(
         crate::plugin_core_services::MAX_CONCURRENT_CORE_CALLS,
@@ -908,7 +908,7 @@ async fn pump_stdout_with_replies<R>(
                     }
                 }
             }
-            // Protocol 1.5: a consumer calls a core provider (`core:github`).
+            // Protocol 1.6: a consumer calls a core provider (`core:github`).
             ah_plugin_protocol::services::SERVICE_INVOKE_METHOD => {
                 let Some(replies) = replies.as_ref() else {
                     continue;

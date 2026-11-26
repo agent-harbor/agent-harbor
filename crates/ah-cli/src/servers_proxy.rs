@@ -153,13 +153,20 @@ pub enum ServiceTokenCommand {
         /// What the proxy may do beyond introspection and registration.
         /// Repeatable. `account-limits:write`: report the limit windows of the
         /// responses it serves (`POST /api/v1/account-limits/observations:batch`).
+        /// `account-limits:read`: read each account's limit history
+        /// (`GET /api/v1/account-limits/{account_id}/history` only), for the
+        /// proxy's unspent-limits-loss counters.
         /// `llm-usage:write`: post the usage record of every request it serves,
         /// which the server forwards on the session's event stream
         /// (`POST /api/v1/llm-proxy/usage`).
         #[arg(
             long = "scope",
             value_name = "SCOPE",
-            value_parser = [ah_local_db::ACCOUNT_LIMITS_WRITE_SCOPE, ah_local_db::LLM_USAGE_WRITE_SCOPE],
+            value_parser = [
+                ah_local_db::ACCOUNT_LIMITS_WRITE_SCOPE,
+                ah_local_db::ACCOUNT_LIMITS_READ_SCOPE,
+                ah_local_db::LLM_USAGE_WRITE_SCOPE,
+            ],
             action = clap::ArgAction::Append
         )]
         scopes: Vec<String>,
@@ -602,7 +609,9 @@ impl ServersProxyArgs {
                             name,
                             expires_in_seconds,
                             // `account-limits:write` lets the remote proxy
-                            // report limit windows (Account Limits AL17).
+                            // report limit windows (Account Limits AL17);
+                            // `account-limits:read` lets it read their
+                            // history (Loss Metrics LSM2b).
                             scopes,
                         },
                     )
@@ -642,6 +651,45 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&path).expect("read"),
             "ahps_value\n"
+        );
+    }
+
+    /// LSM2b: `service-token mint --scope account-limits:read` parses and
+    /// carries the scope; a scope the server does not know is refused by the
+    /// parser, before any request.
+    #[test]
+    fn the_mint_offers_the_read_scope() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Mint {
+            #[command(subcommand)]
+            command: ServiceTokenCommand,
+        }
+        let parsed = Mint::try_parse_from([
+            "service-token",
+            "mint",
+            "--name",
+            "p",
+            "--scope",
+            "account-limits:write",
+            "--scope",
+            ah_local_db::ACCOUNT_LIMITS_READ_SCOPE,
+        ])
+        .expect("the read scope parses");
+        let ServiceTokenCommand::Mint { scopes, .. } = parsed.command;
+        assert_eq!(scopes, ["account-limits:write", "account-limits:read"]);
+        // Vacuity guard: the parser is the one checking the values.
+        assert!(
+            Mint::try_parse_from([
+                "service-token",
+                "mint",
+                "--name",
+                "p",
+                "--scope",
+                "account-limits:admin",
+            ])
+            .is_err(),
+            "an unknown scope parsed"
         );
     }
 }

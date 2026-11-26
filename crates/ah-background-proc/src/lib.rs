@@ -186,9 +186,11 @@ pub use control::{
 };
 #[cfg(unix)]
 pub use lease::{
-    LeaseJournal, Liveness, OWNER_PROBE_ATTEMPTS, ProcessIdentity, REAP_BUDGET_OVERRUN, ReapReport,
-    SESSION_ID_ENV, SESSION_START_REAP_BUDGET, STARTUP_REAP_BUDGET, SessionLease, current_boot_id,
-    reap_orphaned_leases, reap_orphaned_leases_in,
+    DAEMON_SWEEP_PERIOD, LeaseJournal, Liveness, OWNER_PROBE_ATTEMPTS, ProcessIdentity,
+    REAP_BUDGET_OVERRUN, ReapReport, SESSION_ID_ENV, SESSION_START_REAP_BUDGET,
+    STARTUP_REAP_BUDGET, SWEEP_INTERVAL, SessionLease, current_boot_id, reap_orphaned_leases,
+    reap_orphaned_leases_and_stamp, reap_orphaned_leases_and_stamp_in, reap_orphaned_leases_if_due,
+    reap_orphaned_leases_if_due_in, reap_orphaned_leases_in,
 };
 #[cfg(unix)]
 pub use manager::{InteractError, PreparedTakeover, TakeoverError};

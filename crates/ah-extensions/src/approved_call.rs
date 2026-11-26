@@ -371,10 +371,10 @@ default = "eu"
 [connector_policy]
 department = "finance"
 allowed_egress_hosts = ["api.ledger.test"]
-read_only_tools = ["ledger.balance.get"]
+read_only_tools = [{ tool = "ledger.balance.get", capability = "ledger.read" }]
 write_gated_tools = [
-  { tool = "ledger.refunds.create", approval_category = "spend.approve", artifact_dir = "out/refunds" },
-  { tool = "ledger.notes.update", approval_category = "spend.approve", artifact_dir = "out/notes", idempotent = true },
+  { tool = "ledger.refunds.create", capability = "ledger.categorize", artifact_dir = "out/refunds" },
+  { tool = "ledger.notes.update", capability = "ledger.categorize", artifact_dir = "out/notes", idempotent = true },
 ]
 "#;
 

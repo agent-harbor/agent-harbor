@@ -477,17 +477,21 @@ describe('promotion-monitor web rendering', () => {
     );
 
     // The token values, read from the WebUI's app.css (dark :root, light
-    // :root.light). A rule may list further selectors after the one asked for
-    // (`:root,\n:where([data-theme]) {`, since the WebUI's themes share the
-    // base blocks), so the selector is matched at the start of the list.
+    // :root.light): the theme rule of each, the first rule whose selector list
+    // starts with that selector and that defines the surface tokens. A rule may
+    // list further selectors after it (`:root,\n:where([data-theme]) {`, since
+    // the WebUI's themes share the base blocks), and app.css has other rules
+    // on the same selector (the motion tokens' `:root {`), so neither the first
+    // match nor a bare `:root {` is the theme.
     const css = readFileSync(
       fileURLToPath(new URL('../../../webui/app/src/app.css', import.meta.url)),
       'utf8',
     );
     const block = (sel: string) => {
-      const m = css.match(new RegExp(`\\n${sel}(?:,[^{]*)? \\{([^}]*)\\}`));
-      expect(m, `the ${sel} rule in app.css`).not.toBeNull();
-      return m![1]!;
+      const rules = [...css.matchAll(new RegExp(`\\n${sel}(?:,[^{]*)? \\{([^}]*)\\}`, 'g'))];
+      const theme = rules.map(m => m[1]!).find(b => b.includes('--surface-card:'));
+      expect(theme, `the ${sel} theme rule in app.css`).toBeDefined();
+      return theme!;
     };
     const token = (b: string, name: string) => {
       const v = b.match(new RegExp(`--${name}: (#[0-9a-f]{6});`));

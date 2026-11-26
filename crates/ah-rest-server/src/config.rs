@@ -612,6 +612,14 @@ pub struct ServerConfig {
     /// production dependencies build the history key source from it.
     pub chat_history_key_storage: ah_local_db::ChatHistoryKeyStorage,
 
+    /// `[history] index-features`: the indexing and search features the
+    /// history store builds (`specs/Encrypted-Chat-History-Database.md`,
+    /// "Index features are configurable"). `None` keeps what the store was
+    /// built with; a different set rebuilds the affected index tables when
+    /// the server opens the store.
+    pub history_index_features:
+        Option<ah_domain_types::history_index_features::HistoryIndexFeatures>,
+
     /// SDS6: the human data-access policy: `[data-sources.<kind>]`
     /// `human-access`, `masking`, `read-budget`, and `[step-up]`, resolved by
     /// the embedding daemon with untrusted layers only narrowing
@@ -788,6 +796,14 @@ pub struct ServerConfig {
     /// Empty by default: a server with no Manager LLM evaluates nothing.
     pub manager_evaluation: crate::evaluation_scheduler::ManagerEvaluationSlot,
 
+    /// The Managers of the other tenants of a multi-tenant server
+    /// (`specs/Manager-Agent.md` FM-AREQ51, "Any server"): one slot per
+    /// tenant, installed when the tenant first needs its Manager
+    /// ([`crate::manager_fresh_spawn::ensure_installed`]).
+    /// [`Self::manager_evaluation`] stays the default tenant's slot, the
+    /// single-user server's one tenant.
+    pub manager_tenants: crate::manager_fresh_spawn::ManagerTenantSlots,
+
     /// What the server's configuration resolved `manager.agent` and
     /// `manager.model` to (`specs/Configuration.md` → `[manager]` Section),
     /// or why it has no Manager agent. `None` when the server resolved none:
@@ -832,6 +848,13 @@ pub struct ServerConfig {
     /// so a baseline and the forks of it share one provider prompt cache.
     /// `None` by default: each launch picks its account as any other does.
     pub manager_account: Option<String>,
+
+    /// The executor an unpinned Manager session runs on (`manager.executor`,
+    /// `specs/Configuration.md` → `[manager]` Section; a name or id, as
+    /// `ah task create --executor` names one;
+    /// `specs/Manager-Agent.md` FM-AREQ51). `None` by default: the standard
+    /// executor selection picks one, as for a task without `--executor`.
+    pub manager_executor: Option<String>,
 
     /// The command of the ACP agent the Manager runs (`manager.acp-command`,
     /// `specs/Configuration.md` → `[manager]` Section), as `--acp-agent-cmd`
@@ -1583,6 +1606,7 @@ impl Default for ServerConfig {
             platform: PlatformConfig::default(),
             sharing: SharingConfig::default(),
             chat_history_key_storage: ah_local_db::ChatHistoryKeyStorage::default(),
+            history_index_features: None,
             data_access_policy: Default::default(),
             endpoint_credentials: None,
             session_credentials: None,
@@ -1608,6 +1632,7 @@ impl Default for ServerConfig {
             fleet_upstream: Default::default(),
             badge_observation_delivery: Default::default(),
             manager_evaluation: Default::default(),
+            manager_tenants: Default::default(),
             manager_agent: None,
             inbox_claims: Default::default(),
             areq_ledger: crate::areq_ledger::AreqLedgerService::new(Default::default()),
@@ -1616,6 +1641,7 @@ impl Default for ServerConfig {
             ),
             manager_spawn: None,
             manager_account: None,
+            manager_executor: None,
             manager_acp_command: None,
             manager_agent_ui_style: Default::default(),
             manager_event_forks: Default::default(),

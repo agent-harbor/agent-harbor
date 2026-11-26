@@ -1218,6 +1218,13 @@ Useful developer overrides:
 - `AH_REQUEST_CAPTURE_ORIGINS` supplies comma-separated `IP:PORT` connect
   origins when DNS auto-discovery is not sufficient.
 - `AH_LLM_API_PROXY_BIN` / `LLM_API_PROXY` select the `llm-api-proxy` binary.
+- `AH_LLM_API_PROXY_WORKER_THREADS` sets the proxy's runtime worker count (a
+  positive integer). `raw-tls-mitm-launch` runs two workers by default: it
+  serves one session, and a host runs one per session, so a worker per CPU in
+  each was mostly parked threads ([Auto-Daemonization.md § Work that runs once
+  per host](Auto-Daemonization.md#work-that-runs-once-per-host), R7). The
+  long-lived `proxy` and `serve-remote` keep a worker per CPU. The variable is
+  the fallback that restores more workers without a new build.
 - `AH_NODE_CONNECT_SHIM_PATH` selects the Node connect-redirection shim for
   agents that need host-level Node interception instead of native preload.
 

@@ -342,7 +342,7 @@ mod tests {
     use super::*;
 
     fn hello(plugins: Value) -> HelloParams {
-        serde_json::from_value(json!({ "protocol": "1.5", "plugins": plugins })).unwrap()
+        serde_json::from_value(json!({ "protocol": "1.6", "plugins": plugins })).unwrap()
     }
 
     #[test]

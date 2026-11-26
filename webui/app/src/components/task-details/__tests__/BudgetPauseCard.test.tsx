@@ -19,6 +19,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-library';
 
 import { ApiClientError, type InboxItem } from '@agent-harbor/rest-client';
+import { moneyForms } from '../../../test/money-forms';
 import { BudgetPauseCard } from '../BudgetPauseCard';
 
 afterEach(cleanup);
@@ -87,7 +88,7 @@ const approved = {
 };
 
 describe('BudgetPauseCard', () => {
-  it('shows the banner, the breakdown and the countdown, and no cost', () => {
+  it('shows the banner, the breakdown and the countdown, and money only in the allowed forms', () => {
     render(() => (
       <BudgetPauseCard sessionId="s-1" item={item()} serverNowMs={NOW} approve={vi.fn()} />
     ));
@@ -105,13 +106,27 @@ describe('BudgetPauseCard', () => {
       's-1',
       's-2',
     ]);
-    // WUI-AREQ1: the only dollar amounts are the top-ups the operator authorizes.
-    const card = screen.getByTestId('budget-pause-card');
-    const withoutActions = (card.textContent ?? '').replace(
-      screen.getByTestId('budget-actions').textContent ?? '',
-      '',
-    );
-    expect(withoutActions).not.toMatch(/\$/);
+    // WUI-AREQ1: the spend in the details, the real (subscription-equivalent) cost
+    // first, which the budget does not carry and says so, then the API-rate
+    // equivalent, labelled and with the cost popup's tooltip.
+    const money = screen.getByTestId('budget-spend-money');
+    expect(money.dataset['money']).toBe('detail');
+    expect([...money.querySelectorAll('dt')].map(dt => [dt.textContent, dt.title])).toEqual([
+      ['Real cost', expect.stringMatching(/^Subscription-equivalent: /)],
+      ['API-equivalent cost', expect.stringMatching(/^API-rate equivalent: /)],
+    ]);
+    expect([...money.querySelectorAll('dd')].map(dd => dd.textContent)).toEqual([
+      'not known: the budget counts its spend at API rates',
+      '$10.04 of the $10.00 ceiling',
+    ]);
+    // No other money on the card: no unlabelled amount, no API-rate figure outside
+    // the details, and the top-ups are the operator's budget amounts.
+    expect(moneyForms(screen.getByTestId('budget-pause-card'))).toEqual({
+      unlabelled: [],
+      apiRateOutsidePopup: [],
+      chips: [],
+    });
+    expect(screen.getByTestId('budget-actions').dataset['money']).toBe('top-up');
     expect(screen.getAllByTestId('budget-approve-quick').map(button => button.textContent)).toEqual(
       ['Approve +$10 & Resume', 'Approve +$50 & Resume'],
     );
@@ -360,7 +375,29 @@ describe('BudgetPauseCard', () => {
     ));
     expect(screen.getAllByTestId('budget-approve-quick')).toHaveLength(2);
     expect(screen.queryByTestId('budget-cost-breakdown')).toBeNull();
+    expect(screen.queryByTestId('budget-spend-money')).toBeNull();
     expect(screen.queryByTestId('budget-custom-toggle')).toBeNull();
     expect(screen.queryByTestId('budget-cancel-session')).toBeNull();
+  });
+
+  it("keeps the server's dollars of a too-small USD top-up, labelled as API-equivalent (WUI-AREQ1)", async () => {
+    const detail =
+      '$10.04 spent leaves a ceiling of $6.00 at or above its 100% hard threshold: approve a larger top-up';
+    const approve = vi
+      .fn()
+      .mockRejectedValue(await refusal(422, { error: 'spend_top_up_invalid', detail }));
+    render(() => (
+      <BudgetPauseCard sessionId="s-1" item={item()} serverNowMs={NOW} approve={approve} />
+    ));
+    fireEvent.click(screen.getAllByTestId('budget-approve-quick')[0]!);
+    const shown = await screen.findByTestId('budget-refusal-detail');
+    expect(shown.textContent).toBe(`API-equivalent dollars: ${detail}`);
+    expect(screen.getByTestId('budget-refusal-title').textContent).toMatch(/larger top-up/);
+    // The detail is a labelled detail area, so the card still has no unlabelled money.
+    expect(moneyForms(screen.getByTestId('budget-pause-card'))).toEqual({
+      unlabelled: [],
+      apiRateOutsidePopup: [],
+      chips: [],
+    });
   });
 });

@@ -201,7 +201,7 @@ back-compatibility promise.
 
 **What is frozen at v1.**
 
-- The **Plugin Protocol** at `1.5` (`PROTOCOL_MAJOR`/`PROTOCOL_MINOR`), including
+- The **Plugin Protocol** at `1.6` (`PROTOCOL_MAJOR`/`PROTOCOL_MINOR`), including
   the shared JSON Schema and the golden packet set. Minor 1 is the `slot/upsert`
   method and the manifest's slot `location` ([Extension Points](#extension-points));
   minor 2 is the 2026-11-11 additions: the panel placement hint
@@ -211,7 +211,9 @@ back-compatibility promise.
   `sessions/result` pair; minor 4 is the 2026-11-23
   [per-viewer slot content](#per-viewer-slot-content): `session` and `view` on
   `contribution/open` and `viewer` on `contribution/close`; minor 5 is the
-  2026-11-22 [core providers](#core-providers): `service/invoke` from the host to the
+  2026-11-25 intents layer ([Intents](Intents.md)): `intent/run` /
+  `intent/result` and the `intent` slot action; minor 6 is the 2026-11-22
+  [core providers](#core-providers): `service/invoke` from the host to the
   core with `plugin` and `provider`, and `service/result` with `plugin` and
   `code`.
   Each earlier minor's baseline and schema are recorded beside the current one
@@ -1249,7 +1251,7 @@ offered when a GitHub token is configured for the server.
   plugin the tenant has not enabled) `not-granted`.
 - **Time out.** The host answers the consumer `unavailable` when the core has
   not answered within `AH_PLUGIN_HOST_SERVICE_TIMEOUT_MS` (120 s by default):
-  that is what a core of protocol 1.4 or older does, which drops the method.
+  that is what a core of protocol 1.5 or older does, which drops the method.
 - **Recorded provider (tests only).** When the host's environment sets
   `AH_PLUGIN_HTTP_FIXTURES` to a directory holding `core-github.json`, the host
   offers `core:github` itself and answers it from that recorded capture, never
@@ -1261,15 +1263,16 @@ offered when a GitHub token is configured for the server.
 The resource-access layer. Capabilities are requested in the manifest and
 granted at install; "trusted-ish" still means _scoped_.
 
-| Capability      | Grants                                                                                                                                         | Backed by                                           |
-| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------- |
-| `data.read`     | Scoped, tenant-safe read of the `ah-analytics` rollup + event stream, honoring the host's current scope + time range                           | [`ah-analytics`](../crates/ah-analytics) views      |
-| `timeseries`    | A plugin-namespaced append/query time-series store; host owns retention + rollup                                                               | `ah-analytics` substrate (plugin-namespaced series) |
-| `secrets`       | Named secrets from the host secret store (e.g. `github_token`)                                                                                 | Host secret store                                   |
-| `network`       | Egress to an allow-listed host set                                                                                                             | Host egress proxy                                   |
-| `webhook`       | An inbound, signature-verified route `POST /extensions/{plugin}/webhook`                                                                       | `ah-rest-server`                                    |
-| `poll`          | A managed poll scheduler with durable cursors (watermark resume)                                                                               | Host scheduler                                      |
-| `sessions.read` | Read-only, tenant-scoped visibility of the server's sessions (id, description, status, awaiting input, last change, host); never their content | `ah-rest-server` session store                      |
+| Capability                                                              | Grants                                                                                                                                                                                                                                                                        | Backed by                                                                                                                                              |
+| ----------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `data.read`                                                             | Scoped, tenant-safe read of the `ah-analytics` rollup + event stream, honoring the host's current scope + time range                                                                                                                                                          | [`ah-analytics`](../crates/ah-analytics) views                                                                                                         |
+| `timeseries`                                                            | A plugin-namespaced append/query time-series store; host owns retention + rollup                                                                                                                                                                                              | `ah-analytics` substrate (plugin-namespaced series)                                                                                                    |
+| `secrets`                                                               | Named secrets from the host secret store (e.g. `github_token`)                                                                                                                                                                                                                | Host secret store                                                                                                                                      |
+| `network`                                                               | Egress to an allow-listed host set                                                                                                                                                                                                                                            | Host egress proxy                                                                                                                                      |
+| `webhook`                                                               | An inbound, signature-verified route `POST /extensions/{plugin}/webhook`                                                                                                                                                                                                      | `ah-rest-server`                                                                                                                                       |
+| `poll`                                                                  | A managed poll scheduler with durable cursors (watermark resume)                                                                                                                                                                                                              | Host scheduler                                                                                                                                         |
+| `sessions.read`                                                         | Read-only, tenant-scoped visibility of the server's sessions (id, description, status, awaiting input, last change, host); never their content                                                                                                                                | `ah-rest-server` session store                                                                                                                         |
+| `repositories.read` (☐ planned, protocol 1.6, RSF-M3; approval pending) | Read-only, tenant-scoped Git-visible facts of repositories the tenant's model holds (branches, tips, default branch, freshness, ahead/behind, containment), and interest registration by forge URL for the repositories the plugin's own options name, at most 200 per plugin | `ah-repository-fetcher` model ([Repository-State-Fetcher.md](Repository-State-Fetcher.md#promotion-monitor-plugin-capability-repositoriesread-rsf-m3)) |
 
 The `timeseries` capability is the one that makes "time series for X" cheap for
 _every_ plugin: a plugin computes and stores a view, it does not reinvent
@@ -1642,10 +1645,12 @@ Host → Core
   inbox/retract         { contributionId, itemId }
   slot/upsert           { contributionId, viewer?, visible, forms: [{ text, style? }], action? }  // → a host slot, e.g. the session viewer status bar (1.1)
                         // action: { kind: "panel", panel } | { kind: "command", command } | { kind: "link", href }
+                        //       | { kind: "intent", url }   // an agent-harbor:// intent, the plugin's Extension its origin (1.5)
   data/subscribe        { scope: "session" | "project" | "global", id?, metrics: [...] }
   data/query            { ... }                          // one-shot rollup read
   sessions/query        { requestId, plugin, status? }   // sessions.read: the tenant's sessions (1.3)
-  service/invoke        { requestId, interface, method, args, plugin, provider }   // to a core provider (1.5)
+  intent/run            { requestId, plugin, url, viewer? }   // ctx.intents.run: an agent-harbor:// intent (1.5)
+  service/invoke        { requestId, interface, method, args, plugin, provider }   // to a core provider (1.6)
   timeseries/append     { series, points: [{ labels, value, unit?, ts }] }
   timeseries/query      { series, scope, range, rollup }
 
@@ -1656,9 +1661,10 @@ Core → Host
   contribution/close    { contributionId, viewer? }      // viewer: that viewer stopped showing the widget (1.4)
   plugin/options        { plugin, tenant, options: { <key>: <value> } }   // resolved option values changed
   sessions/result       { requestId, plugin, sessions?: [{ id, description?, status, awaitingInput, updatedAt, host? }], truncated?, error?: { code, message } }   // (1.3)
+  intent/result         { requestId, plugin, ok, error?: { code, message } }   // code: not-granted | invalid | unavailable | refused (1.5)
   data/sample           { ... }                          // streamed metric samples
   service/invoke        { requestId, interface, method, args }   // broker → provider
-  service/result        { requestId, value | error, plugin?, code? }   // plugin, code: from a core provider (1.5)
+  service/result        { requestId, value | error, plugin?, code? }   // plugin, code: from a core provider (1.6)
 ```
 
 ✓ Protocol `1.2` is in effect with `span` (2026-11-16) and with options and
@@ -1702,10 +1708,30 @@ of an older minor never sends them and its stream sends every upsert to every
 viewer; and a plugin that never addresses its content draws the same content
 in every viewer, as before.
 
-✓ Protocol `1.5` is in effect with the [core providers](#core-providers)
+Protocol `1.5` is the intents layer (2026-11-25; operator approval of
+[Intents.md](Intents.md) on 2026-11-25, D5). It is one **additive minor**:
+the new `intent/run` request a plugin's `ctx.intents.run(url, { viewer })`
+becomes, with its `intent/result` reply echoing `requestId` and `plugin`
+(`ok`, or `error` with a code: `not-granted`, `invalid`, `unavailable`,
+`refused`; a reader treats an unknown code as `refused`), and the `intent`
+kind of a `slot/upsert` action with its `url` (an `agent-harbor://` URL of at
+most 2048 bytes). Both lines carry the routing tag; the host refuses a
+shared-tier worker's intent (`not-granted`), a URL that is not
+`agent-harbor://` or is too long and a viewer that is not a viewer id
+(`invalid`) without asking the core, and the core decides the rest with the
+plugin's Extension as the origin
+([Intents.md § Capabilities](Intents.md#capabilities)). Nothing existing
+changed, and the baseline is re-frozen at `1.5` with the `1.4` record kept
+beside the older ones. A core of an older minor drops `intent/run`, and the
+host answers the plugin `unavailable` when its timeout passes; a host or core
+of a minor from `1.1` to `1.4` does not list `intent` among the action kinds,
+so its viewer shows such a widget with no action.
+
+✓ Protocol `1.6` is in effect with the [core providers](#core-providers)
 (2026-11-22; the operator's decision (2) of 2026-11-22,
-[PF-AREQ5](#pf-areq5); built as `1.4`, and renumbered `1.5` because the
-per-viewer slot content landed first as `1.4`). It is one **additive minor**: `service/invoke`, until
+[PF-AREQ5](#pf-areq5); built as `1.4`, and renumbered `1.5` and then `1.6`
+because the per-viewer slot content and then the intents layer landed first
+as `1.4` and `1.5`). It is one **additive minor**: `service/invoke`, until
 now a message between the broker and a provider worker inside the host, also
 travels from the host to the core when the provider is a core provider,
 carrying two new optional fields, the calling `plugin` and the `provider`, and
@@ -1713,7 +1739,7 @@ the core's `service/result` carries two new optional fields, the echoed
 `plugin` and the failure's `code` (not enumerated, so a later minor's code is
 not a schema error; a reader treats an unknown one as `failed`). Both lines
 carry the routing tag (`scope`, `tenant`). Nothing existing changed, and the
-baseline was re-frozen at `1.5` with the `1.4` record kept beside the others.
+baseline was re-frozen at `1.6` with the `1.5` record kept beside the others.
 A core of an older minor drops the line, and the host answers the consumer
 `unavailable` when its timeout passes; a host of an older minor never sends
 one, so its consumers find no core provider.

@@ -883,7 +883,7 @@ impl<'h> RegistryHandle<'h> {
 // ---------------------------------------------------------------------------
 
 /// The method of a brokered service call (broker → provider). Inside the host
-/// it travels between worker threads; since protocol 1.5 the host also writes
+/// it travels between worker threads; since protocol 1.6 the host also writes
 /// it on its stdout when the provider is the **core** (a provider id starting
 /// with [`CORE_PROVIDER_PREFIX`]), tagged with the consumer's tenant, and the
 /// core answers with one [`SERVICE_RESULT_METHOD`] line.
@@ -891,7 +891,7 @@ pub const SERVICE_INVOKE_METHOD: &str = "service/invoke";
 /// The reply to a [`SERVICE_INVOKE_METHOD`] (provider → broker).
 pub const SERVICE_RESULT_METHOD: &str = "service/result";
 
-/// The prefix of a provider id the **core** implements (protocol 1.5,
+/// The prefix of a provider id the **core** implements (protocol 1.6,
 /// `specs/Plugin-Framework.md` § Services and Composition, "Core providers"):
 /// `core:github` is the server's own `forge.provider` for GitHub. No plugin id
 /// can take it, since a plugin id never contains `:` (it prefixes every
@@ -940,11 +940,11 @@ pub struct ServiceInvokeParams {
     pub interface: String,
     pub method: String,
     pub args: Value,
-    /// (1.5) The consumer plugin that called: set on a call the host sends to
+    /// (1.6) The consumer plugin that called: set on a call the host sends to
     /// the core, which checks it against the tenant's `hello`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin: Option<String>,
-    /// (1.5) The provider called (`core:github`): set on a call the host sends
+    /// (1.6) The provider called (`core:github`): set on a call the host sends
     /// to the core.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
@@ -962,10 +962,10 @@ pub struct ServiceResultParams {
     pub value: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// (1.5) The calling plugin, echoed by the core.
+    /// (1.6) The calling plugin, echoed by the core.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin: Option<String>,
-    /// (1.5) Why the call failed, beside `error`: [`SERVICE_ERROR_NOT_FOUND`]
+    /// (1.6) Why the call failed, beside `error`: [`SERVICE_ERROR_NOT_FOUND`]
     /// and the other `SERVICE_ERROR_*` codes. A later minor may add codes,
     /// which a reader treats as [`SERVICE_ERROR_FAILED`].
     #[serde(default, skip_serializing_if = "Option::is_none")]

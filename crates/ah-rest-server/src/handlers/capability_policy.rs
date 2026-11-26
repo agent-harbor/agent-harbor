@@ -231,9 +231,13 @@ async fn create_record(
 /// organization record's `cap`, and `[org.capability_policy.cap]` of the
 /// trusted layers of the org configuration (the tenant's and team's database
 /// layers and the user's file; never a workspace's or repository's file).
+/// `registry` is the server's own (`AppState::capability_registry`, with the
+/// connector entries of the Extensions it serves), against which the org
+/// configuration's cap keys are checked.
 pub(crate) async fn cap_layers(
     db: &ah_local_db::Database,
     tenant: &TenantContext,
+    registry: &CapabilityRegistry,
 ) -> ServerResult<Vec<(String, ah_rest_api_contract::PolicyCap)>> {
     let mut layers = Vec::new();
     if let Some(row) = find_policy(db, tenant, PolicyScope::Org, None).await? {
@@ -242,7 +246,7 @@ pub(crate) async fn cap_layers(
             layers.push(("org".to_string(), cap));
         }
     }
-    if let Some(cap) = org_configuration_cap(db, tenant).await {
+    if let Some(cap) = org_configuration_cap(db, tenant, registry).await {
         layers.push(("org-config".to_string(), cap));
     }
     Ok(layers)
@@ -265,9 +269,19 @@ fn closed_cap() -> ah_rest_api_contract::PolicyCap {
 /// (APR-AREQ9), `None` when it sets none. A cap that cannot be read fails
 /// closed ([`closed_cap`]): it exists to keep a hard rule, which a parse error
 /// must not lift.
+///
+/// Its keys are checked against `registry`, the server's own, exactly as a
+/// cap written through `PUT /api/v1/capability-policy/org` is
+/// ([`validate_cap`]): a connector key the server registers is a key like any
+/// other, and a malformed key, or one naming a capability, family or tier the
+/// registry does not know, makes the cap unreadable, so it fails closed. An
+/// unknown key would otherwise match nothing and silently drop the hard rule
+/// the cap was written to keep (a typo in `"sign"`, a connector the server
+/// does not serve).
 async fn org_configuration_cap(
     db: &ah_local_db::Database,
     tenant: &TenantContext,
+    registry: &CapabilityRegistry,
 ) -> Option<ah_rest_api_contract::PolicyCap> {
     let selectors = crate::config::DbLayerSelectors {
         org_id: tenant.org_id().as_str(),
@@ -297,13 +311,9 @@ async fn org_configuration_cap(
             }
         }
     }
-    if let Err(why) = validate_cap(&CapabilityRegistry::default(), &cap) {
-        // A key of a connector capability the built-in registry lacks is not
-        // an error here; only a malformed one is.
-        if cap.keys().any(|key| ah_rest_api_contract::PolicyKey::parse(key).is_err()) {
-            warn!(reason = %why, "the [org.capability_policy.cap] is malformed; nothing runs unattended");
-            return Some(closed_cap());
-        }
+    if let Err(why) = validate_cap(registry, &cap) {
+        warn!(reason = %why, "the [org.capability_policy.cap] cannot be read; nothing runs unattended");
+        return Some(closed_cap());
     }
     (!cap.is_empty()).then_some(cap)
 }
@@ -371,7 +381,12 @@ pub(crate) async fn session_cap_layers(
     session_id: Option<&str>,
     policy: PolicyRef<'_>,
 ) -> ServerResult<(Vec<(String, ah_rest_api_contract::PolicyCap)>, Vec<String>)> {
-    let mut layers = cap_layers(state.db.as_ref(), tenant).await?;
+    let mut layers = cap_layers(
+        state.db.as_ref(),
+        tenant,
+        state.capability_registry.as_ref(),
+    )
+    .await?;
     let mut warnings = Vec::new();
     let root = match session_id {
         Some(session) => session_root(state, session).await,
@@ -618,7 +633,7 @@ pub async fn list_capabilities(
             };
             let body =
                 workspace_policy_body(state.db.as_ref(), &tenant, workspace.as_deref()).await?;
-            let layers = cap_layers(state.db.as_ref(), &tenant).await?;
+            let layers = cap_layers(state.db.as_ref(), &tenant, registry).await?;
             let caps = cap_refs(&layers);
             Some(effective_effects(
                 registry,
@@ -716,6 +731,82 @@ pub(crate) async fn session_effective_policy(
         preset: body.preset,
         operations,
         warnings,
+    })
+}
+
+/// What the policy of session `session_id`'s workspace does with one
+/// connector operation, as the server's own resolution decides it.
+#[derive(Debug, Clone)]
+pub(crate) struct ConnectorOperationEffect {
+    /// The effect in the `session` context.
+    pub effect: Effect,
+    /// Where it came from.
+    pub source: EffectSource,
+    /// The policy revision it was resolved under.
+    pub revision: u64,
+}
+
+impl ConnectorOperationEffect {
+    /// The policy key that decided the effect, as the policy names it: the
+    /// entry's, the preset's or the cap's key, through any `refines`; or the
+    /// source itself when no key did (`default`).
+    pub fn key(&self) -> String {
+        fn key_of(source: &EffectSource) -> String {
+            match source {
+                EffectSource::Entry { key }
+                | EffectSource::Preset { key, .. }
+                | EffectSource::Cap { key, .. } => key.clone(),
+                EffectSource::Refines { from, .. } => key_of(from),
+                other => other.to_string(),
+            }
+        }
+        key_of(&self.source)
+    }
+}
+
+/// Resolve the operation `(capability, tier)` of a connector call made by
+/// session `session_id`, in the `session` context
+/// (`specs/Department-SaaS-Connectors.md` § "What each effect does to a
+/// connector call"), exactly as the session's effective policy resolves it
+/// ([`session_effective_policy`]): the policy of the session's workspace (or
+/// the tenant default), the organization's and the org configuration's caps
+/// from the server's registry, and the tightenings of the session's
+/// workspace files. A `deny` spec of the session only turns `unattended`
+/// into `approval`, which holds the call either way, so it is not read here.
+pub(crate) async fn connector_operation_effect(
+    state: &AppState,
+    tenant: &TenantContext,
+    session_id: &str,
+    capability: &str,
+    tier: &str,
+) -> ServerResult<ConnectorOperationEffect> {
+    let workspace = session_workspace(state.db.as_ref(), tenant, session_id).await?;
+    let (body, revision) =
+        match workspace_policy(state.db.as_ref(), tenant, workspace.as_deref()).await? {
+            Some((row, _)) => {
+                let document = policy_document(&row)?;
+                (document.policy, document.revision)
+            }
+            None => (CapabilityPolicyBody::default(), 0),
+        };
+    let policy = PolicyRef {
+        preset: body.preset,
+        effects: &body.effects,
+    };
+    let (layers, _warnings) = session_cap_layers(state, tenant, Some(session_id), policy).await?;
+    let caps = cap_refs(&layers);
+    let resolution = resolve_effect(
+        state.capability_registry.as_ref(),
+        policy,
+        &caps,
+        Operation::in_tier(capability, tier),
+        PolicyContext::Session,
+    )
+    .map_err(ServerError::Internal)?;
+    Ok(ConnectorOperationEffect {
+        effect: resolution.effect,
+        source: resolution.source,
+        revision,
     })
 }
 
@@ -1193,7 +1284,7 @@ async fn plan_change(
     check_body_shape(scope, &body, registry)?;
 
     // The effects before and after, for the checks and the audit.
-    let layers_before = cap_layers(state.db.as_ref(), tenant).await?;
+    let layers_before = cap_layers(state.db.as_ref(), tenant, registry).await?;
     let (workspace_body_before, workspace_body_after, layers_after) = match scope {
         PolicyScope::Workspace => (current.clone(), body.clone(), layers_before.clone()),
         PolicyScope::Org => {
@@ -2207,11 +2298,13 @@ pub(crate) async fn is_policy_admin(
 /// any grant: `Some(cover)` when the policy decides (denied, or unattended
 /// within the entry's sites and recorded as a use of it), `None` when a grant
 /// or the person decides. The browser host calls this over the daemon's own
-/// database, so it resolves under the built-in registry, whose step
-/// capabilities are the same everywhere.
+/// database, with the registry the daemon's server builds
+/// ([`super::connector_catalog::load_capability_registry`]): the policy and
+/// the caps may name connector keys, which only that registry knows.
 pub(crate) async fn policy_captcha_cover(
     db: &ah_local_db::Database,
     tenant: &TenantContext,
+    registry: &CapabilityRegistry,
     session_id: &str,
     step: &ApprovalStep,
     attempt_id: &str,
@@ -2223,12 +2316,11 @@ pub(crate) async fn policy_captcha_cover(
     };
     let document = policy_document(&record)?;
     let body = document.policy;
-    let layers = cap_layers(db, tenant).await?;
+    let layers = cap_layers(db, tenant, registry).await?;
     let caps = cap_refs(&layers);
-    let registry = CapabilityRegistry::default();
     let op = Operation::of(Capability::SolveCaptcha.name());
     let resolution = resolve_effect(
-        &registry,
+        registry,
         PolicyRef {
             preset: body.preset,
             effects: &body.effects,

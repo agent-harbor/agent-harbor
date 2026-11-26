@@ -39,7 +39,8 @@ use crate::dialect::portable;
 
 /// The columns every read selects, in the order [`row_to_workspace`] expects.
 const SELECT_COLUMNS: &str = "branch_id, name, exec_path, source_path, provider, working_copy, \
-     cleanup_token, task_branch, created_at, last_entered_at, deleted_at, workspace_root";
+     cleanup_token, task_branch, created_at, last_entered_at, deleted_at, workspace_root, \
+     parent_branch_id, created_by_session, binding, interpose_endpoint, interpose_branch_id";
 
 /// One recorded branch working copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,9 +75,41 @@ pub struct BranchWorkspace {
     /// RFC-3339 UTC timestamp the branch's resources were confirmed reclaimed.
     /// `Some` means the working copy no longer exists.
     pub deleted_at: Option<String>,
+    /// The branch this one was created inside, its genesis parent
+    /// (`specs/CLI/snapshot.md` § `ah branch create`, "Parent"). Kept after
+    /// the parent is deleted.
+    pub parent_branch_id: Option<String>,
+    /// The session (`AH_SESSION_ID`) that created the branch, if one did.
+    pub created_by_session: Option<String>,
+    /// How a process enters the working copy, when a directory is not
+    /// enough: [`BINDING_INTERPOSE`] for an AgentHarborFS interpose branch,
+    /// which only processes bound to it through the interpose shim see.
+    /// `None` for every other provider.
+    pub binding: Option<String>,
+    /// The AgentHarborFS daemon endpoint an interpose branch is served on
+    /// (`AGENTHARBORFS_INTERPOSE_SOCKET` for the shim).
+    pub interpose_endpoint: Option<String>,
+    /// The daemon's own id of an interpose branch (`AGENTHARBORFS_BRANCH_ID`
+    /// for the shim), distinct from the provider-agnostic `branch_id`.
+    pub interpose_branch_id: Option<String>,
 }
 
+/// The [`BranchWorkspace::binding`] of an AgentHarborFS interpose branch.
+pub const BINDING_INTERPOSE: &str = "interpose";
+
 impl BranchWorkspace {
+    /// The daemon endpoint and daemon branch id of an interpose branch, when
+    /// the record names an interpose binding with both.
+    pub fn interpose_binding(&self) -> Option<(&str, &str)> {
+        if self.binding.as_deref() != Some(BINDING_INTERPOSE) {
+            return None;
+        }
+        Some((
+            self.interpose_endpoint.as_deref()?,
+            self.interpose_branch_id.as_deref()?,
+        ))
+    }
+
     /// Whether this row still describes a working copy that should exist.
     pub fn is_live(&self) -> bool {
         self.deleted_at.is_none()
@@ -114,6 +147,13 @@ pub struct NewBranchWorkspace<'a> {
     pub cleanup_token: Option<&'a str>,
     /// The git task branch created inside the working copy, if any.
     pub task_branch: Option<&'a str>,
+    /// The branch it was created inside, if any.
+    pub parent_branch_id: Option<&'a str>,
+    /// The session that created it, if any.
+    pub created_by_session: Option<&'a str>,
+    /// The interpose binding (daemon endpoint, daemon branch id) of an
+    /// AgentHarborFS interpose branch; `None` for every other provider.
+    pub interpose: Option<(&'a str, &'a str)>,
 }
 
 /// Store for recorded branch working copies over a borrowed pool.
@@ -136,6 +176,11 @@ fn row_to_workspace(row: &sqlx::any::AnyRow) -> Result<BranchWorkspace> {
         created_at: row.try_get("created_at")?,
         last_entered_at: row.try_get("last_entered_at")?,
         deleted_at: row.try_get("deleted_at")?,
+        parent_branch_id: row.try_get("parent_branch_id")?,
+        created_by_session: row.try_get("created_by_session")?,
+        binding: row.try_get("binding")?,
+        interpose_endpoint: row.try_get("interpose_endpoint")?,
+        interpose_branch_id: row.try_get("interpose_branch_id")?,
     })
 }
 
@@ -178,8 +223,9 @@ impl<'a> BranchWorkspaceStore<'a> {
             self.pool,
             "INSERT INTO branch_workspaces \
                 (branch_id, name, exec_path, source_path, provider, working_copy, \
-                 cleanup_token, task_branch, created_at, workspace_root) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 cleanup_token, task_branch, created_at, workspace_root, parent_branch_id, \
+                 created_by_session, binding, interpose_endpoint, interpose_branch_id) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .await?;
         let result = sqlx::query(&sql)
@@ -193,6 +239,11 @@ impl<'a> BranchWorkspaceStore<'a> {
             .bind(new.task_branch)
             .bind(&now)
             .bind(new.workspace_root)
+            .bind(new.parent_branch_id)
+            .bind(new.created_by_session)
+            .bind(new.interpose.map(|_| BINDING_INTERPOSE))
+            .bind(new.interpose.map(|(endpoint, _)| endpoint))
+            .bind(new.interpose.map(|(_, branch)| branch))
             .execute(self.pool)
             .await;
         if let Err(error) = result {
@@ -221,6 +272,11 @@ impl<'a> BranchWorkspaceStore<'a> {
             created_at: now,
             last_entered_at: None,
             deleted_at: None,
+            parent_branch_id: new.parent_branch_id.map(str::to_string),
+            created_by_session: new.created_by_session.map(str::to_string),
+            binding: new.interpose.map(|_| BINDING_INTERPOSE.to_string()),
+            interpose_endpoint: new.interpose.map(|(endpoint, _)| endpoint.to_string()),
+            interpose_branch_id: new.interpose.map(|(_, branch)| branch.to_string()),
         })
     }
 
@@ -333,6 +389,9 @@ mod tests {
             working_copy: "cow-overlay",
             cleanup_token: Some("zfs:ah_1_2"),
             task_branch: Some("task-42"),
+            parent_branch_id: None,
+            created_by_session: None,
+            interpose: None,
         }
     }
 

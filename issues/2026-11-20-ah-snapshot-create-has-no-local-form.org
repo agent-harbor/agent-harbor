@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (fix proposed for WA3b, which awaits operator approval; filing and fixing approved by Zahary Karadjov, 2026-11-20, G1; CLI/snapshot.md amendment approved the same day, A4)
+  :status: resolved (2026-11-26, WA3b slice 5; the AgentHarborFS delete remains in issues/2026-11-25-the-agentharborfs-control-plane-has-no-snapshot-delete-request.org)
   :recorded: 2026-11-20
   :observed_in: agent-harbor =agents= @ =27357b347cf= (code reading; nothing built or run)
   :area: =crates/ah-cli/src/snapshot_cmd.rs=; =specs/CLI/snapshot.md= § ah snapshot
@@ -73,3 +73,19 @@
   - =milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org= (WA3b proposed)
   - =issues/2026-11-20-post-api-v1-branches-creates-only-agentharborfs-branches.org=
     (=POST /api/v1/snapshots= composes this)
+
+* Resolution (2026-11-26)
+
+  With no =--remote-server=, =ah snapshot create= (=--branch=,
+  =--workspace-path=, =--fs-snapshots=), =list=, =show= and =delete= work on
+  this host (=crates/ah-cli/src/snapshot_cmd.rs=, module =local=;
+  =specs/CLI/snapshot.md= § =ah snapshot=). A snapshot is captured through
+  the shared provider selection and recorded in the local starting-point
+  store with the branch it was taken of; =ah branch create --from-snapshot
+  <id>= resolves it there and records that branch as the new branch's
+  parent. The REST forms are unchanged. Verified by
+  =wa3b_snapshot_create_without_rest_target_captures_locally_{git,zfs,btrfs}=
+  and the negative control =snapshot_create_with_a_remote_server_is_the_servers=
+  (=crates/ah-cli/tests/branch_tree.rs=). On AgentHarborFS FUSE, capture,
+  branching and the parent work; =delete= needs a =snapshot.delete= control
+  request that does not exist yet (the issue named in =:status:=).

@@ -1,0 +1,91 @@
+#+TITLE: A named-starting-point launch reads no history from a parent whose exposure is unknown or inherited
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :resolved: 2026-11-21 (NSP5 fix round 3, branch =nsp5=)
+  :recorded: 2026-11-21
+  :observed_in: agent-harbor branch =nsp5= (NSP5 review round 2, nixos-ci-bare-003), based on =agents= @ 5b9246cdf89; found by reading the code, not reproduced
+  :area: =crates/ah-rest-server/src/admission.rs= (=launch_history=, =inherited_history=), =specs/Named-Starting-Points.md= NSP-AREQ12 and § "Eligibility at admission (NSP5)" step 5
+  :END:
+
+* Observed
+
+  =inherited_history= takes a lineage session's history from its admitted
+  contract only: its =llmPolicy.governedRepositories=, else the
+  repositories its contraction kept, else its closure, else *nothing*
+  (=unwrap_or_default()=). =launch_history= reads only the launch's own
+  =parentSessionId= and declared =inheritsFromSession=, one level deep.
+
+  - A parent admitted without a closure (a task with no workspace projects,
+    for example one working in a checkout of its own) has an unknown
+    exposure, and is read as having seen no repository.
+  - A parent that is itself a fork (a task launched with =parentSessionId=
+    but without a named starting point) records no history in its contract
+    (RAR3 runs on the server only for named-starting-point launches), so
+    what *its* parent saw is lost: S1 (read =gamma=) ← S2 (plain task,
+    =parentSessionId= = S1, closure without =gamma= or no closure) ← S3
+    (named-starting-point launch, =parentSessionId= = S2) is admitted on the
+    contracted view although S3's transcript carries S1's.
+
+* Expected
+
+  NSP-AREQ12: "The history rule reads the server's own record of the
+  session's lineage (what the session forks from or continues)", and a
+  launch whose history cannot be determined fails closed (never admitted
+  as if the history were empty). The lineage is followed transitively
+  through the server's records (=forked_from_session_id=,
+  =parent_session_ids=, =continues_from=), with a cycle guard, and a session
+  in the lineage whose exposure cannot be determined refuses the launch.
+
+* Suggested fix
+
+  Walk the recorded lineage of each history session (bounded, cycle-safe)
+  and unite the exposures; return an error (refusal) instead of an empty
+  list when a session's contract records neither a policy, a contraction
+  nor a closure. Extend =e2e_nsp5_hidden_fork_keeps_its_history= (or add an
+  entry) with the two-level fork and the closure-less parent, each with a
+  negative control and a falsifying mutation.
+
+* Resolution
+
+  =launch_history= (=crates/ah-rest-server/src/admission.rs=) now follows the
+  server's recorded lineage transitively from the recorded parent
+  (=parentSessionId=) and the declared =inheritsFromSession=: for each session
+  it reads the row's =parent_session_ids=, =forked_from_session_id= and
+  =continues_from= (=recorded_lineage=; an undecodable parent list refuses),
+  each session once (cycle guard), at most 256 sessions (=LINEAGE_LIMIT=).
+  Each session's exposure (=session_exposure=) is the union of its admitted
+  contract's governed repositories, its contraction's kept repositories and
+  its closure, and the row's =history_exposed_repositories= (review round 3,
+  2026-11-21: the first version took the first of the three that was
+  present, and the governed set leaves out a kept repository outside the
+  contract's =repositories= grant, which the view still holds). A session
+  that is absent or unreadable, has no admitted contract, or whose contract
+  records none of the three (an ordinary task with no workspace projects)
+  refuses the launch with the new code =session-history-undetermined= on
+  =executionProfile.namedStartingPoint=; =unwrap_or_default()= is gone. Spec:
+  =specs/Named-Starting-Points.md= § "Eligibility at admission (NSP5)" (the
+  history bullet, the new "An undeterminable history is refused" bullet, step
+  5), =specs/Execution-Profiles.md= § "Admission", =specs/REST-Service/API.md=.
+
+  Tests: =e2e_nsp5_grandparent_history_is_inherited= (S1 read gamma; S2, an
+  ordinary task under S1 on the =duo= closure; S3 named under S2 refused by
+  the history rule; negative control: the same chain from a clean session is
+  admitted on the contracted view) and
+  =e2e_nsp5_undetermined_ancestor_history_is_refused= (a named launch under a
+  closure-less ordinary task U, and under K recorded under U, are refused
+  =session-history-undetermined=, nothing prepared; negative control: a
+  determinable chain is admitted), both real ZFS; unit tests
+  =admission::tests::undeterminable_session_exposure_is_refused= and
+  =admission::tests::recorded_lineage_reads_every_link_and_refuses_an_undecodable_one=.
+  Evidence and mutations: the NSP5 section of the milestones file (fix round
+  3).
+
+  Found while fixing it: the first durable row of a task's session
+  (=task_session_record=, =crates/ah-rest-server/src/handlers/tasks.rs=)
+  recorded no lineage and, as an upsert, replaced the lineage the session
+  store had written, until the executor next persisted the session. A named
+  launch sent in that window under a fresh ordinary task read none of its
+  ancestors (the first e2e run of the undetermined test was admitted). The
+  row now records the task's =parentSessionId= as parent and fork origin.

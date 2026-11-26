@@ -1,4 +1,4 @@
-<!-- cspell:words channelsettings executorsummary extrasdefaulteditors scroller voicepanel -->
+<!-- cspell:words channelsettings executorsummary extrasdefaulteditors scroller voicepanel configuraton -->
 
 # Settings, account limits and the shared secondary-page controls (SET)
 
@@ -95,8 +95,8 @@ Top workflows the surfaces must make fast:
   this today: the hint is under 2:1).
 - **SET-7 Loading.** Skeleton rows of the final layout's height (no layout
   shift > 8 px when data arrives) or one inline "Loading …" line in
-  `--text-secondary`; a spinner only for actions. Skeleton pulse stops under
-  `prefers-reduced-motion`.
+  `--text-secondary`; a spinner only for actions. Skeleton pulse stops with
+  motion off (Design-System.md § Motion).
 - **SET-8 Banners.** Error, warning, info and success banners share one
   shape: 8 px radius, 1 px border in the tone at ≥ 3:1 against the page,
   tinted background (tone at 8–12 %), a 16 px tone icon (triangle for error/
@@ -253,15 +253,16 @@ and [Extensions-Marketplace-WebUI → default editors](../../Extensions-Marketpl
   900 px all eight fit or scroll without wrapping (they need ~900 px at 16 px
   padding: use 12 px padding or a scroller). The selected tab is also in the
   URL (`?tab=voice`) so a deep link and the story `initialTab` agree (audit).
-- **SET-51 General.** Rows: Theme, Default IDE (VS Code / Cursor /
-  Windsurf), Activity Lines (number 1–10). Each row per SET-5, each control
+- **SET-51 General.** Rows: Theme, Motion, Motion speed, Default IDE (VS
+  Code / Cursor / Windsurf), Activity Lines (number 1–10). Each row per SET-5, each control
   per SET-10–SET-16, each with a save model (SET-22).
   - **Theme** is a full-width card: the label "Theme", a one-line
     description, and below them the same theme list as the hamburger menu's
     Theme submenu ([top-bar.md TOP-64](top-bar.md), the one `ThemeList`
     component in its `page` layout), laid out as a grid of preview cards (190
     px columns, 12 px gaps; three per row in the tab's `max-w-2xl` column):
-    "System (dark/light)" first, then every theme of
+    "System (dark/light)" first (its meta text the theme it shows now,
+    "→ Graphite"), then every theme of
     [Themes.md](../Themes.md), each card the theme's name, the editor scheme
     it is modelled on as muted meta text, a leading brand check on the chosen
     one, and the live `ThemePreview` of the UI in that theme. The card is
@@ -296,6 +297,20 @@ and [Extensions-Marketplace-WebUI → default editors](../../Extensions-Marketpl
     ThemePreview items (as a radio group laid out for a page, e.g. a grid of
     preview cards), sharing the VM/state with the menu so a choice in one
     shows in the other. Delete the native select."
+  - **Motion** and **Motion speed** (the operator, 2026-11-25: "The use of
+    animations should be controlled by a configuraton value everywhere";
+    "We can also have a knob for animation speed I guess") are SET-5 rows
+    under Theme, each a shared `.segmented` control that is a
+    `role="radiogroup"` of `radio`s: Motion is System / On / Off, the
+    personal setting `ui.motion` (System, the default, follows the OS's
+    reduced-motion preference); Motion speed is Slow / Normal / Fast
+    (×1.5 / ×1 / ×0.6, the default Normal), `ui.motionSpeed`, each segment's
+    tooltip its factor. A choice applies at once (the root's `data-motion`
+    and `--motion-scale`) and is saved (auto-save, SET-22); both are `ui.*`
+    settings like `ui.theme`, in the same store. While motion is off the
+    speed segments are disabled (`aria-disabled`, the segmented control's
+    disabled look) and a click changes nothing: the speed has no effect then.
+    What the settings do is [Design-System.md → Motion](../Design-System.md#motion).
 - **SET-51a Activity feed (☐ planned, not built yet).** The personal GUI
   style settings of
   [Executive-Turn-Summary.md](../../Executive-Turn-Summary.md) ETS-AREQ14..16
@@ -556,8 +571,8 @@ Limits`, in the portal frame over the stand-in daemon
 - **SET-134 Live regions.** Saved, Copied, refresh outcomes and the view line
   are polite live regions; errors are alerts.
 - **SET-135 Motion.** Tab switch is instant (no slide); switch knob moves in
-  ≤ 150 ms; skeleton pulse and "Refreshing…" pulse stop under
-  `prefers-reduced-motion`; no infinite animation except an in-flight spinner.
+  ≤ 150 ms; skeleton pulse and "Refreshing…" pulse stop with
+  motion off (Design-System.md § Motion); no infinite animation except an in-flight spinner.
 
 ## 7. Themes
 
@@ -641,24 +656,25 @@ plus the representative stories named in the other three briefs.
 Missing stories (the capture-tooling agent adds them; stand-in data, no
 production hard-coding):
 
-- `pages-settings--keyboard-shortcuts`, `pages-settings--active-agents`,
-  `pages-settings--extras` (with installed and clamped badges),
-  `pages-settings--extras-error`;
-- `pages-settings--telemetry` with variants `--telemetry-loading`,
-  `--telemetry-forbidden`, `--telemetry-dropped-items`,
-  `--telemetry-test-running`, `--telemetry-test-failed` (a stand-in
-  `client` prop already exists on `TelemetryHealthSettings`);
-- `pages-settings--public-badge` with `--public-badge-disabled`,
-  `--public-badge-dirty`, `--public-badge-saved`,
-  `--public-badge-save-error`, `--public-badge-copy-failed` (stand-in
-  `client`/`clipboard` props exist);
-- every `Pages/Settings` story rendered inside the real `Navbar` shell
-  instead of the inline stand-in (SET-1);
-- `components-portal-channelsettings--add-menu-open` ("needs a popup-open
-  story": play clicks "Add channel") and `--test-failed`;
-- the `popups` group entries for `components-layout-executorsummary--multi-os-open`
-  and `--all-unavailable-open` (the stories exist: their play clicks the
-  trigger);
+- (Done 2026-11-26, over the stand-in settings services'
+  options, `stand-ins/settings.ts`: `pages-settings--keyboard-shortcuts`,
+  `--active-agents`, `--extras` (installed, and one clamped out of the
+  default set), `--extras-error` (the list's read refused: the reason and
+  Retry in place of the list, SET-8; until 2026-11-26 the tab threw); `--telemetry` (every process reporting),
+  `--telemetry-loading`, `--telemetry-forbidden`, `--telemetry-dropped-items`,
+  `--telemetry-test-running`, `--telemetry-test-failed`; `--public-badge`,
+  `--public-badge-disabled`, `--public-badge-dirty`, `--public-badge-saved`,
+  `--public-badge-save-error`, `--public-badge-copy-failed`. The Telemetry
+  and Public Badge tabs' clients and the snippet's clipboard are page
+  services (`SettingsServices.telemetryHealth`, `telemetryBadge`,
+  `clipboard`), so the stories need no prop of their own. Every
+  `Pages/Settings` story renders in the shell's frame, `AppPageFrame`. The
+  `popups` group lists `components-layout-executorsummary--multi-os-open`
+  and `--all-unavailable-open`.)
+- `components-portal-channelsettings--add-menu-open` and `--test-failed`:
+  deferred. `ChannelSettings` is rendered by no route today; its stories
+  are hand-written props (on the WTA-AREQ10 rule-6 allowlist), and a state
+  is added once a page renders it over stand-in services;
 - `components-forms--gallery`: one story showing input, select, number,
   switch, checkbox, segmented control and the four button kinds in rest,
   hover (forced), focus-visible (forced), error, disabled and busy, for the

@@ -278,7 +278,9 @@ fn map_add_account_error(err: crate::credentials_provider::AddAccountError) -> S
         AddAccountError::Onboard(error) => {
             let message = error.to_string();
             match error {
-                OnboardError::MissingField { .. } => ServerError::BadRequest(message),
+                OnboardError::MissingField { .. } | OnboardError::InvalidField { .. } => {
+                    ServerError::BadRequest(message)
+                }
                 OnboardError::MalformedToken { .. } => ServerError::UnprocessableEntity(message),
                 OnboardError::KeyRefused { .. } => ServerError::UnprocessableEntity(message),
                 OnboardError::ProbeUnavailable { .. } => ServerError::ServiceUnavailable(message),
@@ -418,6 +420,14 @@ mod create_account_tests {
                     help_url: "https://platform.minimax.io",
                 }),
                 |e| matches!(e, ServerError::BadRequest(m) if m.contains("group_id")),
+            ),
+            (
+                AddAccountError::Onboard(OnboardError::InvalidField {
+                    provider: "minimax",
+                    field: "region".into(),
+                    allowed: "global, cn".into(),
+                }),
+                |e| matches!(e, ServerError::BadRequest(m) if m.contains("global, cn")),
             ),
             (
                 AddAccountError::Onboard(OnboardError::KeyRefused {

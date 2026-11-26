@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The server's own `forge.provider@1.1` for GitHub, `core:github` (protocol
-//! 1.5 core providers; `specs/Forge-CI-Provider-Contracts.md` § "The core's
+//! 1.6 core providers; `specs/Forge-CI-Provider-Contracts.md` § "The core's
 //! GitHub provider"; the operator's decision (2) of 2026-11-22, PMON-M4).
 //!
 //! The GitHub side is the 2026-11-04 capture
@@ -773,7 +773,7 @@ fn stand_in_host(dir: &Path, lines: &[Value], capture: &Path, env_file: &Path) -
 
 fn hello(tenant: &str, plugins: Value) -> Value {
     json!({ "method": "hello", "scope": "tenant", "tenant": tenant,
-            "params": { "protocol": "1.5", "plugins": plugins } })
+            "params": { "protocol": "1.6", "plugins": plugins } })
 }
 
 fn invoke_line(

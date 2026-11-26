@@ -187,7 +187,7 @@ ah browser handoffs list     [--site HOST] [--since TIME] [--limit N] [--json]
 ah browser handoffs export   [--format json|csv] [--site HOST] [--since TIME]
                              [--limit N] [--output FILE]
 
-ah browser real-sites        [--site ID]... [--output-dir DIR] [--json]
+ah browser real-sites        [--site ID]... [--pack EXTENSION/PACK]... [--output-dir DIR] [--json]
 ```
 
 `handoffs` reads the measurements of past handoffs back (see
@@ -999,10 +999,11 @@ A `2xx` answer is `{ "solution": "<at most 64 KiB>", "cost_minor": <integer> }`
 flow against each site of a list the operator writes, and reports per site
 whether the flow passed, met a challenge or was blocked. The list is the
 operator's, never the repository's; the suite is opt-in and **never runs in
-CI**.
+CI**. Every run also checks each installed site pack's health check
+([Site packs' health checks](#site-packs-health-checks)).
 
 ```text
-ah browser real-sites [--site ID]... [--output-dir DIR] [--capture-dir DIR] [--json]
+ah browser real-sites [--site ID]... [--pack EXTENSION/PACK]... [--output-dir DIR] [--capture-dir DIR] [--json]
 ah browser real-sites schedule install --every <DUR> | remove | status
 ah browser real-sites sign-in --site ID [--timeout SECS]   # a console: the person signs in once
 just browser-real-sites [ARGS...]      # builds ah, then runs the command above
@@ -1022,9 +1023,12 @@ that exists is used:
 3. `$XDG_CONFIG_HOME/agent-harbor/` (or `~/.config/agent-harbor/`).
 
 The configuration file itself may be read-only (a Nix-managed symlink); only
-its directory needs to hold the suite file. With no file the command fails
-and lists the paths it looked at; there is no default list and no repository
-fallback. A suite file, or a report directory, inside a git work tree is
+its directory needs to hold the suite file. With no file and no installed
+site pack the command fails and lists the paths it looked at; there is no
+default list and no repository fallback. With no file but an installed pack,
+it runs the packs' health checks with the default retries, timeout and
+pacing. A file may list no `[[sites]]` at all and only set those defaults
+for the packs. A suite file, or a report directory, inside a git work tree is
 refused; a relative `--output-dir` is resolved against the current directory
 and through symbolic links first.
 
@@ -1067,7 +1071,8 @@ mode = "read-only"                 # read-only | agent: the site's profile mode
 ```
 
 Unknown keys are refused, as is `mode = "operator-only"` (the suite would
-load a site agents may not use).
+load a site agents may not use), and a site `id` starting with `pack-`, which
+names the site packs' health checks.
 
 **The flow.** One `ah browser run-script` per attempt, on a fresh durable
 instance of the site's own persistent profile `real-sites-<id>` (created on
@@ -1303,6 +1308,64 @@ report is still written). The code is
 `browser_real_sites_flow.js`; the hermetic tests are
 `crates/ah-cli/tests/browser_real_sites.rs` (loopback fixture sites).
 
+#### Site packs' health checks
+
+The second half of BRW-AREQ1's site list: every run checks the health check
+of each site pack of the installed Extensions and of the bundled Extensions a
+person enabled ([Extensions.md § Bundled packs (SP4)](../Extensions.md#bundled-packs-sp4);
+a test points a bundled pack's check at its loopback fixtures with the
+test-only `AH_TEST_SITE_PACK_REDIRECT`, which a run outside the test harness
+refuses) (SITE-AREQ5; the rules, the
+owners and what a broken version raises are in
+[Extensions.md § Health checks (SP3)](../Extensions.md#health-checks-sp3);
+the code is `crates/ah-cli/src/browser_site_pack_health.rs`). `--pack
+<extension>/<pack>` (repeatable) runs only those checks; `--site` alone runs
+no pack check, `--pack` alone none of the file's sites.
+
+- **Where.** Each pack has its own suite profile,
+  `real-sites-pack-<extension>-<pack>` (cut and hashed to fit a profile
+  name), whose `siteModes` are `read-only` by default and for every declared
+  domain: a health check only reads, whatever mode the pack's terms posture
+  would give an agent. A pack whose default mode is `operator-only` is not
+  run and is listed in `skipped_packs`.
+- **The gate first.** The suite asks the SP1 gate before it loads anything
+  (requester `ah browser real-sites (site-pack health check)`). An unsigned
+  version no person approved is not run: it is reported `error` /
+  `unapproved` with the approval request the gate raised or found, and the
+  site gets no request.
+- **One attempt** is three `ah browser run-script` children on one fresh
+  durable instance: the suite's flow loads `health_check.url` and judges it
+  as a start page (`browser_real_sites_flow.js`, `CFG.health = "start"`); the
+  pack's script runs on it (`run-script --pack <pack> <script> --instance
+<id>`, gate and confinement as in [Site packs](#site-packs)); when the
+  script failed or returned `healthy: false`, the flow judges the page it
+  left without loading anything (`CFG.health = "after"`). The instance is
+  stopped after the attempt, as a site's is.
+- **Outcomes.** `pass`, `challenge`, `block` and `error` as in the table
+  above, plus **`broken`**: the site answered with ordinary pages and the
+  pack's script failed on them, or the check's page answered `404` or `410`.
+  `broken` is never retried; `block` is retried at most `retries` times
+  (`[defaults]`, 0-3, default 1) after `retry_delay_ms`, a challenge never.
+- **The report** holds one `packs/<id>.json` per check, beside
+  `sites/<id>.json`: the pack, its hash, version identity and source
+  (`bundled`, `marketplace`, `unsigned`), its owner (`publisher`,
+  `workspace` or `unknown`), the profile, outcome and reason, the approval
+  request of an unapproved version, what a broken version raised
+  (`raised: { kind: "publisher_issue" | "repair_task", id, new, location }`),
+  and the attempts with their steps (`start`, `pack`, `after`), as for a
+  site: statuses, timings and tokens, never page content; a script's return
+  value is not copied into it. The summary has a line per pack. The command
+  exits `3` when a site's or a pack's outcome is `error`.
+
+The hermetic tests are `crates/ah-cli/tests/browser_site_pack_health.rs`
+(a loopback fixture site whose pages switch between a working catalog, a
+changed one, a captcha interstitial and a `403`):
+`installed_pack_health_check_scheduled_and_reported`,
+`broken_workspace_pack_raises_repair_task`,
+`broken_publisher_pack_raises_one_issue`,
+`pack_health_check_classifies_challenge_and_block` and
+`blocked_pack_site_is_not_retried_past_the_bound`.
+
 #### On a schedule
 
 `ah browser real-sites schedule install --every <DUR>` (a number and `m`,
@@ -1321,11 +1384,20 @@ schedule is the platform's per-user supervisor:
   interval, up to ten minutes of jitter), enabled with
   `systemctl --user enable --now`.
 
+The job runs `ah browser real-sites` with no filter, so each run covers the
+suite file's sites and every site pack installed at that moment: installing a
+pack schedules its health check, removing one takes it out of the schedule, and the units
+are never rewritten for it. `schedule status` lists what the next run covers
+(`sites`, `pack_checks`) and `pack_checks_scheduled`, which is false while
+no schedule is installed: the installed packs' checks are then listed as not
+scheduled (they run only when the suite is run by hand).
+
 The job runs the `ah` binary that installed it (or `--ah-bin`) in the
 directory `install` ran in (or `--working-dir`), where a development
 checkout's Electron host is found, with `AH_HOME`,
 `AH_USER_CONFIG_LOCATION`, `XDG_CONFIG_HOME`, `AGENT_BROWSER_PROFILES_DIR`,
-`AH_ELECTRON_PATH` and `PATH` carried over when set; its output goes to
+`AH_ELECTRON_PATH`, `AH_DAEMON_DB_PATH` (where a pack check's approval
+requests and repair tasks go) and `PATH` carried over when set; its output goes to
 `browser-real-sites/schedule.log` in the suite's data directory. Installing
 replaces an earlier schedule, never runs the suite at once, and never touches
 the suite file. A replaced systemd timer is restarted, so it re-arms with the
@@ -1622,7 +1694,8 @@ section is the browser's half.
 - **The gate comes first.** `ah browser run-script --pack PACK SCRIPT` finds
   the pack, checks that it is signed or that a person approved its exact
   version, and refuses the run otherwise (`SITE_PACK_UNAPPROVED`, naming the
-  approval request it raised or found; `SITE_PACK_INVALID` for an unknown
+  approval request it raised or found; `SITE_PACK_DISABLED` for a bundled pack
+  whose Extension no person has enabled; `SITE_PACK_INVALID` for an unknown
   pack or script), before any instance is created or Electron started. The
   script that runs is the pack's own bytes, those its version hash covers.
   Inside an agent session the daemon's browser host runs the gate on its own

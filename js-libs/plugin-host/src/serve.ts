@@ -45,7 +45,7 @@
  *     during its activation); no answer within the timeout
  *     (`AH_PLUGIN_HOST_SESSIONS_TIMEOUT_MS`, default 15 s; a core of an older
  *     minor drops the query) answers the plugin `unavailable`, and
- *   - calls a **core provider** on behalf of a consumer (protocol 1.5): the
+ *   - calls a **core provider** on behalf of a consumer (protocol 1.6): the
  *     supervisor names the core providers in `AH_PLUGIN_HOST_CORE_PROVIDERS`
  *     (`core:github`, the server's own `forge.provider@1.1` for GitHub, which
  *     holds the server's token; this host never sees it); a consumer's call to
@@ -87,10 +87,13 @@ import { join } from 'node:path';
 import { CapabilityBroker } from './capabilities.js';
 import { deploymentAdmitsPlugin } from './extension-points.js';
 import type { PluginManifest } from './host.js';
+import { CoreRoundTrip, type RoundTripSpec } from './core-round-trip.js';
 import {
   LiveServiceHost,
   type CollectedFrame,
   type FrameOrigin,
+  type IntentAnswer,
+  type IntentRequest,
   type SessionsAnswer,
   type SessionsRequest,
 } from './live-services.js';
@@ -144,7 +147,7 @@ function serviceTimeoutMs(): number {
 }
 
 /**
- * The host side of a call to a core provider (protocol 1.5): one
+ * The host side of a call to a core provider (protocol 1.6): one
  * `service/invoke` line per call, tagged with the consumer's tenant, and an
  * answer accepted only for a pending call of the same tenant and plugin.
  */
@@ -248,83 +251,66 @@ function pluginSessionOf(value: unknown): PluginSession | undefined {
 }
 
 /**
- * The host side of the `sessions/query` → `sessions/result` round-trip
- * (protocol 1.3): each query gets a request id the core echoes, and an answer
- * is accepted only for a pending query of the same tenant and plugin.
+ * The `sessions/query` → `sessions/result` round-trip (protocol 1.3): each
+ * query gets a request id the core echoes, and an answer is accepted only for
+ * a pending query of the same tenant and plugin.
  */
-class SessionsRoundTrip {
-  private seq = 0;
-  private readonly pending = new Map<
-    string,
-    { tenant: string; plugin: string; resolve: (a: SessionsAnswer) => void; timer: NodeJS.Timeout }
-  >();
-
-  constructor(private readonly timeoutMs: number) {}
-
-  /** Ask the core (one stdout line) and wait for its answer or the timeout. */
-  ask(request: SessionsRequest): Promise<SessionsAnswer> {
-    this.seq += 1;
-    const requestId = `${request.pluginId}:${request.tenant}:${this.seq}`;
-    return new Promise<SessionsAnswer>(resolve => {
-      const timer = setTimeout(() => {
-        this.pending.delete(requestId);
-        resolve({
-          ok: false,
-          code: 'unavailable',
-          error: `the server did not answer the sessions query within ${this.timeoutMs} ms`,
-        });
-      }, this.timeoutMs);
-      timer.unref();
-      this.pending.set(requestId, {
-        tenant: request.tenant,
-        plugin: request.pluginId,
-        resolve,
-        timer,
-      });
-      emit(
-        'sessions/query',
-        {
-          requestId,
-          plugin: request.pluginId,
-          ...(request.query.status !== undefined ? { status: request.query.status } : {}),
-        },
-        { scope: 'tenant', tenant: request.tenant },
-      );
-    });
-  }
-
-  /** Apply an inbound `sessions/result` line. */
-  answer(msg: InboundMessage): void {
-    const p = msg.params;
-    const requestId = p && typeof p['requestId'] === 'string' ? p['requestId'] : undefined;
-    const waiting = requestId !== undefined ? this.pending.get(requestId) : undefined;
-    if (!p || !requestId || !waiting) {
-      logErr(`sessions/result for no pending query (${String(requestId)}); dropped`);
-      return;
-    }
-    const routed = typeof msg.tenant === 'string' ? msg.tenant : undefined;
-    if ((routed !== undefined && routed !== waiting.tenant) || p['plugin'] !== waiting.plugin) {
-      logErr(`sessions/result ${requestId}: tenant or plugin mismatch; dropped`);
-      return;
-    }
-    this.pending.delete(requestId);
-    clearTimeout(waiting.timer);
+const SESSIONS_ROUND_TRIP: RoundTripSpec<SessionsRequest, SessionsAnswer> = {
+  requestMethod: 'sessions/query',
+  resultMethod: 'sessions/result',
+  params: request => (request.query.status !== undefined ? { status: request.query.status } : {}),
+  answerOf: p => {
     const error = asObject(p['error']);
     if (error) {
-      waiting.resolve({
+      return {
         ok: false,
         code: typeof error['code'] === 'string' ? error['code'] : 'failed',
         error: typeof error['message'] === 'string' ? error['message'] : 'sessions read refused',
-      });
-      return;
+      };
     }
     const sessions = Array.isArray(p['sessions']) ? p['sessions'] : [];
-    waiting.resolve({
+    return {
       ok: true,
       sessions: sessions.map(pluginSessionOf).filter((s): s is PluginSession => s !== undefined),
-    });
-  }
-}
+    };
+  },
+  timeoutAnswer: ms => ({
+    ok: false,
+    code: 'unavailable',
+    error: `the server did not answer the sessions query within ${ms} ms`,
+  }),
+};
+
+/**
+ * The `intent/run` → `intent/result` round-trip (protocol 1.5,
+ * specs/Intents.md § Capabilities, "Using"): a plugin's `ctx.intents.run`,
+ * which the core decides with the plugin's Extension as the origin. A core
+ * of an older minor drops `intent/run`, and the request then answers
+ * `unavailable` at the timeout.
+ */
+const INTENT_ROUND_TRIP: RoundTripSpec<IntentRequest, IntentAnswer> = {
+  requestMethod: 'intent/run',
+  resultMethod: 'intent/result',
+  params: request => ({
+    url: request.url,
+    ...(request.viewer !== undefined ? { viewer: request.viewer } : {}),
+  }),
+  answerOf: p => {
+    if (p['ok'] === true) return { ok: true };
+    const error = asObject(p['error']);
+    return {
+      ok: false,
+      code: error && typeof error['code'] === 'string' ? error['code'] : 'refused',
+      error:
+        error && typeof error['message'] === 'string' ? error['message'] : 'the intent was refused',
+    };
+  },
+  timeoutAnswer: ms => ({
+    ok: false,
+    code: 'unavailable',
+    error: `the server did not answer the intent within ${ms} ms`,
+  }),
+};
 
 /** One NDJSON line the parent writes to this host's stdin. */
 interface InboundMessage {
@@ -521,8 +507,10 @@ async function main(): Promise<void> {
   const opens = new ViewerOpens();
 
   const caps = new CapabilityBroker();
-  const sessions = new SessionsRoundTrip(sessionsTimeoutMs());
-  // Protocol 1.5: the core providers the supervisor named, called through the
+  const roundTripIo = { emit, logErr };
+  const sessions = new CoreRoundTrip(SESSIONS_ROUND_TRIP, roundTripIo, sessionsTimeoutMs());
+  const intents = new CoreRoundTrip(INTENT_ROUND_TRIP, roundTripIo, sessionsTimeoutMs());
+  // Protocol 1.6: the core providers the supervisor named, called through the
   // core; a recording the environment selects (tests only) answers in-process.
   const coreCalls = new CoreServiceRoundTrip(serviceTimeoutMs());
   const recordedCore = recordedCoreServicesFromEnv();
@@ -532,6 +520,8 @@ async function main(): Promise<void> {
     sessionsSource: request => sessions.ask(request),
     coreProviders: recordedCore?.providers ?? coreProvidersFromEnv(),
     coreServiceSource: recordedCore?.source ?? (request => coreCalls.ask(request)),
+    // Protocol 1.5: a plugin's `ctx.intents.run`, decided by the core.
+    intentsSource: request => intents.ask(request),
     onConsumerFrame: (pluginId, frame: CollectedFrame, origin) => {
       emit(
         'panel/web/frame',
@@ -817,6 +807,9 @@ async function main(): Promise<void> {
     } else if (msg.method === 'service/result') {
       // Applied as it arrives: a consumer may call a core provider during activation.
       coreCalls.answer(msg);
+    } else if (msg.method === 'intent/result') {
+      // Applied as it arrives, like a sessions result.
+      intents.answer(msg);
     } else if (ready) {
       applyMessage(msg);
     } else {

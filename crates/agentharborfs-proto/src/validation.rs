@@ -127,16 +127,23 @@ pub fn validate_request(request: &Request) -> Result<(), ValidationError> {
         | Request::SetSharedDelete((version, _))
         | Request::ShareOpen((version, _))
         | Request::StatByName((version, _))
-        | Request::BranchEndpoint((version, _)) => {
+        | Request::BranchEndpoint((version, _))
+        | Request::SnapshotDelete((version, _)) => {
             if version != b"1" {
                 return Err(ValidationError::Schema("version must be '1'".to_string()));
             }
             Ok(())
         }
-        Request::SnapshotList(version)
-        | Request::BranchList(version)
-        | Request::ListCrossProcessHandlesForPid(version)
-        | Request::HostIdentity(version) => {
+        // The two lists also have a version 2, which adds the genesis facts.
+        Request::SnapshotList(version) | Request::BranchList(version) => {
+            if version != b"1" && version.as_slice() != LIST_WITH_GENESIS_VERSION {
+                return Err(ValidationError::Schema(
+                    "version must be '1' or '2'".to_string(),
+                ));
+            }
+            Ok(())
+        }
+        Request::ListCrossProcessHandlesForPid(version) | Request::HostIdentity(version) => {
             if version != b"1" {
                 return Err(ValidationError::Schema("version must be '1'".to_string()));
             }
@@ -267,6 +274,9 @@ pub fn validate_response(response: &Response) -> Result<(), ValidationError> {
         | Response::ShareOpen(_)
         | Response::StatByName(_)
         | Response::BranchEndpoint(_)
+        | Response::BranchListWithGenesis(_)
+        | Response::SnapshotListWithGenesis(_)
+        | Response::SnapshotDelete(_)
         | Response::Error(_) => Ok(()),
         Response::HostIdentity(identity) => {
             if identity.instance_nonce.len() > crate::host_identity::MAX_INSTANCE_NONCE_LEN {

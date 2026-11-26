@@ -40,6 +40,8 @@ const pendingQueries = new Map();
 const pendingSubscribes = new Map();
 /** Pending `sessions.read` round-trips (protocol 1.3), keyed by reqId. */
 const pendingSessions = new Map();
+// Protocol 1.5: pending `intents.run` requests, by reqId.
+const pendingIntents = new Map();
 /** Live consumer sinks, keyed by host-minted subId (F3). */
 const consumerSinks = new Map();
 /** Live provider unsubscribes, keyed by host-minted subId (F3). */
@@ -142,6 +144,24 @@ async function run() {
         });
       },
     }),
+    // Protocol 1.5: the intents layer. The core decides with this plugin's
+    // Extension as the origin; a refusal rejects with an Error carrying the
+    // `code` (not-granted, invalid, unavailable, refused).
+    intents: Object.freeze({
+      run(url, options) {
+        const reqId = `intent${pluginId}-${seq++}`;
+        const viewer = options && typeof options.viewer === 'string' ? options.viewer : undefined;
+        return new Promise((resolve, reject) => {
+          pendingIntents.set(reqId, { resolve, reject });
+          parentPort.postMessage({
+            type: 'intentRun',
+            reqId,
+            url,
+            ...(viewer !== undefined ? { viewer } : {}),
+          });
+        });
+      },
+    }),
     upsertInbox(contributionId, item) {
       parentPort.postMessage({ type: 'inboxUpsert', contributionId, item });
     },
@@ -239,7 +259,7 @@ async function run() {
           pendingCalls.delete(msg.callId);
           if (msg.ok) pending.resolve(msg.value);
           else {
-            // Protocol 1.5: the broker or the (core) provider names why.
+            // Protocol 1.6: the broker or the (core) provider names why.
             const err = new Error(msg.error ?? 'service call denied');
             if (typeof msg.code === 'string') err.code = msg.code;
             pending.reject(err);
@@ -305,6 +325,21 @@ async function run() {
             });
           } else {
             pending.reject(new Error(msg.error ?? 'subscribe denied'));
+          }
+        }
+        break;
+      }
+      case 'intentResult': {
+        // Protocol 1.5: the host answered an `intents.run`.
+        const pending = pendingIntents.get(msg.reqId);
+        if (pending) {
+          pendingIntents.delete(msg.reqId);
+          if (msg.ok) {
+            pending.resolve(undefined);
+          } else {
+            const err = new Error(msg.error ?? 'the intent was refused');
+            err.code = msg.code ?? 'refused';
+            pending.reject(err);
           }
         }
         break;

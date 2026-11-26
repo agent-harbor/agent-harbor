@@ -16,7 +16,8 @@ use chrono::Utc;
 
 use super::*;
 
-fn session(id: &str, status: SessionStatus) -> Session {
+/// A session row for a test topic (shared with the stream tests).
+pub(crate) fn session(id: &str, status: SessionStatus) -> Session {
     let now = Utc::now();
     Session {
         cost: None,
@@ -99,6 +100,10 @@ fn topic(config: ActiveSessionConfig) -> ActiveSession {
     )
 }
 
+fn id(seq: EventSeq) -> EventId {
+    EventId::from(seq)
+}
+
 fn seqs(events: &[Arc<EncodedEvent>]) -> Vec<EventSeq> {
     events.iter().map(|e| e.seq()).collect()
 }
@@ -116,7 +121,7 @@ fn publish_numbers_events_and_bounds_the_ring_by_count_and_bytes() {
     }
     assert_eq!(t.last_seq(), Some(6));
     assert_eq!(t.meta().events_published, 6);
-    assert_eq!(seqs(&t.subscribe(Some(0)).backlog), vec![3, 4, 5, 6]);
+    assert_eq!(seqs(&t.subscribe(Some(id(0))).backlog), vec![3, 4, 5, 6]);
 
     // By bytes: a large event evicts older ones, and is kept alone even when
     // it exceeds the bound.
@@ -136,24 +141,24 @@ fn subscribe_serves_the_ring_after_the_cursor_and_names_the_history_gap() {
         t.publish(event(n), 1);
     }
     // Within the ring: exactly the missed events, no history.
-    let sub = t.subscribe(Some(3));
+    let sub = t.subscribe(Some(id(3)));
     assert_eq!(sub.history, None);
     assert_eq!(seqs(&sub.backlog), vec![4, 5]);
-    assert_eq!(sub.last_seq(), Some(5));
+    assert_eq!(sub.last_id(), Some(id(5)));
 
     // Caught up: nothing to send.
-    let sub = t.subscribe(Some(5));
+    let sub = t.subscribe(Some(id(5)));
     assert_eq!(sub.history, None);
     assert!(sub.backlog.is_empty());
-    assert_eq!(sub.last_seq(), Some(5));
+    assert_eq!(sub.last_id(), Some(id(5)));
 
     // Older than the ring: the gap (after 1, before 3), then the ring.
-    let sub = t.subscribe(Some(1));
+    let sub = t.subscribe(Some(id(1)));
     assert_eq!(
         sub.history,
         Some(HistoryGap {
-            after: Some(1),
-            before: Some(3)
+            after: Some(id(1)),
+            through: Some(id(2))
         })
     );
     assert_eq!(seqs(&sub.backlog), vec![3, 4, 5]);
@@ -164,7 +169,7 @@ fn subscribe_serves_the_ring_after_the_cursor_and_names_the_history_gap() {
         sub.history,
         Some(HistoryGap {
             after: None,
-            before: Some(3)
+            through: Some(id(2))
         })
     );
 }
@@ -181,14 +186,14 @@ fn topic_entered_mid_session_names_its_earlier_events_as_history() {
         sub.history,
         Some(HistoryGap {
             after: None,
-            before: Some(100)
+            through: Some(id(99))
         })
     );
     assert!(sub.backlog.is_empty());
-    assert_eq!(sub.last_seq(), Some(99));
+    assert_eq!(sub.last_id(), Some(id(99)));
     assert_eq!(t.publish(event(100), 1).seq(), 100);
     // A cursor already past the ring start needs no history.
-    assert_eq!(t.subscribe(Some(99)).history, None);
+    assert_eq!(t.subscribe(Some(id(99))).history, None);
 }
 
 #[tokio::test]
@@ -205,12 +210,12 @@ async fn unsequenced_topic_sends_subscribers_to_history_until_sequenced() {
 
     // Before the first publish: everything after the cursor is history,
     // open-ended.
-    let mut early = t.subscribe(Some(10));
+    let mut early = t.subscribe(Some(id(10)));
     assert_eq!(
         early.history,
         Some(HistoryGap {
-            after: Some(10),
-            before: None
+            after: Some(id(10)),
+            through: None
         })
     );
     assert!(early.backlog.is_empty());
@@ -226,7 +231,7 @@ async fn unsequenced_topic_sends_subscribers_to_history_until_sequenced() {
 
     // The early subscriber's history read happened to return up to 41: the
     // live 41 is dropped as a duplicate, 42 is delivered.
-    early.mark_delivered(41);
+    early.mark_delivered(id(41));
     let Some(Delivery::Event(e)) = early.recv().await else {
         panic!("the live event after the history read arrives");
     };
@@ -238,7 +243,7 @@ async fn unsequenced_topic_sends_subscribers_to_history_until_sequenced() {
         late.history,
         Some(HistoryGap {
             after: None,
-            before: Some(41)
+            through: Some(id(40))
         })
     );
     assert_eq!(seqs(&late.backlog), vec![41, 42]);
@@ -250,18 +255,18 @@ async fn cursor_ahead_of_the_topic_is_clamped_and_reported() {
     for n in 1..=3 {
         t.publish(event(n), 1);
     }
-    let mut sub = t.subscribe(Some(50));
+    let mut sub = t.subscribe(Some(id(50)));
     assert!(sub.cursor_ahead);
     assert_eq!(sub.history, None);
     assert!(sub.backlog.is_empty());
-    assert_eq!(sub.last_seq(), Some(3));
+    assert_eq!(sub.last_id(), Some(id(3)));
     // Live events after the latest still arrive.
     t.publish(event(4), 1);
     let Some(Delivery::Event(e)) = sub.recv().await else {
         panic!("the live event arrives");
     };
     assert_eq!(e.seq(), 4);
-    assert!(!t.subscribe(Some(4)).cursor_ahead);
+    assert!(!t.subscribe(Some(id(4))).cursor_ahead);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -449,7 +454,7 @@ fn publish_as_sequences_an_unsequenced_topic_and_ignores_a_retried_publish() {
     assert_eq!(topic.last_seq(), Some(6));
     assert_eq!(topic.meta().events_published, 2);
     assert_eq!(topic_renumbers_total(), renumbers);
-    assert_eq!(seqs(&topic.subscribe(Some(4)).backlog), vec![5, 6]);
+    assert_eq!(seqs(&topic.subscribe(Some(id(4))).backlog), vec![5, 6]);
 }
 
 #[tokio::test]
@@ -457,7 +462,7 @@ async fn publish_as_renumbers_a_topic_the_store_disagrees_with() {
     let topic = topic(ActiveSessionConfig::default());
     topic.publish(event(1), 1);
     topic.publish(event(2), 1);
-    let mut follower = topic.subscribe(Some(2));
+    let mut follower = topic.subscribe(Some(id(2)));
     let renumbers = topic_renumbers_total();
 
     // The store says this is its 10th event: the topic missed some.
@@ -465,10 +470,10 @@ async fn publish_as_renumbers_a_topic_the_store_disagrees_with() {
     assert_eq!(topic_renumbers_total(), renumbers + 1);
     // The follower's cursor came from the old numbering: it is told it
     // lagged, and then follows the new numbering.
-    assert!(matches!(
-        follower.recv().await,
-        Some(Delivery::Lagged { after: Some(2) })
-    ));
+    match follower.recv().await {
+        Some(Delivery::Lagged { after }) => assert_eq!(after, Some(id(2))),
+        other => panic!("expected the follower to be told it lagged, got {other:?}"),
+    }
     topic.publish_as(11, event(11), 1);
     match follower.recv().await {
         Some(Delivery::Event(e)) => assert_eq!(e.seq(), 11),
@@ -476,13 +481,218 @@ async fn publish_as_renumbers_a_topic_the_store_disagrees_with() {
     }
     // The ring holds only the new numbering; a subscriber from before it
     // reads the rest from history.
-    let late = topic.subscribe(Some(2));
+    let late = topic.subscribe(Some(id(2)));
     assert_eq!(seqs(&late.backlog), vec![10, 11]);
     assert_eq!(
         late.history,
         Some(HistoryGap {
-            after: Some(2),
-            before: Some(10)
+            after: Some(id(2)),
+            through: Some(id(9))
         })
     );
+}
+
+#[test]
+fn event_ids_are_ordered_and_written_as_seq_or_seq_dot_sub() {
+    let producer = EventId::new(7, 0);
+    let hub_after_it = EventId::new(7, 2);
+    assert!(EventId::new(6, 9) < producer && producer < EventId::new(7, 1));
+    assert!(hub_after_it < EventId::new(8, 0));
+    assert_eq!(producer.to_string(), "7");
+    assert_eq!(hub_after_it.to_string(), "7.2");
+    assert_eq!("7".parse(), Ok(producer));
+    assert_eq!("7.0".parse(), Ok(producer));
+    assert_eq!("7.2".parse(), Ok(hub_after_it));
+    for bad in [
+        "",
+        ".",
+        "7.",
+        ".2",
+        "-1",
+        "+7",
+        "7.2.1",
+        "7 ",
+        "x",
+        "99999999999999999999",
+    ] {
+        assert_eq!(bad.parse::<EventId>(), Err(EventIdParseError), "{bad:?}");
+    }
+}
+
+fn producer_topic() -> ActiveSession {
+    let topic = topic(ActiveSessionConfig::default());
+    assert_eq!(
+        topic.fix_numbering(Numbering::Producer),
+        Numbering::Producer
+    );
+    topic
+}
+
+fn ids(events: &[Arc<EncodedEvent>]) -> Vec<String> {
+    events.iter().map(|e| e.id().to_string()).collect()
+}
+
+#[test]
+fn producer_topic_numbers_uploads_by_their_seq_and_hub_events_as_p_dot_k() {
+    let topic = producer_topic();
+    // The registration's status, before any upload: the store's first event.
+    assert_eq!(topic.publish_as(1, event(100), 1).id().to_string(), "0.1");
+    for seq in 1..=2 {
+        let published = topic.publish_producer(seq, event(seq), 1).expect("published");
+        assert_eq!(published.id(), id(seq));
+    }
+    // A hub event after upload 2, the store's 4th event.
+    assert_eq!(topic.publish_as(4, event(101), 1).id().to_string(), "2.4");
+    topic.publish_producer(3, event(3), 1).expect("published");
+
+    assert_eq!(
+        ids(&topic.subscribe(None).backlog),
+        ["0.1", "1", "2", "2.4", "3"]
+    );
+    // A resume across the hub's event inside the ring delivers it once.
+    assert_eq!(
+        ids(&topic.subscribe(Some(id(1))).backlog),
+        ["2", "2.4", "3"]
+    );
+    assert_eq!(
+        ids(&topic.subscribe(Some(EventId::new(2, 4))).backlog),
+        ["3"]
+    );
+    assert_eq!(topic.history_only(), None);
+}
+
+#[test]
+fn a_retransmitted_upload_is_not_published_again() {
+    let topic = producer_topic();
+    let first = topic.publish_producer(1, event(1), 1).expect("published");
+    topic.publish_producer(2, event(2), 1).expect("published");
+    let again = topic.publish_producer(1, event(1), 1).expect("the ring's copy");
+    assert!(Arc::ptr_eq(&first, &again));
+    assert_eq!(topic.meta().events_published, 2);
+    assert_eq!(ids(&topic.subscribe(None).backlog), ["1", "2"]);
+}
+
+#[tokio::test]
+async fn increasing_producer_numbers_with_gaps_are_published() {
+    // An uploader that numbers every frame (PTY data too): its agent
+    // events' numbers increase with gaps.
+    let topic = producer_topic();
+    topic.publish_producer(3, event(3), 1).expect("published");
+    let mut follower = topic.subscribe(Some(id(3)));
+    topic.publish_producer(7, event(7), 1).expect("published past a gap");
+    match follower.recv().await {
+        Some(Delivery::Event(e)) => assert_eq!(e.id(), id(7)),
+        other => panic!("expected event 7 live, got {other:?}"),
+    }
+    assert_eq!(
+        topic.history_only(),
+        None,
+        "a gap is no reason to serve from history"
+    );
+    assert_eq!(ids(&topic.subscribe(None).backlog), ["3", "7"]);
+    // A retransmission is still not published again.
+    assert!(topic.publish_producer(5, event(5), 1).is_none());
+    assert_eq!(topic.meta().events_published, 2);
+}
+
+#[test]
+fn producer_frames_on_a_store_numbered_topic_turn_it_history_only() {
+    let topic = topic(ActiveSessionConfig::default());
+    topic.publish_as(1, event(1), 1);
+    assert_eq!(topic.numbering(), Some(Numbering::Store));
+    assert!(topic.publish_producer(1, event(1), 1).is_none());
+    assert_eq!(topic.history_only(), Some(HistoryOnlyReason::SourceChanged));
+    // The numbering never changes while the topic lives.
+    assert_eq!(topic.fix_numbering(Numbering::Producer), Numbering::Store);
+}
+
+#[test]
+fn a_producer_topic_entered_after_a_restart_names_its_earlier_events_as_history() {
+    let topic = ActiveSession::new(
+        ActiveSessionMeta::new(session("s1", SessionStatus::Running)),
+        SEQ_UNKNOWN,
+        ActiveSessionConfig::default(),
+    );
+    assert_eq!(
+        topic.fix_numbering(Numbering::Producer),
+        Numbering::Producer
+    );
+    // 56 uploads so far; the store holds 10 events (the hub's own among them).
+    assert!(topic.sequence_producer_from(56, 10));
+    let sub = topic.subscribe(Some(id(50)));
+    assert_eq!(
+        sub.history,
+        Some(HistoryGap {
+            after: Some(id(50)),
+            through: Some(EventId::new(56, 10))
+        })
+    );
+    assert!(!sub.cursor_ahead);
+    // A client holding a hub event of before the restart is not ahead.
+    assert!(!topic.subscribe(Some(EventId::new(56, 9))).cursor_ahead);
+
+    assert_eq!(topic.publish_as(11, event(11), 1).id().to_string(), "56.11");
+    assert_eq!(
+        topic.publish_producer(57, event(57), 1).expect("published").id(),
+        id(57)
+    );
+    let resumed = topic.subscribe(Some(EventId::new(56, 10)));
+    assert_eq!(resumed.history, None);
+    assert_eq!(ids(&resumed.backlog), ["56.11", "57"]);
+}
+
+#[tokio::test]
+async fn a_restarted_producer_turns_its_topic_history_only() {
+    let topic = producer_topic();
+    topic.publish_producer(1, event(1), 1).expect("published");
+    let mut follower = topic.subscribe(Some(id(1)));
+    topic.producer_restarted();
+    assert_eq!(
+        topic.history_only(),
+        Some(HistoryOnlyReason::ProducerRestarted)
+    );
+    assert!(matches!(
+        follower.recv().await,
+        Some(Delivery::Lagged { .. })
+    ));
+}
+
+/// HHP-M5: a new recording generation (ingest's generation-change path,
+/// `ingest_facts::generation_changed`) both invalidates the topic's ingest
+/// facts and turns a producer-numbered topic history-only, since the new
+/// generation's uploads number from 1 again; a store-numbered topic keeps
+/// its ring.
+#[tokio::test]
+async fn a_generation_change_invalidates_the_facts_and_restarts_the_producer() {
+    let producer = producer_topic();
+    producer.publish_producer(1, event(1), 1).expect("published");
+    let mut follower = producer.subscribe(Some(id(1)));
+    let version = producer.ingest().version();
+    crate::ingest_facts::generation_changed_on(&producer);
+    assert!(
+        !producer.ingest().still(version),
+        "the facts were invalidated"
+    );
+    assert_eq!(producer.ingest().snapshot().1, None);
+    assert_eq!(
+        producer.history_only(),
+        Some(HistoryOnlyReason::ProducerRestarted)
+    );
+    assert!(matches!(
+        follower.recv().await,
+        Some(Delivery::Lagged { .. })
+    ));
+
+    let store = topic(ActiveSessionConfig::default());
+    assert_eq!(store.fix_numbering(Numbering::Store), Numbering::Store);
+    store.publish_as(1, event(1), 1);
+    let version = store.ingest().version();
+    crate::ingest_facts::generation_changed_on(&store);
+    assert!(!store.ingest().still(version), "the facts were invalidated");
+    assert_eq!(
+        store.history_only(),
+        None,
+        "a store-numbered topic keeps its ring"
+    );
+    assert_eq!(seqs(&store.subscribe(None).backlog), [1]);
 }
