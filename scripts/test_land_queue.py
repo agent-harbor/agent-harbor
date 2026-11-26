@@ -1681,6 +1681,35 @@ class QueueTests(Harness, unittest.TestCase):
         self.register_said = err.getvalue()
         return code
 
+    def test_a_fresh_clone_is_named_for_its_missing_hook_and_sibling(self) -> None:
+        """2026-11-26: roster's b44489f034 was pushed from a fresh clone, which
+        has only git's sample hooks, so its push ran no check at all."""
+
+        clone = self.clone(self.origin, "workspace/agent-harbor")
+        problems = lq.push_setup_problems(clone)
+        self.assertEqual(len(problems), 2, problems)
+        self.assertIn(f"repro hooks ensure --vcs {clone}", problems[0])
+        self.assertIn("reprobuild-llm-agent-packages", problems[1])
+
+        hook = Path(self.out(clone, "rev-parse", "--path-format=absolute", "--git-path", "hooks/pre-push"))
+        hook.write_text("#!/usr/bin/env sh\n# reprobuild hook dispatcher protocol=2\nexit 0\n")
+        hook.chmod(0o755)
+        (clone.parent / "reprobuild-llm-agent-packages" / ".git").mkdir(parents=True)
+        self.assertEqual(lq.push_setup_problems(clone), [])
+        (clone / "sub").mkdir()
+        self.assertEqual(lq.push_setup_problems(clone / "sub"), [], "any directory of the checkout")
+        hook.chmod(0o644)
+        self.assertEqual(len(lq.push_setup_problems(clone)), 1, "a hook git will not run is no hook")
+        self.assertEqual(lq.push_setup_problems(self.tmp / "workspace"), [], "not a checkout: nothing to say")
+
+    def test_register_from_a_fresh_clone_registers_and_warns(self) -> None:
+        clone = self.clone(self.origin, "fresh/agent-harbor")
+        with contextlib.chdir(clone):
+            self.assertEqual(self.register_cli("--session", "host-one:one@mgr", "--hub", "test-hub"), 0)
+        self.assertIsNotNone(self.manager_store.registration("reg"))
+        self.assertIn("no managed pre-push hook", self.register_said)
+        self.assertIn("repro hooks ensure --vcs", self.register_said)
+
     def test_register_refuses_a_handle_the_hub_does_not_know(self) -> None:
         (self.control / "unknown").write_text("host-x:x@mgr")
         self.assertNotEqual(self.register_cli("--session", "host-x:x@mgr", "--hub", "test-hub"), 0)

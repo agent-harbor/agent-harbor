@@ -758,6 +758,49 @@ def missing_store(start: Path, env: dict[str, str] | None = None) -> str | None:
     )
 
 
+#: The first lines of reprobuild's managed hook dispatcher (``repro hooks ensure --vcs``).
+_MANAGED_HOOK_MARKER = "# reprobuild hook dispatcher"
+#: A sibling checkout ``repro.nim`` imports by relative path and ``repro.lock`` does not pin.
+SIBLING_REPOS = ("reprobuild-llm-agent-packages",)
+
+
+def push_setup_problems(checkout: Path) -> list[str]:
+    """What a checkout lacks for its pushes to run the gate, one warning each; empty if nothing.
+
+    A fresh ``git clone`` has only git's sample hooks, so a push from it runs
+    no pre-push check at all, and says nothing (roster's b44489f034, 2026-11-26;
+    only the queue's gate of the merged tree caught its clippy error). And
+    ``repro.nim`` imports ``../reprobuild-llm-agent-packages``, which
+    ``repro.lock`` does not pin, so without that sibling no dev shell starts.
+    Not a git checkout: nothing to say.
+    """
+
+    top = git(checkout, "rev-parse", "--show-toplevel", check=False, timeout=10)
+    if top.returncode != 0 or not top.stdout.strip():
+        return []
+    root = Path(top.stdout.strip())
+    problems = []
+    hook = git(root, "rev-parse", "--path-format=absolute", "--git-path", "hooks/pre-push", check=False, timeout=10)
+    path = Path(hook.stdout.strip()) if hook.returncode == 0 and hook.stdout.strip() else None
+    try:
+        managed = path is not None and os.access(path, os.X_OK) and _MANAGED_HOOK_MARKER in path.read_text(
+            encoding="utf-8", errors="replace")[:500]
+    except OSError:
+        managed = False
+    if not managed:
+        problems.append(
+            f"{root} has no managed pre-push hook ({path or 'hooks/pre-push'}), so a push from it runs no "
+            f"check at all. Run: repro hooks ensure --vcs {root}"
+        )
+    for name in SIBLING_REPOS:
+        if not (root.parent / name / ".git").exists():
+            problems.append(
+                f"{root.parent / name} is missing: repro.nim imports it and repro.lock does not pin it, so no "
+                f"dev shell starts. Create it beside {root.name} (a clone or a worktree of {name})."
+            )
+    return problems
+
+
 def pre_push_check(env: dict[str, str], cwd: Path, repo: str = REPO) -> str | None:
     """Why this push must be refused (§1), or None. Fails open when the store is absent.
 
@@ -2739,6 +2782,10 @@ def main(argv: list[str] | None = None) -> int:
             by = os.environ.get("USER", "") + "@" + socket.gethostname()
             reg = register(store, args.branch, args.session, by, manager=args.manager)
             print(f"registered {reg.repo} {reg.branch} -> {reg.session}" + (f" (manager {reg.manager})" if reg.manager else ""))
+            # A warning, not a refusal: a manager may register from its own
+            # checkout, not the one the session pushes from.
+            for problem in push_setup_problems(Path.cwd()):
+                print(f"land-queue: warning: {problem}", file=sys.stderr)
         elif args.command == "close":
             close(store, args.branch)
             print(f"closed {args.repo} {args.branch}")
