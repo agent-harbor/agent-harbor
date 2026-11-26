@@ -4972,6 +4972,15 @@ export class AutomationRpcServer {
             timeout: timeoutMs,
             mode: request.options?.thinkingLevel,
             attachments: request.options?.attachments,
+            // Sent whether or not the client streams, and before the answer,
+            // so `ah ask -v` records what was sent even when the submit then
+            // fails or times out.
+            onDelivery: delivery =>
+              this.sendNotification('researchBriefDelivery', {
+                sessionId,
+                provider: request.provider,
+                delivery,
+              }),
           });
       const requestedAttachments = request.options?.attachments ?? [];
       let attached: AttachedFileInfo[] | undefined;

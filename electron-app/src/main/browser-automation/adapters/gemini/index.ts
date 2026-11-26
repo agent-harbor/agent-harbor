@@ -59,6 +59,7 @@ import {
   type VerifyLoginOptions,
   type DeepResearchOptions,
   type AttachedFileInfo,
+  type DeliveryRecord,
 } from '../types.js';
 import { createHash } from 'node:crypto';
 import {
@@ -67,6 +68,8 @@ import {
   countAttachmentNames,
   filePayloads,
   loadAttachments,
+  reportDelivery,
+  textDigest,
   waitForAttachmentNames,
   type LoadedAttachment,
 } from '../attachments.js';
@@ -982,6 +985,8 @@ export class GeminiAdapter
     // Real attachments (`ah ask --upload`) go on first, and must all show
     // under their own names before the question is typed as the message.
     let attached: AttachedFileInfo[] | undefined;
+    // What is about to be sent, reported just before the send (`-v` logs).
+    let delivery: DeliveryRecord = { attachments: [], message: textDigest(prompt) };
     if (options?.attachments && options.attachments.length > 0) {
       if (prompt.length > GeminiAdapter.LARGE_PROMPT_PASTE_THRESHOLD) {
         throw new ChatError(
@@ -997,6 +1002,7 @@ export class GeminiAdapter
       });
       attached = files.map(f => f.info);
       await this.typeIntoInput(frame, prompt);
+      delivery = { attachments: attached, message: textDigest(prompt) };
     } else if (prompt.length > GeminiAdapter.LARGE_PROMPT_PASTE_THRESHOLD) {
       const sep = prompt.indexOf('\n\n');
       const lead = sep > 0 ? prompt.slice(0, sep).trim() : '';
@@ -1005,16 +1011,22 @@ export class GeminiAdapter
         lead.length > 0 &&
         lead.length <= 1000 &&
         body.length > GeminiAdapter.LARGE_PROMPT_PASTE_THRESHOLD;
-      await this.uploadTextAsFile(frame, useLead ? body : prompt);
-      await this.typeIntoInput(
-        frame,
-        useLead
-          ? lead
-          : 'Please review the attached document thoroughly and report your findings in detail.',
-      );
+      const fileText = useLead ? body : prompt;
+      const messageText = useLead
+        ? lead
+        : 'Please review the attached document thoroughly and report your findings in detail.';
+      await this.uploadTextAsFile(frame, fileText);
+      await this.typeIntoInput(frame, messageText);
+      delivery = {
+        attachments: [],
+        message: textDigest(messageText),
+        body: { as: 'review.md', ...textDigest(fileText) },
+      };
     } else {
       await this.typeIntoInput(frame, prompt);
     }
+
+    reportDelivery(options?.onDelivery, delivery);
 
     // Step 2: Click the send button, fall back to pressing Enter.
     try {

@@ -632,6 +632,16 @@ class MockAdapter {
   async selectModel() {}
 
   async *submitPrompt(frame, prompt, options) {
+    // With \`deliverThenTimeOut\` set, report a delivery (as a real adapter
+    // does just before sending) and then a wait that ran out.
+    if (globalThis.__automationRpcTestState.deliverThenTimeOut) {
+      options?.onDelivery?.({
+        attachments: [{ name: 'a.md', bytes: 1, sha256: 'ab' }],
+        message: { chars: 26, sha256: 'cd' },
+      });
+      yield { event: 'failed', error: 'timed out', errorCode: 'Timeout', recoverable: true };
+      return;
+    }
     yield { event: 'started', model: 'mock-model' };
     yield { event: 'text_delta', content: 'mock content' };
     // With \`echoAttachments\` set, report attaching what was asked for, as a
@@ -7807,10 +7817,13 @@ test.describe('submitResearchBrief with attachments', () => {
     provider: string,
     attachments: unknown,
     id: number,
-    options: { echo?: boolean; deepResearch?: boolean } = {},
+    options: { echo?: boolean; deepResearch?: boolean; deliverThenTimeOut?: boolean } = {},
+    notifications: Array<Record<string, unknown>> = [],
   ): Promise<Record<string, unknown>> {
     return withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
       (state as { echoAttachments?: boolean }).echoAttachments = options.echo === true;
+      (state as { deliverThenTimeOut?: boolean }).deliverThenTimeOut =
+        options.deliverThenTimeOut === true;
       const server = new AutomationRpcServer();
       const profilePath = testProfilePath(`attachments-${provider}-${id}`);
       (
@@ -7842,6 +7855,7 @@ test.describe('submitResearchBrief with attachments', () => {
           },
           id,
         );
+        notifications.push(...messages.filter(message => message.id === undefined));
         return rpcResponse(messages, id);
       } finally {
         await shutdownServer(server);
@@ -7890,6 +7904,27 @@ test.describe('submitResearchBrief with attachments', () => {
     expect(response.error).toMatchObject({
       code: JsonRpcErrorCode.StreamingError,
       message: expect.stringContaining('did not report attaching "a.md", "b.zip"'),
+    });
+  });
+
+  test('the delivery record reaches the client before a submit that times out, without streaming', async () => {
+    const notifications: Array<Record<string, unknown>> = [];
+    const response = await submitWithAttachments(
+      'gemini',
+      files,
+      2507,
+      { deliverThenTimeOut: true },
+      notifications,
+    );
+    expect(response.error).toMatchObject({ data: { errorCode: 'Timeout' } });
+    const delivery = notifications.find(n => n.method === 'researchBriefDelivery');
+    expect(delivery, JSON.stringify(notifications)).toBeTruthy();
+    expect(delivery!.params).toMatchObject({
+      provider: 'gemini',
+      delivery: {
+        attachments: [{ name: 'a.md', bytes: 1, sha256: 'ab' }],
+        message: { chars: 26, sha256: 'cd' },
+      },
     });
   });
 

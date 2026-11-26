@@ -1002,6 +1002,26 @@ difference), prints one line per file to stderr
 `"attachments": [{"name", "bytes", "sha256"}]` to each successful result in
 `--json`. A reviewer's answer can then be tied to exactly what it was given.
 
+☐ **`-v` records the delivery of every submission, whatever its outcome.**
+With `-v`, `ah ask` logs to stderr, per service, before it contacts the
+service: the prompt it sends (`ask [gemini] submitting: prompt <chars> chars,
+sha256 <hex>`) and one line per `--upload` file (`… submitting: upload <name>
+(<bytes> bytes, sha256 <hex>)`). Just before the adapter sends the message, the
+automation host reports what it put into the composer (the
+`researchBriefDelivery` notification, sent whether or not the client streams),
+and `ah ask` logs it: one line per attached file (`… delivered: attachment
+<name> (<bytes> bytes, sha256 <hex>)`), the typed message (`… delivered: typed
+message <chars> chars, sha256 <hex>`), and one line saying how the rest of the
+prompt went: `… delivered: PASTED prompt text as a "Pasted text" attachment,
+…` (ChatGPT), `… delivered: prompt text SENT AS review.md, …` (Gemini), or
+`… delivered: whole prompt typed; nothing pasted`. Lengths are Unicode code
+points; digests are SHA-256 of the UTF-8 text or of the file's bytes. Because
+the record is sent before the message, a submit that then fails or times out
+still has these lines. A failed submit with no delivery record logs
+`… delivered: nothing reported before the failure`: either the message was not
+sent (for example an attachment did not show) or the host predates delivery
+records.
+
 ☐ **A timeout is reported as a timeout.** This replaces the unqualified
 `--timeout <SECONDS>  Per-service timeout (default: 120)` above. When the wait
 for the answer ends before the answer has settled, either at `--timeout` or at

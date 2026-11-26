@@ -26,7 +26,7 @@ import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import type { Frame } from 'playwright';
 import { ChatError } from './errors.js';
-import type { AttachedFileInfo, AttachmentSpec } from './types.js';
+import type { AttachedFileInfo, AttachmentSpec, DeliveryRecord, TextDigest } from './types.js';
 
 /** A file read for attaching: the bytes to send and their description. */
 export interface LoadedAttachment {
@@ -158,4 +158,35 @@ export function filePayloads(
   loaded: LoadedAttachment[],
 ): Array<{ name: string; mimeType: string; buffer: Buffer }> {
   return loaded.map(file => ({ name: file.name, mimeType: file.mimeType, buffer: file.data }));
+}
+
+/** Length of `text` in Unicode code points (not UTF-16 units). */
+export function codePointLength(text: string): number {
+  let count = 0;
+  for (const _ of text) count++;
+  return count;
+}
+
+/** The code-point length and UTF-8 SHA-256 of `text`. */
+export function textDigest(text: string): TextDigest {
+  return {
+    chars: codePointLength(text),
+    sha256: createHash('sha256').update(text, 'utf8').digest('hex'),
+  };
+}
+
+/**
+ * Report `record` through `onDelivery`. A failing observer must not change
+ * what the submit does, so its error is logged and dropped.
+ */
+export function reportDelivery(
+  onDelivery: ((record: DeliveryRecord) => void) | undefined,
+  record: DeliveryRecord,
+): void {
+  if (!onDelivery) return;
+  try {
+    onDelivery(record);
+  } catch (error) {
+    console.warn('[attachments] onDelivery observer failed:', error);
+  }
 }

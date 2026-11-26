@@ -344,6 +344,35 @@ export interface SubmitOptions {
   attachments?: AttachmentSpec[];
   /** How long to wait for every attachment to show (default 120000 ms). */
   attachConfirmTimeoutMs?: number;
+  /**
+   * Called once, just before the message is sent, with what is being sent
+   * (`ah ask -v` logs it). It is called before the send so that a submit that
+   * then fails or times out still leaves a record of what the service got.
+   */
+  onDelivery?: (record: DeliveryRecord) => void;
+}
+
+/** A text as a delivery record describes it. */
+export interface TextDigest {
+  /** Length in Unicode code points. */
+  chars: number;
+  /** Lowercase hex SHA-256 of its UTF-8 encoding. */
+  sha256: string;
+}
+
+/** What a submit put into the composer before sending it. */
+export interface DeliveryRecord {
+  /** The real attachments (`SubmitOptions.attachments`), as sent. */
+  attachments: AttachedFileInfo[];
+  /** The text typed as the message. */
+  message: TextDigest;
+  /**
+   * Prompt text the adapter delivered as an attachment of its own instead of
+   * typing it: `pasted` (ChatGPT turns a large paste into a "Pasted text"
+   * attachment) or `review.md` (Gemini uploads it as a file of that name).
+   * Absent when the whole prompt was typed.
+   */
+  body?: TextDigest & { as: 'pasted' | 'review.md' };
 }
 
 /** One file to attach (`SubmitOptions.attachments`). */

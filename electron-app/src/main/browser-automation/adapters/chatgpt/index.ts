@@ -33,6 +33,7 @@ import {
   type ExportFormat,
   type ExportedChat,
   type AttachedFileInfo,
+  type DeliveryRecord,
 } from '../types.js';
 import {
   DEFAULT_ATTACH_CONFIRM_TIMEOUT_MS,
@@ -40,6 +41,8 @@ import {
   countAttachmentNames,
   filePayloads,
   loadAttachments,
+  reportDelivery,
+  textDigest,
   waitForAttachmentNames,
   type LoadedAttachment,
 } from '../attachments.js';
@@ -754,6 +757,8 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
     // Real attachments (`ah ask --upload`) go on first, and must all show
     // before the question is typed; the question is then the whole message.
     let attached: AttachedFileInfo[] | undefined;
+    // What is about to be sent, reported just before the send (`-v` logs).
+    let delivery: DeliveryRecord = { attachments: [], message: textDigest(prompt) };
     if (options?.attachments && options.attachments.length > 0) {
       if (prompt.length > ChatGptAdapter.LARGE_PROMPT_PASTE_THRESHOLD) {
         throw new ChatError(
@@ -770,6 +775,7 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
       );
       attached = files.map(f => f.info);
       await this.enterComposerText(frame, prompt);
+      delivery = { attachments: attached, message: textDigest(prompt) };
     } else if (prompt.length > ChatGptAdapter.LARGE_PROMPT_PASTE_THRESHOLD) {
       // `ah ask -f <file> "<question>"` (and `--attach-bundle`) joins sections
       // with "\n\n---\n\n", placing the question at the end. Also support
@@ -800,6 +806,11 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
       await this.pasteAsAttachment(frame, attachmentText);
       await this.enterComposerText(frame, messageText);
       sentText = messageText;
+      delivery = {
+        attachments: [],
+        message: textDigest(messageText),
+        body: { as: 'pasted', ...textDigest(attachmentText) },
+      };
     } else {
       await this.enterComposerText(frame, prompt);
     }
@@ -809,6 +820,8 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
     await frame
       .evaluate(markChatGptPriorAnswers, ChatGptAdapter.PRIOR_ANSWER_MARKER)
       .catch(() => 0);
+
+    reportDelivery(options?.onDelivery, delivery);
 
     // Step 2: Click the send button, fall back to pressing Enter, and make sure
     // the message actually left the composer.

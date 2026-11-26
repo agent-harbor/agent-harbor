@@ -31,7 +31,12 @@ import { join } from 'node:path';
 import { launchTestBrowser } from './test-browser-utils.js';
 import { ChatGptAdapter } from '../chatgpt/index.js';
 import { GeminiAdapter } from '../gemini/index.js';
-import type { AttachedFileInfo, AttachmentSpec, ChatStreamEvent } from '../types.js';
+import type {
+  AttachedFileInfo,
+  AttachmentSpec,
+  ChatStreamEvent,
+  DeliveryRecord,
+} from '../types.js';
 import {
   interactiveChatPage,
   type InteractiveChatPageOptions,
@@ -93,6 +98,19 @@ function makeFiles(): { separate: AttachmentSpec[]; zip: AttachmentSpec } {
 }
 
 const QUESTION = 'Review the attached files and list every inconsistency.';
+
+/** What a delivery record says about `text`: code points and UTF-8 SHA-256. */
+function digest(text: string): { chars: number; sha256: string } {
+  return {
+    chars: [...text].length,
+    sha256: createHash('sha256').update(text, 'utf8').digest('hex'),
+  };
+}
+
+/** A prompt long enough that the adapters send its body as an attachment. */
+const LEAD = 'Review the document below.';
+const LONG_BODY = 'Spec text line.\n'.repeat(1000);
+const LONG_PROMPT = `${LEAD}\n\n${LONG_BODY}`;
 const CHATGPT_ORIGIN = 'https://chatgpt.test';
 const GEMINI_ORIGIN = 'https://gemini.test';
 
@@ -234,14 +252,17 @@ test.describe('submitPrompt attaches real files', () => {
   test('ChatGPT: three separate files are attached unchanged, then the question is sent', async () => {
     test.setTimeout(90000);
     await openChatGpt(page, { fileInput: 'multiple' });
+    const deliveries: DeliveryRecord[] = [];
     const outcome = await collect(
       new ChatGptAdapter().submitPrompt(page.mainFrame(), QUESTION, {
         timeout: 30000,
         attachments: files.separate,
+        onDelivery: record => deliveries.push(record),
       }),
     );
     expect(outcome.thrown).toBeUndefined();
     const expected = files.separate.map(described);
+    expect(deliveries).toEqual([{ attachments: expected, message: digest(QUESTION) }]);
     expect(completed(outcome)?.attachments).toEqual(expected);
     expect(await received(page)).toEqual(asReceived(expected));
     expect(await sent(page)).toEqual({
@@ -311,14 +332,17 @@ test.describe('submitPrompt attaches real files', () => {
   test('Gemini: three separate files are dropped unchanged, then the question is sent', async () => {
     test.setTimeout(90000);
     await openGemini(page, { dropZone: true });
+    const deliveries: DeliveryRecord[] = [];
     const outcome = await collect(
       new GeminiAdapter().submitPrompt(page.mainFrame(), QUESTION, {
         timeout: 30000,
         attachments: files.separate,
+        onDelivery: record => deliveries.push(record),
       }),
     );
     expect(outcome.thrown).toBeUndefined();
     const expected = files.separate.map(described);
+    expect(deliveries).toEqual([{ attachments: expected, message: digest(QUESTION) }]);
     expect(completed(outcome)?.attachments).toEqual(expected);
     expect(await received(page)).toEqual(asReceived(expected));
     expect(await sent(page)).toEqual({ prompt: QUESTION, files: files.separate.map(f => f.name) });
@@ -369,5 +393,37 @@ test.describe('submitPrompt attaches real files', () => {
     expect(outcome.thrown?.message).toContain('"data.json"');
     expect(completed(outcome)).toBeUndefined();
     expect(await sent(page)).toBeUndefined();
+  });
+  test('ChatGPT: a long prompt reports its pasted body and the typed message', async () => {
+    test.setTimeout(90000);
+    await openChatGpt(page, {});
+    const deliveries: DeliveryRecord[] = [];
+    const outcome = await collect(
+      new ChatGptAdapter().submitPrompt(page.mainFrame(), LONG_PROMPT, {
+        timeout: 30000,
+        onDelivery: record => deliveries.push(record),
+      }),
+    );
+    expect(outcome.thrown).toBeUndefined();
+    expect(deliveries).toEqual([
+      { attachments: [], message: digest(LEAD), body: { as: 'pasted', ...digest(LONG_BODY) } },
+    ]);
+  });
+
+  test('Gemini: a long prompt reports its review.md body and the typed message', async () => {
+    test.setTimeout(90000);
+    await openGemini(page, { dropZone: true });
+    const deliveries: DeliveryRecord[] = [];
+    const outcome = await collect(
+      new GeminiAdapter().submitPrompt(page.mainFrame(), LONG_PROMPT, {
+        timeout: 30000,
+        onDelivery: record => deliveries.push(record),
+      }),
+    );
+    expect(outcome.thrown).toBeUndefined();
+    expect(deliveries).toEqual([
+      { attachments: [], message: digest(LEAD), body: { as: 'review.md', ...digest(LONG_BODY) } },
+    ]);
+    expect((await received(page)).map(f => f.sha256)).toEqual([digest(LONG_BODY).sha256]);
   });
 });

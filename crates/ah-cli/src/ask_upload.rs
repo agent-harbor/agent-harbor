@@ -75,6 +75,104 @@ impl From<&UploadFile> for AttachedFile {
     }
 }
 
+/// A text as a delivery record describes it (`TextDigest` in the adapters'
+/// `types.ts`): its length in Unicode code points and the SHA-256 of its UTF-8.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TextDigest {
+    pub(crate) chars: u64,
+    pub(crate) sha256: String,
+}
+
+/// Prompt text an adapter delivered as an attachment of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DeliveredBody {
+    /// `pasted` (a ChatGPT "Pasted text" attachment) or `review.md` (a file
+    /// Gemini was given under that name).
+    #[serde(rename = "as")]
+    pub(crate) delivered_as: String,
+    pub(crate) chars: u64,
+    pub(crate) sha256: String,
+}
+
+/// What the automation host reports a submit put into the composer, just
+/// before sending it (the `researchBriefDelivery` notification).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DeliveryRecord {
+    #[serde(default)]
+    pub(crate) attachments: Vec<AttachedFile>,
+    pub(crate) message: TextDigest,
+    #[serde(default)]
+    pub(crate) body: Option<DeliveredBody>,
+}
+
+/// The code-point length and UTF-8 SHA-256 of `text`, as the adapters
+/// compute them.
+pub(crate) fn text_digest(text: &str) -> TextDigest {
+    TextDigest {
+        chars: text.chars().count() as u64,
+        sha256: hex::encode(Sha256::digest(text.as_bytes())),
+    }
+}
+
+/// The `-v` lines `ah ask` logs before it contacts `service`: the prompt it
+/// sends and every file it asks to attach. They are logged before the submit
+/// so that a run which then fails still records what it tried to send.
+pub(crate) fn submission_log_lines(
+    service: &str,
+    prompt: &str,
+    uploads: &[UploadFile],
+) -> Vec<String> {
+    let prompt = text_digest(prompt);
+    let mut lines = vec![format!(
+        "ask [{service}] submitting: prompt {} chars, sha256 {}",
+        prompt.chars, prompt.sha256
+    )];
+    lines.extend(uploads.iter().map(|file| {
+        format!(
+            "ask [{service}] submitting: upload {} ({} bytes, sha256 {})",
+            file.name, file.bytes, file.sha256
+        )
+    }));
+    lines
+}
+
+/// The `-v` lines for what the host reports it put into `service`'s composer:
+/// one per attached file, the typed message, and a line saying whether any
+/// prompt text was pasted or sent as `review.md` instead of typed.
+pub(crate) fn delivery_log_lines(service: &str, record: &DeliveryRecord) -> Vec<String> {
+    let mut lines: Vec<String> = record
+        .attachments
+        .iter()
+        .map(|file| {
+            format!(
+                "ask [{service}] delivered: attachment {} ({} bytes, sha256 {})",
+                file.name, file.bytes, file.sha256
+            )
+        })
+        .collect();
+    lines.push(format!(
+        "ask [{service}] delivered: typed message {} chars, sha256 {}",
+        record.message.chars, record.message.sha256
+    ));
+    lines.push(match &record.body {
+        Some(body) if body.delivered_as == "pasted" => format!(
+            "ask [{service}] delivered: PASTED prompt text as a \"Pasted text\" attachment, {} \
+             chars, sha256 {}",
+            body.chars, body.sha256
+        ),
+        Some(body) if body.delivered_as == "review.md" => format!(
+            "ask [{service}] delivered: prompt text SENT AS review.md, {} chars, sha256 {}",
+            body.chars, body.sha256
+        ),
+        Some(body) => format!(
+            "ask [{service}] delivered: prompt text sent as {:?}, {} chars, sha256 {}",
+            body.delivered_as, body.chars, body.sha256
+        ),
+        None => format!("ask [{service}] delivered: whole prompt typed; nothing pasted"),
+    });
+    lines
+}
+
 /// Inspect every `--upload` path: an existing, non-empty regular file
 /// (symbolic links are followed), with a unique file name.
 ///
@@ -410,6 +508,56 @@ mod tests {
 
     fn chatgpt() -> UploadLimits {
         UploadLimits::builtin_for("chatgpt").unwrap()
+    }
+
+    #[test]
+    fn the_submission_lines_name_the_prompt_and_every_upload() {
+        let file = upload("a.md", 3, None);
+        let lines = submission_log_lines("gemini", "héllo", &[file]);
+        assert_eq!(
+            lines,
+            vec![
+                format!(
+                    "ask [gemini] submitting: prompt 5 chars, sha256 {}",
+                    hex::encode(Sha256::digest("héllo".as_bytes()))
+                ),
+                "ask [gemini] submitting: upload a.md (3 bytes, sha256 00)".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_delivery_lines_mark_pasted_and_review_md_text() {
+        let record: DeliveryRecord = serde_json::from_value(serde_json::json!({
+            "attachments": [{"name": "a.md", "bytes": 3, "sha256": "ab"}],
+            "message": {"chars": 26, "sha256": "cd"},
+        }))
+        .unwrap();
+        assert_eq!(
+            delivery_log_lines("chatgpt", &record),
+            vec![
+                "ask [chatgpt] delivered: attachment a.md (3 bytes, sha256 ab)",
+                "ask [chatgpt] delivered: typed message 26 chars, sha256 cd",
+                "ask [chatgpt] delivered: whole prompt typed; nothing pasted",
+            ]
+        );
+        let pasted: DeliveryRecord = serde_json::from_value(serde_json::json!({
+            "attachments": [],
+            "message": {"chars": 5, "sha256": "cd"},
+            "body": {"as": "pasted", "chars": 20000, "sha256": "ef"},
+        }))
+        .unwrap();
+        let lines = delivery_log_lines("chatgpt", &pasted);
+        assert_eq!(lines.len(), 2);
+        assert!(
+            lines[1].contains("PASTED prompt text") && lines[1].contains("20000 chars, sha256 ef")
+        );
+        let file: DeliveryRecord = serde_json::from_value(serde_json::json!({
+            "message": {"chars": 5, "sha256": "cd"},
+            "body": {"as": "review.md", "chars": 20000, "sha256": "ef"},
+        }))
+        .unwrap();
+        assert!(delivery_log_lines("gemini", &file)[1].contains("SENT AS review.md"));
     }
 
     #[test]

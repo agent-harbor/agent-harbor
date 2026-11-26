@@ -30,7 +30,8 @@ import type { Browser, Page } from 'playwright';
 import { launchTestBrowser } from './test-browser-utils.js';
 import { ChatGptAdapter } from '../chatgpt/index.js';
 import { GeminiAdapter } from '../gemini/index.js';
-import type { ChatStreamEvent } from '../types.js';
+import type { ChatStreamEvent, DeliveryRecord } from '../types.js';
+import { createHash } from 'node:crypto';
 import { interactiveChatPage } from './chatgpt-answer-dom-fixtures.js';
 
 /** What one submit produced: its events, and the error it threw, if any. */
@@ -186,12 +187,24 @@ test.describe('a submit whose wait runs out is reported as a timeout', () => {
     test.setTimeout(60000);
     // The stop button stays visible for ten minutes: the turn never settles.
     await openChatGpt(page, 600000, 'Partial findings so far.');
+    const deliveries: DeliveryRecord[] = [];
     const outcome = await collect(
       new ChatGptAdapter().submitPrompt(page.mainFrame(), 'Review the specification.', {
         timeout: 8000,
+        onDelivery: record => deliveries.push(record),
       }),
     );
     expectReportedAsTimeout(outcome);
+    // What was sent is on record even though the submit failed.
+    expect(deliveries).toEqual([
+      {
+        attachments: [],
+        message: {
+          chars: 25,
+          sha256: createHash('sha256').update('Review the specification.').digest('hex'),
+        },
+      },
+    ]);
   });
 
   test('ChatGPT: no answer by the deadline is not returned as an empty completed answer', async () => {
@@ -223,12 +236,24 @@ test.describe('a submit whose wait runs out is reported as a timeout', () => {
     test.setTimeout(60000);
     // One word a second, 25 words: about a fifth has rendered at the deadline.
     await openGemini(page, { answer: LONG_ANSWER, wordDelayMs: 1000, responseDelayMs: 0 });
+    const deliveries: DeliveryRecord[] = [];
     const outcome = await collect(
       new GeminiAdapter().submitPrompt(page.mainFrame(), 'Review the specification.', {
         timeout: 6000,
+        onDelivery: record => deliveries.push(record),
       }),
     );
     expectReportedAsTimeout(outcome);
+    // What was sent is on record even though the submit failed.
+    expect(deliveries).toEqual([
+      {
+        attachments: [],
+        message: {
+          chars: 25,
+          sha256: createHash('sha256').update('Review the specification.').digest('hex'),
+        },
+      },
+    ]);
   });
 
   test('Gemini: no answer by the deadline is not returned as an empty completed answer', async () => {

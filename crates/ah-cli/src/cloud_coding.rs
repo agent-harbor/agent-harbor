@@ -24,7 +24,7 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
-use tracing::{debug, trace, warn};
+use tracing::{debug, info, trace, warn};
 
 enum VerifyDisplaySession<'a> {
     Borrowed(&'a crate::display_session::DisplaySession),
@@ -1282,6 +1282,10 @@ pub(crate) struct ElectronRpcClient {
     /// ([`HOST_SITE_MODES_CAPABILITY`]); a request for a profile that
     /// restricts a site is refused until it has.
     host_enforces_site_modes: bool,
+    /// The last `researchBriefDelivery` record the host sent: what a submit
+    /// put into the composer just before sending it. Kept so a caller can
+    /// read it after the call failed.
+    last_delivery: Option<crate::ask_upload::DeliveryRecord>,
 }
 
 fn spawn_electron_stdout_reader(stdout: ChildStdout) -> Receiver<Result<String, String>> {
@@ -1589,6 +1593,63 @@ mod electron_rpc_timeout_tests {
         assert!(
             !still_alive,
             "helper {helper_pid} survived dropping the client"
+        );
+    }
+
+    /// A submit that times out after the host reported its delivery keeps
+    /// that record (and logged it): `ah ask -v` can then say what the service
+    /// was sent although no answer came back. A shell script stands in for
+    /// the automation host; it answers `ready`, reads the request, sends one
+    /// `researchBriefDelivery` notification and then stays silent.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_delivery_record_survives_a_submit_that_times_out() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = fake_electron(
+            "echo '{\"jsonrpc\":\"2.0\",\"method\":\"ready\",\"params\":{}}'\n\
+             read request\n\
+             echo '{\"jsonrpc\":\"2.0\",\"method\":\"researchBriefDelivery\",\"params\":{\"provider\":\"gemini\",\"delivery\":{\"attachments\":[{\"name\":\"a.md\",\"bytes\":3,\"sha256\":\"ab\"}],\"message\":{\"chars\":5,\"sha256\":\"cd\"}}}}'\n\
+             exec sleep 300\n",
+            &[],
+        );
+        #[cfg(target_os = "linux")]
+        let display =
+            crate::display_session::DisplaySession::for_test_wayland("wayland-test-delivery");
+        #[cfg(not(target_os = "linux"))]
+        let display = crate::display_session::DisplaySession::ensure().expect("display session");
+        let mut client =
+            ElectronRpcClient::spawn(&config, dir.path(), &display).expect("spawn fake electron");
+        client.wait_for_ready(Duration::from_secs(10)).expect("fake electron ready");
+        assert!(client.last_delivery.is_none());
+
+        let params = SubmitResearchBriefParams {
+            provider: "gemini".to_string(),
+            profile_path: dir.path().display().to_string(),
+            research_brief: "Q".to_string(),
+            options: None,
+        };
+        let error = client
+            .call_submit_research_brief(params, false, Duration::from_secs(2))
+            .expect_err("a silent host times out");
+        assert!(
+            error.to_string().contains("Timeout waiting for response"),
+            "{error}"
+        );
+        assert_eq!(
+            client.last_delivery,
+            Some(crate::ask_upload::DeliveryRecord {
+                attachments: vec![crate::ask_upload::AttachedFile {
+                    name: "a.md".to_string(),
+                    bytes: 3,
+                    sha256: "ab".to_string(),
+                }],
+                message: crate::ask_upload::TextDigest {
+                    chars: 5,
+                    sha256: "cd".to_string()
+                },
+                body: None,
+            })
         );
     }
 
@@ -2481,6 +2542,7 @@ impl ElectronRpcClient {
             next_id: AtomicU64::new(1),
             stdout_rx,
             host_enforces_site_modes: false,
+            last_delivery: None,
         })
     }
 
@@ -2792,6 +2854,37 @@ impl ElectronRpcClient {
                                     &mut formatter,
                                 )?;
                             }
+                        }
+                    }
+                    "researchBriefDelivery" => {
+                        // What the adapter put into the composer, sent just
+                        // before the message: logged at `-v` now, so the
+                        // record survives a submit that then fails or times
+                        // out.
+                        let params = notification.params.unwrap_or_default();
+                        let provider = params
+                            .get("provider")
+                            .and_then(|p| p.as_str())
+                            .unwrap_or("unknown")
+                            .to_string();
+                        match params
+                            .get("delivery")
+                            .cloned()
+                            .map(serde_json::from_value::<crate::ask_upload::DeliveryRecord>)
+                        {
+                            Some(Ok(record)) => {
+                                for line in
+                                    crate::ask_upload::delivery_log_lines(&provider, &record)
+                                {
+                                    info!("{line}");
+                                }
+                                self.last_delivery = Some(record);
+                            }
+                            other => warn!(
+                                provider = %provider,
+                                outcome = ?other.map(|r| r.map(|_| ())),
+                                "researchBriefDelivery without a readable delivery record"
+                            ),
                         }
                     }
                     "researchBriefStarting" => {
@@ -3786,8 +3879,24 @@ fn query_chat_service_once(
         }),
     };
 
+    for line in crate::ask_upload::submission_log_lines(
+        &service.to_provider_string(),
+        &params.research_brief,
+        uploads,
+    ) {
+        info!("{line}");
+    }
+
     let timeout = Duration::from_secs(timeout_secs);
     let result = client.call_submit_research_brief(params, stream, timeout);
+    if result.is_err() && client.last_delivery.is_none() {
+        info!(
+            service = %service.to_provider_string(),
+            "ask [{}] delivered: nothing reported before the failure (the message was not sent, \
+             or the host predates delivery records)",
+            service.to_provider_string()
+        );
+    }
 
     if let Err(e) = client.shutdown() {
         debug!(error = %e, "Error during Electron shutdown (non-fatal)");
