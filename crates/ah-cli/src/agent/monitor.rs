@@ -1476,6 +1476,116 @@ impl UnconfirmedRun {
     }
 }
 
+/// How the session's own monitor waits between reads (RA-M7a,
+/// `specs/Auto-Daemonization.md` R9): it holds a [`DrainOp::Wait`] on a route
+/// whose host writes the session's queue (the daemon's session-queue route),
+/// which answers when the queue changed, so an idle monitor reads nothing.
+/// The wait also records the monitor alive, so it needs no heartbeat of its
+/// own while one is held ([`Self::holds_presence`]).
+///
+/// A route that refuses the wait (a launcher's endpoint, which does not see
+/// the daemon's writes, or a daemon that predates it) is dropped; with none
+/// left, or after a failed exchange, the monitor sleeps the backstop and
+/// keeps its heartbeat, as before. Each wait is bounded by what is left of
+/// the backstop, so the queue is still read at least that often: writes the
+/// daemon does not make (another process's direct write, until RA-M1b)
+/// signal nothing.
+struct ChangeWaiter {
+    /// The routes that may hold a wait, best first.
+    routes: Vec<DrainRoute>,
+    /// The queue version the last wait answered.
+    version: u64,
+    /// The last exchange was a wait the route held.
+    held: bool,
+}
+
+impl ChangeWaiter {
+    /// The waiter for a monitor reading through `source`. Only the session's
+    /// own monitor (`own`) waits: the routes are scoped to its session.
+    fn new(source: &QueueSource<'_>, own: bool) -> Self {
+        let mut routes = Vec::new();
+        if own {
+            if let QueueSource::Endpoint { route, .. } = source {
+                routes.push((*route).clone());
+            }
+            let daemon = crate::notification_drain::daemon_queue_route(DaemonQueueReader::Monitor)
+                .map(DrainRoute::Daemon);
+            if let Some(daemon) = daemon {
+                if !routes.contains(&daemon) {
+                    routes.push(daemon);
+                }
+            }
+        }
+        Self::with_routes(routes)
+    }
+
+    /// A waiter on `routes`, best first.
+    fn with_routes(routes: Vec<DrainRoute>) -> Self {
+        Self {
+            routes,
+            version: 0,
+            held: false,
+        }
+    }
+
+    /// Whether the waits record the monitor alive (its own heartbeat may be
+    /// skipped).
+    fn holds_presence(&self) -> bool {
+        self.held
+    }
+
+    /// Wait until the queue changed or `backstop` passed; the monitor, which
+    /// has written out events `through`, then reads.
+    async fn wait(&mut self, through: EventId, backstop: Duration) {
+        let started = std::time::Instant::now();
+        while let Some(route) = self.routes.first() {
+            let left = backstop.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return;
+            }
+            let request = ah_notification_routing::drain_endpoint::DrainRequest::wait(
+                through,
+                self.version,
+                left,
+            );
+            match exchange_route(route, &request).await {
+                Ok(ah_notification_routing::drain_endpoint::DrainResponse::Waited {
+                    changed,
+                    version,
+                }) => {
+                    self.held = true;
+                    self.version = version;
+                    if changed {
+                        return;
+                    }
+                }
+                Ok(answer) => {
+                    debug!(
+                        component = "ah-cli",
+                        operation = "agent_monitor",
+                        route = %route.describe(),
+                        "the route does not hold a wait ({answer:?}); trying the next or polling"
+                    );
+                    self.routes.remove(0);
+                    self.held = false;
+                }
+                Err(error) => {
+                    debug!(
+                        component = "ah-cli",
+                        operation = "agent_monitor",
+                        route = %route.describe(),
+                        "a wait failed ({error}); polling this time"
+                    );
+                    self.held = false;
+                    tokio::time::sleep(backstop.saturating_sub(started.elapsed())).await;
+                    return;
+                }
+            }
+        }
+        tokio::time::sleep(backstop.saturating_sub(started.elapsed())).await;
+    }
+}
+
 /// [`stream_events_with_presence`] over either [`QueueSource`].
 async fn stream_from<W: Write>(
     source: &QueueSource<'_>,
@@ -1486,13 +1596,39 @@ async fn stream_from<W: Write>(
     presence: Option<&OwnReaderPresence>,
     unconfirmed_policy: &UnconfirmedRecordPolicy,
 ) -> Result<()> {
+    let waiter = ChangeWaiter::new(source, presence.is_some());
+    stream_waiting(
+        source,
+        target,
+        since,
+        out,
+        poll_interval,
+        presence,
+        unconfirmed_policy,
+        waiter,
+    )
+    .await
+}
+
+/// [`stream_from`], waiting between reads with `waiter`.
+#[allow(clippy::too_many_arguments)]
+async fn stream_waiting<W: Write>(
+    source: &QueueSource<'_>,
+    target: &ResolvedAgentSession,
+    since: EventId,
+    out: &mut W,
+    poll_interval: Duration,
+    presence: Option<&OwnReaderPresence>,
+    unconfirmed_policy: &UnconfirmedRecordPolicy,
+    mut waiter: ChangeWaiter,
+) -> Result<()> {
     let queue = source.queue();
     let mut cursor = since;
     let mut last_heartbeat: Option<std::time::Instant> = None;
     // The current run of delivery records that were not confirmed.
     let mut unconfirmed = UnconfirmedRun::default();
     loop {
-        if let Some(presence) = presence {
+        if let Some(presence) = presence.filter(|_| !waiter.holds_presence()) {
             if last_heartbeat.is_none_or(|at| at.elapsed() >= MONITOR_PRESENCE_HEARTBEAT) {
                 presence.heartbeat(cursor).await;
                 last_heartbeat = Some(std::time::Instant::now());
@@ -1646,7 +1782,8 @@ async fn stream_from<W: Write>(
             return Ok(());
         }
 
-        tokio::time::sleep(poll_interval).await;
+        // Until the queue changes (a held wait), or the backstop passes.
+        waiter.wait(cursor, poll_interval).await;
     }
 }
 
@@ -2497,6 +2634,275 @@ mod tests {
         assert_an_unconfirmed_monitor_writes_nothing(&queue, &presence, &target).await;
         assert_the_note_delivers_every_event(&path, &target, &appended).await;
         drop(endpoint);
+    }
+
+    /// Output the test can watch while the monitor streams into it.
+    #[derive(Clone, Default)]
+    struct WatchedOutput(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Write for WatchedOutput {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("output").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl WatchedOutput {
+        fn ids(&self) -> Vec<u64> {
+            String::from_utf8(self.0.lock().expect("output").clone())
+                .expect("utf-8")
+                .lines()
+                .map(|line| {
+                    serde_json::from_str::<serde_json::Value>(line).expect("event")["id"]
+                        .as_u64()
+                        .expect("id")
+                })
+                .collect()
+        }
+    }
+
+    /// RA-M7a (`specs/Auto-Daemonization.md` R9): the session's own monitor,
+    /// idle, holds a wait on a host that writes its queue instead of reading
+    /// the queue on a timer. With the backstop raised past the test, a
+    /// monitor idle for 60 s makes no queue read; an event queued then (by
+    /// this process, whose change signals the endpoint holds the wait on) is
+    /// written out within 100 ms, exactly once; the session's end, signalled,
+    /// ends the stream at once.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
+    async fn a_queued_notification_reaches_an_idle_monitor_without_a_poll() {
+        const ORG: &str = "org-wait";
+        const SESSION: &str = "ses-wait";
+        const BACKSTOP: Duration = Duration::from_secs(120);
+        const IDLE: Duration = Duration::from_secs(60);
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("daemon.sqlite");
+        let store = daemon_database(&path, ORG, SESSION).await;
+        let mut allowlist = AdmissionAllowlist::new();
+        allowlist.register(
+            EventKind::new("session.finished").expect("kind"),
+            AdmissionClass::SpawnedSessionProgress,
+        );
+        let appender = AgentEventQueue::new(store.pool().clone(), allowlist);
+        let scope = crate::notification_drain::NotificationDrainScope::new(
+            SESSION,
+            ORG,
+            path.clone(),
+            crate::notification_drain::DrainReader::Monitor,
+        )
+        .with_change_signals(ah_notification_routing::queue_signal::QueueSignals::global());
+        let endpoint = crate::notification_drain::NotificationDrainEndpoint::bind(scope.clone())
+            .expect("bind the monitor endpoint");
+        let route = DrainRoute::Socket(endpoint.socket_path().to_path_buf());
+        let target = ResolvedAgentSession {
+            session_id: SESSION.to_string(),
+            org_id: ORG.to_string(),
+            status: "running".to_string(),
+            lifecycle: SessionLifecycle::Live,
+        };
+        let read_only = read_only_pool(&path).await;
+        let presence = OwnReaderPresence::new(MonitorPresence::new(read_only.clone()), &target)
+            .through_endpoint(endpoint.socket_path().to_path_buf());
+        // The monitor reads the queue from the database, as one outside a
+        // sandbox does, and holds its waits on the endpoint, which stands in
+        // for the daemon's session-queue route: it runs in this process, whose
+        // appends signal. Every read resolves the session record first, so
+        // counting those counts the reads.
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let records = CountingRecords {
+            inner: SqliteAgentSessionRecords::new(read_only.clone()),
+            reads: std::sync::Arc::clone(&reads),
+        };
+        let queue = AgentEventQueue::new(read_only.clone(), AdmissionAllowlist::new());
+        let output = WatchedOutput::default();
+        let streaming = tokio::spawn({
+            let route = route.clone();
+            let target = target.clone();
+            let mut output = output.clone();
+            async move {
+                stream_waiting(
+                    &QueueSource::Database {
+                        queue: &queue,
+                        records: &records,
+                    },
+                    &target,
+                    NO_EVENT_SEEN,
+                    &mut output,
+                    BACKSTOP,
+                    Some(&presence),
+                    &UNCONFIRMED_RECORDS,
+                    ChangeWaiter::with_routes(vec![route]),
+                )
+                .await
+            }
+        });
+        let queue_reads = || reads.load(std::sync::atomic::Ordering::Relaxed);
+
+        // The first read, then the monitor goes idle.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let reads_before = queue_reads();
+        assert!(
+            reads_before >= 1,
+            "the monitor read its queue once when it started"
+        );
+        tokio::time::sleep(IDLE).await;
+        let idle_reads = queue_reads() - reads_before;
+        assert_eq!(
+            idle_reads, 0,
+            "an idle monitor read its queue {idle_reads} times in {IDLE:?}"
+        );
+
+        let queued_at = std::time::Instant::now();
+        let id = appender.append(ORG, SESSION, event("queued")).await.expect("append").id;
+        let delivered_after = loop {
+            if output.ids().contains(&id) {
+                break queued_at.elapsed();
+            }
+            assert!(
+                queued_at.elapsed() < Duration::from_secs(5),
+                "the event was not written"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        };
+        assert!(
+            delivered_after < Duration::from_millis(100),
+            "the queued event was written {delivered_after:?} after it was queued"
+        );
+
+        // The session ends: its end is signalled, and the stream closes.
+        sqlx::query("UPDATE sessions SET status = 'completed' WHERE id = ?")
+            .bind(SESSION)
+            .execute(store.pool())
+            .await
+            .expect("end the session");
+        ah_notification_routing::queue_signal::QueueSignals::global().session_ended(ORG, SESSION);
+        tokio::time::timeout(Duration::from_secs(10), streaming)
+            .await
+            .expect("the stream closed when the session ended")
+            .expect("join")
+            .expect("stream");
+        assert_eq!(output.ids(), vec![id], "the event was written exactly once");
+        assert_eq!(scope.queue_reads(), 0, "the endpoint only held waits");
+        drop(endpoint);
+    }
+
+    /// RA-M7a, the fallback: an endpoint that cannot hold a wait (a
+    /// launcher's, which does not see the daemon's writes; an older daemon
+    /// refuses the unknown fields the same way) refuses it, and the session's
+    /// own monitor then polls and keeps its own heartbeat. Its presence never
+    /// lapses, or the proxy's note and the TUI injection would deliver the
+    /// events it delivers.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
+    async fn a_monitor_whose_wait_is_refused_polls_and_keeps_its_heartbeat() {
+        const ORG: &str = "org-wait-refused";
+        const SESSION: &str = "ses-wait-refused";
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("daemon.sqlite");
+        let store = daemon_database(&path, ORG, SESSION).await;
+        // No change signals: the endpoint refuses a wait.
+        let scope = crate::notification_drain::NotificationDrainScope::new(
+            SESSION,
+            ORG,
+            path.clone(),
+            crate::notification_drain::DrainReader::Monitor,
+        );
+        let endpoint = crate::notification_drain::NotificationDrainEndpoint::bind(scope.clone())
+            .expect("bind the monitor endpoint");
+        let route = DrainRoute::Socket(endpoint.socket_path().to_path_buf());
+        let target = ResolvedAgentSession {
+            session_id: SESSION.to_string(),
+            org_id: ORG.to_string(),
+            status: "running".to_string(),
+            lifecycle: SessionLifecycle::Live,
+        };
+        let read_only = read_only_pool(&path).await;
+        let presence = OwnReaderPresence::new(MonitorPresence::new(read_only.clone()), &target)
+            .through_endpoint(endpoint.socket_path().to_path_buf());
+        let streaming = tokio::spawn({
+            let route = route.clone();
+            let target = target.clone();
+            async move {
+                let mut out = Vec::new();
+                stream_from(
+                    &QueueSource::Endpoint {
+                        route: &route,
+                        queue: None,
+                    },
+                    &target,
+                    NO_EVENT_SEEN,
+                    &mut out,
+                    Duration::from_millis(200),
+                    Some(&presence),
+                    &UNCONFIRMED_RECORDS,
+                )
+                .await
+            }
+        });
+        let heartbeat_at = || async {
+            sqlx::query_scalar::<_, String>(
+                "SELECT updated_at FROM agent_session_reader_cursors \
+                 WHERE org_id = ? AND session_id = ? AND reader = ?",
+            )
+            .bind(ORG)
+            .bind(SESSION)
+            .bind(ah_notification_routing::MONITOR_READER)
+            .fetch_optional(store.pool())
+            .await
+            .expect("read the presence row")
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..22 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if let Some(at) = heartbeat_at().await {
+                seen.insert(at);
+            }
+        }
+        let reads = scope.queue_reads();
+        sqlx::query("UPDATE sessions SET status = 'completed' WHERE id = ?")
+            .bind(SESSION)
+            .execute(store.pool())
+            .await
+            .expect("end the session");
+        tokio::time::timeout(Duration::from_secs(10), streaming)
+            .await
+            .expect("the stream closed when the session ended")
+            .expect("join")
+            .expect("stream");
+        assert!(
+            seen.len() >= 3,
+            "the monitor's own heartbeat kept its presence fresh every 5 s while its waits were \
+             refused: {seen:?}"
+        );
+        assert!(
+            reads >= 20,
+            "the monitor polled its queue ({reads} reads in 11 s)"
+        );
+        drop(endpoint);
+    }
+
+    /// Session records that count their reads: a monitor resolves its
+    /// session's record once per read of the queue.
+    struct CountingRecords {
+        inner: SqliteAgentSessionRecords,
+        reads: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    #[async_trait]
+    impl AgentSessionRecords for CountingRecords {
+        async fn resolve_within_org(
+            &self,
+            authenticated_org: &str,
+            session_id: &str,
+        ) -> Result<Option<ResolvedAgentSession>, SessionRecordError> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.resolve_within_org(authenticated_org, session_id).await
+        }
     }
 
     /// The same contract for a monitor that records through the database

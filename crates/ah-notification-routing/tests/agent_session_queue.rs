@@ -1165,3 +1165,51 @@ async fn test_a_replacement_and_a_retraction_say_which_they_are() {
         "a refused claim changes nothing"
     );
 }
+
+/// RA-M7a (`specs/Auto-Daemonization.md` R9): a queue write tells readers
+/// waiting on its session (`ah_notification_routing::queue_signal`), and
+/// only once its transaction committed. A write the queue refuses (a kind
+/// the allowlist does not admit, a supersession of an event that does not
+/// exist) wakes no one; a stored event does. (That another session's
+/// waiter is not woken is `queue_signal`'s own test.)
+#[tokio::test]
+async fn a_queue_write_signals_its_session_only_after_it_committed() {
+    use ah_notification_routing::queue_signal::QueueSignals;
+    use std::time::Duration;
+    let mut log = TestLog::new("agent-queue-signals-after-commit");
+    let harness = QueueHarness::with_allowlist(class_two_allowlist()).await;
+    let signals = QueueSignals::global();
+    // The version a reader has seen now, without waiting.
+    let now = |session: &'static str| async move {
+        signals.wait(ORG, session, 0, Duration::ZERO).await.version
+    };
+    let seen = now(SESSION).await;
+    let changed_since = |session: &'static str, seen: u64| async move {
+        signals.wait(ORG, session, seen, Duration::ZERO).await.changed
+    };
+
+    let refused = harness.queue.append(ORG, SESSION, event("not.admitted", "x")).await;
+    log.record(format!("refused append: {refused:?}"));
+    assert!(refused.is_err(), "the kind is not admitted");
+    let unknown = harness
+        .queue
+        .supersede(ORG, SESSION, 9_999, event(FINISHED, "replacement"))
+        .await;
+    log.record(format!("supersession of an unknown event: {unknown:?}"));
+    assert!(unknown.is_err());
+    assert!(
+        !changed_since(SESSION, seen).await,
+        "a refused write signalled its session"
+    );
+
+    harness
+        .queue
+        .append(ORG, SESSION, event(FINISHED, "stored"))
+        .await
+        .expect("append");
+    assert!(
+        changed_since(SESSION, seen).await,
+        "a stored event signals its session"
+    );
+    log.record("result=ok");
+}

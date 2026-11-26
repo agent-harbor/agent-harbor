@@ -117,6 +117,13 @@ pub enum ReaderPhase {
     Read(u64),
     /// Withdraw the monitor's presence.
     Withdraw,
+    /// Record the monitor alive at `through`, then wait for the queue to
+    /// change past `after`, at most `max`.
+    Wait {
+        through: u64,
+        after: u64,
+        max: std::time::Duration,
+    },
 }
 
 /// Check `request` against what `reader` admits: the protocol version, and
@@ -135,6 +142,33 @@ pub fn phase_of(
             "this endpoint speaks protocol {PROTOCOL_VERSION} and the request announced {}",
             request.protocol
         ));
+    }
+    if request.op == Some(DrainOp::Wait) {
+        return match (
+            reader,
+            request.from,
+            request.to,
+            request.through,
+            request.version,
+            request.max_ms,
+        ) {
+            (StatelessReader::Monitor, None, None, Some(through), Some(after), Some(max_ms)) => {
+                Ok(ReaderPhase::Wait {
+                    through,
+                    after,
+                    max: std::time::Duration::from_millis(max_ms)
+                        .min(crate::drain_endpoint::MAX_WAIT),
+                })
+            }
+            _ => Err(
+                "a wait is the session's own monitor's, naming the position it is through, the \
+                 queue version it saw and how long to hold"
+                    .to_string(),
+            ),
+        };
+    }
+    if request.version.is_some() || request.max_ms.is_some() {
+        return Err("`version` and `max_ms` belong to a monitor's wait only".to_string());
     }
     match (
         reader,
@@ -176,6 +210,10 @@ pub struct ScopedSessionQueue<'a> {
     pub presence: &'a MonitorPresence,
     /// The session, as its record spells it, in its own organization.
     pub target: &'a ResolvedAgentSession,
+    /// The change signals of the process that writes the session's queue
+    /// (`queue_signal`): the daemon's. `None` for a host that does not see
+    /// the writes (a launcher's endpoint), which refuses a wait.
+    pub signals: Option<&'a crate::queue_signal::QueueSignals>,
 }
 
 /// Answer one validated phase for `reader` against `scoped`.
@@ -267,6 +305,41 @@ pub async fn answer(
                 remaining,
             })
         }
+        (
+            StatelessReader::Monitor,
+            ReaderPhase::Wait {
+                through,
+                after,
+                max,
+            },
+        ) => {
+            // Refused before anything is recorded, so a monitor that falls
+            // back to polling keeps its own heartbeat.
+            let Some(signals) = scoped.signals else {
+                return Err(
+                    "this endpoint does not see the session's writes, so it cannot wait; \
+                            poll instead"
+                        .to_string(),
+                );
+            };
+            // Alive now, on receipt: a monitor that dies during the hold
+            // must not be kept present by the answer. At most once per
+            // heartbeat interval, as the monitor's own heartbeat was, so a
+            // short backstop's frequent waits do not write more often.
+            if presence_refresh_due(&target.org_id, &target.session_id) {
+                let through = bounded(through).await?;
+                scoped
+                    .presence
+                    .heartbeat(&target.org_id, &target.session_id, through, now)
+                    .await
+                    .map_err(|error| format!("the heartbeat could not be recorded: {error}"))?;
+            }
+            let outcome = signals.wait(&target.org_id, &target.session_id, after, max).await;
+            Ok(DrainResponse::Waited {
+                changed: outcome.changed,
+                version: outcome.version,
+            })
+        }
         (StatelessReader::Monitor, ReaderPhase::Withdraw) => {
             scoped
                 .presence
@@ -277,6 +350,32 @@ pub async fn answer(
         }
         (_, phase) => Err(format!("this reader does not serve {phase:?}")),
     }
+}
+
+/// Whether a wait received for the session now should record the monitor
+/// alive: when no wait did within [`crate::MONITOR_PRESENCE_HEARTBEAT`]. The
+/// record is what a monitor's own heartbeat wrote at that interval, so the
+/// presence row is no fresher or staler than before, and a lapse still shows
+/// within the presence's lifetime. Entries older than that lifetime go.
+fn presence_refresh_due(org_id: &str, session_id: &str) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+    static LAST: OnceLock<Mutex<HashMap<(String, String), Instant>>> = OnceLock::new();
+    let mut last = LAST
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let now = Instant::now();
+    last.retain(|_, at| now.duration_since(*at) < crate::MONITOR_PRESENCE_TTL);
+    let key = (org_id.to_string(), session_id.to_string());
+    let due = last
+        .get(&key)
+        .is_none_or(|at| now.duration_since(*at) >= crate::MONITOR_PRESENCE_HEARTBEAT);
+    if due {
+        last.insert(key, now);
+    }
+    due
 }
 
 /// The daemon's session-queue route for one reader, as a session reaches it:
