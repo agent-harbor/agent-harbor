@@ -98,6 +98,10 @@ pub struct PendingAction {
     /// [`is_repository_attach_approval`]; not serialised.
     #[serde(skip)]
     pub request_text: String,
+    /// The tool's input as the request gives it (`ah cloud approve` echoes
+    /// it as `updatedInput`); not serialised, since it may hold anything.
+    #[serde(skip)]
+    pub input: Option<Value>,
 }
 
 /// Why a session is `unknown`: the field and the value that caused it.
@@ -153,6 +157,8 @@ pub struct PendingControlRequest {
     pub command: Option<String>,
     /// String values of the `request` other than `input`.
     pub request_text: String,
+    /// The request's `input`.
+    pub input: Option<Value>,
 }
 
 /// What [`derive_state`] reads from the events, when the caller read some.
@@ -364,8 +370,9 @@ impl EventFacts {
     }
 }
 
-/// Whether a tool runs a shell command (so its `input.command` is shown).
-fn is_bash_like(tool: &str) -> bool {
+/// Whether a tool runs a shell command (so its `input.command` is shown, and
+/// an approval policy matches that command).
+pub fn is_bash_like(tool: &str) -> bool {
     let lower = tool.to_ascii_lowercase();
     lower.contains("bash") || lower.contains("shell") || lower == "powershell"
 }
@@ -390,6 +397,7 @@ fn control_request(event: &Event, request: &Value) -> PendingControlRequest {
         tool_name,
         command,
         request_text: text_outside_input(request),
+        input: request.get("input").filter(|v| !v.is_null()).cloned(),
     }
 }
 
@@ -448,6 +456,7 @@ fn pending_action(
                 .filter(|_| field(d, "tool_name").is_some_and(|t| is_bash_like(&t)))
                 .map(str::to_owned),
             request_text: text_outside_input(d),
+            input: d.get("input").filter(|v| !v.is_null()).cloned(),
         },
         None => {
             let c = control?;
@@ -456,6 +465,7 @@ fn pending_action(
                 request_id: c.request_id.clone(),
                 command: c.command.clone(),
                 request_text: c.request_text.clone(),
+                input: c.input.clone(),
             });
         }
     };
@@ -468,6 +478,7 @@ fn pending_action(
             action.request_id = action.request_id.or_else(|| c.request_id.clone());
             action.tool_name = action.tool_name.or_else(|| c.tool_name.clone());
             action.command = action.command.or_else(|| c.command.clone());
+            action.input = action.input.or_else(|| c.input.clone());
             if !c.request_text.is_empty() {
                 action.request_text = format!("{} {}", action.request_text, c.request_text);
             }

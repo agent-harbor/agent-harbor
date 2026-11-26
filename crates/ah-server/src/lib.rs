@@ -33,6 +33,7 @@ pub mod private_request;
 pub mod queue_forwarder;
 pub mod recorder;
 mod recording_tail;
+mod recordings_index_writer;
 pub mod rpc;
 pub mod server_pool;
 pub mod session_adoption;

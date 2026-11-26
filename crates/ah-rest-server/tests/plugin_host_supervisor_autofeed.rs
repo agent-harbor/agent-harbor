@@ -171,6 +171,8 @@ fn pid_alive(pid: u32) -> bool {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
     let target = Pid::from_u32(pid);
     let mut system = System::new();
+    // Test, Windows only: sysinfo reads just this pid there (RA-M6).
+    #[allow(clippy::disallowed_methods)]
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[target]),
         true,

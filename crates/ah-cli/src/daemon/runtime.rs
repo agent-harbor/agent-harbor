@@ -1926,7 +1926,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     let env_jwt_secret =
         session_signing_secret(token_signing_key.as_deref(), api_key_auth_configured);
     let rest_auth_configured = env_jwt_secret.is_some() || api_key_auth_configured;
-    let mut recording_index_pool: Option<ah_local_db::AnyPool> = None;
+    // The daemon database the recording aggregator indexes recordings in:
+    // the handle, not only its pool, so the aggregator's marks go through
+    // the database's group committer (RA-M1a).
+    let mut recording_index_db: Option<ah_local_db::Database> = None;
     // The REST server's task controller, handed to the recording aggregator so
     // an ACP client that registers for prompts on `task_manager_sock` lands in
     // the registry `ah session prompt` delivers through. `None` without REST,
@@ -2269,6 +2272,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             bootstrap_state: bootstrap_state.clone(),
             recording_upload_tokens,
             chat_history_key_storage: crate::chat_history_cmd::configured_history_key_storage(),
+            history_index_features: crate::chat_history_cmd::configured_history_index_features(),
             data_access_policy: crate::data_access_cmd::configured_data_access_policy(),
             inbox: configured_inbox_settings(),
             manager_agent: Some(manager.agent),
@@ -2439,7 +2443,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             session_capability_minter_for(std::sync::Arc::clone(&state.sdk_tokens), session_bound);
         // AQ6: and a directly launched sandboxed agent's browser session.
         let browser_session_minter = browser_session_minter_for(state.clone(), session_bound);
-        recording_index_pool = Some(state.db.pool().clone());
+        recording_index_db = Some(ah_local_db::Database::clone(&state.db));
         prompt_subscriber_controller = state.task_controller.clone();
         state.tray_metrics = Some(tray_metrics.clone());
         // The sessions whose launch narrowed the browser's network below
@@ -4007,7 +4011,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 recordings_dir,
                 Some(tray_metrics.clone()),
                 uploader,
-                recording_index_pool.clone(),
+                recording_index_db.clone(),
             )
             .with_prompt_subscriber_controller(prompt_subscriber_controller.clone())
             .with_direct_upstream(direct_upstream)
@@ -4015,7 +4019,11 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // The sessions this start awaits, shown `reconnecting` over REST until
         // their recorder registers (`specs/Live-Upgrades.md` OD-5).
         let aggregator = match direct_upstream_state.as_ref() {
-            Some(state) => aggregator.with_reconnect_window(state.reconnect_window.clone()),
+            Some(state) => aggregator
+                .with_reconnect_window(state.reconnect_window.clone())
+                // Checkpoint heartbeats are noted in memory, not recorded,
+                // and laid over the recording on session reads (RA-M1a).
+                .with_checkpoint_liveness(state.checkpoint_liveness.clone()),
             None => aggregator,
         };
         // The recordings the aggregator writes are listed from the REST
@@ -4314,28 +4322,33 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         })
     });
 
-    // M14: start the background credential-sync driver for an enrolled,
-    // logged-in host. The driver runs `ah-vault-sync-client`'s `run_interval`
-    // on a config-driven interval (the `AH_VAULT_SYNC_INTERVAL_SECS` daemon
-    // knob, default 5 min), building a `VaultSyncClient` from the bearer token
-    // `ah login` stored for the daemon's configured platform server. It is
-    // gated on session+vault presence: a host with no platform session or no
-    // initialized vault simply does not start the driver (no error). The
-    // returned handle is shut down cleanly below alongside the other tasks.
-    let vault_sync_handle = match remote_server.as_deref() {
-        Some(server) if server.starts_with("http://") || server.starts_with("https://") => {
-            match ah_credentials::CredentialsConfig::default().storage_dir() {
-                Ok(credentials_dir) => {
-                    crate::daemon::vault_sync_startup::start_if_enrolled(&credentials_dir, server)
-                }
-                Err(err) => {
-                    warn!(error = %err, "could not resolve credentials dir; background credential sync disabled");
-                    None
-                }
+    // M14: start the background credential-sync driver on a vault device. The
+    // driver runs `ah-vault-sync-client`'s `run_interval` on a config-driven
+    // interval (the `AH_VAULT_SYNC_INTERVAL_SECS` daemon knob, default 5 min)
+    // against the server `ah credentials pull` would use, with the credential
+    // it would present: the catalog entry's API key (a self-hosted single-user
+    // `ah server`, which issues no `ah login` session) or the session `ah login`
+    // stored (Self-Hosted-Fleet.md § 3.6.2, decision of 2026-10-31). That is
+    // why the target is resolved from the configuration when the daemon has
+    // no `remote_server`: `resolve_daemon_remote_server` requires a login
+    // session. A host that does not qualify does not start the driver (no
+    // error) and the log says why. The returned handle is shut down cleanly
+    // below alongside the other tasks.
+    let vault_sync_handle = match crate::daemon::vault_sync_startup::resolve_daemon_sync_target(
+        remote_server.as_deref(),
+        loaded_config.as_ref(),
+    ) {
+        Ok(target) => match ah_credentials::CredentialsConfig::default().storage_dir() {
+            Ok(credentials_dir) => {
+                crate::daemon::vault_sync_startup::start_if_enrolled(&credentials_dir, &target)
             }
-        }
-        _ => {
-            debug!("no http(s) platform server configured; background credential sync disabled");
+            Err(err) => {
+                warn!(error = %err, "could not resolve credentials dir; background credential sync disabled");
+                None
+            }
+        },
+        Err(skip) => {
+            crate::daemon::vault_sync_startup::log_skip(&skip);
             None
         }
     };

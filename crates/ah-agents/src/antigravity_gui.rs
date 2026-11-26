@@ -122,6 +122,9 @@ impl DiscoveryModule {
         }
 
         let mut sys = System::new();
+        // A discovery scan: what it looks for can be any process of the host,
+        // so it reads the whole table by design (RA-M6).
+        #[allow(clippy::disallowed_methods)]
         sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
 
         // 1. Process Table Handshake path
@@ -386,6 +389,9 @@ impl DiscoveryModule {
         }
 
         let mut sys = System::new();
+        // A discovery scan: what it looks for can be any process of the host,
+        // so it reads the whole table by design (RA-M6).
+        #[allow(clippy::disallowed_methods)]
         sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
 
         let is_running = sys.processes().values().any(|p| {

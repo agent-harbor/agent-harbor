@@ -1,0 +1,43 @@
+#+TITLE: The hub's thread names can mislabel blocking-pool threads as workers, and the reverse
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-26
+  :observed_in: ah-hub-metrics runtime::tests::workers_and_blocking_threads_are_named_apart on nixos-ci-bare-003 at load 35-70 (hub-perf-fanout, 2026-11-25/26): failed 2 of 4 runs with HHP-M4 commit 2a's hub.rs, passed 4 of 4 on base; the split is within chance at these counts
+  :area: crates/ah-hub-metrics (the runtime builder's thread naming, HHP-M1 landing 1, agents 9f8f05e3c2)
+  :END:
+
+* Observed
+
+  =workers_and_blocking_threads_are_named_apart= asserts that a
+  =spawn_blocking= job runs on a thread named =ah-blocking-*=. On a busy
+  host the job sometimes runs on a thread named =ah-worker-N=, and the test
+  fails.
+
+* Cause (hub-perf-fanout's analysis)
+
+  Tokio launches its worker threads as tasks on the blocking pool, and a
+  =spawn_blocking= job joins the same queue. The builder's
+  =thread_name_fn= names threads in spawn order. Which thread then takes
+  which queued task is a race, so a thread named for a worker can end up
+  running a blocking job, and the other way round.
+
+* Why it matters beyond the test
+
+  The names exist so that a per-thread CPU reading tells the async workers
+  apart from the blocking pool. On 2026-11-25 the production hub, a build
+  before this change, could not be read that way: 133 of the samples ran in
+  user space on threads all named =tokio-runtime-worker=. A name that is
+  wrong some of the time misleads the same reading.
+
+* Proposed fix
+
+  Name a thread from inside the work it actually runs, not by spawn count:
+  - set the worker name in =on_thread_start= after checking that the
+    thread is a runtime worker (for example with a thread-local flag set by
+    the worker's start hook), or
+  - rename the current thread (=prctl(PR_SET_NAME)= on Linux) at the start
+    of each blocking job and when a worker loop starts.
+  The regression test runs the assertion while the blocking pool and the
+  workers are being spawned at once, many times, and must not flake.

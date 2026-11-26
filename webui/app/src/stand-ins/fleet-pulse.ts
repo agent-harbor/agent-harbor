@@ -583,8 +583,8 @@ const REMEDIES: Record<'onTarget' | 'above' | 'below', RemedySummary[]> = {
       kind: 'backlog',
       action: 'backlog.hunt',
       pool: 'any',
-      summary: 'Keep the fleet busy by starting a spec-review hunt in agent-harbor',
-      runs_inline: false,
+      summary: 'Keep the fleet busy by asking the manager to set up issue hunting',
+      runs_inline: true,
       href: '/',
     },
     {
@@ -683,6 +683,7 @@ export function standInHistory(
       running: Math.round(T),
       ready: Math.max(0, Math.round(b - T)),
       waiting_on_operator: Math.max(0, Math.round(4 + 3 * drift(t, 9))),
+      spare_compute: round1(Math.max(0, c - T)),
     });
   }
   return {

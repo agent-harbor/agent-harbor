@@ -1758,9 +1758,13 @@ fn apply_grok_max_turns_env(
 
 /// The `ah <agent>` launcher word of a resumed launch: the program of the
 /// agent's native resume recipe in the recovery capability registry
-/// (`ah_core::resume_recipe`), which is also the launcher's name. An agent
-/// without a recipe there (no registry entry, a protocol-only resume, the
-/// test mock) is refused: there is no production executable to resume it.
+/// (`ah_core::resume_recipe`), spelled as the launcher's canonical name. The
+/// two differ where the native executable is a launcher alias (MiniMax
+/// Code's `mcode`, the alias of `ah minimax-code`), so a program that names
+/// an agent is answered with that agent's [`AgentSoftware::cli_arg`]. An
+/// agent without a recipe there (no registry entry, a protocol-only resume,
+/// the test mock) is refused: there is no production executable to resume
+/// it.
 pub fn resumed_agent_cli_name(agent_type: &AgentType) -> anyhow::Result<&'static str> {
     if *agent_type == AgentType::MockAgent {
         anyhow::bail!("mock agent has no production resume executable");
@@ -1768,7 +1772,8 @@ pub fn resumed_agent_cli_name(agent_type: &AgentType) -> anyhow::Result<&'static
     let recipe = ah_core::resume_recipe(agent_type).map_err(|reason| {
         anyhow::anyhow!("{} cannot be resumed: {reason}", agent_type.display_name())
     })?;
-    Ok(recipe.recipe.program.as_str())
+    let program = recipe.recipe.program.as_str();
+    Ok(program.parse::<AgentSoftware>().map_or(program, |software| software.cli_arg()))
 }
 
 /// The environment of a resumed launch: the agent's own resume environment

@@ -1105,6 +1105,20 @@ mod tests {
     /// and the description, reports the model as not reported (empty), and
     /// presents none of the placeholders the read-back used to fill the
     /// withheld workspace and prompt with.
+    /// HHP-M4: a registered direct session's row withholds fields, which is
+    /// how the store knows to number its topic by the uploading daemon
+    /// (`models::topic_numbering`).
+    #[test]
+    fn a_direct_sessions_topic_is_numbered_by_its_producer() {
+        let record = session_record("s-direct", &registration());
+        let session =
+            crate::models::DatabaseSessionStore::record_to_internal_session(record, None).session;
+        assert_eq!(
+            crate::models::topic_numbering(&session),
+            crate::active_session::Numbering::Producer
+        );
+    }
+
     #[test]
     fn a_direct_sessions_view_identifies_it_without_placeholders() {
         let log = write_test_log(

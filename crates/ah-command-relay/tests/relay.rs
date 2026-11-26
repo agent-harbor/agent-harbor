@@ -182,17 +182,12 @@ fn direct(program: &str, argv: &[&str]) -> Command {
 }
 
 /// Whether `pid` is gone (or a zombie).
+///
+/// Read from the process table directly, never through a `ps` subprocess: a
+/// `ps` that cannot be run is no evidence of death, and on NixOS there is no
+/// `/bin/ps` to run (`ah_test_process_tree::state`).
 fn gone(pid: u32) -> bool {
-    // SAFETY: kill(pid, 0) only checks for existence.
-    if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
-        return true;
-    }
-    let state = Command::new("/bin/ps")
-        .args(["-o", "stat=", "-p", &pid.to_string()])
-        .reliable_output()
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        .unwrap_or_default();
-    state.is_empty() || state.starts_with('Z')
+    ah_test_process_tree::pid_terminated(pid)
 }
 
 fn poll_until(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
@@ -875,7 +870,7 @@ fn test_a_takeover_on_a_terminal_hands_over_the_command_s_terminal() {
     });
     let status = wait_with_timeout(&mut child, Duration::from_secs(10));
     if status.is_none() {
-        let ps = Command::new("/bin/ps")
+        let ps = Command::new(ah_test_process_tree::ps_program())
             .args([
                 "-o",
                 "pid,ppid,pgid,stat,wchan,command",
@@ -932,7 +927,7 @@ fn test_a_takeover_on_a_terminal_hands_over_the_command_s_terminal() {
     ));
     let interrupted = poll_until(Duration::from_secs(5), || gone(command_pid));
     if !interrupted {
-        let ps = Command::new("/bin/ps")
+        let ps = Command::new(ah_test_process_tree::ps_program())
             .args([
                 "-o",
                 "pid,ppid,pgid,sess,tpgid,stat,tty,wchan,command",
