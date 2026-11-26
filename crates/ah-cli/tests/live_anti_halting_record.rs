@@ -2368,7 +2368,7 @@ async fn records_a_takeover(fixture: &mut Fixture, shape: HarnessShape) {
         "the taken-over command keeps running after the call returned: {}",
         diagnostics(&log)
     );
-    let session = Command::new("/bin/ps")
+    let session = Command::new(ah_test_process_tree::ps_program())
         .args(["-o", "sess=", "-p", &command_pid.to_string()])
         .reliable_output()
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())

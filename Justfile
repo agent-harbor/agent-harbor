@@ -1158,6 +1158,17 @@ test-rust-package pkg *args: clean-ci-skipped-tests build-rust-test-binaries bui
 test-packer-session-image:
     ./tests/packer-session-image/run.sh
 
+# AWP4: the reference AWS account module's local checks
+# (contrib/terraform/aws-session-provisioning/tests/run.sh): the reaper's
+# decisions and its code against Moto's EC2, the rendered IAM policies through
+# a local policy evaluator, validate and plans with a secret scan, and the
+# credential minting script. Runs in a network namespace with only loopback,
+# so nothing reaches AWS. Pass check names (unit reaper policies plans mint)
+# to run a subset. Builds Terraform and its providers through Nix on first use.
+[positional-arguments]
+test-aws-session-provisioning-module *checks:
+    ./contrib/terraform/aws-session-provisioning/tests/run.sh "$@"
+
 # The AWS session image's agent CLI step (infra/packer/scripts/install-agents.sh)
 # run for real against local release archives: the pinned agent installs only
 # after its SHA-256 and version match (specs/Cloud-VM-Base-Images.md §3.0,

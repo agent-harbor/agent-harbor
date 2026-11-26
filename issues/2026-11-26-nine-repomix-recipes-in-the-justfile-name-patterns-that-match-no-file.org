@@ -1,0 +1,107 @@
+#+TITLE: Nine of the thirteen repomix recipes in the root Justfile name patterns that match no file, and repomix packs the rest without a word
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-26
+  :observed_in: agent-harbor @ bc80c80cb7
+  :area: Justfile
+  :END:
+
+* Observed
+
+  Measured on a fresh clone of =origin/agents= at =bc80c80cb7=, by expanding each
+  =REPOMIX_*_PATTERNS= list in =Justfile= against the repository root (the
+  directory the recipes run repomix in). Of the 13 pattern lists, 9 contain at
+  least one pattern that matches no file, 16 patterns in all:
+
+  | Pattern list                                | Patterns that match nothing                                                                                                      |
+  |---------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------|
+  | =REPOMIX_WEBUI_PATTERNS=                    | =specs/REST-Service.md=, =specs/REST-Service.status.md=, =specs/Agent-Workflow-GUI.md=                                           |
+  | =REPOMIX_TUI_PATTERNS=                      | =specs/REST-Service.md=, =specs/REST-Service.status.md=                                                                          |
+  | =REPOMIX_MULTI_OS_FLEET_PATTERNS=           | =specs/Lima-VM-Images.status.md=                                                                                                 |
+  | =REPOMIX_AGENTHARBORFS_PATTERNS=            | =resources/fskit/**=                                                                                                             |
+  | =REPOMIX_AGENTHARBORFS_SPECS_PATTERNS=      | =specs/Schemas/agentharborfs-control.request.schema.json=, =specs/Schemas/agentharborfs-control.response.schema.json=            |
+  | =REPOMIX_COMPUTER_USE_PATTERNS=             | =specs/Milestone-Files.md=                                                                                                       |
+  | =REPOMIX_RECORD_REPLAY_PATTERNS=            | =crates/ah-cli/src/agent/record.rs=, =crates/ah-cli/src/agent/replay.rs=                                                        |
+  | =REPOMIX_COMMAND_TRACING_PATTERNS=          | =specs/R9.md=                                                                                                                    |
+  | =REPOMIX_LONG_HORIZON_PATTERNS=             | =specs/Status-Files.md=, =specs/Stuck-Commands-Diagnostics.status.md=, =specs/Long-Horizon-Loop-Driver.milestones.org=           |
+
+  Two of the sixteen name a plan or status file that exists today under
+  =milestones/=:
+
+  - =specs/REST-Service.status.md= (listed in the WebUI and TUI bundles) is
+    =milestones/REST-Service/REST-Service.status.md=.
+  - =specs/Long-Horizon-Loop-Driver.milestones.org= is
+    =milestones/Long-Horizon-Loop-Driver.plan.org=.
+
+  The commit =401c94800c= (2026-09-18, "refactor(specs): restructure specs
+  directory, consolidate milestones, and move research to docs") moved plan and
+  status files out of =specs/=, and the recipes were not updated. The other
+  patterns name files that were renamed or removed; =specs/Lima-VM-Images.status.md=,
+  =specs/Stuck-Commands-Diagnostics.status.md= and =specs/Status-Files.md= were
+  not found under another name by =git ls-files= on the basename.
+
+  repomix does not report any of this. Running the recipe's own include list for
+  =repomix-multi-os-fleets= (14 patterns, one of which is dead):
+
+  #+begin_example
+  $ repomix . --output o.md --style markdown --include "<REPOMIX_MULTI_OS_FLEET_PATTERNS>"
+    Total Files: 13 files
+  $ echo ${PIPESTATUS[0]}
+  0
+  #+end_example
+
+  (repomix 1.14.0; the only other output was Node file-descriptor warnings.) So a
+  reviewer who is sent the bundle receives 13 of the 14 documents the recipe
+  names and nothing says which is missing.
+
+* Expected
+
+  [[file:../specs/Spec-Writing.md][Spec-Writing.md]] § "Subsystem bundles and reviewer configuration":
+
+  #+begin_quote
+  Each subsystem is a named bundle in `[bundles.*]` config ... This replaces the
+  ad-hoc `repomix-*` Justfile targets -- those become bundle declarations.
+  #+end_quote
+
+  and the same document's rule for the replacement, quoted in
+  [[file:2026-11-25-ah-bundle-packs-a-bundle-whose-patterns-match-no-file-and-exits-zero.org][the ah bundle issue]]:
+  "a bundle whose `include` or `primer` pattern matches no file is refused
+  rather than packed without that document."
+
+  Not specified: how a recipe that has not yet been replaced should behave.
+  Proposed: while the recipes exist, each names only files that exist, or fails
+  and names the pattern that matched nothing.
+
+* Evidence
+
+  Measured. The matcher was a short script that reads each
+  =NAME := replace("""...""", "\n", ",")= block of =Justfile= and expands every
+  line with Python's =glob.glob(recursive=True)= from the repository root; a
+  pattern with no file result is listed. =git ls-files | grep -F "/<basename>"= was
+  used to look for each name elsewhere. The =REPOMIX_*= lists with every pattern
+  matching (FUSE, INTERPOSE, CLOUD_AUTOMATION, MANAGER_AGENT, SANDBOX) are not
+  listed. The platform submodule's own recipes have the same fault and are recorded
+  in its repository.
+
+* Suggested direction
+
+  Either correct the sixteen patterns, or retire the recipes in favour of
+  =[bundles.*]= declarations, which the spec already says replace them and which
+  refuse an unmatched pattern. The second needs =ah bundle= to refuse before it
+  is a safe replacement (see the related issue). Retiring wins if nobody still
+  runs these recipes; correcting wins if some are in use before the bundles land.
+
+* Related
+
+  - [[file:2026-11-25-ah-bundle-packs-a-bundle-whose-patterns-match-no-file-and-exits-zero.org][ah bundle packs a bundle whose patterns match no file and exits zero]]:
+    the same silence in the command that is meant to replace these recipes.
+  - The Spec Review Campaign milestone, M2, lists "Replace or retire the rotted
+    =repomix-*= Justfile recipes found in the clustering pass". This record is the
+    measured evidence for that item; it was filed because that plan is on a
+    campaign branch, not on =agents=, and nothing on the mainline names the defect.
+  - Search made before filing, in this repository: =grep -il= for =repomix=,
+    =REPOMIX_= and =Review-Methodology= over =issues/*.org=, and
+    =git log -i -S= for the same terms over =issues/= (live and deleted): no
+    record about the recipes. The hits for =plan.org= concern other files.

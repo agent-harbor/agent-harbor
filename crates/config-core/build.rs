@@ -575,6 +575,17 @@ mod schema {
         File,
     }
 
+    /// An indexing feature of the history store
+    /// (mirrors `ah_config_types::history::HistoryIndexFeature`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum HistoryIndexFeature {
+        Words,
+        IdentifierParts,
+        VocabularyTrigrams,
+        FullTrigrams,
+    }
+
     /// Minimal import section for schema generation
     /// (mirrors `ah_config_types::import::ImportConfig`).
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
@@ -607,6 +618,12 @@ mod schema {
         /// the OS credential store, a 0600 key file only on Linux without a
         /// Secret Service) or "file" (a 0600 key file; Linux only).
         pub key_storage: Option<HistoryKeyStorage>,
+        /// The indexing and search features the history store builds:
+        /// "words" (always on), "identifier-parts", "vocabulary-trigrams",
+        /// "full-trigrams". Absent, the store keeps what it has (a new store
+        /// builds words and full trigrams); a change rebuilds the affected
+        /// index tables.
+        pub index_features: Option<Vec<HistoryIndexFeature>>,
     }
 
     /// What a human UI needs to read a source's content

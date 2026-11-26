@@ -1069,7 +1069,32 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
   audit, review sweep, test gap or QA session.
 - **Code**: Planned. No code yet.
 - **Notes**: See [Issue-Hunting-Campaigns.md](Fleet-Balance/Issue-Hunting-Campaigns.md).
-  It stops when its yield of confirmed issues falls below its floor.
+  It stops when its yield of confirmed issues falls below its floor. It is
+  started by an issue-hunting trigger or by hand, never by a remedy on its
+  own (amended 2026-11-26).
+
+**Issue-Hunting Trigger**
+
+- **Definition**: A trigger binding or scheduled task in a workspace that
+  starts issue-hunting campaigns, set up by the fleet manager with the
+  operator's agreement, for example when ready work falls below a level, at
+  night while the operator is away, or when quota is about to reset unused.
+- **Code**: Planned. No code yet.
+- **Notes**: See [Issue-Hunting-Triggers.md](../ah-lib/guides/Issue-Hunting-Triggers.md)
+  and [Backlog-Remedies.md → Hunt](Fleet-Balance/Backlog-Remedies.md#6-hunt).
+  Recorded in `.ah/manager/issue-hunting.md`.
+
+**Low-Backlog Alert** (`fleet.backlog_low`)
+
+- **Definition**: A default fleet condition raised when ready work runs
+  quite low (by default at most 0.8 times what compute and inference could
+  run, for 4 hours) after a period of plenty (at least 1.5 times, for 24
+  hours within 14 days). It prompts the fleet manager to start a
+  conversation with the operator about hunting triggers.
+- **Code**: Planned. No code yet.
+- **Notes**: See [Backlog-Remedies.md → The low-backlog condition](Fleet-Balance/Backlog-Remedies.md#the-low-backlog-condition-fleetbacklog_low).
+  It never pages a person; it wakes the fleet manager and feeds trigger
+  bindings. A new period of plenty re-arms it.
 
 **Provisional Issue**
 
