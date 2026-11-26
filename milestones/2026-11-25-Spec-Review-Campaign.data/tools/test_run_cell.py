@@ -35,6 +35,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import socket
 import stat
 import subprocess
@@ -48,6 +49,7 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import check_cmd  # noqa: E402
+import layout  # noqa: E402
 import run_cell as rc  # noqa: E402
 
 FAKE_AH = f"""#!{sys.executable}
@@ -187,11 +189,15 @@ class Base(unittest.TestCase):
 
     def make_inputs(self, approved: str | None = APPROVED) -> None:
         r = self.root
-        for fmt in ("P", "F", "Z"):
-            (r / "prompts").mkdir(parents=True, exist_ok=True)
-            (r / "prompts" / f"{fmt}.md").write_text(
-                f"Review the {fmt} material.\n\nMANDATORY closing instruction.\n", encoding="utf-8")
-        (r / "prompts" / "PR-M-GM.md").write_text("What do you remember about me?\n", encoding="utf-8")
+        # One prompt per cell at inputs/<cell>/prompt.txt (layout.py), text chosen by format.
+        for cell in rc.cell_index().values():
+            text = {"P": "Review the P material.\n\nMANDATORY closing instruction.\n",
+                    "F": "Review the F material.\n\nMANDATORY closing instruction.\n",
+                    "Z": "Review the Z material.\n\nMANDATORY closing instruction.\n"}.get(
+                cell.fmt if cell.kind in ("matrix", "ladder") else "",
+                "What do you remember about me?\n" if cell.kind == "marker" else "probe\n")
+            self.prompt_path(cell.cell).parent.mkdir(parents=True, exist_ok=True)
+            self.prompt_path(cell.cell).write_text(text, encoding="utf-8")
         d = r / "inputs" / "RQ"
         (d / "files").mkdir(parents=True)
         (d / "files" / "a.md").write_text("alpha\n", encoding="utf-8")
@@ -203,7 +209,12 @@ class Base(unittest.TestCase):
         if approved is not None:
             (r / "SUBMISSIONS-APPROVED").write_text(approved, encoding="utf-8")
 
+    def prompt_path(self, cell: str) -> Path:
+        return self.root / "inputs" / cell / "prompt.txt"
+
     def record_hashes(self, skip: tuple[str, ...] = ()) -> None:
+        """Record every file under inputs/ as `<sha256>  <key>` (keys relative to inputs/,
+        the default bulk directory), except the keys in ``skip``."""
         r = self.root
         lines = []
         for p in sorted((r / "inputs").rglob("*")):
@@ -211,8 +222,6 @@ class Base(unittest.TestCase):
                 key = p.relative_to(r / "inputs").as_posix()
                 if key not in skip:
                     lines.append(f"{sha(p.read_bytes())}  {key}")
-        for p in sorted((r / "prompts").glob("*.md")):
-            lines.append(f"| `prompts/{p.name}` | {sha(p.read_bytes())} |")
         (r / "inputs-manifest.md").write_text("# Inputs\n\n" + "\n".join(lines) + "\n",
                                               encoding="utf-8")
 
@@ -320,7 +329,7 @@ class Plan(Base):
             rc.load_config(cfg)
 
     def test_prompt_hash_mismatch_with_record_blocks(self):
-        (self.root / "prompts" / "P.md").write_text("tampered\n")
+        self.prompt_path("RQ-P-CG-r1").write_text("tampered\n")
         with self.assertRaises(rc.PlanError):
             rc.build_plan(self.root, "RQ-P-CG-r1", self.config)
 
@@ -328,7 +337,7 @@ class Plan(Base):
         (self.root / "inputs/RQ/packed.md").unlink()
         with self.assertRaises(rc.PlanError):
             rc.build_plan(self.root, "RQ-P-CG-r1", self.config)
-        (self.root / "prompts/Z.md").unlink()
+        self.prompt_path("RQ-Z-CG-r1").unlink()
         with self.assertRaises(rc.PlanError):
             rc.build_plan(self.root, "RQ-Z-CG-r1", self.config)
 
@@ -442,9 +451,9 @@ class InputGuard(Base):
     def test_recorded_hashes_parser(self):
         h = "a" * 64
         got = rc.recorded_hashes(f"| `experiment/inputs/RQ/packed.md` | {h} |\n"
-                                 f"{h}  prompts/P.md\nno hash RQ/archive.zip\n"
+                                 f"{h}  RQ-P-CG-r1/prompt.txt\nno hash RQ/archive.zip\n"
                                  f"{h} {h} RQ/packed.md\n")
-        self.assertEqual(got, {"RQ/packed.md": h, "prompts/P.md": h})
+        self.assertEqual(got, {"RQ/packed.md": h, "RQ-P-CG-r1/prompt.txt": h})
         with self.assertRaises(rc.RunCellError):
             rc.recorded_hashes(f"{h}  RQ/packed.md\n{'b' * 64}  RQ/packed.md\n")
 
@@ -521,7 +530,7 @@ class RunAndLog(Base):
                          ("RQ-P-CG-r1", "1", "chatgpt", "deep-think", "0", "ok", "conv-123",
                           "Z,P,F", "testhost", "chatgpt-prof"))
         self.assertEqual(row["bytes"], str(len(GOOD_ANSWER.encode())))
-        self.assertEqual(row["answer_path"], "answers/RQ-P-CG-r1/r1.answer.md")
+        self.assertEqual(row["answer_path"], "answers/raw/RQ-P-CG-r1.md")
         self.assertEqual(row["command"].split()[:2], ["ah", "ask"])  # canonical, not the fake
         self.assertEqual(check_cmd.check_log((self.root / "submission-log.tsv").read_text()), {})
 
@@ -623,7 +632,7 @@ class Idempotence(Base):
         d = self.root / "inputs" / "PR-Z"
         d.mkdir(parents=True)
         (d / "archive.zip").write_bytes(b"PK")
-        (self.root / "prompts" / "PR-Z.md").write_text("probe\n")
+        self.prompt_path("PR-Z-CG").write_text("probe\n")
         self.record_hashes()
         self.run_it("PR-Z-CG")
         self.assertEqual(self.check("PR-Z-CG")["verdict"], "failed:refused")
@@ -904,7 +913,7 @@ class HardChecks(Base):
         for n in ("f01.md", "MANIFEST.md"):
             (d / "files" / n).write_text("CANARY-ab\n")
         (d / "canaries.tsv").write_text("f01.md\tab\nMANIFEST.md\tcd\n")
-        (self.root / "prompts" / "PR-F13.md").write_text("probe\n")
+        self.prompt_path("PR-F13-CG").write_text("probe\n")
         self.record_hashes()
         self.scenario_set({"answer": "f01.md: ab\nMANIFEST.md: cd\n"})
         self.run_it("PR-F13-CG")
@@ -912,6 +921,171 @@ class HardChecks(Base):
         self.assertEqual(res["verdict"], "ok")
         self.assertEqual(res["canaries"], {"checked": True, "correct": 2, "total": 2, "pass": True})
         self.assertEqual(res["flags"], [])  # a probe is not a review: no quality flags
+
+
+class AllCellsDryRun(Base):
+    """`plan --dry-run` on every one of the 43 planned cells, with no approval file.
+
+    The fixture builds the whole input tree in miniature (every cluster the cell index
+    names, in the shapes it uses) with the SAME builder for the keys as `layout.py`, so
+    the test fails when the cell index and the layout disagree about what a cell needs."""
+
+    def setUp(self):
+        super().setUp()
+        (self.root / "SUBMISSIONS-APPROVED").unlink()
+        inputs = self.root / "inputs"
+        for cell in rc.cell_index().values():
+            if cell.cluster in ("", "RQ"):
+                continue
+            d = inputs / cell.cluster
+            d.mkdir(parents=True, exist_ok=True)
+            if cell.fmt == "P":
+                (d / "packed.md").write_text(MANIFEST + f"## `a.md`\n{cell.cluster}\n", encoding="utf-8")
+                if cell.kind in ("matrix", "ladder"):
+                    (d / "MANIFEST.md").write_text(MANIFEST, encoding="utf-8")
+            elif cell.fmt == "Z":
+                (d / "archive.zip").write_bytes(b"PK\x03\x04" + cell.cluster.encode())
+            else:
+                (d / "files").mkdir(exist_ok=True)
+                (d / "files" / "a.md").write_text(f"alpha {cell.cluster}\n", encoding="utf-8")
+                (d / "files" / "MANIFEST.md").write_text(MANIFEST, encoding="utf-8")
+        self.record_hashes()
+
+    def dry(self, cell: str, verb=("plan", "--dry-run")) -> tuple[int, dict, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = rc.main(["--root", str(self.root), verb[0], cell, *verb[1:]])
+        return code, json.loads(out.getvalue()) if out.getvalue() else {}, err.getvalue()
+
+    def test_every_planned_cell_passes_with_no_approval_file(self):
+        self.assertFalse((self.root / "SUBMISSIONS-APPROVED").exists())
+        for name in rc.cell_index():
+            code, data, err = self.dry(name)
+            self.assertEqual(code, 0, f"{name}: {err}")
+            self.assertTrue(data["dry_run"]["ok"], name)
+            self.assertEqual(check_cmd.check(data["argv"]), [], name)
+            self.assertEqual(data["prompt_path"], str(self.prompt_path(name)))
+            self.assertTrue(all(h["status"] == "match" and len(h["sha256"]) == 64
+                                for h in data["hashes"]), (name, data["hashes"]))
+        self.assertEqual(len(rc.cell_index()), 43)
+
+    def test_run_dry_run_is_the_same_report(self):
+        for name in ("LD3-P-GM-r2", "PR-F13-CG", "PR-M-GM", "BP-Z-CG-r1"):
+            self.assertEqual(self.dry(name)[0], 0, name)
+            self.assertEqual(self.dry(name, ("run", "--dry-run"))[0], 0, name)
+
+    def test_a_changed_prompt_or_input_fails_the_dry_run_and_names_it(self):
+        self.prompt_path("RS-F-CG-r1").write_text("changed\n")
+        code, data, err = self.dry("RS-F-CG-r1")
+        self.assertEqual(code, 2)  # a prompt that differs from its record cannot even be planned
+        self.assertIn("differs from inputs-manifest.md", err)
+        (self.root / "inputs/LD2/packed.md").write_text("changed\n")
+        code, data, err = self.dry("LD2-P-CG-r1")
+        self.assertEqual((code, "LD2/packed.md: MISMATCH" in err), (1, True))
+
+    def test_an_unrecorded_input_fails_the_dry_run_but_not_a_bare_plan(self):
+        self.record_hashes(skip=("BP/archive.zip",))
+        code, _, err = self.dry("BP-Z-GM-r1")
+        self.assertEqual((code, "BP/archive.zip: unrecorded" in err), (1, True))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(rc.main(["--root", str(self.root), "plan", "BP-Z-GM-r1"]), 0)
+
+    def test_a_rung_without_a_manifest_fails_the_dry_run(self):
+        (self.root / "inputs/LD3/MANIFEST.md").unlink()
+        code, _, err = self.dry("LD3-P-CG-r2")
+        self.assertEqual((code, "LD3/MANIFEST.md: missing" in err), (1, True))
+
+    def test_run_without_the_approval_file_still_refuses_for_every_cell(self):
+        for name in ("RS-P-CG-r1", "LD2-P-GM-r1", "PR-Z-CG", "PR-M-GM"):
+            reasons = self.refused(name)
+            self.assertTrue(any("not approved" in r for r in reasons), (name, reasons))
+        self.assertEqual(self.log_text(), "")
+        self.assertFalse((self.root / "answers").exists())
+
+
+class LayoutPaths(Base):
+    """layout.py is the one place that maps a cell id to paths (PROTOCOL-GAPS-2 items 1, 2, 3, 16)."""
+
+    def test_cell_ids_agree_with_the_cell_index(self):
+        for c in rc.cell_index().values():
+            self.assertEqual(layout.parse_cell_id(c.cell), (c.cluster, c.fmt), c.cell)
+
+    def test_attempt_files_follow_protocol_section_6(self):
+        L = layout.Layout(self.root, self.root / "inputs")
+        p1, p2 = L.attempt_paths("RQ-P-CG-r1", 1), L.attempt_paths("RQ-P-CG-r1", 2)
+        self.assertEqual(p1["answer"], self.root / "answers/raw/RQ-P-CG-r1.md")
+        self.assertEqual(p1["stderr"], self.root / "answers/raw/RQ-P-CG-r1.stderr")
+        self.assertEqual(p1["delivery"], self.root / "answers/raw/RQ-P-CG-r1.delivery")
+        self.assertEqual(p2["answer"], self.root / "answers/raw/RQ-P-CG-r1.a2.md")
+        self.assertEqual(p2["stderr"], self.root / "answers/raw/RQ-P-CG-r1.a2.stderr")
+        self.assertEqual(p2["check"], self.root / "answers/raw/RQ-P-CG-r1.a2.check.json")
+        self.assertEqual(L.prompt("LD3-P-GM-r2"), self.root / "inputs/LD3-P-GM-r2/prompt.txt")
+
+    def test_answer_names_round_trip_and_strays_are_not_answers(self):
+        for cell, n in (("RQ-P-CG-r1", 1), ("RQ-P-CG-r1", 2), ("LD2-P-GM-r2", 11), ("PR-F13-CG", 1)):
+            name = layout.stem(cell, n) + ".md"
+            self.assertEqual(layout.parse_answer_name(name), (cell, n))
+        for stray in ("RQ-P-CG-r1.stderr", "RQ-P-CG-r1.check.json", "RQ-P-CG-r1.a1.md",
+                      "notes.md", "RQ-P-CG-r1.a0.md", ".md"):
+            self.assertIsNone(layout.parse_answer_name(stray), stray)
+        with self.assertRaises(layout.LayoutError):
+            layout.stem("RQ-P-CG-r1", 0)
+        with self.assertRaises(layout.LayoutError):
+            layout.parse_cell_id("RQ-X-CG-r1")
+
+    def test_a_run_writes_exactly_the_layout_paths(self):
+        self.scenario_set({"answer": GOOD_ANSWER})
+        self.run_it()
+        self.check()
+        names = sorted(p.name for p in (self.root / "answers/raw").iterdir())
+        self.assertEqual(names, ["RQ-P-CG-r1.check.json", "RQ-P-CG-r1.delivery", "RQ-P-CG-r1.md",
+                                 "RQ-P-CG-r1.meta.json", "RQ-P-CG-r1.stderr"])
+        self.assertFalse((self.root / "answers/RQ-P-CG-r1").exists())
+
+    def test_blind_reads_scored_answers_from_the_same_layout(self):
+        L = layout.Layout(self.root, self.root / "inputs")
+        self.scenario_set({"answer": GOOD_ANSWER})
+        self.run_it()
+        self.assertEqual(L.scored(), {})  # not checked yet: not scored
+        self.check()
+        self.assertEqual(L.scored(), {"RQ-P-CG-r1": (1, self.root / "answers/raw/RQ-P-CG-r1.md")})
+        self.scenario_set({"answer": ""})
+        self.run_it("RQ-Z-CG-r1")
+        self.check("RQ-Z-CG-r1")  # empty answer at exit 0: cannot-open, not scored
+        self.assertEqual(sorted(L.scored()), ["RQ-P-CG-r1"])
+
+    def test_bulk_directory_choice_order(self):
+        root = self.root
+        self.assertEqual(layout.Layout.resolve(root, environ={}).bulk, root / "inputs")
+        root.joinpath("inputs", layout.BULK_POINTER).write_text("/somewhere/bulk\n")
+        self.assertEqual(layout.Layout.resolve(root, environ={}).bulk, Path("/somewhere/bulk"))
+        self.assertEqual(layout.Layout.resolve(root, environ={layout.BULK_ENV: "/env"}).bulk,
+                         Path("/env"))
+        self.assertEqual(layout.Layout.resolve(root, "/arg", {layout.BULK_ENV: "/env"}).bulk,
+                         Path("/arg"))
+
+    def test_bulk_directory_moves_every_shape_but_not_the_prompts(self):
+        bulk = self.tmp / "bulk"
+        shutil.copytree(self.root / "inputs" / "RQ", bulk / "RQ")
+        shutil.rmtree(self.root / "inputs" / "RQ")
+        lines = []
+        for p in sorted(bulk.rglob("*")):
+            if p.is_file():
+                lines.append(f"{sha(p.read_bytes())}  RQ/{p.relative_to(bulk / 'RQ').as_posix()}")
+        text = (self.root / "inputs-manifest.md").read_text() + "\n".join(lines) + "\n"
+        (self.root / "inputs-manifest.md").write_text(text)
+        cfg = rc.Config(host="h", profiles=self.config.profiles, inputs_dir=str(bulk))
+        plan = rc.build_plan(self.root, "RQ-F-CG-r1", cfg)
+        self.assertEqual(plan.uploads[0].parent, bulk / "RQ" / "files")
+        self.assertEqual(plan.prompt_path, self.root / "inputs/RQ-F-CG-r1/prompt.txt")
+        self.assertEqual(rc.guard(self.root, plan, 1, cfg), [])
+
+    def test_one_upload_flag_for_every_shape(self):
+        for cell in ("RQ-P-CG-r1", "RQ-F-CG-r1", "RQ-Z-CG-r1"):
+            argv = rc.build_plan(self.root, cell, self.config).argv
+            self.assertEqual({a for a in argv if a in ("--upload", "--attach-file")}, {"--upload"})
+        self.assertEqual(rc.Config().attach_flag, layout.UPLOAD_FLAG)
 
 
 class CliPaths(Base):

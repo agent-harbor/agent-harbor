@@ -686,3 +686,12 @@ Entry format:
 - Category: guide-gap (four), environment (stale rename)
 - Project-agnostic? yes for all four; the rename and the private/public split are partly ours
 - Follow-up: M7, with the entries imported above as evidence
+
+## 2026-11-26 Four tools written in parallel from one prose protocol needed an integration job and 27 listed gaps
+
+- Where: `tools/INTEGRATION.md`, `tools/PROTOCOL-GAPS-2.md` (items 18, 26, 27 are about the probe material)
+- What happened: the harness, the prompt generator, the bundle generator and the blinding script were built by four agents from the same protocol and disagreed on three paths, the hash format in the inputs manifest, the upload flag name (`--attach-file` concatenates text, `--upload` is native) and the pilot cluster; a fifth job unified them in `tools/layout.py`. After it, all eight test files pass (run_cell 98, blind 29, planted 24, build_inputs 39, check_cmd 28, gen_bundles 42, make_prompts 19, ladder_check 25), the inputs check confirms 102 hashes and 43 cells, and a dry-run passes for all 43 cells. A real run still refuses without `SUBMISSIONS-APPROVED` and without a browser profile (D12)
+- Expected: a protocol that names its file layout so parallel tool-building does not need an integration pass
+- Category: guide-gap (the protocol is prose about layout), process (parallel tool-building)
+- Project-agnostic? yes
+- Follow-up: protocol and scoring sheet still carry the old paths (§3.3, §6, §7, §10); RUN-CELL.md is stale; the manager must edit those next

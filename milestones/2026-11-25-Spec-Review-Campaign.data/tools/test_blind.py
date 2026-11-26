@@ -345,6 +345,44 @@ class Many(unittest.TestCase):
         r = run("leak-sample", "--key", str(self.tmp / "o/key.tsv"), "--seed", "s9")
         self.assertEqual(r.returncode, 2)  # only 4 readable answers
 
+    def test_cli_blind_takes_scored_answers_and_manifests_from_the_layout(self) -> None:
+        """`blind --root`: the attempt scored is the last one whose saved check is `ok`
+        (a retry is keyed `<cell>.a2`), and the manifest is found by layout.py."""
+        import json
+        exp = self.tmp / "exp"
+        raw = exp / "answers/raw"
+        raw.mkdir(parents=True)
+        (exp / "inputs/RQC/files").mkdir(parents=True)
+        (exp / "inputs/RQC/files/MANIFEST.md").write_text(
+            (self.tmp / "files/MANIFEST.md").read_text(encoding="utf-8"), encoding="utf-8")
+
+        def attempt(stem: str, text: str, verdict: str, is_answer: bool) -> None:
+            (raw / f"{stem}.md").write_text(text, encoding="utf-8")
+            (raw / f"{stem}.check.json").write_text(
+                json.dumps({"verdict": verdict, "is_answer": is_answer}), encoding="utf-8")
+            (raw / f"{stem}.stderr").write_text("-v log, never blinded\n", encoding="utf-8")
+
+        attempt("RQC-P-CG-r1", "cut off", "failed:cut", False)
+        attempt("RQC-P-CG-r1.a2", RAW_P, "ok", True)
+        attempt("RQC-F-CG-r1", RAW_F, "ok", True)
+        attempt("RQC-Z-CG-r1", RAW_Z, "rejected:delivery", False)
+        (raw / "RQC-Z-GM-r1.md").write_text(RAW_Z, encoding="utf-8")  # never checked: not scored
+        run = lambda *a: subprocess.run([sys.executable, "-I", str(HERE / "blind.py"), *a],
+                                        capture_output=True, text=True)
+        r = run("blind", "--root", str(exp), "--seed", "s9")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("blinded 2 answers", r.stdout)
+        key = b.read_key((exp / "answers/key.tsv").read_text())
+        self.assertEqual({v["cell"] for v in key.values()}, {"RQC-P-CG-r1.a2", "RQC-F-CG-r1"})
+        self.assertEqual({v["rep"] for v in key.values()}, {"r1", "r1.a2"})
+        self.assertEqual(len(list((exp / "answers/blind").glob("*.md"))), 2)
+        self.assertEqual(run("blind", "--root", str(exp), "--seed", "s9").returncode, 2)
+        # --root and explicit files together are refused; an empty layout says what to do
+        self.assertEqual(run("blind", "--root", str(exp), "--seed", "s", str(raw / "RQC-F-CG-r1.md")).returncode, 2)
+        empty = run("blind", "--root", str(self.tmp / "nothing"), "--seed", "s")
+        self.assertEqual(empty.returncode, 2)
+        self.assertIn("no scored answer", empty.stderr)
+
 
 class LeakTest(unittest.TestCase):
     @staticmethod

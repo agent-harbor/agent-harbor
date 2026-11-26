@@ -2,26 +2,31 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-# cspell:ignore blake3 reprostored multirepo autojunk cidx ctext keepends srcs unindexed
+# cspell:ignore blake3 reprostored multirepo autojunk cidx ctext keepends srcs unindexed runnable reaper
+# cspell:ignore nics
 """Build and verify the planted-defect copy of the RS cluster (protocol 3.4).
 
 Why: quality judged by an LLM has no ground truth. ``RS`` (and the ladder rungs
-that contain it) therefore uses a COPY of its seven specification files with
+that contain it) therefore uses a COPY of its nine specification files with
 six planted defects, so recall against a known key can be scored. The spec
-repository is never touched: files are read from git at a recorded commit and
-the copy and the key are written under an output directory the caller names.
+repository is never touched: files are read from git at the commit pinned in
+``master-table-v2.json`` (``git show <commit>:<path>``, never the working tree)
+and the copy and the key are written under an output directory the caller names.
 
-Each defect is a minimal single-line edit (a number, a name, a step reference)
-that makes one statement contradict another statement of the same fact
-elsewhere in the cluster. Reading of protocol 3.4 ("three within one file,
-three across two files") used here:
+The cluster is ``rb-test-edges-daemons-and-resources`` (``sizes-v2.md``: the pilot
+``RS``, nine specification files of ``reprobuild-specs``; the old seven-file
+store cluster is gone). Each defect is a minimal single-line edit (a number, a
+name, a step reference, an ordering) that makes one statement contradict another
+statement of the same fact elsewhere in the cluster. Reading of protocol 3.4
+("three within one file, three across two files") used here:
 
-* ``within``: three defects, all in ``Local-Content-Addressed-Store.md``; each
-  contradicts a statement in the same file.
-* ``cross``: three defects, planted in ``Store-Daemon-And-Multi-User-
-  Coordination.md``; each contradicts a statement in
-  ``Local-Content-Addressed-Store.md`` (the two files that describe the same
-  store root, root kinds and quarantine directory).
+* ``within``: three defects, all in ``spec/Ephemeral-State-Leases.md``; each
+  contradicts a statement in the same file (a count, a state directory, a store
+  root).
+* ``cross``: three defects, planted in ``spec/Named-Runnable-Edges.md``; each
+  contradicts a statement in ``spec/Ephemeral-State-Leases.md`` (the two files
+  that describe the same lease deadline, the same crash rule and the same reap
+  order).
 
 This satisfies the stricter reading of the protocol sentence (all within-file
 defects in ONE file, all cross-file defects across the SAME two files) and so
@@ -29,19 +34,25 @@ also the looser one; see ``PROTOCOL-GAPS.md``.
 
 Outputs (``<out>/``)::
 
-    files/<name>          the seven files, byte-identical except the six edits
+    files/<repo path>     the nine files, byte-identical except the six edits
     ground-truth.json     the key: per defect the file, section, line, original
                           and planted text, the counterpart text, and why it is
                           a real contradiction; plus source commit and hashes
     planted.diff          the six-hunk diff (``diff -U0`` style) of the copy
-                          against the source, for ``inputs-manifest.md``
+                          against the source
+
+``--manifest`` (default ``<root>/inputs/planted-manifest.json`` with ``--root``)
+also writes the small, committable record for ``inputs-manifest.md``: commit,
+per-file source and copy hashes and git blob ids, hunk count, defect ids and the
+sha256 of ``planted.diff`` and ``ground-truth.json``. It carries NO defect text:
+the diff and the key reveal the answers and are committed only after decision D1.
 
 ``verify`` re-derives everything from git and checks that the copy differs from
 the source only at the recorded places and that nothing else changed. No
 timestamps are written, so ``build`` is deterministic.
 
-    python3 -I planted.py build  --source DIR --out DIR [--commit SHA]
-    python3 -I planted.py verify --source DIR --out DIR
+    python3 -I planted.py build  --source DIR --out DIR [--commit SHA] [--table T] [--root EXP]
+    python3 -I planted.py verify --source DIR --out DIR [--root EXP]
 
 The key must only be read by the planted-defect judges (protocol 5.3) and is
 committed only after decision D1 is answered.
@@ -59,23 +70,35 @@ import subprocess
 import sys
 from pathlib import Path
 
-SCHEMA = "spec-review-planted-defects.v1"
-EXPECTED_HUNKS = 6  # protocol 3.4: "exactly six hunks"; the shipped DEFECTS table has six
+HERE = Path(__file__).resolve().parent
+# `python3 -I` drops the script directory from sys.path; layout.py is a sibling.
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import layout  # noqa: E402
 
-# The seven RS specification files (master-table.json, cluster
-# rb-store-and-local-caching, ledgers excluded by decision D2).
+DATA = HERE.parent
+SCHEMA = "spec-review-planted-defects.v2"
+MANIFEST_SCHEMA = "spec-review-planted-manifest.v1"
+EXPECTED_HUNKS = 6  # protocol 3.4: "exactly six hunks"; the shipped DEFECTS table has six
+CLUSTER = "rb-test-edges-daemons-and-resources"
+
+# The nine RS specification files, repository-relative (master-table-v2.json,
+# cluster ``rb-test-edges-daemons-and-resources``; its eight ledger files are
+# excluded by decision D2). The primer files are NOT planted.
 RS_FILES = (
-    "Action-Cache-Per-Edge-Store.md",
-    "Caching-Architecture.md",
-    "Distribution-And-Packaging.md",
-    "Immutable-Install-Mirror-Prefixes.md",
-    "Local-Content-Addressed-Store.md",
-    "Store-And-Installation-Layout.md",
-    "Store-Daemon-And-Multi-User-Coordination.md",
+    "spec/Daemon-Process-Priority.md",
+    "spec/Development-Environments-And-Control-API.md",
+    "spec/Ephemeral-State-Leases.md",
+    "spec/Local-Daemons-And-Control-Plane.md",
+    "spec/Named-Runnable-Edges.md",
+    "spec/Resource-Management.md",
+    "spec/Resources-And-State.md",
+    "spec/Test-Certificates.md",
+    "spec/Test-Fixtures-In-Build-Graph.md",
 )
 
-CAS = "Local-Content-Addressed-Store.md"
-DAEMON = "Store-Daemon-And-Multi-User-Coordination.md"
+ESL = "spec/Ephemeral-State-Leases.md"
+NRE = "spec/Named-Runnable-Edges.md"
 
 
 class PlantedError(Exception):
@@ -100,58 +123,62 @@ class Defect:
 
 DEFECTS: tuple[Defect, ...] = (
     Defect(
-        "D1", "within", CAS,
-        "After a configurable grace period (default 5 minutes),",
-        "After a configurable grace period (default 30 seconds),",
-        CAS, "Default GC grace period — 5 minutes is conservative",
-        "The GC step says quarantined prefixes are unlinked after a default grace "
-        "period of 30 seconds; the Open Questions section of the same file states "
-        "the default as 5 minutes. One setting, two values."),
+        "D1", "within", ESL,
+        "`N = 10`, which is five minutes at the default tick",
+        "`N = 5`, which is five minutes at the default tick",
+        ESL, "not a log line: ten",
+        "Section 4.5 sets the health-finding threshold to N = 5 consecutive "
+        "unsuccessful ticks and still calls that five minutes at the default 30 s "
+        "tick (five ticks are two and a half minutes); the Decisions section of "
+        "the same file says the finding is raised after ten consecutive "
+        "unsuccessful ticks. One threshold, two values."),
     Defect(
-        "D2", "within", CAS,
-        "blob reads verify BLAKE3-256 over the read bytes",
-        "blob reads verify SHA-256 over the read bytes",
-        CAS, "The key is a BLAKE3-256 hash over the",
-        "The corruption-detection rules say a `cas/` blob read is verified with "
-        "SHA-256, but the `cas/` section keys every blob by its BLAKE3-256 hash "
-        "(and says a blob is never read before its hash matches that key), so a "
-        "SHA-256 check could never match the key it is meant to verify."),
+        "D2", "within", ESL,
+        "| Linux   | `${XDG_STATE_HOME:-$HOME/.local/state}/repro/state/` |",
+        "| Linux   | `${XDG_STATE_HOME:-$HOME/.local/share}/repro/state/` |",
+        ESL, "`${XDG_STATE_HOME:-$HOME/.local/state}/repro/state/` on Linux and the",
+        "The table of default store roots gives the Linux per-user lease store "
+        "under `.local/share`, falling back from `XDG_STATE_HOME`; the Decisions "
+        "section of the same file states the same root as "
+        "`${XDG_STATE_HOME:-$HOME/.local/state}/repro/state/`, and the text around "
+        "the table requires a state directory, not a data or cache one."),
     Defect(
-        "D3", "within", CAS,
-        "(if it crashed between steps 5 and 6)",
-        "(if it crashed between steps 4 and 5)",
-        CAS, "a reader that arrives between step 5 and step 6 can find",
-        "Crash recovery places the unindexed prefix directory between steps 4 and "
-        "5, but the numbered write protocol makes step 4 the receipt and step 5 "
-        "the rename that publishes the directory; a directory without an index "
-        "row exists only between step 5 (publish) and step 6 (index), as the "
-        "reader paragraph of the same section says."),
+        "D3", "within", ESL,
+        "`/var/lib/repro/state`. Its endpoint and state directory still default to the",
+        "`/var/lib/repro/leases`. Its endpoint and state directory still default to the",
+        ESL, "`--state-root` | `<systemLeaseStateDir>/state`, by default `/var/lib/repro/state` |",
+        "Under `--system` the daemon's own default lease store root is stated as "
+        "`/var/lib/repro/leases`, while the table of flags the NixOS unit passes "
+        "gives the default `--state-root` as `/var/lib/repro/state`. One default, "
+        "two paths."),
     Defect(
-        "D4", "cross", DAEMON,
-        "- macOS: `/Library/Caches/repro/store/`",
-        "- macOS: `/var/db/repro/store/`",
-        CAS, "- macOS: `/Library/Caches/repro/store/`",
-        "The daemon spec gives the macOS system shared-store root as "
-        "`/var/db/repro/store/`; the store spec gives the shared cross-user root "
-        "for the same daemon on macOS as `/Library/Caches/repro/store/`."),
+        "D4", "cross", NRE,
+        "renew again, so the deadline counts from the END of the use",
+        "renew again, so the deadline counts from the START of the use",
+        ESL, "The deadline that governs reaping is the one stamped at the end, so",
+        "The run-edge protocol says the end-of-consume renewal makes the deadline "
+        "count from the start of the use; Ephemeral-State-Leases section 2.3, "
+        "which the same sentence cites, says the deadline that governs reaping "
+        "is the one stamped at the end of the consume."),
     Defect(
-        "D5", "cross", DAEMON,
-        '"profile" | "workspace" | "session" | "pin"',
-        '"profile" | "project" | "session" | "pin"',
-        CAS, "- **workspace** — repository workspace with a current lock",
-        "The daemon's RegisterRoot accepts the root kind `project` where the "
-        "store spec (its roots table, schema and root-kind list) names the kind "
-        "`workspace`; a client registering a workspace root by the store spec's "
-        "name is not accepted by the protocol as written."),
+        "D5", "cross", NRE,
+        "deadline stamped at step 3. That holds even while the command is",
+        "deadline stamped at step 5. That holds even while the command is",
+        ESL, "lease carries the deadline stamped when the consume started, so an orphaned",
+        "For a killed `repro run`, the run-edge protocol says the lease lapses "
+        "from the deadline stamped at step 5, which is the end-of-consume "
+        "renewal a killed process never reaches; Ephemeral-State-Leases says an "
+        "orphaned lease carries the deadline stamped when the consume started "
+        "(step 3 of the protocol)."),
     Defect(
-        "D6", "cross", DAEMON,
-        "`gc/pending-deletion/` for a receipt mismatch",
-        "`gc/quarantine/` for a receipt mismatch",
-        CAS, "it to `gc/pending-deletion/` on receipt-mismatch.",
-        "Daemon crash recovery moves a prefix with a receipt mismatch to "
-        "`gc/quarantine/`; the store layout and its own recovery text define the "
-        "quarantine directory as `gc/pending-deletion/`, and the daemon scans "
-        "the same store."),
+        "D6", "cross", NRE,
+        "topo order (nics → containers → networks). The L1 store",
+        "topo order (networks → containers → nics). The L1 store",
+        ESL, "order** (nics → containers → networks), removing the record",
+        "The run-edge protocol says the reaper destroys a state group in reverse "
+        "topological order and then lists networks first; Ephemeral-State-Leases "
+        "gives the reap order as nics, then containers, then networks, "
+        "dependents before what they depend on."),
 )
 
 
@@ -171,6 +198,28 @@ def _git(source: Path, *args: str) -> bytes:
 
 def head_commit(source: Path) -> str:
     return _git(source, "rev-parse", "HEAD").decode().strip()
+
+
+def pinned_commit(table_path: Path, cluster: str = CLUSTER) -> str:
+    """The commit ``cluster`` was resolved at in a v2 master table (``resolved_at``).
+    The planted copy is built from THIS commit, so a later fetch cannot change it."""
+    try:
+        table = json.loads(table_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise PlantedError(f"cannot read table {table_path}: {e}") from e
+    for c in table.get("clusters", []):
+        if c.get("name") == cluster:
+            pins = {r["commit"] for r in c.get("resolved_at") or []}
+            if len(pins) != 1:
+                raise PlantedError(f"{cluster}: expected one resolved_at commit, got {sorted(pins)}")
+            return pins.pop()
+    raise PlantedError(f"{cluster} is not a cluster of {table_path}")
+
+
+def blob_sha1(data: bytes) -> str:
+    """The git blob id of ``data`` (what ``git hash-object`` prints), so a
+    provenance header can name the planted blob instead of the source's."""
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
 
 
 def source_bytes(source: Path, commit: str, name: str) -> bytes:
@@ -281,24 +330,27 @@ def unified_diff(sources: dict[str, str], copies: dict[str, str]) -> str:
 # --------------------------------------------------------------------------
 def build(source: Path, out: Path, commit: str | None = None,
           files: tuple[str, ...] = RS_FILES,
-          defects: tuple[Defect, ...] = DEFECTS) -> dict:
+          defects: tuple[Defect, ...] = DEFECTS, cluster: str = CLUSTER) -> dict:
     """Write the copy, key and diff under ``out`` and return the key.
 
-    Reads ``files`` from git at ``commit`` (default: HEAD of ``source``).
-    Self-verifies before returning, so a returned key always matches its copy.
+    Reads ``files`` from git at ``commit`` (default: HEAD of ``source``; the CLI
+    passes the commit pinned in the master table). Self-verifies before
+    returning, so a returned key always matches its copy.
     """
     commit = commit or head_commit(source)
     raw = {n: source_bytes(source, commit, n) for n in files}
     src = {n: _text(b, n) for n, b in raw.items()}
     new, rows = apply_defects(src, defects)
-    (out / "files").mkdir(parents=True, exist_ok=True)
     for n in files:
-        (out / "files" / n).write_bytes(new[n].encode("utf-8"))
+        dest = out / "files" / n
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(new[n].encode("utf-8"))
     key = {
-        "schema": SCHEMA, "cluster": "rb-store-and-local-caching",
+        "schema": SCHEMA, "cluster": cluster,
         "source_commit": commit, "expected_hunks": len(defects),
         "files": [{"name": n, "source_sha256": _sha256(raw[n]),
                    "copy_sha256": _sha256(new[n].encode("utf-8")),
+                   "source_blob": blob_sha1(raw[n]), "copy_blob": blob_sha1(new[n].encode("utf-8")),
                    "changed": raw[n] != new[n].encode("utf-8")} for n in files],
         "defects": rows,
     }
@@ -311,7 +363,60 @@ def build(source: Path, out: Path, commit: str | None = None,
     return key
 
 
-def verify(source: Path, out: Path) -> list[str]:
+def manifest_of(out: Path) -> dict:
+    """The small committable record of a built copy (no defect text: see the module
+    docstring). Deterministic: hashes of the key and the diff, the per-file
+    hashes and git blob ids, the defect ids and kinds."""
+    try:
+        key_bytes = (out / "ground-truth.json").read_bytes()
+        key = json.loads(key_bytes)
+        diff_bytes = (out / "planted.diff").read_bytes()
+    except (OSError, ValueError) as e:
+        raise PlantedError(f"cannot read the built copy under {out}: {e}") from e
+    return {
+        "schema": MANIFEST_SCHEMA, "cluster": key["cluster"], "source_commit": key["source_commit"],
+        "files": [{k: f[k] for k in ("name", "source_sha256", "copy_sha256", "source_blob",
+                                     "copy_blob", "changed")} for f in key["files"]],
+        "hunks": key["expected_hunks"],
+        "defects": [{"id": d["id"], "kind": d["kind"], "file": d["file"]} for d in key["defects"]],
+        "planted_diff_sha256": _sha256(diff_bytes),
+        "ground_truth_sha256": _sha256(key_bytes),
+        "note": "The key and the diff name the answers; they stay out of the repository until "
+                "decision D1 is answered.",
+    }
+
+
+def write_manifest(out: Path, dest: Path) -> dict:
+    m = manifest_of(out)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(json.dumps(m, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return m
+
+
+def load_key(out: Path) -> dict:
+    """The parsed ``ground-truth.json`` of a built copy (schema-checked)."""
+    try:
+        key = json.loads((out / "ground-truth.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise PlantedError(f"cannot read the key under {out}: {e}") from e
+    if key.get("schema") != SCHEMA:
+        raise PlantedError(f"unknown key schema {key.get('schema')!r} under {out}")
+    return key
+
+
+def load_copy(out: Path) -> dict[str, bytes]:
+    """``repository path -> planted bytes`` of every file of a built copy (what
+    ``build_inputs.py`` puts into the shapes), after ``verify``-independent checks
+    that the key lists exactly the files present."""
+    try:
+        key = json.loads((out / "ground-truth.json").read_text(encoding="utf-8"))
+        names = [f["name"] for f in key["files"]]
+        return {n: (out / "files" / n).read_bytes() for n in names}
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise PlantedError(f"cannot load the planted copy under {out}: {e}") from e
+
+
+def verify(source: Path, out: Path, manifest: Path | None = None) -> list[str]:
     """Problems found (empty list means the copy is exactly source plus the key's edits).
 
     Checks, all from git and the key, none from trust in ``build``: the key's
@@ -320,7 +425,8 @@ def verify(source: Path, out: Path) -> list[str]:
     matched exactly once; exactly as many hunks as the key records defects (six
     in the shipped table, ``EXPECTED_HUNKS``); that reversing the
     edits reproduces the source byte for byte; that each counterpart text is
-    present and untouched; and that ``planted.diff`` is the current diff.
+    present and untouched; that ``planted.diff`` is the current diff; and, with
+    ``manifest``, that the committable manifest describes this copy.
     """
     try:
         key = json.loads((out / "ground-truth.json").read_text(encoding="utf-8"))
@@ -335,7 +441,8 @@ def verify(source: Path, out: Path) -> list[str]:
         commit = key["source_commit"]
     except (KeyError, TypeError) as e:
         return [f"malformed key: missing {e}"]
-    present = sorted(p.name for p in (out / "files").glob("*")) if (out / "files").is_dir() else []
+    present = (sorted(p.relative_to(out / "files").as_posix() for p in (out / "files").rglob("*")
+                      if p.is_file()) if (out / "files").is_dir() else [])
     if present != sorted(names):
         bad.append(f"files/ holds {present}, key lists {sorted(names)}")
         return bad
@@ -404,6 +511,12 @@ def verify(source: Path, out: Path) -> list[str]:
             bad.append("planted.diff is not the current diff of the copy")
     except OSError as e:
         bad.append(f"cannot read planted.diff: {e}")
+    if manifest is not None:
+        try:
+            if json.loads(manifest.read_text(encoding="utf-8")) != manifest_of(out):
+                bad.append(f"{manifest} does not describe the built copy")
+        except (OSError, ValueError) as e:
+            bad.append(f"cannot read {manifest}: {e}")
     return bad
 
 
@@ -415,18 +528,29 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("build", "verify"):
         p = sub.add_parser(name)
-        p.add_argument("--source", type=Path, required=True, help="git checkout of reprobuild-specs")
+        p.add_argument("--source", type=Path, required=True,
+                       help="git checkout of reprobuild-specs (only read through `git show`)")
         p.add_argument("--out", type=Path, required=True, help="directory for the copy and the key")
+        p.add_argument("--root", type=Path, help="the experiment/ directory: the manifest goes to "
+                       "its inputs/planted-manifest.json (layout.py)")
+        p.add_argument("--manifest", type=Path, help="manifest path (overrides --root)")
         if name == "build":
-            p.add_argument("--commit", help="source commit (default: HEAD of --source)")
+            p.add_argument("--commit", help="source commit (default: the one the table pins)")
+            p.add_argument("--table", type=Path, default=DATA / "master-table-v2.json",
+                           help="v2 master table that pins the commit")
     args = ap.parse_args(argv)
+    manifest = args.manifest or (layout.Layout(args.root, args.root).planted_manifest
+                                 if args.root else None)
     try:
         if args.cmd == "build":
-            key = build(args.source, args.out, args.commit)
+            key = build(args.source, args.out, args.commit or pinned_commit(args.table))
+            if manifest:
+                write_manifest(args.out, manifest)
             print(f"built {len(key['files'])} files, {len(key['defects'])} planted defects "
-                  f"at {key['source_commit'][:12]}; self-check ok")
+                  f"at {key['source_commit'][:12]}; self-check ok"
+                  + (f"; manifest {manifest}" if manifest else ""))
             return 0
-        problems = verify(args.source, args.out)
+        problems = verify(args.source, args.out, manifest)
     except PlantedError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2

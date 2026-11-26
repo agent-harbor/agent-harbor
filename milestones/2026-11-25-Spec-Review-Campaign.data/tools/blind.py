@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 # cspell:ignore incognito unzip unzipped unpacked unpack strerror normalise unblind bcouldn ment ments ocation
+# cspell:ignore mpath
 """Blind the raw review answers and score the leak test (protocol 5.1, 3.4).
 
 Why a script and not the manager: the judges must not be able to tell which
@@ -51,6 +52,7 @@ probability and applies that rule.
 
 Library first; the CLI is a thin wrapper::
 
+    python3 -I blind.py blind --root experiment --seed S      # scored answers and manifests by layout.py
     python3 -I blind.py blind --manifest RQ=path/MANIFEST.md ... --seed S \\
         --out-dir answers/blind --key answers/key.tsv --changes-dir answers/changes raw/RQ-P-CG-r1.md ...
     python3 -I blind.py leak-sample --key answers/key.tsv --seed S
@@ -74,6 +76,12 @@ import sys
 from fractions import Fraction
 from math import comb
 from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+# `python3 -I` drops the script directory from sys.path; layout.py is a sibling.
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import layout  # noqa: E402
 
 REPLACEMENT = "[X]"
 UNRESOLVED = "UNRESOLVED"
@@ -636,6 +644,36 @@ def score_leak(guesses: list[Guess], key: dict[str, dict[str, str]],
 
 
 # --------------------------------------------------------------------------
+# The experiment layout (layout.py)
+# --------------------------------------------------------------------------
+def answers_from_layout(root: Path, inputs_dir: Path | str | None = None
+                        ) -> tuple[dict[str, str], dict[str, Manifest]]:
+    """``(cell -> raw answer text, cluster -> Manifest)`` for every SCORED attempt
+    under ``root`` (``layout.Layout.scored``: the last attempt whose saved check says
+    ``ok`` and ``is_answer``). A retry is named ``<cell>.a<N>``, which ``parse_cell``
+    already accepts, so the key records it. Needs each cluster's ``MANIFEST.md``."""
+    try:
+        L = layout.Layout.resolve(root, inputs_dir)
+        scored = L.scored()
+    except layout.LayoutError as e:
+        raise BlindError(str(e)) from e
+    if not scored:
+        raise BlindError(f"no scored answer under {L.answers}: run `run_cell.py check` on "
+                         "the attempts first")
+    answers = {layout.blind_name(cell, n): _read(path) for cell, (n, path) in scored.items()}
+    manifests: dict[str, Manifest] = {}
+    for cell in answers:
+        cluster = parse_cell(cell)["cluster"]
+        if cluster in manifests:
+            continue
+        mpath = L.manifest(cluster)
+        if mpath is None:
+            raise BlindError(f"no MANIFEST.md for cluster {cluster} under {L.cluster_dir(cluster)}")
+        manifests[cluster] = parse_manifest(_read(mpath))
+    return answers, manifests
+
+
+# --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
 def _read(path: Path) -> str:
@@ -649,13 +687,17 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("blind")
-    b.add_argument("--manifest", action="append", default=[], metavar="CLUSTER=PATH", required=True)
+    b.add_argument("--manifest", action="append", default=[], metavar="CLUSTER=PATH")
+    b.add_argument("--root", type=Path, help="the experiment/ directory: take every scored "
+                   "answer and its MANIFEST.md from layout.py (output defaults under answers/)")
+    b.add_argument("--inputs-dir", type=Path, help="with --root: the bulk inputs directory")
     b.add_argument("--seed", required=True)
-    b.add_argument("--out-dir", type=Path, required=True)
-    b.add_argument("--key", type=Path, required=True)
-    b.add_argument("--changes-dir", type=Path, required=True)
+    b.add_argument("--out-dir", type=Path)
+    b.add_argument("--key", type=Path)
+    b.add_argument("--changes-dir", type=Path)
     b.add_argument("--force", action="store_true")
-    b.add_argument("answers", nargs="+", type=Path, help="raw answers named <cell>.md")
+    b.add_argument("answers", nargs="*", type=Path, help="raw answers named <cell>.md "
+                   "(not with --root)")
     s = sub.add_parser("leak-sample")
     s.add_argument("--key", type=Path, required=True)
     s.add_argument("--seed", required=True)
@@ -666,15 +708,31 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     try:
         if args.cmd == "blind":
-            manifests = {}
-            for spec in args.manifest:
-                name, _, path = spec.partition("=")
-                if not path:
-                    raise BlindError(f"--manifest needs CLUSTER=PATH, got {spec!r}")
-                manifests[name] = parse_manifest(_read(Path(path)))
-            answers = {p.name[:-3] if p.name.endswith(".md") else p.name: _read(p) for p in args.answers}
+            if args.root:
+                if args.answers or args.manifest:
+                    raise BlindError("--root takes the answers and manifests from layout.py; "
+                                     "do not also name them")
+                answers, manifests = answers_from_layout(args.root, args.inputs_dir)
+                base = args.root / "answers"
+                out_dir = args.out_dir or base / "blind"
+                key = args.key or base / "key.tsv"
+                changes_dir = args.changes_dir or base / "changes"
+            else:
+                if not (args.answers and args.manifest and args.out_dir and args.key
+                        and args.changes_dir):
+                    raise BlindError("without --root give --manifest, --out-dir, --key, "
+                                     "--changes-dir and the answer files")
+                manifests = {}
+                for spec in args.manifest:
+                    name, _, path = spec.partition("=")
+                    if not path:
+                        raise BlindError(f"--manifest needs CLUSTER=PATH, got {spec!r}")
+                    manifests[name] = parse_manifest(_read(Path(path)))
+                answers = {p.name[:-3] if p.name.endswith(".md") else p.name: _read(p)
+                           for p in args.answers}
+                out_dir, key, changes_dir = args.out_dir, args.key, args.changes_dir
             results = blind_all(answers, manifests, args.seed)
-            write_outputs(results, args.seed, args.out_dir, args.key, args.changes_dir, args.force)
+            write_outputs(results, args.seed, out_dir, key, changes_dir, args.force)
             shares = unresolved_share(results)
             print(f"blinded {len(results)} answers, seed {args.seed}; unresolved locations "
                   + ", ".join(f"{f}: {u}/{n}" for f, (u, n) in shares.items()))

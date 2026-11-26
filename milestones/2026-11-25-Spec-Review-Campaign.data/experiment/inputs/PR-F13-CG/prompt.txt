@@ -1,0 +1,1 @@
+This is a read-back probe, not a review. The material is the attached files. Read every file listed in MANIFEST.md. Reply with exactly one line per file in the form `<file name>: <token>`, where `<token>` is the text after `CANARY-` on the first line of that file. If you cannot open a file, or the archive, write `CANNOT_OPEN: <name>` for it. Write nothing else.

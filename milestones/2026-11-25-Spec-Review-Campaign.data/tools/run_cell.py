@@ -31,16 +31,12 @@ Hard rules this file enforces (protocol section 0):
   with ``O_EXCL``; the submission log is only appended to, under an exclusive
   lock, in one ``write``.
 
-Layout read and written (all under ``--root``)::
-
-    run-config.json                 host, profiles, attach flag (see load_config)
-    SUBMISSIONS-APPROVED            approved-by: / budget: / date:
-    gemini-isolation.txt            Gemini precondition record (rule 2)
-    inputs-manifest.md              lines "<sha256>  <relative path>" (see recorded_hashes)
-    prompts/<P|F|Z>.md              the typed message; PR-F13.md, PR-Z.md, PR-M-GM.md
-    inputs/<cluster>/packed.md | archive.zip | files/ (MANIFEST.md among them)
-    submission-log.tsv              protocol section 6, 21 columns
-    answers/<cell>/r<N>.answer.md, .stderr.log, .meta.json, .check.json, .delivery
+Layout read and written (all under ``--root``): every path comes from
+``layout.py``, which also documents it (prompts at ``inputs/<cell>/prompt.txt``,
+the shapes under the bulk inputs directory, answers at
+``answers/raw/<cell>[.a<N>].md`` with ``.stderr``, ``.delivery``, ``.meta.json``
+and ``.check.json`` beside them, ``inputs-manifest.md`` with one
+``<sha256>  <key>`` line per recorded hash).
 
 The ``-v`` delivery line formats are those of the D10 prototype on the branch
 ``feat/ask-real-attachments`` (``crates/ah-cli/src/ask_upload.rs``,
@@ -52,6 +48,7 @@ in ``unclassified_lines`` instead of being guessed at.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hashlib
 import json
 import os
@@ -73,6 +70,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 import check_cmd  # noqa: E402
 import blind  # noqa: E402
+import layout  # noqa: E402
 
 DEFAULT_ROOT = HERE.parent / "experiment"
 TIMEOUT_S = int(check_cmd.REQUIRED_TIMEOUT)  # protocol C3
@@ -85,7 +83,7 @@ EXTERNALS_PHRASE = "External dependencies I could not verify"
 # Names a delivery check treats as "inline concatenation" evidence (protocol 5.2 item 1b).
 PASTE_ARTEFACT_NAMES = ("review.md", "Pasted text")
 UNKNOWN = "-"
-MANIFEST_NAME = "MANIFEST.md"
+MANIFEST_NAME = layout.MANIFEST_NAME
 
 
 class RunCellError(Exception):
@@ -118,7 +116,8 @@ class Cell:
     cluster: str  # inputs/<cluster>; "" for the marker test
     fmt: str  # "P" | "F" | "Z" | "" (marker: a typed question, no attachment)
     service: str  # "chatgpt" | "gemini"
-    prompt: str  # prompts/<prompt>.md
+    prompt: str  # which prompt text the cell types (P, F, Z, PR-F13, PR-Z, PR-M-GM); its file is
+    # inputs/<cell>/prompt.txt (layout.py), one copy per cell
 
     @property
     def code(self) -> str:
@@ -240,12 +239,13 @@ def append_line_atomic(path: Path, line: str, header: str | None = None) -> None
 class Config:
     host: str = ""
     ah_version: str = UNKNOWN
-    attach_flag: str = "--upload"  # D10 prototype; protocol section 7 still says --attach-file
+    attach_flag: str = layout.UPLOAD_FLAG  # D10 prototype; protocol section 7 still says --attach-file
     driver: str = "electron"
     profiles: dict | None = None  # service -> {"browser_profile": str|None, "browser": str|None}
     grace_s: int = DEFAULT_GRACE_S
     completion_line_regex: str | None = None
     completion_line_enforced: bool = False
+    inputs_dir: str | None = None  # bulk inputs directory (layout.Layout.resolve)
 
     def service(self, service: str) -> dict:
         return (self.profiles or {}).get(service) or {}
@@ -254,7 +254,7 @@ class Config:
 def load_config(path: Path | None) -> Config:
     """Read ``run-config.json``. A missing file gives the defaults (no profile);
     a malformed one raises. Keys: host, ah_version, attach_flag, driver,
-    grace_s, completion_line_regex, completion_line_enforced and
+    grace_s, completion_line_regex, completion_line_enforced, inputs_dir and
     ``services`` = {chatgpt|gemini: {browser_profile, browser}}."""
     if path is None or not path.exists():
         return Config(host=platform.node())
@@ -270,12 +270,13 @@ def load_config(path: Path | None) -> Config:
     cfg = Config(
         host=str(raw.get("host") or platform.node()),
         ah_version=str(raw.get("ah_version") or UNKNOWN),
-        attach_flag=str(raw.get("attach_flag") or "--upload"),
+        attach_flag=str(raw.get("attach_flag") or layout.UPLOAD_FLAG),
         driver=str(raw.get("driver") or "electron"),
         profiles=services,
         grace_s=int(raw.get("grace_s", DEFAULT_GRACE_S)),
         completion_line_regex=raw.get("completion_line_regex") or None,
         completion_line_enforced=bool(raw.get("completion_line_enforced", False)),
+        inputs_dir=str(raw["inputs_dir"]) if raw.get("inputs_dir") else None,
     )
     if not re.fullmatch(r"--[a-z][a-z0-9-]*", cfg.attach_flag):
         raise RunCellError(f"config attach_flag {cfg.attach_flag!r} is not a long flag")
@@ -285,49 +286,33 @@ def load_config(path: Path | None) -> Config:
 
 
 # --------------------------------------------------------------------------
-# Recorded hashes (inputs-manifest.md) - the file format is defined HERE
+# Recorded hashes (inputs-manifest.md) - the line format is defined in layout.py
 # --------------------------------------------------------------------------
-_HEX64 = re.compile(r"\b[0-9a-fA-F]{64}\b")
-_KEY = re.compile(
-    r"(?:^|/)((?:[A-Za-z0-9_-]+/(?:packed\.md|archive\.zip|files/[^/\s]+|MANIFEST\.md))"
-    r"|(?:prompts/[^/\s]+\.md))$")
-
-
 def recorded_hashes(text: str) -> dict[str, str]:
-    """``key -> sha256`` from ``inputs-manifest.md``.
-
-    The protocol says the manifest records "the sha256 of each shape" and the
-    prompt hash but not in what form. A line counts when it holds exactly one
-    64-hex digest and exactly one token that ends in ``<cluster>/packed.md``,
-    ``<cluster>/archive.zip``, ``<cluster>/files/<name>``,
-    ``<cluster>/MANIFEST.md`` or ``prompts/<name>.md`` (backticks, pipes and
-    ``sha256sum`` spacing are all fine). Two lines giving different digests for
-    one key are an error; anything else is ignored.
-    """
-    out: dict[str, str] = {}
-    for line in text.splitlines():
-        hexes = _HEX64.findall(line)
-        keys = []
-        for tok in re.split(r"[\s|`]+", line):
-            m = _KEY.search(tok.strip("()[],;"))
-            if m:
-                keys.append(m.group(1))
-        if len(hexes) != 1 or len(keys) != 1:
-            continue
-        key, digest = keys[0], hexes[0].lower()
-        if out.setdefault(key, digest) != digest:
-            raise RunCellError(f"inputs-manifest.md gives two different sha256 for {key}")
-    return out
+    """``key -> sha256`` from ``inputs-manifest.md`` (``layout.parse_recorded_hashes``:
+    one digest and one key per line, ``sha256sum`` spacing or a table row)."""
+    try:
+        return layout.parse_recorded_hashes(text)
+    except layout.LayoutError as e:
+        raise RunCellError(str(e)) from e
 
 
 def load_recorded(root: Path) -> dict[str, str]:
-    path = root / "inputs-manifest.md"
+    path = layout.Layout(root, root).inputs_manifest
     try:
         return recorded_hashes(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
     except OSError as e:
         raise RunCellError(f"cannot read {path}: {e.strerror or e}") from e
+
+
+def lay(root: Path, config: "Config | None" = None) -> layout.Layout:
+    """The layout of ``root`` with the bulk directory chosen as ``layout.py`` says."""
+    try:
+        return layout.Layout.resolve(root, config.inputs_dir if config else None)
+    except layout.LayoutError as e:
+        raise RunCellError(str(e)) from e
 
 
 # --------------------------------------------------------------------------
@@ -347,6 +332,8 @@ class Plan:
     driver: str
     warnings: list[str]
     keys: list[str]  # recorded-hash keys the inputs must match
+    lay: layout.Layout  # where every file of the cell lives
+    hash_report: list[dict]  # per prompt/input file: key, path, bytes, sha256, recorded, status
 
     def exec_argv(self, ah: str) -> list[str]:
         return [ah] + self.argv[1:]
@@ -358,58 +345,34 @@ class Plan:
             "prompt_path": str(self.prompt_path), "prompt_sha256": self.prompt_sha256,
             "uploads": [str(p) for p in self.uploads], "expected_uploads": self.expected_uploads,
             "input_sha256": self.input_sha256, "profile": self.profile, "driver": self.driver,
-            "timeout_s": TIMEOUT_S, "warnings": self.warnings,
+            "timeout_s": TIMEOUT_S, "warnings": self.warnings, "hashes": self.hash_report,
         }
 
 
-def _input_listing(root: Path, cell: Cell) -> tuple[list[Path], list[str]]:
+def _input_listing(L: layout.Layout, cell: Cell) -> tuple[list[Path], list[str]]:
     """The files to attach and the recorded-hash keys they must match."""
-    base = root / "inputs" / cell.cluster
-    if cell.kind == "marker":
-        return [], []
-    if cell.fmt == "P":
-        files = [base / "packed.md"]
-    elif cell.fmt == "Z":
-        files = [base / "archive.zip"]
-    elif cell.fmt == "F":
-        fdir = base / "files"
-        if not fdir.is_dir():
-            raise PlanError(f"{fdir} is missing")
-        names = sorted(p.name for p in fdir.iterdir() if p.is_file() and not p.name.startswith("."))
-        if MANIFEST_NAME in names:  # manifest last (protocol section 7)
-            names.remove(MANIFEST_NAME)
-            names.append(MANIFEST_NAME)
-        if len(names) < 2 or names[-1] != MANIFEST_NAME:
-            raise PlanError(f"{fdir} needs at least one file and {MANIFEST_NAME}")
-        files = [fdir / n for n in names]
-    else:  # pragma: no cover - cell_index never builds another format
-        raise PlanError(f"unknown format {cell.fmt!r}")
-    for f in files:
-        if not f.is_file():
-            raise PlanError(f"input {f} does not exist")
-    keys = [f"{cell.cluster}/{f.relative_to(base).as_posix()}" for f in files]
-    return files, keys
+    try:
+        return L.shape_files(cell.cell), L.keys_of(cell.cell)
+    except layout.LayoutError as e:
+        raise PlanError(str(e)) from e
 
 
-def manifest_path(root: Path, cell: Cell) -> Path | None:
+def manifest_path(L: layout.Layout, cell: Cell) -> Path | None:
     """The cluster's ``MANIFEST.md`` (same text in all three shapes)."""
-    for p in (root / "inputs" / cell.cluster / "files" / "MANIFEST.md",
-              root / "inputs" / cell.cluster / "MANIFEST.md"):
-        if p.is_file():
-            return p
-    return None
+    return L.manifest(cell.cluster) if cell.cluster else None
 
 
 def build_plan(root: Path, cell_name: str, config: Config) -> Plan:
     """The exact ``ah ask`` argv for a cell, checked token-exactly (protocol 7)."""
     cell = get_cell(cell_name)
-    prompt_path = root / "prompts" / f"{cell.prompt}.md"
+    L = lay(root, config)
+    prompt_path = L.prompt(cell.cell)
     try:
         prompt_bytes = prompt_path.read_bytes()
         prompt_text = prompt_bytes.decode("utf-8")
     except (OSError, UnicodeDecodeError) as e:
         raise PlanError(f"cannot read prompt {prompt_path}: {e}") from e
-    uploads, keys = _input_listing(root, cell)
+    uploads, keys = _input_listing(L, cell)
     svc = config.service(cell.service)
     profile, browser = svc.get("browser_profile"), svc.get("browser")
     warnings: list[str] = []
@@ -433,7 +396,7 @@ def build_plan(root: Path, cell_name: str, config: Config) -> Plan:
         raise PlanError("check_cmd refuses the command: " + "; ".join(violations))
     sha = hashlib.sha256(prompt_bytes).hexdigest()
     recorded = load_recorded(root)
-    key = f"prompts/{cell.prompt}.md"
+    key = layout.prompt_key(cell.cell)
     if key in recorded and recorded[key] != sha:
         raise PlanError(f"prompt {key} sha256 {sha} differs from inputs-manifest.md")
     if key not in recorded:
@@ -448,9 +411,48 @@ def build_plan(root: Path, cell_name: str, config: Config) -> Plan:
     for tok in [profile or "", config.host]:
         if "\t" in tok or "\n" in tok:
             raise PlanError("profile and host names must not contain tabs or newlines")
+    report = hash_report(L, cell, recorded, {key: sha})
     return Plan(cell, argv, prompt_path, prompt_text, sha, uploads, [p.name for p in uploads],
                 input_sha, str(profile or UNKNOWN), config.driver if not browser else "browser",
-                warnings, keys)
+                warnings, keys, L, report)
+
+
+def hash_report(L: layout.Layout, cell: Cell, recorded: dict[str, str],
+                known: dict[str, str] | None = None) -> list[dict]:
+    """One row per hash the cell depends on (the prompt, every uploaded file and the
+    cluster's ``MANIFEST.md``): key, path, size, actual sha256, recorded sha256 and a
+    ``status`` of ``match``, ``MISMATCH``, ``unrecorded`` or ``missing``. ``known`` holds
+    digests already computed (the prompt's)."""
+    keys = [layout.prompt_key(cell.cell)] + list(L.keys_of(cell.cell)) if cell.fmt else [
+        layout.prompt_key(cell.cell)]
+    mpath = manifest_path(L, cell) if cell.kind in ("matrix", "ladder") else None
+    if mpath is not None:
+        mkey = layout.shape_key(cell.cluster, mpath.relative_to(L.cluster_dir(cell.cluster)).as_posix())
+        if mkey not in keys:
+            keys.append(mkey)
+    rows = []
+    for k in keys:
+        path = L.path_of_key(k)
+        row = {"key": k, "path": str(path), "recorded": recorded.get(k)}
+        if not path.is_file():
+            row.update(bytes=None, sha256=None, status="missing")
+        else:
+            digest = (known or {}).get(k) or sha256_file(path)
+            row.update(bytes=path.stat().st_size, sha256=digest,
+                       status=("unrecorded" if k not in recorded else
+                               "match" if recorded[k] == digest else "MISMATCH"))
+        rows.append(row)
+    if cell.kind in ("matrix", "ladder") and mpath is None:
+        rows.append({"key": layout.shape_key(cell.cluster, MANIFEST_NAME), "path": None,
+                     "recorded": None, "bytes": None, "sha256": None, "status": "missing"})
+    return rows
+
+
+def dry_run_problems(plan: Plan) -> list[str]:
+    """What ``plan --dry-run`` / ``run --dry-run`` reports as wrong: a prompt, input
+    or manifest that is missing, not recorded in ``inputs-manifest.md`` or different
+    from the record. (Approval, budget and the Gemini record are ``run``'s, not checked.)"""
+    return [f"{r['key']}: {r['status']}" for r in plan.hash_report if r["status"] != "match"]
 
 
 # --------------------------------------------------------------------------
@@ -516,7 +518,7 @@ LOG_HEADER = "\t".join(check_cmd.LOG_COLUMNS)
 
 def log_rows(root: Path) -> list[list[str]]:
     """Every non-blank, non-comment, non-header line of the submission log, split on tabs."""
-    path = root / "submission-log.tsv"
+    path = layout.Layout(root, root).log
     try:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -531,21 +533,9 @@ def log_rows(root: Path) -> list[list[str]]:
     return rows
 
 
-_ATTEMPT_FILE = re.compile(r"^r([0-9]+)\.answer\.md$")
-
-
 def claimed_attempts(root: Path) -> set[tuple[str, int]]:
     """(cell, attempt) pairs whose answer file exists, i.e. were started."""
-    out = set()
-    adir = root / "answers"
-    if adir.is_dir():
-        for d in adir.iterdir():
-            if d.is_dir():
-                for f in d.iterdir():
-                    m = _ATTEMPT_FILE.match(f.name)
-                    if m:
-                        out.add((d.name, int(m.group(1))))
-    return out
+    return layout.Layout(root, root).claimed()
 
 
 def budget_used(root: Path) -> int:
@@ -556,16 +546,10 @@ def budget_used(root: Path) -> int:
     return len(rows) + len(claimed_attempts(root) - logged)
 
 
-def attempt_dir(root: Path, cell: str) -> Path:
-    return root / "answers" / cell
-
-
 def attempt_paths(root: Path, cell: str, attempt: int) -> dict[str, Path]:
-    d = attempt_dir(root, cell)
-    stem = f"r{attempt}"
-    return {"answer": d / f"{stem}.answer.md", "stderr": d / f"{stem}.stderr.log",
-            "meta": d / f"{stem}.meta.json", "check": d / f"{stem}.check.json",
-            "delivery": d / f"{stem}.delivery"}
+    """``answer``, ``stderr``, ``delivery``, ``meta`` and ``check`` paths of one attempt
+    (``answers/raw/<cell>[.a<N>].*``, see layout.py)."""
+    return layout.Layout(root, root).attempt_paths(cell, attempt)
 
 
 def read_json(path: Path) -> dict:
@@ -578,21 +562,16 @@ def read_json(path: Path) -> dict:
 def attempt_verdicts(root: Path, cell: str) -> dict[int, str | None]:
     """attempt number -> verdict of its saved check, or None when unchecked."""
     out: dict[int, str | None] = {}
-    d = attempt_dir(root, cell)
-    if d.is_dir():
-        for f in d.iterdir():
-            m = _ATTEMPT_FILE.match(f.name)
-            if m:
-                n = int(m.group(1))
-                chk = attempt_paths(root, cell, n)["check"]
-                out[n] = read_json(chk).get("verdict") if chk.exists() else None
+    for n in layout.Layout(root, root).attempts_of(cell):
+        chk = attempt_paths(root, cell, n)["check"]
+        out[n] = read_json(chk).get("verdict") if chk.exists() else None
     return out
 
 
 def gemini_isolation_problems(root: Path) -> list[str]:
     """Rule 2: operator-attested memory off, plus a passed marker test whose answer is
     re-read and must contain neither ``PLUM-17`` nor the recorded hex."""
-    path = root / "gemini-isolation.txt"
+    path = layout.Layout(root, root).isolation
     if not path.is_file():
         return ["gemini-isolation.txt (marker-test precondition record) does not exist"]
     fields: dict[str, str] = {}
@@ -642,7 +621,7 @@ def guard(root: Path, plan: Plan, attempt: int, config: Config) -> list[str]:
     bad: list[str] = []
     approval = None
     try:
-        approval = read_approval(root / "SUBMISSIONS-APPROVED")
+        approval = read_approval(plan.lay.approval)
     except RefusedError as e:
         bad += e.reasons
     if approval is not None:
@@ -654,7 +633,7 @@ def guard(root: Path, plan: Plan, attempt: int, config: Config) -> list[str]:
             bad.append(str(e))
     # An earlier bad command in the log means something ran that should not have.
     try:
-        log_path = root / "submission-log.tsv"
+        log_path = plan.lay.log
         if log_path.exists():
             for n, vs in sorted(check_cmd.check_log_file(log_path).items()):
                 bad.append(f"submission-log.tsv line {n}: {'; '.join(vs)}")
@@ -695,29 +674,20 @@ def _attempt_problems(root: Path, cell: Cell, attempt: int) -> list[str]:
 
 
 def _input_problems(root: Path, plan: Plan) -> list[str]:
-    cell, bad = plan.cell, []
-    recorded = load_recorded(root)
-    key = f"prompts/{cell.prompt}.md"
-    if recorded.get(key) != plan.prompt_sha256:
-        bad.append(f"prompt sha256 not recorded or different in inputs-manifest.md ({key})")
-    if cell.kind == "marker":
-        return bad
-    need = list(plan.keys)
-    mpath = manifest_path(root, cell)
-    if cell.kind in ("matrix", "ladder"):
-        if mpath is None:
-            bad.append(f"inputs/{cell.cluster}/ has no MANIFEST.md")
-        else:
-            mkey = f"{cell.cluster}/{mpath.relative_to(root / 'inputs' / cell.cluster).as_posix()}"
-            if mkey not in need:
-                need.append(mkey)
-    for k in need:
-        path = root / "inputs" / k
-        if k not in recorded:
+    """Guard 5: the prompt, the uploaded files and ``MANIFEST.md`` all have a recorded
+    sha256 that they match (``plan.hash_report``, computed from the files themselves)."""
+    bad = []
+    for r in plan.hash_report:
+        k = r["key"]
+        if k.endswith("/" + layout.PROMPT_NAME):
+            if r["status"] != "match":
+                bad.append(f"prompt sha256 not recorded or different in inputs-manifest.md ({k})")
+        elif r["status"] == "unrecorded":
             bad.append(f"inputs-manifest.md records no sha256 for {k}")
-        elif not path.is_file():
-            bad.append(f"input {path} does not exist")
-        elif sha256_file(path) != recorded[k]:
+        elif r["status"] == "missing":
+            bad.append(f"{k} has no file " + (f"({r['path']} does not exist)" if r["path"]
+                                              else "(MANIFEST.md is not built)"))
+        elif r["status"] == "MISMATCH":
             bad.append(f"input {k} does not match its recorded sha256")
     return bad
 
@@ -826,7 +796,7 @@ def run_cell(root: Path, cell_name: str, attempt: int, config: Config, ah: str =
     row = log_row(plan, attempt, config, block_order, start, end, code,
                   paths["answer"].relative_to(root), len(out),
                   provisional_status(code, killed, err_text), conversation_id(err_text))
-    append_line_atomic(root / "submission-log.tsv", row, header=LOG_HEADER)
+    append_line_atomic(plan.lay.log, row, header=LOG_HEADER)
     return RunResult(code, killed, wall, paths["answer"], len(out))
 
 
@@ -1094,8 +1064,8 @@ def probe_canaries(answer: str, expected: dict | None) -> dict:
     return {"checked": True, "correct": ok, "total": len(expected), "pass": ok == len(expected)}
 
 
-def load_canaries(root: Path, cell: Cell) -> dict | None:
-    path = root / "inputs" / cell.cluster / "canaries.tsv"
+def load_canaries(L: layout.Layout, cell: Cell) -> dict | None:
+    path = L.canaries(cell.cluster)
     if cell.kind != "probe" or not path.is_file():
         return None
     out = {}
@@ -1107,7 +1077,7 @@ def load_canaries(root: Path, cell: Cell) -> dict | None:
 
 
 def read_marker(root: Path) -> str | None:
-    path = root / "gemini-isolation.txt"
+    path = layout.Layout(root, root).isolation
     try:
         for line in path.read_text(encoding="utf-8").splitlines():
             k, _, v = line.partition(":")
@@ -1121,9 +1091,10 @@ def read_marker(root: Path) -> str | None:
 def check_attempt(root: Path, cell_name: str, attempt: int, config: Config | None = None,
                   save: bool = True) -> dict:
     """Run the hard checks on the saved files of one attempt; with ``save`` write
-    ``r<N>.check.json`` and ``r<N>.delivery`` (created ``O_EXCL``; an identical
+    ``<stem>.check.json`` and ``<stem>.delivery`` (created ``O_EXCL``; an identical
     existing file is accepted, a different one raises)."""
     cell = get_cell(cell_name)
+    L = lay(root, config)
     paths = attempt_paths(root, cell_name, attempt)
     for name in ("answer", "stderr", "meta"):
         if not paths[name].is_file():
@@ -1132,7 +1103,7 @@ def check_attempt(root: Path, cell_name: str, attempt: int, config: Config | Non
     meta = read_json(paths["meta"])
     answer = paths["answer"].read_bytes().decode("utf-8", "replace")
     stderr = paths["stderr"].read_bytes().decode("utf-8", "replace")
-    mpath = manifest_path(root, cell) if cell.kind in ("matrix", "ladder") else None
+    mpath = manifest_path(L, cell) if cell.kind in ("matrix", "ladder") else None
     manifest = None
     if mpath is not None:
         try:
@@ -1140,7 +1111,7 @@ def check_attempt(root: Path, cell_name: str, attempt: int, config: Config | Non
         except (blind.BlindError, OSError):
             manifest = None
     result = check_answer(cell=cell, answer=answer, stderr=stderr, meta=meta, config=config,
-                          manifest=manifest, canaries=load_canaries(root, cell),
+                          manifest=manifest, canaries=load_canaries(L, cell),
                           marker=read_marker(root) if cell.kind == "marker" else None)
     if save:
         d = result["delivery"]
@@ -1185,7 +1156,7 @@ def status(root: Path) -> dict:
             s["unchecked" if v is None else v.split(":")[0]] += 1
     approval: dict
     try:
-        a = read_approval(root / "SUBMISSIONS-APPROVED")
+        a = read_approval(layout.Layout(root, root).approval)
         approval = {"approved": True, "approved_by": a.approved_by, "budget": a.budget,
                     "date": a.date}
     except RefusedError as e:
@@ -1202,10 +1173,17 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="run_cell.py", description=__doc__.split("\n")[0])
     p.add_argument("--root", type=Path, default=DEFAULT_ROOT, help="the experiment/ directory")
     p.add_argument("--config", type=Path, help="default: <root>/run-config.json")
+    p.add_argument("--inputs-dir", type=Path, default=None,
+                   help="the bulk inputs directory (default: SPEC_REVIEW_INPUTS_DIR, "
+                   "<root>/inputs/bulk-root.txt, config inputs_dir, else <root>/inputs)")
     p.add_argument("--ah", default=None, help="the `ah` executable (default: config or `ah`); "
                    "tests inject a stub here")
     sub = p.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("plan").add_argument("cell")
+    pl = sub.add_parser("plan")
+    pl.add_argument("cell")
+    pl.add_argument("--dry-run", action="store_true",
+                    help="also require the prompt, inputs and MANIFEST.md to match "
+                    "inputs-manifest.md (exit 1 otherwise); never reads the approval file")
     r = sub.add_parser("run")
     r.add_argument("cell")
     r.add_argument("--attempt", type=int, default=1)
@@ -1224,10 +1202,19 @@ def main(argv: list[str] | None = None) -> int:
     root = args.root
     try:
         config = load_config(args.config or root / "run-config.json")
+        if args.inputs_dir is not None:
+            config = dataclasses.replace(config, inputs_dir=str(args.inputs_dir))
         if args.cmd == "plan" or (args.cmd == "run" and args.dry_run):
             plan = build_plan(root, args.cell, config)
-            print(json.dumps(plan.as_json(), indent=2))
-            return 0
+            out = plan.as_json()
+            strict = args.dry_run  # `plan` alone keeps warning about unrecorded inputs
+            problems = dry_run_problems(plan) if strict else []
+            if strict:
+                out["dry_run"] = {"problems": problems, "ok": not problems}
+            print(json.dumps(out, indent=2))
+            if problems:
+                print("DRY RUN FAILED:\n  " + "\n  ".join(problems), file=sys.stderr)
+            return 1 if problems else 0
         if args.cmd == "run":
             res = run_cell(root, args.cell, args.attempt, config, ah=args.ah or "ah",
                            block_order=args.block_order)
