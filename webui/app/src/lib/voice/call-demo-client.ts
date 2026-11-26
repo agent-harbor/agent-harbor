@@ -44,7 +44,17 @@ import {
 
 export type CallDemoKind = 'urgent' | 'call_request';
 export type CallDemoTalker = 'minicpm' | 'cascade';
+/** An inbox call's arm (the server's --brief-dirs): a reset per item, or one long call. */
+export type CallDemoArm = 'reset' | 'long';
 export type CallDemoPhase = 'connecting' | 'idle' | 'ringing' | 'answering' | 'in-call' | 'ended';
+
+/** Which item of an inbox call is being discussed (`brief`: its brief, for the panel). */
+export interface CallDemoItem {
+  n: number;
+  of: number;
+  title: string;
+  brief?: string;
+}
 
 export interface CallDemoRing {
   call_id: string;
@@ -55,6 +65,9 @@ export interface CallDemoRing {
   why_now?: string;
   questions: { question: string; options: string[]; recommendation: string; reason?: string }[];
   brief: string;
+  /** An inbox call: its items' titles, in the call's order, and its arm. */
+  items?: string[];
+  arm?: CallDemoArm;
 }
 
 /** Every message the server sends, plus the client's own error and end. */
@@ -81,8 +94,9 @@ export interface CallDemoWarming {
 }
 
 export type CallDemoEvent =
-  | { type: 'hello'; kinds: CallDemoKind[]; pages?: number }
+  | { type: 'hello'; kinds: CallDemoKind[]; pages?: number; items?: number; arms?: CallDemoArm[] }
   | { type: 'pages'; count: number }
+  | ({ type: 'item' } & CallDemoItem)
   | ({ type: 'warming' } & CallDemoWarming)
   | ({ type: 'ring' } & CallDemoRing)
   | { type: 'ring_ended'; call_id: string; outcome: string }
@@ -145,7 +159,12 @@ export interface CallDemoClientOptions {
 export interface CallDemoClient {
   phase(): CallDemoPhase;
   ring(): CallDemoRing | null;
-  stage(options: { kind: CallDemoKind; delaySeconds?: number; talker?: CallDemoTalker }): void;
+  stage(options: {
+    kind: CallDemoKind;
+    delaySeconds?: number;
+    talker?: CallDemoTalker;
+    arm?: CallDemoArm;
+  }): void;
   answer(): Promise<void>;
   decline(): Promise<void>;
   later(): Promise<void>;
@@ -355,8 +374,8 @@ export function createCallDemoClient(
   return {
     phase: () => phase,
     ring: () => ring,
-    stage: ({ kind, delaySeconds = 0, talker = 'minicpm' }) =>
-      sendJson({ type: 'stage', kind, delay_s: delaySeconds, talker }),
+    stage: ({ kind, delaySeconds = 0, talker = 'minicpm', arm }) =>
+      sendJson({ type: 'stage', kind, delay_s: delaySeconds, talker, ...(arm ? { arm } : {}) }),
     answer: async () => {
       if (phase !== 'ringing' || !ring) return;
       const answered = ring;
