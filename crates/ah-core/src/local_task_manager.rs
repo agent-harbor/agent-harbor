@@ -73,6 +73,9 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::PtyExitSignal(_) => "PtyExitSignal",
         TaskManagerMessage::SessionControlAckRequest(_) => "SessionControlAckRequest",
         TaskManagerMessage::SessionControlAck(_) => "SessionControlAck",
+        TaskManagerMessage::RegisterNativeWatchSubscriber(_) => "RegisterNativeWatchSubscriber",
+        TaskManagerMessage::NativeWatchVerdict(_) => "NativeWatchVerdict",
+        TaskManagerMessage::NativeFilesChanged(_) => "NativeFilesChanged",
     }
 }
 
@@ -3065,7 +3068,10 @@ impl GenericLocalTaskManager {
                 }
                 Ok(
                     TaskManagerMessage::SessionControlAckRequest(_)
-                    | TaskManagerMessage::SessionControlAck(_),
+                    | TaskManagerMessage::SessionControlAck(_)
+                    | TaskManagerMessage::RegisterNativeWatchSubscriber(_)
+                    | TaskManagerMessage::NativeWatchVerdict(_)
+                    | TaskManagerMessage::NativeFilesChanged(_),
                 ) => {
                     // Acknowledgements of session-socket commands travel
                     // between a recorder and its followers only.

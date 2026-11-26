@@ -145,7 +145,54 @@ pub enum Request {
     /// mutation. Cleanup uses this list-back before committing terminal state;
     /// the selector is appended to preserve every existing discriminant.
     ConfirmZfsAbsentExact((Vec<u8>, ZfsExactResourcePolicy)),
+    /// Make an exact production workspace clone deletable without touching
+    /// a branch that depends on it (WA3b D1, `specs/CLI/snapshot.md` §
+    /// `delete`): when a snapshot of the clone has dependent clones, promote
+    /// the dependent clone of the newest such snapshot (`zfs promote`), so
+    /// the snapshots it needs move to it, and charge the clone's own origin
+    /// snapshot to it when the promoted clone now depends on that. Authorized
+    /// like [`Request::DeleteZfsExact`] on the clone; the promoted clone must
+    /// be an AH workspace clone of the same owner. Answers
+    /// [`Response::SuccessWithList`] with a JSON [`ZfsCloneTeardownPlan`].
+    /// Appended to preserve every existing selector.
+    PrepareZfsCloneTeardownExact((Vec<u8>, ZfsExactResourcePolicy)),
 }
+
+/// What [`Request::PrepareZfsCloneTeardownExact`] did, and what the clone's
+/// teardown must delete besides the closure its cleanup token names.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ZfsCloneTeardownPlan {
+    /// The dependent clone that was promoted, if one was.
+    pub promoted: Option<String>,
+    /// Snapshots of the clone that carried its exact identity and that
+    /// nothing depended on, which the daemon deleted before any promote (a
+    /// branch that was itself promoted holds its former origin snapshot as
+    /// one). Reported so the teardown can confirm them absent.
+    pub own_snapshots: Vec<String>,
+    /// The clone's current origin when it carries the clone's exact identity
+    /// and is not the one its cleanup token names: deleted after the clone.
+    /// A promoted branch's origin is the one charged to it by the promote.
+    pub origin: Option<String>,
+    /// Retained (`retained-snapshot`) snapshots of the clone that nothing
+    /// depends on and that the promote would move. Nothing was promoted:
+    /// the teardown deletes them through their own obligations, as it does
+    /// every retained snapshot of a clone it deletes, and asks again.
+    #[serde(default)]
+    pub retained_first: Vec<String>,
+    /// Snapshots the promote moved to the promoted clone and charged to the
+    /// promoted branch: retained snapshots a branch still depends on, and
+    /// snapshots charged to the deleted branch. Each now carries the
+    /// promoted branch's identity, lifecycle `ephemeral-workspace` and
+    /// [`ZFS_CHARGED_FROM_PROPERTY`] naming its former owner.
+    #[serde(default)]
+    pub charged: Vec<String>,
+}
+
+/// The ZFS property a promote stamps on a snapshot it charges to the
+/// promoted branch: the `branch/lease-id` it was charged from. An exact
+/// delete or absence check by that former owner then finds the snapshot no
+/// longer its own, instead of failing on the changed identity.
+pub const ZFS_CHARGED_FROM_PROPERTY: &str = "ah:charged-from";
 
 /// Durable AH identity stamped atomically onto a ZFS filesystem, snapshot, or
 /// clone.
@@ -598,6 +645,7 @@ impl Request {
             Self::DeleteZfsExact(..) => "DeleteZfsExact",
             Self::UnmountZfsExact(..) => "UnmountZfsExact",
             Self::ConfirmZfsAbsentExact(..) => "ConfirmZfsAbsentExact",
+            Self::PrepareZfsCloneTeardownExact(..) => "PrepareZfsCloneTeardownExact",
         }
     }
 
@@ -628,7 +676,8 @@ impl Request {
             Self::DeleteZfsOwned((target, _))
             | Self::UnmountZfsOwned((target, _))
             | Self::DeleteZfsExact((target, _))
-            | Self::UnmountZfsExact((target, _)) => vec![text(target)],
+            | Self::UnmountZfsExact((target, _))
+            | Self::PrepareZfsCloneTeardownExact((target, _)) => vec![text(target)],
             Self::CreateZfsOwned((dataset, _)) => vec![text(dataset)],
             Self::RenewZfsLease(request) => request.targets.iter().map(|t| text(t)).collect(),
             _ => return None,
@@ -694,6 +743,10 @@ impl Request {
 
     pub fn delete_zfs_exact(target: String, policy: ZfsExactResourcePolicy) -> Self {
         Self::DeleteZfsExact((target.into_bytes(), policy))
+    }
+
+    pub fn prepare_zfs_clone_teardown_exact(clone: String, policy: ZfsExactResourcePolicy) -> Self {
+        Self::PrepareZfsCloneTeardownExact((clone.into_bytes(), policy))
     }
 
     pub fn unmount_zfs_exact(target: String, policy: ZfsExactResourcePolicy) -> Self {

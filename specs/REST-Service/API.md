@@ -999,6 +999,7 @@ Notes:
 - `prompt` is a required non-empty text string in the current REST contract. Use `contextFiles` or `taskContextFiles` for additional workspace context; multi-modal ACP content blocks are not accepted by REST task creation.
 
 - ✓ **Admission** ([Execution Profiles](../Execution-Profiles.md#admission), WA5). `executionProfile` (optional `{ profile?, revision?, overrides? }`) names the execution profile the task runs under — its configuration layers in the caller's organization, team and (when `workspace.id` names one) workspace scope, or a published revision of the caller's team — and the launch's explicit overrides of it. The request's inline fields resolve together with it; a field set both inline and by the profile without an override is refused as `ambiguous-field`, and an empty `agents` list leaves the agent to the profile. The resolved contract is authorized against what holds now (the workspace, the pinned sandbox profile, untrusted layers, the dependency closure against the repository grant, credential release) and persisted before the task row exists; everything the server does next works on the request rebuilt from it. A refusal is `422` `{ "error": "admission_refused", "detail", "diagnostics": [FieldDiagnostic] }`. `Idempotency-Key` makes a retry run under the contract it was admitted with: `200` with the original task, or the task created under the persisted contract when the original stopped before its task existed; changed configuration defaults do not apply, and the same key with a different request is `409`. `GET /api/v1/tasks/{id}/execution-contract` returns the task's `ExecutionContractRecord`.
+- ✓ **Launch from a named starting point** ([Named Starting Points](../Named-Starting-Points.md#eligibility-at-admission-nsp5), NSP5). `executionProfile.namedStartingPoint` (`{ name, contraction?: "accept" | "decline", inheritsFromSession?, configuredAccounts?: [{ agent, name, provider? }] }`) starts the task's session from the current publication of the starting point `name` of the task's workspace. Admission offers the largest selection of its closure the agent is admissible on (by the accounts the server holds for the agent in its credential registry, narrowed by `configuredAccounts` when sent, and the repositories' `[repo.llm-policy]`; NSP-AREQ12) and records it in the contract's `contraction` (`removedRepositories`, `removalReasons`, `reason`); `422` diagnostics on `executionProfile.namedStartingPoint`: `unknown-starting-point`, `contraction-cuts-dependency` (naming each `repository → dependency` edge), `contraction-declined` (the offered record in the message), `session-accounts-undetermined` (the server cannot determine the accounts of the session's agent: the request carries `llmProvider`, names no single known agent, or the server holds no credential registry or no active account of the agent; never admitted on the full selection), `reported-accounts-not-held` (`configuredAccounts` names none of the server's accounts of the agent; labels only narrow), `named-starting-point-conflicts-with-starting-point` (the request also selects another starting point with `fromSnapshot` or the profile's `starting-point`; a `repo.url` is accepted, and the executor selects no starting point on top of the view), `session-history-undetermined` (a session of the inherited lineage is absent, has no admitted contract, or records no policy, contraction or closure to read its exposure from; never read as an empty history), and RAR3's `disjoint-repository-llm-policy` on `repositories` for an inherited transcript that has seen a removed repository — the history of the session the task's `parentSessionId` names (recorded as the session it forks from), and transitively of every session the server records it as spawned by, forked from or continuing, is inherited whether or not `inheritsFromSession` names it. The session's contraction is read with `GET /api/v1/sessions/{id}/execution-contract` (`contract.contraction`).
 
 - `extensions` is an optional `ExtensionsRequest` (serde default — omitting it falls through to the layered/database defaults, exactly as `manager.auto_answer` is carried on `CreateTaskRequest`). It carries the per-task [Extensions](../Extensions.md) selection:
 
@@ -2843,6 +2844,69 @@ loop's decision point and an agentic campaign manager all claim here.
   evaluation in flight, ends every claim too.
 - A claim never refuses the operator: their answer ends the item and the
   claim with it.
+- Checking that the item waits costs that item, not the inbox (Hub Hot-Path
+  Performance HHP-M3): the item id names its session and the start of its
+  wait, so the server reads that session's wait state. An item of a session
+  paused on a budget cap is folded with the others paused on the cap into one
+  item named after one of them, and only for it is the whole inbox read.
+
+<a id="inbox-stream"></a>
+
+#### The inbox stream
+
+- `GET /api/v1/inbox/events`
+
+Server-Sent Events that tell a reader of `GET /api/v1/inbox` when to read it
+again, so that no reader polls it (Hub Hot-Path Performance HHP-M3, the "push,
+not poll" rule of [§ Hot-path performance architecture](#hot-path-performance-architecture);
+shape agreed with the Manager's evaluation scheduler, FM25, 2026-11-24). It
+accepts the same credentials, scoping and `org_id`/`project_id` filters as
+`GET /api/v1/inbox`, a daemon's fleet credential among them, over a
+long-lived connection. A keep-alive comment is sent every 15 s.
+
+The stream notifies; it does not carry items. Ranking moves with time (cache
+warmth, budget windows), so only a fresh read orders them. A reader:
+
+1. connects, and reads `GET /api/v1/inbox` on the first frame, a `resync`;
+2. reads it again on every `changed` frame, and at the `nextChangeAt` the
+   last frame or read gave;
+3. while the stream is down, reconnects, and polls at most every 60 s.
+
+Frames (`id` is `<epoch>:<seq>`; `seq` counts the connection's frames from
+1; the epoch is the server process'):
+
+```text
+event: resync
+id: 3f6c2a9d1e0b4c77:1
+data: {"epoch":"3f6c2a9d1e0b4c77","seq":1,"reason":"connected","nextChangeAt":"2026-11-24T21:03:40Z"}
+
+event: changed
+id: 3f6c2a9d1e0b4c77:2
+data: {"epoch":"3f6c2a9d1e0b4c77","seq":2,"left":["01HVZ6K9T1N8S6M3V3Q3F0X5B7@1793826000000"],"claims":["01HW0A2…@1793826400000"],"reasons":["left","claim"],"nextChangeAt":"2026-11-24T21:03:40Z"}
+```
+
+- `resync`: read the inbox again. `reason` is `connected` (a new connection),
+  `reconnected` (the request carried a `Last-Event-ID`: the stream keeps no
+  history of a reader's inbox, so every reconnection, of this epoch or
+  another, starts over) or `recovered` (the inbox could not be read for a
+  while, and can again).
+- `changed`: the caller's inbox differs from what the previous frame
+  described. `entered` lists the items listed now that were not; `left` the
+  items no longer listed, whatever ended them (answered, dismissed, the
+  session ended or deleted, folded into a budget item), so a scheduler ends
+  its claim on them at once; `claims` the items still listed whose claim was
+  taken, renewed, released or lapsed. `reasons` names the kinds of change
+  (`entered`, `left`, `claim`, and `rank` for a change of order or of
+  `nextChangeAt`). Empty lists are omitted.
+- The server reads the caller's inbox when something that can change it
+  happens (an event that changes what a session waits on, a session's status,
+  a claim, `nextChangeAt`, a claim's lapse, and at the latest every 30 s),
+  gathering a burst for 250 ms and reading at most once a second per
+  connection; that read costs the waiting items, not the history. A frame is
+  sent only when something changed.
+- On a daemon whose `GET /api/v1/inbox` merges its fleet's items, the stream
+  covers the daemon's own items; each fleet server's own stream covers its
+  items.
 
 <a id="viewing-heartbeat"></a>
 
@@ -6040,8 +6104,8 @@ planned campaign or a live session. `200`:
           "state": "running",
           "milestonesCompleted": 7,
           "milestonesTotal": 19,
-          "deliverablesCompleted": 61,          // proposed (2026-11-24), not sent yet: checked
-          "deliverablesTotal": 118,             //   and all deliverable checkboxes of the plan
+          "deliverablesCompleted": 61,          // ticked and all deliverable checkboxes of the
+          "deliverablesTotal": 118,             //   plan; absent for a plan with none
           "currentMilestone": "FM1",            // :current_milestone:, else the first not completed
           "manager": "@fm-mgr",                 // the plan's :manager:, or null
           "sessionIds": []                      // sessions working on its milestones
@@ -6052,12 +6116,15 @@ planned campaign or a live session. `200`:
 }
 ```
 
-`deliverablesCompleted` and `deliverablesTotal` are ☐ proposed (operator,
-2026-11-24: "We can count the deliverables for the circles"): the sidebar's
-pies count deliverables
+`deliverablesCompleted` and `deliverablesTotal` (operator, 2026-11-24: "We can
+count the deliverables for the circles") count the checkboxes of the plan's
+milestones' `*** Deliverables` sections: `- [x]` (or `- [X]`) is done, `- [ ]`
+and `- [-]` are not, and boxes elsewhere in a milestone do not count. The
+sidebar's pies count them
 ([WebUI-PRD.md → WHOME-AREQ8](../WebUI-PRD.md#whome-areq8-a-sidebar-row-is-a-pie-a-title-and-a-sub-session-count)).
-The server does not send them yet; while a campaign lacks them the WebUI counts
-its milestones.
+Both are absent for a plan with no deliverable checkbox, and from older
+servers; the WebUI then counts its milestones. Built (`ah-areq-ledger`
+`milestones.rs`, `active_branches.rs`).
 
 Sessions under a campaign beyond `sessionIds` come from `GET /api/v1/sessions` as
 ux-home planned; every live session goes under its branch (no "Other sessions" group).
@@ -6101,6 +6168,22 @@ Every replica of a deployment signs them with the deployment's
   that executor is not connected they answer
   `503 {"code": "executor_unavailable"}`, never the server's own disk
   ([Hosted-Tenant-Isolation.md §The server's own filesystem](../Hosted-Tenant-Isolation.md#the-servers-own-filesystem)).
+  A sub-session whose ancestry includes a session prepared from a named
+  starting point (the task was launched with
+  `executionProfile.namedStartingPoint`, or a session it names in
+  `parentSessionIds` or `continuesFrom`, or one the server records any of
+  them as spawned by, forked from or continuing, was) is refused with `422`
+  and the diagnostic `named-starting-point-sub-sessions-unsupported` on
+  `(lineage)`, as is one whose ancestry the server cannot determine; nothing
+  is reserved, recorded or placed
+  ([Named Starting Points](../Named-Starting-Points.md#eligibility-at-admission-nsp5),
+  "Sub-sessions under a named starting-point session"). The same refusal
+  applies to a task-graph node (`PUT /api/v1/tasks/{id}/graph`), which fails
+  with the diagnostic in its error, and to a session operation
+  (`POST /api/v1/tasks/{id}/operations`, kind `session`, and an operation's
+  execution session), which fails with `dispatch_failed` whose detail
+  carries the diagnostic. Developer-machine contraction (focus only) records
+  no contraction on the server and is unaffected.
 - `GET /api/v1/tasks/{id}/loop-state` - read task loop state. The response body
   includes `stateJson` and `etag`, and the HTTP response carries the same ETag.
 - `PUT /api/v1/tasks/{id}/loop-state` - write task loop state. Requires
@@ -7394,7 +7477,7 @@ The workspace catalog ([Workspace Repositories → Identity](../Workspace-Reposi
 - `GET /api/v1/workspaces/{id}/starting-points` → `NamedStartingPointList { workspaceId, startingPoints: [{ name, originScope, originSource?, definition, valid, refusals: [{ field, reason, message }] }], diagnostics }`: the named starting-point definitions of the workspace's DB workspace layer ([Named Starting Points → Definition](../Named-Starting-Points.md#definition-serves-nsp-areq1-nsp-areq2-nsp-areq5)). `GET .../starting-points/{name}` → one `NamedStartingPoint`. `GET .../starting-points/{name}/resolution` → `NamedStartingPointResolution { workspaceId, name, definitionDigest, cacheKey, descriptor, selected, focus?, cacheMode, trackedRefs, snapshotId }`, planned from the snapshot the server recorded for the enrolled commit (never fetched; `409` when none was recorded, `422` for a refused definition or a selection that does not resolve). Any team member; another team's workspace is `404`.
 - `GET /api/v1/workspaces/{id}/org-chart` → `WorkspaceOrgChartResponse { workspaceId, orgName?, templateName?, templateTitle?, autonomyMode, questionAutomation, roles, people, escalationChains, oracles, heartbeats, circuitBreaker, liveSources }`: the workspace's organizational topology, persistent agents, recurring heartbeats and spend circuit-breaker, a deterministic projection of its resolved database configuration (org, team and workspace layers) joined with the scheduler's state for the declared schedules ([Workspace Templates → REST API Contract](../Workspace-Templates.md#rest-api-contract-get-apiv1workspacesidorg-chart)). Any team member; another team's workspace is `404`; a resolved configuration that does not validate (a dangling role, an unknown mode, a schedule without a `cron`) is `422`. A workspace with no live state still answers its structure and declared cadences; `liveSources` says which of `scheduledTasks`, `oracleSessions` and `spendLedger` were consulted, and the matching `live` and spend fields are omitted, never zero-filled, when one was not.
 - `POST /api/v1/workspaces/{id}/template` (`ApplyWorkspaceTemplateRequest { template, overrides?, connectors?, dryRun? }`) → `ApplyWorkspaceTemplateResponse { dryRun, plan, applied }`: the server-side `ah workspace init --template [--set k=v]… [--with c]… [--dry-run]` for a checkout the server hosts, writing `.agents/workspace.toml`, the template's directories and starter READMEs through the CLI's own planner and merge, and idempotent; `dryRun: true` returns the plan and writes nothing. `plan` and `applied` are the documents `ah workspace init --json` prints (snake_case keys), with `plan.root` `.` and `plan.configuration.path` `.agents/workspace.toml` so no host path leaves the server. The request names no path: the workspace is `{id}` and the server resolves its checkout itself, only when it hosts one whose `.ah-workspace` identity is `{id}` (a single-user server's `workspace_root`). Needs `AdministerWorkspaces` on the workspace's team (an organization owner or operator, the local owner, with no team); `403` otherwise, `400` for a malformed identity, a blank `template` or an override key that is empty or contains `=`, `404` for a workspace that is not the caller's team's (another team's or organization's is never revealed), `409` when the server does not host the workspace's checkout (always, in a multi-tenant deployment), `422` when the planner refuses the request (unknown template, refused override or connector, pinned key, a symlinked `.agents` / `.agents/workspace.toml` / `.ah-workspace` / template directory, an invalid merged organization), in which case nothing was written. It does not create `.ah-workspace`, enroll the workspace or read a vault. Full rules: [Workspace Templates → Server-Side Template Apply](../Workspace-Templates.md#server-side-template-apply).
-- ☐ `GET /api/v1/workspaces/{id}/index`, `GET .../issues`, `GET .../issues/{name}`, `GET .../areqs` and `GET .../areqs/{areqId}` → the workspace index, served from the daemon's in-memory index of the checkout the server hosts ([Agentic-Issue-Tracking.md → The Daemon's In-Memory Index](../Agentic-Issue-Tracking.md#the-daemons-in-memory-index); rules: [Workspace-Index.md](../Workspace-Index.md) WSIX-AREQ5 and WSIX-AREQ6). Any team member; `400` for a malformed identity, `404` for another team's workspace or a missing issue or card, `409` when the server does not host the checkout (always, multi-tenant). Every answer carries `revision` (a digest of the indexed files' paths and stamps) and `computedAt`. `WorkspaceIndexSummary { workspaceId, issues { live, total, byStatus, legacyMarkdown }, areqs { outstanding, total, byStatus, uncarded } }`; `WorkspaceIssueList { items: [WorkspaceIssue { name, path, title, status, statusText, recorded, observedIn, area }], truncated }`, newest recorded first; `WorkspaceIssueDetail` adds `text` (the org source, up to 256 KiB) and `truncated`; `WorkspaceAreqList { items: [WorkspaceAreq { id, title, specPath, line, status, statusTag, outstanding, text, milestones: [{ file, id, title, status }] }], truncated }`, in id order; `WorkspaceAreqDetail` adds `section { heading, startLine, text, truncated }`. Issue `status` is `filed`, `provisional`, `open`, `in_progress` or `nonconforming`; AREQ `status` is `proposed`, `approved`, `planned`, `implemented`, `rejected`, `superseded` or `withdrawn` (`ah_rest_api_contract::workspace_index`).
+- `GET /api/v1/workspaces/{id}/index`, `GET .../issues`, `GET .../issues/{name}`, `GET .../areqs` and `GET .../areqs/{areqId}` → the workspace index, served from the daemon's in-memory index of the checkout the server hosts ([Agentic-Issue-Tracking.md → The Daemon's In-Memory Index](../Agentic-Issue-Tracking.md#the-daemons-in-memory-index); rules: [Workspace-Index.md](../Workspace-Index.md) WSIX-AREQ5 and WSIX-AREQ6). Any team member; `400` for a malformed identity, `404` for another team's workspace or a missing issue or card, `409` when the server does not host the checkout (always, multi-tenant). Every answer carries `revision` (a digest of the indexed files' paths and stamps) and `computedAt`. `WorkspaceIndexSummary { workspaceId, issues { live, total, byStatus, legacyMarkdown }, areqs { outstanding, total, byStatus, uncarded } }`; `WorkspaceIssueList { items: [WorkspaceIssue { name, path, title, status, statusText, recorded, observedIn, area }], truncated }`, newest recorded first; `WorkspaceIssueDetail` adds `text` (the org source, up to 256 KiB) and `truncated`; `WorkspaceAreqList { items: [WorkspaceAreq { id, title, specPath, line, status, statusTag, outstanding, text, milestones: [{ file, id, title, status }] }], truncated }`, in id order; `WorkspaceAreqDetail` adds `section { heading, startLine, text, truncated }`. Issue `status` is `filed`, `provisional`, `open`, `in_progress` or `nonconforming`; AREQ `status` is `proposed`, `approved`, `planned`, `implemented`, `rejected`, `superseded` or `withdrawn` (`ah_rest_api_contract::workspace_index`).
 - `POST /api/v1/workspaces/prepare` → Prepare a writable workspace on this REST server's executor side. The request/response bodies reuse `ah_core::workspace_prep` (`repoPath`, `startingPoint`, `workingCopyMode`, optional `fsSnapshots`, optional `taskId`) and return a prepared workspace with a remote host handle.
 - `POST /api/v1/workspaces/cleanup` → Clean up a workspace prepared by the REST endpoint using its cleanup token and execution path.
 

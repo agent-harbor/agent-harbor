@@ -706,6 +706,11 @@ function createMockApi(fixture: TaskDetailsFixture, bus: MockEventBus): TaskDeta
     },
     getStartingPointBranchMaintenanceStatus: async () => mockBranchMaintenanceStatus,
     getStartingPointImageGcStatus: async () => mockStartingPointImageGcStatus,
+    // The recorded sessions were not admitted under an execution contract:
+    // no contraction panel (as the server's 404 for such a session).
+    getSessionExecutionContract: async (id: string) => {
+      throw new Error(`no execution contract recorded for session ${id}`);
+    },
     getUserPreferences: async () => ({}),
     updateUserPreferences: async (preferences: unknown) => preferences,
     // The hooks the page composes.

@@ -6,13 +6,13 @@
     {
       "pool": "any",
       "label": "Any",
-      "compute": 20.2,
-      "inference": 24,
+      "compute": 13,
+      "inference": 15,
       "backlog": 11,
       "operator": 40,
       "throughput": 11,
       "state": "backlog",
-      "deficit_sessions": 9.2,
+      "deficit_sessions": 2,
       "waiting_on_operator": {
         "specs": 1,
         "plans": 0,
@@ -28,8 +28,8 @@
     }
   ],
   "total": {
-    "compute": 20.2,
-    "inference": 24,
+    "compute": 13,
+    "inference": 15,
     "backlog": 11,
     "operator": 40,
     "throughput": 11,
@@ -48,12 +48,16 @@
   "perishable": [
     {
       "kind": "quota_resetting_unused",
-      "account": "team-pool-b",
+      "account": "ci-pool",
       "window": "weekly",
-      "session_hours": 59.3,
-      "resets_at": "2026-11-25T07:00:00.000Z"
+      "session_hours": 15.8,
+      "resets_at": "2026-11-25T03:00:00.000Z"
     }
   ],
+  "inference": {
+    "acquisition": "open",
+    "reason": null
+  },
   "operator": {
     "verdict": "ok",
     "basis": "measured",
@@ -62,19 +66,20 @@
     "present_latency_p50_seconds": 179,
     "target_response_seconds": 900,
     "oldest_wait_seconds": 415,
-    "capped": false
+    "capped": false,
+    "near_limit": "normal"
   },
   "fleet": {
     "machines": {
-      "room": 3,
-      "ok": 1,
+      "room": 4,
+      "ok": 0,
       "full": 0,
       "unknown": 0,
       "offline": 2,
       "executors": [
         {
           "name": "build-01",
-          "status": "ok"
+          "status": "room"
         },
         {
           "name": "build-02",
@@ -109,5 +114,10 @@
       "ready": 1,
       "waiting_on_operator": 4
     }
+  },
+  "away_waste": {
+    "away_nights": 7,
+    "compute": 84,
+    "inference": 84
   }
 }

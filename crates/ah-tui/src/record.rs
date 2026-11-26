@@ -10001,7 +10001,12 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             let watcher_attribution = NativeAttributionRecorder::new(Some(&watcher_plan), false);
             if let Some(mut session_file_event_rx) = ah_agents::spawn_recorder_session_watcher(
                 agent_type,
-                watcher_plan.with_agent_pid(recorder.child_pid()),
+                watcher_plan
+                    .with_agent_pid(recorder.child_pid())
+                    // The daemon this recording records to watches its
+                    // native session roots for it (AHR-Event-Fusion.md
+                    // § "Discovery wakeups through the daemon").
+                    .with_native_watch_socket(args.task_manager_socket.as_ref().map(PathBuf::from)),
                 session_watcher_stop.clone(),
             ) {
                 let feed_tx = feed_tx.clone();
@@ -13116,7 +13121,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             );
             session_file_event_rx = ah_agents::spawn_recorder_session_watcher(
                 agent_type,
-                session_watcher_plan.with_agent_pid(agent_pid),
+                session_watcher_plan
+                    .with_agent_pid(agent_pid)
+                    // The daemon this recording records to watches its
+                    // native session roots for it (AHR-Event-Fusion.md
+                    // § "Discovery wakeups through the daemon").
+                    .with_native_watch_socket(args.task_manager_socket.as_ref().map(PathBuf::from)),
                 session_watcher_stop.clone(),
             );
         }

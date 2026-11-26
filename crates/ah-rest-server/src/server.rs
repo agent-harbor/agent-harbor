@@ -1978,6 +1978,13 @@ impl Server {
             // GET /inbox - the waiting items in the next-item selector's order
             // (specs/Inbox-Prioritization.md § "Next-Item Selector")
             .route("/inbox", get(handlers::inbox::get_inbox))
+            // GET /inbox/events - the inbox's change stream (HHP-M3;
+            // specs/REST-Service/API.md § Inbox, "The inbox stream"): the
+            // same router, so the same credentials, as GET /inbox.
+            .route(
+                "/inbox/events",
+                get(handlers::inbox_events::stream_inbox_events),
+            )
             // The AREQ ledger and the operator's decisions on proposals
             // (specs/REST-Service/API.md § AREQ Ledger; Manager-Agent.md
             // FM-AREQ39..44).
@@ -2661,6 +2668,27 @@ impl Server {
             .route(
                 "/workspaces/:id/template",
                 post(handlers::workspaces::apply_workspace_template),
+            )
+            // The daemon's in-memory index of the hosted checkout's issues and AREQs
+            .route(
+                "/workspaces/:id/index",
+                get(handlers::workspace_index::get_workspace_index),
+            )
+            .route(
+                "/workspaces/:id/issues",
+                get(handlers::workspace_index::list_workspace_issues),
+            )
+            .route(
+                "/workspaces/:id/issues/:name",
+                get(handlers::workspace_index::get_workspace_issue),
+            )
+            .route(
+                "/workspaces/:id/areqs",
+                get(handlers::workspace_index::list_workspace_areqs),
+            )
+            .route(
+                "/workspaces/:id/areqs/:areq_id",
+                get(handlers::workspace_index::get_workspace_areq),
             )
             .route(
                 "/workspaces/:id/enrollment",

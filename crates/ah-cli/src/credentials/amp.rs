@@ -23,9 +23,7 @@
 //!
 //! Nothing here prints a token.
 
-#![allow(clippy::disallowed_methods)] // CLI prompts on stderr.
-
-use std::io::{BufRead as _, IsTerminal as _, Write as _};
+use std::io::IsTerminal as _;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -85,36 +83,19 @@ fn read_key_on_terminal() -> Result<String> {
 }
 
 /// Read one secret typed on the terminal with echo off, after `prompt` on
-/// stderr. Refuses with `not_a_terminal` when stdin or stderr is not a
+/// stderr, through the shared secret prompt (CRED-AREQ11,
+/// [`ah_secret_prompt::prompt_secret`], which also restores the echo after
+/// Ctrl-C). Refuses with `not_a_terminal` when stdin or stderr is not a
 /// terminal, so a script is told how to supply the secret instead of
-/// hanging. Shared by `ah credentials add amp` and `ah accounts add`.
+/// hanging. Shared by `ah credentials add amp` and `ah accounts add`. The
+/// answer is trimmed: an API key has no meaningful surrounding whitespace.
 pub(crate) fn read_secret_on_terminal(prompt: &str, not_a_terminal: &str) -> Result<String> {
     if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
         bail!("{not_a_terminal}");
     }
-    eprint!("{prompt}");
-    let _ = std::io::stderr().flush();
-    let stdin = std::io::stdin();
-    #[cfg(unix)]
-    let restore = {
-        use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
-        let original = tcgetattr(&stdin).ok();
-        if let Some(original) = &original {
-            let mut quiet = original.clone();
-            quiet.local_flags.remove(LocalFlags::ECHO);
-            let _ = tcsetattr(&stdin, SetArg::TCSANOW, &quiet);
-        }
-        original
-    };
-    let mut line = String::new();
-    let read = stdin.lock().read_line(&mut line);
-    #[cfg(unix)]
-    if let Some(original) = restore {
-        let _ = nix::sys::termios::tcsetattr(&stdin, nix::sys::termios::SetArg::TCSANOW, &original);
-    }
-    eprintln!();
-    read.context("read the secret from the terminal")?;
-    Ok(line.trim().to_string())
+    let secret =
+        ah_secret_prompt::prompt_secret(prompt).context("read the secret from the terminal")?;
+    Ok(secret.trim().to_string())
 }
 
 /// Read Amp's `secrets.json`: the first of `files` that exists. The parse

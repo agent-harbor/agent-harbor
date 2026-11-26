@@ -42,6 +42,11 @@ ah-lib-loader = { workspace = true }
 # this crate wraps it with the legacy string-grant API the publish gate uses.
 ah-org-context = { workspace = true }
 ah-process-output = { workspace = true }
+# The capability registry of APR-AREQ7 (`capability_policy`): the connector
+# capabilities use its class, bundle and limit-field types and are added to
+# its `CapabilityRegistry`, so there is one definition of each. Already a
+# transitive dependency through `ah-core`, so this edge adds no crate.
+ah-rest-api-contract = { workspace = true }
 
 # Ed25519 signing/verification for the Marketplace publish path (reuses the
 # vault's provenance keypair primitive with an Extra-specific signing domain).

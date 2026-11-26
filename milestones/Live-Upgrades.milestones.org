@@ -1016,6 +1016,41 @@
       work as a =systemd-run --user= unit under =flock=, never by stopping
       processes; the standalone codex 0.165.0 release refuses its app-server.
 
+*** Hand-off update (written 2026-11-26 by fleet session lu-m5, high-mem-server)
+    - Steps 1-2 are still *not landed*: the LU lead keeps the code commit local
+      until the operator approves the two Live-Upgrades.md § Generic signals
+      amendments (in the lead's batch, both marked proposed). The work is the
+      staged tree of =~/ah/lu-m5-wt= (branch =lu-m5=, from agents b69068b3d2),
+      kept whole in =refs/lu-m5/wip-snapshot= (=dcaeeddce0= at writing, made by
+      =git stash create=, no hooks). The local commit is queued as
+      =lu-m5-commit2.service= (=flock -o ~/.heavy-build.lock=,
+      =CARGO_TARGET_DIR=~/ah/lu-target=); it refuses if the tree differs from
+      the snapshot. Its first try (2026-11-25) was refused by the pre-commit
+      clippy (=Command::output= in a test helper, fixed).
+    - Verified 2026-11-26 on that tree: =ah-tui= =activity_tree= 10/10,
+      =ah-agent-activity= 234/234, and on codex 0.167.1 the relay check and
+      the whole probe: codex 0.167.1 is =probed=, the first agent to reach it.
+      The red runs of 2026-11-25 failed as expected; the red run of the
+      gone-root fix is queued (=lu-m5-red.service=).
+    - Found by the first green run and fixed: when the tree's root is gone the
+      reader stopped without ending the tools it listed, so a command that
+      ended with its agent stayed in the record. A gone root now ends its tool
+      executions and keeps its background (an adopted process can outlive the
+      supervisor); spec amendment 2026-11-26, proposed.
+    - Issue filed: =2026-11-26-the-version-probe-fails-codex-0-154-0-at-resume-restores-history=
+      (0.154.0 is the dev shell's pinned codex; cause not chased, by the
+      lead's decision).
+    - Landing: never push =agents= directly (main-manager, 2026-11-25). Docs go
+      through =lu-m5-docs=, registered with the queue
+      (=~/ah/lu-m5-records/{.repro/records,docs}=, session
+      =high-mem-server:lu-m5@agent-upgrades=, hub =macbook-2012=).
+    - Step 3 (dialogs), started: on codex 0.167.1 the scenario's question still
+      does not reach codex (it answers the next step; the mock sends a
+      question only in plan mode, and neither =enterPlanMode= nor Shift+Tab
+      put codex in it). Installed lab versions now: claude 2.1.322, codex
+      0.167.1, grok 1.0.77, opencode 1.19.5, agy 1.5.5 (all past their
+      declarations). Steps 4-6 not started; amp blocked as before.
+
 ** LU-M6: Agent upgrade policies, version transitions and the restart binary rule
    :PROPERTIES:
    :status: in_progress

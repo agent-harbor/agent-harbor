@@ -81,6 +81,21 @@ THINKER_INSTRUCTIONS = (
     "subject or cancelled a request, drop the old work."
 )
 
+# A prepared call (specs/Voice-Channel.md, "The Prepared Call"): the
+# thinking assistant's first prompt carries the call brief in full (Manager
+# Thinking Assistant Contract), and it reports a decision the user confirmed
+# after its read-back (Live Responder Prompt Contract, the decision contract)
+# on a DECISION: line, apart from the note the talker speaks.
+CALL_BRIEF = (
+    "This conversation is a prepared call: the agent called the user about one situation. The talker has a "
+    "summary of the call brief below; you have all of it. Answer from the brief when it settles a question, "
+    "and look up in the workspace what it does not. The brief:\n\n{brief}\n\n"
+    "When the user decides one of the brief's questions, the talker reads the decision back and asks for an "
+    "OK. Only after the user has confirmed that read-back (OK, yes, correct), add one line to your reply: "
+    "DECISION: followed by the confirmed decision in one sentence. Never write DECISION: before the user's "
+    "OK, and never for a decision the user did not make."
+)
+
 # Tool kinds the agent may use without asking (ACP ToolKind values).
 SAFE_KINDS = {"read", "search", "fetch", "think"}
 # Claude Code tools not offered to the agent unless --allow-all: the editing
@@ -513,6 +528,20 @@ def conversation(messages):
     return out
 
 
+_DECISION = re.compile(r"^\s*DECISION:[ \t]*(.*?)\s*$", re.IGNORECASE | re.MULTILINE)
+
+
+def parse_decision(raw):
+    """The confirmed decision in a thinker reply ("DECISION: ..."), or None."""
+    match = _DECISION.search(raw or "")
+    return (match.group(1).strip() or None) if match else None
+
+
+def strip_decision(raw):
+    """The reply without its DECISION: line, for parse_note."""
+    return _DECISION.sub("", raw or "").strip()
+
+
 def parse_note(raw):
     """The note in a thinker reply ("NOTE: ..."), or None for "NOTHING"."""
     text = raw.strip()
@@ -614,6 +643,7 @@ class Request:
         self.received = time.time()
         self.turn = None
         self.note = None
+        self.decision = None  # a confirmed decision (DECISION:), on a prepared call
         self.raw = ""
         self.stopped = None  # (partial, change): the running turn this one stopped, directly or via a queued amend
         self.superseded_by = None
@@ -704,8 +734,9 @@ def head_branch(repo):
 class Brain:
     """The agent, optionally behind a live responder."""
 
-    def __init__(self, agent, responder, name, cwd, telemetry=None, facts=False):
+    def __init__(self, agent, responder, name, cwd, telemetry=None, facts=False, brief=None):
         self.agent = agent
+        self.brief = brief  # a prepared call's brief (Markdown), for the first prompt
         self.responder = responder
         self.cwd = cwd
         self.telemetry = telemetry
@@ -816,6 +847,8 @@ class Brain:
             lines.insert(0, f"({workspace_facts(self.cwd)})")
         prompt = "[voice conversation update]\n" + "\n".join(lines) + "\n\nReply with NOTE: ... or NOTHING."
         if not self.thinker_primed:
+            if self.brief:
+                prompt = CALL_BRIEF.format(brief=self.brief.strip()) + "\n\n" + prompt
             prompt = THINKER_INSTRUCTIONS.format(name=name) + "\n\n" + prompt
             self.thinker_primed = True
         return prompt
@@ -855,12 +888,16 @@ class Brain:
             with self.req_lock:
                 if req.state == "running":
                     req.state = "completed"
-                    req.note = parse_note(req.raw)
+                    req.decision = parse_decision(req.raw)
+                    req.note = parse_note(strip_decision(req.raw))
                 state, note = req.state, req.note if req.state == "completed" else None
+                decision = req.decision if req.state == "completed" else None
+            if decision:
+                req.emit("decision", decision=decision)
             if note:
                 req.emit("note", note=note)
             stop = req.turn.stop_reason if req.turn is not None else None
-            req.emit("done", status=state, note=note, raw=req.raw, elapsed=round(time.time() - req.received, 3),
+            req.emit("done", status=state, note=note, decision=decision, raw=req.raw, elapsed=round(time.time() - req.received, 3),
                      stop_reason=stop, superseded_by=req.superseded_by, error=req.error)
 
     def trace(self, rid=None):
@@ -1106,6 +1143,9 @@ def main():
     parser.add_argument("--prefetch-facts", action="store_true",
                         help="tell the thinker, at each conversation start, the workspace's repositories and their "
                              "branches (read from .git/HEAD), so it can answer those without a tool call")
+    parser.add_argument("--brief", metavar="PATH",
+                        help="a prepared call's brief (Markdown): the thinker's first prompt carries it in full, "
+                             "and it reports confirmed decisions (DECISION:)")
     parser.add_argument("--agent-command", help="run this ACP agent command instead of --agent's (tests: a scripted "
                                                 "agent)")
     parser.add_argument("--port-file", help="write the port actually bound here once serving (with --port 0)")
@@ -1129,7 +1169,8 @@ def main():
         warm = "".join(responder.stream("Reply with one word.", [{"role": "user", "content": "Ready?"}], max_tokens=4))
         log(f"live responder {args.responder} ({responder.model_id}) warm in {time.time() - started:.1f}s: {warm.strip()!r}")
     agent.start(args.cwd)
-    brain = Brain(agent, responder, args.name, args.cwd, telemetry=receiver, facts=args.prefetch_facts)
+    brief = open(args.brief).read() if args.brief else None
+    brain = Brain(agent, responder, args.name, args.cwd, telemetry=receiver, facts=args.prefetch_facts, brief=brief)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(brain))
     port = server.server_address[1]
     log(f"{args.agent} brain on http://127.0.0.1:{port}/v1 (cwd {args.cwd}, "

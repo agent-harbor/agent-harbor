@@ -461,8 +461,15 @@ pub fn opencode_credential_info(
 /// here. Until then a coding-plan account is read by the limit collectors
 /// (`ah_credentials::account_limits::account_ref`) and by onboarding, and the
 /// proxy presents nothing for it.
-pub const CODING_PLAN_OPENCODE_MEMBERS: &[&str] =
-    &["kimi-code", "moonshotai", "zai-coding-plan", "minimax"];
+pub const CODING_PLAN_OPENCODE_MEMBERS: &[&str] = &[
+    "kimi-code",
+    "moonshotai",
+    "zai-coding-plan",
+    "minimax-coding-plan",
+    "minimax-cn-coding-plan",
+    // MiniMax Token Plan accounts sealed before MiniMax Code campaign M22.
+    "minimax",
+];
 
 /// What an OpenCode account stores that the remote proxy has no credential to
 /// present for, named for the operator: the member ids of its payload (the
