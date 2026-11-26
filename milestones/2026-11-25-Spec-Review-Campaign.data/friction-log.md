@@ -410,3 +410,12 @@ Entry format:
 - Category: tool-gap (M1 verified paths against whatever was checked out), environment (feature-branch checkouts), spec-gap (the campaign had no rule that bundles come from mainline snapshots; decision D3 was left open)
 - Project-agnostic? yes: a review pipeline must pack from a named revision, never from a working tree
 - Follow-up: master table v2 resolved against mainline refs (remap job); bundles packed with `--snapshot-rev`; the 197 unpushed commits on `codetracer-cairo-recorder` are reported to the operator
+
+## 2026-11-26 The harness, the prompt generator and the bundle generator do not yet share a layout
+
+- Where: `tools/run_cell.py` (expects `experiment/prompts/P.md`, `inputs-manifest.md`, `answers/<cell>/r<N>...`), `tools/make_prompts.py` (writes `prompts/<cluster>/{P,F,Z}[.lens].txt` to the scratchpad), `tools/gen_bundles.py` (bundles per cluster), protocol §6 and `blind.py` (`answers/raw/<cell>.md`)
+- What happened: a first live invocation of `run_cell.py` for a valid cell stopped at "cannot read prompt .../experiment/prompts/P.md" (no approval file exists, so nothing could be submitted anyway). Four tools written by four agents from the same protocol disagree on three paths and on the format of the recorded input hashes; `PROTOCOL-GAPS-2.md` lists 17 items
+- Expected: one cell id selects prompt, input and answer location the same way in every tool
+- Category: guide-gap (the protocol's layout is under-specified), tool-gap
+- Project-agnostic? yes: parallel tool-building from one prose protocol needs a layout contract first
+- Follow-up: an integration step after the master table v2 is resolved: one `layout.py` the tools import, and `inputs-manifest.md` emitted by the generator
