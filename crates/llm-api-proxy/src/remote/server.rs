@@ -548,9 +548,10 @@ impl Generation {
     }
 }
 
-/// The file in the state directory that holds the account cache ledger the
-/// cold-cache loss counters derive from (LOSS-AREQ3, LOSS-INV2).
-const COLD_CACHE_LEDGER_FILE: &str = "cold-cache-ledger.jsonl";
+// The file in the state directory that holds the account cache ledger the
+// cold-cache loss counters derive from (LOSS-AREQ3, LOSS-INV2); the offline
+// report reads the same name (`llm-api-proxy cold-cache-ledger report`).
+use crate::cold_cache_loss::COLD_CACHE_LEDGER_FILE;
 
 /// Open the cold-cache feed on the state directory's ledger, rebuilding its
 /// counters from what an earlier process wrote.

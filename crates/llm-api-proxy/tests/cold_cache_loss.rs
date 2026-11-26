@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Cold Cache Loss (LSM4): LOSS-T-9 .. LOSS-T-12, LOSS-T-15 and the CCL half of
-//! LOSS-T-6 of `specs/Loss-Metrics.md`.
+//! LOSS-T-6 of `specs/Loss-Metrics.md`; LSM8: LOSS-T-17 (the class counter and
+//! the offline report, run through the real `llm-api-proxy` binary).
 //!
 //! Mocks: none. Every turn goes through the real [`AccountCacheLedger`]
 //! (`record_at`: the same recording path as `record`, with the completion time
@@ -30,11 +31,11 @@ use llm_api_proxy::{
     },
     admin::PrometheusText,
     cold_cache_loss::{
-        CacheLifetimeTable, CacheTier, ColdCacheFeed, ColdCacheLossSnapshot, ColdCacheLossTracker,
-        ColdCause, MAX_NAMED_ACCOUNTS, MAX_SERIES, NotLossReason, OTHER, TurnClass,
-        read_ledger_file,
+        COLD_CACHE_LEDGER_FILE, CacheLifetimeTable, CacheTier, ColdCacheFeed,
+        ColdCacheLossSnapshot, ColdCacheLossTracker, ColdCause, MAX_NAMED_ACCOUNTS, MAX_SERIES,
+        NotLossReason, OTHER, TURN_CLASSES, TurnClass, read_ledger_file, report_ledger,
     },
-    remote::observability::render_cold_cache_loss,
+    remote::observability::{render_cold_cache_classes, render_cold_cache_loss},
 };
 use serde_json::json;
 
@@ -1216,4 +1217,327 @@ fn test_a_torn_last_ledger_line_is_ignored_and_a_damaged_ledger_is_refused() {
     let error = ColdCacheFeed::open(&path, CacheLifetimeTable::default()).expect_err("refused");
     assert!(error.to_string().contains("ledger line 2"), "{error}");
     assert_eq!(std::fs::read_to_string(&path).expect("ledger"), damaged);
+}
+
+// ---------------------------------------------------------------------------
+// LSM8: the class counter and the offline report (LOSS-T-17)
+// ---------------------------------------------------------------------------
+
+/// A side request an agent sends between the turns of its main conversation
+/// (a title or summary call, a sub-agent): its own system prompt, so it never
+/// continues the main conversation, nor the main conversation it.
+fn side_request(index: usize) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "model": "claude-haiku-4-5",
+        "system": [{"type": "text", "text": "Write a five-word title for this conversation."}],
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": format!("summarise request {index}")}
+        ]}],
+    }))
+    .expect("side request json")
+}
+
+/// The `class` samples of the class family in `text`, in label order.
+fn class_samples(text: &str) -> Vec<(String, f64)> {
+    let family = "ah_llm_proxy_cold_cache_classified_turns_total{class=\"";
+    text.lines()
+        .filter_map(|line| line.strip_prefix(family))
+        .map(|rest| {
+            let (class, value) = rest.split_once("\"} ").expect("one label and a value");
+            (class.to_string(), value.parse().expect("a number"))
+        })
+        .collect()
+}
+
+/// LOSS-T-17 (`specs/Loss-Metrics.md` LOSS-AREQ4). One session interleaves a
+/// side request into its main conversation, as agents do, and goes through
+/// every class. The class counter counts each turn once, under the class a
+/// hand-count gives, and is written at 0 for all seven classes before any
+/// turn; the feed rebuilt from the persisted ledger has the same counts; and
+/// the offline report, through the library and through the real binary,
+/// prints them, the cold turn by cause, and the one `new_prefix` turn an
+/// earlier turn of the session explains (the main turn that followed the side
+/// request).
+#[test]
+fn test_every_turn_is_counted_under_its_class() {
+    // Before any turn: seven series, all 0.
+    let mut empty = PrometheusText::new();
+    render_cold_cache_classes(&mut empty, &ColdCacheLossSnapshot::default());
+    let empty = empty.finish();
+    assert!(
+        empty.contains("# TYPE ah_llm_proxy_cold_cache_classified_turns_total counter"),
+        "{empty}"
+    );
+    assert_eq!(
+        class_samples(&empty),
+        TURN_CLASSES.iter().map(|class| (class.to_string(), 0.0)).collect::<Vec<_>>()
+    );
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join(COLD_CACHE_LEDGER_FILE);
+    let ledger = AccountCacheLedger::create(&path).expect("create the ledger");
+    let turns = [
+        // 0 first_turn: the main conversation starts and writes its cache.
+        Turn::ok(
+            "s-mix",
+            "acct-a",
+            0,
+            conversation(0, false),
+            response(0, 10_000, 0),
+        ),
+        // 1 new_prefix: a side request; nothing earlier in the session continues into it.
+        Turn::ok(
+            "s-mix",
+            "acct-a",
+            30,
+            side_request(1),
+            response(0, 2_000, 0),
+        ),
+        // 2 new_prefix: the main follow-up's predecessor is the side request, but it
+        //   continues turn 0, which left its cache: the one turn the report explains.
+        Turn::ok(
+            "s-mix",
+            "acct-a",
+            6 * MIN,
+            conversation(1, false),
+            response(0, 10_000, 0),
+        ),
+        // 3 cache_read: the next follow-up reads its cache.
+        Turn::ok(
+            "s-mix",
+            "acct-a",
+            7 * MIN,
+            conversation(2, false),
+            response(10_000, 500, 0),
+        ),
+        // 4 no_cache_write: a follow-up that neither reads nor writes the cache.
+        Turn::ok(
+            "s-mix",
+            "acct-a",
+            8 * MIN,
+            conversation(3, false),
+            response(0, 0, 0),
+        ),
+        // 5 not_served: the provider refuses the next one.
+        Turn::ok(
+            "s-mix",
+            "acct-a",
+            9 * MIN,
+            conversation(4, false),
+            response(0, 0, 0),
+        )
+        .with_status(500),
+        // 6 nothing_was_warm: its served predecessor (4) left nothing cached.
+        Turn::ok(
+            "s-mix",
+            "acct-a",
+            30 * MIN,
+            conversation(5, false),
+            response(0, 4_000, 0),
+        ),
+        // 7 cold, cause gap: 20 idle minutes past the 5-minute write of turn 6.
+        Turn::ok(
+            "s-mix",
+            "acct-a",
+            50 * MIN,
+            conversation(6, false),
+            response(0, 4_000, 0),
+        ),
+    ];
+    let mut tracker = ColdCacheLossTracker::new();
+    let classes: Vec<TurnClass> = turns
+        .iter()
+        .map(|turn| tracker.observe(&record(&ledger, turn)).expect("observe"))
+        .collect();
+    let labels: Vec<&str> = classes.iter().map(TurnClass::class_label).collect();
+    assert_eq!(
+        labels,
+        [
+            "first_turn",
+            "new_prefix",
+            "new_prefix",
+            "cache_read",
+            "no_cache_write",
+            "not_served",
+            "nothing_was_warm",
+            "cold",
+        ]
+    );
+    // Vacuity guard: the fixture reaches every class, so a class the counter
+    // drops shows as a wrong count.
+    let reached: BTreeSet<&str> = labels.iter().copied().collect();
+    assert_eq!(
+        reached,
+        TURN_CLASSES.iter().copied().collect::<BTreeSet<_>>()
+    );
+    let expected: [u64; 7] = [1, 1, 1, 2, 1, 1, 1];
+    assert_eq!(tracker.snapshot().classified, expected);
+
+    // The exporter writes the counts.
+    let mut text = PrometheusText::new();
+    render_cold_cache_classes(&mut text, &tracker.snapshot());
+    let text = text.finish();
+    assert_eq!(
+        class_samples(&text),
+        TURN_CLASSES
+            .iter()
+            .zip(expected)
+            .map(|(class, count)| (class.to_string(), count as f64))
+            .collect::<Vec<_>>()
+    );
+    drop(ledger);
+
+    // A restarted proxy rebuilds the same counts from the file.
+    let feed = ColdCacheFeed::open(&path, CacheLifetimeTable::default()).expect("open the feed");
+    assert_eq!(feed.snapshot().classified, expected);
+    drop(feed);
+
+    // The offline report, through the library.
+    let report = report_ledger(
+        std::io::BufReader::new(std::fs::File::open(&path).expect("open the ledger")),
+        CacheLifetimeTable::default(),
+    )
+    .expect("report");
+    assert_eq!(report.entries, 8);
+    assert_eq!(report.sessions, 1);
+    assert_eq!(
+        report.classified,
+        TURN_CLASSES
+            .iter()
+            .copied()
+            .zip(expected)
+            .collect::<std::collections::BTreeMap<_, _>>()
+    );
+    let gap = report.cold_by_cause.get("gap").expect("the cold turn's cause");
+    assert_eq!((gap.turns, gap.write_tokens), (1, 4_000));
+    // Turn 2 extends turn 0 (behind the side request); against turn 0 it is a
+    // gap loss: 6 minutes past a 5-minute write, nothing read.
+    assert_eq!(report.new_prefix_with_an_earlier_match, 1);
+    assert_eq!(report.new_prefix_reclassified["cold"], 1);
+    assert_eq!(report.new_prefix_reclassified.values().sum::<u64>(), 1);
+
+    // ... and through the real binary, as the operator runs it.
+    use ah_process_output::ReliableOutput as _;
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_llm-api-proxy"))
+        .args(["cold-cache-ledger", "report", "--json", "--state-dir"])
+        .arg(dir.path())
+        .reliable_output()
+        .expect("run llm-api-proxy cold-cache-ledger report");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let printed: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("the report is JSON");
+    assert_eq!(printed, serde_json::to_value(&report).expect("report json"));
+}
+
+/// LOSS-T-17, the report's look-back (LOSS-AREQ4): a `new_prefix` turn is
+/// matched against the 7 served turns before the immediately preceding one,
+/// no further; a refused turn takes no place in that window; and a match that
+/// left nothing cached is still reported, reclassified as `nothing_was_warm`.
+#[test]
+fn test_the_report_looks_back_seven_turns_before_the_previous_one() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join(COLD_CACHE_LEDGER_FILE);
+    let ledger = AccountCacheLedger::create(&path).expect("create the ledger");
+    let mut turns = Vec::new();
+    // s-in: the main turn, 7 served side requests and a refused one, then the
+    // follow-up: the main turn is the 8th served turn back, inside the window.
+    turns.push(Turn::ok(
+        "s-in",
+        "acct-a",
+        0,
+        conversation(0, false),
+        response(0, 10_000, 0),
+    ));
+    for index in 1..=7 {
+        turns.push(Turn::ok(
+            "s-in",
+            "acct-a",
+            10 * index,
+            side_request(index as usize),
+            response(0, 0, 0),
+        ));
+    }
+    turns.push(Turn::ok("s-in", "acct-a", 80, side_request(8), response(0, 0, 0)).with_status(500));
+    turns.push(Turn::ok(
+        "s-in",
+        "acct-a",
+        6 * MIN,
+        conversation(1, false),
+        response(0, 10_000, 0),
+    ));
+    // s-out: 8 served side requests push the main turn out of the window.
+    turns.push(Turn::ok(
+        "s-out",
+        "acct-a",
+        0,
+        conversation(0, false),
+        response(0, 10_000, 0),
+    ));
+    for index in 1..=8 {
+        turns.push(Turn::ok(
+            "s-out",
+            "acct-a",
+            10 * index,
+            side_request(index as usize),
+            response(0, 0, 0),
+        ));
+    }
+    turns.push(Turn::ok(
+        "s-out",
+        "acct-a",
+        6 * MIN,
+        conversation(1, false),
+        response(0, 10_000, 0),
+    ));
+    // s-cold: the matched main turn cached nothing.
+    turns.push(Turn::ok(
+        "s-cold",
+        "acct-a",
+        0,
+        conversation(0, false),
+        response(0, 0, 0),
+    ));
+    turns.push(Turn::ok(
+        "s-cold",
+        "acct-a",
+        10,
+        side_request(1),
+        response(0, 0, 0),
+    ));
+    turns.push(Turn::ok(
+        "s-cold",
+        "acct-a",
+        6 * MIN,
+        conversation(1, false),
+        response(0, 10_000, 0),
+    ));
+    // Completion order across sessions does not matter to the report, which
+    // keys by session; the ledger numbers them in this order.
+    for turn in &turns {
+        record(&ledger, turn);
+    }
+    drop(ledger);
+
+    let report = report_ledger(
+        std::io::BufReader::new(std::fs::File::open(&path).expect("open the ledger")),
+        CacheLifetimeTable::default(),
+    )
+    .expect("report");
+    // Vacuity guard: the three follow-ups are `new_prefix` under today's rule.
+    assert!(report.classified["new_prefix"] >= 3, "{report:?}");
+    assert_eq!(report.new_prefix_with_an_earlier_match, 2, "{report:?}");
+    assert_eq!(report.new_prefix_reclassified["cold"], 1, "{report:?}");
+    assert_eq!(
+        report.new_prefix_reclassified["nothing_was_warm"], 1,
+        "{report:?}"
+    );
+    assert_eq!(
+        report.new_prefix_reclassified.values().sum::<u64>(),
+        2,
+        "{report:?}"
+    );
 }
