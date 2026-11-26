@@ -2771,6 +2771,46 @@ impl RestClient {
         Err(error_for_status(status, text))
     }
 
+    /// `POST /api/v1/sessions/{id}/manager-decision`: send a Manager's
+    /// decision about one of the server's sessions to that server, the
+    /// session's owner (`specs/REST-Service/API.md` § Deliver a Manager
+    /// decision). The owner's verdict (`200`, delivered or deferred) and its
+    /// refusal (`409`, `claim_not_held` or `no_longer_waiting`) are answers;
+    /// any other status, a relaying hub's `503 origin_unreachable` or
+    /// `origin_no_answer` included, is an error.
+    pub async fn deliver_manager_decision(
+        &self,
+        session_id: &str,
+        delivery: &ah_rest_api_contract::ManagerDecisionDelivery,
+    ) -> RestClientResult<ah_rest_api_contract::ManagerDecisionAnswer> {
+        let mut url = self.base_url.join("/api/v1/sessions/")?;
+        url.path_segments_mut()
+            .map_err(|()| {
+                RestClientError::UnexpectedResponse("the server URL cannot hold a path".to_string())
+            })?
+            .pop_if_empty()
+            .push(session_id)
+            .push("manager-decision");
+        let request = self.http_client.post(url).json(delivery);
+        let response = self.send_authenticated(request).await?;
+        let status = response.status();
+        if status == StatusCode::CONFLICT {
+            let text = response.text().await?;
+            return match serde_json::from_str::<ah_rest_api_contract::ManagerDecisionRefusal>(&text)
+            {
+                Ok(refusal) => Ok(ah_rest_api_contract::ManagerDecisionAnswer::Refused(
+                    refusal,
+                )),
+                Err(_) => Err(error_for_status(status, text)),
+            };
+        }
+        let answered: ah_rest_api_contract::ManagerDecisionDeliveryResponse =
+            self.handle_response(response).await?;
+        Ok(ah_rest_api_contract::ManagerDecisionAnswer::Answered(
+            answered,
+        ))
+    }
+
     /// The claim route of inbox item `item_id`, the id one path segment.
     fn inbox_item_claim_url(&self, item_id: &str) -> RestClientResult<Url> {
         let mut url = self.base_url.join("/api/v1/inbox/items/")?;

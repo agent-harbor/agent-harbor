@@ -40,7 +40,7 @@ use ah_connectivity::control_messages::{
 };
 use ah_rest_api_contract::{
     DaemonDiffAnswer, ListSessionFilesQuery, ListSessionFsSnapshotsQuery, LogQuery,
-    SessionFileDiffQuery, SessionFileQuery, SessionPromptRequest,
+    ManagerDecisionDelivery, SessionFileDiffQuery, SessionFileQuery, SessionPromptRequest,
 };
 use axum::body::Bytes;
 use futures::{Stream, StreamExt};
@@ -167,6 +167,19 @@ pub enum DaemonChannelRequest {
         session_id: String,
         request: SessionPromptRequest,
     },
+    /// A Manager decision for the session, answered by its origin as its own
+    /// `POST /api/v1/sessions/{id}/manager-decision` answers `request` for a
+    /// local caller without a credential (specs/REST-Service/API.md
+    /// § Deliver a Manager decision, "A direct session"): the origin makes
+    /// the claim, wait and consent checks itself and never relays it
+    /// further. The server always sets `request.operation_id`, so a retry
+    /// after no answer is delivered at most once. It gets the full
+    /// [`DAEMON_ANSWER_TIMEOUT`], as a prompt does.
+    ManagerDecision {
+        id: String,
+        session_id: String,
+        request: ManagerDecisionDelivery,
+    },
 }
 
 impl DaemonChannelRequest {
@@ -184,7 +197,8 @@ impl DaemonChannelRequest {
             | Self::FileContent { session_id, .. }
             | Self::FileDiff { session_id, .. }
             | Self::SessionDeleted { session_id, .. }
-            | Self::Prompt { session_id, .. } => Some(session_id),
+            | Self::Prompt { session_id, .. }
+            | Self::ManagerDecision { session_id, .. } => Some(session_id),
             Self::AttachInput { .. } | Self::AttachClose { .. } => None,
         }
     }
@@ -511,6 +525,26 @@ impl DaemonChannels {
             id,
             session_id: session_id.to_string(),
             request,
+        })
+        .await
+    }
+
+    /// Ask `device_id` to deliver the Manager decision `request` to
+    /// `session_id`, as its own `POST /api/v1/sessions/{id}/manager-decision`
+    /// would. The caller sets `request.operation_id`.
+    pub async fn request_manager_decision(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        request: ManagerDecisionDelivery,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json(org_id, device_id, |id| {
+            DaemonChannelRequest::ManagerDecision {
+                id,
+                session_id: session_id.to_string(),
+                request,
+            }
         })
         .await
     }
@@ -936,6 +970,47 @@ mod tests {
         }
         let back: DaemonChannelRequest = serde_json::from_value(json).unwrap();
         assert_eq!(back, request);
+    }
+
+    /// FM25 S3: the `managerDecision` request kind carries the delivery body
+    /// of `POST /api/v1/sessions/{id}/manager-decision` unchanged, under the
+    /// spec's field names (specs/REST-Service/API.md, daemon-channel kind
+    /// `managerDecision`).
+    #[test]
+    fn a_manager_decision_request_round_trips_with_the_spec_field_names() {
+        let request = DaemonChannelRequest::ManagerDecision {
+            id: "r".into(),
+            session_id: "s".into(),
+            request: ah_rest_api_contract::ManagerDecisionDelivery {
+                item_id: "s@1793826000000".into(),
+                request_id: Some("toolu_1".into()),
+                kind: ah_rest_api_contract::InboxItemKind::BlockedQuestion,
+                action: ah_rest_api_contract::ManagerDecisionAction {
+                    action: ah_rest_api_contract::ManagerDecisionActionKind::AnswerBlockingQuestion,
+                    message: None,
+                    feedback_question: None,
+                    answer: Some("JWT (Recommended)".into()),
+                    decision: None,
+                    rationale: None,
+                },
+                claimant: "evaluation-scheduler:abc".into(),
+                operation_id: Some("sdo-1".into()),
+            },
+        };
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"kind": "managerDecision", "id": "r", "sessionId": "s",
+                "request": {"itemId": "s@1793826000000", "requestId": "toolu_1",
+                    "kind": "blocked_question",
+                    "action": {"action": "answer_blocking_question", "answer": "JWT (Recommended)"},
+                    "claimant": "evaluation-scheduler:abc", "operationId": "sdo-1"}})
+        );
+        assert_eq!(request.session_id(), Some("s"));
+        assert_eq!(
+            serde_json::from_value::<DaemonChannelRequest>(json).unwrap(),
+            request
+        );
     }
 
     #[tokio::test]

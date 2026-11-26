@@ -79,6 +79,7 @@ pub mod login_mailboxes;
 pub mod manager_agent;
 pub mod manager_channels;
 pub mod manager_conversations;
+pub mod manager_decision;
 pub mod manager_thinking;
 pub mod matrix_oauth;
 pub mod messages;

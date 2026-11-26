@@ -10990,7 +10990,7 @@ pub async fn resume_session(
     Ok(())
 }
 
-fn validate_delivery_operation_id(operation_id: &str) -> ServerResult<()> {
+pub(crate) fn validate_delivery_operation_id(operation_id: &str) -> ServerResult<()> {
     if operation_id.is_empty()
         || operation_id.len() > 128
         || !operation_id
@@ -11098,7 +11098,10 @@ fn prompt_delivery_error_has_reportable_operation(
 ///
 /// A direct session is delivered by its origin, over the origin's reverse
 /// stream, and the origin's answer is relayed ([`relay_direct_session_prompt`]);
-/// every other session is delivered here ([`deliver_admitted_prompt`]).
+/// a session of one of the daemon's connected servers is delivered by that
+/// server, and its answer relayed (`specs/REST-Service/API.md` § Send Prompt
+/// to Existing Session, "a fleet session on a daemon"); every other session
+/// is delivered here ([`deliver_admitted_prompt`]).
 pub async fn prompt_session(
     Extension(tenant_ctx): Extension<TenantContext>,
     Extension(principal): Extension<crate::middleware::tenant::RequestPrincipal>,
@@ -11106,8 +11109,22 @@ pub async fn prompt_session(
     Path(session_id): Path<String>,
     Json(payload): Json<SessionPromptRequest>,
 ) -> ServerResult<Response> {
+    // The body is checked first, so an invalid one is refused here for a
+    // fleet session too; a session this server does not hold is looked up
+    // in its fleet, as for a priority change.
     let (session, participant) =
-        admit_prompt(&state, &tenant_ctx, &principal, &session_id, &payload).await?;
+        match admit_prompt(&state, &tenant_ctx, &principal, &session_id, &payload).await {
+            Ok(admitted) => admitted,
+            Err(ServerError::SessionNotFound(missing)) => {
+                let Some((upstream, entry)) = fleet_session_of(&state, &session_id) else {
+                    return Err(ServerError::SessionNotFound(missing));
+                };
+                let answer =
+                    upstream.prompt_session(&entry.server, &entry.session_id, &payload).await?;
+                return Ok(Json(answer).into_response());
+            }
+            Err(error) => return Err(error),
+        };
     if let Some(direct) =
         crate::handlers::direct_sessions::direct_session(&state, &tenant_ctx, &session_id).await?
     {

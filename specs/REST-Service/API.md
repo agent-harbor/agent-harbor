@@ -2790,6 +2790,27 @@ Request:
   open choice included). A session capability token, an SDK token or a UI
   credential is refused with `403`, so no agent session and no page can
   answer a session through this route.
+- **At most once** (☐ Proposed, approval pending (FM25, 2026-11-25)).
+  Before the checks below, the server looks up the delivery's `operationId`
+  among the decisions it carried out. A retry of a delivered decision under
+  the same `operationId` (and the same `itemId`) is answered as the first
+  delivery was, and nothing more is delivered. An `operationId` whose
+  delivery is being carried out now, or that named a delivery for another
+  item, is answered a plain `409` (`{"code": "conflict"}`, the error form
+  of every other route) and nothing is delivered; the first is retried once
+  that delivery ends, the second is a caller's error.
+- **An item already answered** (☐ Proposed, approval pending (FM25,
+  2026-11-25)). Once the server delivered a decision for an item (the same
+  `itemId` and `requestId`), from this route or from its own scheduler, it
+  refuses every further decision for it, whatever its `operationId` and
+  `claimant`, with `409` `{"code": "no_longer_waiting"}`, until the item
+  leaves the inbox. A native agent's question stays listed until its
+  recorder reports the session resumed, after the answer reached it; in that
+  window the item's claim is already released, and a second scheduler may
+  claim it. The refusal is what keeps that scheduler's decision from
+  answering the question a second time. A second decision for the item
+  arriving while the first is being delivered is answered a plain `409`, as
+  above, and is not delivered.
 - The server checks, in order:
   1. The claim on `itemId` is held by `claimant`. Otherwise the answer is
      `409` `{"code": "claim_not_held", "claim": <the current claim, if any>}`.
@@ -2800,6 +2821,13 @@ Request:
      against the block stored with the session, not the one the caller read.
      An action outside the block is not delivered. The answer is `200` with
      `outcome: "deferred"` and `reason: "not_consented"`.
+     ☐ Proposed, approval pending (FM25, 2026-11-25): a session held on its
+     question (a `blocked_question` or `permission_gate` item) receives only
+     an answer, since whatever reaches it is taken as its reply
+     ([Agent-Question-Automation.md → Delivering to a held question](../Agent-Question-Automation.md#delivering-to-a-held-question)).
+     Any other action the block permits is not delivered to it either; the
+     answer is `200` with `outcome: "deferred"` and
+     `reason: "held_on_question"`.
 - Then it delivers the decision through `Session::deliver`
   ([Manager-Agent.md → How a decision is delivered](../Manager-Agent.md#how-a-decision-is-delivered)),
   as from the Manager.
@@ -2823,8 +2851,11 @@ Request:
   owner, and the other scheduler is refused the claim and passes over the
   item. A scheduler that sends a decision without holding the claim (its
   claim lapsed while its Manager decided and the other took the item) is
-  answered `409` `{"code": "claim_not_held"}` and nothing is delivered. The
-  session gets exactly one answer.
+  answered `409` `{"code": "claim_not_held"}` and nothing is delivered. A
+  scheduler that claims the item after the other's decision was delivered,
+  while the item is still listed, is refused its decision as for an item
+  already answered (above, ☐ Proposed, approval pending (FM25, 2026-11-25)).
+  The session gets exactly one answer.
 
 Response `200 OK`:
 
@@ -2838,7 +2869,8 @@ Response `200 OK`:
 ```
 
 - `outcome` is `delivered` or `deferred`. A deferred decision carries
-  `reason`.
+  `reason`: `not_consented` or (☐ Proposed, approval pending (FM25,
+  2026-11-25)) `held_on_question`.
 - `404` for a session the caller cannot see. `400` for a body without
   `itemId`, `kind`, `action` or `claimant`.
 

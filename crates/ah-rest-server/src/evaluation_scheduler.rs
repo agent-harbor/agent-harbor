@@ -74,7 +74,10 @@ use ah_manager_agent::decision::{
     Evaluation, EvaluationReason, ManagerLlm, ManagerLlmError, OutstandingRequest, PromptAssembler,
     QuestionGate, consent_boundary_from_categories, deadline_step, evaluation_at, fire_margin,
 };
-use ah_rest_api_contract::{InboxClaimOutcome, SessionEvent};
+use ah_rest_api_contract::{
+    InboxClaimOutcome, ManagerDecisionAnswer, ManagerDecisionDelivery, ManagerDecisionOutcome,
+    SessionEvent,
+};
 
 use crate::inbox::WaitingItem;
 use crate::session_delivery::deliver_manager_decision;
@@ -756,13 +759,6 @@ pub enum EvaluationOutcome {
     /// under it. The point is not used up: the item is retried
     /// ([`EVALUATION_RETRY`] later, or when it is released). Why, for the log.
     NotEvaluated(String),
-    /// The Manager decided an item of another server and its decision may
-    /// be carried out, but this build cannot send a decision to the item's
-    /// server: `POST /api/v1/sessions/{id}/manager-decision` is FM25 S3.
-    /// Nothing was delivered, here or there. The point is used up, as for a
-    /// deferral, so the Manager is not asked again a minute later. The
-    /// owning server's name.
-    RemoteDeliveryUnavailable(String),
 }
 
 /// Decides an item and carries the decision out (module docs).
@@ -980,6 +976,16 @@ impl ManagerItemEvaluator {
             outcome: EvaluationOutcome::NotEvaluated(why),
             decision_time: None,
         };
+        // An item this server already delivered a decision for, from another
+        // server's scheduler or its own, is still listed until the session's
+        // recorder reports it resumed; it is not decided again
+        // (`specs/REST-Service/API.md` § Deliver a Manager decision, "An item
+        // already answered").
+        if item.server.is_none()
+            && claims.decisions().answered(&item.id, item.request_id.as_deref())
+        {
+            return not_evaluated("a decision was delivered to the item already".into());
+        }
         let evaluating = match item.server.as_deref() {
             None => match claims.claim(&item.id, &self.claimant, now_ms) {
                 Ok(claim) => Evaluating {
@@ -1253,16 +1259,37 @@ impl ManagerItemEvaluator {
                 "the session no longer waits on this item".into(),
             ));
         }
-        // Delivering to another server's session is FM25 S3 (`POST
-        // /api/v1/sessions/{id}/manager-decision` on the owner). Until then
-        // nothing is delivered, and never here: this server does not hold the
-        // session.
+        // Another server's session is delivered by that server, its owner:
+        // only the decision crosses (`POST
+        // /api/v1/sessions/{id}/manager-decision` there), never a delivery
+        // here, where the session is not held ("Sessions on other servers",
+        // "Only the decision crosses the substrate").
         if let Some(server) = item.server.as_deref() {
-            return Ok(EvaluationOutcome::RemoteDeliveryUnavailable(
-                server.to_string(),
+            let ConsentDecision::Act(action) = &outcome.consent else {
+                return Ok(EvaluationOutcome::Deferred(
+                    "the boundary deferred it".into(),
+                ));
+            };
+            return Ok(self.deliver_on(server, item, action).await);
+        }
+        // Recorded beside the decisions other servers' schedulers deliver
+        // here, so that none of them answers the item again while it is
+        // still listed, and so that none is delivering to it now.
+        let operation_id = format!("local-{}", uuid::Uuid::new_v4().simple());
+        let decision = crate::inbox_claims::DecisionFor {
+            session_id: &item.session_id,
+            operation_id: &operation_id,
+            item_id: &item.id,
+            request_id: item.request_id.as_deref(),
+            claimant: &self.claimant,
+        };
+        let ledger = self.state.config.inbox_claims.decisions();
+        if ledger.begin(&decision) != crate::inbox_claims::DecisionBegun::Fresh {
+            return Ok(EvaluationOutcome::NotEvaluated(
+                "a decision was delivered to the item already".into(),
             ));
         }
-        deliver_manager_decision(
+        let delivered = deliver_manager_decision(
             self.state.session_store.clone(),
             self.state.task_controller.clone(),
             self.state.db.pool().clone(),
@@ -1272,8 +1299,21 @@ impl ManagerItemEvaluator {
             &decision_point,
             &outcome,
         )
-        .await
-        .map_err(|error| anyhow::anyhow!("delivery: {error}"))?;
+        .await;
+        if let Err(error) = delivered {
+            ledger.abandon(&decision);
+            return Err(anyhow::anyhow!("delivery: {error}"));
+        }
+        ledger.delivered(
+            &decision,
+            ah_rest_api_contract::ManagerDecisionDeliveryResponse {
+                session_id: item.session_id.clone(),
+                item_id: item.id.clone(),
+                operation_id: operation_id.clone(),
+                outcome: ManagerDecisionOutcome::Delivered,
+                reason: None,
+            },
+        );
         Ok(EvaluationOutcome::Delivered)
     }
 }
@@ -1339,6 +1379,70 @@ impl ManagerItemEvaluator {
 }
 
 impl ManagerItemEvaluator {
+    /// Send the Manager's decision `action` about `item` to its owning
+    /// server `server`, which checks the claim, the wait and the session's
+    /// own consent, and delivers (`specs/REST-Service/API.md` § Deliver a
+    /// Manager decision). The owner's verdict is the evaluation's outcome: a
+    /// delivery is [`EvaluationOutcome::Delivered`], a deferral for the
+    /// session's consent [`EvaluationOutcome::Deferred`]. A refusal (`409
+    /// claim_not_held` or `no_longer_waiting`) and a failure to reach the
+    /// owner are an evaluation that did not decide on this wait
+    /// ([`EvaluationOutcome::NotEvaluated`]): nothing was delivered, and the
+    /// item is retried no sooner than [`EVALUATION_RETRY`] later, if it still
+    /// waits.
+    ///
+    /// The delivery's operation id is the wait's own ([`remote_operation_id`]),
+    /// so a decision sent again for the same wait after an answer was lost is
+    /// delivered at most once. Nothing here depends on where the Manager
+    /// session ran: only the decision is sent.
+    async fn deliver_on(
+        &self,
+        server: &str,
+        item: &WaitingItem,
+        action: &ah_manager_agent::decision::ManagerAction,
+    ) -> EvaluationOutcome {
+        let upstream = match self.upstream(server) {
+            Ok(upstream) => upstream,
+            Err(error) => return EvaluationOutcome::NotEvaluated(error.to_string()),
+        };
+        let delivery = ManagerDecisionDelivery {
+            item_id: item.id.clone(),
+            request_id: item.request_id.clone(),
+            kind: crate::inbox::wire_kind(item.kind),
+            action: crate::handlers::manager_decision::wire_action(action),
+            claimant: self.claimant.clone(),
+            operation_id: Some(remote_operation_id(item)),
+        };
+        // A relaying hub waits up to its own answer timeout for the origin.
+        let answered = tokio::time::timeout(
+            crate::daemon_channel::DAEMON_ANSWER_TIMEOUT + crate::inbox::FLEET_INBOX_TIMEOUT,
+            upstream.deliver_manager_decision(server, &item.session_id, &delivery),
+        )
+        .await;
+        match answered {
+            Ok(Ok(ManagerDecisionAnswer::Answered(answer))) => match answer.outcome {
+                ManagerDecisionOutcome::Delivered => {
+                    tracing::info!(item = %item.id, %server, operation = %answer.operation_id, "evaluation scheduler: the owning server delivered the decision");
+                    EvaluationOutcome::Delivered
+                }
+                ManagerDecisionOutcome::Deferred => EvaluationOutcome::Deferred(format!(
+                    "{server} deferred it: {}",
+                    answer.reason.as_deref().unwrap_or("no reason given")
+                )),
+            },
+            Ok(Ok(ManagerDecisionAnswer::Refused(refused))) => EvaluationOutcome::NotEvaluated(
+                format!("{server} refused the decision: {}", refused.code),
+            ),
+            Ok(Err(error)) => EvaluationOutcome::NotEvaluated(format!(
+                "the decision could not be delivered to {server}: {}",
+                crate::error::ServerError::from(error)
+            )),
+            Err(_) => EvaluationOutcome::NotEvaluated(format!(
+                "{server} did not answer the decision in time"
+            )),
+        }
+    }
+
     /// [`Self::still_waiting`] for another server's item, read from its
     /// owner's inbox: it lists the same item id, of the same kind, parked on
     /// the same request. An owner that cannot be read is not delivered to.
@@ -1896,18 +2000,6 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
                         entry.replan(&schedule);
                         store_record(&state, &entry.item, entry.timer.record()).await;
                     }
-                    EvaluationOutcome::RemoteDeliveryUnavailable(server) => {
-                        tracing::warn!(
-                            item = %done.item_id,
-                            %server,
-                            "evaluation scheduler: decided an item of another server, but \
-                             delivery to another server is not built yet (FM25 S3); nothing \
-                             was delivered"
-                        );
-                        entry.timer.finished(done.fired_at, done.planned, false);
-                        entry.replan(&schedule);
-                        store_record(&state, &entry.item, entry.timer.record()).await;
-                    }
                     EvaluationOutcome::NotEvaluated(why) => {
                         tracing::warn!(item = %done.item_id, %why, "evaluation scheduler: not evaluated; retrying");
                         let retry_at = unix_ms(clock.now()).saturating_add(millis(EVALUATION_RETRY));
@@ -2072,6 +2164,23 @@ async fn timing_mode(state: &AppState, item: &WaitingItem) -> AutoAnswerTiming {
 
 fn unix_ms(at: chrono::DateTime<chrono::Utc>) -> u64 {
     u64::try_from(at.timestamp_millis()).unwrap_or_default()
+}
+
+/// The operation id a decision about `item` is delivered under on its
+/// owning server: one per wait (its item id, kind and request), the same
+/// for every evaluation of it, so the owner delivers a decision for one wait
+/// at most once whichever evaluation sent it.
+fn remote_operation_id(item: &WaitingItem) -> String {
+    let key = format!(
+        "manager-decision\0{}\0{}\0{}",
+        item.id,
+        item.kind.as_str(),
+        item.request_id.as_deref().unwrap_or_default()
+    );
+    format!(
+        "mgr-{}",
+        uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, key.as_bytes()).simple()
+    )
 }
 
 fn at_ms(ms: u64) -> chrono::DateTime<chrono::Utc> {

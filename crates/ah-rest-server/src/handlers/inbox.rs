@@ -103,7 +103,7 @@ async fn item_is_waiting(
 }
 
 /// The contract form of a claim.
-fn claim_body(claim: &crate::inbox_claims::InboxClaim) -> InboxClaim {
+pub(crate) fn claim_body(claim: &crate::inbox_claims::InboxClaim) -> InboxClaim {
     InboxClaim {
         claimant: claim.claimant.clone(),
         expires_at: i64::try_from(claim.expires_at_ms)

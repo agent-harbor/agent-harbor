@@ -1551,7 +1551,7 @@ fn summary(session: &Session) -> InboxSessionSummary {
     summary
 }
 
-fn wire_kind(kind: ah_inbox::InboxItemKind) -> InboxItemKind {
+pub(crate) fn wire_kind(kind: ah_inbox::InboxItemKind) -> InboxItemKind {
     match kind {
         ah_inbox::InboxItemKind::BlockedQuestion => InboxItemKind::BlockedQuestion,
         ah_inbox::InboxItemKind::EndedTurn => InboxItemKind::EndedTurn,

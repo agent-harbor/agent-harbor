@@ -3170,6 +3170,17 @@ was given, and so it does not schedule evaluations.
     Manager decided, and was taken by the other, loses it at its renewal or
     its check before delivery and delivers nothing; a decision it sends all
     the same is refused by the owner with `409` `{"code": "claim_not_held"}`.
+    ☐ Proposed, approval pending (FM25, 2026-11-25): once the owner
+    delivered a decision for the item (the same item id and `requestId`),
+    it refuses every further decision for it, whatever its operation id or
+    claimant, with `409` `{"code": "no_longer_waiting"}`, until the item
+    leaves the inbox, and its own scheduler does not decide the item again.
+    A native agent's question stays listed until its recorder reports the
+    session resumed, after the claim was released, so a second scheduler
+    can take the claim in that window; this refusal is what keeps its
+    decision from answering the question twice
+    ([REST-Service/API.md → Deliver a Manager decision](REST-Service/API.md#deliver-a-manager-decision),
+    "An item already answered").
     The session gets exactly one answer.
   - **What the owner supplies.** For another server's item, the scheduler
     takes the session's history (the agent messages it shows the Manager), the

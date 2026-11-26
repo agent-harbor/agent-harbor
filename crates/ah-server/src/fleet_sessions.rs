@@ -174,6 +174,42 @@ impl UpstreamBroker {
             .map_err(|error| upstream_error(server, error))
     }
 
+    /// Send `server` a Manager's decision about its session `session_id` (its
+    /// `POST /api/v1/sessions/{id}/manager-decision`) over the pooled
+    /// connection, with the catalog entry's credential: the owner checks the
+    /// claim, the wait and the session's consent, and delivers
+    /// (`specs/Manager-Agent.md` § The evaluation scheduler, "Sessions on
+    /// other servers").
+    pub async fn fleet_deliver_manager_decision(
+        &self,
+        server: &str,
+        session_id: &str,
+        delivery: &ah_rest_api_contract::ManagerDecisionDelivery,
+    ) -> Result<ah_rest_api_contract::ManagerDecisionAnswer, FleetUpstreamError> {
+        let client = self.fleet_client(server)?;
+        client
+            .deliver_manager_decision(session_id, delivery)
+            .await
+            .map_err(|error| upstream_error(server, error))
+    }
+
+    /// Send `server` a message for its session `session_id` (its
+    /// `POST /api/v1/sessions/{id}/prompt`) over the pooled connection: a
+    /// prompt the daemon was sent for a fleet session
+    /// (`specs/REST-Service/API.md` § Send Prompt to Existing Session).
+    pub async fn fleet_prompt_session(
+        &self,
+        server: &str,
+        session_id: &str,
+        request: &ah_rest_api_contract::SessionPromptRequest,
+    ) -> Result<ah_rest_api_contract::SessionPromptResponse, FleetUpstreamError> {
+        let client = self.fleet_client(server)?;
+        client
+            .prompt_session(session_id, request)
+            .await
+            .map_err(|error| upstream_error(server, error))
+    }
+
     /// Follow `server`'s PTY stream of `session_id` through an elevation of
     /// the session: its PTY frames, until the elevation ends (the session's
     /// streams ended, or the server does not know it). The elevation lease

@@ -3140,3 +3140,226 @@ async fn a_session_deleted_on_the_hub_is_not_replicated_again() {
     upstream.shutdown();
     pool.shutdown();
 }
+
+/// Running sessions that record every Manager decision a server relays to
+/// them, and answer it delivered.
+#[derive(Default)]
+struct DecidingSessions {
+    decisions: Mutex<Vec<(String, ah_rest_api_contract::ManagerDecisionDelivery)>>,
+}
+
+impl DecidingSessions {
+    fn decisions(&self) -> Vec<(String, ah_rest_api_contract::ManagerDecisionDelivery)> {
+        self.decisions.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl LocalSessions for DecidingSessions {
+    async fn describe(&self, session_id: &str) -> Option<DirectSessionRegistration> {
+        RunningSessions.describe(session_id).await
+    }
+    async fn diff(&self, session_id: &str) -> DaemonDiffAnswer {
+        RunningSessions.diff(session_id).await
+    }
+    async fn logs(
+        &self,
+        session_id: &str,
+        query: &ah_rest_api_contract::LogQuery,
+    ) -> DaemonDiffAnswer {
+        RunningSessions.logs(session_id, query).await
+    }
+    async fn files(
+        &self,
+        session_id: &str,
+        query: &ah_rest_api_contract::ListSessionFilesQuery,
+    ) -> DaemonDiffAnswer {
+        RunningSessions.files(session_id, query).await
+    }
+    async fn file_metadata(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: &ah_rest_api_contract::SessionFileQuery,
+    ) -> DaemonDiffAnswer {
+        RunningSessions.file_metadata(session_id, path, query).await
+    }
+    async fn file_content(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: &ah_rest_api_contract::SessionFileQuery,
+    ) -> DaemonDiffAnswer {
+        RunningSessions.file_content(session_id, path, query).await
+    }
+    async fn file_diff(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: &ah_rest_api_contract::SessionFileDiffQuery,
+    ) -> DaemonDiffAnswer {
+        RunningSessions.file_diff(session_id, path, query).await
+    }
+    async fn subscribe_pty(
+        &self,
+        session_id: &str,
+    ) -> Result<
+        (
+            Vec<TaskManagerMessage>,
+            tokio::sync::broadcast::Receiver<TaskManagerMessage>,
+        ),
+        String,
+    > {
+        RunningSessions.subscribe_pty(session_id).await
+    }
+    async fn inject_bytes(&self, _session_id: &str, _bytes: &[u8]) {}
+    async fn inject_resize(&self, _session_id: &str, _cols: u16, _rows: u16) {}
+    async fn manager_decision(
+        &self,
+        session_id: &str,
+        request: ah_rest_api_contract::ManagerDecisionDelivery,
+    ) -> DaemonDiffAnswer {
+        let answer = serde_json::json!({
+            "sessionId": session_id,
+            "itemId": request.item_id,
+            "operationId": request.operation_id,
+            "outcome": "delivered",
+        });
+        self.decisions.lock().unwrap().push((session_id.to_string(), request));
+        DaemonDiffAnswer {
+            status: 200,
+            body: answer,
+        }
+    }
+}
+
+/// `POST /api/v1/sessions/{session_id}/manager-decision` on `hub` with an
+/// answer to `item`, as a scheduler holding `claimant`'s claim sends it.
+async fn post_decision(hub: &str, session_id: &str, item: &str) -> (u16, serde_json::Value) {
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{hub}/api/v1/sessions/{session_id}/manager-decision"
+        ))
+        .json(&serde_json::json!({
+            "itemId": item,
+            "requestId": "toolu_01Relayed",
+            "kind": "blocked_question",
+            "action": {"action": "answer_blocking_question", "answer": "JWT (Recommended)"},
+            "claimant": "evaluation-scheduler:elsewhere",
+        }))
+        .send()
+        .await
+        .expect("POST manager-decision");
+    let status = response.status().as_u16();
+    (status, response.json().await.unwrap_or_default())
+}
+
+/// FM25 S3 (`specs/REST-Service/API.md` § Deliver a Manager decision, "A
+/// direct session"; daemon-channel kind `managerDecision`): a Manager
+/// decision a real hub is sent for a direct session goes down the origin's
+/// reverse stream, and the origin answers it, for a session it sends that
+/// hub: the decision reaches its local sessions as sent (the claimant
+/// relayed, an operation id the hub drew), and the origin's answer is
+/// relayed unchanged. A decision for a session the hub lists under this
+/// origin but the origin never sent there is answered `404
+/// session_not_found` and reaches nothing: a server may write only to what
+/// it was given.
+#[tokio::test(flavor = "current_thread")]
+async fn a_manager_decision_down_the_reverse_stream_is_delivered_only_for_a_session_sent_there() {
+    let log = TestLog::new("fm25-manager-decision-relay");
+    let daemon_dir = tempfile::tempdir().unwrap();
+    let hub_dir = tempfile::tempdir().unwrap();
+    let hub = RealHub::start(hub_dir.path()).await;
+    let sent = "s-fm25-sent-there";
+    let not_sent = "s-fm25-never-sent";
+    write_events(daemon_dir.path(), sent, 2);
+    let pool = pool_for(Some(&hub.url));
+    let sessions = Arc::new(DecidingSessions::default());
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        daemon_dir.path().to_path_buf(),
+        "device-a".to_string(),
+        sessions.clone(),
+        fast_config(),
+    );
+    assert!(wait_until(Duration::from_secs(10), || !pool.status().is_empty()).await);
+    upstream.session_started(sent);
+    let mut registered = false;
+    for _ in 0..200 {
+        let status = reqwest::get(format!("{}/api/v1/sessions/{sent}", hub.url))
+            .await
+            .map(|response| response.status())
+            .ok();
+        if status == Some(reqwest::StatusCode::OK)
+            && outbox_path(daemon_dir.path(), sent, "hub").is_file()
+        {
+            registered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        registered,
+        "premise: the hub holds the direct session\n{}",
+        log.contents()
+    );
+    // The hub lists a second session under this origin, which this daemon
+    // never sent it.
+    let listed = reqwest::Client::new()
+        .put(format!("{}/api/v1/sessions/{not_sent}/direct", hub.url))
+        .header(
+            ah_rest_api_contract::DIRECT_SESSION_ORIGIN_HEADER,
+            "device-a",
+        )
+        .json(&DirectSessionRegistration {
+            agent: Some("codex".to_string()),
+            ..DirectSessionRegistration::bare(SessionStatus::Running)
+        })
+        .send()
+        .await
+        .expect("PUT direct");
+    assert!(listed.status().is_success(), "premise: {}", listed.status());
+
+    let item = format!("{sent}@1700000000000");
+    let mut relayed = None;
+    for _ in 0..100 {
+        let (status, body) = post_decision(&hub.url, sent, &item).await;
+        // Until the reverse stream is open the hub answers 503
+        // origin_unreachable and sends nothing.
+        if status != 503 {
+            relayed = Some((status, body));
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (status, body) = relayed.expect("the hub reaches the origin");
+    assert_eq!(
+        status,
+        200,
+        "the origin's answer is relayed: {body}\n{}",
+        log.contents()
+    );
+    assert_eq!(body["outcome"], "delivered", "{body}");
+    let decisions = sessions.decisions();
+    assert_eq!(decisions.len(), 1, "{decisions:?}\n{}", log.contents());
+    let (session_id, decision) = &decisions[0];
+    assert_eq!(session_id, sent);
+    assert_eq!(decision.item_id, item);
+    assert_eq!(decision.claimant, "evaluation-scheduler:elsewhere");
+    assert_eq!(decision.request_id.as_deref(), Some("toolu_01Relayed"));
+    assert_eq!(decision.action.answer.as_deref(), Some("JWT (Recommended)"));
+    let operation_id = decision.operation_id.clone().expect("the hub names the delivery");
+    assert_eq!(body["operationId"], operation_id.as_str(), "{body}");
+
+    let (status, body) =
+        post_decision(&hub.url, not_sent, &format!("{not_sent}@1700000000000")).await;
+    assert_eq!(status, 404, "{body}\n{}", log.contents());
+    assert_eq!(body["code"], "session_not_found", "{body}");
+    assert_eq!(
+        sessions.decisions().len(),
+        1,
+        "nothing reaches a session this machine did not send that hub"
+    );
+    upstream.shutdown();
+    pool.shutdown();
+}

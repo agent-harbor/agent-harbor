@@ -2019,7 +2019,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       its owner; the claim is taken on the owning server; the claimant is a
       per-server key (a struct, extendable to a tenant), and
       =InboxClaims::hold_session= with the session as claimant keeps working.
-    - [ ] S3 Delivery through the substrate: =POST
+    - [X] S3 Delivery through the substrate: =POST
       /api/v1/sessions/{id}/manager-decision= on the owner checks the claim,
       re-checks the wait and the session's own consent, and delivers; for a
       direct session the hub relays it down the daemon channel to its origin;
@@ -2034,7 +2034,10 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       schedulers (a daemon's and the hub's) race for one item, one claim
       succeeds, the loser's decision is refused =409 claim_not_held=, and the
       session gets one answer
-      (=e2e_two_schedulers_race_for_one_item_and_the_session_gets_one_answer=).
+      (=e2e_two_schedulers_race_for_one_item_and_the_session_gets_one_answer=);
+      an item the owner delivered a decision for is not answered again
+      while it stays listed (=409 no_longer_waiting=,
+      =e2e_a_second_scheduler_cannot_answer_an_item_already_delivered=).
     - [ ] S4 The process e2e, a real hub and two daemons: B runs a
       deterministic agent that asks a question in its TUI with consent; the
       Manager's scheduler on A answers; B's PTY receives the answer. A session
@@ -2053,24 +2056,47 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - test_name: e2e_a_daemons_manager_answers_a_native_question_of_a_fleet_session
       file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
       description: S3. A's scheduler answers B's native-TUI question; B's task controller receives the ManagerQuestionAnswer frame and the item leaves B's inbox.
-      status: pending
+      status: passing
       allowed_mocks: ScriptedManagerLlm; TestTaskController for B's recorder
       negative_control: the owner refuses a decision whose claim it does not hold, and defers one its session did not consent to.
     - test_name: e2e_two_schedulers_race_for_one_item_and_the_session_gets_one_answer
       file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
       description: S3. Two schedulers (a daemon's and the hub's) evaluate one waiting item of the hub; only one claim on it succeeds; the session's task controller receives exactly one ManagerQuestionAnswer.
-      status: pending
+      status: passing
       allowed_mocks: ScriptedManagerLlm for both Managers; TestTaskController for the owner's recorder; in-process RestHarness servers
       negative_control: the loser's decision is refused with 409 claim_not_held
+    - test_name: e2e_a_second_scheduler_cannot_answer_an_item_already_delivered
+      file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
+      description: S3. After the owner delivered a daemon scheduler's answer to a native-TUI question, and before the recorder reports the session resumed (the item still listed, its claim released), a second scheduler claims the item; its decision, under the wait's operation id, its own or none, is refused 409 no_longer_waiting, and the session's task controller receives exactly one ManagerQuestionAnswer.
+      status: passing
+      allowed_mocks: ScriptedManagerLlm for the daemon's Manager; TestTaskController for the owner's recorder; in-process RestHarness servers
+      negative_control: the red run on the S3 tree delivered the second decision (200 delivered)
     - test_name: a_prompt_to_a_fleet_session_reaches_its_server
       file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
       description: S3. POST /sessions/{id}/prompt on a daemon for a session on another server reaches that server.
-      status: pending
+      status: passing
       allowed_mocks: in-process RestHarness servers
     - test_name: a_manager_decision_down_the_reverse_stream_is_delivered_only_for_a_session_sent_there
       file: crates/ah-server/tests/direct_upstream_m20.rs
       description: S3. The origin delivers a relayed Manager decision for a session it registered with the hub, and refuses one for a session it did not.
-      status: pending
+      status: passing
+    - test_name: the_manager_decision_route_refuses_an_agent_session_token
+      file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
+      description: S3. An agent session's capability token is refused 403 on POST /api/v1/sessions/{id}/manager-decision, though the claim is held; the same decision from a REST caller is delivered. The UI and SDK credentials are refused by the same check (handlers::manager_decision unit test agent_and_ui_credentials_are_refused_and_rest_credentials_are_not).
+      status: passing
+      allowed_mocks: TestTaskController for the owner's recorder; in-process RestHarness server
+    - test_name: the_manager_decision_route_refuses_ui_and_sdk_credentials
+      file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
+      description: S3. An AhUiToken, the WebUI's session cookie and a valid SDK token are each refused 403 on POST /api/v1/sessions/{id}/manager-decision, though the claim is held, and nothing is delivered; the same decision from a REST caller is delivered.
+      status: passing
+      allowed_mocks: TestTaskController for the owner's recorder; in-process RestHarness server
+      negative_control: with the handler's caller check skipped (review mutation), the UI token's decision was delivered (200 delivered); the data-access layer refuses only the session token on this route
+    - test_name: e2e_a_decision_refused_claim_not_held_is_retried_not_counted_delivered
+      file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
+      description: S3. The daemon's claim on the hub is taken by another claimant between its check before delivery and the delivery (the test's fleet connection does that once); the hub refuses 409 claim_not_held and delivers nothing; the daemon's scheduler does not count it delivered and evaluates the item again no sooner than EVALUATION_RETRY, and that decision is delivered once.
+      status: passing
+      allowed_mocks: ScriptedManagerLlm; TestTaskController for the hub's recorder; in-process RestHarness servers; the test's FleetUpstream stand-in injects the claim takeover
+      negative_control: with the scheduler mapping claim_not_held to Delivered (review mutation), the Manager was never asked again
     - test_name: a_manager_on_one_daemon_answers_a_native_question_on_another_through_the_hub
       file: crates/ah-cli/tests/fleet_manager_substrate_fm25.rs
       description: S4. Real ah server hub, daemons A and B; B's consenting direct session asks a question in its TUI; A's Manager answers; B's agent receives the answer keystrokes.
@@ -2121,10 +2147,117 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       The id is a fresh UUID per server process, not the host device id,
       which a hub and a daemon on one host under one user share. The spec
       said "device id"; S1b amends it to "server instance id".
-    - Delivery to a remote owner is S3: a decided remote item ends as
-      =EvaluationOutcome::RemoteDeliveryUnavailable= (nothing delivered,
-      the point used up as for a deferral, so the Manager is not re-asked
-      every minute), never delivered locally.
+    - Delivery to a remote owner was S3: in S2 a decided remote item ended
+      as =EvaluationOutcome::RemoteDeliveryUnavailable= (nothing delivered,
+      the point used up as for a deferral), never delivered locally. S3
+      replaced it with the delivery below.
+    - S3 (2026-11-25, mgr-substrate): =POST
+      /api/v1/sessions/{id}/manager-decision= (=handlers::manager_decision=;
+      contract =ah_rest_api_contract::manager_decision=:
+      =ManagerDecisionDelivery=, =ManagerDecisionAction= (the Manager's
+      =ManagerAction= wire form, mirrored because the contract crate cannot
+      depend on =ah-manager-agent=), =ManagerDecisionDeliveryResponse=,
+      =ManagerDecisionRefusal=). The route refuses an agent credential and a
+      UI credential (=data_auth::presents_ui_credential=) with =403=, checks
+      the body (=400=) and the session (=404=), and relays a direct
+      session's decision down its origin's reverse stream
+      (=DaemonChannelRequest::ManagerDecision=,
+      =DaemonChannels::request_manager_decision=), relaying the origin's
+      status and body, or =503 origin_unreachable= / =origin_no_answer=
+      with the operation id. Otherwise (and on the origin,
+      =manager_decision_here=, which never relays) the owner checks, in
+      order: an operation id already delivered answers as it did and
+      delivers nothing (=inbox_claims::DeliveredDecisions=, in memory like
+      the claims: a restart ends the claims, so a retry after one is refused
+      =claim_not_held=), while one in delivery, or reused for another item,
+      is a plain =409=; an item already answered (below) is =409
+      no_longer_waiting=; the claim is held by =claimant= (=409
+      claim_not_held=, the live claim named); the caller's inbox lists the
+      item with the same id, session, kind and =requestId= and a status that
+      does not end the wait (=409 no_longer_waiting=); the session's own
+      stored =manager= block, through =consent_boundary_from_categories=,
+      =for_gate= and =deadline_step=, permits the action (=200 deferred
+      not_consented=; a non-answer for a session held on its question is
+      =deferred held_on_question=). Then it rebuilds the =DecisionPoint=
+      from its own item and calls =session_delivery::deliver_manager_decision=.
+      It never runs the Manager.
+    - An item already answered (follow-up, 2026-11-25): a native-TUI
+      question's wait ends only when the recorder reports the session
+      resumed, so after a delivery the item stays listed with its claim
+      released, and a second scheduler could claim it and have a second
+      decision delivered. =DeliveredDecisions= (kept inside =InboxClaims=,
+      =InboxClaims::decisions=) records each item it delivered to by item
+      id and =requestId=: =begin= answers =Answered= for any further
+      decision, whatever its operation id or claimant (a retry under the
+      same operation id answers as it did only for the claimant that sent
+      it; the wait's own operation id is the same for every scheduler), and
+      =ItemInFlight= while another delivery to the item runs. The owner's
+      own scheduler records its local deliveries there too and does not
+      evaluate an answered item. The record goes when the item leaves the
+      inbox (=InboxClaims::end=, or a decision that finds it unlisted), the
+      newest 4096 kept. Red: =e2e_a_second_scheduler_cannot_answer_an_item_already_delivered=
+      got =200 delivered= for the second scheduler's decision. Review fix
+      (2026-11-25): a decision refused =no_longer_waiting= clears the record
+      only when no item of that id is listed any more; one naming another
+      request of a listed item had cleared it, and a following decision for
+      the parked request was delivered a second time (the same test, its
+      "another request" step).
+    - Stack (follow-up, 2026-11-25): S3 pushed 14 =ah-rest-server= tests
+      that passed on HEAD on the 2 MiB debug test thread over it (e.g.
+      =badge_forge_webhook test_forge_webhook_confirms_ah_attributed_pr_and_drops_external_prs=
+      needed between 2093056 and 2099200 bytes, by a =RUST_MIN_STACK=
+      bisection). Under gdb the overflow is in =Server::build_app='s
+      =Router::layer= (the class of issue 2026-11-21): each unoptimized
+      =Layer::layer= frame (about 59 KiB, a dozen deep) holds the middleware
+      stack by value, which holds =AppState= and its =ServerConfig= several
+      times over, so a field added to =ServerConfig= grows the stack by its
+      size times every copy, and =build_app='s own 417 KiB frame of route
+      builder temporaries sits under it. S3 had added
+      =ServerConfig::manager_decisions=: it now lives behind =InboxClaims='s
+      one =Arc= (=InboxClaims::decisions=), so =ServerConfig= is HEAD's size
+      again (each layer frame shrank 80 bytes); that alone left
+      =chat_matrix_thread_fetch= about 1 KiB over. The routes are now
+      assembled out of line (=Server::build_routes=, =#[inline(never)]=),
+      so their frame is gone before the router is layered: the two tests
+      now need 1824 and 1832 KiB, and all 14 pass on the default stack.
+    - On the origin, =direct_upstream.rs= answers =managerDecision= only for a
+      session it sends that server (=sent_to=, as =prompt=; =404
+      session_not_found= otherwise) through =LocalSessions::manager_decision=.
+    - =FleetUpstream= gained =deliver_manager_decision= and =prompt_session=,
+      implemented by =UpstreamBroker= over the pooled =fleet_client= and the
+      rest client's new =deliver_manager_decision= (=200= and =409= are
+      answers, =ManagerDecisionAnswer=) and existing =prompt_session=.
+    - The scheduler sends a decided remote item's action to the owner
+      (=ManagerItemEvaluator::deliver_on=, replacing
+      =RemoteDeliveryUnavailable=): =delivered= is =Delivered=, =deferred= is
+      =Deferred=, a =409= or an unreachable owner is =NotEvaluated= (retried
+      no sooner than =EVALUATION_RETRY=). Its operation id is the wait's own
+      (a UUIDv5 of the item id, kind and request id), so a decision sent
+      again for one wait after a lost answer is delivered at most once. Only
+      the decision is sent; nothing assumes where the Manager session ran.
+    - A daemon's =POST /sessions/{id}/prompt= for a session it does not hold
+      but its fleet index lists goes to that server's prompt route
+      (=FleetUpstream::prompt_session=), after the body is checked; the
+      server's answer, or refusal, is relayed.
+    - Until S5 relays claims (=claimItem=/=releaseClaim=), a scheduler's
+      claim on a direct session's item is taken on the hub, while the origin
+      checks its own claims: such a relayed decision is refused
+      =claim_not_held= by the origin. The scheduler takes that as an evaluation
+      that did not decide and retries the item every =EVALUATION_RETRY=,
+      asking its Manager again each time; with no consent block on the
+      hub's copy (before FM24) the Manager's decision is deferred and does
+      not get that far, but once FM24 carries the block the claim relay is
+      what stops the per-minute re-evaluation, and S4's process e2e needs
+      it too. S3's tests cover the hub's own
+      sessions and the relay with the claim held at the origin.
+    - Tests: =fleet_manager_substrate_rest.rs= (the native question answered
+      across servers, the owner's claim, wait and consent refusals, the
+      at-most-once retry, the agent token refused, the fleet prompt, the
+      two-scheduler race), =direct_upstream_m20.rs= (the relay only for a
+      session sent there), the daemon-channel and contract round trips and
+      =handlers::manager_decision= unit tests. Red run: behavioural (the
+      route answered =404=, the scheduler delivered nothing, the daemon's
+      prompt answered =404=, the origin did not answer).
     - Item identity: a direct session's item id on the hub is the origin's
       (=wait_state_ingest.rs::a_direct_sessions_item_id_on_the_hub_is_its_origins=);
       the fold takes the event's own timestamp, so nothing needed fixing.

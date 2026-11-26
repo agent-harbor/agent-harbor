@@ -31,7 +31,9 @@ use std::sync::{Arc, RwLock};
 use ah_domain_types::SessionPriority;
 use ah_rest_api_contract::{
     CreateTaskRequest, CreateTaskResponse, ExecutorInventory, ExecutorSummaryResponse, FleetServer,
-    InboxClaimOutcome, InboxResponse, ProblemDetails, Session, SessionEvent, SessionStatus,
+    InboxClaimOutcome, InboxResponse, ManagerDecisionAnswer, ManagerDecisionDelivery,
+    ProblemDetails, Session, SessionEvent, SessionPromptRequest, SessionPromptResponse,
+    SessionStatus,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -272,6 +274,38 @@ pub trait FleetUpstream: Send + Sync {
         claimant: &str,
     ) -> Result<(), FleetUpstreamError> {
         let _ = (item_id, claimant);
+        Err(FleetUpstreamError::UnknownServer(server.to_string()))
+    }
+
+    /// Send `server` a Manager's decision about its session `session_id`
+    /// (its `POST /api/v1/sessions/{id}/manager-decision`): only the decision
+    /// crosses servers, and the owner checks the claim, the wait and the
+    /// session's own consent before it delivers (`specs/Manager-Agent.md`
+    /// § The evaluation scheduler, "Sessions on other servers", "Only the
+    /// decision crosses the substrate"). The owner's verdict and its `409`
+    /// refusals are answers ([`ManagerDecisionAnswer`]), not errors.
+    async fn deliver_manager_decision(
+        &self,
+        server: &str,
+        session_id: &str,
+        delivery: &ManagerDecisionDelivery,
+    ) -> Result<ManagerDecisionAnswer, FleetUpstreamError> {
+        let _ = (session_id, delivery);
+        Err(FleetUpstreamError::UnknownServer(server.to_string()))
+    }
+
+    /// Send `server` a message for its session `session_id` (its
+    /// `POST /api/v1/sessions/{id}/prompt`), as the daemon's own prompt route
+    /// does for a fleet session (`specs/REST-Service/API.md` § Send Prompt to
+    /// Existing Session, "a fleet session on a daemon"). A refusal is the
+    /// server's, relayed.
+    async fn prompt_session(
+        &self,
+        server: &str,
+        session_id: &str,
+        request: &SessionPromptRequest,
+    ) -> Result<SessionPromptResponse, FleetUpstreamError> {
+        let _ = (session_id, request);
         Err(FleetUpstreamError::UnknownServer(server.to_string()))
     }
 

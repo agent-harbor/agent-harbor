@@ -4,13 +4,15 @@
 //! The evaluation scheduler of one server evaluates the waiting items of the
 //! servers it is connected to (`specs/Manager-Agent.md` § The evaluation
 //! scheduler, "Sessions on other servers"; `specs/Inbox-Prioritization.md`
-//! § A fleet's inbox through the local daemon; milestone FM25 S2).
+//! § A fleet's inbox through the local daemon; milestone FM25 S2 and S3).
 //!
 //! Two real REST servers, each over its own real (in-memory SQLite)
 //! database: a hub (B) holding a waiting session, and a daemon (A) whose
 //! evaluation scheduler runs and whose fleet is the hub. The daemon reads the
 //! hub over real HTTP with the real REST client: its merged inbox, the
-//! session's history, and the claim routes.
+//! session's history, and the claim routes; it sends its decisions to the
+//! hub's `POST /api/v1/sessions/{id}/manager-decision`, and a prompt for a
+//! hub session to the hub's prompt route (FM25 S3).
 //!
 //! What stands in, and why:
 //!
@@ -42,14 +44,15 @@ use std::time::Duration;
 use ah_manager_agent::decision::{ManagerSituation, ScriptedManagerLlm};
 use ah_rest_api_contract::{
     CreateTaskRequest, CreateTaskResponse, DIRECT_SESSION_ORIGIN_HEADER, DirectSessionRegistration,
-    ExecutorInventory, FleetServer, InboxClaimOutcome, InboxResponse, ManagerRequest, Session,
-    SessionAgentQuestionKind, SessionEvent, SessionStatus,
+    ExecutorInventory, FleetServer, InboxClaimOutcome, InboxResponse, ManagerDecisionAnswer,
+    ManagerDecisionDelivery, ManagerRequest, Session, SessionAgentQuestionKind, SessionDeliverer,
+    SessionEvent, SessionPromptRequest, SessionPromptResponse, SessionStatus,
 };
 use ah_rest_server::ServerConfig;
 use ah_rest_server::cache_warmth::{ManualWarmthClock, WarmthClock as _};
 use ah_rest_server::config::AcpConfig;
 use ah_rest_server::evaluation_scheduler::ManagerEvaluationSetup;
-use ah_rest_server::fleet_upstream::{FleetUpstream, FleetUpstreamError};
+use ah_rest_server::fleet_upstream::{FleetSession, FleetUpstream, FleetUpstreamError};
 use ah_rest_server::inbox_claims::InboxClaims;
 use ah_rest_server::models::SessionStore as _;
 use ah_rest_server::test_harness::test_controller::{InjectedFrame, TestTaskController};
@@ -125,6 +128,15 @@ struct OneServer {
     inbox_down: Arc<std::sync::atomic::AtomicBool>,
     /// How many claim releases the daemon sent the hub.
     releases: Arc<std::sync::atomic::AtomicUsize>,
+    /// The hub's sessions the daemon's lifecycle index lists, which is how
+    /// the daemon finds the server of a fleet session it is asked about.
+    listed: Arc<std::sync::Mutex<Vec<FleetSession>>>,
+    /// When set, the next decision the daemon sends finds its claim on the
+    /// hub lapsed and taken by this claimant: the connection releases the
+    /// daemon's claim and claims the item as this one first, once. It is
+    /// the race of a claim lapsing between the scheduler's check before
+    /// delivery and the delivery itself.
+    taken_before_delivery: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl OneServer {
@@ -220,6 +232,64 @@ impl FleetUpstream for OneServer {
         self.releases.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         released
     }
+
+    fn sessions(&self) -> Vec<FleetSession> {
+        self.listed.lock().expect("listed").clone()
+    }
+
+    async fn deliver_manager_decision(
+        &self,
+        server: &str,
+        session_id: &str,
+        delivery: &ManagerDecisionDelivery,
+    ) -> Result<ManagerDecisionAnswer, FleetUpstreamError> {
+        let client = self.client(server)?;
+        let taker = self.taken_before_delivery.lock().expect("taker").take();
+        if let Some(taker) = taker {
+            client
+                .release_inbox_item_claim(&delivery.item_id, &delivery.claimant)
+                .await
+                .map_err(|error| unavailable(server, error))?;
+            client
+                .claim_inbox_item(&delivery.item_id, &taker)
+                .await
+                .map_err(|error| unavailable(server, error))?;
+        }
+        client
+            .deliver_manager_decision(session_id, delivery)
+            .await
+            .map_err(|error| refused_or_unavailable(server, error))
+    }
+
+    async fn prompt_session(
+        &self,
+        server: &str,
+        session_id: &str,
+        request: &SessionPromptRequest,
+    ) -> Result<SessionPromptResponse, FleetUpstreamError> {
+        self.client(server)?
+            .prompt_session(session_id, request)
+            .await
+            .map_err(|error| refused_or_unavailable(server, error))
+    }
+}
+
+/// A server's refusal as the connection pool reports it (its status and
+/// problem document), any other failure as an unreachable server.
+fn refused_or_unavailable(
+    server: &str,
+    error: ah_rest_client::RestClientError,
+) -> FleetUpstreamError {
+    match error {
+        ah_rest_client::RestClientError::ServerError { status, details } => {
+            FleetUpstreamError::Refused {
+                server: server.to_string(),
+                status: status.as_u16(),
+                problem: details,
+            }
+        }
+        other => unavailable(server, other),
+    }
 }
 
 /// A Manager LLM that answers as its script says, but only once the test
@@ -276,6 +346,10 @@ struct Fleet {
     hub_inbox_down: Arc<std::sync::atomic::AtomicBool>,
     /// See [`OneServer::releases`].
     hub_releases: Arc<std::sync::atomic::AtomicUsize>,
+    /// See [`OneServer::listed`].
+    hub_listed: Arc<std::sync::Mutex<Vec<FleetSession>>>,
+    /// See [`OneServer::taken_before_delivery`].
+    hub_taken_before_delivery: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 /// The hub, holding what `prepare` puts on it before the daemon starts, so
@@ -313,11 +387,15 @@ async fn daemon(
     daemon_config.manager_evaluation.install(setup);
     let hub_inbox_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let hub_releases = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hub_listed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hub_taken_before_delivery = Arc::new(std::sync::Mutex::new(None));
     daemon_config.fleet_upstream.install(Arc::new(OneServer {
         name: HUB.to_string(),
         url: hub.rest_url.clone(),
         inbox_down: hub_inbox_down.clone(),
         releases: hub_releases.clone(),
+        listed: hub_listed.clone(),
+        taken_before_delivery: hub_taken_before_delivery.clone(),
     }));
     let daemon_controller = Arc::new(TestTaskController::new());
     let daemon = RestHarness::start_with_config(daemon_controller.clone(), daemon_config).await;
@@ -352,6 +430,8 @@ async fn daemon(
         now,
         hub_inbox_down,
         hub_releases,
+        hub_listed,
+        hub_taken_before_delivery,
     }
 }
 
@@ -373,11 +453,27 @@ fn answering() -> ScriptedManagerLlm {
 /// parked at `at` on [`HUB_QUESTION`] under a tool-use id. Returns the
 /// session and its item's id.
 async fn consenting_question(harness: &RestHarness, at: DateTime<Utc>) -> (String, String) {
+    question(
+        harness,
+        at,
+        Some(ManagerRequest {
+            auto_answer: vec![ah_domain_types::AutoAnswerCategory::Questions],
+            ..ManagerRequest::default()
+        }),
+    )
+    .await
+}
+
+/// [`consenting_question`] for a session whose `manager` block is
+/// `manager`: none is a session launched without `--auto-answer`, which
+/// consents to nothing.
+async fn question(
+    harness: &RestHarness,
+    at: DateTime<Utc>,
+    manager: Option<ManagerRequest>,
+) -> (String, String) {
     let mut request = RestHarness::sample_task_request();
-    request.manager = Some(ManagerRequest {
-        auto_answer: vec![ah_domain_types::AutoAnswerCategory::Questions],
-        ..ManagerRequest::default()
-    });
+    request.manager = manager;
     let session_id = running(harness, &request).await;
     let at_ms = millis(at);
     let tool_use = "toolu_01HubQuestion";
@@ -489,10 +585,9 @@ impl Fleet {
 /// Manager decides; it shows the Manager the hub's history of the session
 /// and decides under the consent the hub's `manager` block grants
 /// (`answer_blocking=true`, which a session without a block does not get).
-/// When the evaluation ends it releases its claim on the hub. Delivery to
-/// another server is not built yet (FM25 S3), so nothing reaches either
-/// server's sessions: the daemon does not deliver a remote decision
-/// locally, and does not pretend it delivered.
+/// When the evaluation ends it releases its claim on the hub. The decision
+/// reaches the hub's session through the hub (FM25 S3), never the daemon's
+/// own sessions: the daemon does not deliver a remote decision locally.
 ///
 /// @tag inbox-prioritization
 /// @spec specs/Manager-Agent.md#the-evaluation-scheduler
@@ -562,20 +657,24 @@ async fn e2e_a_daemons_scheduler_claims_a_hub_item_on_the_hub() {
         log.path.display()
     );
 
-    // S2 does not deliver to another server: nothing reaches the hub's
-    // session, and the daemon delivers nothing of it locally.
+    // The decision goes to the hub, which delivers it (S3); the daemon
+    // delivers nothing of it locally.
     tokio::time::sleep(QUIET).await;
-    assert!(
-        Fleet::frames(&fleet.hub_controller, &hub_session).await.is_empty(),
-        "no delivery to the hub's session before S3"
+    assert_eq!(
+        Fleet::frames(&fleet.hub_controller, &hub_session).await,
+        [InjectedFrame::ManagerQuestionAnswer(
+            b"JWT (Recommended)".to_vec()
+        )],
+        "the hub delivers the daemon's decision to its session; log: {}",
+        log.path.display()
     );
     assert!(
         Fleet::frames(&fleet.daemon_controller, &hub_session).await.is_empty(),
         "the daemon never delivers a remote item locally"
     );
 
-    // The decision was made, so the point is used up, as for a deferral: an
-    // evaluation that did not decide would be retried a minute later.
+    // The decision was delivered, so the point is used up: an evaluation
+    // that did not decide would be retried a minute later.
     fleet.at(ChronoDuration::minutes(56));
     let again = tokio::time::timeout(QUIET * 2, fleet.llm.asked.acquire()).await;
     assert!(
@@ -886,4 +985,789 @@ async fn e2e_a_degraded_servers_item_waits_until_it_is_read_again() {
     fleet.llm.gate.add_permits(1);
     let released = fleet.hub_claim_once(&item, Option::is_none).await;
     assert_eq!(released, None);
+}
+
+/// The tool-use id [`question`] parks its session under.
+const PARKED_ON: &str = "toolu_01HubQuestion";
+
+/// A decision answering `item` (parked on [`PARKED_ON`]) for `claimant`.
+fn answer_decision(item: &str, claimant: &str, operation_id: Option<&str>) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "itemId": item,
+        "requestId": PARKED_ON,
+        "kind": "blocked_question",
+        "action": {"action": "answer_blocking_question", "answer": "JWT (Recommended)"},
+        "claimant": claimant,
+    });
+    if let Some(operation_id) = operation_id {
+        body["operationId"] = serde_json::Value::String(operation_id.to_string());
+    }
+    body
+}
+
+/// `POST /api/v1/sessions/{session}/manager-decision` on `harness` with
+/// `body`, with `authorization` when given.
+async fn send_decision(
+    harness: &RestHarness,
+    session: &str,
+    body: &serde_json::Value,
+    authorization: Option<&str>,
+) -> (u16, serde_json::Value) {
+    let mut request = reqwest::Client::new()
+        .post(format!(
+            "{}/api/v1/sessions/{session}/manager-decision",
+            harness.rest_url
+        ))
+        .json(body);
+    if let Some(authorization) = authorization {
+        request = request.header("authorization", authorization);
+    }
+    let response = request.send().await.expect("POST manager-decision");
+    let status = response.status().as_u16();
+    (
+        status,
+        response.json().await.unwrap_or(serde_json::Value::Null),
+    )
+}
+
+/// `POST /api/v1/inbox/items/{item}/claim` on `harness` as `claimant`.
+async fn claim_on(harness: &RestHarness, item: &str, claimant: &str) -> u16 {
+    reqwest::Client::new()
+        .post(format!(
+            "{}/api/v1/inbox/items/{item}/claim",
+            harness.rest_url
+        ))
+        .json(&serde_json::json!({ "claimant": claimant }))
+        .send()
+        .await
+        .expect("POST claim")
+        .status()
+        .as_u16()
+}
+
+/// The ids `harness`'s inbox lists.
+async fn inbox_ids(harness: &RestHarness) -> Vec<String> {
+    let inbox: serde_json::Value = reqwest::Client::new()
+        .get(format!("{}/api/v1/inbox", harness.rest_url))
+        .send()
+        .await
+        .expect("GET inbox")
+        .json()
+        .await
+        .expect("inbox JSON");
+    inbox["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter_map(|item| item["id"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// What `controller` received for `session_id` once something did, or
+/// after [`DUE`].
+async fn frames_once(controller: &TestTaskController, session_id: &str) -> Vec<InjectedFrame> {
+    let until = tokio::time::Instant::now() + DUE;
+    loop {
+        let frames = controller.injected_frames(session_id).await;
+        if !frames.is_empty() || tokio::time::Instant::now() >= until {
+            return frames;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The Manager's answer as the recorder's question pipe receives it.
+fn the_answer() -> Vec<InjectedFrame> {
+    vec![InjectedFrame::ManagerQuestionAnswer(
+        b"JWT (Recommended)".to_vec(),
+    )]
+}
+
+/// FM25 S3. A scheduler on the daemon (A) answers the native-TUI question of
+/// a session on the hub (B): it claims the item on the hub, decides with the
+/// hub's history and consent, and sends only its decision to the hub's
+/// `POST /api/v1/sessions/{id}/manager-decision`. The hub, the session's
+/// owner, delivers it through the session's recorder: B's task controller
+/// receives the `ManagerQuestionAnswer` frame, the daemon's nothing. When
+/// the recorder reports the session resumed by the Manager, the item leaves
+/// the hub's inbox and the daemon's scheduler, and the Manager is not asked
+/// about it again.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+/// @spec specs/REST-Service/API.md#deliver-a-manager-decision
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_a_daemons_manager_answers_a_native_question_of_a_fleet_session() {
+    let mut log = TestLog::new("answers-fleet-question");
+    let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).expect("now");
+    let clock = Arc::new(ManualWarmthClock::new(now));
+    let hub_claims = InboxClaims::default();
+    let (hub, hub_controller) = hub(&clock, hub_claims.clone()).await;
+    let (hub_session, item) = consenting_question(&hub, now).await;
+    let fleet = daemon(hub, hub_controller, hub_claims, clock, now, answering()).await;
+
+    fleet.llm.gate.add_permits(1);
+    fleet.at(ChronoDuration::minutes(54));
+    fleet.asked().await;
+    let frames = frames_once(&fleet.hub_controller, &hub_session).await;
+    log.record(format!("frames on the hub: {frames:?}"));
+    assert_eq!(
+        frames,
+        the_answer(),
+        "the hub's session receives the daemon's Manager's answer through its recorder; log: {}",
+        log.path.display()
+    );
+    assert!(
+        Fleet::frames(&fleet.daemon_controller, &hub_session).await.is_empty(),
+        "nothing is delivered on the daemon"
+    );
+    let released = fleet.hub_claim_once(&item, Option::is_none).await;
+    assert_eq!(released, None, "the daemon's claim on the hub is released");
+
+    // The recorder's question pipe drove the answer and reports the
+    // session resumed by the Manager, which ends the wait.
+    fleet
+        .hub
+        .session_store
+        .add_session_event(
+            &hub_session,
+            SessionEvent::session_resumed(SessionDeliverer::Manager, fleet.now_ms()),
+        )
+        .await
+        .expect("resumed");
+    let ids = inbox_ids(&fleet.hub).await;
+    log.record(format!("hub inbox after the answer: {ids:?}"));
+    assert!(
+        !ids.contains(&item),
+        "the item leaves the hub's inbox: {ids:?}"
+    );
+    fleet.at(ChronoDuration::minutes(56));
+    let again = tokio::time::timeout(QUIET * 2, fleet.llm.asked.acquire()).await;
+    assert!(again.is_err(), "the Manager is not asked again");
+    assert_eq!(
+        Fleet::frames(&fleet.hub_controller, &hub_session).await,
+        the_answer(),
+        "one answer, delivered once"
+    );
+}
+
+/// FM25 S3, the negative control. The owner is the authority over the claim:
+/// a decision whose claimant does not hold the item's claim (no one holds
+/// it, or another claimant does) is refused `409 claim_not_held`, the live
+/// claim named, and nothing is delivered. A decision for a wait the session
+/// is no longer in (another request) is refused `409 no_longer_waiting`.
+/// The claimant that holds the claim is delivered to, once: a retry under
+/// the same operation id answers the same and delivers nothing more.
+///
+/// @tag inbox-prioritization
+/// @spec specs/REST-Service/API.md#deliver-a-manager-decision
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_the_owner_refuses_a_decision_whose_claim_it_does_not_hold() {
+    let mut log = TestLog::new("claim-not-held");
+    let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).expect("now");
+    let clock = Arc::new(ManualWarmthClock::new(now));
+    let (hub, hub_controller) = hub(&clock, InboxClaims::default()).await;
+    let (session, item) = consenting_question(&hub, now).await;
+    let mine = "evaluation-scheduler:mine";
+    let theirs = "evaluation-scheduler:theirs";
+
+    let (status, body) =
+        send_decision(&hub, &session, &answer_decision(&item, mine, None), None).await;
+    log.record(format!("unclaimed: {status} {body}"));
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (409, Some("claim_not_held")),
+        "{body}"
+    );
+
+    assert_eq!(claim_on(&hub, &item, theirs).await, 200);
+    let (status, body) =
+        send_decision(&hub, &session, &answer_decision(&item, mine, None), None).await;
+    log.record(format!("claimed by another: {status} {body}"));
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (409, Some("claim_not_held")),
+        "{body}"
+    );
+    assert_eq!(
+        body["claim"]["claimant"], theirs,
+        "the live claim is named: {body}"
+    );
+    tokio::time::sleep(QUIET).await;
+    assert!(
+        hub_controller.injected_frames(&session).await.is_empty(),
+        "nothing is delivered without the claim"
+    );
+
+    let mut other_wait = answer_decision(&item, theirs, None);
+    other_wait["requestId"] = serde_json::json!("toolu_another_question");
+    let (status, body) = send_decision(&hub, &session, &other_wait, None).await;
+    log.record(format!("another wait: {status} {body}"));
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (409, Some("no_longer_waiting")),
+        "{body}"
+    );
+    assert!(hub_controller.injected_frames(&session).await.is_empty());
+
+    // The holder's decision is delivered.
+    let decision = answer_decision(&item, theirs, Some("sdo-fm25-once"));
+    let (status, body) = send_decision(&hub, &session, &decision, None).await;
+    log.record(format!("held: {status} {body}"));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["outcome"], "delivered", "{body}");
+    assert_eq!(body["sessionId"], session.as_str());
+    assert_eq!(body["itemId"], item.as_str());
+    assert_eq!(body["operationId"], "sdo-fm25-once");
+    assert_eq!(frames_once(&hub_controller, &session).await, the_answer());
+
+    // A retry of the same delivery is answered the same, and delivers nothing.
+    let (status, again) = send_decision(&hub, &session, &decision, None).await;
+    log.record(format!("retried: {status} {again}"));
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["outcome"], "delivered");
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(
+        hub_controller.injected_frames(&session).await,
+        the_answer(),
+        "delivered at most once; log: {}",
+        log.path.display()
+    );
+}
+
+/// FM25 S3, the negative control for consent. The owner checks the action
+/// against the session's own stored `manager` block, not the caller's view
+/// of it: an answer for a session launched without `--auto-answer` is
+/// answered `200` `deferred` (`not_consented`), though its claim is held,
+/// and nothing reaches the session.
+///
+/// @tag inbox-prioritization
+/// @spec specs/REST-Service/API.md#deliver-a-manager-decision
+/// @spec specs/Manager-Agent.md#fm-areq8-drafted-and-automatic-answers-on-a-timeline
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_the_owner_defers_a_decision_its_session_did_not_consent_to() {
+    let mut log = TestLog::new("not-consented");
+    let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).expect("now");
+    let clock = Arc::new(ManualWarmthClock::new(now));
+    let (hub, hub_controller) = hub(&clock, InboxClaims::default()).await;
+    let (session, item) = question(&hub, now, None).await;
+    let claimant = "evaluation-scheduler:mine";
+    assert_eq!(claim_on(&hub, &item, claimant).await, 200);
+
+    let (status, body) = send_decision(
+        &hub,
+        &session,
+        &answer_decision(&item, claimant, None),
+        None,
+    )
+    .await;
+    log.record(format!("silent session: {status} {body}"));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["outcome"], "deferred", "{body}");
+    assert_eq!(body["reason"], "not_consented", "{body}");
+    tokio::time::sleep(QUIET).await;
+    assert!(
+        hub_controller.injected_frames(&session).await.is_empty(),
+        "nothing reaches a session that did not consent; log: {}",
+        log.path.display()
+    );
+    assert!(
+        inbox_ids(&hub).await.contains(&item),
+        "the item stays for the operator"
+    );
+}
+
+/// FM25 S3 (`specs/REST-Service/API.md` § Deliver a Manager decision, "Who
+/// may call"): an agent session's capability token is refused on the
+/// decision route with `403`, even for a decision whose claim is held, and
+/// nothing is delivered; the same decision from a REST caller is delivered.
+///
+/// @tag inbox-prioritization
+/// @spec specs/REST-Service/API.md#deliver-a-manager-decision
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_manager_decision_route_refuses_an_agent_session_token() {
+    let mut log = TestLog::new("session-token");
+    let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).expect("now");
+    let clock = Arc::new(ManualWarmthClock::new(now));
+    let (hub, hub_controller) = hub(&clock, InboxClaims::default()).await;
+    let (session, item) = consenting_question(&hub, now).await;
+    let claimant = "evaluation-scheduler:mine";
+    assert_eq!(claim_on(&hub, &item, claimant).await, 200);
+    let token = hub.sdk_tokens.mint_session_capability_token(&session, &[]).expect("mint");
+
+    let decision = answer_decision(&item, claimant, None);
+    let (status, body) = send_decision(
+        &hub,
+        &session,
+        &decision,
+        Some(&format!("AhSessionToken {token}")),
+    )
+    .await;
+    log.record(format!("session token: {status} {body}"));
+    assert_eq!(
+        status, 403,
+        "an agent session cannot deliver a decision: {body}"
+    );
+    tokio::time::sleep(QUIET).await;
+    assert!(hub_controller.injected_frames(&session).await.is_empty());
+
+    let (status, body) = send_decision(&hub, &session, &decision, None).await;
+    log.record(format!("REST caller: {status} {body}"));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(frames_once(&hub_controller, &session).await, the_answer());
+}
+
+/// FM25 S3 (`specs/REST-Service/API.md` § Send Prompt to Existing Session,
+/// "a fleet session on a daemon"): a prompt the daemon is sent for a session
+/// that lives on the hub is delivered by the hub: the hub's session
+/// receives it, the daemon delivers nothing, and the hub's answer is
+/// relayed. A session no server holds is still not found.
+///
+/// @tag inbox-prioritization
+/// @spec specs/REST-Service/API.md#send-prompt-to-existing-session
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prompt_to_a_fleet_session_reaches_its_server() {
+    let mut log = TestLog::new("fleet-prompt");
+    let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).expect("now");
+    let clock = Arc::new(ManualWarmthClock::new(now));
+    let hub_claims = InboxClaims::default();
+    let (hub, hub_controller) = hub(&clock, hub_claims.clone()).await;
+    let hub_session = running(&hub, &RestHarness::sample_task_request()).await;
+    let fleet = daemon(hub, hub_controller, hub_claims, clock, now, answering()).await;
+    fleet.hub_listed.lock().expect("listed").push(FleetSession {
+        server: HUB.to_string(),
+        session_id: hub_session.clone(),
+        executor: None,
+        status: SessionStatus::Running,
+        agent: Some("claude".to_string()),
+        repo: None,
+        created_at: None,
+        updated_at: None,
+        ended_at: None,
+    });
+
+    let prompt = |session: String| {
+        let url = format!("{}/api/v1/sessions/{session}/prompt", fleet.daemon.rest_url);
+        async move {
+            let response = reqwest::Client::new()
+                .post(url)
+                .json(&serde_json::json!({"prompt": "rerun the failing tests"}))
+                .send()
+                .await
+                .expect("POST prompt");
+            let status = response.status().as_u16();
+            (
+                status,
+                response.json::<serde_json::Value>().await.unwrap_or_default(),
+            )
+        }
+    };
+    let (status, body) = prompt(hub_session.clone()).await;
+    log.record(format!("prompt to the hub's session: {status} {body}"));
+    assert_eq!(status, 200, "the hub's answer is relayed: {body}");
+    assert_eq!(body["sessionId"], hub_session.as_str(), "{body}");
+    assert_eq!(body["accepted"], true, "{body}");
+    let frames = frames_once(&fleet.hub_controller, &hub_session).await;
+    log.record(format!("frames on the hub: {frames:?}"));
+    assert!(
+        frames.iter().any(|frame| matches!(
+            frame,
+            InjectedFrame::Bytes(bytes) if String::from_utf8_lossy(bytes).contains("rerun the failing tests")
+        )),
+        "the hub's session receives the prompt: {frames:?}; log: {}",
+        log.path.display()
+    );
+    assert!(
+        Fleet::frames(&fleet.daemon_controller, &hub_session).await.is_empty(),
+        "the daemon delivers nothing itself"
+    );
+
+    let (status, body) = prompt("no-server-holds-this".to_string()).await;
+    log.record(format!("prompt to no one's session: {status} {body}"));
+    assert_eq!(status, 404, "{body}");
+}
+
+/// A hub whose own evaluation scheduler decides with `scripted` behind a
+/// shut gate, holding `claims`: the hub's scheduler and a daemon's can come
+/// to one item. Returns the hub, its controller, its Manager and its
+/// scheduler's claimant.
+async fn hub_with_scheduler(
+    clock: &Arc<ManualWarmthClock>,
+    claims: InboxClaims,
+    scripted: ScriptedManagerLlm,
+) -> (
+    RestHarness,
+    Arc<TestTaskController>,
+    Arc<GatedLlm>,
+    Arc<ScriptedManagerLlm>,
+    String,
+) {
+    let scripted = Arc::new(scripted);
+    let llm = Arc::new(GatedLlm {
+        inner: scripted.clone(),
+        asked: tokio::sync::Semaphore::new(0),
+        gate: tokio::sync::Semaphore::new(0),
+    });
+    let setup = ManagerEvaluationSetup::new(llm.clone());
+    let claimant = setup.claimant.wire();
+    let hub_config = config(claims);
+    hub_config.manager_evaluation.install(setup);
+    let controller = Arc::new(TestTaskController::new());
+    let hub = RestHarness::start_with_config(controller.clone(), hub_config).await;
+    hub.cache_warmth.use_clock(clock.clone());
+    (hub, controller, llm, scripted, claimant)
+}
+
+/// FM25 S3 (`specs/Manager-Agent.md` § The evaluation scheduler, "Two
+/// schedulers on one item"). The hub's own scheduler and a daemon's both
+/// come to the hub's waiting item at its acting point. Only one claim on it
+/// succeeds at the hub, so only one Manager is asked; the other scheduler
+/// passes over the item. A decision the loser sends all the same is refused
+/// `409 claim_not_held`, naming the winner's claim, and the session receives
+/// exactly one `ManagerQuestionAnswer`, whichever scheduler won.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+/// @spec specs/REST-Service/API.md#deliver-a-manager-decision
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_two_schedulers_race_for_one_item_and_the_session_gets_one_answer() {
+    let mut log = TestLog::new("two-schedulers");
+    let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).expect("now");
+    let clock = Arc::new(ManualWarmthClock::new(now));
+    let hub_claims = InboxClaims::default();
+    let (hub, hub_controller, hub_llm, hub_scripted, hub_claimant) =
+        hub_with_scheduler(&clock, hub_claims.clone(), answering()).await;
+    let (session, item) = consenting_question(&hub, now).await;
+    let fleet = daemon(hub, hub_controller, hub_claims, clock, now, answering()).await;
+    assert_ne!(hub_claimant, fleet.claimant, "two claimants");
+
+    fleet.at(ChronoDuration::minutes(54));
+    let held = fleet.hub_claim_once(&item, Option::is_some).await;
+    let (winner, _) = held.expect("one scheduler claims the item on the hub");
+    // Let the other scheduler fire and be refused.
+    tokio::time::sleep(QUIET * 2).await;
+    let asked = hub_llm.asked.available_permits() + fleet.llm.asked.available_permits();
+    log.record(format!(
+        "winner {winner}; hub asked {}, daemon asked {}",
+        hub_llm.asked.available_permits(),
+        fleet.llm.asked.available_permits()
+    ));
+    assert_eq!(
+        asked,
+        1,
+        "only the claim holder's Manager is asked; log: {}",
+        log.path.display()
+    );
+    let loser = if winner == hub_claimant {
+        assert_eq!(hub_llm.asked.available_permits(), 1);
+        fleet.claimant.clone()
+    } else {
+        assert_eq!(
+            winner, fleet.claimant,
+            "the claim is one of the two schedulers'"
+        );
+        assert_eq!(fleet.llm.asked.available_permits(), 1);
+        hub_claimant.clone()
+    };
+
+    // The loser's decision is refused at the owner.
+    let (status, body) = send_decision(
+        &fleet.hub,
+        &session,
+        &answer_decision(&item, &loser, None),
+        None,
+    )
+    .await;
+    log.record(format!("loser's decision: {status} {body}"));
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (409, Some("claim_not_held")),
+        "{body}"
+    );
+    assert_eq!(body["claim"]["claimant"], winner.as_str(), "{body}");
+    assert!(
+        fleet.hub_controller.injected_frames(&session).await.is_empty(),
+        "nothing delivered for the loser"
+    );
+
+    // The winner's Manager answers; the session gets one answer.
+    hub_llm.gate.add_permits(1);
+    fleet.llm.gate.add_permits(1);
+    let frames = frames_once(&fleet.hub_controller, &session).await;
+    assert_eq!(frames, the_answer(), "the winner's answer is delivered");
+    fleet
+        .hub
+        .session_store
+        .add_session_event(
+            &session,
+            SessionEvent::session_resumed(SessionDeliverer::Manager, fleet.now_ms()),
+        )
+        .await
+        .expect("resumed");
+    // Past any retry of the loser's.
+    fleet.at(ChronoDuration::minutes(56));
+    tokio::time::sleep(QUIET * 2).await;
+    let prompts = hub_scripted.recorded_prompts().len() + fleet.scripted.recorded_prompts().len();
+    log.record(format!("prompts in all: {prompts}"));
+    assert_eq!(
+        prompts,
+        1,
+        "one decision in all; log: {}",
+        log.path.display()
+    );
+    assert_eq!(
+        fleet.hub_controller.injected_frames(&session).await,
+        the_answer(),
+        "exactly one answer reaches the session; log: {}",
+        log.path.display()
+    );
+    assert!(Fleet::frames(&fleet.daemon_controller, &session).await.is_empty());
+}
+
+/// FM25 S3 (`specs/REST-Service/API.md` § Deliver a Manager decision,
+/// "Two schedulers, one answer"). A native-TUI question's wait ends only
+/// when the recorder reports the session resumed, so after the owner
+/// delivered the daemon scheduler's answer the item is still listed and its
+/// claim is released. A second scheduler that claims the item in that
+/// window, before the resumed event, gets the claim, but its decision is
+/// refused `409 no_longer_waiting`: the owner already answered the item, and
+/// refuses any further decision for it whatever its operation id or
+/// claimant. The session receives exactly one `ManagerQuestionAnswer`.
+///
+/// @tag inbox-prioritization
+/// @spec specs/REST-Service/API.md#deliver-a-manager-decision
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_a_second_scheduler_cannot_answer_an_item_already_delivered() {
+    let mut log = TestLog::new("already-delivered");
+    let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).expect("now");
+    let clock = Arc::new(ManualWarmthClock::new(now));
+    let hub_claims = InboxClaims::default();
+    let (hub, hub_controller) = hub(&clock, hub_claims.clone()).await;
+    let (session, item) = consenting_question(&hub, now).await;
+    let fleet = daemon(hub, hub_controller, hub_claims, clock, now, answering()).await;
+
+    // The daemon's scheduler answers; the hub delivers it.
+    fleet.llm.gate.add_permits(1);
+    fleet.at(ChronoDuration::minutes(54));
+    fleet.asked().await;
+    assert_eq!(
+        frames_once(&fleet.hub_controller, &session).await,
+        the_answer(),
+        "the first scheduler's answer is delivered"
+    );
+    let released = fleet.hub_claim_once(&item, Option::is_none).await;
+    assert_eq!(released, None, "the first scheduler's claim is released");
+    assert!(
+        inbox_ids(&fleet.hub).await.contains(&item),
+        "before the resumed event the item is still listed"
+    );
+
+    // A second scheduler claims the item in that window and sends its own
+    // decision: under the operation id every scheduler derives from the
+    // wait (as the first one's was), under one of its own, and under none.
+    let second = "evaluation-scheduler:second";
+    let (status, body) = fleet.claim_on_hub(&item, second).await;
+    log.record(format!("second claim: {status} {body}"));
+    assert_eq!(status, 200, "the released item can be claimed: {body}");
+    let the_waits = format!(
+        "mgr-{}",
+        uuid::Uuid::new_v5(
+            &uuid::Uuid::NAMESPACE_OID,
+            format!("manager-decision\0{item}\0blocked_question\0{PARKED_ON}").as_bytes()
+        )
+        .simple()
+    );
+    // A decision naming another request of the item is refused as not
+    // waiting, and does not clear the record of the answered one.
+    let mut other_request = answer_decision(&item, second, Some("sdo-fm25-other-request"));
+    other_request["requestId"] = serde_json::json!("toolu_not_the_parked_one");
+    let (status, body) = send_decision(&fleet.hub, &session, &other_request, None).await;
+    log.record(format!(
+        "second decision (another request): {status} {body}"
+    ));
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (409, Some("no_longer_waiting")),
+        "{body}"
+    );
+    for operation_id in [Some(the_waits.as_str()), Some("sdo-fm25-second"), None] {
+        let (status, body) = send_decision(
+            &fleet.hub,
+            &session,
+            &answer_decision(&item, second, operation_id),
+            None,
+        )
+        .await;
+        log.record(format!(
+            "second decision ({operation_id:?}): {status} {body}"
+        ));
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (409, Some("no_longer_waiting")),
+            "the item is answered; log: {}: {body}",
+            log.path.display()
+        );
+    }
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(
+        fleet.hub_controller.injected_frames(&session).await,
+        the_answer(),
+        "exactly one answer reaches the session; log: {}",
+        log.path.display()
+    );
+
+    // The resumed event ends the wait: the item leaves the inbox.
+    fleet
+        .hub
+        .session_store
+        .add_session_event(
+            &session,
+            SessionEvent::session_resumed(SessionDeliverer::Manager, fleet.now_ms()),
+        )
+        .await
+        .expect("resumed");
+    assert!(!inbox_ids(&fleet.hub).await.contains(&item));
+    assert_eq!(
+        fleet.hub_controller.injected_frames(&session).await,
+        the_answer(),
+        "one answer in all"
+    );
+}
+
+/// FM25 S3 (`specs/REST-Service/API.md` § Deliver a Manager decision, "Who
+/// may call"): a person's UI credential (`AhUiToken`, the WebUI's session
+/// cookie) and an SDK token are refused on the decision route with `403`,
+/// even for a decision whose claim is held, and nothing is delivered: a page
+/// and an agent do not act as a Manager's scheduler. The same decision from
+/// a REST caller is delivered.
+///
+/// @tag inbox-prioritization
+/// @spec specs/REST-Service/API.md#deliver-a-manager-decision
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_manager_decision_route_refuses_ui_and_sdk_credentials() {
+    let mut log = TestLog::new("ui-credential");
+    let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).expect("now");
+    let clock = Arc::new(ManualWarmthClock::new(now));
+    let (hub, hub_controller) = hub(&clock, InboxClaims::default()).await;
+    let (session, item) = consenting_question(&hub, now).await;
+    let claimant = "evaluation-scheduler:mine";
+    assert_eq!(claim_on(&hub, &item, claimant).await, 200);
+    let decision = answer_decision(&item, claimant, None);
+
+    let sdk_token = hub.sdk_tokens.mint_manager_token(&session).expect("mint SDK token");
+    for authorization in [
+        "AhUiToken ui-token".to_string(),
+        format!("AhSdkToken {sdk_token}"),
+    ] {
+        let (status, body) = send_decision(&hub, &session, &decision, Some(&authorization)).await;
+        log.record(format!("{authorization}: {status} {body}"));
+        assert_eq!(
+            status, 403,
+            "{authorization} cannot deliver a decision: {body}"
+        );
+    }
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{}/api/v1/sessions/{session}/manager-decision",
+            hub.rest_url
+        ))
+        .header(
+            "cookie",
+            format!(
+                "{}=webui-session",
+                ah_rest_server::data_auth::UI_SESSION_COOKIE
+            ),
+        )
+        .json(&decision)
+        .send()
+        .await
+        .expect("POST manager-decision");
+    let status = response.status().as_u16();
+    log.record(format!("WebUI cookie: {status}"));
+    assert_eq!(status, 403, "the WebUI's cookie cannot deliver a decision");
+    tokio::time::sleep(QUIET).await;
+    assert!(
+        hub_controller.injected_frames(&session).await.is_empty(),
+        "nothing is delivered for a refused caller; log: {}",
+        log.path.display()
+    );
+
+    let (status, body) = send_decision(&hub, &session, &decision, None).await;
+    log.record(format!("REST caller: {status} {body}"));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(frames_once(&hub_controller, &session).await, the_answer());
+}
+
+/// FM25 S3 (`specs/Manager-Agent.md` § The evaluation scheduler, "Two
+/// schedulers on one item"): a decision the owner refuses is not a decision
+/// delivered. The daemon's claim on the hub lapses and another scheduler
+/// takes the item between the daemon's check before delivery and the
+/// delivery: the hub refuses the decision `409 claim_not_held` and delivers
+/// nothing. The daemon's scheduler counts it as an evaluation that did not
+/// decide: once the other claim is gone it evaluates the item again, no
+/// sooner than a minute later (`EVALUATION_RETRY`), and that decision is
+/// delivered.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+/// @spec specs/REST-Service/API.md#deliver-a-manager-decision
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_a_decision_refused_claim_not_held_is_retried_not_counted_delivered() {
+    let mut log = TestLog::new("refused-retried");
+    let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).expect("now");
+    let clock = Arc::new(ManualWarmthClock::new(now));
+    let hub_claims = InboxClaims::default();
+    let (hub, hub_controller) = hub(&clock, hub_claims.clone()).await;
+    let (session, item) = consenting_question(&hub, now).await;
+    let fleet = daemon(hub, hub_controller, hub_claims, clock, now, answering()).await;
+    let taker = "evaluation-scheduler:taker";
+    *fleet.hub_taken_before_delivery.lock().expect("taker") = Some(taker.to_string());
+
+    fleet.llm.gate.add_permits(1);
+    fleet.at(ChronoDuration::minutes(54));
+    fleet.asked().await;
+    let held = fleet
+        .hub_claim_once(&item, |claim| {
+            claim.as_ref().is_some_and(|(claimant, _)| claimant == taker)
+        })
+        .await;
+    log.record(format!("hub claim after the delivery: {held:?}"));
+    assert_eq!(
+        held.map(|(claimant, _)| claimant).as_deref(),
+        Some(taker),
+        "premise: the other scheduler took the item before the delivery"
+    );
+    tokio::time::sleep(QUIET).await;
+    assert!(
+        fleet.hub_controller.injected_frames(&session).await.is_empty(),
+        "the refused decision is not delivered; log: {}",
+        log.path.display()
+    );
+
+    // The other scheduler's claim goes; the item is still waiting.
+    assert!(fleet.hub_claims.release(&item, taker), "premise: released");
+    fleet.llm.gate.add_permits(1);
+    fleet.at(ChronoDuration::minutes(54) + ChronoDuration::seconds(30));
+    let early = tokio::time::timeout(QUIET * 2, fleet.llm.asked.acquire()).await;
+    assert!(
+        early.is_err(),
+        "no retry sooner than a minute after the refusal; log: {}",
+        log.path.display()
+    );
+    fleet.at(ChronoDuration::minutes(55) + ChronoDuration::seconds(30));
+    let again = tokio::time::timeout(DUE, fleet.llm.asked.acquire()).await;
+    log.record(format!("asked again: {}", again.is_ok()));
+    assert!(
+        again.is_ok(),
+        "a refused decision is retried, not counted delivered; log: {}",
+        log.path.display()
+    );
+    again.expect("asked").expect("open").forget();
+    assert_eq!(
+        frames_once(&fleet.hub_controller, &session).await,
+        the_answer(),
+        "the retried decision is delivered once; log: {}",
+        log.path.display()
+    );
 }

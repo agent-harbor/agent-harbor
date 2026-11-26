@@ -284,6 +284,24 @@ impl FleetUpstream for UpstreamBroker {
         self.fleet_release_item_claim(server, item_id, claimant).await
     }
 
+    async fn deliver_manager_decision(
+        &self,
+        server: &str,
+        session_id: &str,
+        delivery: &ah_rest_api_contract::ManagerDecisionDelivery,
+    ) -> Result<ah_rest_api_contract::ManagerDecisionAnswer, FleetUpstreamError> {
+        self.fleet_deliver_manager_decision(server, session_id, delivery).await
+    }
+
+    async fn prompt_session(
+        &self,
+        server: &str,
+        session_id: &str,
+        request: &ah_rest_api_contract::SessionPromptRequest,
+    ) -> Result<ah_rest_api_contract::SessionPromptResponse, FleetUpstreamError> {
+        self.fleet_prompt_session(server, session_id, request).await
+    }
+
     fn session_pty(
         &self,
         server: &str,
