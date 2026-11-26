@@ -2164,8 +2164,31 @@ task operations). _(Amended in M3: decision A.)_
 > `CapabilityRegistry` (`connector_registry_entries`, the
 > `CapabilityRegistry::steps().with(..)` the server builds at start from the
 > connectors its Extension store serves), so the policy routes accept a
-> connector key; no call is decided by the policy yet. Nothing else here is
-> implemented. Until a human approves it,
+> connector key. Slice 3, built the same way, uses that registry in the two
+> server paths that still used the built-in one (the org configuration's
+> `[org.capability_policy.cap]`, whose unknown or malformed key now fails the
+> cap closed, and the captcha cover the daemon's browser host reads), and
+> gives the gateway its copy of the effective policy (§ How the gateway learns
+> the effects): read at start and before a decision once 30 seconds old or
+> once a proposal answer carried a newer revision, failing closed for
+> read-tier tools when it cannot be read. A `read_only` call is decided from
+> the copy: `unattended` is forwarded and recorded in the call log
+> (`connector-calls.jsonl` in the directory the gateway's
+> `--session-state-dir` flag names, otherwise
+> `<Agent Harbor state>/connector-gateway/<session>/`, and at `ah_audit`;
+> both are written as the agent's uid, so a hostile agent can alter them, the
+> limit § Credential withholding records),
+> `denied` is hidden from `tools/list` and refused, and `approval` is refused
+> with a tool error saying that holding reads is not built yet, never
+> forwarded. A gateway without a session id keeps today's behaviour for
+> read-tier tools (forwarded, logged with no revision); whether it should be
+> refused instead is open question 13. Not built: holding a read
+> (`POST /api/v1/proposals` still answers `422` for a read-tier tool, open
+> question 4), the gateway's own refusal of a `denied` write-gated call, policy
+> settlement of `write_gated` calls and the `proposals.policy-settlement`
+> answers, credential withholding, escalation and bundle resolution in
+> `ah-org-context`, and the server's collection of the call log (open
+> question 7). Until a human approves it,
 > [Approval Proposals](#approval-proposals) stands as written, and
 > [Manifest Validation Rules](#manifest-validation-rules) keeps its approved
 > text, whose `read_only_tools` and `approval_category` rows no longer
@@ -2560,9 +2583,17 @@ An older client gets `proposal_queued`, and the call is settled all the same.
   and tier of its connectors' tools, with a revision.
 - It reads it again when any server answer carries a newer revision
   (APR-AREQ11), and at most 30 seconds after its last read.
-- A gateway launched without a session id has no copy. It is refused for a
-  connector with a read-tier tool whose effect is not `unattended`, as it is
-  refused today for a connector with write-gated tools.
+- A gateway launched without a session id has no copy, so it cannot tell
+  whether a read-tier tool's effect is `unattended`. Whether it is refused for
+  a connector with a read-tier tool, as it is refused today for a connector
+  with write-gated tools, is open question 13. Until that is answered, such a
+  gateway keeps today's behaviour for read-tier tools: it forwards them, and
+  records each in the call log with no session and no policy revision
+  (`null`).
+- A read that fails leaves the gateway with no copy: a copy it held is
+  discarded (it is too old or known to be outdated), and no read-tier call is
+  forwarded until a read succeeds. A `tools/list` answer then hides no
+  read-tier tool, since none is known to be `denied`.
 
 **Credential withholding.** The gateway and the connector server run in the
 agent's sandbox under the agent's uid
@@ -2600,6 +2631,13 @@ log**. A record holds:
   the copy that decided;
 - the time and the call's outcome (`ok`, `tool_error`, `transport_error`).
 
+The fields are spelled `session`, `extension`, `tool`, `capability`, `tier`,
+`context`, `effect`, `policy_revision`, `time` (RFC 3339, UTC) and `outcome`.
+A record is written when the call ends: `ok` for a tool result, `tool_error`
+for a result flagged `isError` or a JSON-RPC error answer (the connector
+received the call), and `transport_error` when no answer reached the gateway
+(the connector's server exited, or the answer could not be read). A call is
+matched with its answer by the JSON value of its id.
 It holds no argument, result or credential. The log is a JSON Lines file in the
 session's state directory, outside the workspace the agent writes. It is also
 emitted at the `ah_audit` log target. The server collects it with the session's
@@ -2953,6 +2991,17 @@ webhooks under `approve-all` (APR-AREQ8 holds their dispatch).
     proposed here. Confirm them, or ask for others.
 12. **Grants to people.** Capabilities and bundles are granted to roles only.
     Should `[[org.people]]` also take `grants`? Recommended: no.
+13. **A gateway without a session id and read-tier tools.** Such a gateway
+    has no copy of a session's effective policy, so it cannot tell whether a
+    read is `unattended`. Today it forwards every read-tier call, and slice 3
+    keeps that, recording each read with no session and no policy revision.
+    Options:
+    - (a) keep today's behaviour: read-tier tools run without a session;
+    - (b) refuse every connector with a read-tier tool when there is no
+      session, at launch and in the gateway, as a connector with write-gated
+      tools is refused today;
+    - (c) refuse only when the deployment's default preset would not run its
+      read-tier tools `unattended`.
 
 ### Inconsistencies found in the existing specs and manifests
 
