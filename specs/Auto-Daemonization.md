@@ -1051,7 +1051,12 @@ The new spawn path uses the same primitives. Differences:
   respawn would only recreate it for a daemon nobody runs there any more.
   The discovery then fails, naming the directory
   (`ensure_daemon_does_not_respawn_into_a_removed_home` in
-  `crates/ah-server/tests/readiness_handshake.rs`).
+  `crates/ah-server/tests/readiness_handshake.rs`). The same holds when the
+  home existed when the discovery began and is gone before a later attempt,
+  removed between one daemon's death and the next start, in the backoff
+  (AH-MEM-CAP MEM8: on nixos-ci-bare-003, 2026-11-26, such a respawn 0.3 s
+  after its test removed its root rebuilt it and came up on the test's
+  database path; `crates/ah-server/tests/daemon_placement.rs`).
 - On Windows, `setsid()` is not available; we use the same fallback
   used today by ACP — return a clear error and require manual
   start, until a `CREATE_NEW_PROCESS_GROUP`-based equivalent lands.

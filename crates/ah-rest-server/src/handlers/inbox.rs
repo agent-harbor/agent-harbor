@@ -90,16 +90,16 @@ async fn item_is_waiting(
     let org_id = tenant_ctx.org_id().as_ref().to_string();
     let team = team_ctx.team().map(|team| team.as_str());
     let allow_unscoped = matches!(state.config.deployment_mode, DeploymentMode::SingleUser);
-    let inbox = crate::inbox::inbox_for(
+    Box::pin(crate::inbox::item_waits(
         state,
         &FilterQuery::default(),
         &org_id,
         team,
         allow_unscoped,
-    )
+        item_id,
+    ))
     .await
-    .map_err(|error| ServerError::Internal(format!("the inbox could not be read: {error}")))?;
-    Ok(inbox.items.iter().any(|item| item.id == item_id))
+    .map_err(|error| ServerError::Internal(format!("the inbox could not be read: {error}")))
 }
 
 /// The contract form of a claim.
@@ -152,7 +152,11 @@ pub async fn claim_inbox_item(
         )));
     }
     match state.config.inbox_claims.claim(&item_id, claimant, now_ms(&state)) {
-        Ok(claim) => Ok((StatusCode::OK, Json(claim_body(&claim)))),
+        Ok(claim) => {
+            // The inbox stream's readers see the claim (HHP-M3).
+            state.inbox.change_signal().notify_waiters();
+            Ok((StatusCode::OK, Json(claim_body(&claim))))
+        }
         Err(held) => Ok((StatusCode::CONFLICT, Json(claim_body(&held)))),
     }
 }
@@ -177,8 +181,10 @@ pub async fn release_inbox_item_claim(
     // Only an item in the caller's inbox is released, as only such an item
     // is claimed: a caller outside its scope cannot free another
     // organization's item for a second Manager.
-    if item_is_waiting(&state, &tenant_ctx, &team_ctx, &item_id).await? {
-        state.config.inbox_claims.release(&item_id, query.claimant.trim());
+    if item_is_waiting(&state, &tenant_ctx, &team_ctx, &item_id).await?
+        && state.config.inbox_claims.release(&item_id, query.claimant.trim())
+    {
+        state.inbox.change_signal().notify_waiters();
     }
     Ok(StatusCode::NO_CONTENT)
 }

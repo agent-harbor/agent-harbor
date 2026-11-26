@@ -272,6 +272,7 @@ dependencies = [
  "anti-halting-recorded-harness",
  "anyhow",
  "async-trait",
+ "ci-skip-tracker",
  "regex",
  "serde",
  "serde_json",
@@ -684,6 +685,7 @@ dependencies = [
  "agentharborfs-proto",
  "ah-ipc",
  "ah-process-output",
+ "ah-unix-image",
  "ah-win-device-map",
  "ah-win-image",
  "ah-win-short-names",
@@ -1568,6 +1570,7 @@ dependencies = [
  "ah-test-process-tree",
  "ah-tui",
  "ah-tui-multiplexer",
+ "ah-unix-image",
  "ah-vault",
  "ah-vault-crypto",
  "ah-vault-sync-client",
@@ -4739,6 +4742,8 @@ name = "ah-server"
 version = "0.6.17"
 dependencies = [
  "ah-activation-store",
+ "ah-agent-activity",
+ "ah-agents",
  "ah-badge-attribution",
  "ah-config-types",
  "ah-connectivity",
@@ -4785,6 +4790,7 @@ dependencies = [
  "serde_json",
  "serial_test",
  "sha2 0.10.9",
+ "sqlx",
  "sysinfo",
  "tempfile",
  "tokio",
@@ -5199,6 +5205,13 @@ dependencies = [
  "tokio",
  "tracing",
  "which 8.0.3",
+]
+
+[[package]]
+name = "ah-unix-image"
+version = "0.6.17"
+dependencies = [
+ "tempfile",
 ]
 
 [[package]]

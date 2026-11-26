@@ -57,14 +57,43 @@
   reports to. The two failure texts are as the run's report gave them; no
   log of either run was kept.
 
+  2026-11-26, Goose's refused command-exec listener: resolved, and no
+  longer retried. Since =05de279e0d8= (2026-07-13) the Goose cell
+  (=remote_agent_matrix_goose_real_agent_over_ssh=) had a third attempt for
+  a turn whose ACP runtime log showed =Failed to connect to remote
+  command-exec socket …: Connection refused (os error 111)=. Goose's
+  =terminal/create= connects, through the terminal executor, to the same
+  forwarded local socket (=RemoteSession::local_command_exec_socket=) as
+  Claude's Bash command does through the passthrough recorder. That
+  listener lives in the session's SSH ControlMaster, and an
+  =ECONNREFUSED= on it means the master had exited after its
+  =ControlPersist= while its socket file stayed behind: the cause of
+  Claude's identical failure. The session hold (=a0f0f8ad616=) and the
+  =ControlPersist= raise to the daemon's idle timeout (=01c21a59f4d=;
+  =m7_resilience::released_session_forwards_outlive_control_persist=
+  fails without it) fixed that, and =886b0114e20= removed Claude's retry.
+  The Goose retry is now removed the same way: Goose has the default two
+  attempts, which only an ACP client watchdog expiry may use, and the
+  refused-listener evidence fails the cell at once.
+
+  With the retry removed, on =nixos-ci-bare-003= (session-migration
+  =a0ae11da777= plus the change) at load average 49 to 83 from other
+  sessions' builds and tests, five rounds in a row of the Goose cell and of
+  =e2e_goose_consent_round_trip= all passed, each in a single attempt (one
+  real-agent log per run; none with =runtime_command_exec_refused= or
+  =watchdog_triggered=). The Goose cell took 101, 104, 92, 81 and 73 s; the
+  consent cell 99, 90, 83, 83 and 79 s.
+
 * Expected
 
   A matrix cell's outcome does not depend on what else the suite runs at
   the same time. When a cell depends on a real agent's backend or on host
   load, its failure says which, so that a full-run failure can be told from
   a regression. The cell's bounded retry
-  (=EXTERNAL_AGENT_CELL_MAX_ATTEMPTS=) only covers a native SIGSEGV
-  (=retryable_native_sigsegv=), not an exit status of 1.
+  (=EXTERNAL_AGENT_CELL_MAX_ATTEMPTS=, two attempts) covers only Grok's
+  native SIGSEGV (=retryable_native_sigsegv=) and Claude's or Goose's ACP
+  client watchdog expiry, not an exit status of 1 and not a refused
+  command-exec listener.
 
 * To reproduce
 

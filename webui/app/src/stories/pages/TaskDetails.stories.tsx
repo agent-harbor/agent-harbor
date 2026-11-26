@@ -127,6 +127,14 @@ export const PiePopup: Story = {
   render: () => page(defaultTaskDetailsFixture(), { progressOpen: true }),
 };
 
+/** The pie's popup switched to its Sessions view (TOP-15): the session tree. */
+export const PiePopupSessions: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { progressOpen: true }),
+  play: async () => {
+    await userEvent.click(await screen.findByRole('button', { name: 'Sessions' }));
+  },
+};
+
 /**
  * The model dialog open from the instructions card's centre group: the
  * models of the session's agent software, and the other agent programs.

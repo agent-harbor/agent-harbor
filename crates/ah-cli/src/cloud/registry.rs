@@ -183,6 +183,37 @@ impl RegistryHub for RestRegistryHub {
     }
 }
 
+/// The `[cloud]` section of the user configuration at `user_config_path`:
+/// `None` when the file or the section is absent. A file that cannot be read
+/// or parsed, or a section that is not valid, is an error that never quotes
+/// the file's contents.
+pub fn configured_cloud_section(
+    user_config_path: &Path,
+) -> anyhow::Result<Option<ah_config_types::cloud::CloudConfig>> {
+    let text = match std::fs::read_to_string(user_config_path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(
+                anyhow::Error::new(error).context(format!("read {}", user_config_path.display()))
+            );
+        }
+    };
+    let document: toml::Value = toml::from_str(&text)
+        // The parser's error can quote a configuration line.
+        .map_err(|_| anyhow::anyhow!("{} does not parse", user_config_path.display()))?;
+    let Some(section) = document.get(ah_config_types::cloud::SECTION) else {
+        return Ok(None);
+    };
+    section.clone().try_into().map(Some).map_err(|_| {
+        anyhow::anyhow!(
+            "[{}] of {} is not valid",
+            ah_config_types::cloud::SECTION,
+            user_config_path.display()
+        )
+    })
+}
+
 /// The configured registry server (`cloud.registry-server` of the user
 /// configuration at `user_config_path`): `None` when the file, the key or
 /// its value is absent or empty. Read from the user configuration only, as
@@ -434,6 +465,31 @@ impl Registry {
         session_id: &str,
     ) -> Result<Option<CloudSessionRecord>, RegistryError> {
         Ok(self.store().get(&self.org_id, session_id).await?.map(|stored| stored.record))
+    }
+
+    /// The local records that pass `filter` (the hub is not read).
+    pub async fn list_local(
+        &self,
+        filter: &CloudSessionFilter,
+    ) -> Result<Vec<CloudSessionRecord>, RegistryError> {
+        Ok(self
+            .store()
+            .list(&self.org_id, filter)
+            .await?
+            .into_iter()
+            .map(|stored| stored.record)
+            .collect())
+    }
+
+    /// The local database, for the tables that live beside the registry (the
+    /// watcher's, `ah_local_db::CloudWatchStore`).
+    pub fn database(&self) -> &Database {
+        &self.db
+    }
+
+    /// The tenant the local rows are kept under.
+    pub fn org_id(&self) -> &str {
+        &self.org_id
     }
 
     /// The local records the hub has not acknowledged.

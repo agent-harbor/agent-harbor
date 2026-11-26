@@ -408,6 +408,10 @@ fn eg3_acp_launch_allowlists_the_adapters_own_provider() {
         egress_agent_software(AgentSoftware::Acp, Some("/nix/store/x/bin/agy acp --flag")),
         AgentSoftware::AntiGravity
     );
+    assert_eq!(
+        egress_agent_software(AgentSoftware::Acp, Some("/nix/store/x/bin/mcode acp")),
+        AgentSoftware::MinimaxCode
+    );
     // A native launch and an unknown adapter are unchanged.
     assert_eq!(
         egress_agent_software(AgentSoftware::Claude, Some("codex-acp")),
@@ -8275,6 +8279,7 @@ async fn test_mcp_config_tilde_expansion() {
         session_state_dir: None,
         agent: AgentSoftware::Claude,
         account: None,
+        account_hint: None,
         accounts_strategy: None,
         non_interactive: false,
         branch: None,
@@ -8431,6 +8436,7 @@ async fn test_mcp_config_absolute_path() {
         session_state_dir: None,
         agent: AgentSoftware::Claude,
         account: None,
+        account_hint: None,
         accounts_strategy: None,
         non_interactive: false,
         branch: None,
@@ -12214,6 +12220,7 @@ fn vm_orch_test_args(
         session_state_dir: None,
         agent: AgentSoftware::Claude,
         account: None,
+        account_hint: None,
         accounts_strategy: None,
         non_interactive: false,
         branch: None,

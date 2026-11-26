@@ -1,0 +1,89 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+"""The staged call's record (VUC-D1.5).
+
+The operator chose to keep the audio of his turns (answers of 2026-11-25,
+Q6 (b)), with the text transcript, the timings and the decisions, on the host
+that runs the call, as evidence for VUC-T7 and VUC-C9, never uploaded, and
+his to delete. One directory per call:
+
+    <root>/<call-id>/            0700
+      call.json                  0600  kind, talker, brief, times, end reason,
+                                       transcript, findings, timings, decisions
+      turns/turn-NNN.wav         0600  each user turn as STT received it (16 kHz mono PCM16)
+
+Files are created with their final mode (os.open with 0o600), never widened
+afterwards, so no other user can read the operator's speech even briefly.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+import wave
+from pathlib import Path
+
+LABEL = "evidence for VUC-T7 and VUC-C9 (the operator's own speech; not uploaded)"
+RATE = 16000
+
+
+def _mkdir_private(path: Path):
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(path, 0o700)  # mkdir's mode is masked by the umask; the record must be 0700 whatever it is
+
+
+def _open_private(path: Path):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    return os.fdopen(fd, "wb")
+
+
+class CallRecord:
+    def __init__(self, root, call_id, *, kind, talker, brief_title):
+        if not call_id or "/" in call_id or call_id.startswith("."):
+            raise ValueError(f"not a call id: {call_id!r}")
+        self.root = Path(root).expanduser()
+        _mkdir_private(self.root)
+        self.dir = self.root / call_id
+        _mkdir_private(self.dir)
+        self.data = {"call_id": call_id, "label": LABEL, "kind": kind, "talker": talker,
+                     "brief_title": brief_title, "started": time.time(), "transcript": [], "findings": [],
+                     "timings": [], "decisions": [], "turn_audio": [], "ended": None}
+
+    def add_turn_audio(self, turn: int, pcm16k: bytes) -> str:
+        """Write one user turn as a WAV; its path relative to the record."""
+        _mkdir_private(self.dir / "turns")
+        rel = f"turns/turn-{turn:03d}.wav"
+        with _open_private(self.dir / rel) as f, wave.open(f, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(RATE)
+            w.writeframes(pcm16k)
+        if rel not in self.data["turn_audio"]:
+            self.data["turn_audio"].append(rel)
+        return rel
+
+    def event(self, event: dict):
+        """A page event: kept under the part of the record it belongs to."""
+        stamped = dict(event, t=round(time.time(), 3))
+        kind = event.get("type")
+        if kind == "transcript":
+            self.data["transcript"].append(stamped)
+        elif kind == "finding":
+            self.data["findings"].append(stamped)
+        elif kind == "timing":
+            self.data["timings"].append(stamped)
+        elif kind == "decision":
+            self.data["decisions"].append(stamped)
+        elif kind == "ended":
+            self.data["ended"] = event.get("reason")
+            self.data["ended_at"] = stamped["t"]
+
+    def close(self, conductor=None):
+        """Write call.json (again, if called twice: the last state wins)."""
+        if conductor is not None:
+            self.data["refused_frames"] = getattr(conductor, "refused_frames", None)
+        with _open_private(self.dir / "call.json") as f:
+            f.write(json.dumps(self.data, indent=1, default=str).encode())
+        return self.dir

@@ -187,6 +187,7 @@
 pub mod bounded_output;
 pub mod error;
 pub mod id;
+pub mod identity;
 pub mod launch_secrets;
 pub mod reap_on_drop;
 pub mod server_secrets;

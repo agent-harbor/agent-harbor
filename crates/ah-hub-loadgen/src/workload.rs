@@ -45,6 +45,27 @@ pub struct Hub {
     http: reqwest::Client,
     base: String,
     authorization: Option<String>,
+    /// The credential for the hub's data endpoints ([`is_data_endpoint`]),
+    /// from [`DATA_AUTHORIZATION_ENV`].
+    data_authorization: Option<String>,
+}
+
+/// Environment variable holding the `Authorization` value for the hub's data
+/// endpoints, e.g. `AhUiToken <token>` from `ah webui --gui-token`
+/// (`bench/hub-hot-paths/run.sh --data-credential` sets it). It is read from
+/// the environment rather than a flag so the secret never appears in a
+/// process listing.
+pub const DATA_AUTHORIZATION_ENV: &str = "AH_LOADGEN_DATA_AUTHORIZATION";
+
+/// Whether `path` (below `/api/v1`) is an SDS5 data endpoint the load
+/// generator calls. A data endpoint never takes the unauthenticated
+/// tenant-zero path (`ah_rest_server::data_auth`, SDS-AREQ5), so without a
+/// data credential every request to it is refused at the auth check and its
+/// handler never runs.
+fn is_data_endpoint(path: &str) -> bool {
+    path == "/account-limits"
+        || path.starts_with("/account-limits/")
+        || path.starts_with("/account-limits?")
 }
 
 impl Hub {
@@ -57,12 +78,20 @@ impl Hub {
             http,
             base,
             authorization: args.authorization.clone(),
+            data_authorization: std::env::var(DATA_AUTHORIZATION_ENV)
+                .ok()
+                .filter(|value| !value.is_empty()),
         })
     }
 
     fn request(&self, method: Method, path: &str) -> RequestBuilder {
         let mut request = self.http.request(method, format!("{}/api/v1{path}", self.base));
-        if let Some(value) = &self.authorization {
+        let authorization = if is_data_endpoint(path) {
+            self.data_authorization.as_ref().or(self.authorization.as_ref())
+        } else {
+            self.authorization.as_ref()
+        };
+        if let Some(value) = authorization {
             request = request.header(reqwest::header::AUTHORIZATION, value);
         }
         request
@@ -534,14 +563,40 @@ pub mod target {
     ];
 }
 
+/// `--fresh-appending`: register one new running direct session per seeded
+/// appending session, on the same device, with an id unique to this run, so
+/// that it has no history before the run. Returns the new sessions.
+async fn register_fresh_sessions(hub: &Hub, seeded: &[SessionSpec]) -> Result<Vec<SessionSpec>> {
+    let run_tag = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let mut fresh = Vec::with_capacity(seeded.len());
+    for session in seeded {
+        let spec = fresh_session_spec(session, run_tag);
+        hub.register(&spec, SessionStatus::Running).await?;
+        fresh.push(spec);
+    }
+    Ok(fresh)
+}
+
+/// The fresh counterpart of a seeded session (see [`register_fresh_sessions`]).
+fn fresh_session_spec(seeded: &SessionSpec, run_tag: u64) -> SessionSpec {
+    SessionSpec {
+        id: format!("{}-fresh-{run_tag}", seeded.id),
+        device: seeded.device.clone(),
+        seed_bytes: 0,
+    }
+}
+
 /// Run the workload: warm up, then measure for the configured duration.
 pub async fn run(hub: Arc<Hub>, plan: Plan, args: &Args) -> Result<Outcome> {
     let recorder = Arc::new(Recorder::default());
     let stop = Arc::new(AtomicBool::new(false));
     let mut tasks = tokio::task::JoinSet::new();
 
-    let appending: Vec<SessionSpec> =
+    let mut appending: Vec<SessionSpec> =
         plan.active.iter().take(args.appending.max(1)).cloned().collect();
+    if args.fresh_appending {
+        appending = register_fresh_sessions(&hub, &appending).await?;
+    }
     // On a re-run against a seeded hub, sequence numbers must exceed the
     // hub's high-water mark: start from a time-based base (the hub accepts
     // a gap above it).
@@ -570,10 +625,16 @@ pub async fn run(hub: Arc<Hub>, plan: Plan, args: &Args) -> Result<Outcome> {
         } else {
             session.seed_bytes as u64
         };
+        // A fresh session has no history: its producer numbers from 1.
+        let first_seq = if args.fresh_appending {
+            1
+        } else {
+            seq_base + seeded_frames / 64 + 1_000
+        };
         tasks.spawn(async move {
             // Seeded frames are at most one per 64 bytes; this lands above them.
             let mut cursor = SessionCursor {
-                next_seq: seq_base + seeded_frames / 64 + 1_000,
+                next_seq: first_seq,
                 pty_offset: 1 << 40,
             };
             while !stop.load(Ordering::Relaxed) {
@@ -1001,7 +1062,11 @@ async fn watch(
             return;
         }
         _ => {
+            // A failure (e.g. a hub without the watch route answers 404):
+            // back off like `hold_stream`, or the card's loop retries at once
+            // and floods the hub with failing requests.
             recorder.finish(ticket, false);
+            tokio::time::sleep(Duration::from_secs(5)).await;
             return;
         }
     };
@@ -1101,6 +1166,39 @@ fn markers(event: &[u8]) -> Vec<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fresh_session_keeps_its_device_and_has_no_seeded_history() {
+        let seeded = SessionSpec {
+            id: "hpb-a-000003".to_string(),
+            device: "hpb-device-03".to_string(),
+            seed_bytes: 123_456,
+        };
+        let fresh = fresh_session_spec(&seeded, 1_795_000_000);
+        assert_eq!(fresh.id, "hpb-a-000003-fresh-1795000000");
+        assert_eq!(fresh.device, seeded.device);
+        assert_eq!(fresh.seed_bytes, 0);
+        assert_ne!(fresh_session_spec(&seeded, 1_795_000_001).id, fresh.id);
+    }
+
+    #[test]
+    fn only_account_limits_paths_take_the_data_credential() {
+        for path in [
+            "/account-limits",
+            "/account-limits/events",
+            "/account-limits?x=1",
+        ] {
+            assert!(is_data_endpoint(path), "{path}");
+        }
+        for path in [
+            "/account-limitsx",
+            "/sessions",
+            "/inbox",
+            "/sessions/a/account-limits",
+        ] {
+            assert!(!is_data_endpoint(path), "{path}");
+        }
+    }
 
     #[test]
     fn requests_are_measured_by_their_start_inside_the_window() {

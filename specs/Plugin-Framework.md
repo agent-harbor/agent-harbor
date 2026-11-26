@@ -1564,9 +1564,11 @@ Host → Core
   inbox/retract         { contributionId, itemId }
   slot/upsert           { contributionId, viewer?, visible, forms: [{ text, style? }], action? }  // → a host slot, e.g. the session viewer status bar (1.1)
                         // action: { kind: "panel", panel } | { kind: "command", command } | { kind: "link", href }
+                        //       | { kind: "intent", url }   // an agent-harbor:// intent, the plugin's Extension its origin (1.5)
   data/subscribe        { scope: "session" | "project" | "global", id?, metrics: [...] }
   data/query            { ... }                          // one-shot rollup read
   sessions/query        { requestId, plugin, status? }   // sessions.read: the tenant's sessions (1.3)
+  intent/run            { requestId, plugin, url, viewer? }   // ctx.intents.run: an agent-harbor:// intent (1.5)
   timeseries/append     { series, points: [{ labels, value, unit?, ts }] }
   timeseries/query      { series, scope, range, rollup }
 
@@ -1577,6 +1579,7 @@ Core → Host
   contribution/close    { contributionId, viewer? }      // viewer: that viewer stopped showing the widget (1.4)
   plugin/options        { plugin, tenant, options: { <key>: <value> } }   // resolved option values changed
   sessions/result       { requestId, plugin, sessions?: [{ id, description?, status, awaitingInput, updatedAt, host? }], truncated?, error?: { code, message } }   // (1.3)
+  intent/result         { requestId, plugin, ok, error?: { code, message } }   // code: not-granted | invalid | unavailable | refused (1.5)
   data/sample           { ... }                          // streamed metric samples
   service/invoke        { requestId, interface, method, args }   // broker → provider
   service/result        { requestId, value | error }
@@ -1622,6 +1625,25 @@ the core, so its plugins are never told a viewer and address nothing; a core
 of an older minor never sends them and its stream sends every upsert to every
 viewer; and a plugin that never addresses its content draws the same content
 in every viewer, as before.
+
+Protocol `1.5` is the intents layer (2026-11-25; operator approval of
+[Intents.md](Intents.md) on 2026-11-25, D5). It is one **additive minor**:
+the new `intent/run` request a plugin's `ctx.intents.run(url, { viewer })`
+becomes, with its `intent/result` reply echoing `requestId` and `plugin`
+(`ok`, or `error` with a code: `not-granted`, `invalid`, `unavailable`,
+`refused`; a reader treats an unknown code as `refused`), and the `intent`
+kind of a `slot/upsert` action with its `url` (an `agent-harbor://` URL of at
+most 2048 bytes). Both lines carry the routing tag; the host refuses a
+shared-tier worker's intent (`not-granted`), a URL that is not
+`agent-harbor://` or is too long and a viewer that is not a viewer id
+(`invalid`) without asking the core, and the core decides the rest with the
+plugin's Extension as the origin
+([Intents.md § Capabilities](Intents.md#capabilities)). Nothing existing
+changed, and the baseline is re-frozen at `1.5` with the `1.4` record kept
+beside the older ones. A core of an older minor drops `intent/run`, and the
+host answers the plugin `unavailable` when its timeout passes; a host or core
+of a minor from `1.1` to `1.4` does not list `intent` among the action kinds,
+so its viewer shows such a widget with no action.
 
 ## CI Custom Metrics Scheme
 

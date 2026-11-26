@@ -62,7 +62,7 @@ use uuid::Uuid;
 use super::{
     DEFAULT_POLL_INTERVAL, EntryParseFailures, IncrementalJsonlParser, SessionEntryType,
     SessionFileEvent, SessionFileWatcher, SessionWatcherError, SessionWatcherResult,
-    SqliteStoreSession, recorded_time_span_ms, strip_leading_bom,
+    SqliteStoreSession, TailWake, recorded_time_span_ms, strip_leading_bom,
 };
 
 // The JSONL block shape of Agent Harbor's earlier Goose fixtures, still read
@@ -99,6 +99,9 @@ pub struct GooseSessionWatcher {
     complete_read: bool,
     /// Shutdown signal sender
     shutdown_tx: Option<mpsc::Sender<()>>,
+    /// How the SQLite watch waits at the end of the store
+    /// ([`SessionFileWatcher::set_tail_wake`]); the JSONL format polls.
+    tail_wake: TailWake,
 }
 
 #[derive(Clone)]
@@ -107,6 +110,9 @@ struct GooseSqliteWatchState {
     events_seen: Arc<AtomicU64>,
     caught_up: Arc<AtomicBool>,
     complete_read: bool,
+    /// Nudged by the recording's discovery watch, or polling
+    /// (`specs/AHR-Event-Fusion.md` § "Tail wakeups").
+    tail_wake: TailWake,
 }
 
 /// Result envelope used by Goose's serialized tool request/response blocks.
@@ -340,6 +346,7 @@ impl GooseSessionWatcher {
             parse_failures: EntryParseFailures::new(),
             complete_read: false,
             shutdown_tx: None,
+            tail_wake: TailWake::polling(),
         }
     }
 
@@ -886,7 +893,8 @@ impl GooseSessionWatcher {
                     state.running.store(false, Ordering::Relaxed);
                     return;
                 }
-                tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+                // Its creation is a change discovery reports.
+                state.tail_wake.wait().await;
                 continue;
             }
 
@@ -932,7 +940,10 @@ impl GooseSessionWatcher {
                 }
             }
 
-            tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+            // Wait for the store to change: a nudge from the recording's
+            // watch (its `-wal` sidecar is routed here), or the poll interval
+            // when nothing nudges.
+            state.tail_wake.wait().await;
         }
     }
 
@@ -955,6 +966,7 @@ impl GooseSessionWatcher {
             parse_failures: Arc::clone(&parse_failures),
             complete_read: false,
             shutdown_tx: None,
+            tail_wake: TailWake::polling(),
         };
 
         let mut parser = IncrementalJsonlParser::new(0);
@@ -1128,6 +1140,7 @@ impl SessionFileWatcher for GooseSessionWatcher {
         let parse_failures = self.parse_failures.clone();
         let caught_up = self.caught_up.clone();
         let complete_read = self.complete_read;
+        let tail_wake = self.tail_wake.clone();
 
         // Current Goose persists a SQLite `sessions.db`; older releases used
         // per-session JSONL files. Dispatch on the extension so both formats are
@@ -1145,6 +1158,7 @@ impl SessionFileWatcher for GooseSessionWatcher {
                         events_seen: offset,
                         caught_up,
                         complete_read,
+                        tail_wake,
                     },
                     event_tx,
                     shutdown_rx,
@@ -1182,6 +1196,8 @@ impl SessionFileWatcher for GooseSessionWatcher {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(()).await;
         }
+        // A nudged wait would otherwise last until its fallback.
+        self.tail_wake.interrupt();
 
         debug!(
             "GooseSessionWatcher: Stopped watching {}",
@@ -1192,6 +1208,10 @@ impl SessionFileWatcher for GooseSessionWatcher {
 
     fn is_running(&self) -> bool {
         self.running.load(Ordering::Relaxed)
+    }
+
+    fn set_tail_wake(&mut self, wake: TailWake) {
+        self.tail_wake = wake;
     }
 
     fn current_offset(&self) -> u64 {

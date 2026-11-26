@@ -233,14 +233,16 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// (`20261120000200_session_wait_state`), which only a single-user server
 /// keeps, the cloud-session registry
 /// (`20261125000100_cloud_sessions`), whose routes the open server alone
-/// mounts, and the recorded workspace circuit-breaker states
+/// mounts, the cloud-session watcher's state
+/// (`20261126000100_cloud_session_watch`), which only `ah cloud watch` keeps
+/// in a device's own database, and the recorded workspace circuit-breaker states
 /// (`20261123000100_workspace_breaker_states`), which the dispatch gate
 /// writes beside the spend ledger and no hosted path reads or writes yet. The
 /// feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 42] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 45] = [
     "agents",
     "runtimes",
     "operations",
@@ -265,6 +267,9 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 42] = [
     "account_limit_latest_bindings",
     "account_standings",
     "cloud_sessions",
+    "cloud_session_watch",
+    "cloud_session_events",
+    "cloud_event_sink_checkpoints",
     "cache_gap_samples",
     "direct_sessions",
     "direct_session_deletions",
@@ -5983,6 +5988,7 @@ impl DefaultServerDependencies {
             account_switches: Default::default(),
             inbox,
             reconnect_window: Default::default(),
+            checkpoint_liveness: Default::default(),
             upgrade_marks: Default::default(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
@@ -6264,6 +6270,30 @@ impl DefaultServerDependencies {
         // (Session-Activity-States.md § "Recording summaries are kept as
         // recordings are written"): kept from here on, and backfilled now.
         crate::recording_summaries::start(&state);
+        // The session lifecycle journal continues from before the restart
+        // (HHP-M3 L9): its epoch and replay window, and the changes made to
+        // the sessions it published as active while the server was down. A
+        // daemon following the feed reconnects with its cursor instead of
+        // resyncing. Boxed: a debug build's start-up frame is near the 2 MiB
+        // stack limit (`issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org`).
+        Box::pin(crate::session_lifecycle_persist::restore(&state)).await;
+        // The roster of active sessions (HHP-M3): the sessions active before
+        // this start, entered once (a task that ends when it has); it answers
+        // the running list from then on.
+        {
+            let seed_state = state.clone();
+            tokio::spawn(async move { crate::roster::seed(&seed_state).await });
+        }
+        // A server that runs (not a read-only replay, which starts no task and
+        // writes nothing) writes the journal beside its database as it
+        // changes, and compares the active sessions' rows with the roster for
+        // the writers that change a row without the store.
+        if start_executor {
+            let persist = tokio::spawn(crate::session_lifecycle_persist::run(state.clone()));
+            background_abort_handles.push(persist.abort_handle());
+            let checks = tokio::spawn(crate::roster::run_row_checks(state.clone()));
+            background_abort_handles.push(checks.abort_handle());
+        }
         // The rows of the sessions that have none yet, or an incomplete or
         // outdated one (Session-Activity-States.md § "The wait state is kept
         // per session", "Backfill"). A read-only server runs no backfill,

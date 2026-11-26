@@ -1158,6 +1158,17 @@ test-rust-package pkg *args: clean-ci-skipped-tests build-rust-test-binaries bui
 test-packer-session-image:
     ./tests/packer-session-image/run.sh
 
+# AWP4: the reference AWS account module's local checks
+# (contrib/terraform/aws-session-provisioning/tests/run.sh): the reaper's
+# decisions and its code against Moto's EC2, the rendered IAM policies through
+# a local policy evaluator, validate and plans with a secret scan, and the
+# credential minting script. Runs in a network namespace with only loopback,
+# so nothing reaches AWS. Pass check names (unit reaper policies plans mint)
+# to run a subset. Builds Terraform and its providers through Nix on first use.
+[positional-arguments]
+test-aws-session-provisioning-module *checks:
+    ./contrib/terraform/aws-session-provisioning/tests/run.sh "$@"
+
 # The AWS session image's agent CLI step (infra/packer/scripts/install-agents.sh)
 # run for real against local release archives: the pinned agent installs only
 # after its SHA-256 and version match (specs/Cloud-VM-Base-Images.md §3.0,
@@ -1428,7 +1439,7 @@ test-sandboxed-session-suites-linux *args:
 # prerequisites (`just create-test-filesystems`,
 # `just start-ah-fs-snapshots-daemon`), so only this recipe runs them, on a
 # host that has them; the Git cells of the same file run anywhere.
-BRANCH_TREE_HOST_FS_TESTS := "tree_deleting_a_parent_keeps_its_children_zfs|tree_deleting_a_parent_keeps_its_children_btrfs|tree_deleting_a_parent_keeps_its_children_agentharborfs_fuse"
+BRANCH_TREE_HOST_FS_TESTS := "tree_deleting_a_parent_keeps_its_children_zfs|tree_deleting_a_parent_keeps_its_children_btrfs|tree_deleting_a_parent_keeps_its_children_agentharborfs_fuse|tree_deleting_a_parent_charges_its_moved_retained_snapshots_zfs|wa3b_snapshot_create_without_rest_target_captures_locally_zfs|wa3b_snapshot_create_without_rest_target_captures_locally_btrfs|wa3b_snapshot_create_without_rest_target_captures_locally_agentharborfs_fuse"
 
 [positional-arguments]
 test-branch-tree-host-fs *args: clean-ci-skipped-tests
@@ -6727,6 +6738,10 @@ test-mitm-grok mode="ah":
 # Manual AntiGravity MITM smoke test.
 test-mitm-agy mode="ah":
     just test-mitm-agent agy "{{mode}}"
+
+# Manual MiniMax Code MITM smoke test (needs a MiniMax login or Token Plan key).
+test-mitm-minimax-code mode="ah":
+    just test-mitm-agent minimax-code "{{mode}}"
 
 
 
