@@ -419,3 +419,12 @@ Entry format:
 - Category: guide-gap (the protocol's layout is under-specified), tool-gap
 - Project-agnostic? yes: parallel tool-building from one prose protocol needs a layout contract first
 - Follow-up: an integration step after the master table v2 is resolved: one `layout.py` the tools import, and `inputs-manifest.md` emitted by the generator
+
+## 2026-11-26 A deterministic check found 775 candidates and the guide has no rule for a check that is mostly false
+
+- Where: `tools/spec_lint.py` over the 75 first-wave clusters (`experiment/spec-lint-report.md`); `ah-lib/guides/Provisional-Issues.md` and `workflows/issue-hunting/` as the draft process
+- What happened: nine checks gave 3,141 findings on the first run and 775 after three systematic false-positive fixes found by hand-checking 40 stratified samples. Five checks are usable: `link-file`, `link-anchor`, `dup-heading-target`, `table`, `org-drawer` (about 119 findings, 22 of 24 sampled true); two are too noisy to file (`path-ref` 452 findings, 2 of 20 true; `section-ref` 79, 1 of 20 true) because specs cite other repositories' files and other documents' sections without naming them. The guide covers a finding, a check and a confirmation; it has no rule for a CHECK whose precision is low, nor for whether to file the true ones in bulk
+- Also: the checker read the operator's working trees, so a "broken link" can already be fixed at mainline (the first sampled finding is a link into `specs/Public/` that mainline moved); nothing may be filed before the checker is re-run on the mainline snapshots (D3)
+- Category: guide-gap (precision gate for a program check), tool-gap (the checker needs `--snapshot-rev` like the bundle generator)
+- Project-agnostic? yes: a team that turns on an automatic finder needs a rule for when its output is filed, sampled, or discarded
+- Follow-up: M7; re-run on the master table v2 snapshots, then file the measured ones (filed `open`, with the check's command as the reproduction) per the guide
