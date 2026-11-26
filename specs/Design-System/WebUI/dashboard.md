@@ -451,7 +451,7 @@ Session card states side by side with the task card and the sidebar's cards:
 `components-workspacesidebar--width-960` for DASH-20/33. Parts:
 `task-details-milestonetracker--in-progress`, `--with-blocked-milestones`,
 `--all-completed`, `--early-stage`;
-`task-details-taskprogressviewer--milestones-view`;
+`pages-taskdetails--pie-popup`;
 `task-details-featurecatalog--early-research`, `--prioritized`,
 `--in-progress`, `--interactive`, `--empty`;
 `task-details-herocard--running`, `--docked-running`, `--completed`,
@@ -502,7 +502,7 @@ the ExecutorSummary dropdown — all need popup-open stories (below).
 - Popup-open: `components-taskfeed-taskfeedheader--repo-list-open`,
   `--status-list-open`; `task-feed-taskcard--progress-popup-open`;
   `components-layout-executorsummary--dropdown-open`;
-  `task-details-taskprogressviewer--sessions-view`.
+  `pages-taskdetails--pie-popup-sessions`.
 - Breakpoint edge: `components-workspacesidebar--width-560` and
   `--width-600` (rows vs cards at the threshold);
   `components-workspacesidebar--full-screen-nested-selected`.
