@@ -2395,7 +2395,7 @@
    (the admission library at both sites, the interim change of step 3 and the boost's time constant of 0.5 d).
 
 *** Deliverables
-    - [ ] The weekly gate in the admission library of =crates/ah-credentials=: the gating window
+    - [X] The weekly gate in the admission library of =crates/ah-credentials=: the gating window
       derived from =five_hour_limit_state= and the readings, never from a stored mark
       (=MAS-INV31=); the rule of the design (remaining weekly quota less the tapering reserve of =OD-37=
       against the expected consumption of the live sessions and the candidate up to the earlier of
@@ -2405,7 +2405,7 @@
     - [ ] The expected-duration input of the estimator (=OD-39=): recorded durations of finished
       sessions by agent and project, the campaign slot length where known, and a default; the burn
       rate is the ladder's, unchanged.
-    - [ ] The same library at both sites (=MAS-INV7=, =MAS-CON1=): the proxy host's stage-2 call and the
+    - [X] The same library at both sites (=MAS-INV7=, =MAS-CON1=): the proxy host's stage-2 call and the
       local launcher pass the gating window; the outcome of =OD-25= when every candidate is refused.
     - [ ] Status surfaces: the gating window and the headroom used in =ah credentials status=, the
       WebUI and the exporter; admissions and refusals by =window="five_hour"|"weekly"=; interrupted
@@ -2426,7 +2426,7 @@
     - spec: specs/Credentials-Management.md
       sections: Five-hour admission (Availability and the concurrency cap; Every binding path; Several slots; When no account passes; What the gate does not touch); Known Gaps (Multi-slot wiring in ah review codebase); Weekly-window admission; Authoritative invariants (MAS-INV5, MAS-INV31); Accounts known to be at a limit (rule 2); Durable Persistence and Lifecycle Preservation (item 2 and its implementation note)
       summary: S1: an account whose 5-hour limit is not present and that reports no window of 24 h or less (absent, or unknown with no rolling_5h row but a weekly reading) is decided by the weekly gate, at the configured cap while it decides and the smaller of it and 2 while it is Unavailable, never left to the configured cap untested; the weekly rule's reading details (percent-only row as capacity 100, a 1e-9 tolerance toward admission, a passed reset read as a fresh window). S2: the concurrency bound holds at every path that binds a new session (hints that start a new session, the proxy's load fallback, the local launcher's implicit choices) and no such path binds an account the gate refused; a hint that would is not honoured and the launch spills to the scored selection; with every account at its bound an interactive launch takes cap_override with a warning and any other waits with cause concurrency_cap; a weekly override is reported as weekly_override; the affinity of an AH session still live on its account stays outside the bound (MAS-INV5). S2b: the local launcher's every strategy (default, round-robin, highest-limit: their order, single-account shortcut and every-account-at-its-limit choice) and its account resolution (the single-active-account shortcut, a task's account hint and the configured default account, preferences like the proxy's hints per rule 2 of Accounts known to be at a limit) are bounded too; the person's pick at the interactive prompt stays outside the bound like --account (an assumption pending approval). S2c: a local continuation's re-binding is bounded too: a session that is not Live (at the launcher, a row not running) keeps its persisted account only below its bound when the gate does not refuse it, else chooses through the admission-aware scored selection over the accounts its persisted policy permits (persisted account included, so with no account with room the gate's override or the logged cap_override applies); the resume rule of Durable Persistence item 2 names the bound and the refusal as reasons to rotate; assumptions pending approval: the continuation selects as an interactive launch, and only a running row is live at the launcher (a crash-restored, interrupted row is a new binding). S3: the two local paths that hand an implicit choice to a child launch as --account are bounded too: the ah review codebase fan-out places one slot per reviewer through the admission-aware selection (live sessions counted, each reviewer counting the ones before it, the 5-hour and weekly gates, the configured cap), and the Manager's manifest-only triage launch chooses through it among the accounts [manager_agent.llm-policy] permits; assumption pending approval: both select as an interactive launch. Status: implemented at every binding path; the issue is closed.
-      commits: 696ad7fb410, a4ea62df8e
+      commits: 696ad7fb410, a4ea62df8e, 7685d3883d, ff7530c8be, de2aff8122
       approval: pending
     - spec: specs/Remote-LLM-Proxy-Account-Selection.md
       sections: Which account a session gets (steps 2, 3 and 5); the 201 answer's selection_reason
@@ -2436,21 +2436,21 @@
     - spec: specs/Account-Selection-Test-Strategy.md
       sections: Mutation list (MUT-115 to MUT-118, MUT-120); test catalog (SEL-T-125, SEL-T-126, SEL-T-133, SEL-T-135, SEL-T-136)
       summary: S1: SEL-T-126 and SEL-T-135 and MUT-115 to MUT-118 test the weekly gate deciding unknown and absent accounts with no window of 24 h or less instead of the interim configured cap. S2: SEL-T-136 and MUT-120 test the concurrency bound and the refusal at each binding path; SEL-T-125 and SEL-T-133 no longer expect a fallback above the cap. S2b: SEL-T-136 and MUT-120 cover the local launcher's other strategies and its account resolution steps. S2c: SEL-T-136 and MUT-120 cover a local continuation's persisted account and its fallback. S3: SEL-T-136 and MUT-120 cover the ah review codebase fan-out and the Manager's manifest-only triage account.
-      commits: 696ad7fb410, a4ea62df8e
+      commits: 696ad7fb410, a4ea62df8e, 7685d3883d, ff7530c8be, de2aff8122
       approval: pending
 
 *** Verification
     - test_name: test_weekly_gate_window_is_derived
       file: crates/ah-credentials/tests/weekly_admission.rs
       description: SEL-T-126 and SEL-P-S32 (the window part): present is gated on the 5-hour window, absent on the weekly one, unknown as before AL48; a 5-hour row appearing between two decisions moves the next decision; no stored mark.
-      status: pending
+      status: passing 2026-11-26 at agents a4764ff0b4 (landed with S1, 696ad7fb41)
       allowed_mocks: none (the production library over seeded readings)
       falsifying_mutation: MUT-107, an absent account is passed as not applicable or gated from a list: red
       vacuity_guard: at least one present, one absent and one unknown candidate per trace, and a trace in which a 5-hour row appears
     - test_name: test_weekly_admission_rule_and_reset_horizon
       file: crates/ah-credentials/tests/weekly_admission.rs
       description: SEL-T-127 and SEL-T-128: the worked case to the digit, admitted at equality and refused one point short, a percent-only row equal to the absolute-capacity row, consumption stopped at the reset.
-      status: pending
+      status: passing 2026-11-26 at agents a4764ff0b4 (landed with S1, 696ad7fb41)
       allowed_mocks: none
       falsifying_mutation: MUT-108 (consumption past the reset), MUT-109 (reserve dropped or misapplied), MUT-112 (live sessions left out): each red
       vacuity_guard: at least 3 live sessions and a candidate whose duration passes the reset
@@ -2464,14 +2464,14 @@
     - test_name: test_weekly_gate_failsafe_cap
       file: crates/ah-credentials/tests/weekly_admission.rs
       description: SEL-T-130: the absent-account bound while the gate is available, the smaller of the configured cap and 2 while Unavailable (stale weekly reading, no estimator level).
-      status: pending
+      status: passing 2026-11-26 at agents a4764ff0b4 (landed with S1, 696ad7fb41)
       allowed_mocks: none
       falsifying_mutation: MUT-111, the configured cap used while Unavailable: red
       vacuity_guard: one decision in each of the available, stale and no-estimator states
     - test_name: test_weekly_reserve_tapers
       file: crates/ah-credentials/tests/weekly_admission.rs
       description: SEL-T-134, OD-37: R(T_r) is R0 at and above 48 h to the reset, 0 at and below 6 h, linear between, monotone; the one-hour floor is 0 whenever the taper is 0; a case at 5 h to the reset that the constant reserve refuses and the tapered one admits.
-      status: pending
+      status: passing 2026-11-26 at agents a4764ff0b4 (landed with S1, 696ad7fb41)
       allowed_mocks: none
       falsifying_mutation: MUT-114, the reserve constant, or the floor applied while the taper is 0: red
       vacuity_guard: decisions at 49 h, 27 h, 7 h, 6 h and 5 h to the reset, one of them refused by the constant reserve and admitted by the taper
@@ -2659,6 +2659,14 @@
       =issues/2026-11-17-the-fail-safe-cap-of-25-is-not-enforced-on-the-proxys-own-binding-paths.org= is
       closed by deleting it. The fan-out now reads the rotation state like a launch does, so an unreadable
       =rotation-state.toml= fails the review instead of falling back to a fresh state.
+    - 2026-11-26, landing record and what remains. Landed on =agents=: S1 =696ad7fb41= (merge =2cb53e7d4e=),
+      S2 =a4ea62df8e= (=8625b36304=), S2b =7685d3883d= (=e2240d49ab=), S2c =ff7530c8be= (=3ab17678d9=), S3
+      =de2aff8122= (=fa70112df0=; it includes the fan-out's stale =--account= the S2c review found). The four S1
+      tests pass at =agents= =a4764ff0b4= (=just test-rust-package-focused ah-credentials --test weekly_admission=,
+      4/4, rc=0, nixos-ci-bare-001). Deliverables 1 and 3 are done. Open: the duration estimator (deliverable 2),
+      the status surfaces (4), the simulator and =X15= with the EWS6 rerun (5, =test_x15_weekly_admission_backtest=),
+      windows of 24 hours or less other than the 5-hour one (6) and the measured burn (7). The comparison of S3's
+      193 failed and 2 timed-out =ah-cli= tests against the clean base is still running (nixos-ci-bare-002).
 
 ** EWS10: The WebUI shows whether the expiry ordering decided a binding (Option A: two optional wire fields)
    :PROPERTIES:
