@@ -392,3 +392,12 @@ Entry format:
 - Category: guide-gap
 - Project-agnostic? yes
 - Follow-up: none from this session.
+
+## 2026-11-26 The refinement spec, the review template and the milestones linter disagree
+
+- Where: `specs/Spec-Writing.md` (ledger and round record, convergence gate clause 3 "a frame-challenge lens is empty"), `platform/specs/Review-Methodology.md` (the verbatim review template), `specs/Milestones-Files.md` (allowed subsection prefixes, `:depends_on:` to earlier milestones only)
+- What happened: generating prompts and ledgers for 75 clusters found three mismatches. (1) the required frame-challenge, is-this-the-right-design, red-team and scale lenses are not in the template, so a prompt built from the template cannot satisfy the gate; (2) the round record sections `**** Round <n>` have no home in the allowed subsection list, so the generated ledgers name the parent `*** Implementation Details (Rounds)` to pass the linter; (3) seams are neither symmetric nor acyclic, so `:depends_on:` cannot hold them and a second property carries them
+- Expected: the ledger format that `ah spec record-round` writes is accepted by `ah lint` without renaming, and the prompt template carries the lenses the gate checks
+- Category: spec-gap (three specs disagree), tool-gap (`ah lint` refinement-ledger mode needs `:generated_by:`)
+- Project-agnostic? yes: any project following the refinement process meets the same three mismatches
+- Follow-up: D15; M6 candidate for the ledger format
