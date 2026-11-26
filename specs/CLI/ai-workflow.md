@@ -1006,7 +1006,8 @@ size and digest check and each attachment showing in the composer). On success
 `ah ask` prints one line per file to stderr
 (`Attached [gemini]: a.md (1234 bytes, sha256 9f86d0…)`), and adds
 `"attachments": [{"name", "bytes", "sha256"}]` to each successful result in
-`--json`. A reviewer's answer can then be tied to exactly what it was given.
+`--json` (the key is absent from failed results and from runs without
+`--upload`). A reviewer's answer can then be tied to exactly what it was given.
 
 ☐ **`-v` records the delivery of every submission, whatever its outcome.**
 With `-v`, `ah ask` logs to stderr, per service, before it contacts the

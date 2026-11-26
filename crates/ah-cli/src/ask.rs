@@ -800,20 +800,22 @@ fn results_json(
     serde_json::json!({
         "question": question,
         "results": results.iter().map(|r| {
-            let attachments: Vec<crate::ask_upload::AttachedFile> = if r.error.is_none() {
-                uploads.iter().map(crate::ask_upload::AttachedFile::from).collect()
-            } else {
-                Vec::new()
-            };
-            serde_json::json!({
+            let mut entry = serde_json::json!({
                 "provider": r.provider,
                 "content": r.content,
                 "model": r.model,
                 "duration_ms": r.duration_ms,
                 "error": r.error,
                 "conversation_id": r.conversation_id,
-                "attachments": attachments,
-            })
+            });
+            // Only a successful result of a run with uploads says what it was
+            // given; the key is absent everywhere else.
+            if r.error.is_none() && !uploads.is_empty() {
+                let attachments: Vec<crate::ask_upload::AttachedFile> =
+                    uploads.iter().map(crate::ask_upload::AttachedFile::from).collect();
+                entry["attachments"] = serde_json::json!(attachments);
+            }
+            entry
         }).collect::<Vec<_>>()
     })
 }
@@ -1051,9 +1053,15 @@ mod tests {
             json["results"][0]["attachments"],
             serde_json::json!([{"name": "a.md", "bytes": 10, "sha256": "ab"}])
         );
-        assert_eq!(json["results"][1]["attachments"], serde_json::json!([]));
+        assert!(
+            json["results"][1].get("attachments").is_none(),
+            "a failed result names no attachments: {json}"
+        );
         let none = results_json("Q", &[ProviderResult::default()], &[]);
-        assert_eq!(none["results"][0]["attachments"], serde_json::json!([]));
+        assert!(
+            none["results"][0].get("attachments").is_none(),
+            "a run without --upload has no attachments key: {none}"
+        );
     }
 
     #[test]
