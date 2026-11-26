@@ -55,6 +55,31 @@ const APPROVAL: LayeredSetting = LayeredSetting {
     expected: "manual, judgement or automatic",
 };
 
+const SUMMARIZE_ON_EXPIRY: LayeredSetting = LayeredSetting {
+    env_var: "AH_MANAGER_CONVERSATION_SUMMARIZE_ON_EXPIRY",
+    env_key: "manager-conversation-summarize-on-expiry",
+    env_label: "Manager conversation summary on expiry",
+    file_key: "manager.conversation-summarize-on-expiry",
+    file_label: "[manager] conversation-summarize-on-expiry",
+    expected: "true or false",
+};
+
+/// A boolean in the configuration syntax.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Flag(bool);
+
+impl FromStr for Flag {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "true" | "yes" | "on" | "1" => Ok(Self(true)),
+            "false" | "no" | "off" | "0" => Ok(Self(false)),
+            other => Err(format!("{other:?} is not true or false")),
+        }
+    }
+}
+
 /// The approval policy's default (`specs/Manager-Agent.md` `FM-AREQ50`).
 pub const DEFAULT_APPROVAL_POLICY: &str = "judgement";
 
@@ -179,6 +204,9 @@ pub fn configured_conversations(
             if let Some(Positive(value)) = read(&HIDE_SETTLED_AFTER, &config.provenance) {
                 settings.hide_settled_after = value;
             }
+            if let Some(Flag(value)) = read(&SUMMARIZE_ON_EXPIRY, &config.provenance) {
+                settings.summarize_on_expiry = value;
+            }
         }
         Err(error) => {
             warn!(error = %format!("{error:#}"), "could not load configuration; conversations use the environment");
@@ -202,6 +230,9 @@ mod tests {
         assert!("/home/u/ah".parse::<Absolute>().is_ok());
         assert_eq!("manual".parse::<Policy>().unwrap().0, "manual");
         assert!("lenient".parse::<Policy>().is_err());
+        assert_eq!("true".parse::<Flag>().unwrap(), Flag(true));
+        assert_eq!("off".parse::<Flag>().unwrap(), Flag(false));
+        assert!("maybe".parse::<Flag>().is_err());
         assert!("ah".parse::<Absolute>().is_err());
     }
 }

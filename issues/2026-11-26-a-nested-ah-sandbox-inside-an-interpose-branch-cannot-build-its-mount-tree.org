@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-26
   :observed_in: agent-harbor =wa3b-impl-5= (WA3b slice 6, F1), home-pc, =f1_nested_sandbox_keeps_the_binding= (=crates/ah-cli/tests/branch_exec_interpose.rs=)
   :area: =crates/sandbox-core/src/process/fs_policy.rs= (the private mount tree), =crates/agentharborfs-interpose-shim/src/unix/mod.rs= (hooks reached by the sandbox's own setup)
@@ -43,3 +43,26 @@
   paths), and keep the shim, the endpoint and the branch id in the
   environment of the command it then starts, so that command and its
   descendants are bound.
+
+* Resolution (2026-11-26, WA3b slice 7)
+
+  The cause was as recorded: =ah sandbox= executes its setup helper
+  (=/proc/self/exe=) with the caller's environment, so a bound =ah sandbox=
+  started the helper with the interpose shim preloaded, and the helper's
+  mount-tree construction went through the shim. sandbox-core now starts the
+  helper without the shim (=withhold_interpose_shim=,
+  =crates/sandbox-core/src/process/setup_helper.rs=): the shim's entry is
+  removed from the helper's =LD_PRELOAD= (other preloaded libraries stay),
+  the forked child issues the =execve= system call directly so the shim's
+  exec hook cannot put it back, and the helper executes the workload with
+  the caller's whole =LD_PRELOAD= again, so the workload and its descendants
+  stay bound. =ah sandbox= carries the directory holding the inherited
+  binding's daemon endpoint across the sandbox's private =/tmp= and =/run=
+  (=inherited_interpose_runtime_dir=, =crates/ah-cli/src/sandbox.rs=).
+  =specs/Sandboxing/Local-Sandboxing-on-Linux.md= § 30 states it ("The
+  helper runs unbound").
+
+  Tests: =f1_nested_sandbox_keeps_the_binding= passes (Linux, home-pc,
+  2026-11-26; red before, as recorded above), and
+  =the_setup_helper_starts_without_the_interpose_shim= (sandbox-core unit
+  test).

@@ -2407,6 +2407,15 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                     )
                 },
             )?;
+            // The last object of an interpose session ends it.
+            runtime::release_interpose_session_if_empty(Path::new(socket_path)).map_err(
+                |error| {
+                    provider_error(
+                        &format!("release the AgentHarborFS session at {socket_path}"),
+                        error,
+                    )
+                },
+            )?;
             return Ok(());
         }
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -6550,7 +6559,9 @@ struct ReadonlyExport {
 /// delete`, which reach a branch through the daemon endpoint its working-copy
 /// record names rather than through a session of this process.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use runtime::{delete_interpose_branch, interpose_branch_is_served};
+pub use runtime::{
+    delete_interpose_branch, interpose_branch_is_served, release_interpose_session_if_empty,
+};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod runtime {
@@ -6624,8 +6635,18 @@ mod runtime {
             }
         }
 
+        fn socket(&self) -> PathBuf {
+            PathBuf::from(String::from_utf8_lossy(&self.identity.socket_path).into_owned())
+        }
+
+        /// Unmount the session this mount created, by its socket: the
+        /// supervisor serves any number of sessions, and every other one is
+        /// left running. A daemon that predates addressed requests answers
+        /// for its one session, which the identity check below still
+        /// distinguishes.
         fn unmount_if_current(&self) -> Result<()> {
-            let status = self.client.status_agentharborfs_interpose().map_err(|err| {
+            let socket = self.socket();
+            let status = self.client.status_agentharborfs_interpose_at(&socket).map_err(|err| {
                 anyhow!(
                     "failed to identify owned AgentHarborFS interpose supervisor session ({}): {err}",
                     self.identity.describe()
@@ -6649,7 +6670,7 @@ mod runtime {
             }
 
             self.client
-                .unmount_agentharborfs_interpose()
+                .unmount_agentharborfs_interpose_at(&socket)
                 .map_err(|err| {
                     anyhow!(
                         "failed to unmount owned AgentHarborFS interpose supervisor session ({}): {err}",
@@ -7386,6 +7407,46 @@ mod runtime {
             Ok(_) => Ok(true),
             Err(error) if format!("{error:#}").contains("(code 2)") => Ok(false),
             Err(error) => Err(error),
+        }
+    }
+
+    /// End the supervisor session serving the interpose daemon at
+    /// `socket_path` when it holds nothing anyone can use any more: no
+    /// branch but the default one and no snapshot. Returns whether it was
+    /// ended. Called after `ah branch delete` and `ah snapshot delete` of
+    /// an interpose object: the daemon "stops when `ah branch delete`
+    /// reclaims the branch" (`specs/CLI/snapshot.md` § `ah branch exec`,
+    /// "The binding belongs to the branch"), and the supervisor reclaims the
+    /// session's runtime directory with it. A daemon that is gone has
+    /// nothing to end. A session that still holds a branch (a child of the
+    /// deleted one, D1) or a snapshot (which `ah branch create
+    /// --from-snapshot` may still branch) keeps running.
+    pub fn release_interpose_session_if_empty(socket_path: &Path) -> Result<bool> {
+        if !socket_path.exists() {
+            return Ok(false);
+        }
+        let mut client = control_client(socket_path)?;
+        let branches = client.branch_list()?;
+        if branches.iter().any(|branch| branch.id.bytes().any(|byte| byte != b'0')) {
+            return Ok(false);
+        }
+        if !client.snapshot_list()?.is_empty() {
+            return Ok(false);
+        }
+        drop(client);
+        // The object the caller deleted is gone either way; a session the
+        // supervisor cannot end is reported, and its runtime directory is
+        // what remains of it.
+        match DaemonClient::new().unmount_agentharborfs_interpose_at(socket_path) {
+            Ok(()) => Ok(true),
+            Err(err) => {
+                tracing::warn!(
+                    socket = %socket_path.display(),
+                    error = %err,
+                    "could not end the emptied AgentHarborFS interpose session"
+                );
+                Ok(false)
+            }
         }
     }
 

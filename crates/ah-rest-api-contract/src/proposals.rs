@@ -71,6 +71,31 @@ pub struct CreateProposalResponse {
     pub policy_revision: Option<u64>,
 }
 
+/// The member of a `capability-denied` problem's `errors` that names the
+/// capability the policy denied (`specs/Department-SaaS-Connectors.md`
+/// § "What each effect does to a connector call": "`denied`: refused with
+/// `403` `capability-denied`").
+pub const DENIED_CAPABILITY_MEMBER: &str = "capability";
+
+/// The member of a `capability-denied` problem's `errors` that names the
+/// policy key (or the source) that decided the denial.
+pub const DENIED_KEY_MEMBER: &str = "key";
+
+/// The member that carries the current policy revision on a refusal of
+/// `POST /api/v1/proposals`, spelled as [`CreateProposalResponse`]'s
+/// `policy_revision` so that every answer to the gateway names it the same
+/// way (`specs/Interactive-Login-Requests.md` APR-AREQ11: "Every server answer
+/// to the gateway [...] carries the current policy revision"). A problem
+/// document has no typed place for it, so it is a member of `errors`, whose
+/// values are strings: the revision in decimal.
+pub const POLICY_REVISION_MEMBER: &str = "policy_revision";
+
+/// The policy revision a refusal carries ([`POLICY_REVISION_MEMBER`]), if it
+/// carries one that reads as a revision.
+pub fn problem_policy_revision(problem: &crate::ProblemDetails) -> Option<u64> {
+    problem.errors.get(POLICY_REVISION_MEMBER)?.first()?.trim().parse().ok()
+}
+
 /// An approve or reject decision (`POST /api/v1/proposals/{id}/approve|reject`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

@@ -612,6 +612,12 @@ pub struct ActiveSession {
     /// the blocking pool (`spawn_blocking`, or a writer's dedicated thread),
     /// never on a Tokio worker: it is held across file I/O and `fsync`.
     writer: Mutex<Option<ActiveSessionWriter>>,
+    /// Bumped each time an event reaches the session's recording through the
+    /// store (an upload, or the hub's own event mirrored there), so a reader
+    /// that follows the recording (the legacy stream's tail) reads it at once
+    /// instead of on its next poll. A `watch`: a bump between two reads is
+    /// never missed.
+    recorded: watch::Sender<u64>,
     /// What a recording append needs to know about the session (HHP-M5,
     /// owned by ingest: [`crate::ingest_facts`]).
     ingest: crate::ingest_facts::IngestSlot,
@@ -653,6 +659,7 @@ impl ActiveSession {
             tx,
             durable_offset: AtomicU64::new(0),
             writer: Mutex::new(None),
+            recorded: watch::channel(0).0,
             ingest: crate::ingest_facts::IngestSlot::default(),
         }
     }
@@ -1050,6 +1057,16 @@ impl ActiveSession {
     pub fn last_seq(&self) -> Option<EventSeq> {
         let next = lock(&self.fanout).next_seq;
         (next > 1).then(|| next - 1)
+    }
+
+    /// An event reached the session's recording: wake its recording readers.
+    pub fn notify_recorded(&self) {
+        self.recorded.send_modify(|count| *count = count.wrapping_add(1));
+    }
+
+    /// A receiver told each time an event reaches the session's recording.
+    pub fn watch_recorded(&self) -> watch::Receiver<u64> {
+        self.recorded.subscribe()
     }
 
     /// The live subscriber count.

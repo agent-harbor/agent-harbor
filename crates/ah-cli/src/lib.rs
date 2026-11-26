@@ -176,6 +176,7 @@ pub mod session_search_cmd;
 pub mod session_settle;
 pub mod session_traffic;
 pub mod session_watch;
+pub mod session_write;
 pub mod show_execution;
 pub mod snapshot_cmd;
 pub mod spec;

@@ -1,12 +1,12 @@
 ---
 title: Repository State Fetcher
 status: Draft
-last_updated: 2026-11-24
+last_updated: 2026-11-26
 ---
 
 # Repository State Fetcher
 
-<!-- cspell:words textconv autofetch unpushed refmap refspec refspec's injective symref taskpolicy partialclonefilter PRIO -->
+<!-- cspell:words textconv autofetch unpushed refmap refspec refspec's injective symref taskpolicy partialclonefilter PRIO NOFOLLOW ELOOP -->
 
 > **Status:** ◐ In progress. RSF-M1 stages 1 to 4 (the fetcher crate,
 > daemon-owned mirrors, rounds and the model store; the repository set, the
@@ -472,7 +472,12 @@ origin +refs/heads/*:<N>/heads/*`. The empty
    exclusive `flock(2)` on a close-on-exec descriptor opened
    `O_CREAT | O_RDWR` mode `0600` on Unix and an open with no sharing
    (`dwShareMode = 0`) on Windows, where a byte-range lock would not exclude
-   Reprobuild; a round takes it only after its probe found tips that differ
+   Reprobuild; on Unix the open also carries `O_NOFOLLOW` (amendment 36,
+   pending operator review): Reprobuild creates the file as a regular file,
+   so a symbolic link at `<pool>.repro-lock` is not its lock; the open then
+   fails (`ELOOP`), and so does the round, keep or retention that needed the
+   lock, with nothing written in the pool and nothing created at the link's
+   target; a round takes it only after its probe found tips that differ
    from `<N>/heads/*`, so an unchanged remote costs Reprobuild nothing; and
    every process the fetcher runs while it holds the lock is limited to 60
    seconds (or its own shorter limit) and ended at that limit with `SIGTERM`
