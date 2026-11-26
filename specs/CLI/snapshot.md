@@ -448,7 +448,14 @@ create` exits. It stops when `ah branch delete` reclaims the branch.
   `delete` deletes it without force: while a live process is bound to the
   branch the daemon refuses (`EBUSY`), the branch stays, and `ah branch
   delete` exits `1` naming it. A branch whose daemon is gone went with it,
-  and `delete` only discharges its record.
+  and `delete` only discharges its record. Each interpose branch made by
+  `ah branch create` has a daemon session of its own on this host, which
+  serves it, the branches made inside it and their snapshots; creating
+  another interpose branch, of this source or another, starts another
+  session and ends none. The session ends when `ah branch delete` or
+  `ah snapshot delete` removes the last branch or snapshot it holds, and
+  its runtime directory (the daemon's socket, status and log) is removed
+  with it.
 - The binding is filesystem isolation only, not a sandbox. A nested
   `ah sandbox` or `ah <agent>` inside `CMD` stays in the branch and binds every
   process it starts. Paths outside the source are the host's: a bound process
