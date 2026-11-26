@@ -145,6 +145,10 @@ impl BundleArgs {
         for (bundle_name, bundle_config) in &selected {
             let bundle =
                 PreparedBundle::prepare(bundle_name, bundle_config, &repo_root, self.format)?;
+            let budget = self.max_tokens.or(bundle_config.max_tokens);
+            if let Some(warning) = check_primer_cap(bundle_name, bundle_config, &bundle, budget)? {
+                report_primer_warning(&warning);
+            }
             prepared.push((bundle_name, *bundle_config, bundle));
         }
         for (bundle_name, bundle_config, bundle) in &prepared {
@@ -414,10 +418,13 @@ pub fn pack_bundle(
     max_tokens_override: Option<u64>,
 ) -> Result<String> {
     let prepared = PreparedBundle::prepare(name, config, repo_root, format_override)?;
+    let effective_max = max_tokens_override.or(config.max_tokens);
+    if let Some(warning) = check_primer_cap(name, config, &prepared, effective_max)? {
+        report_primer_warning(&warning);
+    }
     let packed = prepared.render_whole();
 
     // Self-check: warn if over token budget.
-    let effective_max = max_tokens_override.or(config.max_tokens);
     if let Some(budget) = effective_max {
         let estimated = estimate_tokens(&packed);
         if estimated > budget {
@@ -682,6 +689,61 @@ pub fn part_path(path: &Path, part: usize, parts: usize) -> PathBuf {
         ),
     };
     path.with_file_name(name)
+}
+
+/// Check a prepared bundle's primer against `[bundles.<name>]
+/// primer-max-share` of `budget` (`specs/CLI/ai-workflow.md` § "Primer cap").
+///
+/// Returns the warning to print when the primer is over the cap (or the cap
+/// has no budget to apply to), `None` when there is nothing to say, and an
+/// error when `primer-strict` refuses the bundle or the share is not a
+/// fraction in (0, 1]. Sizes are estimated as bytes / 4.
+pub fn check_primer_cap(
+    name: &str,
+    config: &BundleConfig,
+    bundle: &PreparedBundle,
+    budget: Option<u64>,
+) -> Result<Option<String>> {
+    let Some(share) = config.primer_max_share else {
+        return Ok(None);
+    };
+    if !share.is_finite() || share <= 0.0 || share > 1.0 {
+        anyhow::bail!(
+            "[bundles.{name}] primer-max-share must be greater than 0 and at most 1; got {share}"
+        );
+    }
+    let strict = config.primer_strict.unwrap_or(false);
+    let Some(budget) = budget else {
+        let message = format!(
+            "bundle {name:?} sets primer-max-share = {share} but no budget (--max-tokens or \
+             max-tokens), so the primer cap cannot be applied"
+        );
+        if strict {
+            anyhow::bail!("refusing to pack: {message}, and primer-strict is set");
+        }
+        return Ok(Some(format!("{message}; it is ignored")));
+    };
+    let primer_tokens = bundle.primer_section().map(|p| estimate_tokens(&p)).unwrap_or(0);
+    let cap = share * budget as f64;
+    if (primer_tokens as f64) <= cap {
+        return Ok(None);
+    }
+    let message = format!(
+        "bundle {name:?}: its primer is ~{primer_tokens} tokens (estimated as bytes/4), over \
+         primer-max-share = {share} of the budget of {budget} tokens (~{} tokens)",
+        cap.floor() as u64
+    );
+    if strict {
+        anyhow::bail!("refusing to pack {message}, and primer-strict is set");
+    }
+    Ok(Some(message))
+}
+
+/// Print a primer-cap warning to the user (stderr) and the log.
+#[allow(clippy::disallowed_methods)]
+fn report_primer_warning(warning: &str) {
+    warn!(warning, "primer cap");
+    eprintln!("Warning: {warning}");
 }
 
 /// How the pack names `path`: relative to the bundle repository.
@@ -1809,5 +1871,108 @@ max-tokens = 50000
         .await
         .unwrap();
         assert_eq!(listing(&whole_dir), vec!["sized.md".to_string()]);
+    }
+
+    // ── primer cap (specs/CLI/ai-workflow.md § "Primer cap") ────────────
+
+    fn capped(share: Option<f64>, strict: Option<bool>) -> BundleConfig {
+        BundleConfig {
+            primer_max_share: share,
+            primer_strict: strict,
+            ..demo_config()
+        }
+    }
+
+    /// The primer (~1000 tokens) against a budget of 4000: share 0.2 caps it
+    /// at 800 and warns, share 0.5 does not; strict turns the warning into a
+    /// refusal of pack_bundle (which ah ask --attach-bundle uses too).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn primer_over_its_share_warns_and_under_strict_is_refused() {
+        let dir = sized_repo(4000, &[400]);
+        let bundle = prepared(dir.path());
+        let over = check_primer_cap("sized", &capped(Some(0.2), None), &bundle, Some(4000))
+            .unwrap()
+            .expect("a primer over its cap warns");
+        assert!(
+            over.contains("primer-max-share = 0.2") && over.contains("~800 tokens"),
+            "{over}"
+        );
+        assert_eq!(
+            check_primer_cap("sized", &capped(Some(0.5), None), &bundle, Some(4000)).unwrap(),
+            None
+        );
+        assert_eq!(
+            check_primer_cap("sized", &capped(None, Some(true)), &bundle, Some(10)).unwrap(),
+            None
+        );
+
+        let config = BundleConfig {
+            max_tokens: Some(4000),
+            ..capped(Some(0.2), None)
+        };
+        pack_bundle("sized", &config, dir.path(), None, None).expect("not strict: packs");
+        let strict = BundleConfig {
+            primer_strict: Some(true),
+            ..config
+        };
+        let err = pack_bundle("sized", &strict, dir.path(), None, None).unwrap_err();
+        assert!(format!("{err:#}").contains("primer-strict"), "{err:#}");
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn primer_cap_without_a_budget_warns_or_under_strict_refuses() {
+        let dir = sized_repo(400, &[400]);
+        let bundle = prepared(dir.path());
+        let warning = check_primer_cap("sized", &capped(Some(0.5), None), &bundle, None).unwrap();
+        assert!(warning.unwrap().contains("ignored"));
+        assert!(check_primer_cap("sized", &capped(Some(0.5), Some(true)), &bundle, None).is_err());
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn primer_max_share_outside_zero_to_one_is_a_configuration_error() {
+        let dir = sized_repo(400, &[400]);
+        let bundle = prepared(dir.path());
+        for share in [0.0, -0.1, 1.5, f64::NAN] {
+            let err = check_primer_cap("sized", &capped(Some(share), None), &bundle, Some(1000))
+                .expect_err("an out-of-range share is refused");
+            assert!(
+                format!("{err}").contains("[bundles.sized] primer-max-share"),
+                "{err}"
+            );
+        }
+        assert!(check_primer_cap("sized", &capped(Some(1.0), None), &bundle, Some(1000)).is_ok());
+    }
+
+    /// A strict refusal in a glob selection writes no bundle at all, even
+    /// one that sorts before the refused bundle.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_strict_primer_refusal_writes_no_bundle_of_the_selection() {
+        let repo = sized_repo(4000, &[400]);
+        let config = config_with_bundles(serde_json::json!({
+            "spec-a-fine": { "include": ["docs/*.md"], "max-tokens": 4000 },
+            "spec-b-heavy": {
+                "primer": ["primer.md"], "include": ["docs/*.md"], "max-tokens": 4000,
+                "primer-max-share": 0.2, "primer-strict": true
+            },
+        }));
+        let scratch = tempfile::tempdir().unwrap();
+        let out_dir = scratch.path().join("bundles");
+        let err = BundleArgs {
+            out: None,
+            out_dir: Some(out_dir.clone()),
+            ..bundle_args("spec-*", Path::new("unused"))
+        }
+        .run(&config, Some(repo.path().to_str().unwrap()))
+        .await
+        .expect_err("the strict primer cap refuses");
+        assert!(format!("{err:#}").contains("spec-b-heavy"), "{err:#}");
+        let written: Vec<_> = std::fs::read_dir(&out_dir)
+            .map(|entries| entries.map(|e| e.unwrap().path()).collect())
+            .unwrap_or_default();
+        assert!(written.is_empty(), "nothing is written; found {written:?}");
     }
 }

@@ -270,3 +270,36 @@ fn bundle_over_max_tokens_is_split_into_numbered_parts() {
     assert!((0..8).all(|j| stdout.contains(&format!("FEATURE-{j}\n"))));
     assert!(stderr.contains("never split"), "{stderr}");
 }
+
+// ── a primer over primer-max-share warns, and under primer-strict fails ──
+#[test]
+fn bundle_primer_over_its_share_warns_or_is_refused_when_strict() {
+    let primer = format!("GLOSSARY\n{}\n", "g".repeat(8000));
+    let config = |strict: bool| {
+        format!(
+            "[bundles.probe]\nprimer = [\"specs/Glossary.md\"]\ninclude = [\"specs/Feature-*.md\"]\n\
+             max-tokens = 10000\nprimer-max-share = 0.1\nprimer-strict = {strict}\n"
+        )
+    };
+    let files = [
+        ("specs/Glossary.md", primer.as_str()),
+        ("specs/Feature-One.md", "ONE\n"),
+    ];
+
+    let lenient = Fixture::new(&config(false), &files);
+    let out = lenient.home.join("probe.md");
+    let (_, stderr) = lenient.ah_ok(&["bundle", "probe", "--out", out.to_str().unwrap()]);
+    assert!(stderr.contains("primer-max-share = 0.1"), "{stderr}");
+    assert!(out.is_file(), "a warning still writes the bundle");
+
+    let strict = Fixture::new(&config(true), &files);
+    let out = strict.home.join("probe.md");
+    let output = strict.ah(&["bundle", "probe", "--out", out.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "strict refuses; stderr:\n{stderr}"
+    );
+    assert!(stderr.contains("primer-strict"), "{stderr}");
+    assert!(!out.exists(), "a refused bundle writes nothing");
+}

@@ -89,6 +89,17 @@ pub struct BundleConfig {
     /// may split) when the produced pack exceeds this.
     #[serde(rename = "max-tokens", skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u64>,
+
+    /// Optional cap on the primer's share of the budget: a fraction greater
+    /// than 0 and at most 1 of `max-tokens`. Packing warns when the primer's
+    /// estimated size exceeds it. Unset means no cap.
+    #[serde(rename = "primer-max-share", skip_serializing_if = "Option::is_none")]
+    pub primer_max_share: Option<f64>,
+
+    /// When `true`, a primer over `primer-max-share` (or a cap with no budget
+    /// to apply it to) is refused instead of warned about. Defaults to `false`.
+    #[serde(rename = "primer-strict", skip_serializing_if = "Option::is_none")]
+    pub primer_strict: Option<bool>,
 }
 
 impl BundleConfig {
@@ -133,8 +144,12 @@ primer     = ["specs/Glossary.md"]
 header     = "Foo subsystem"
 format     = "markdown"
 max-tokens = 80000
+primer-max-share = 0.25
+primer-strict = true
 "#;
         let config: BundleConfig = toml::from_str(toml).unwrap();
+        assert_eq!(config.primer_max_share, Some(0.25));
+        assert_eq!(config.primer_strict, Some(true));
         assert_eq!(config.include, vec!["specs/**/*.md", "crates/foo/**"]);
         assert_eq!(config.primer, vec!["specs/Glossary.md"]);
         assert_eq!(config.header.as_deref(), Some("Foo subsystem"));
@@ -150,6 +165,8 @@ max-tokens = 80000
         assert!(config.header.is_none());
         assert_eq!(config.format_or_default(), BundleFormat::Markdown);
         assert!(config.max_tokens.is_none());
+        assert!(config.primer_max_share.is_none());
+        assert!(config.primer_strict.is_none());
     }
 
     #[test]
