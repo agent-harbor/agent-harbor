@@ -159,6 +159,14 @@ these two limits where they can be enforced:
   the home region only, and the instance count includes instances `ah` does
   not manage. The instance-type allowlist bounds each instance's vCPUs.
 
+  **Known gap in a shared account.** If other workloads in the home region
+  already exceed the limits, both alarms are in alarm from their first
+  evaluation and carry no signal; the count limits then rest on `ah` and the
+  doctor alone. The vCPU metric has no tag dimension, and counting only
+  `ah:managed` instances would need an account-wide CloudWatch setting
+  ("resource tags for telemetry") that the module does not own. See
+  [the issue](../../../issues/2026-11-26-the-aws-modules-limit-alarms-count-the-whole-region-so-they-are-always-in-alarm-in-a-shared-account.org).
+
 The [contract's "Reference module decisions"](../../../specs/Cloud-VM-AWS-Account-Contract.md#reference-module-decisions)
 section records these and the module's other choices.
 

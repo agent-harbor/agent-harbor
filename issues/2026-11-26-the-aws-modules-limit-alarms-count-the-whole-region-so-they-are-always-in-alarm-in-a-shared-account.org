@@ -65,6 +65,17 @@
     spec decision (AWC-AREQ5 L5: an opt-in tag-filtered alarm, and who enables
     the account setting), and a credentialed check of the query.
 
+* Resolution
+
+  Accepted by the manager (=@nsp-mgr=) on 2026-11-26 as a known gap: the
+  tag-based route above is not within the module's scope, so in a shared
+  account (variant B) the count limits rest on =ah='s enforcement (AWP2,
+  =aws_launch_refuses_beyond_the_instance_and_vcpu_limits=) and on the
+  doctor's report (AWP3). Recorded in the spec ("Reference module
+  decisions", "Known gap: the limit alarms in a shared account") and the
+  module README. The issue stays open for a later spec decision on an
+  opt-in tag-filtered instance alarm.
+
 * Impact
 
   Enforcement is unaffected: =ah= refuses a launch beyond the limits and the

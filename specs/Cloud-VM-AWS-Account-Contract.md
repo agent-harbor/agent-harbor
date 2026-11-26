@@ -319,6 +319,17 @@ AWC-AREQ3 and AWC-AREQ5 L5 above.
   fires early, never late. AWC-AREQ8's list of the module's parts now names
   these "limit alarms" instead of "quotas", a wording change that follows
   from this answer and nothing more.
+- **Known gap: the limit alarms in a shared account** (_confirmed by the
+  manager 2026-11-26_). In an account that runs other workloads, such as the
+  reference deployment's variant B (AWC-AREQ8), the region already exceeds
+  `limits.vcpus` and `limits.instances` before any session starts, so both
+  alarms are in alarm from their first evaluation and carry no signal. EC2's
+  vCPU usage metric has no tag dimension, and a tag-filtered instance count
+  needs an account-wide CloudWatch setting outside the module's scope. In a
+  shared account the count limits therefore rest on `ah`'s enforcement
+  (AWP2) and the doctor's report (AWP3) only; in a dedicated account the
+  alarms work as described above. Tracked in
+  [the limit-alarms issue](../issues/2026-11-26-the-aws-modules-limit-alarms-count-the-whole-region-so-they-are-always-in-alarm-in-a-shared-account.org).
 - **`iam:PassRole` of the guest role (AWC-AREQ3, amended).** The one
   exception to the provisioner's "nothing in IAM": `iam:PassRole` of the
   guest instance profile's role ARN only, with the condition
