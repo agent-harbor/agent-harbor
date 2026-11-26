@@ -33,7 +33,6 @@ import wave
 from pathlib import Path
 
 FRAME_BYTES = 640  # 20 ms of 16 kHz PCM16
-TRAILING_SILENCE_FRAMES = 75  # 1.5 s after each question: the turn ends on its own
 
 # The brief's questions (demo_brief.py), one per delegation case, then the end.
 QUESTIONS = [
@@ -113,18 +112,40 @@ async def run_call(url, *, talker, fixtures, turn_timeout=60.0, end_timeout=30.0
         # Let the opening finish playing before the first question.
         await wait_for(lambda e: e == {"type": "state", "state": "listening"} or e["type"] == "ended", opening_timeout)
 
-        silence = bytes(FRAME_BYTES)
+        # The microphone: one 20 ms frame every 20 ms for the whole call, as a browser
+        # sends it; silence unless a question is being "spoken". Turn detection counts
+        # frames, so a turn Smart Turn holds open ends only when the silence keeps coming.
+        speech: asyncio.Queue = asyncio.Queue()
+        sent_all = {}
+
+        async def microphone():
+            loop = asyncio.get_running_loop()
+            t0, n = loop.time(), 0
+            silence = bytes(FRAME_BYTES)
+            while not ws.closed:
+                try:
+                    frame = speech.get_nowait()
+                except asyncio.QueueEmpty:
+                    frame = silence
+                if isinstance(frame, asyncio.Event):  # the end of one question's frames
+                    frame.set()
+                    continue
+                await ws.send_bytes(frame)
+                n += 1
+                await asyncio.sleep(max(0.0, t0 + n * 0.02 - loop.time()))
+
+        mic = asyncio.create_task(microphone())
         for question, wav in fixtures:
             turn = {"question": question, "user": "", "reply": ""}
             report["turns"].append(turn)
             pcm = read_pcm(Path(wav))
             pcm += bytes(-len(pcm) % FRAME_BYTES)
-            t0 = asyncio.get_running_loop().time()
-            frames = [pcm[i:i + FRAME_BYTES] for i in range(0, len(pcm), FRAME_BYTES)]
-            frames += [silence] * TRAILING_SILENCE_FRAMES
-            for n, frame in enumerate(frames):  # real time, as a microphone delivers it
-                await ws.send_bytes(frame)
-                await asyncio.sleep(max(0.0, t0 + (n + 1) * 0.02 - asyncio.get_running_loop().time()))
+            done = asyncio.Event()
+            for i in range(0, len(pcm), FRAME_BYTES):
+                speech.put_nowait(pcm[i:i + FRAME_BYTES])
+            speech.put_nowait(done)
+            sent_all[question] = done
+            await done.wait()
             try:
                 user = await wait_for(lambda e: (e["type"] == "transcript" and e["role"] == "user")
                                       or e["type"] == "ended", turn_timeout)
@@ -138,7 +159,7 @@ async def run_call(url, *, talker, fixtures, turn_timeout=60.0, end_timeout=30.0
                 report["errors"].append(f"turn {question!r}: timed out")
             if report["ended"]:
                 break
-            # Keep the line open (silence) until the reply has been heard, as a listener would.
+            # Listen (silence keeps flowing) until the reply has been heard.
             try:
                 await wait_for(lambda e: e == {"type": "state", "state": "listening"} or e["type"] == "ended",
                                turn_timeout)
@@ -151,6 +172,7 @@ async def run_call(url, *, talker, fixtures, turn_timeout=60.0, end_timeout=30.0
                 report["errors"].append("the call did not end after the goodbye")
                 await ws.send_json({"type": "hangup"})
                 await wait_for(lambda e: e["type"] == "ended", 10)
+        mic.cancel()
         reader.cancel()
     report["problems"] = check(report)
     return report

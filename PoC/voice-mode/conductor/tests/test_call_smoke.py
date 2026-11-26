@@ -4,9 +4,11 @@
 server, before it runs against the GPU servers in a granted window.
 
 Doubles, and why (as in test_call_server.py): the fake talker over a real
-WebSocket stands in for the GPU talker; ScriptedDetector ends each turn at a
-known frame, so the test does not depend on VAD judging synthetic tones;
-FakeSTT returns the words the fixtures would say. The fixtures are tones
+WebSocket stands in for the GPU talker; EnergyDetector starts a turn on the
+first non-silent frame and ends it after a set number of silent frames, so
+the test does not depend on VAD judging synthetic tones, while the turn still
+follows the audio the client actually streams; FakeSTT returns the words the
+fixtures would say. The fixtures are tones
 written to WAV files here: no `say` on this host, and nothing is played.
 """
 
@@ -16,6 +18,9 @@ from pathlib import Path
 
 import numpy as np
 
+import time
+
+from audio_io import FRAME_BYTES
 from test_call_server import Harness
 from test_realtime import Server
 
@@ -23,6 +28,33 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "call-demo"))
 import smoke  # noqa: E402
 
 FRAMES_PER_WAV = 40  # 0.8 s of 16 kHz audio per fixture
+
+
+class EnergyDetector:
+    """A turn starts on a non-silent frame and ends after `end_after` silent frames."""
+
+    def __init__(self, end_after):
+        self.end_after = end_after
+        self.speaking = self.turn_open = False
+        self.quiet = 0
+        self.last_probability = 0.9
+
+    async def process(self, frame):
+        now = time.time()
+        loud = any(frame)
+        if loud and not self.turn_open:
+            self.speaking = self.turn_open = True
+            self.quiet = 0
+            return [("speech_started", now)]
+        if self.turn_open:
+            self.quiet = 0 if loud else self.quiet + 1
+            if self.quiet >= self.end_after:
+                self.speaking = self.turn_open = False
+                return [("pause", now, now - 0.2), ("turn_complete", now, "smart turn")]
+        return []
+
+    def take_pre_roll(self):
+        return [bytes(FRAME_BYTES)]
 
 
 def tone_wav(path: Path):
@@ -39,13 +71,9 @@ def tone_wav(path: Path):
 async def test_vuc_d1_smoke_client_runs_a_call_and_checks_it(tmp_path):
     questions = ["Which job is it on?", "Okay, goodbye."]
     wavs = [tone_wav(tmp_path / f"q{i}.wav") for i in range(len(questions))]
-    # Each fixture is followed by 1.5 s of silence (75 frames): turn 1 ends at its last
-    # frame; turn 2 starts after it.
-    step = FRAMES_PER_WAV + smoke.TRAILING_SILENCE_FRAMES
-    script = {0: "start", FRAMES_PER_WAV - 1: "end", step: "start", step + FRAMES_PER_WAV - 1: "end"}
     async with Server("subset", canned="It is on Merge matrices.") as talker:
         talker.args.speed = 20.0
-        async with Harness(talker, stt_texts=questions, script=script) as h:
+        async with Harness(talker, stt_texts=questions, detector=lambda: EnergyDetector(30)) as h:
             url = str(h.server.make_url("/call-demo/ws")).replace("http", "ws", 1)
             report = await smoke.run_call(url, talker="minicpm", fixtures=list(zip(questions, wavs)),
                                           turn_timeout=20, end_timeout=20)
@@ -65,3 +93,20 @@ def test_vuc_d1_smoke_checks_report_what_failed():
     assert any("did not end user_requested" in p for p in problems)
     assert any("no opening" in p for p in problems)
     assert any("no reply" in p for p in problems)
+
+
+async def test_vuc_d1_smoke_keeps_the_microphone_open_so_a_held_turn_ends(tmp_path):
+    """A turn Smart Turn holds open ends only by the silence fallback, which counts
+    frames: the client must keep streaming silence like a microphone, not go quiet
+    after its 1.5 s of trailing silence (found in window 1, 2026-11-26)."""
+    questions = ["Which job is it on?", "Okay, goodbye."]
+    wavs = [tone_wav(tmp_path / f"q{i}.wav") for i in range(len(questions))]
+    # Every turn ends only 200 silent frames (4 s) after its speech: past any fixed
+    # trailing silence a client might send, as when Smart Turn holds a turn open.
+    async with Server("subset", canned="Goodbye.") as talker:
+        talker.args.speed = 20.0
+        async with Harness(talker, stt_texts=questions, detector=lambda: EnergyDetector(200)) as h:
+            url = str(h.server.make_url("/call-demo/ws")).replace("http", "ws", 1)
+            report = await smoke.run_call(url, talker="minicpm", fixtures=list(zip(questions, wavs)),
+                                          turn_timeout=20, end_timeout=20)
+    assert report["ended"] == "user_requested", report
