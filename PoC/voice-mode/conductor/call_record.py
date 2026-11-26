@@ -9,7 +9,9 @@ his to delete. One directory per call:
 
     <root>/<call-id>/            0700
       call.json                  0600  kind, talker, brief, times, end reason,
-                                       transcript, findings, timings, decisions
+                                       transcript, findings, timings, decisions,
+                                       and the trace: every stage the conductor marked
+                                       (VAD, Smart Turn, STT, talker, brain, ...)
       turns/turn-NNN.wav         0600  each user turn as STT received it (16 kHz mono PCM16)
 
 Files are created with their final mode (os.open with 0o600), never widened
@@ -49,7 +51,18 @@ class CallRecord:
         _mkdir_private(self.dir)
         self.data = {"call_id": call_id, "label": LABEL, "kind": kind, "talker": talker,
                      "brief_title": brief_title, "started": time.time(), "transcript": [], "findings": [],
-                     "timings": [], "decisions": [], "turn_audio": [], "ended": None}
+                     "timings": [], "decisions": [], "turn_audio": [], "ended": None,
+                     # One clock for the whole trace: the conductor's (time.time(), which every
+                     # stage is marked with), as seconds since this record opened ("rel").
+                     "clock": {"wall0": time.time(), "unit": "s"}, "trace": []}
+
+    def trace(self, event: dict):
+        """One stage the conductor marked ({"stage", "t", ...}), kept with its offset on the call's clock."""
+        entry = dict(event)
+        t = entry.get("t")
+        if isinstance(t, (int, float)):
+            entry["rel"] = round(max(0.0, t - self.data["clock"]["wall0"]), 4)
+        self.data["trace"].append(entry)
 
     def add_turn_audio(self, turn: int, pcm16k: bytes) -> str:
         """Write one user turn as a WAV; its path relative to the record."""

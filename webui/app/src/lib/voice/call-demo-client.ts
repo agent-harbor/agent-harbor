@@ -48,6 +48,20 @@ export interface CallDemoRing {
 }
 
 /** Every message the server sends, plus the client's own error and end. */
+/**
+ * The thinking assistant's activity on one turn: asked (with what the user
+ * said), then its outcome: a finding, nothing to add, a finding dropped as
+ * superseded, or a failed request. `secs` is how long it took.
+ */
+export interface CallDemoBrainActivity {
+  turn: number;
+  state: 'asked' | 'finding' | 'nothing' | 'dropped' | 'failed';
+  question?: string;
+  text?: string;
+  secs?: number;
+  status?: string;
+}
+
 export type CallDemoEvent =
   | { type: 'hello'; kinds: CallDemoKind[] }
   | ({ type: 'ring' } & CallDemoRing)
@@ -62,6 +76,7 @@ export type CallDemoEvent =
       interrupted?: boolean;
     }
   | { type: 'finding'; turn: number; text: string }
+  | ({ type: 'brain' } & CallDemoBrainActivity)
   | { type: 'timing'; turn: number; what: 'opening' | 'reply' | 'finding'; secs: number }
   | { type: 'decision'; turn: number; text: string }
   | { type: 'ended'; reason: string }

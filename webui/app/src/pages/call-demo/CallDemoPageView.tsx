@@ -109,6 +109,7 @@ export function CallDemoPageView(vm: CallDemoPageVM) {
           endedReason={vm.endedReason()}
           talker={vm.talkerInCall()}
           entries={vm.entries()}
+          brain={vm.brain()}
           timings={vm.timings()}
           decisions={vm.decisions()}
           brief={vm.brief()}

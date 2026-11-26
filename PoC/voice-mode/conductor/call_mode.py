@@ -239,6 +239,8 @@ class CallConductor(Conductor):
 
     def mark(self, stage, t=None, turn=None, **data):
         event = super().mark(stage, t, turn, **data)
+        if self.record is not None:
+            self.record.trace(event)
         if self.answered and not self.ended:
             self._forward(stage, event)
         return event
@@ -281,7 +283,27 @@ class CallConductor(Conductor):
                                "secs": round(event["t"] - eos, 3)})
         elif stage == "note_injected":
             self.emit({"type": "finding", "turn": event.get("turn"), "text": event.get("text")})
-        elif stage == "brain_done" and event.get("decision"):
+        elif stage == "brain_sent":
+            # The thinking assistant's activity, shown live on the page (window 2:
+            # the operator could not tell whether it did anything).
+            asked = [(self.turns.get(n) or {}).get("text") or "" for n in event.get("turns") or []]
+            self.emit({"type": "brain", "turn": event.get("turn"), "state": "asked",
+                       "question": " ".join(a for a in asked if a).strip()})
+        elif stage == "brain_done":
+            outcome = {"type": "brain", "turn": event.get("turn"), "secs": round(event.get("secs") or 0.0, 3)}
+            if event.get("status") not in (None, "completed"):
+                outcome.update(state="failed", status=event.get("status"))
+            elif event.get("note"):
+                outcome.update(state="finding", text=event["note"])
+            else:
+                outcome.update(state="nothing")
+            self.emit(outcome)
+            self._decision(event)
+        elif stage == "brain_note_dropped":
+            self.emit({"type": "brain", "turn": event.get("turn"), "state": "dropped", "text": event.get("note")})
+
+    def _decision(self, event):
+        if event.get("decision"):
             # The decision contract: the brain reports a decision only after
             # the user's OK to its read-back (../brain/brain.py, CALL_BRIEF).
             decision = {"turn": event.get("turn"), "text": event["decision"], "t": event["t"]}

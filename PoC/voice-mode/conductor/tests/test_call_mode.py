@@ -376,3 +376,72 @@ async def test_vuc_d1_timings_reach_the_page():
         # From the turn's end of speech (the VAD's) to the reply's first audible sample.
         assert reply["turn"] == 1 and 0 < reply["secs"] < 10
         await stop(c, talker, out, tasks)
+
+
+async def test_vuc_d1_the_call_record_keeps_the_whole_trace_on_one_clock(tmp_path):
+    """Every stage the conductor marks (VAD, Smart Turn, STT, talker, brain) is
+    kept in call.json's trace, each stamped with seconds since the record opened."""
+    import json as _json
+
+    from call_record import CallRecord
+
+    async with Server("subset", canned="Merge matrices is still running.") as server:
+        server.args.speed = 20.0
+        record = CallRecord(tmp_path, "call-8", kind="urgent", talker="minicpm", brief_title="Fixture")
+        c, talker, events, out, tasks = await make_call(server, script={0: "start", 20: "end"},
+                                                        stt_texts=["Which job?"], record=record)
+        await c.answer()
+        await until(lambda: any(r.get("done") for r in c.responses.values()), "the opening reply ends")
+        for _ in range(30):
+            await c.on_frame(SILENCE)
+            await asyncio.sleep(0.01)
+        await until(lambda: any(e["type"] == "timing" and e["what"] == "reply" for e in events), "a reply is timed")
+        await c.end("client_closed")
+        record.close(c)
+        await stop(c, talker, out, tasks)
+    data = _json.loads((tmp_path / "call-8" / "call.json").read_text())
+    assert data["clock"]["unit"] == "s" and data["clock"]["wall0"] > 0
+    stages = [e["stage"] for e in data["trace"]]
+    for stage in ("stt_request", "stt_result", "talker_response_created", "talker_first_audio_chunk",
+                  "talker_response_done", "call_ended"):
+        assert stage in stages, stage
+    assert all(e["rel"] >= 0 for e in data["trace"])
+    assert next(e for e in data["trace"] if e["stage"] == "stt_result")["text"] == "Which job?"
+
+
+@pytest.mark.parametrize("reply,outcome", [("It merged at noon.", "finding"), (None, "nothing")])
+async def test_vuc_d1_the_thinking_assistants_activity_reaches_the_page(reply, outcome):
+    """Window 2: the operator could not tell whether the thinking assistant did
+    anything. Each time it is asked, the page hears it, and hears its outcome:
+    a finding, or nothing to add."""
+    from brain_client import FakeBrainClient
+
+    async with Server("subset", canned="Let me check.") as server:
+        server.args.speed = 20.0
+        talker = RealtimeTalker(server.url, instructions="x")
+        await talker.connect()
+        events = []
+        args = parse_args(["--input-wav", "x.wav", "--note-grace", "0.3"])
+        brain = FakeBrainClient([reply], delay=0.1)
+        c = CallConductor(args, talker, FakeSTT(["Has it merged?"]), brain, Timeline(out=io.StringIO()),
+                          ScriptedDetector({0: "start", 20: "end"}), kind="urgent", summary=SUMMARY,
+                          emit=events.append)
+        out = WsOutput(c.player, lambda pcm: None)
+        out.start()
+        tasks = [asyncio.create_task(c.talker_loop()), asyncio.create_task(c.ticker()),
+                 asyncio.create_task(c.brain_loop())]
+        await c.answer()
+        await until(lambda: any(r.get("done") for r in c.responses.values()), "the opening reply ends")
+        for _ in range(30):
+            await c.on_frame(SILENCE)
+            await asyncio.sleep(0.01)
+        await until(lambda: any(e["type"] == "brain" and e["state"] != "asked" for e in events),
+                    "the brain's outcome reaches the page")
+        await c.end("client_closed")
+        await stop(c, talker, out, tasks)
+    brain_events = [e for e in events if e["type"] == "brain"]
+    assert brain_events[0] == {"type": "brain", "turn": 1, "state": "asked", "question": "Has it merged?"}
+    done = brain_events[-1]
+    assert done["state"] == outcome and done["turn"] == 1 and done["secs"] >= 0
+    if reply:
+        assert done["text"] == reply

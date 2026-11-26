@@ -37,8 +37,9 @@ def brief(kind):
 
 
 class Harness:
-    def __init__(self, talker_server, stt_texts=(), script=None, detector=None, **server_kw):
+    def __init__(self, talker_server, stt_texts=(), script=None, detector=None, brain=None, **server_kw):
         self.talker_server = talker_server
+        self.brain = brain  # a factory of the call's brain (FakeBrainClient), or None
         self.stt_texts = list(stt_texts)
         self.script = script or {}
         self.detector = detector  # a factory; default ScriptedDetector(script)
@@ -52,7 +53,8 @@ class Harness:
         talker = RealtimeTalker(self.talker_server.url, instructions="x")
         await talker.connect()
         args = parse_args(["--note-grace", "0.3"])
-        return Parts(args=args, talker=talker, stt=FakeSTT(self.stt_texts), brain=None,
+        return Parts(args=args, talker=talker, stt=FakeSTT(self.stt_texts),
+                     brain=self.brain() if self.brain else None,
                      detector=self.detector() if self.detector else ScriptedDetector(self.script),
                      timeline=Timeline(out=io.StringIO()))
 
@@ -137,6 +139,37 @@ async def test_vuc_d1_answer_hear_and_hang_up():
             assert (await next_json(page, "ended")) == {"type": "ended", "reason": "client_closed"}
             assert h.call_server.ring is None
             assert h.call_server.calls[0]["ended"] == "client_closed"
+            await page.close()
+            await other.close()
+
+
+async def test_vuc_d1_the_thinking_assistants_finding_reaches_the_answering_page():
+    # Window 2 (2026-11-26): the record held two findings, the page's box none.
+    # Two pages are open, as in that window; the finding goes to the one that answered.
+    from brain_client import FakeBrainClient
+
+    async with Server("subset", canned="Let me check that.") as talker:
+        talker.args.speed = 20.0
+        async with Harness(talker, stt_texts=["Has it merged?"], script={5: "start", 30: "end"},
+                           brain=lambda: FakeBrainClient(["It merged at noon."], delay=0.2)) as h:
+            other, page = await h.page(), await h.page()
+            await page.send_json({"type": "stage", "kind": "urgent"})
+            ring = await next_json(page, "ring")
+            await page.send_json({"type": "answer", "call_id": ring["call_id"]})
+            await next_json(page, "transcript")  # the opening
+            for _ in range(60):
+                await page.send_bytes(bytes(FRAME_BYTES))
+                await asyncio.sleep(0.01)
+            async def silence():
+                while True:
+                    await page.send_bytes(bytes(FRAME_BYTES))
+                    await asyncio.sleep(0.02)
+            mic = asyncio.create_task(silence())
+            finding = await next_json(page, "finding", timeout=20)
+            mic.cancel()
+            assert finding == {"type": "finding", "turn": 1, "text": "It merged at noon."}
+            await page.send_json({"type": "hangup"})
+            await next_json(page, "ended")
             await page.close()
             await other.close()
 
