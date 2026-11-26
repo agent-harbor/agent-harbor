@@ -1262,7 +1262,7 @@ warm call carries what a forwarded request would.
   2026-11-24 ([`FM-AREQ36`](Manager-Agent.md#fm-areq36-claude-codes-manager-sessions-are-made-by-the-proxy-fed-baseline),
   "The seeded start"). A baseline's spec may carry a seed script
   (`ManagerFeedSpec.seed`, the format `ah_domain_types::manager_seed::SeedScript`,
-  defined with the launcher: [Manager Agent → The seed script](Manager-Agent.md)).
+  defined with the launcher: [Manager Agent → The seed script](Manager-Agent.md#the-seed-script)).
   Only role `baseline` carries one; a spec with one on another role, one that
   does not validate, or one over 64 KiB serialized (it travels as a
   command-line argument) fails the launch. Its feed turns, chosen by the rule
