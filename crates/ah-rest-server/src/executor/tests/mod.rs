@@ -1629,6 +1629,7 @@ fn workspace_provisioning_retains_cleanup_ownership() -> anyhow::Result<()> {
         cleanup_token: Some("zfs:cow:zpool/test@ah_snapshot_1:zpool/test-ah_clone_1".to_string()),
         task_branch: None,
         branch_id: None,
+        interpose: None,
     };
 
     let cleanup = ProvisionedWorkspaceCleanup::from_output(&output)

@@ -87,6 +87,42 @@ describe('CallPanel', () => {
     expect(findings.textContent).toContain('Merge matrices finished at 00:10.');
   });
 
+  it("shows the thinking assistant's activity: asked, thinking, nothing to add, a finding", () => {
+    render(() => (
+      <CallPanel
+        state="listening"
+        talker="minicpm"
+        entries={[]}
+        brain={[
+          { turn: 1, state: 'nothing', question: 'Hello?', secs: 3.1 },
+          {
+            turn: 2,
+            state: 'finding',
+            question: "What's this about?",
+            text: 'It pins the talker image.',
+            secs: 11.9,
+          },
+          { turn: 3, state: 'asked', question: 'Okay.' },
+        ]}
+        timings={[]}
+        decisions={[]}
+        brief="# Call brief"
+        onHangup={() => undefined}
+      />
+    ));
+    const box = screen.getByTestId('call-findings');
+    const rows = box.querySelectorAll('[data-testid="call-brain-row"]');
+    expect(rows).toHaveLength(3);
+    expect(rows[0]!.textContent).toContain('Nothing to add');
+    expect(rows[1]!.textContent).toContain('It pins the talker image.');
+    expect(rows[1]!.textContent).toContain('11.90 s');
+    expect(rows[2]!.textContent).toContain('Thinking');
+    expect(rows[2]!.textContent).toContain('Okay.');
+    // The box comes before the transcript, where the operator looks first.
+    const transcript = screen.getByTestId('call-transcript');
+    expect(box.compareDocumentPosition(transcript) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
   it('shows the brief beside the transcript, the talker, and the prototype warning', () => {
     render(() => (
       <CallPanel

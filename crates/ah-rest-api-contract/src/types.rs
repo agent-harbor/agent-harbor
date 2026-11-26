@@ -3168,6 +3168,15 @@ pub struct Session {
         skip_serializing_if = "Option::is_none"
     )]
     pub allowed_tools: Option<Vec<String>>,
+    /// The session's `manager` block (its consent to the Manager and its
+    /// timing mode), as its own server stores it: present on a single
+    /// session (`GET /api/v1/sessions/{id}`) whose task stored one, absent
+    /// on a list item and on every other answer. Another server's evaluation
+    /// scheduler reads it from here when it evaluates the session's item
+    /// (`specs/Manager-Agent.md` § The evaluation scheduler, "Sessions on
+    /// other servers").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager: Option<ManagerRequest>,
     /// The compact cost figure of a list item (`GET /api/v1/sessions`,
     /// `specs/REST-Service/API.md` § list sessions). Absent on a single
     /// session, and absent on a list item when the caller may not read its
@@ -14926,9 +14935,20 @@ impl SubSessionSupervisor {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SubSessionLaunchSlot {
-    /// `--account` for the sub-session in this slot.
+    /// `--account` for the sub-session in this slot: the operator's named
+    /// account, which the sub-session's launcher binds without its
+    /// concurrency bound or admission gate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    /// `--account-hint` for the sub-session in this slot: an account the
+    /// command chose for it (the `ah review codebase` fan-out), which the
+    /// sub-session's launcher takes only if, when it binds, the account is
+    /// below its concurrency bound and not refused by the admission gate, and
+    /// otherwise selects another (`specs/Credentials-Management.md`
+    /// § Five-hour admission, "Every binding path"). Ignored when an
+    /// `account` applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_hint: Option<String>,
     /// `--collect-output-file`, workspace-relative, for a sub-session whose
     /// sandbox runs remotely and hands files back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -15001,6 +15021,8 @@ impl SubSessionLaunchEnvelope {
             .or_else(|| self.account.clone());
         if let Some(account) = account {
             args.extend(["--account".to_string(), account]);
+        } else if let Some(hint) = assignment.and_then(|slot| slot.account_hint.clone()) {
+            args.extend(["--account-hint".to_string(), hint]);
         }
         if self.sandbox {
             args.push("__enable_sandbox".to_string());

@@ -1,0 +1,37 @@
+#+TITLE: The PTY loop's hangup_seen sleep does not spin on Linux; the macOS path is unmeasured
+
+* Issue
+  :PROPERTIES:
+  :status: resolved (2026-11-26): no defect on Linux, measured; the macOS path is left unmeasured on purpose
+  :recorded: 2026-11-26
+  :observed_in: nixos-ci-bare-003 (Linux 6.18.55); agent-harbor agents 01e5f2b8a5
+  :area: crates/ah-recorder/src/pty.rs (the capture loop's idle wait, =hangup_seen=, ~:1206; =is_closed_pty_error=), crates/ah-recorder/src/pty_wait.rs
+  :spec: specs/ah-agent-record.md (PTYE-AREQ1); dotfiles milestones/2026-11-24-Agent-Harbor-Idle-CPU-And-Memory.milestones.org IDLE4 (c), the PTY item
+  :END:
+
+* Finding
+
+  IDLE4 (c) listed "the PTY loop's 100 Hz fallback after a slave hangup while
+  the child lives" (=pty.rs= ~:1206: when a wait reports a hang-up, the loop
+  sleeps =PTY_READ_WAIT=, 10 ms, before it waits again). On Linux that loop
+  does not spin. When the slave side closes, the next read of the master fails
+  with =EIO=, which =is_closed_pty_error= takes for "PTY slave closed": the
+  capture loop breaks, stops watching the master, and waits only on the child's
+  pidfd, event-driven. Measured with a child that redirects all its stdio away
+  from the terminal and keeps running (=exec sleep 30 </dev/null >/dev/null
+  2>&1=): at most 5 capture-loop turns (=capture_turns=) in a quiet 3 s on the
+  current code. The =hangup_seen= sleep runs only for a hang-up that reads
+  cannot see: the wait reports EOF or =POLLHUP= on the master but a read
+  returns =WouldBlock= rather than =EIO=. That is the macOS path. There the
+  master's =EVFILT_READ= is registered =EV_CLEAR= (edge-triggered), so =EV_EOF=
+  is reported once and the next wait should block, which suggests no spin
+  either; it has not been measured on a Mac, and the case is rare, so it was
+  not pursued (ah-idle-cpu, 2026-11-26). A side effect worth knowing: since the
+  loop ends at the hang-up, output a child writes after reopening =/dev/tty=
+  is not captured.
+
+* Resolution
+
+  No code change. Whoever measures the macOS path: a child that closes all
+  its stdio and keeps running, then =capture_turns= over a quiet window, as in
+  =an_idle_recorder_does_essentially_no_work=.

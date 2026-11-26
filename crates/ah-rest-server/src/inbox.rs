@@ -812,6 +812,9 @@ pub struct InboxTracker {
     /// when its session is hydrated; one left by a cancelled read is
     /// reused by the next.
     hydrations: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// The drift repair and completeness count, refreshed off the request
+    /// path (HHP-M3, [`crate::inbox_upkeep`]).
+    upkeep: Arc<crate::inbox_upkeep::InboxUpkeep>,
 }
 
 /// A session's budget trip as the store published it.
@@ -1104,7 +1107,7 @@ struct ItemContext {
     /// The session's Manager role, when it is one of the Manager's own
     /// ([`crate::manager_session::MANAGER_ROLE_LABEL`]).
     manager_role: Option<String>,
-    /// The session's `manager` block, as stored with it.
+    /// The session's `manager` block, when the read holds it.
     manager: Option<ah_rest_api_contract::ManagerRequest>,
     /// The budget approval of a `budget_approval_required` item.
     budget: Option<ah_rest_api_contract::InboxBudgetApproval>,
@@ -1166,6 +1169,78 @@ pub async fn inbox_for(
     })
 }
 
+/// Whether `item_id` is an item of the inbox [`inbox_for`] would list for
+/// these arguments: what a claim checks (`POST` and `DELETE
+/// /api/v1/inbox/items/{itemId}/claim`).
+///
+/// Hub Hot-Path Performance HHP-M3 (L7): an item id names its session and
+/// the start of its wait (`{session}@{ms}`, [`Waiting::item_id`]), so on a
+/// server that keeps wait-state rows, with the roster seeded, only that
+/// session's row and its roster entry are read: the item waits when the row,
+/// re-projected with the session's stored status, waits since that
+/// instant, and the session is one the caller's inbox lists. A wait on a
+/// budget cap is folded with the other sessions paused on that cap into one
+/// item named after one of them, which only the whole inbox decides; it,
+/// and a session the roster does not hold, are answered by the whole inbox,
+/// as every item was before.
+pub async fn item_waits(
+    state: &AppState,
+    filters: &FilterQuery,
+    org_id: &str,
+    team: Option<&str>,
+    allow_unscoped: bool,
+    item_id: &str,
+) -> anyhow::Result<bool> {
+    let whole_inbox = || async {
+        let inbox = Box::pin(inbox_for(state, filters, org_id, team, allow_unscoped)).await?;
+        anyhow::Ok(inbox.items.iter().any(|item| item.id == item_id))
+    };
+    let Some(session_id) = crate::inbox_claims::item_session(item_id) else {
+        return Ok(false);
+    };
+    let roster = state.session_store.active_sessions().filter(|topics| topics.roster.is_seeded());
+    let (true, Some(topics)) = (crate::wait_state::rows_kept(state), roster) else {
+        return whole_inbox().await;
+    };
+    let ids = [session_id.to_string()];
+    let Some(answered) = Box::pin(crate::roster::inbox_sessions(
+        state,
+        &topics,
+        &ids,
+        filters,
+        org_id,
+        team,
+        allow_unscoped,
+    ))
+    .await?
+    else {
+        return whole_inbox().await;
+    };
+    if !answered.missing.is_empty() {
+        return whole_inbox().await;
+    }
+    let Some(session) = answered.sessions.first() else {
+        // Out of the caller's scope or filters: not in its inbox.
+        return Ok(false);
+    };
+    if crate::manager_session::is_feed_session(&session.task.labels) {
+        return Ok(false);
+    }
+    let Some(record) = ah_local_db::SessionWaitStateStore::get(state.db.pool(), session_id).await?
+    else {
+        return Ok(false);
+    };
+    let Some(waiting) =
+        crate::wait_state::waiting_at_status(&record, answered.stored_status.get(session_id))
+    else {
+        return Ok(false);
+    };
+    if waiting.budget.is_some() {
+        return whole_inbox().await;
+    }
+    Ok(waiting.item_id(session_id) == item_id)
+}
+
 /// One session that waits, with what the ranking needs of it.
 struct WaitingSession {
     session: Session,
@@ -1185,23 +1260,20 @@ async fn ranked_inbox(
     allow_unscoped: bool,
 ) -> anyhow::Result<RankedInbox> {
     if crate::wait_state::rows_kept(state) {
-        // The completeness count and the rows are read side by side.
-        let (waiting, progress) = tokio::join!(
-            waiting_sessions_from_rows(state, filters, org_id, team, allow_unscoped),
-            ah_local_db::SessionWaitStateStore::progress(
-                state.db.pool(),
-                crate::wait_state::WAIT_FOLD_VERSION,
-            )
-        );
-        let (waiting, cold, drifted) = waiting?;
-        let progress = match progress {
-            Ok(progress) => Some(progress),
-            Err(error) => {
-                // The items stand without it: they are what the rows say.
-                tracing::warn!("inbox: could not count the sessions' wait states: {error:#}");
-                None
-            }
-        };
+        // The completeness count counts every session, which no poll should
+        // pay for once every row is complete: the upkeep keeps it off the
+        // request path then (HHP-M3, [`crate::inbox_upkeep`]).
+        let progress = state.inbox.upkeep.progress(state.db.pool()).await;
+        // Boxed: these futures are large, and a debug build polls them on
+        // stacks near their limit (the evaluation scheduler's, a test's).
+        let (waiting, cold, drifted) = Box::pin(waiting_sessions_from_rows(
+            state,
+            filters,
+            org_id,
+            team,
+            allow_unscoped,
+        ))
+        .await?;
         let mut ranked = rank_waiting_sessions(state, waiting).await;
         ranked.completeness = progress;
         // The sessions whose cache-warmth estimate is not hydrated are
@@ -1239,15 +1311,57 @@ async fn waiting_sessions_from_rows(
     allow_unscoped: bool,
 ) -> anyhow::Result<(Vec<WaitingSession>, Vec<String>, Vec<String>)> {
     let pool = state.db.pool();
+    // Hub Hot-Path Performance HHP-M3 (L6): with the roster of active
+    // sessions seeded, the read costs the waiting rows. They are read through
+    // the waiting index's ranges of the caller's scope, and each is
+    // re-projected with its session's stored status as the roster holds it
+    // (what the drift repair would write, which runs off the request path).
+    // Their sessions come from the roster; only those it does not hold are
+    // read from the store, by id.
+    let roster = state.session_store.active_sessions().filter(|topics| topics.roster.is_seeded());
+    let records = match roster {
+        Some(_) => {
+            ah_local_db::SessionWaitStateStore::waiting_in_scope(pool, org_id, allow_unscoped)
+                .await?
+        }
+        None => ah_local_db::SessionWaitStateStore::waiting(pool, None).await?,
+    };
+    let ids = records.iter().map(|record| record.session_id.clone()).collect::<Vec<_>>();
+    let from_roster = match roster.as_ref() {
+        Some(topics) => {
+            Box::pin(crate::roster::inbox_sessions(
+                state,
+                topics,
+                &ids,
+                filters,
+                org_id,
+                team,
+                allow_unscoped,
+            ))
+            .await?
+        }
+        None => None,
+    };
+    let (mut sessions, stored_status, store_ids) = match from_roster {
+        Some(answered) => (answered.sessions, answered.stored_status, answered.missing),
+        None => (Vec::new(), HashMap::new(), ids),
+    };
     // A row whose status the `sessions` table has since changed is read as
-    // its catch-up will write it, without waiting for that write.
-    let drifted = crate::wait_state::drifted_waits(pool).await?;
+    // its catch-up will write it, without waiting for that write: with the
+    // roster, only the rows of the sessions it does not hold (their status
+    // is the store's), the others re-projected with the roster's below.
+    let drifted = match roster {
+        Some(_) if store_ids.is_empty() => HashMap::new(),
+        Some(_) => crate::wait_state::drifted_waits_of(pool, Some(&store_ids)).await?,
+        None => crate::wait_state::drifted_waits(pool).await?,
+    };
     let mut waits = HashMap::new();
-    for record in ah_local_db::SessionWaitStateStore::waiting(pool, None).await? {
+    for record in records {
         if drifted.contains_key(&record.session_id) {
             continue;
         }
-        if let Some(waiting) = crate::wait_state::waiting_of(&record) {
+        let status = stored_status.get(&record.session_id);
+        if let Some(waiting) = crate::wait_state::waiting_at_status(&record, status) {
             waits.insert(record.session_id.clone(), waiting);
         }
     }
@@ -1260,14 +1374,30 @@ async fn waiting_sessions_from_rows(
     if waits.is_empty() {
         return Ok((Vec::new(), Vec::new(), drifted_ids));
     }
-    let ids = waits.keys().cloned().collect::<Vec<_>>();
-    let mut sessions = state
-        .session_store
-        .sessions_by_ids_for_team(&ids, filters, org_id, team, allow_unscoped)
-        .await?;
+    // The waiting sessions the roster did not answer for: read from the
+    // store by id.
+    let held = sessions
+        .iter()
+        .map(|session| session.id.as_str())
+        .collect::<std::collections::HashSet<_>>();
+    let mut store_ids = waits
+        .keys()
+        .filter(|id| !held.contains(id.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    store_ids.sort_unstable();
+    if !store_ids.is_empty() {
+        sessions.extend(
+            state
+                .session_store
+                .sessions_by_ids_for_team(&store_ids, filters, org_id, team, allow_unscoped)
+                .await?,
+        );
+    }
     // The waiting sessions that exist only as a recording, under the list's
-    // tenant and filter rules.
-    let among = ids.iter().map(String::as_str).collect::<std::collections::HashSet<_>>();
+    // tenant and filter rules: only those neither the roster nor the store
+    // holds a row of.
+    let among = store_ids.iter().map(String::as_str).collect::<std::collections::HashSet<_>>();
     let recorded = crate::handlers::sessions::recording_only_inbox_sessions(
         state,
         org_id,
@@ -1384,27 +1514,6 @@ async fn rank_waiting_sessions(state: &AppState, waiting: Vec<WaitingSession>) -
     // The sessions paused on each tripped cap (`budget_pause::pause_key`),
     // ordered by key so the items come out in one order on every read.
     let mut budget_groups = std::collections::BTreeMap::<String, Vec<BudgetMember>>::new();
-    // The sessions' `manager` blocks, which a Manager's scheduler on another
-    // server reads from the items (FM25), in one read. Blocks that cannot be
-    // read are none, which is the narrowest boundary.
-    let mut by_org = HashMap::<String, Vec<String>>::new();
-    for waiting in waiting.iter().filter(|waiting| waiting.waiting.budget.is_none()) {
-        let org_id = waiting
-            .session
-            .org_id
-            .clone()
-            .unwrap_or_else(|| ah_local_db::DEFAULT_TENANT_ID.to_string());
-        by_org.entry(org_id).or_default().push(waiting.session.id.clone());
-    }
-    let mut managers = HashMap::new();
-    for (org_id, ids) in by_org {
-        match state.session_store.manager_requests(&ids, &org_id).await {
-            Ok(found) => managers.extend(found),
-            Err(error) => {
-                tracing::warn!(%org_id, %error, "inbox: could not read the sessions' manager blocks");
-            }
-        }
-    }
     for WaitingSession {
         session,
         waiting,
@@ -1424,7 +1533,11 @@ async fn rank_waiting_sessions(state: &AppState, waiting: Vec<WaitingSession>) -
             });
             continue;
         }
-        let manager = managers.remove(&session.id);
+        // The session's `manager` block only when the read already holds it:
+        // a polled read never queries the sessions for it (HHP-M3). A
+        // scheduler on another server reads the block from the session's
+        // own server when it evaluates the item (FM25).
+        let manager = session.manager.clone();
         candidates.push(InboxCandidate {
             id: waiting.item_id(&session.id),
             session_id: session.id.clone(),
@@ -1897,7 +2010,9 @@ pub(crate) struct WaitingItem {
     /// (`specs/Manager-Agent.md` § The evaluation scheduler, "Sessions on
     /// other servers").
     pub server: Option<String>,
-    /// The session's `manager` block, as its owning server stores it.
+    /// The session's `manager` block when the read held it (a connected
+    /// server's item may serve it); `None` otherwise, and then the scheduler
+    /// reads the block from the session's server when it evaluates the item.
     pub manager: Option<ah_rest_api_contract::ManagerRequest>,
 }
 

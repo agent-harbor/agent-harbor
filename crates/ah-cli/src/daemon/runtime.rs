@@ -1926,7 +1926,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     let env_jwt_secret =
         session_signing_secret(token_signing_key.as_deref(), api_key_auth_configured);
     let rest_auth_configured = env_jwt_secret.is_some() || api_key_auth_configured;
-    let mut recording_index_pool: Option<ah_local_db::AnyPool> = None;
+    // The daemon database the recording aggregator indexes recordings in:
+    // the handle, not only its pool, so the aggregator's marks go through
+    // the database's group committer (RA-M1a).
+    let mut recording_index_db: Option<ah_local_db::Database> = None;
     // The REST server's task controller, handed to the recording aggregator so
     // an ACP client that registers for prompts on `task_manager_sock` lands in
     // the registry `ah session prompt` delivers through. `None` without REST,
@@ -2440,7 +2443,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             session_capability_minter_for(std::sync::Arc::clone(&state.sdk_tokens), session_bound);
         // AQ6: and a directly launched sandboxed agent's browser session.
         let browser_session_minter = browser_session_minter_for(state.clone(), session_bound);
-        recording_index_pool = Some(state.db.pool().clone());
+        recording_index_db = Some(ah_local_db::Database::clone(&state.db));
         prompt_subscriber_controller = state.task_controller.clone();
         state.tray_metrics = Some(tray_metrics.clone());
         // The sessions whose launch narrowed the browser's network below
@@ -3769,6 +3772,11 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // writer"). Opened lazily, on the first request.
     let queue_writer = super::queue_writer::DaemonQueueWriter::new(&opened_daemon_database())
         .into_control_writer();
+    // RA-M1b S2: wrappers' writes of the session registry arrive as
+    // `SessionWrite` requests and are performed here, so the daemon is the
+    // file's only writer. Opened lazily, on the first request that needs it.
+    let session_writer = super::session_writer::DaemonSessionWriter::new(&opened_daemon_database())
+        .into_control_writer();
     // Session-Sharing M12: serve the M13e2 `OpenSessionSocketTunnel` RPC on the
     // control socket so `ah session view --remote-via-daemon` can tunnel to a
     // local recorder's session socket. The resolver maps
@@ -3799,6 +3807,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 let fleet = fleet_reconciler.clone();
                 let fleet_status = fleet_status.clone();
                 let queue_writer = queue_writer.clone();
+                let session_writer = session_writer.clone();
                 let upstream = upstream_for_control.clone();
                 let desktop = desktop_service_for_loop.clone();
                 let dashboards = dashboards_for_loop.clone();
@@ -3814,6 +3823,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                         .with_desktop_service(desktop)
                         .with_fleet_status(Some(fleet_status))
                         .with_queue_writer(Some(queue_writer))
+                        .with_session_writer(Some(session_writer))
                         .with_dashboards(Some(dashboards));
                 async move {
                     if let Err(err) = ah_server::rpc::server::serve_daemon_control_socket(
@@ -4008,7 +4018,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 recordings_dir,
                 Some(tray_metrics.clone()),
                 uploader,
-                recording_index_pool.clone(),
+                recording_index_db.clone(),
             )
             .with_prompt_subscriber_controller(prompt_subscriber_controller.clone())
             .with_direct_upstream(direct_upstream)
@@ -4016,7 +4026,11 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // The sessions this start awaits, shown `reconnecting` over REST until
         // their recorder registers (`specs/Live-Upgrades.md` OD-5).
         let aggregator = match direct_upstream_state.as_ref() {
-            Some(state) => aggregator.with_reconnect_window(state.reconnect_window.clone()),
+            Some(state) => aggregator
+                .with_reconnect_window(state.reconnect_window.clone())
+                // Checkpoint heartbeats are noted in memory, not recorded,
+                // and laid over the recording on session reads (RA-M1a).
+                .with_checkpoint_liveness(state.checkpoint_liveness.clone()),
             None => aggregator,
         };
         // The recordings the aggregator writes are listed from the REST

@@ -624,7 +624,8 @@ def export(args) -> int:
             "generated": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "versions": runs[0].get("versions") if runs else None,
             "stt_url": args.stt_url, "stt_model": args.stt_model, "prereg_commit": args.prereg_commit,
             "frame_secs": FRAME_SECS, "lead_secs": LEAD_SECS, "tail_secs": TAIL_SECS, "start_secs": START_SECS,
-            "guard_limits": es.GUARD_LIMITS, "bench_sha256": sorted({r.get("bench_sha256") for r in runs}, key=str)}
+            "guard_rule": es.stamp_guard_rule(es.lg_first(sd)),
+            "guard_limits": es.GUARD_RULES[es.stamp_guard_rule(es.lg_first(sd))], "bench_sha256": sorted({r.get("bench_sha256") for r in runs}, key=str)}
     ex = build_export(runs, manifest, cm.sha256_of(Path(args.manifest)), meta)
     md, js = write_export(ex, Path(args.export))
     pk = ex["pick"]

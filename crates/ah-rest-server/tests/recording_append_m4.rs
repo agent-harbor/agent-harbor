@@ -639,6 +639,264 @@ async fn enter_topic(state: &ah_rest_server::state::AppState, session_id: &str) 
     });
 }
 
+/// Register `session_id` as a direct session of the machine `origin`
+/// (`PUT /api/v1/sessions/{id}/direct`), whose recording only `origin` uploads.
+async fn register_direct_session(base_url: &str, session_id: &str, origin: &str) {
+    use ah_rest_api_contract::{
+        DIRECT_SESSION_ORIGIN_HEADER, DirectSessionRegistration, SessionStatus,
+    };
+    let response = Client::new()
+        .put(format!("{base_url}/api/v1/sessions/{session_id}/direct"))
+        .header(DIRECT_SESSION_ORIGIN_HEADER, origin)
+        .json(&DirectSessionRegistration::bare(SessionStatus::Running))
+        .send()
+        .await
+        .expect("direct registration request");
+    assert!(response.status().is_success(), "{response:?}");
+}
+
+/// HHP-M4/M5 seam: the events of an uploaded batch reach a direct session's
+/// topic each at its record's `event_idx`, the producer's number for it. The
+/// session is registered as its origin's (`PUT /api/v1/sessions/{id}/direct`),
+/// so the store numbers its topic, entered unsequenced as a follower's first
+/// read enters it, by the producer (`models::topic_numbering`); nothing is
+/// renumbered and the topic keeps its ring.
+#[test]
+fn uploaded_events_reach_the_topic_at_their_event_idx() {
+    // On 8 MiB worker stacks, like `append_commits_are_grouped`: the store's
+    // session load overflows a debug build's 2 MiB test thread.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_stack_size(8 << 20)
+        .enable_all()
+        .build()
+        .expect("the test's runtime");
+    runtime.block_on(async {
+        tokio::spawn(uploaded_events_reach_the_topic_at_their_event_idx_body())
+            .await
+            .expect("the test body")
+    });
+}
+
+async fn uploaded_events_reach_the_topic_at_their_event_idx_body() {
+    let tmp = TempDir::new().expect("tempdir");
+    let recordings = tmp.path().join("recordings");
+    let database = tmp.path().join("hub.sqlite");
+    let (base_url, db, handle, state) =
+        spawn_recording_server_on(&recordings, Some(&database), false).await;
+    let session_id = "published-at-event-idx";
+    let origin = "seam-origin";
+    register_direct_session(&base_url, session_id, origin).await;
+    // A follower's first read loads the session into the store and enters its
+    // topic, unsequenced; the registration alone writes only the row.
+    Box::pin(enter_topic(&state, session_id)).await;
+    let renumbers = ah_rest_server::active_session::topic_renumbers_total();
+
+    let event = |seq: u32| {
+        ah_rest_api_contract::SessionEvent::log(
+            ah_rest_api_contract::SessionLogLevel::Info,
+            format!("uploaded frame {seq}"),
+            None,
+            u64::from(seq),
+        )
+    };
+    let records: Vec<Record> = (1..=3)
+        .map(|seq| agent_record(seq, &serde_json::to_vec(&event(seq)).expect("encode")))
+        .collect();
+    let status = post_binary(
+        &Client::new(),
+        &base_url,
+        session_id,
+        encode_frames(&records),
+        &[
+            ("X-AH-Last-Event-Seq", "3"),
+            ("X-AH-Frame-Count", "3"),
+            (ah_rest_api_contract::DIRECT_SESSION_ORIGIN_HEADER, origin),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let topic = state
+        .session_store
+        .active_sessions()
+        .and_then(|topics| topics.get(session_id))
+        .expect("the session's topic");
+    assert_eq!(
+        topic.numbering(),
+        Some(ah_rest_server::active_session::Numbering::Producer),
+        "a direct session's topic is numbered by its producer"
+    );
+    assert_eq!(topic.history_only(), None, "the topic keeps its ring");
+    let backlog = topic.subscribe(None).backlog;
+    // The uploads are ids `1`, `2`, `3`; the hub's own events on the topic
+    // (the registration's, if it publishes one) are `p.k`, before them.
+    let uploaded: Vec<(String, ah_rest_api_contract::SessionEvent)> = backlog
+        .iter()
+        .map(|encoded| (encoded.id().to_string(), encoded.event().clone()))
+        .filter(|(id, _)| !id.contains('.'))
+        .collect();
+    assert_eq!(
+        uploaded,
+        (1..=3).map(|seq| (seq.to_string(), event(seq))).collect::<Vec<_>>(),
+        "each event at its record's event_idx; the backlog: {:?}",
+        backlog.iter().map(|encoded| encoded.id().to_string()).collect::<Vec<_>>()
+    );
+    assert!(
+        backlog.iter().all(|encoded| encoded.id().to_string().starts_with("0.")
+            || !encoded.id().to_string().contains('.')),
+        "a hub event before the first upload is anchored at 0"
+    );
+    assert_eq!(
+        ah_rest_server::active_session::topic_renumbers_total(),
+        renumbers,
+        "the producer's numbers agreed with the topic's"
+    );
+
+    handle.abort();
+    let _ = handle.await;
+    db.pool().close().await;
+}
+
+/// HHP-M5/HPA-AREQ2 fan-out: an uploaded event reaches a follower of the
+/// session's event stream (`GET /api/v1/sessions/{id}/events`) promptly after
+/// its append is accepted, with no fixed timer or coalescing interval on the
+/// way. Each round appends one event and times its arrival at the follower,
+/// from just before the append's request is sent.
+#[test]
+fn an_uploaded_event_reaches_a_follower_promptly() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .thread_stack_size(8 << 20)
+        .enable_all()
+        .build()
+        .expect("the test's runtime");
+    runtime.block_on(async {
+        tokio::spawn(an_uploaded_event_reaches_a_follower_promptly_body())
+            .await
+            .expect("the test body")
+    });
+}
+
+async fn an_uploaded_event_reaches_a_follower_promptly_body() {
+    use futures::StreamExt as _;
+    const ROUNDS: u32 = 24;
+    let mut log = TestLog::new("fanout-timed");
+
+    let tmp = TempDir::new().expect("tempdir");
+    let recordings = tmp.path().join("recordings");
+    let database = tmp.path().join("hub.sqlite");
+    let (base_url, db, handle, state) =
+        spawn_recording_server_on(&recordings, Some(&database), false).await;
+    let session_id = "fanout-timed";
+    let origin = "fanout-origin";
+    register_direct_session(&base_url, session_id, origin).await;
+    Box::pin(enter_topic(&state, session_id)).await;
+
+    let client = Client::new();
+    let response = client
+        .get(format!("{base_url}/api/v1/sessions/{session_id}/events"))
+        .header(reqwest::header::ACCEPT, "text/event-stream")
+        .send()
+        .await
+        .expect("open the event stream");
+    assert!(response.status().is_success(), "{response:?}");
+    let mut stream = response.bytes_stream();
+    let mut buffer: Vec<u8> = Vec::new();
+    // Let the stream settle (its replay, if any) before the first round.
+    let _ = tokio::time::timeout(Duration::from_millis(300), async {
+        while let Some(Ok(chunk)) = stream.next().await {
+            buffer.extend_from_slice(&chunk);
+        }
+    })
+    .await;
+    buffer.clear();
+
+    let mut deliveries = Vec::new();
+    let mut appends = Vec::new();
+    for round in 1..=ROUNDS {
+        let marker = format!("fanout-marker-{round}-");
+        let event = ah_rest_api_contract::SessionEvent::log(
+            ah_rest_api_contract::SessionLogLevel::Info,
+            marker.clone(),
+            None,
+            u64::from(round),
+        );
+        let record = agent_record(round, &serde_json::to_vec(&event).expect("encode"));
+        let last = round.to_string();
+        let sent = std::time::Instant::now();
+        let status = post_binary(
+            &client,
+            &base_url,
+            session_id,
+            encode_frames(&[record]),
+            &[
+                ("X-AH-Last-Event-Seq", last.as_str()),
+                ("X-AH-Frame-Count", "1"),
+                (ah_rest_api_contract::DIRECT_SESSION_ORIGIN_HEADER, origin),
+            ],
+        )
+        .await;
+        appends.push(sent.elapsed());
+        assert_eq!(status, StatusCode::OK, "round {round}'s append");
+        let needle = marker.as_bytes();
+        let arrived = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if buffer.windows(needle.len()).any(|window| window == needle) {
+                    return sent.elapsed();
+                }
+                match stream.next().await {
+                    Some(Ok(chunk)) => buffer.extend_from_slice(&chunk),
+                    other => panic!("the event stream ended in round {round}: {other:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("round {round}'s event never reached the follower"));
+        deliveries.push(arrived);
+        buffer.clear();
+        // Rounds apart, so a fixed timer would show as a spread, not a queue.
+        tokio::time::sleep(Duration::from_millis(37)).await;
+    }
+
+    let millis = |durations: &mut Vec<Duration>| {
+        durations.sort();
+        let at =
+            |q: f64| durations[((durations.len() - 1) as f64 * q) as usize].as_secs_f64() * 1e3;
+        (
+            at(0.5),
+            at(0.99),
+            durations.last().map_or(0.0, |d| d.as_secs_f64() * 1e3),
+        )
+    };
+    let (append_p50, append_p99, append_max) = millis(&mut appends);
+    let (fanout_p50, fanout_p99, fanout_max) = millis(&mut deliveries);
+    let line = format!(
+        "fan-out over {ROUNDS} rounds: append p50 {append_p50:.1} ms, p99 {append_p99:.1} ms, \
+         max {append_max:.1} ms; delivery from send p50 {fanout_p50:.1} ms, \
+         p99 {fanout_p99:.1} ms, max {fanout_max:.1} ms"
+    );
+    log.record(&line);
+    report_measurement(&line);
+    // Delivery is measured from just before the append's request, so it
+    // includes the append itself (debug on a loaded host, 2026-11-26: p50
+    // 8.0 ms, p99 10.7 ms; with the 500 ms legacy tail it was p50 464 ms).
+    assert!(
+        fanout_p50 < 100.0,
+        "an uploaded event waits on its way to the follower: delivery p50 {fanout_p50:.1} ms \
+         (append p50 {append_p50:.1} ms)"
+    );
+    assert!(
+        fanout_p99 < 50.0,
+        "an uploaded event's delivery p99 is {fanout_p99:.1} ms (append p99 {append_p99:.1} ms)"
+    );
+
+    drop(stream);
+    handle.abort();
+    let _ = handle.await;
+    db.pool().close().await;
+}
+
 /// How many transactions the server's recording-summary maintainer has
 /// committed (0 where the server keeps no summaries).
 fn fold_commits(state: &ah_rest_server::state::AppState) -> u64 {

@@ -68,6 +68,41 @@ export const SITE_MODES: readonly SiteMode[] = ['agent', 'read-only', 'operator-
 export interface SiteModeRule {
   site: string;
   mode: SiteMode;
+  /**
+   * Who wrote the rule and why, when it was not the operator by hand:
+   * `site-pack:<extension>/<pack>` for a rule enabling a bundled site pack
+   * wrote (SITE-AREQ4's stated reason). It never changes what the rule
+   * matches or allows. Port of `SiteRule::source` in Rust.
+   */
+  source?: string;
+}
+
+/** The longest `source` a rule may carry (`MAX_RULE_SOURCE_LEN` in Rust). */
+export const MAX_RULE_SOURCE_LEN = 200;
+
+/**
+ * A rule's raw `source`: absent, or a string of 1 to
+ * {@link MAX_RULE_SOURCE_LEN} characters with no control character. Throws
+ * {@link SitePolicyError}.
+ */
+function parseRuleSource(value: unknown, label: string): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string') {
+    throw new SitePolicyError(`${label}.source must be a string`);
+  }
+  const length = Array.from(value).length;
+  // Unicode general category Cc, as Rust's `char::is_control`.
+  if (length === 0 || length > MAX_RULE_SOURCE_LEN || /\p{Cc}/u.test(value)) {
+    throw new SitePolicyError(
+      `${label}.source must be 1 to ${MAX_RULE_SOURCE_LEN} characters with no control character`,
+    );
+  }
+  return value;
+}
+
+/** `{ site, mode }` with `source` only when the rule has one. */
+function makeRule(site: string, mode: SiteMode, source: string | undefined): SiteModeRule {
+  return source === undefined ? { site, mode } : { site, mode, source };
 }
 
 /** The normalized policy `ah browser` sends with `sessionOpen`. */
@@ -210,7 +245,7 @@ export function parseSitePolicy(raw: unknown): SitePolicy {
     if (typeof entry !== 'object' || entry === null) {
       throw new SitePolicyError(`siteModes.sites[${idx}] must be an object`);
     }
-    const { site, mode } = entry as Record<string, unknown>;
+    const { site, mode, source } = entry as Record<string, unknown>;
     if (typeof site !== 'string' || !isNormalizedSite(site)) {
       throw new SitePolicyError(
         `siteModes.sites[${idx}].site must be a normalized host (got ${JSON.stringify(site)})`,
@@ -221,11 +256,12 @@ export function parseSitePolicy(raw: unknown): SitePolicy {
         `siteModes.sites[${idx}].mode must be one of: ${SITE_MODES.join(', ')}`,
       );
     }
+    const ruleSource = parseRuleSource(source, `siteModes.sites[${idx}]`);
     if (seen.has(site)) {
       throw new SitePolicyError(`siteModes.sites[${idx}].site '${site}' is a duplicate`);
     }
     seen.add(site);
-    return { site, mode };
+    return makeRule(site, mode, ruleSource);
   });
   return { default: obj.default, sites };
 }
@@ -364,7 +400,12 @@ export function sitePoliciesEqual(a: SitePolicy, b: SitePolicy): boolean {
   return (
     a.default === b.default &&
     a.sites.length === b.sites.length &&
-    a.sites.every((rule, idx) => rule.site === b.sites[idx].site && rule.mode === b.sites[idx].mode)
+    a.sites.every(
+      (entry, idx) =>
+        entry.site === b.sites[idx].site &&
+        entry.mode === b.sites[idx].mode &&
+        entry.source === b.sites[idx].source,
+    )
   );
 }
 
@@ -760,13 +801,14 @@ export function parseSiteModesConfig(raw: unknown): SitePolicy {
     }
     if (fields.mode === undefined) throw new SitePolicyError(`${label}.mode is missing`);
     const mode = parseConfigMode(fields.mode, `${label}.mode`);
-    const previous = sites.findIndex(rule => rule.site === site);
+    const source = parseRuleSource(fields.source, label);
+    const previous = sites.findIndex(existing => existing.site === site);
     if (previous !== -1) {
       throw new SitePolicyError(
         `${label}.site '${site}' is a duplicate of ${SITE_MODES_KEY}.sites[${previous}]`,
       );
     }
-    sites.push({ site, mode });
+    sites.push(makeRule(site, mode, source));
   });
   return { default: defaultMode, sites };
 }

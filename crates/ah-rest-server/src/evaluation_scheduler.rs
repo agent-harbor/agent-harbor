@@ -1074,10 +1074,14 @@ impl ManagerItemEvaluator {
         // this server's caps, in its default organization, not against the
         // owner's organization, which this server's database does not hold.
         session.org_id = None;
+        // The consent is the session's `manager` block as its owner stores
+        // it: on the item when the owner's inbox served it, else on the
+        // session the owner answered now, once per evaluation.
+        let manager = item.manager.clone().or_else(|| session.manager.clone());
         Ok(Some(Subject {
             session,
             events: events.map_err(read)?,
-            manager: item.manager.clone(),
+            manager,
         }))
     }
 
@@ -1196,7 +1200,7 @@ impl ManagerItemEvaluator {
             Err(error) => return Err(error),
         };
         // For another server's item the consent is the session's `manager`
-        // block as its owner serves it on the item.
+        // block as its owner stores it ([`Self::subject`]).
         let categories = subject
             .manager
             .as_ref()
@@ -2303,15 +2307,29 @@ fn basis_of(item: &WaitingItem, selector: &SelectorConfig) -> Option<DeadlineBas
 }
 
 /// The session's `--auto-answer-timing`; `elapsed` when it stored none. For
-/// another server's item it is the item's `manager` block, as the owner
-/// serves it.
+/// another server's item it is the session's `manager` block as its owner
+/// stores it: on the item when the owner's inbox served it, else read from
+/// the owner (its `GET /api/v1/sessions/{id}`) once, when the scheduler
+/// starts tracking the item.
 async fn timing_mode(state: &AppState, item: &WaitingItem) -> AutoAnswerTiming {
-    if item.server.is_some() {
-        return item
-            .manager
-            .as_ref()
-            .and_then(|manager| manager.auto_answer_timing)
-            .unwrap_or_default();
+    if let Some(server) = item.server.as_deref() {
+        if let Some(manager) = item.manager.as_ref() {
+            return manager.auto_answer_timing.unwrap_or_default();
+        }
+        let Some(upstream) = state.config.fleet_upstream.get() else {
+            return AutoAnswerTiming::default();
+        };
+        return match upstream.session(server, &item.session_id).await {
+            Ok(session) => session
+                .manager
+                .and_then(|manager| manager.auto_answer_timing)
+                .unwrap_or_default(),
+            Err(error) => {
+                let error = crate::error::ServerError::from(error);
+                tracing::warn!(session_id = %item.session_id, %server, %error, "evaluation scheduler: could not read the session's timing mode from its server");
+                AutoAnswerTiming::default()
+            }
+        };
     }
     let session_id = item.session_id.as_str();
     match state.session_store.get_session(session_id).await {

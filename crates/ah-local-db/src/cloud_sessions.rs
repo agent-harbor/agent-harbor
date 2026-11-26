@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The cloud-session registry's table (`specs/3rd-Party-Agents/Claude-Code-Web.md`
-//! § "Registry (CLD-AREQ1)"). Migration `20261125000100_cloud_sessions`.
+//! § "Registry (CLD-AREQ1)"). Migrations `20261125000100_cloud_sessions` and
+//! `20261126000200_cloud_session_lands` (the `lands` column, § "What `land`
+//! records").
 //!
 //! One row per `(org_id, session_id)`. The same store serves both copies of
 //! the registry:
@@ -36,7 +38,7 @@ const WRITE_ATTEMPTS: usize = 5;
 
 const COLUMNS: &str = "session_id, url, account, repo, revision, branches, batch_id, task_key, \
                        launch_host, state, state_detail, worker_status, status_line, title, \
-                       created_at_ms, last_event_at_ms, observed_at_ms, last_event_seq, shared";
+                       created_at_ms, last_event_at_ms, observed_at_ms, last_event_seq, lands, shared";
 
 /// Whose copy a merged record came from, which decides the `shared` marker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -277,11 +279,12 @@ async fn merge_on(
         return Ok(merged);
     }
     let branches = serde_json::to_string(&merged.branches)?;
+    let lands = serde_json::to_string(&merged.lands)?;
     let upsert = portable_conn(
         &mut *conn,
         &format!(
             "INSERT INTO cloud_sessions (org_id, {COLUMNS}, updated_at_ms) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT (org_id, session_id) DO {}",
             if current.is_some() {
                 "UPDATE SET url = excluded.url, account = excluded.account, \
@@ -293,7 +296,8 @@ async fn merge_on(
                  title = excluded.title, created_at_ms = excluded.created_at_ms, \
                  last_event_at_ms = excluded.last_event_at_ms, \
                  observed_at_ms = excluded.observed_at_ms, \
-                 last_event_seq = excluded.last_event_seq, shared = excluded.shared, \
+                 last_event_seq = excluded.last_event_seq, lands = excluded.lands, \
+                 shared = excluded.shared, \
                  updated_at_ms = excluded.updated_at_ms"
             } else {
                 // The row was absent when read; a concurrent first insert
@@ -322,6 +326,7 @@ async fn merge_on(
         .bind(merged.last_event_at_ms)
         .bind(merged.observed_at_ms)
         .bind(merged.last_event_seq)
+        .bind(lands)
         .bind(i64::from(shared))
         .bind(now_ms)
         .execute(&mut *conn)
@@ -343,6 +348,8 @@ fn stored_of_row(row: &sqlx::any::AnyRow) -> Result<StoredCloudSession> {
     let branches: String = row.try_get("branches")?;
     let branches: Vec<String> =
         serde_json::from_str(&branches).map_err(|_| bad("branches that are not a JSON list"))?;
+    let lands: String = row.try_get("lands")?;
+    let lands = serde_json::from_str(&lands).map_err(|_| bad("lands that are not a JSON list"))?;
     let shared: i64 = row.try_get("shared")?;
     Ok(StoredCloudSession {
         record: CloudSessionRecord {
@@ -363,6 +370,7 @@ fn stored_of_row(row: &sqlx::any::AnyRow) -> Result<StoredCloudSession> {
             last_event_at_ms: row.try_get("last_event_at_ms")?,
             observed_at_ms: row.try_get("observed_at_ms")?,
             last_event_seq: row.try_get("last_event_seq")?,
+            lands,
             session_id,
         },
         shared: shared != 0,
@@ -374,7 +382,9 @@ mod tests {
     use super::*;
     use crate::test_log::TestLog;
     use crate::{Database, PoolConfig};
-    use ah_domain_types::cloud_session::MAX_BRANCHES;
+    use ah_domain_types::cloud_session::{
+        CloudLandStatus, CloudLandStep, CloudSessionLand, MAX_BRANCHES,
+    };
 
     fn record(session_id: &str, seq: i64) -> CloudSessionRecord {
         CloudSessionRecord {
@@ -444,6 +454,34 @@ mod tests {
                 store.get(org, "session_b").await.unwrap().is_none(),
                 "all or nothing"
             );
+            assert_eq!(
+                store.get(org, "session_a").await.unwrap().unwrap().record,
+                merged
+            );
+
+            // `lands` round-trips through its JSON column and is joined per
+            // key: an older entry of the same key does not replace a newer.
+            let landing = |at: i64, step: CloudLandStep| CloudSessionLand {
+                target_repo: "github.com/org/repo".to_string(),
+                target_branch: "agents".to_string(),
+                source: "branch:claude/x".to_string(),
+                step,
+                status: CloudLandStatus::Ok,
+                landed_commit: "0123abc".to_string(),
+                updated_at_ms: at,
+                ..CloudSessionLand::default()
+            };
+            let landed = CloudSessionRecord {
+                lands: vec![landing(20, CloudLandStep::Done)],
+                ..merged.clone()
+            };
+            store.merge(org, &landed, 9).await.unwrap();
+            let older = CloudSessionRecord {
+                lands: vec![landing(10, CloudLandStep::Fetch)],
+                ..merged.clone()
+            };
+            let merged = store.merge(org, &older, 9).await.unwrap();
+            assert_eq!(merged.lands, [landing(20, CloudLandStep::Done)]);
             assert_eq!(
                 store.get(org, "session_a").await.unwrap().unwrap().record,
                 merged

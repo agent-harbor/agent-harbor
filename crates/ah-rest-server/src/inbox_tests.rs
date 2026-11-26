@@ -2264,8 +2264,9 @@ fn fleet_item(session: &str, entered: u64) -> InboxItem {
 /// Every item the scheduler reads names its owning server: none for its own
 /// server's, the catalog name for a connected server's. A connected server's
 /// item carries what the scheduler evaluates it with: its kind, question,
-/// request, the session's `manager` block and Manager role, and the
-/// session's status.
+/// request, the session's `manager` block when the server serves it (it may
+/// not: the scheduler then reads it from the server when it evaluates), its
+/// Manager role, and the session's status.
 ///
 /// @tag inbox-prioritization
 /// @tag unit

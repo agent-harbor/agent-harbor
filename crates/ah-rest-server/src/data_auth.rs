@@ -175,6 +175,11 @@ pub fn is_session_tool_route(method: &Method, path: &str) -> bool {
 /// (`approve`, `reject`, reword) is never among them: that is the operator's.
 /// The handlers derive who is calling from the token's session, never from
 /// the request body ([`DataPrincipal::AgentSession`]).
+///
+/// A session token is admitted on these routes only for a session whose
+/// execution contract names the Manager as its launch caller
+/// ([`manager_session`]), never for one that merely carries the
+/// `ah.manager.role` label, which any task launch can set.
 pub fn is_session_manager_route(method: &Method, path: &str) -> bool {
     let Some(rest) = path.strip_prefix("/api/v1/") else {
         return false;
@@ -190,6 +195,22 @@ pub fn is_session_manager_route(method: &Method, path: &str) -> bool {
         ["manager", "conversations", id, "settle" | "reopen"] => post && !id.is_empty(),
         _ => false,
     }
+}
+
+/// Whether `method` `path` reads the AREQ ledger (`GET /areqs`,
+/// `/areqs/{key}`, `/active-branches`, `/initiatives`), the part of
+/// [`is_session_manager_route`] that is one hub-wide file with no tenant
+/// filter (FM25): a multi-tenant hub refuses it to a session token.
+pub fn is_areq_ledger_read_route(method: &Method, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/") else {
+        return false;
+    };
+    let segments: Vec<&str> = rest.split('/').collect();
+    *method == Method::GET
+        && matches!(
+            segments.as_slice(),
+            ["areqs"] | ["areqs", _] | ["active-branches"] | ["initiatives"]
+        )
 }
 
 /// The listing of a session's browser handoffs
@@ -269,6 +290,43 @@ pub const OBSERVATIONS_BATCH_PATH: &str = "/api/v1/account-limits/observations:b
 /// against a data-source grant, and a UI credential is refused.
 pub fn is_observations_ingest(method: &Method, path: &str) -> bool {
     *method == Method::POST && path == OBSERVATIONS_BATCH_PATH
+}
+
+/// The last segment of one account's limit history route,
+/// `/api/v1/account-limits/{account_id}/history` (milestone AL18).
+pub const ACCOUNT_LIMIT_HISTORY_SEGMENT: &str = "history";
+
+/// Whether a `method` request to `path` reads one account's limit history:
+/// `GET` or `HEAD` of exactly `/api/v1/account-limits/{account_id}/history`
+/// for one non-empty `{account_id}` segment, as the router matches it. It is
+/// the one route of the `account-limits` source a proxy service token with
+/// the `account-limits:read` scope may read ([`authorize_proxy_history_read`];
+/// `specs/Loss-Metrics.md` § Design, "Hub history read"), so it never
+/// matches a prefix or another method.
+pub fn is_account_limit_history_read(method: &Method, path: &str) -> bool {
+    if !matches!(*method, Method::GET | Method::HEAD) {
+        return false;
+    }
+    let Some(rest) = path.strip_prefix("/api/v1/account-limits/") else {
+        return false;
+    };
+    let mut segments = rest.split('/');
+    let account = segments.next().unwrap_or_default();
+    !account.is_empty()
+        && segments.next() == Some(ACCOUNT_LIMIT_HISTORY_SEGMENT)
+        && segments.next().is_none()
+}
+
+/// Whether the request presents `Authorization: Bearer ahps_…`, a remote
+/// proxy's service token (not yet authenticated: only its shape is read).
+fn presents_proxy_service_token(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .is_some_and(|token| {
+            token.trim().starts_with(ah_rest_api_contract::LLM_PROXY_SERVICE_TOKEN_PREFIX)
+        })
 }
 
 /// How the WebUI's session cookie is treated on the two manual-refresh
@@ -1059,7 +1117,16 @@ async fn authorize_session_token_of(
         .sdk_tokens
         .validate_session_capability(token)
         .map_err(|error| ServerError::DataAuthRequired(error.to_string()))?;
-    let session = state.session_store.get_session(&claims.sid).await.map_err(|error| {
+    // A session token reaches a multi-tenant hub only on the Manager routes
+    // (`authorize_session_manager_route`), and the request store cannot find a
+    // session by id there without a tenant, which the token does not carry:
+    // the lookup is the tenant-global one, and the tenant is then the row's.
+    let store = if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
+        &state.background_session_store
+    } else {
+        &state.session_store
+    };
+    let session = store.get_session(&claims.sid).await.map_err(|error| {
         ServerError::Internal(format!("look up the token's session: {error:#}"))
     })?;
     match session {
@@ -1376,8 +1443,10 @@ pub fn presents_only_webui_session_cookie(headers: &HeaderMap) -> bool {
 /// Middleware enforcing data-endpoint authentication. It runs before the
 /// tenant middleware: for a principal it authenticates itself it injects the
 /// tenant-zero context (so the tenant middleware's unauthenticated fallback is
-/// never what admits the request), and it refuses a session capability token
-/// on every other route.
+/// never what admits the request), except a proxy service token on the limit
+/// history read, which reads under its own organization
+/// ([`authorize_proxy_history_read`]), and it refuses a session capability
+/// token on every other route.
 pub async fn data_endpoint_auth_middleware(
     State(state): State<AppState>,
     mut req: Request,
@@ -1403,9 +1472,7 @@ pub async fn data_endpoint_auth_middleware(
             {
                 return authorize_session_tool(&state, req, next, &path).await;
             }
-            if is_session_manager_route(req.method(), &path)
-                && !matches!(state.config.deployment_mode, DeploymentMode::MultiTenant)
-            {
+            if is_session_manager_route(req.method(), &path) {
                 return authorize_session_manager_route(&state, req, next, &path).await;
             }
             return ServerError::Forbidden(
@@ -1448,6 +1515,15 @@ pub async fn data_endpoint_auth_middleware(
         }
         return next.run(req).await;
     };
+
+    // A proxy service token on the history read: authenticated and its
+    // `account-limits:read` scope checked here, on a single-user and a
+    // multi-tenant server alike, since no other layer knows the token.
+    if is_account_limit_history_read(req.method(), &path)
+        && presents_proxy_service_token(req.headers())
+    {
+        return authorize_proxy_history_read(&state, req, next).await;
+    }
 
     if is_observations_ingest(req.method(), &path)
         && matches!(state.config.deployment_mode, DeploymentMode::MultiTenant)
@@ -1536,14 +1612,7 @@ pub async fn data_endpoint_auth_middleware(
 async fn authorize_observations_ingest(state: &AppState, mut req: Request, next: Next) -> Response {
     let path = req.uri().path().to_string();
     let multi_tenant = matches!(state.config.deployment_mode, DeploymentMode::MultiTenant);
-    let bearer_service_token = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .is_some_and(|token| {
-            token.trim().starts_with(ah_rest_api_contract::LLM_PROXY_SERVICE_TOKEN_PREFIX)
-        });
+    let bearer_service_token = presents_proxy_service_token(req.headers());
     let admitted: Result<IngestCaller, ServerError> = match presented_credential(req.headers()) {
         Presented::SessionToken(_) if multi_tenant => Err(ServerError::DataAuthRequired(
             "local daemon credentials are not accepted by a multi-tenant deployment".to_string(),
@@ -1642,6 +1711,81 @@ async fn authorize_observations_ingest(state: &AppState, mut req: Request, next:
                     header::WWW_AUTHENTICATE,
                     HeaderValue::from_static("AhSessionToken, Bearer"),
                 );
+            }
+            response
+        }
+    }
+}
+
+/// Admit a proxy service token (`Authorization: Bearer ahps_…`) to the
+/// history read of one account ([`is_account_limit_history_read`]): the remote
+/// proxy's unspent-limits-loss exporter reads it (`specs/Loss-Metrics.md`
+/// § Design, "Hub history read"; `specs/Account-Limits-Dashboard.md` § REST
+/// API, "Access control"; milestone LSM2b).
+///
+/// The token must be an active service token (`401` otherwise, as every
+/// service-token route answers) and carry
+/// [`ah_local_db::ACCOUNT_LIMITS_READ_SCOPE`] (`403` otherwise:
+/// `account-limits:write` does not read). The read is the token's
+/// organization's, set here as the request's tenant, so the history handler
+/// serves it unchanged and the tenant middleware, which no proxy token would
+/// satisfy, takes the context as given.
+async fn authorize_proxy_history_read(state: &AppState, mut req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    let admitted =
+        match crate::handlers::llm_proxy::authenticate_service(state, req.headers()).await {
+            Ok(caller)
+                if caller
+                    .scopes
+                    .iter()
+                    .any(|scope| scope == ah_local_db::ACCOUNT_LIMITS_READ_SCOPE) =>
+            {
+                ah_local_db::TenantId::new(caller.org_id.clone())
+                    .map(|org| (caller, TenantContext::new(org)))
+                    .map_err(|error| {
+                        ServerError::Internal(format!(
+                            "the service token's organization is not a tenant id: {error}"
+                        ))
+                    })
+            }
+            Ok(_) => Err(ServerError::Forbidden(format!(
+                "this proxy service token lacks the {scope} scope, which the limit history read \
+             needs; mint the proxy a token with its current scopes plus `--scope {scope}` \
+             (`ah servers proxy service-token mint`)",
+                scope = ah_local_db::ACCOUNT_LIMITS_READ_SCOPE
+            ))),
+            Err(error) => Err(error),
+        };
+    match admitted {
+        Ok((caller, tenant)) => {
+            tracing::info!(
+                target: "ah_audit",
+                event = "data_endpoint_auth",
+                path = %path,
+                principal = "proxy-service",
+                org_id = %caller.org_id,
+                token_id = %caller.token_id,
+                "authenticated a proxy's limit history read"
+            );
+            req.extensions_mut().insert(TeamContext::new(tenant.clone(), None));
+            req.extensions_mut().insert(tenant);
+            req.extensions_mut().insert(RequestPrincipal::default());
+            req.extensions_mut().insert(AuthenticatedTenantPrincipal::default());
+            next.run(req).await
+        }
+        Err(error) => {
+            tracing::warn!(
+                target: "ah_audit",
+                event = "data_endpoint_auth_failure",
+                path = %path,
+                reason = %error,
+                "refused a proxy's limit history read"
+            );
+            let mut response = error.into_response();
+            if response.status() == StatusCode::UNAUTHORIZED {
+                response
+                    .headers_mut()
+                    .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
             }
             response
         }
@@ -1828,10 +1972,92 @@ async fn authorize_session_tool(
     }
 }
 
+/// A session the server launched as the Manager, and the scope it acts in.
+#[derive(Debug, Clone)]
+pub(crate) struct ManagerSession {
+    /// The organization the session belongs to (its own row's, never the
+    /// request's); the default one on a single-user daemon.
+    pub tenant: TenantContext,
+    /// The team the session is owned by, on a multi-tenant hub.
+    pub team: Option<ah_local_db::TeamId>,
+}
+
+/// The Manager scope of session `session_id`: `Some` when its execution
+/// contract's caller kind is `manager`, which only the server's own Manager
+/// launch writes (`FreshSpawnHost`, through `TaskLaunchOrigin`); `None` for
+/// every other session, including a worker whose task carries the
+/// `ah.manager.role` label (any task launch can set a label) and a session
+/// with no contract. Operator decision 2026-11-26 (option 1 of
+/// `issues/2026-11-26-a-manager-fork-cannot-reply-on-a-hosted-hub-and-the-manager-marker-is-spoofable.org`).
+///
+/// The tenant and team are the session's own, read from its row (the
+/// tenant-global read of the background login on a hosted hub, since the
+/// token names no tenant); the contract is then read under that tenant, as
+/// the execution-contract route reads it.
+pub(crate) async fn manager_session(
+    state: &AppState,
+    session_id: &str,
+) -> Result<Option<ManagerSession>, ServerError> {
+    use ah_local_db::SessionStore as DbSessionStore;
+    let internal = |what: &str, error: &dyn std::fmt::Display| {
+        ServerError::Internal(format!("{what} of session {session_id}: {error}"))
+    };
+    let multi_tenant = matches!(state.config.deployment_mode, DeploymentMode::MultiTenant);
+    let pool = state.background_db.pool();
+    let org_id = DbSessionStore::tenant_id_for_session(pool, session_id)
+        .await
+        .map_err(|error| internal("read the tenant", &error))?;
+    let tenant = match org_id.as_deref() {
+        Some(org_id) => TenantContext::new(
+            ah_local_db::TenantId::new(org_id)
+                .map_err(|error| internal("parse the tenant", &error))?,
+        ),
+        // A hosted session always has an organization; one without is
+        // nobody's to act for.
+        None if multi_tenant => return Ok(None),
+        None => TenantContext::default(),
+    };
+    let team = if multi_tenant {
+        DbSessionStore::team_id_for_session(pool, session_id)
+            .await
+            .map_err(|error| internal("read the team", &error))?
+            .map(ah_local_db::TeamId::new)
+            .transpose()
+            .map_err(|error| internal("parse the team", &error))?
+    } else {
+        None
+    };
+    let task_id = DbSessionStore::for_database(state.db.as_ref(), &tenant)
+        .get(session_id)
+        .await
+        .map_err(|error| internal("read the row", &error))?
+        .and_then(|record| record.task_id);
+    let contract = crate::admission::contract_for_launch(
+        state.db.as_ref(),
+        tenant.org_id().as_str(),
+        session_id,
+        task_id.as_deref(),
+    )
+    .await
+    .map_err(ServerError::Internal)?;
+    let launched_by_manager = contract.is_some_and(|contract| {
+        contract.stored.caller_kind
+            == ah_rest_api_contract::execution_profiles::LaunchCallerKind::Manager.as_str()
+    });
+    Ok(launched_by_manager.then_some(ManagerSession { tenant, team }))
+}
+
 /// Admit a session capability token of a live session to a Manager route
-/// ([`is_session_manager_route`]) on a single-user daemon. No data source is
-/// required; the handler reads [`DataPrincipal::AgentSession`] to decide
-/// whether the session is the workspace's Manager.
+/// ([`is_session_manager_route`]), on a single-user daemon and on a
+/// multi-tenant hub. No data source is required, but the session must be the
+/// Manager's ([`manager_session`]): every other session is refused with `403`
+/// on every one of these routes, whatever its labels say.
+///
+/// On a multi-tenant hub the request then acts for the session's own tenant
+/// and team, with a principal that has no user and no organization role (the
+/// Manager acts for the organization, as a schedule does), and the routes
+/// that read the hub-wide AREQ ledger ([`is_areq_ledger_read_route`]) are
+/// refused: the ledger has no tenant filter until FM25.
 async fn authorize_session_manager_route(
     state: &AppState,
     mut req: Request,
@@ -1842,9 +2068,47 @@ async fn authorize_session_manager_route(
         return ServerError::DataAuthRequired("a session capability token is required".to_string())
             .into_response();
     };
-    match authorize_session_token(state, token, &[], true).await {
-        Ok(principal) => {
-            insert_single_user_context(&mut req, &principal);
+    let multi_tenant = matches!(state.config.deployment_mode, DeploymentMode::MultiTenant);
+    // Decided before the first await: a request body is not `Sync`, so the
+    // request cannot be borrowed across one.
+    let refuse_ledger = multi_tenant && is_areq_ledger_read_route(req.method(), path);
+    let admitted = async {
+        let principal = authorize_session_token(state, token, &[], true).await?;
+        let DataPrincipal::AgentSession { session_id, .. } = &principal else {
+            return Err(ServerError::Forbidden(
+                "a Manager route takes a session capability token".to_string(),
+            ));
+        };
+        let Some(manager) = manager_session(state, session_id).await? else {
+            return Err(ServerError::Forbidden(format!(
+                "session {session_id} is not a session of the workspace's Manager; only the \
+                 Manager and the operator take part in Manager conversations"
+            )));
+        };
+        if refuse_ledger {
+            return Err(ServerError::Forbidden(
+                "the AREQ ledger is one hub-wide ledger that is not tenant-scoped (FM25), so a \
+                 session token cannot read it on a multi-tenant hub"
+                    .to_string(),
+            ));
+        }
+        Ok((principal, manager))
+    }
+    .await;
+    match admitted {
+        Ok((principal, manager)) => {
+            if multi_tenant {
+                let ManagerSession { tenant, team } = manager;
+                req.extensions_mut().insert(TeamContext::new(tenant.clone(), team));
+                req.extensions_mut().insert(tenant);
+                req.extensions_mut().insert(RequestPrincipal::default());
+                req.extensions_mut().insert(AuthenticatedTenantPrincipal {
+                    user_id: None,
+                    role: None,
+                });
+            } else {
+                insert_single_user_context(&mut req, &principal);
+            }
             req.extensions_mut().insert(principal);
             next.run(req).await
         }
@@ -2350,6 +2614,34 @@ mod tests {
     }
     use super::*;
 
+    /// The routes a multi-tenant hub refuses to a session token (FM25) are the
+    /// four ledger reads, all of them Manager routes, and no conversation route.
+    #[test]
+    fn the_ledger_reads_are_the_manager_routes_a_multi_tenant_hub_refuses() {
+        for path in [
+            "/api/v1/areqs",
+            "/api/v1/areqs/agent-harbor:FM-AREQ39",
+            "/api/v1/active-branches",
+            "/api/v1/initiatives",
+        ] {
+            assert!(is_areq_ledger_read_route(&Method::GET, path), "GET {path}");
+            assert!(is_session_manager_route(&Method::GET, path), "GET {path}");
+            assert!(
+                !is_areq_ledger_read_route(&Method::POST, path),
+                "POST {path}"
+            );
+        }
+        for (method, path) in [
+            (Method::GET, "/api/v1/manager/conversations"),
+            (Method::POST, "/api/v1/manager/conversations/conv_1/turns"),
+            (Method::GET, "/api/v1/manager/conversations/conv_1/turns"),
+            (Method::POST, "/api/v1/areqs/proposal:x/approve"),
+            (Method::GET, "/areqs"),
+        ] {
+            assert!(!is_areq_ledger_read_route(&method, path), "{method} {path}");
+        }
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn only_the_history_tree_is_a_data_endpoint() {
@@ -2561,6 +2853,48 @@ mod tests {
             assert_eq!(
                 data_endpoint_sources(&method, path),
                 Some(ACCOUNT_LIMITS_SOURCES),
+                "{method} {path}"
+            );
+        }
+    }
+
+    /// LSM2b: the proxy's history read is exactly `GET`/`HEAD` of one
+    /// account's history route, never a prefix, another method or another
+    /// route of the tree, which keep their own admission.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_proxy_history_read_route_is_exactly_one_account_history() {
+        // Vacuity guard: the matcher accepts the route it exists for.
+        let history = "/api/v1/account-limits/claude%3Aaccount-A/history";
+        assert!(is_account_limit_history_read(&Method::GET, history));
+        assert!(is_account_limit_history_read(&Method::HEAD, history));
+        for (method, path) in [
+            (Method::POST, history),
+            (Method::DELETE, history),
+            (Method::GET, "/api/v1/account-limits"),
+            (Method::GET, "/api/v1/account-limits/"),
+            (Method::GET, "/api/v1/account-limits/claude%3Aaccount-A"),
+            (
+                Method::GET,
+                "/api/v1/account-limits/claude%3Aaccount-A/history/x",
+            ),
+            (
+                Method::GET,
+                "/api/v1/account-limits/claude%3Aaccount-A/history/",
+            ),
+            (Method::GET, "/api/v1/account-limits//history"),
+            (Method::GET, "/api/v1/account-limits/a/b/history"),
+            (
+                Method::GET,
+                "/api/v1/account-limits/claude%3Aaccount-A/refresh",
+            ),
+            (Method::GET, "/api/v1/account-limits/history"),
+            (Method::POST, OBSERVATIONS_BATCH_PATH),
+            (Method::GET, "/api/v1/account-limitsx/a/history"),
+            (Method::GET, "/api/v1/credentials/a/history"),
+        ] {
+            assert!(
+                !is_account_limit_history_read(&method, path),
                 "{method} {path}"
             );
         }

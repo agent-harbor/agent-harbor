@@ -424,7 +424,7 @@ impl AgentExecutor for AcpAgent {
         cmd.arg("--acp-agent-cmd").arg(launch.to_command_string());
 
         // codex-acp: Set up CODEX_HOME
-        if binary_name.contains("codex-acp") {
+        let bridged_codex_home = if binary_name.contains("codex-acp") {
             let codex_home =
                 crate::codex::prepare_session_codex_home(&config.home_dir, config.copy_credentials)
                     .await
@@ -433,7 +433,10 @@ impl AgentExecutor for AcpAgent {
                         config.home_dir.join(".codex")
                     });
             cmd.env("CODEX_HOME", &codex_home);
-        }
+            Some(codex_home)
+        } else {
+            None
+        };
 
         // claude-code-acp: Set up Claude credentials in session home
         if binary_name.contains("claude-code-acp") || binary_name.contains("claude-acp") {
@@ -464,6 +467,34 @@ impl AgentExecutor for AcpAgent {
 
         for (k, v) in &config.env_vars {
             cmd.env(k, v);
+        }
+
+        // codex-acp: an isolated session home holds a copy of the user's
+        // `config.toml`, whose hook trust is keyed by the user's paths, so
+        // Codex would treat every hook the user trusted as new. The trust is
+        // carried as the native adapter carries it (decision Q101), re-keyed
+        // onto the bridged Codex's home; the bridge takes Codex configuration
+        // only from its `CODEX_CONFIG` object, never from `-c` arguments, so
+        // it travels there, merged into any object this launch already passes
+        // (decision Q127 of `specs/Remote-LLM-Proxy-Placeholder-Logins.md`).
+        if let Some(codex_home) = &bridged_codex_home {
+            let carried = crate::codex_hook_trust::relocated_hook_states(
+                codex_home,
+                &crate::codex::user_hook_trust_origins(&config),
+            );
+            let existing = config
+                .env_vars
+                .iter()
+                .rev()
+                .find(|(key, _)| key == crate::codex_hook_trust::CODEX_ACP_CONFIG_ENV)
+                .map(|(_, value)| std::ffi::OsString::from(value))
+                .or_else(|| env::var_os(crate::codex_hook_trust::CODEX_ACP_CONFIG_ENV));
+            if let Some(value) = crate::codex_hook_trust::merge_hook_states_into_codex_acp_config(
+                existing.as_deref(),
+                &carried,
+            ) {
+                cmd.env(crate::codex_hook_trust::CODEX_ACP_CONFIG_ENV, value);
+            }
         }
 
         if let Some(api) = &config.api_server {

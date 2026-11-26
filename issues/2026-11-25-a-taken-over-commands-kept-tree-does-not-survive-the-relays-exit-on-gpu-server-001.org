@@ -151,6 +151,40 @@
   =background_proc_cli.rs:377= and =:390=). A failure there is a genuine
   defect the old probe was hiding, not a regression from this change.
 
+*** The deferred run, on nixos-ci-bare-004
+
+  Clean clone of the landed =af2fbf81b2b5= (=platform= at =ff3ae0f1355f=),
+  =CARGO_BUILD_JOBS=4=, 1.1 TiB free:
+
+  | test                                                      | result | stopped at             |
+  |-----------------------------------------------------------+--------+------------------------|
+  | =test_an_opencode_shell_call_is_released_by_the_takeover=  | *PASS* | —                      |
+  | =test_a_claude_code_bash_tool_call_is_released_by_the_takeover= | FAIL | =:2313=, harness dead |
+  | =test_a_codex_unified_exec_call_is_released_by_the_takeover=    | FAIL | =:2313=, harness dead |
+  | =test_a_gemini_cli_child_process_call_is_released_by_the_takeover= | FAIL | =:2313=, harness dead |
+  | =test_a_relayed_sessions_ordinary_commands_are_unchanged=  | FAIL   | =:2672=, harness dead  |
+  | =test_ah_agent_background_cli_commands_interact_with_backgrounded_process= | FAIL | =background_proc_cli.rs:256=, harness dead |
+
+  *The one test this issue listed passes.*
+  =test_an_opencode_shell_call_is_released_by_the_takeover= was the fourth of
+  the four failures recorded above, and the only takeover shape that can run
+  on a NixOS host at all. It now passes, which confirms the fix through the
+  live-recorder path and not only through =ah-command-relay='s own tests.
+
+  The five failures are *not* this change and not the re-armed assertions.
+  Every one dies in its Node stand-in harness, which spawns =/bin/bash= —
+  a path NixOS does not have — before any liveness assertion is reached:
+  =issues/2026-11-26-the-stand-in-agent-harness-spawns-bin-bash-so-three-of-the-four-takeover-shapes-cannot-run-on-nixos.org=.
+  The same hardcoded-=/bin= mistake as this issue, one layer up, in the spawn
+  rather than the probe.
+
+  So the four re-armed assertions are still *unexercised*, not failing:
+  their tests cannot reach them on this platform. An earlier revision of this
+  issue said =background_proc_cli.rs:350= "always fails instantly on this
+  host". That is wrong: the old probe would have failed there, but the test
+  dies at =:256= and never consults it. They are first exercised when the
+  =/bin/bash= issue is fixed.
+
 * Not fixed here
 
   Two diagnostic process listings still spawn =/bin/ps= unconditionally:

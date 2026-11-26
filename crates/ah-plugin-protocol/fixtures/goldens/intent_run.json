@@ -1,0 +1,9 @@
+{
+  "method": "intent/run",
+  "params": {
+    "requestId": "ci-status:t1:1",
+    "plugin": "ci-status",
+    "url": "agent-harbor://session/01JDX7Q3ABCDEF/popup/cost",
+    "viewer": "v-3f9c2a7e51b04d6c8a1e0b7d2c4f6a90"
+  }
+}

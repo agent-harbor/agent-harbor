@@ -1417,6 +1417,9 @@ struct TimelineData {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LoadedSessionEvents {
     pub(crate) events: Vec<SessionEvent>,
+    /// How many of `events` the session store holds (SQL and cache); the
+    /// rest are its recording's own (uploads the store does not number).
+    pub(crate) store_event_count: usize,
     pub(crate) ahr_event_count: usize,
     pub(crate) ahr_events_path: Option<PathBuf>,
 }
@@ -3654,6 +3657,7 @@ fn legacy_internal_session_from_summary_and_recorders(
             description: None,
             handle: None,
             withheld: Vec::new(),
+            manager: None,
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{session_id}"),
                 events: format!("/api/v1/sessions/{session_id}/events"),
@@ -3821,6 +3825,7 @@ async fn load_session_events_from(
     let ahr_event_count = ahr_events.len();
     count_history_load_events(sql_events.len() + ahr_event_count);
     LoadedSessionEvents {
+        store_event_count: sql_events.len(),
         events: merge_session_event_sources(sql_events, ahr_events),
         ahr_event_count,
         ahr_events_path: loaded_ahr.path,
@@ -3898,6 +3903,17 @@ pub(crate) async fn load_session_history(
 struct LoadedAhrEvents {
     events: Vec<SessionEvent>,
     path: Option<PathBuf>,
+}
+
+/// The path of `session_id`'s events recording (the running recorder's out
+/// file, else the recordings directory's), for HHP-M4's producer history
+/// reader ([`super::topic_event_stream`]).
+pub(crate) async fn session_ahr_events_path(state: &AppState, session_id: &str) -> Option<PathBuf> {
+    select_ahr_events_path(
+        recorder_processes().await.out_file(session_id),
+        state.config.recordings_dir.as_deref(),
+        session_id,
+    )
 }
 
 async fn load_ahr_session_events(
@@ -5087,6 +5103,7 @@ pub async fn create_session(
             description: None,
             handle: None,
             withheld: Vec::new(),
+            manager: None,
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{}", session_id),
                 events: format!("/api/v1/sessions/{}/events", session_id),
@@ -5209,8 +5226,33 @@ pub async fn list_sessions(
         status_requires_recording_reconciliation || agent_requires_recording_reconciliation;
     let prefix_limit =
         session_list_prefix_limit(&filters, filtered_list_requires_recording_reconciliation)?;
-    let legacy_candidates =
-        legacy_recording_candidates_for_list(&state, &tenant_ctx, &filters).await;
+    // Hub Hot-Path Performance HHP-M3: a list of the active sessions is
+    // answered from the roster of active sessions, already reconciled with
+    // their recordings and the recorders running now, without the store's
+    // scan of the history; `None` when the roster cannot answer it.
+    let roster_sessions = match Box::pin(crate::roster::list_active(
+        &state,
+        &org_id,
+        team,
+        &filters,
+        &live_recorder_session_ids,
+    ))
+    .await
+    {
+        Ok(sessions) => sessions,
+        Err(error) => {
+            warn!(
+                "listing the active sessions from the roster failed; listing from the store: {error:#}"
+            );
+            None
+        }
+    };
+    let from_roster = roster_sessions.is_some();
+    let legacy_candidates = if from_roster {
+        Vec::new()
+    } else {
+        legacy_recording_candidates_for_list(&state, &tenant_ctx, &filters).await
+    };
     let mut store_filters = filters.clone();
     if status_requires_recording_reconciliation {
         // A recording can move a persisted row both into and out of the
@@ -5228,10 +5270,25 @@ pub async fn list_sessions(
         .session_store
         .existing_session_ids_for_team(&legacy_candidates, &org_id, team, allow_unscoped)
         .await?;
-    let snapshot = state
-        .session_store
-        .list_session_prefix_for_team(&store_filters, &org_id, team, allow_unscoped, prefix_limit)
-        .await?;
+    let snapshot = match roster_sessions {
+        Some(sessions) => crate::models::SessionListSnapshot {
+            total: sessions.len(),
+            sessions,
+            persisted_agent_config_states: HashMap::new(),
+        },
+        None => {
+            state
+                .session_store
+                .list_session_prefix_for_team(
+                    &store_filters,
+                    &org_id,
+                    team,
+                    allow_unscoped,
+                    prefix_limit,
+                )
+                .await?
+        }
+    };
 
     // Sessions are already filtered by the session store. In single-user local
     // mode, also surface daemon-recorded foreground sessions that only have
@@ -5242,7 +5299,9 @@ pub async fn list_sessions(
     let store_candidate_count = filtered_sessions.len();
     let full_reconciliation = session_list_requests_full_reconciliation(&filters)
         || filtered_list_requires_recording_reconciliation;
-    if full_reconciliation {
+    if from_roster {
+        // Reconciled by the roster.
+    } else if full_reconciliation {
         reconcile_listed_sessions_with_legacy_recordings(
             &state,
             &persisted_agent_config_states,
@@ -5375,6 +5434,9 @@ pub async fn list_sessions(
     // The `running` sessions whose recorder has not reconnected since this
     // daemon started (`specs/Live-Upgrades.md` OD-5).
     state.reconnect_window.attach(&mut filtered_sessions);
+    // Each running session's checkpoint report as its runner last repeated
+    // it: repetitions are noted in memory, not recorded (R1).
+    state.checkpoint_liveness.attach(&mut filtered_sessions);
     // The running sessions whose runner is on an older build than the
     // installed one, or with an agent upgrade pending
     // (`specs/Live-Upgrades.md` § Display).
@@ -5597,25 +5659,99 @@ async fn reconcile_listed_sessions_with_legacy_recordings(
     let summaries = crate::recording_summaries::listed_summaries(state, &session_ids).await;
 
     for session in sessions {
-        let agent_config_authority =
-            listed_agent_config_authority(persisted_agent_config_states.get(&session.id).copied());
-        if let Some(summary) = summaries.get(&session.id) {
-            reconcile_session_with_event_summary_and_recorders(
+        match summaries.get(&session.id) {
+            Some(summary) => reconcile_listed_session_with_summary(
                 session,
                 summary,
-                agent_config_authority,
-                |id| live_recorder_session_ids.contains(id),
-            );
+                listed_agent_config_authority(
+                    persisted_agent_config_states.get(&session.id).copied(),
+                ),
+                live_recorder_session_ids,
+            ),
+            None => reconcile_with_live_recorder(session, live_recorder_session_ids, None),
         }
-        let execution_ended = summaries
-            .get(&session.id)
-            .is_some_and(LegacySessionEventSummary::recorder_ended_its_execution);
-        reconcile_session_with_live_recorder_flag(
-            session,
-            live_recorder_session_ids.contains(&session.id),
-            execution_ended,
-        );
     }
+}
+
+/// Reconcile one listed session with its recording's summary and the
+/// recorders running now: the rule the session list applies to each row of a
+/// single-user server's list ([`reconcile_listed_sessions_with_legacy_recordings`]),
+/// and the roster to each of its sessions ([`crate::roster`]).
+fn reconcile_listed_session_with_summary(
+    session: &mut Session,
+    summary: &LegacySessionEventSummary,
+    agent_config_authority: AgentConfigAuthority,
+    live_recorder_session_ids: &HashSet<String>,
+) {
+    reconcile_session_with_event_summary_and_recorders(
+        session,
+        summary,
+        agent_config_authority,
+        |id| live_recorder_session_ids.contains(id),
+    );
+    reconcile_with_live_recorder(session, live_recorder_session_ids, Some(summary));
+}
+
+/// [`reconcile_listed_session_with_summary`] for a row whose persisted agent
+/// configuration is in `agent_config` (the roster's sessions).
+pub(crate) fn reconcile_with_summary(
+    session: &mut Session,
+    summary: &LegacySessionEventSummary,
+    agent_config: PersistedAgentConfigState,
+    live_recorder_session_ids: &HashSet<String>,
+) {
+    reconcile_listed_session_with_summary(
+        session,
+        summary,
+        listed_agent_config_authority(Some(agent_config)),
+        live_recorder_session_ids,
+    );
+}
+
+/// Revive a listed session that a live recorder still runs, unless its
+/// recording (`summary`) says that recorder ended its execution.
+pub(crate) fn reconcile_with_live_recorder(
+    session: &mut Session,
+    live_recorder_session_ids: &HashSet<String>,
+    summary: Option<&LegacySessionEventSummary>,
+) {
+    reconcile_session_with_live_recorder_flag(
+        session,
+        live_recorder_session_ids.contains(&session.id),
+        summary.is_some_and(LegacySessionEventSummary::recorder_ended_its_execution),
+    );
+}
+
+/// The session a recording alone describes, reconciled with the recorders
+/// running now, before any status filter ([`recording_only_session`]).
+pub(crate) fn recording_only_projection(
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    summary: LegacySessionEventSummary,
+    live_recorder_session_ids: &HashSet<String>,
+) -> Session {
+    legacy_internal_session_from_summary_and_recorders(tenant_ctx, session_id, summary, |id| {
+        live_recorder_session_ids.contains(id)
+    })
+    .session
+}
+
+/// Whether this server lists sessions from their recordings too (a
+/// single-user server with a recordings directory), reconciling each listed
+/// row with its recording.
+pub(crate) fn lists_recordings(state: &AppState) -> bool {
+    allow_unscoped_sessions(state) && state.config.recordings_dir.is_some()
+}
+
+/// How recently a recording-only session's recording must have been written
+/// for a list under an active status filter to show it.
+pub(crate) fn active_recording_window() -> Duration {
+    ACTIVE_LEGACY_RECORDING_SCAN_WINDOW
+}
+
+/// [`recording_only_sessions_admitted`], for the roster.
+pub(crate) fn recording_only_admitted(filters: &FilterQuery, org_id: &str) -> bool {
+    recording_only_sessions_admitted(filters, org_id)
 }
 
 fn listed_agent_config_authority(state: Option<PersistedAgentConfigState>) -> AgentConfigAuthority {
@@ -5754,12 +5890,17 @@ pub(crate) async fn recording_only_inbox_sessions(
         TenantId::new(org_id)
             .map_err(|error| anyhow::anyhow!("the inbox's organization {org_id:?}: {error}"))?,
     );
-    let recorded_ids = crate::recording_summaries::listable_session_ids(state, None, None).await;
     let listed = listed.iter().map(|session| session.id.as_str()).collect::<HashSet<_>>();
+    // Narrowed to `among`, the candidates are those ids, read by id below
+    // (`listed_summaries` keeps only the listable ones): never every
+    // recording summary, which grows with the history (HHP-M3, L6).
+    let recorded_ids = match among {
+        Some(among) => among.iter().map(|session_id| session_id.to_string()).collect(),
+        None => crate::recording_summaries::listable_session_ids(state, None, None).await,
+    };
     let unlisted = recorded_ids
         .into_iter()
         .filter(|session_id| !listed.contains(session_id.as_str()))
-        .filter(|session_id| among.is_none_or(|among| among.contains(session_id.as_str())))
         .collect::<Vec<_>>();
     if unlisted.is_empty() {
         return Ok(Vec::new());
@@ -6143,6 +6284,10 @@ pub async fn session_view(
     state
         .reconnect_window
         .attach(std::slice::from_mut(&mut internal_session.session));
+    // Its checkpoint report as its runner last repeated it (R1).
+    state
+        .checkpoint_liveness
+        .attach(std::slice::from_mut(&mut internal_session.session));
     // Whether its runner is on an older build than the installed one, or an
     // agent upgrade is pending (`specs/Live-Upgrades.md` § Display).
     state
@@ -6195,6 +6340,15 @@ pub async fn session_view(
         &internal_session.session.status,
         stored.as_ref().map(|stored| &stored.session.status),
     );
+    // Its `manager` block, the row's copy first: whoever registered the
+    // session writes it to the row (`models::merge_cached_session_with_persisted`).
+    // Another server's evaluation scheduler reads the session's consent and
+    // timing from here when it evaluates its item (`specs/Manager-Agent.md`
+    // § The evaluation scheduler, "Sessions on other servers").
+    internal_session.session.manager = stored
+        .as_ref()
+        .and_then(|stored| stored.manager_request.clone())
+        .or(internal_session.manager_request);
     let view = SessionView::new(internal_session.session).with_terminal_status_persisted(persisted);
     Ok(match origin {
         Some(origin) => view.with_origin(origin),
@@ -6677,6 +6831,7 @@ async fn create_hosted_session_branch(
         description: None,
         handle: None,
         withheld: Vec::new(),
+        manager: None,
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{}", child_session_id),
             events: format!("/api/v1/sessions/{}/events", child_session_id),
@@ -7221,6 +7376,7 @@ async fn create_session_branch_from_request(
         description: None,
         handle: None,
         withheld: Vec::new(),
+        manager: None,
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{}", child_session_id),
             events: format!("/api/v1/sessions/{}/events", child_session_id),
@@ -13968,7 +14124,7 @@ pub async fn stream_session_events(
         Err(error) => return Err(error),
     }
 
-    let after = session_event_resume_cursor(&query, &headers);
+    let cursor = session_event_resume_cursor(&query, &headers)?;
     // Session-Sharing M4: a shared/grantee view (`?view=shared`) has its content
     // scrubbed by the redaction filter; the owner view (no param) is untouched.
     // Session-Sharing M6 forces this scope server-side for a capability-token
@@ -13995,13 +14151,15 @@ pub async fn stream_session_events(
                 .map(|owner| owner.user_id.clone()),
         };
     let usage = match pinned {
-        Some(pinned) if matches!(policy, RedactionPolicy::None) => Some(ProxyUsageFrames {
-            announced: binding.as_ref().is_some_and(|owner| owner.user_id == pinned),
-            frames: proxy_usage_sse_frames(&state, &tenant_ctx, &session_id, pinned, false),
-        }),
+        Some(pinned) if matches!(policy, RedactionPolicy::None) && cursor.keeps_usage() => {
+            Some(ProxyUsageFrames {
+                announced: binding.as_ref().is_some_and(|owner| owner.user_id == pinned),
+                frames: proxy_usage_sse_frames(&state, &tenant_ctx, &session_id, pinned, false),
+            })
+        }
         _ => None,
     };
-    build_session_event_sse(&state, &session_id, after, policy, usage).await
+    build_session_event_sse(&state, &session_id, cursor, policy, usage).await
 }
 
 /// The remote proxy's usage records a session's owner stream merges
@@ -14063,20 +14221,23 @@ fn proxy_usage_only_sse(
     .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive"))
 }
 
-/// Resolve the durable SSE cursor using the public contract's `from` query,
-/// the legacy `after` query, then the standard reconnect header. An explicit
-/// query cursor wins over a browser-provided header, including when malformed,
-/// so callers never resume from an unexpected position.
-fn session_event_resume_cursor(query: &HashMap<String, String>, headers: &HeaderMap) -> usize {
-    if let Some(value) = query.get("from").or_else(|| query.get("after")) {
-        return value.trim().parse::<usize>().unwrap_or(0);
-    }
-
-    headers
-        .get("last-event-id")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .unwrap_or(0)
+/// Resolve the SSE cursor from the public contract's `from` query, the
+/// legacy `after` query, then the standard reconnect header (an explicit
+/// query cursor wins over a browser-provided header, including when
+/// malformed, so callers never resume from an unexpected position), and the
+/// `kinds` filter (HHP-M4, [`super::topic_event_stream`]). An unknown kind is
+/// a 400 naming the valid ones.
+pub(crate) fn session_event_resume_cursor(
+    query: &HashMap<String, String>,
+    headers: &HeaderMap,
+) -> ServerResult<super::topic_event_stream::StreamCursor> {
+    super::topic_event_stream::parse_stream_cursor(
+        query.get("from").map(String::as_str),
+        query.get("after").map(String::as_str),
+        headers.get("last-event-id").and_then(|value| value.to_str().ok()),
+        query.get("kinds").map(String::as_str),
+    )
+    .map_err(ServerError::BadRequest)
 }
 
 /// Build the session-events SSE stream (history replay from the durable cursor
@@ -14091,10 +14252,38 @@ fn session_event_resume_cursor(query: &HashMap<String, String>, headers: &Header
 pub(crate) async fn build_session_event_sse(
     state: &AppState,
     session_id: &str,
-    after: usize,
+    cursor: super::topic_event_stream::StreamCursor,
     redact: RedactionPolicy,
     usage: Option<ProxyUsageFrames>,
 ) -> ServerResult<Sse<SessionSseStream>> {
+    // HHP-M4: a session with a topic is served from it (ids on every frame,
+    // the ring for recent history, one history read for the rest); the
+    // legacy stream below serves the rest.
+    if let Some(timeline) = Box::pin(super::topic_event_stream::topic_event_stream(
+        state,
+        session_id,
+        cursor.clone(),
+        redact,
+    ))
+    .await
+    {
+        let usage: SessionSseStream = match usage {
+            Some(usage) => usage.frames,
+            None => Box::pin(stream::pending()),
+        };
+        let warmth_stream = cache_warmth_sse_stream(state, session_id);
+        let timeline = timeline.map(Some).chain(stream::once(async { None }));
+        let merged: SessionSseStream = Box::pin(
+            stream::select(timeline, stream::select(warmth_stream, usage).map(Some))
+                .take_while(|item| futures::future::ready(item.is_some()))
+                .filter_map(|item| async move { item }),
+        );
+        return Ok(Sse::new(merged)
+            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")));
+    }
+    let after = cursor.after.map_or(0, |id| usize::try_from(id.seq).unwrap_or(usize::MAX));
+    let keep = cursor.clone();
+    let keep_live = cursor.clone();
     // The remote proxy's usage records (LRC-AREQ1) merged into a stream that
     // follows the session live; the merged stream still ends when the
     // timeline does.
@@ -14117,6 +14306,7 @@ pub(crate) async fn build_session_event_sse(
         events: history,
         ahr_event_count,
         ahr_events_path,
+        ..
     } = load_session_events_with_ahr(state, session_id).await;
 
     let session_id = session_id.to_string();
@@ -14126,7 +14316,8 @@ pub(crate) async fn build_session_event_sse(
     let history_stream = stream::iter(history.into_iter().enumerate().filter_map(
         move |(idx, event)| {
             let cursor = idx + 1;
-            (cursor > after).then_some(session_event_to_sse_with_id(cursor, event, redact))
+            (cursor > after && keep.keeps(&event))
+                .then_some(session_event_to_sse_with_id(cursor, event, redact))
         },
     ));
 
@@ -14148,9 +14339,11 @@ pub(crate) async fn build_session_event_sse(
                             event
                         );
                         None
-                    } else {
+                    } else if keep_live.keeps(&event) {
                         tracing::debug!("SSE: broadcasting live event: {:?}", event);
                         Some(session_event_to_sse(event, redact))
+                    } else {
+                        None
                     }
                 }
                 Err(_) => None,
@@ -14172,11 +14365,19 @@ pub(crate) async fn build_session_event_sse(
                 session_id = %session_id,
                 "SSE: no live broadcaster, tailing recording-backed AHR events"
             );
-            let tail_stream = legacy_ahr_tail_stream(
+            let tail_stream = legacy_ahr_tail_stream_kept(
                 ahr_events_path,
                 session_id.clone(),
                 ahr_event_count,
                 redact,
+                cursor.clone(),
+                // The session's topic tells the tail when the store recorded
+                // an event, so it need not wait for its poll (HHP-M4).
+                state
+                    .session_store
+                    .active_sessions()
+                    .and_then(|topics| topics.get(&session_id))
+                    .map(|topic| topic.watch_recorded()),
             );
             let timeline =
                 history_stream.chain(tail_stream).map(Some).chain(stream::once(async { None }));
@@ -15941,18 +16142,41 @@ const LEGACY_AHR_TAIL_POLL: Duration = Duration::from_millis(500);
 /// The SSE frames of the events appended to a session's `events.ahr` from
 /// the AHR event index `next_cursor` on, for a session the hub has no live
 /// broadcaster for. The stream ends after a terminal status event.
+#[cfg(test)]
 fn legacy_ahr_tail_stream(
     events_path: PathBuf,
     session_id: String,
     next_cursor: usize,
     redact: RedactionPolicy,
 ) -> SessionSseStream {
-    legacy_ahr_tail_stream_from(
+    legacy_ahr_tail_stream_kept(
+        events_path,
+        session_id,
+        next_cursor,
+        redact,
+        super::topic_event_stream::StreamCursor::default(),
+        None,
+    )
+}
+
+/// [`legacy_ahr_tail_stream`] keeping only the events `keep` passes
+/// (`?kinds=`); the skipped ones still advance the cursor.
+fn legacy_ahr_tail_stream_kept(
+    events_path: PathBuf,
+    session_id: String,
+    next_cursor: usize,
+    redact: RedactionPolicy,
+    keep: super::topic_event_stream::StreamCursor,
+    wake: Option<tokio::sync::watch::Receiver<u64>>,
+) -> SessionSseStream {
+    legacy_ahr_tail_stream_filtered(
         ahr_events::SessionEventsTail::new(events_path),
         session_id,
         next_cursor,
         redact,
         LEGACY_AHR_TAIL_POLL,
+        keep,
+        wake,
     )
 }
 
@@ -15962,6 +16186,7 @@ fn legacy_ahr_tail_stream(
 /// ([`ahr_events::SessionEventsTail`]), on the blocking pool so that a large
 /// recording never holds an async worker, and emits every new event it found
 /// (agent-harbor#667).
+#[cfg(test)]
 fn legacy_ahr_tail_stream_from(
     tail: ahr_events::SessionEventsTail,
     session_id: String,
@@ -15969,12 +16194,47 @@ fn legacy_ahr_tail_stream_from(
     redact: RedactionPolicy,
     poll: Duration,
 ) -> SessionSseStream {
-    let batches = stream::unfold(
-        Some((tail, session_id, next_cursor)),
-        move |state| async move {
-            let (mut tail, session_id, mut next_cursor) = state?;
+    legacy_ahr_tail_stream_filtered(
+        tail,
+        session_id,
+        next_cursor,
+        redact,
+        poll,
+        super::topic_event_stream::StreamCursor::default(),
+        None,
+    )
+}
+
+/// [`legacy_ahr_tail_stream_from`] keeping only the events `keep` passes.
+fn legacy_ahr_tail_stream_filtered(
+    tail: ahr_events::SessionEventsTail,
+    session_id: String,
+    next_cursor: usize,
+    redact: RedactionPolicy,
+    poll: Duration,
+    keep: super::topic_event_stream::StreamCursor,
+    wake: Option<tokio::sync::watch::Receiver<u64>>,
+) -> SessionSseStream {
+    let batches = stream::unfold(Some((tail, session_id, next_cursor, wake)), move |state| {
+        let keep = keep.clone();
+        async move {
+            let (mut tail, session_id, mut next_cursor, mut wake) = state?;
             loop {
-                tokio::time::sleep(poll).await;
+                // HHP-M4: read as soon as the store says an event reached the
+                // recording; the poll is the fallback (a writer outside the
+                // store, a session with no topic).
+                match wake.as_mut() {
+                    Some(recorded) => tokio::select! {
+                        changed = recorded.changed() => {
+                            if changed.is_err() {
+                                // The topic is gone (evicted): poll from now on.
+                                wake = None;
+                            }
+                        }
+                        () = tokio::time::sleep(poll) => {}
+                    },
+                    None => tokio::time::sleep(poll).await,
+                }
                 let read = match tokio::task::spawn_blocking(move || {
                     let read = tail.read_new();
                     (tail, read)
@@ -16004,13 +16264,22 @@ fn legacy_ahr_tail_stream_from(
                             }
                             next_cursor = index + 1;
                             terminal_seen = session_event_is_terminal(&event);
-                            frames.push(session_event_to_sse_with_id(next_cursor, event, redact));
+                            if keep.keeps(&event) {
+                                frames.push(session_event_to_sse_with_id(
+                                    next_cursor,
+                                    event,
+                                    redact,
+                                ));
+                            }
                             if terminal_seen {
                                 break;
                             }
                         }
-                        if !frames.is_empty() {
-                            let next = (!terminal_seen).then_some((tail, session_id, next_cursor));
+                        // A terminal event ends the stream even when the filter
+                        // kept none of the batch's events.
+                        if !frames.is_empty() || terminal_seen {
+                            let next =
+                                (!terminal_seen).then_some((tail, session_id, next_cursor, wake));
                             return Some((stream::iter(frames), next));
                         }
                     }
@@ -16023,8 +16292,8 @@ fn legacy_ahr_tail_stream_from(
                     }
                 }
             }
-        },
-    );
+        }
+    });
     Box::pin(batches.flatten())
 }
 
@@ -17802,6 +18071,7 @@ mod tests {
             description: None,
             handle: None,
             withheld: Vec::new(),
+            manager: None,
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{id}"),
                 events: format!("/api/v1/sessions/{id}/events"),
@@ -18946,6 +19216,7 @@ mod tests {
             state.db.pool().clone(),
             recordings_dir.clone(),
             tokio::runtime::Handle::current(),
+            None,
         ));
         restarted.catch_up().await.expect("catch up");
         assert_eq!(
@@ -20171,6 +20442,59 @@ mod tests {
             item.is_some(),
             "recording-backed SSE tail should emit appended AHR events"
         );
+    }
+
+    /// HHP-M4: a follower on the legacy stream's recording tail gets an event
+    /// within 20 ms of the store recording it, not on its next poll: the
+    /// session's topic wakes the tail. The poll here is 10 s, so only the
+    /// wake can deliver in time.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_recording_tail_reads_an_event_within_20_ms_of_its_recording() {
+        let tmp = tempfile::tempdir().expect("temp recordings dir");
+        let session_id = "legacy-tail-wake";
+        let registry = crate::ahr_events::AhrEventWriterRegistry::new(
+            tmp.path().to_path_buf(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        let running = SessionEvent::status(SessionStatus::Running, 1_700_000_000);
+        registry.write_event(session_id, &running, 0).expect("seed the recording");
+
+        let topic = crate::active_session::ActiveSession::new(
+            crate::active_session::ActiveSessionMeta::new(crate::active_session::tests::session(
+                session_id,
+                SessionStatus::Running,
+            )),
+            1,
+            crate::active_session::ActiveSessionConfig::default(),
+        );
+        let events_path = crate::ahr_events::events_ahr_path(tmp.path(), session_id);
+        let mut tail = legacy_ahr_tail_stream_filtered(
+            ahr_events::SessionEventsTail::new(events_path),
+            session_id.to_string(),
+            1,
+            RedactionPolicy::None,
+            Duration::from_secs(10),
+            super::super::topic_event_stream::StreamCursor::default(),
+            Some(topic.watch_recorded()),
+        );
+        // Let the tail reach its wait, then record and wake it.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let appended = SessionEvent::log(
+            SessionLogLevel::Info,
+            "hpb:wake".into(),
+            None,
+            1_700_000_001,
+        );
+        let started = std::time::Instant::now();
+        registry.write_event(session_id, &appended, 1).expect("append to the recording");
+        topic.notify_recorded();
+        let item = tokio::time::timeout(Duration::from_secs(2), tail.next())
+            .await
+            .expect("the tail reads the event long before its poll");
+        assert!(item.is_some());
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_millis(20), "took {elapsed:?}");
     }
 
     /// The poll interval of the recording-backed tail in tests.
@@ -23060,6 +23384,16 @@ mod tests {
                 .await
                 .expect("the recording's index row");
         }
+        // The index store opens in the background; a search answers "still
+        // opening" after a short grace (`session_index::OPEN_GRACE`), which a
+        // fresh store's schema can exceed in a debug build on a loaded host.
+        // This test is about deletion, not the open, so it waits for it.
+        crate::session_index::index_store_when_ready(
+            &hub.state,
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .expect("the session index opens");
         let search = |hub: &ChannelHub| {
             let tenant = hub.tenant.clone();
             let state = hub.state.clone();

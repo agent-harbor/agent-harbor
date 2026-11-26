@@ -2164,8 +2164,50 @@ task operations). _(Amended in M3: decision A.)_
 > `CapabilityRegistry` (`connector_registry_entries`, the
 > `CapabilityRegistry::steps().with(..)` the server builds at start from the
 > connectors its Extension store serves), so the policy routes accept a
-> connector key; no call is decided by the policy yet. Nothing else here is
-> implemented. Until a human approves it,
+> connector key. Slice 3, built the same way, uses that registry in the two
+> server paths that still used the built-in one (the org configuration's
+> `[org.capability_policy.cap]`, whose unknown or malformed key now fails the
+> cap closed, and the captcha cover the daemon's browser host reads), and
+> gives the gateway its copy of the effective policy (§ How the gateway learns
+> the effects): read at start and before a decision once 30 seconds old or
+> once a proposal answer carried a newer revision, failing closed for
+> read-tier tools when it cannot be read. A `read_only` call is decided from
+> the copy: `unattended` is forwarded and recorded in the call log
+> (`connector-calls.jsonl` in the directory the gateway's
+> `--session-state-dir` flag names, otherwise
+> `<Agent Harbor state>/connector-gateway/<session>/`, and at `ah_audit`;
+> both are written as the agent's uid, so a hostile agent can alter them, the
+> limit § Credential withholding records),
+> `denied` is hidden from `tools/list` and refused, and `approval` is refused
+> with a tool error saying that holding reads is not built yet, never
+> forwarded. A gateway without a session id keeps today's behaviour for
+> read-tier tools (forwarded, logged with no revision); whether it should be
+> refused instead is open question 13. Slice 4, built the same way, adds
+> the `denied` effect of a `write_gated` call. `POST /api/v1/proposals`
+> re-reads the rule from the server's Extension store, selects the
+> capability with `select_capability`, resolves `(capability, write_gated)`
+> in the `session` context as the session's effective policy does, and
+> refuses a `denied` call with `403` `capability-denied`, holding nothing.
+> The problem's `errors` name the capability (`capability`), the key (`key`)
+> and the policy revision (`policy_revision`, the spelling of the `201`
+> answer's own field). The server resolves no `json` option from a trusted
+> scope yet, so it cannot tell whether an `escalate` condition matches. It
+> resolves the rule's capability and every `escalate` capability, and the
+> call takes the strictest effect (§ The manifest rule). The gateway refuses a write-gated call
+> whose rule's own capability its copy makes `denied`, naming the capability
+> and the key, sends nothing, and hides the tool from `tools/list` as it
+> hides a denied read. It does not evaluate `escalate`, which the server's
+> check covers. A gateway with no copy still sends write-gated calls to the
+> server, and the revision of a refusal also makes it read the policy
+> again. An `unattended` write is still held for a person. Not built:
+> holding a read (`POST /api/v1/proposals` still answers `422` for a
+> read-tier tool, open question 4), policy settlement of `write_gated` calls
+> and the `proposals.policy-settlement` answers, routing a proposal to the
+> bundle of an escalated capability (it still routes to the bundle of the
+> rule's own), re-selection before a decision and before a settled call
+> runs, credential withholding, escalation and bundle resolution in
+> `ah-org-context`, and the server's collection of the call log (open
+> question 7). Until a human approves it,
 > [Approval Proposals](#approval-proposals) stands as written, and
 > [Manifest Validation Rules](#manifest-validation-rules) keeps its approved
 > text, whose `read_only_tools` and `approval_category` rows no longer
@@ -2462,7 +2504,11 @@ stricter capability when the call targets an object the operator listed:
   agent cannot write: the user or organization scope, or the team scope of a
   hosted deployment.
 - `capability` must refine the rule's `capability`, directly or through a chain
-  of `refines`, so a condition can only make a call stricter.
+  of `refines`. A refinement inherits the stricter effect of the capability it
+  refines only when it has no admin entry of its own (APR-AREQ7), and an
+  organization cap on a capability names that capability alone. So an admin
+  can make a refinement looser than the rule's capability, and a condition
+  does not by itself make a call stricter.
 
 The server evaluates the entries in order, and the first that matches selects
 its capability; if none matches, the rule's applies. An entry matches when the
@@ -2470,9 +2516,18 @@ field's value is a string in the option's list, or an array of strings any of
 which is in it. It also matches when the field is missing, `null` or neither,
 and when the option has no trusted value or one that is not an array of
 strings. An argument the server cannot read, or a list it cannot trust,
-therefore selects the stricter capability: an operator who has not configured
-`legal_folder_ids` gets every Google Docs suggestion under `docs.suggest.legal`
-(decision O's option (c)).
+therefore selects the condition's capability: an operator who has not
+configured `legal_folder_ids` gets every Google Docs suggestion under
+`docs.suggest.legal` (decision O's option (c)).
+
+**While the server has no trusted option values**, it cannot tell whether a
+condition matches, so it does not select. It resolves the effect of the rule's
+capability and of every `escalate` capability, and the call takes the
+strictest: `denied`, then `approval`, then `unattended`. A refusal names the
+capability and the key that produced `denied`. Taking the condition's
+capability alone would let an entry that loosens the refinement, or a cap on
+the rule's capability only, hold a call that the rule's capability denies.
+Once trusted option values exist, `select_capability` decides as above.
 
 The agent can neither choose nor dodge the selection:
 
@@ -2537,7 +2592,16 @@ its own Extension store, selects the capability and resolves the effect:
   (APR-AREQ9 item 4), as today.
 - `denied`: refused with `403` `capability-denied`, and no proposal is held.
   The gateway already refuses it from its copy; this is the server's own
-  check.
+  check. The gateway judges only the rule's own capability: when its copy
+  makes that capability `denied`, the gateway refuses the call with an MCP
+  tool error naming the capability and the key, sends nothing, and removes
+  the tool from `tools/list`, as for a denied read. A capability that an
+  `escalate` condition could select is judged by the server alone: while it
+  has no trusted option values, the call takes the strictest effect of the
+  rule's capability and every `escalate` capability, so a call that the
+  gateway refuses is one that the server refuses too. The problem's
+  `errors` name the capability (`capability`), the key (`key`) and the policy
+  revision (`policy_revision`).
 
 **The answer to the gateway.** A client whose `AH-Api-Revision` lists the server
 capability `proposals.policy-settlement` gets one of:
@@ -2560,9 +2624,17 @@ An older client gets `proposal_queued`, and the call is settled all the same.
   and tier of its connectors' tools, with a revision.
 - It reads it again when any server answer carries a newer revision
   (APR-AREQ11), and at most 30 seconds after its last read.
-- A gateway launched without a session id has no copy. It is refused for a
-  connector with a read-tier tool whose effect is not `unattended`, as it is
-  refused today for a connector with write-gated tools.
+- A gateway launched without a session id has no copy, so it cannot tell
+  whether a read-tier tool's effect is `unattended`. Whether it is refused for
+  a connector with a read-tier tool, as it is refused today for a connector
+  with write-gated tools, is open question 13. Until that is answered, such a
+  gateway keeps today's behaviour for read-tier tools: it forwards them, and
+  records each in the call log with no session and no policy revision
+  (`null`).
+- A read that fails leaves the gateway with no copy: a copy it held is
+  discarded (it is too old or known to be outdated), and no read-tier call is
+  forwarded until a read succeeds. A `tools/list` answer then hides no
+  read-tier tool, since none is known to be `denied`.
 
 **Credential withholding.** The gateway and the connector server run in the
 agent's sandbox under the agent's uid
@@ -2600,6 +2672,13 @@ log**. A record holds:
   the copy that decided;
 - the time and the call's outcome (`ok`, `tool_error`, `transport_error`).
 
+The fields are spelled `session`, `extension`, `tool`, `capability`, `tier`,
+`context`, `effect`, `policy_revision`, `time` (RFC 3339, UTC) and `outcome`.
+A record is written when the call ends: `ok` for a tool result, `tool_error`
+for a result flagged `isError` or a JSON-RPC error answer (the connector
+received the call), and `transport_error` when no answer reached the gateway
+(the connector's server exited, or the answer could not be read). A call is
+matched with its answer by the JSON value of its id.
 It holds no argument, result or credential. The log is a JSON Lines file in the
 session's state directory, outside the workspace the agent writes. It is also
 emitted at the `ah_audit` log target. The server collects it with the session's
@@ -2953,6 +3032,17 @@ webhooks under `approve-all` (APR-AREQ8 holds their dispatch).
     proposed here. Confirm them, or ask for others.
 12. **Grants to people.** Capabilities and bundles are granted to roles only.
     Should `[[org.people]]` also take `grants`? Recommended: no.
+13. **A gateway without a session id and read-tier tools.** Such a gateway
+    has no copy of a session's effective policy, so it cannot tell whether a
+    read is `unattended`. Today it forwards every read-tier call, and slice 3
+    keeps that, recording each read with no session and no policy revision.
+    Options:
+    - (a) keep today's behaviour: read-tier tools run without a session;
+    - (b) refuse every connector with a read-tier tool when there is no
+      session, at launch and in the gateway, as a connector with write-gated
+      tools is refused today;
+    - (c) refuse only when the deployment's default preset would not run its
+      read-tier tools `unattended`.
 
 ### Inconsistencies found in the existing specs and manifests
 

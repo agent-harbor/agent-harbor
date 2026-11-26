@@ -205,7 +205,7 @@ impl InboxClaims {
 
 /// The session an item id names: an item id is the session's id and the
 /// start of its wait, `<session>@<millis>` (`crate::inbox::Waiting::item_id`).
-fn item_session(item_id: &str) -> Option<&str> {
+pub(crate) fn item_session(item_id: &str) -> Option<&str> {
     item_id.rsplit_once('@').map(|(session, _)| session)
 }
 

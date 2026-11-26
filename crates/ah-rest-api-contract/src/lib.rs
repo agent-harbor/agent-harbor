@@ -30,6 +30,7 @@ pub mod error;
 pub mod execution_profiles;
 pub mod fleet;
 pub mod fleet_servers;
+pub mod inbox_events;
 pub mod link_map;
 pub mod llm_proxy;
 pub mod llm_traffic_chunks;
@@ -90,6 +91,7 @@ pub use error::*;
 pub use execution_profiles::*;
 pub use fleet::*;
 pub use fleet_servers::*;
+pub use inbox_events::*;
 pub use link_map::{
     LinkResolution, LinkSpan, LinkTarget, ResolvePathRequest, ResolvePathResponse, SPAN_ACTIVITY,
     SPAN_TERMINAL, SessionLinkSpansEvent,
@@ -105,9 +107,10 @@ pub use manager_decision::*;
 pub use named_starting_points::*;
 pub use person_passkeys::*;
 pub use proposals::{
-    CreateProposalRequest, CreateProposalResponse, DecideProposalRequest, Proposal,
-    ProposalDecisionInfo, ProposalEscalation, ProposalExecution, ProposalExecutionReceipt,
-    ProposalListResponse, ProposalRoutedLevel, ProposalRouting, ProposalStatus,
+    CreateProposalRequest, CreateProposalResponse, DENIED_CAPABILITY_MEMBER, DENIED_KEY_MEMBER,
+    DecideProposalRequest, POLICY_REVISION_MEMBER, Proposal, ProposalDecisionInfo,
+    ProposalEscalation, ProposalExecution, ProposalExecutionReceipt, ProposalListResponse,
+    ProposalRoutedLevel, ProposalRouting, ProposalStatus, problem_policy_revision,
 };
 pub use recording::*;
 pub use session_handles::*;

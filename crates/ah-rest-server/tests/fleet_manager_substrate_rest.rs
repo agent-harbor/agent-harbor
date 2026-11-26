@@ -584,7 +584,9 @@ impl Fleet {
 /// hub**, under its own per-server claimant, and holds that claim while its
 /// Manager decides; it shows the Manager the hub's history of the session
 /// and decides under the consent the hub's `manager` block grants
-/// (`answer_blocking=true`, which a session without a block does not get).
+/// (`answer_blocking=true`, which a session without a block does not get),
+/// which it reads from the hub's session (`GET /api/v1/sessions/{id}`) when
+/// it evaluates the item: the hub's inbox item does not carry it.
 /// When the evaluation ends it releases its claim on the hub. The decision
 /// reaches the hub's session through the hub (FM25 S3), never the daemon's
 /// own sessions: the daemon does not deliver a remote decision locally.
@@ -600,6 +602,42 @@ async fn e2e_a_daemons_scheduler_claims_a_hub_item_on_the_hub() {
     let hub_claims = InboxClaims::default();
     let (hub, hub_controller) = hub(&clock, hub_claims.clone()).await;
     let (hub_session, item) = consenting_question(&hub, now).await;
+    // The hub's inbox does not serve the session's `manager` block (a polled
+    // read never reads the sessions for it, HHP-M3); the hub's session does,
+    // and the daemon's scheduler reads it there when it evaluates the item.
+    let client = reqwest::Client::new();
+    let inbox: serde_json::Value = client
+        .get(format!("{}/api/v1/inbox", hub.rest_url))
+        .send()
+        .await
+        .expect("GET inbox")
+        .json()
+        .await
+        .expect("inbox JSON");
+    let served = inbox["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|served| served["id"] == item.as_str())
+        .expect("premise: the hub lists the item")
+        .clone();
+    log.record(format!("the hub's item: {served}"));
+    assert!(
+        served.get("manager").is_none(),
+        "the hub's inbox item carries no manager block: {served}"
+    );
+    let session: serde_json::Value = client
+        .get(format!("{}/api/v1/sessions/{hub_session}", hub.rest_url))
+        .send()
+        .await
+        .expect("GET session")
+        .json()
+        .await
+        .expect("session JSON");
+    assert!(
+        session["manager"].is_object(),
+        "the hub's session carries its manager block: {session}"
+    );
     let fleet = daemon(hub, hub_controller, hub_claims, clock, now, answering()).await;
     assert!(
         fleet.claimant.starts_with("evaluation-scheduler:")

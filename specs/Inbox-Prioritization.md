@@ -656,7 +656,12 @@ session's waits:
   - `server`, the item's owning server (above);
   - `requestId`, the request the agent parked under, when it has one;
   - `manager`, the session's `manager` block (`autoAnswer`,
-    `autoAnswerTiming`), when the session has one;
+    `autoAnswerTiming`), when the session has one. ☐ Proposed, approval
+    pending (FM25, 2026-11-26): `manager` is optional and may be absent
+    although the session has a block, since a polled read does not read the
+    sessions for it (Hub Hot-Path Performance HHP-M3). The scheduler reads the
+    session's block from its owning server (`GET /api/v1/sessions/{id}`
+    there, which carries it) when it evaluates the item;
   - `managerRole`, the `ah.manager.role` label of a Manager's own session.
 - **A server's own sessions are not repeated from the hub.** A direct
   session the daemon registered with the hub is listed by the hub too, under

@@ -898,6 +898,7 @@ fn handle_control_request(core: &FsCore, request: Request) -> Response {
             Some(95),
         ),
         Request::BranchDelete((_, req)) => handle_branch_delete(core, req),
+        Request::SnapshotDelete((_, req)) => handle_snapshot_delete(core, req),
         Request::BranchBind((_, _)) => Response::error(
             "BranchBind not supported in FSKit mode. Use branch directories instead.".into(),
             Some(95),
@@ -1037,6 +1038,28 @@ fn handle_branch_delete(core: &FsCore, req: agentharborfs_proto::BranchDeleteReq
             tracing::warn!(?e, "branch_delete: ERROR");
             Response::error(format!("{:?}", e), Some(map_fs_error(&e)))
         }
+    }
+}
+
+/// `snapshot.delete`: delete the snapshot and reclaim what only it held;
+/// `EBUSY` while a live branch was made from it
+/// (`AgentHarborFS-Control-Messages.md` § Operations).
+fn handle_snapshot_delete(
+    core: &FsCore,
+    req: agentharborfs_proto::SnapshotDeleteRequest,
+) -> Response {
+    let snapshot_str = String::from_utf8_lossy(&req.snapshot).to_string();
+    let snapshot_id: agentharborfs_core::SnapshotId = match snapshot_str.parse() {
+        Ok(id) => id,
+        Err(_) => return Response::error("Invalid snapshot ID".into(), Some(22)),
+    };
+    match core.snapshot_delete_reclaiming(snapshot_id) {
+        Ok(bytes_reclaimed) => Response::snapshot_delete(req.snapshot, bytes_reclaimed),
+        Err(agentharborfs_core::FsError::Busy) => Response::error(
+            format!("snapshot {snapshot_str} is in use: a live branch was made from it"),
+            Some(16),
+        ),
+        Err(e) => Response::error(format!("{:?}", e), Some(map_fs_error(&e))),
     }
 }
 

@@ -3540,6 +3540,12 @@ was given, and so it does not schedule evaluations.
   - **Consent.** The Manager acts on a session only within what its
     `manager` block consents to (FM-AREQ8). For another server's item the scheduler reads the
     block from the item (`manager`), and the timing mode from the same block.
+    ☐ Proposed, approval pending (FM25, 2026-11-26): the item's `manager` may
+    be absent (a polled inbox read does not read the sessions for it); the
+    scheduler then reads the block from the owner's session
+    ([`GET /api/v1/sessions/{id}`](REST-Service/API.md) there), once when it
+    starts tracking the item (the timing mode) and once per evaluation (the
+    consent).
     A session without a block is evaluated under the narrowest boundary, as
     "Which boundary" (below) says. The owner checks consent again when the
     decision arrives (below).
@@ -3945,7 +3951,8 @@ These points the decisions above leave to the implementation:
   engine a session ran under. A session with no stored timing mode is
   evaluated as `elapsed`. ☐ Proposed, approval pending (FM25): for another
   server's item, the stored settings are the item's `manager`, as the owner
-  serves them ("Sessions on other servers" above).
+  serves them, or the owner's session's when the item carries none
+  ("Sessions on other servers" above).
 - **What it does not evaluate.** A login request is never evaluated: the
   Manager cannot log in for the operator. Nor is a question of the Manager's
   own sessions, except under `manager.self-answer` (§ The Manager's own

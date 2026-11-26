@@ -8,6 +8,7 @@ AgentHarborFS exposes a small control plane to manage snapshots and branches on 
 
 - snapshot.create — create a new snapshot (optional name; optional `branch_id`, which defaults to the caller's own branch: under interpose the branch the calling process is bound to, otherwise the default branch)
 - snapshot.list — list existing snapshots (at version 2, each with its source branch and orphan flag; see Versioning)
+- snapshot.delete — delete a snapshot and reclaim what only it held: `{ snapshot } -> { snapshot, bytes_reclaimed }`. Refused with `EBUSY` (16) while a live branch was made from it; an orphan snapshot (its source branch deleted) is refused the same way until its last dependent is gone, and then deletes. A snapshot the server does not hold is already deleted: the reply succeeds with nothing reclaimed. On a bound channel only a snapshot in the caller's scope (§ Bound control channels; anything else is `outside_branch_scope`). Served by the interpose daemon and the FUSE, FSKit and WinFsp hosts. A request variant appended to the union (§ Versioning), so a server that predates it answers it as an unknown request.
 - branch.create — create a writable branch from a snapshot (optional name)
 - branch.list — list existing branches (at version 2, each with its genesis parent; see Versioning)
 - host.identity — which host process serves this mount: `-> { pid: u32, instance_nonce: bytes }`, the nonce being the `--instance-nonce` the host was started with (empty without one). A launcher reports a host it started ready only when the mount answers with that host's pid and nonce ([AgentHarborFS-WinFsp-Adapter](AgentHarborFS-WinFsp-Adapter.md) § "Host Startup and Readiness"). Served by the WinFsp host; other servers answer it with an error.
@@ -194,8 +195,9 @@ Implementation status (2026-11-25): on Linux and macOS the interpose daemon
 enforces this section: the kernel-attested caller (pid, parent, uid and gid;
 a process not yet bound takes its nearest bound ancestor's binding by the
 kernel's parent links, also when a process between them never connected),
-the scoped endpoint (`branch.endpoint`, served beside the daemon's socket
-and revoked when its branch is deleted), `bound_connection_rebind`,
+the scoped endpoint (`branch.endpoint`, served beside the daemon's socket,
+or under a short per-user directory in `/tmp` when a path beside it would
+not fit a Unix socket path, and revoked when its branch is deleted), `bound_connection_rebind`,
 `outside_branch_scope`, `branch_policy_inherited`, `own_branch_immutable`
 (`branch.delete`, `close_session`), `daemon_scope_refused` (`interpose.set`,
 `snapshot.export` and its release, the `daemon_state.*` queries and

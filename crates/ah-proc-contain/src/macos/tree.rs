@@ -112,6 +112,9 @@ impl ProcessTable {
     pub fn capture() -> Self {
         TABLE_SCANS.fetch_add(1, Ordering::Relaxed);
         let mut system = System::new();
+        // macOS: sysinfo reads the process table through libproc, not /proc, and
+        // this walk is the tree observer's own (RA-M6 leaves macOS as it is).
+        #[allow(clippy::disallowed_methods)]
         system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::new());
 
         let mut children_by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -144,6 +147,9 @@ impl ProcessTable {
     /// Used immediately before signal delivery, where the question is about one
     /// process and a full rescan would be both slow and no more accurate.
     pub fn refresh_pid(&mut self, pid: u32) {
+        // macOS: sysinfo reads the process table through libproc, not /proc, and
+        // this walk is the tree observer's own (RA-M6 leaves macOS as it is).
+        #[allow(clippy::disallowed_methods)]
         self.system.refresh_processes_specifics(
             ProcessesToUpdate::Some(&[SysPid::from_u32(pid)]),
             true,

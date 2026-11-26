@@ -91,20 +91,19 @@ async fn waiting_item_session(
     let org_id = tenant_ctx.org_id().as_ref().to_string();
     let team = team_ctx.team().map(|team| team.as_str());
     let allow_unscoped = matches!(state.config.deployment_mode, DeploymentMode::SingleUser);
-    let inbox = crate::inbox::inbox_for(
+    let waits = Box::pin(crate::inbox::item_waits(
         state,
         &FilterQuery::default(),
         &org_id,
         team,
         allow_unscoped,
-    )
+        item_id,
+    ))
     .await
     .map_err(|error| ServerError::Internal(format!("the inbox could not be read: {error}")))?;
-    Ok(inbox
-        .items
-        .into_iter()
-        .find(|item| item.id == item_id)
-        .map(|item| item.session.id))
+    // An item id names its session (`<session>@<millis>`), so the one-item
+    // read (HHP-M3) answers which session waits without listing the inbox.
+    Ok(crate::inbox_claims::item_session(item_id).filter(|_| waits).map(str::to_string))
 }
 
 /// The contract form of a claim.
@@ -224,10 +223,7 @@ pub async fn release_inbox_item_claim(
                 )
                 .await,
         ),
-        Ok(None) => {
-            state.config.inbox_claims.release(&item_id, claimant);
-            StatusCode::NO_CONTENT.into_response()
-        }
+        Ok(None) => release_held_here(&state, &item_id, claimant),
         Err(error) => error.into_response(),
     }
 }
@@ -275,8 +271,7 @@ pub async fn release_inbox_item_claim_here(
 ) -> Response {
     match waiting_item_session(state, tenant_ctx, team_ctx, item_id).await {
         Ok(Some(waiting)) if waiting == session_id => {
-            state.config.inbox_claims.release(item_id, claimant.trim());
-            StatusCode::NO_CONTENT.into_response()
+            release_held_here(state, item_id, claimant.trim())
         }
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => error.into_response(),
@@ -284,12 +279,29 @@ pub async fn release_inbox_item_claim_here(
 }
 
 /// Take, or renew, `claimant`'s claim on `item_id` in this server's own
-/// claims: `200` with the claim, or `409` with the claim another holds.
+/// claims: `200` with the claim, or `409` with the claim another holds. A
+/// claim taken or renewed wakes this server's inbox stream (HHP-M3); a
+/// claim relayed to an origin wakes nothing here, as the origin's own
+/// stream covers it.
 fn claim_held_here(state: &AppState, item_id: &str, claimant: &str) -> Response {
     match state.config.inbox_claims.claim(item_id, claimant, now_ms(state)) {
-        Ok(claim) => (StatusCode::OK, Json(claim_body(&claim))).into_response(),
+        Ok(claim) => {
+            // The inbox stream's readers see the claim (HHP-M3).
+            state.inbox.change_signal().notify_waiters();
+            (StatusCode::OK, Json(claim_body(&claim))).into_response()
+        }
         Err(held) => (StatusCode::CONFLICT, Json(claim_body(&held))).into_response(),
     }
+}
+
+/// Release `claimant`'s claim on `item_id` in this server's own claims,
+/// answered `204` whether or not it held one; a claim released wakes this
+/// server's inbox stream (HHP-M3).
+fn release_held_here(state: &AppState, item_id: &str, claimant: &str) -> Response {
+    if state.config.inbox_claims.release(item_id, claimant) {
+        state.inbox.change_signal().notify_waiters();
+    }
+    StatusCode::NO_CONTENT.into_response()
 }
 
 fn not_waiting(item_id: &str) -> Response {

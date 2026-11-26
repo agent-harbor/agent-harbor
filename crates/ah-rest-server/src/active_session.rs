@@ -34,7 +34,7 @@
 //! | Entering a topic             | whoever first sees the session active: its first appended event (ingest, HHP-M5) or its creation/registration (roster, HHP-M3) | [`ActiveSessions::get_or_enter`] only, never an insert of one's own, so a topic exists once; `next_seq` is [`SEQ_UNKNOWN`] when the stored event count is not at hand (never a guess such as 1) |
 //! | Evicting a topic             | the fan-out (HHP-M4): a periodic task      | [`ActiveSessions::evict_ended`]; [`ActiveSessions::remove`] only when the session is deleted |
 //! | Metadata                     | the store's session update path (HHP-M3)   | [`ActiveSession::set_session`] / [`ActiveSession::update_meta`]                            |
-//! | Publishing events            | the store's one append path (HHP-M4), which ingest calls | [`ActiveSession::publish_as`] with the store's per-session sequence number (it sequences an unsequenced topic; a disagreement renumbers it and is an error), or [`ActiveSession::sequence_from`] once then [`ActiveSession::publish`]; one publisher order per session (the store's per-session append lock), nothing else publishes |
+//! | Publishing events            | the store (HHP-M4): its append path, and its `publish_session_event_at` for uploads, which ingest calls | The store fixes the topic's [`Numbering`] from the session row ([`ActiveSession::fix_numbering`]). A store-numbered topic: [`ActiveSession::publish_as`] at the store's per-session sequence number (it sequences an unsequenced topic; a disagreement renumbers it and is an error). A producer-numbered topic (a direct session): [`ActiveSession::publish_producer`] at an upload's `event_idx`, and `publish_as` for the hub's own events, which get `p.k` ids; [`ActiveSession::sequence_producer_from`] numbers one entered after a restart. A gap, a source change or [`ActiveSession::producer_restarted`] (ingest, on a generation change) turns it history-only for good. One publisher order per session, nothing else publishes |
 //! | Subscribing                  | followers: SSE, watch cards (HHP-M4)       | [`ActiveSession::subscribe`], [`ActiveSession::watch_meta`]                                |
 //! | Writer slot, durable offset  | ingest (HHP-M5)                            | [`ActiveSession::set_writer`], [`ActiveSession::advance_durable_offset`]                   |
 //! | Ingest slot                  | ingest (HHP-M5): its contents and their invalidation | [`ActiveSession::ingest`] ([`crate::ingest_facts`]): the routes that change a fact (generation, direct origin, finalize, truncation) invalidate it, which bumps its version |
@@ -86,7 +86,7 @@ use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use tokio::sync::{broadcast, watch};
 
-use ah_rest_api_contract::SessionEvent;
+use ah_rest_api_contract::{SessionEvent, SessionLogLevel};
 
 /// A session's event sequence number: 1 for its first event, then +1 per
 /// event, never reused. It is the SSE `id` a follower resumes from.
@@ -100,6 +100,119 @@ pub type EventSeq = u64;
 /// the topic's first publish ([`ActiveSession::sequence_from`]).
 pub const SEQ_UNKNOWN: EventSeq = 0;
 
+/// Where an event stands in its session's stream: the SSE `id` a follower
+/// holds and resumes after (`Last-Event-ID`, `?after=`).
+///
+/// `seq` is the session's sequence number. `sub` is 0 for an event that has
+/// one; the hub's own events on a topic numbered by an uploading daemon
+/// (HHP-M4, a *producer* topic) get the `seq` of the producer event they
+/// follow and `sub` = 1, 2, ... after it. Ids are ordered by `(seq, sub)`.
+/// Written `"seq"` when `sub` is 0, else `"seq.sub"`; opaque to clients,
+/// which only echo it back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EventId {
+    pub seq: EventSeq,
+    pub sub: u32,
+}
+
+impl EventId {
+    pub const fn new(seq: EventSeq, sub: u32) -> Self {
+        Self { seq, sub }
+    }
+}
+
+impl From<EventSeq> for EventId {
+    fn from(seq: EventSeq) -> Self {
+        Self { seq, sub: 0 }
+    }
+}
+
+impl std::fmt::Display for EventId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.sub == 0 {
+            write!(f, "{}", self.seq)
+        } else {
+            write!(f, "{}.{}", self.seq, self.sub)
+        }
+    }
+}
+
+/// An SSE id that is not `"seq"` or `"seq.sub"` (both decimal, no sign).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EventIdParseError;
+
+impl std::fmt::Display for EventIdParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an event id is a sequence number, optionally followed by '.' and a sub-number")
+    }
+}
+
+impl std::error::Error for EventIdParseError {}
+
+/// `text` as a decimal number: digits only (no sign, no space), in range.
+fn decimal<T: std::str::FromStr>(text: &str) -> Option<T> {
+    (!text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| text.parse().ok())
+        .flatten()
+}
+
+impl std::str::FromStr for EventId {
+    type Err = EventIdParseError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let (seq, sub) = match text.split_once('.') {
+            Some((seq, sub)) => (seq, Some(sub)),
+            None => (text, None),
+        };
+        let seq = decimal(seq).ok_or(EventIdParseError)?;
+        let sub = match sub {
+            Some(sub) => decimal(sub).ok_or(EventIdParseError)?,
+            None => 0,
+        };
+        Ok(Self { seq, sub })
+    }
+}
+
+/// How a topic's events are numbered (HHP-M4). Fixed by the topic's first
+/// publish and never changed while the topic lives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Numbering {
+    /// The store numbers every event (`session_events.seq`): a session the
+    /// hub drives. Ids are `seq` alone.
+    Store,
+    /// The uploading daemon numbers the session's events (an uploaded
+    /// AgentEvent's `event_idx`): a direct session. Its events' ids are
+    /// `seq`; the hub's own events on it are `p.k`, with `p` the producer
+    /// event they follow and `k` their store number.
+    Producer,
+}
+
+/// Why a topic serves its followers from history only: its numbering cannot
+/// be trusted to match history's, so it keeps no ring and broadcasts nothing,
+/// and followers read the session's log (counted by reason as
+/// `ah_hub_topic_history_only_total`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryOnlyReason {
+    /// The hub's own event was numbered below an event the topic already
+    /// published (a restart's floor was wrong).
+    Gap,
+    /// Producer frames reached a topic the store numbers (an odd import).
+    SourceChanged,
+    /// The producer's numbering restarted (a new recording generation).
+    ProducerRestarted,
+}
+
+impl HistoryOnlyReason {
+    /// The `reason` label of `ah_hub_topic_history_only_total`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Gap => "gap",
+            Self::SourceChanged => "source_changed",
+            Self::ProducerRestarted => "producer_restarted",
+        }
+    }
+}
+
 /// Events dropped from a lagging subscriber's channel, over the process'
 /// life (HHP-M4 F6: slow consumers are counted, never silently dropped).
 static LAGGED_SUBSCRIPTIONS: AtomicU64 = AtomicU64::new(0);
@@ -110,6 +223,11 @@ static FRAME_ENCODINGS: AtomicU64 = AtomicU64::new(0);
 /// Topics renumbered by [`ActiveSession::publish_as`] because the store's
 /// sequence number disagreed with the topic's, over the process' life.
 static TOPIC_RENUMBERS: AtomicU64 = AtomicU64::new(0);
+
+fn count_lagged() {
+    LAGGED_SUBSCRIPTIONS.fetch_add(1, Ordering::Relaxed);
+    ah_hub_metrics::hub().topic_lagged_subscriptions_total.with(&[]).inc();
+}
 
 /// How many times a subscription has reported [`Delivery::Lagged`].
 pub fn lagged_subscriptions_total() -> u64 {
@@ -166,9 +284,11 @@ impl Default for ActiveSessionConfig {
 /// ring and every subscriber.
 #[derive(Debug)]
 pub struct EncodedEvent {
-    seq: EventSeq,
+    id: EventId,
     /// The topic's numbering this `seq` belongs to ([`Fanout::epoch`]).
     epoch: u64,
+    /// Sent only to move subscribers to a new epoch; never delivered.
+    marker: bool,
     event: SessionEvent,
     size_hint: usize,
     /// The encoded SSE `data` payload per redaction policy; a handful of
@@ -177,18 +297,25 @@ pub struct EncodedEvent {
 }
 
 impl EncodedEvent {
-    fn new(seq: EventSeq, epoch: u64, event: SessionEvent, size_hint: usize) -> Self {
+    fn new(id: EventId, epoch: u64, event: SessionEvent, size_hint: usize) -> Self {
         Self {
-            seq,
+            id,
             epoch,
+            marker: false,
             event,
             size_hint,
             frames: Mutex::new(Vec::new()),
         }
     }
 
+    /// The event's id, its SSE `id`.
+    pub fn id(&self) -> EventId {
+        self.id
+    }
+
+    /// The event's sequence number (its id's `seq`).
     pub fn seq(&self) -> EventSeq {
-        self.seq
+        self.id.seq
     }
 
     pub fn event(&self) -> &SessionEvent {
@@ -240,6 +367,10 @@ pub struct ActiveSessionMeta {
     /// ([`ActiveSession::update_meta`]); the topic is evicted
     /// [`ActiveSessionConfig::linger_after_end`] after it.
     pub ended: Option<Instant>,
+    /// What the roster (HHP-M3, [`crate::roster`]) projects `session` from:
+    /// the stored row, the folded recording summary and the owning team.
+    /// Written only by the roster's feeds.
+    pub roster: crate::roster::RosterFacts,
 }
 
 impl ActiveSessionMeta {
@@ -250,6 +381,7 @@ impl ActiveSessionMeta {
             last_event_at: None,
             events_published: 0,
             ended,
+            roster: crate::roster::RosterFacts::default(),
         }
     }
 }
@@ -263,20 +395,20 @@ pub enum Delivery {
     /// every event up to and including `after` (or none, if `None`); it
     /// resumes with [`ActiveSession::subscribe`]`(after)`, which serves the
     /// ring and names the gap to read from history.
-    Lagged { after: Option<EventSeq> },
+    Lagged { after: Option<EventId> },
 }
 
 /// Events a new subscription must read from history before its backlog:
-/// those with `after < seq < before` (`after = None`: from the session's
-/// first event; `before = None`: open-ended, every event the log holds,
-/// which is what an unsequenced topic answers). Empty ranges are never
-/// returned. After reading it, the subscriber calls
+/// those with `after < id <= through` (`after = None`: from the session's
+/// first event; `through = None`: open-ended, every event the log holds,
+/// which is what an unsequenced topic answers). The ring holds every event
+/// after `through`. Empty ranges are never returned. After reading it, the subscriber calls
 /// [`Subscription::mark_delivered`] with the last sequence number it read,
 /// so live events the read already covered are dropped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HistoryGap {
-    pub after: Option<EventSeq>,
-    pub before: Option<EventSeq>,
+    pub after: Option<EventId>,
+    pub through: Option<EventId>,
 }
 
 /// A subscription to a topic, taken atomically with the ring snapshot: the
@@ -292,14 +424,17 @@ pub struct Subscription {
     /// published one, so live events still arrive; the caller should tell
     /// the client to resync.
     pub cursor_ahead: bool,
+    /// The topic serves its followers from history only: `history` is
+    /// open-ended, and the follower reads the session's log instead.
+    pub history_only: Option<HistoryOnlyReason>,
     rx: broadcast::Receiver<Arc<EncodedEvent>>,
     /// The topic's numbering when the subscription was taken: an event of
     /// another ([`ActiveSession::publish_as`] renumbered the topic) is
     /// reported as [`Delivery::Lagged`], since its `seq` is not comparable.
     epoch: u64,
-    /// The last sequence number handed to the subscriber (from the backlog,
-    /// or the cursor it named); later deliveries at or below it are dropped.
-    last: Option<EventSeq>,
+    /// The last id handed to the subscriber (from the backlog, or the cursor
+    /// it named); later deliveries at or below it are dropped.
+    last: Option<EventId>,
 }
 
 impl Subscription {
@@ -309,24 +444,28 @@ impl Subscription {
             match self.rx.recv().await {
                 Ok(event) => {
                     if event.epoch != self.epoch {
-                        // Renumbered: the cursor means nothing on this
-                        // channel any more. Later events of the new
-                        // numbering are compared with each other.
+                        // Renumbered, or turned history-only: the cursor
+                        // means nothing on this channel any more. Later
+                        // events of the new numbering are compared with each
+                        // other.
                         self.epoch = event.epoch;
-                        LAGGED_SUBSCRIPTIONS.fetch_add(1, Ordering::Relaxed);
+                        count_lagged();
                         return Some(Delivery::Lagged { after: self.last });
                     }
-                    if self.last.is_some_and(|last| event.seq <= last) {
+                    if event.marker {
                         continue;
                     }
-                    self.last = Some(event.seq);
+                    if self.last.is_some_and(|last| event.id <= last) {
+                        continue;
+                    }
+                    self.last = Some(event.id);
                     return Some(Delivery::Event(event));
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    LAGGED_SUBSCRIPTIONS.fetch_add(1, Ordering::Relaxed);
+                    count_lagged();
                     tracing::info!(
                         skipped,
-                        after = self.last,
+                        after = ?self.last,
                         "active session subscriber lagged; it resumes from the ring or history"
                     );
                     return Some(Delivery::Lagged { after: self.last });
@@ -336,15 +475,15 @@ impl Subscription {
         }
     }
 
-    /// The last sequence number delivered (or named as the cursor).
-    pub fn last_seq(&self) -> Option<EventSeq> {
+    /// The last id delivered (or named as the cursor).
+    pub fn last_id(&self) -> Option<EventId> {
         self.last
     }
 
-    /// Record that the subscriber has had every event up to `seq` (from a
+    /// Record that the subscriber has had every event up to `id` (from a
     /// history read), so live deliveries at or below it are dropped.
-    pub fn mark_delivered(&mut self, seq: EventSeq) {
-        self.last = Some(self.last.map_or(seq, |last| last.max(seq)));
+    pub fn mark_delivered(&mut self, id: EventId) {
+        self.last = Some(self.last.map_or(id, |last| last.max(id)));
     }
 }
 
@@ -354,11 +493,67 @@ struct Fanout {
     next_seq: EventSeq,
     /// Bumped each time [`ActiveSession::publish_as`] renumbers the topic.
     epoch: u64,
+    /// The id of the latest published event.
+    last_id: Option<EventId>,
+    /// The largest id known to exist that the ring does not hold (an event
+    /// from before the topic was entered or renumbered, or one evicted):
+    /// every event after it is in the ring.
+    floor: Option<EventId>,
     ring: VecDeque<Arc<EncodedEvent>>,
     ring_bytes: usize,
+    /// How the topic is numbered; `None` until its first publish fixes it.
+    numbering: Option<Numbering>,
+    /// Set once the topic serves followers from history only, for good.
+    history_only: Option<HistoryOnlyReason>,
+    /// A producer topic's latest producer sequence number (`None`: none
+    /// known yet).
+    producer_last: Option<EventSeq>,
 }
 
 impl Fanout {
+    /// Serve followers from history only, for good: empty the ring, stop
+    /// publishing, and move every subscriber to a new epoch (a marker they
+    /// never see), so each is told it lagged and resubscribes into history.
+    fn turn_history_only(
+        &mut self,
+        session_id: &str,
+        tx: &broadcast::Sender<Arc<EncodedEvent>>,
+        reason: HistoryOnlyReason,
+    ) {
+        if self.history_only.is_some() {
+            return;
+        }
+        tracing::info!(
+            session_id,
+            reason = reason.as_str(),
+            "active session serves its followers from history only"
+        );
+        ah_hub_metrics::hub().topic_history_only_total.with(&[reason.as_str()]).inc();
+        self.history_only = Some(reason);
+        self.epoch += 1;
+        self.ring.clear();
+        self.ring_bytes = 0;
+        let mut marker = EncodedEvent::new(
+            self.last_id.unwrap_or_default(),
+            self.epoch,
+            SessionEvent::log(SessionLogLevel::Debug, String::new(), None, 0),
+            0,
+        );
+        marker.marker = true;
+        let _ = tx.send(Arc::new(marker));
+    }
+
+    /// An event that is not stored or broadcast (a history-only topic's).
+    fn unpublished(&self, id: EventId, event: SessionEvent, size_hint: usize) -> Arc<EncodedEvent> {
+        Arc::new(EncodedEvent::new(id, self.epoch, event, size_hint))
+    }
+
+    /// The floor of a topic whose next event gets `next_seq`: the log holds
+    /// the events before it.
+    fn floor_before(next_seq: EventSeq) -> Option<EventId> {
+        (next_seq > 1).then(|| EventId::from(next_seq - 1))
+    }
+
     /// Number `event` with `next_seq`, push it to the ring within its bounds
     /// and broadcast it. Called with the topic's lock held, so a concurrent
     /// `subscribe` sees the event either in its ring snapshot or on its
@@ -370,13 +565,23 @@ impl Fanout {
         event: SessionEvent,
         size_hint: usize,
     ) -> Arc<EncodedEvent> {
-        let encoded = Arc::new(EncodedEvent::new(
-            self.next_seq,
-            self.epoch,
-            event,
-            size_hint,
-        ));
+        let id = EventId::from(self.next_seq);
         self.next_seq += 1;
+        self.push_id(config, tx, id, event, size_hint)
+    }
+
+    /// [`Fanout::push`] at a given id, which the caller has checked is past
+    /// every id the topic published.
+    fn push_id(
+        &mut self,
+        config: &ActiveSessionConfig,
+        tx: &broadcast::Sender<Arc<EncodedEvent>>,
+        id: EventId,
+        event: SessionEvent,
+        size_hint: usize,
+    ) -> Arc<EncodedEvent> {
+        let encoded = Arc::new(EncodedEvent::new(id, self.epoch, event, size_hint));
+        self.last_id = Some(id);
         self.ring_bytes += size_hint;
         self.ring.push_back(Arc::clone(&encoded));
         while self.ring.len() > 1
@@ -384,6 +589,7 @@ impl Fanout {
         {
             if let Some(old) = self.ring.pop_front() {
                 self.ring_bytes -= old.size_hint;
+                self.floor = self.floor.max(Some(old.id));
             }
         }
         // `send` does not block; an error only means there is no subscriber.
@@ -406,6 +612,12 @@ pub struct ActiveSession {
     /// the blocking pool (`spawn_blocking`, or a writer's dedicated thread),
     /// never on a Tokio worker: it is held across file I/O and `fsync`.
     writer: Mutex<Option<ActiveSessionWriter>>,
+    /// Bumped each time an event reaches the session's recording through the
+    /// store (an upload, or the hub's own event mirrored there), so a reader
+    /// that follows the recording (the legacy stream's tail) reads it at once
+    /// instead of on its next poll. A `watch`: a bump between two reads is
+    /// never missed.
+    recorded: watch::Sender<u64>,
     /// What a recording append needs to know about the session (HHP-M5,
     /// owned by ingest: [`crate::ingest_facts`]).
     ingest: crate::ingest_facts::IngestSlot,
@@ -436,12 +648,18 @@ impl ActiveSession {
             fanout: Mutex::new(Fanout {
                 next_seq,
                 epoch: 0,
+                last_id: None,
+                floor: Fanout::floor_before(next_seq),
                 ring: VecDeque::new(),
                 ring_bytes: 0,
+                numbering: None,
+                history_only: None,
+                producer_last: None,
             }),
             tx,
             durable_offset: AtomicU64::new(0),
             writer: Mutex::new(None),
+            recorded: watch::channel(0).0,
             ingest: crate::ingest_facts::IngestSlot::default(),
         }
     }
@@ -531,13 +749,24 @@ impl ActiveSession {
         let seq = seq.max(1);
         let encoded = {
             let mut fanout = lock(&self.fanout);
+            if fanout.history_only.is_some() {
+                return fanout.unpublished(EventId::from(seq), event, size_hint);
+            }
+            match *fanout.numbering.get_or_insert(Numbering::Store) {
+                Numbering::Store => {}
+                Numbering::Producer => {
+                    drop(fanout);
+                    return self.publish_hub(seq, event, size_hint);
+                }
+            }
             if fanout.next_seq == SEQ_UNKNOWN {
                 fanout.next_seq = seq;
+                fanout.floor = Fanout::floor_before(seq);
             } else if let Some(published) = fanout
                 .ring
                 .iter()
                 .rev()
-                .find(|e| e.seq == seq)
+                .find(|e| e.id == EventId::from(seq))
                 .filter(|e| e.event == event)
                 .map(Arc::clone)
             {
@@ -546,6 +775,7 @@ impl ActiveSession {
                 return published;
             } else if fanout.next_seq != seq {
                 TOPIC_RENUMBERS.fetch_add(1, Ordering::Relaxed);
+                ah_hub_metrics::hub().topic_renumbers_total.with(&[]).inc();
                 tracing::error!(
                     session_id = %self.id,
                     topic_next_seq = fanout.next_seq,
@@ -554,6 +784,8 @@ impl ActiveSession {
                 );
                 fanout.next_seq = seq;
                 fanout.epoch += 1;
+                fanout.last_id = None;
+                fanout.floor = Fanout::floor_before(seq);
                 fanout.ring.clear();
                 fanout.ring_bytes = 0;
             }
@@ -561,6 +793,148 @@ impl ActiveSession {
         };
         self.published();
         encoded
+    }
+
+    /// Publish an event its producer numbered `seq` (an uploaded AgentEvent's
+    /// `event_idx`) to a producer topic; its id is `seq`. A topic not yet
+    /// numbered becomes a producer topic. Returns `None` when the event was
+    /// not published:
+    /// - a retransmission (`seq` at or below the latest producer event); the
+    ///   ring's copy is returned when it still holds it;
+    /// - the topic turned (or was) history-only: the numbering skipped
+    ///   (`Gap`), or the store numbers this topic (`SourceChanged`).
+    pub fn publish_producer(
+        &self,
+        seq: EventSeq,
+        event: SessionEvent,
+        size_hint: usize,
+    ) -> Option<Arc<EncodedEvent>> {
+        let seq = seq.max(1);
+        let encoded = {
+            let mut fanout = lock(&self.fanout);
+            if fanout.history_only.is_some() {
+                return None;
+            }
+            if *fanout.numbering.get_or_insert(Numbering::Producer) == Numbering::Store {
+                fanout.turn_history_only(&self.id, &self.tx, HistoryOnlyReason::SourceChanged);
+                return None;
+            }
+            match fanout.producer_last {
+                Some(last) if seq <= last => {
+                    return fanout.ring.iter().rev().find(|e| e.id == EventId::from(seq)).cloned();
+                }
+                // A later number, contiguous or not: an uploader may number
+                // every frame it sends, not only the events (the in-VM
+                // uploader, an import), and history gives each upload the
+                // same `event_idx`, so ids still agree.
+                Some(_) => {}
+                None => {
+                    // The first producer event this topic sees: everything
+                    // before it (and the hub's events after its predecessor)
+                    // is the log's, unless the topic is new and saw none.
+                    if seq > 1 && fanout.last_id.is_none() {
+                        fanout.floor = fanout.floor.max(Some(EventId::new(seq - 1, u32::MAX)));
+                    }
+                }
+            }
+            fanout.producer_last = Some(seq);
+            fanout.next_seq = seq + 1;
+            fanout.push_id(&self.config, &self.tx, EventId::from(seq), event, size_hint)
+        };
+        self.published();
+        Some(encoded)
+    }
+
+    /// Publish one of the hub's own events, the store's `store_seq`-th, to a
+    /// producer topic: its id is `p.k` with `p` the latest producer event
+    /// (0 before any) and `k` = `store_seq`, so it sorts after everything
+    /// published and history rebuilds the same id from the anchor `p` stored
+    /// with the event ([`EncodedEvent::id`]'s `seq`). Called by
+    /// [`ActiveSession::publish_as`] on a producer topic.
+    fn publish_hub(
+        &self,
+        store_seq: EventSeq,
+        event: SessionEvent,
+        size_hint: usize,
+    ) -> Arc<EncodedEvent> {
+        let sub = u32::try_from(store_seq).unwrap_or(u32::MAX);
+        let encoded = {
+            let mut fanout = lock(&self.fanout);
+            let id = EventId::new(fanout.producer_last.unwrap_or(0), sub);
+            if fanout.history_only.is_some() {
+                return fanout.unpublished(id, event, size_hint);
+            }
+            if fanout.last_id.is_some_and(|last| id <= last) {
+                // Out of order: the store numbered it below an event the
+                // topic already has (a restart's floor was wrong).
+                fanout.turn_history_only(&self.id, &self.tx, HistoryOnlyReason::Gap);
+                return fanout.unpublished(id, event, size_hint);
+            }
+            fanout.push_id(&self.config, &self.tx, id, event, size_hint)
+        };
+        self.published();
+        encoded
+    }
+
+    /// Number a producer topic entered mid-session (after a restart) from the
+    /// durable log: `last_producer_seq` is the latest uploaded event's number
+    /// (0: none) and `store_events` the store's event count, which bounds
+    /// every hub event's `k`. Returns whether it was set: a topic that has
+    /// published, or that the store numbers, is left as it is.
+    pub fn sequence_producer_from(
+        &self,
+        last_producer_seq: EventSeq,
+        store_events: EventSeq,
+    ) -> bool {
+        let mut fanout = lock(&self.fanout);
+        if fanout.history_only.is_some()
+            || fanout.last_id.is_some()
+            || *fanout.numbering.get_or_insert(Numbering::Producer) != Numbering::Producer
+        {
+            return false;
+        }
+        let sub = u32::try_from(store_events).unwrap_or(u32::MAX);
+        fanout.producer_last = (last_producer_seq > 0).then_some(last_producer_seq);
+        fanout.next_seq = last_producer_seq + 1;
+        let floor = EventId::new(last_producer_seq, sub);
+        fanout.floor = (floor > EventId::default()).then_some(floor);
+        true
+    }
+
+    /// The producer's numbering restarted (a new recording generation): the
+    /// topic serves its followers from history only from now on. Ingest calls
+    /// this from its generation-change path.
+    pub fn producer_restarted(&self) {
+        let mut fanout = lock(&self.fanout);
+        if fanout.numbering == Some(Numbering::Producer) {
+            fanout.turn_history_only(&self.id, &self.tx, HistoryOnlyReason::ProducerRestarted);
+        }
+    }
+
+    /// Serve this topic's followers from history only, for good: its
+    /// session's events cannot all be numbered like the topic's (a recorded
+    /// session's uploads, which the store does not number). Existing
+    /// followers are told they lagged and resubscribe into the legacy stream.
+    pub fn serve_from_history(&self, reason: HistoryOnlyReason) {
+        lock(&self.fanout).turn_history_only(&self.id, &self.tx, reason);
+    }
+
+    /// How the topic is numbered (`None`: not yet fixed).
+    pub fn numbering(&self) -> Option<Numbering> {
+        lock(&self.fanout).numbering
+    }
+
+    /// Fix the topic's numbering before its first publish (the store, from
+    /// the session row: [`Numbering::Producer`] for a direct session).
+    /// Returns the numbering the topic has, which is `numbering` unless an
+    /// earlier publish fixed another.
+    pub fn fix_numbering(&self, numbering: Numbering) -> Numbering {
+        *lock(&self.fanout).numbering.get_or_insert(numbering)
+    }
+
+    /// Why the topic serves its followers from history only, if it does.
+    pub fn history_only(&self) -> Option<HistoryOnlyReason> {
+        lock(&self.fanout).history_only
     }
 
     /// Record a publish in the metadata (outside the topic's lock).
@@ -572,68 +946,83 @@ impl ActiveSession {
         });
     }
 
-    /// Subscribe from the cursor `after` (the last sequence number the
-    /// subscriber holds; `None`: it holds none). The subscription is
-    /// registered on the channel and the ring is read under one lock, so the
-    /// handover from backlog to live has no gap and no duplicate. Events
-    /// older than the ring are named in [`Subscription::history`].
-    pub fn subscribe(&self, after: Option<EventSeq>) -> Subscription {
+    /// Subscribe from the cursor `after` (the last id the subscriber holds;
+    /// `None`: it holds none). The subscription is registered on the channel
+    /// and the ring is read under one lock, so the handover from backlog to
+    /// live has no gap and no duplicate. Events older than the ring are named
+    /// in [`Subscription::history`].
+    pub fn subscribe(&self, after: Option<EventId>) -> Subscription {
         let fanout = lock(&self.fanout);
         let rx = self.tx.subscribe();
-        if fanout.next_seq == SEQ_UNKNOWN {
-            // Nothing published, and the log's length unknown: everything
-            // after the cursor is history. The ring is empty, and live events
-            // the history read also returns are dropped by sequence number
-            // once the subscriber marks what it read.
+        let epoch = fanout.epoch;
+        if let Some(reason) = fanout.history_only {
             return Subscription {
                 history: Some(HistoryGap {
                     after,
-                    before: None,
+                    through: None,
                 }),
                 backlog: Vec::new(),
                 cursor_ahead: false,
+                history_only: Some(reason),
                 rx,
-                epoch: fanout.epoch,
+                epoch,
+                last: after,
+            };
+        }
+        if fanout.next_seq == SEQ_UNKNOWN && fanout.last_id.is_none() {
+            // Nothing published, and the log's length unknown: everything
+            // after the cursor is history. The ring is empty, and live events
+            // the history read also returns are dropped by id once the
+            // subscriber marks what it read.
+            return Subscription {
+                history: Some(HistoryGap {
+                    after,
+                    through: None,
+                }),
+                backlog: Vec::new(),
+                cursor_ahead: false,
+                history_only: None,
+                rx,
+                epoch,
                 last: after,
             };
         }
         // A cursor past the latest published event would otherwise make the
         // subscription drop every live event up to it: clamp it, and say so.
-        let latest = fanout.next_seq - 1;
-        let cursor_ahead = after.is_some_and(|a| a > latest);
-        let after = if cursor_ahead {
-            Some(latest).filter(|&s| s > 0)
-        } else {
-            after
+        // The latest id the topic knows exists: its last publish, or (nothing
+        // published since it was entered or numbered) the log's last event.
+        let latest = fanout.last_id.or(fanout.floor);
+        let cursor_ahead = match (after, latest) {
+            (Some(after), Some(latest)) => after > latest,
+            (Some(_), None) => true,
+            (None, _) => false,
         };
-        // The oldest sequence number still in memory: the ring's first, or
-        // (empty ring) the next one to be published.
-        let oldest_in_memory = fanout.ring.front().map_or(fanout.next_seq, |e| e.seq);
-        let wants_from = after.map_or(1, |a| a + 1);
-        let history = (wants_from < oldest_in_memory).then_some(HistoryGap {
-            after,
-            before: Some(oldest_in_memory),
-        });
-        let backlog: Vec<_> = fanout
-            .ring
-            .iter()
-            .filter(|e| after.is_none_or(|a| e.seq > a))
-            .cloned()
-            .collect();
-        let last = backlog.last().map(|e| e.seq).or_else(|| {
-            // Nothing in the ring after the cursor: the subscriber is caught up
-            // to the cursor, or (gap) will be after reading history.
-            match history {
-                Some(gap) => gap.before.map(|b| b - 1).filter(|&s| s > 0),
-                None => after,
-            }
-        });
+        let after = if cursor_ahead { latest } else { after };
+        // Events the ring no longer (or never) held, after the cursor.
+        let history =
+            fanout
+                .floor
+                .filter(|&floor| after.is_none_or(|after| after < floor))
+                .map(|floor| HistoryGap {
+                    after,
+                    through: Some(floor),
+                });
+        let backlog: Vec<_> =
+            fanout.ring.iter().filter(|e| after.is_none_or(|a| e.id > a)).cloned().collect();
+        // Nothing in the ring after the cursor: the subscriber is caught up to
+        // the cursor, or (gap) will be to the gap's end once it has read it.
+        let last = backlog
+            .last()
+            .map(|e| e.id)
+            .or_else(|| history.and_then(|gap| gap.through))
+            .or(after);
         Subscription {
             history,
             backlog,
             cursor_ahead,
+            history_only: None,
             rx,
-            epoch: fanout.epoch,
+            epoch,
             last,
         }
     }
@@ -648,7 +1037,15 @@ impl ActiveSession {
             return false;
         }
         fanout.next_seq = next_seq.max(1);
+        fanout.floor = Fanout::floor_before(fanout.next_seq);
         true
+    }
+
+    /// The id of the latest event the topic published or (entered mid-session)
+    /// knows the log holds; `None` when it knows of none.
+    pub fn last_id(&self) -> Option<EventId> {
+        let fanout = lock(&self.fanout);
+        fanout.last_id.or(fanout.floor)
     }
 
     /// Whether the topic knows its next sequence number.
@@ -660,6 +1057,16 @@ impl ActiveSession {
     pub fn last_seq(&self) -> Option<EventSeq> {
         let next = lock(&self.fanout).next_seq;
         (next > 1).then(|| next - 1)
+    }
+
+    /// An event reached the session's recording: wake its recording readers.
+    pub fn notify_recorded(&self) {
+        self.recorded.send_modify(|count| *count = count.wrapping_add(1));
+    }
+
+    /// A receiver told each time an event reaches the session's recording.
+    pub fn watch_recorded(&self) -> watch::Receiver<u64> {
+        self.recorded.subscribe()
     }
 
     /// The live subscriber count.
@@ -708,6 +1115,9 @@ impl ActiveSession {
 pub struct ActiveSessions {
     topics: DashMap<Arc<str>, Arc<ActiveSession>>,
     config: ActiveSessionConfig,
+    /// The roster's own state (HHP-M3, [`crate::roster`]): whether its
+    /// startup seed completed.
+    pub roster: crate::roster::RosterState,
 }
 
 impl ActiveSessions {
@@ -715,6 +1125,7 @@ impl ActiveSessions {
         Self {
             topics: DashMap::new(),
             config,
+            roster: Default::default(),
         }
     }
 
@@ -780,4 +1191,4 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 #[path = "active_session_tests.rs"]
-mod tests;
+pub(crate) mod tests;
