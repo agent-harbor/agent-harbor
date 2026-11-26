@@ -283,6 +283,13 @@ client in the agent's place:
   session-scoped directory under the session home (`CODEX_HOME`,
   `GROK_HOME`, Claude Code's secure-storage directory) or OpenCode's
   `OPENCODE_AUTH_CONTENT`;
+- for Codex behind `codex-acp`, the user's hook trust re-keyed onto that
+  session-scoped `CODEX_HOME` (decision Q101), which native Codex gets as
+  `-c` arguments the bridge does not pass on; the relay's environment
+  carries it instead in the bridge's own `CODEX_CONFIG` object, merged into
+  any the launch already passes, and the bridge sends it to Codex with every
+  thread (decision Q127 of
+  [Placeholder logins](Remote-LLM-Proxy-Placeholder-Logins.md#decisions));
 - the default Linux namespace sandbox runs the relay and the client inside
   it, with the egress allowlist of Q93; the macOS Seatbelt refusal (G16) and
   the Windows rules of Q97 apply unchanged;
@@ -333,7 +340,10 @@ run it without the proxy (`acp` in `direct-agents`):
   the launch itself and is not given the bridged agent's placeholders
   (RLP-AREQ5).
 
-**Known limits.** Behind `claude-code-acp` the Claude Code that runs is the
+**Known limits.** Behind the deprecated `@zed-industries/codex-acp` the
+user's hook trust is not carried (decision Q127): 0.13.0 checks no hook
+trust, and 0.14 to 0.16 take Codex configuration only from `-c` arguments
+on the client's command line. Behind `claude-code-acp` the Claude Code that runs is the
 one the adapter bundles. A held claude.ai login reaches it only when that
 Claude Code honours `CLAUDE_SECURESTORAGE_CONFIG_DIR` (2.1.146 and later,
 Q40); an older one finds no login and fails, never reaching the provider
@@ -359,7 +369,11 @@ in its ACP mode (`grok agent stdio`) behind the ACP client on the proxy
 host's held SuperGrok login: its turn completes on the simulated xAI API
 with the proxy's current access token, it never contacts `auth.x.ai`, and
 no token the provider issued reaches the device
-(`AH_TEST_REQUIRE_REAL_AGENTS=1` turns a missing grok into a failure). Unit tests of the resolution:
+(`AH_TEST_REQUIRE_REAL_AGENTS=1` turns a missing grok into a failure).
+`e2e_bridged_codex_on_a_held_login_keeps_the_users_hook_trust` runs the real
+Codex behind the real `codex-acp` (2.1.1) behind the ACP client on a held
+ChatGPT login: the user's trusted hook runs in `held-login-<id>/` and the
+user's Codex files are byte-identical afterwards (Q127). Unit tests of the resolution:
 `acp_bridge::tests` and
 `the_acp_client_is_served_as_its_bridged_agent`,
 `the_acp_client_without_a_served_bridge_is_refused`,
