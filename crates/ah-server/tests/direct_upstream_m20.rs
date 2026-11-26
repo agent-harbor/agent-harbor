@@ -1732,6 +1732,128 @@ async fn a_session_the_server_keeps_answering_5xx_does_not_hold_back_the_session
     pool.shutdown();
 }
 
+/// A stand-in for an overloaded hub: it accepts every registration at once,
+/// records the session of each, and does not answer the appends of
+/// `slow_session` within any request timeout. Other sessions' appends are
+/// answered `500`.
+async fn start_stalling_upload_server(
+    slow_session: &'static str,
+    registered: Arc<Mutex<Vec<String>>>,
+) -> String {
+    let app = Router::new()
+        .route(
+            "/api/v1/healthz",
+            get(|| async { axum::Json(serde_json::json!({"status": "ok"})) }),
+        )
+        .route("/api/v1/metrics/tokens", get(idle_sse))
+        .route("/api/v1/daemon-channel", get(idle_sse))
+        .route(
+            "/api/v1/sessions/:id/direct",
+            put(
+                move |axum::extract::Path(id): axum::extract::Path<String>| {
+                    let registered = registered.clone();
+                    async move {
+                        registered.lock().unwrap().push(id);
+                        (
+                            StatusCode::CREATED,
+                            axum::Json(serde_json::json!({"sessionId": "s", "origin": "o"})),
+                        )
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/v1/sessions/:id/recording/append",
+            post(
+                move |axum::extract::Path(id): axum::extract::Path<String>| async move {
+                    if id == slow_session {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                    }
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                },
+            ),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    url
+}
+
+/// A session whose upload times out does not keep the live sessions after
+/// it off the server: they are registered while it keeps timing out. Fails
+/// if a pass that stops at a timeout starts again at the same session, as it
+/// did when the hub stalled on 2026-11-25: every live session sorted after
+/// the first that timed out stayed unknown to the hub (`404`) for hours,
+/// on every host (issue
+/// `2026-11-26-live-sessions-sorted-after-a-timed-out-upload-are-never-registered-with-the-hub`).
+#[tokio::test(flavor = "current_thread")]
+async fn a_session_whose_upload_times_out_does_not_keep_later_sessions_unregistered() {
+    let _log = TestLog::new("timed-out-upload-holds-back-nothing");
+    let tmp = tempfile::tempdir().unwrap();
+    let registered = Arc::new(Mutex::new(Vec::new()));
+    let url = start_stalling_upload_server("s-a-slow", registered.clone()).await;
+    let pool = pool_with_servers(&[("hub", url.as_str())]);
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            pool.status_of("hub").is_some_and(|status| {
+                status.state == ah_server::server_pool::ConnectionState::Online
+            })
+        })
+        .await,
+        "the server comes online"
+    );
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        tmp.path().to_path_buf(),
+        "device-a".to_string(),
+        Arc::new(RunningSessions),
+        DirectUpstreamConfig {
+            request_timeout: Duration::from_millis(300),
+            ..fast_config()
+        },
+    );
+    // Sorted before the others, so a pass reaches it first.
+    write_events(tmp.path(), "s-a-slow", 2);
+    upstream.session_started("s-a-slow");
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            registered.lock().unwrap().iter().any(|id| id == "s-a-slow")
+        })
+        .await,
+        "the slow session is registered"
+    );
+    // Launched while the slow session's upload keeps timing out.
+    for later in ["s-b-later", "s-c-later"] {
+        write_events(tmp.path(), later, 2);
+        upstream.session_started(later);
+    }
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            let registered = registered.lock().unwrap();
+            ["s-b-later", "s-c-later"]
+                .iter()
+                .all(|later| registered.iter().any(|id| id == later))
+        })
+        .await,
+        "the later sessions are registered while the slow one times out: {:?}",
+        registered.lock().unwrap()
+    );
+    for later in ["s-b-later", "s-c-later"] {
+        assert!(
+            read_outbox(tmp.path(), later, "hub").is_some_and(|outbox| outbox.registered),
+            "{later}'s outbox says the server accepted its registration"
+        );
+    }
+    assert!(
+        read_outbox(tmp.path(), "s-a-slow", "hub").is_none_or(|outbox| outbox.acked == 0),
+        "the slow session's upload never completed"
+    );
+    upstream.shutdown();
+    pool.shutdown();
+}
+
 /// A server removed from the catalog and added again while a session runs
 /// keeps the outbox it had: a settled one is not reset to owe the session
 /// again, and the session is not sent there again.
