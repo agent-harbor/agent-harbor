@@ -152,3 +152,75 @@ Entry format:
 - Category: tool-defect (the fallback is the most expensive answer to an unanswerable question)
 - Project-agnostic? yes: a gate that cannot classify a push should say what to initialise before it starts a build
 - Follow-up: none yet
+
+## 2026-11-26 Step 3 ("not already planned") does not say whether a plan on another branch or in another repository counts as the home
+
+- Where: ah-lib/guides/Recording-Issues.md § "Before filing" step 3; ah-lib/guides/Provisional-Issues.md § "Check it before you file it" step 3
+- What happened: the rotted `repomix-*` recipes (codetracer-pm, agent-harbor, platform) are listed as work to do in the campaign milestone M2 ("Replace or retire the rotted `repomix-*` Justfile recipes"), which sits on the `campaign/spec-review-fleet` branch and not on any tracker's mainline. Step 3 says a finding with a plan home is not an issue and its evidence goes to the plan; Provisional-Issues adds that this holds "measured or not". The plan is in another repository than two of the three owners and is not landed, so no one searching the owning tracker would find it. I filed the three records (the manager's instruction) and linked the plan under `* Related`, but the guides gave no rule for this case
+- Expected: a stated answer: does a plan count when it is unlanded, or in a different repository from the defect, or when it names the defect only as "found in the clustering pass"?
+- Category: guide-gap
+- Project-agnostic? yes: any campaign that plans cross-repository cleanup has this
+- Follow-up: records filed with the plan linked; the guide needs a sentence saying the plan must be reachable from the owning tracker's mainline, or the evidence goes to it
+
+## 2026-11-26 The bar has no home for a finding about whether a document can be reviewed, and "file it provisional" overruled the check
+
+- Where: ah-lib/guides/Provisional-Issues.md § "Writing a provisional issue" (kind table), § "Check it before you file it" ("The bar")
+- What happened: the finding that `specs/Credentials-Management.md` § "Multi-Account Selection Policy" is about 108K of its 149K tokens, so the account-selection topic (with Account-Selection-Test-Strategy.md) is about 211K tokens and cannot be reviewed as one unit, has no kind in the table (the closest, `design`, is about wrong results or avoidable cost with an alternative) and the bar speaks only of implementers and users. A fresh reader (given the claim, citations, bar and tables, none of my reasoning) upheld every measured fact (within 1 to 2 percent), found nothing that defeated it, and concluded it does not clear the bar: it would be `design`, `low`, a proposed correction. Per the guide I did not file it, although the manager's instruction was to file it provisional. The guide says below the bar goes on "a list of proposed corrections for that document ... as a single edit" but does not say where that list lives or who receives it
+- Expected: either a kind and a bar for findings about the review tooling's own tractability (size of the reviewable unit), or an explicit statement that they are proposed corrections, plus where a proposed-corrections list is kept
+- Category: guide-gap
+- Project-agnostic? yes: spec-review campaigns will meet oversize documents in every project
+- Follow-up: not filed; reported to the manager with the measured figures. A proposed-corrections list location is needed
+
+## 2026-11-26 Step 4's "the claim in a sentence or two" cannot carry a measured, multi-part claim without carrying the conclusion
+
+- Where: ah-lib/guides/Provisional-Issues.md § "Check it before you file it" step 4
+- What happened: the checker brief had to state three quantities, the section boundary and "which makes the topic unreviewable". The last part is the conclusion the checker is meant to test, and I had to state it as the claim. I kept my own reasoning out and the reader still ended at a different answer from the finder, which is what the step is for; but a one-or-two-sentence limit forced a longer claim and the guide says nothing about how to phrase the conclusion neutrally (as a question)
+- Expected: guidance to give the claim as a question or as a falsifiable statement of fact, and the conclusion to be judged separately
+- Category: guide-gap
+- Project-agnostic? yes
+- Follow-up: none yet
+
+## 2026-11-26 Where the file goes is answered three ways for agent-harbor and platform, and the format is not specified for a sub-repository's tracker
+
+- Where: ah-lib/specs/Issue-Files.md § "Repository Ownership" and § "The `:status:` Vocabulary"; ah-lib/guides/Recording-Issues.md § "Where the file goes", "One file per issue"; agent-harbor-pm README deviation register
+- What happened: (1) Issue-Files.md says this workspace has two issue directories, `issues/` (52 files) and `platform/issues/` (1 file, "fixed 2026-10-01"). Measured at `bc80c80cb7`/`ff3ae0f`: agent-harbor `issues/` has about 1,121 `.org` files, platform `issues/` has 8 `.md` files (Markdown table, `Status | open`), and `agent-harbor-pm` has 76 more under `issues/`, including `platform-*` ones; its README register says agent-harbor's in-repo `issues/` is "not a settled deviation - needs the owner's decision. Until then, search both places". The operator rule in the campaign milestone ("its own issues/ folder or its -pm repository, whichever that repository uses") settled it for me: agent-harbor and platform both use their own `issues/`, but no guide says what to do when the pm register and the practice disagree. (2) Recording-Issues.md says `.org`, Issue-Files.md says `.org` and `ah lint issues/`, but platform's tracker is Markdown with no lint; I followed the tracker's own format (`.md`). (3) `:observed_in:` is `<repo> @ <short sha>`, one token pair; a measurement of platform's Justfile and doc was only possible from the agent-harbor tree that pins it, so two commits matter. I put the platform sha first and named the parent in the same cell, which is outside the format. (4) A "defect spanning two repositories gets one file in each, each describing only its own half" does not say whether the same fault in two repositories' Justfiles is one defect (two files) or two (I filed two and cross-referenced)
+- Expected: a rule for sub-repo trackers (format and lint), for a register that says "undecided", and for an observed-in that needs a parent commit
+- Category: guide-gap, spec-gap
+- Project-agnostic? partly: placement and format for a nested tracker, yes; the agent-harbor counts stay here
+- Follow-up: none yet. Issue-Files.md's counts (52 and 1) are stale at this commit
+
+## 2026-11-26 No definition of "tokens" for a size claim: four methods gave four numbers for one bundle
+
+- Where: specs/CLI/ai-workflow.md `ah bundle --max-tokens`; platform specs/Review-Methodology.md § 4; ah-lib/guides/Provisional-Issues.md (no method)
+- What happened: for platform's `billing-commercial` bundle the document says 83,792; the clustering pass said about 136K; bytes/4 of the files at `bc80c80cb7` is 154,746; repomix 1.14.0's own count is 142,310. For `repomix-mcr` the clustering pass said about 2.2M and repomix measured 3,759,743 (later checkout, 152 commits ahead). Each figure was made honestly; none states a commit or a tokenizer. A filed record can quote only its own measurement, and the reader cannot tell growth from a different method
+- Expected: one named counting command per budget (the `--max-tokens` option names none), and every quoted size carrying the commit and the command
+- Category: spec-gap, guide-gap
+- Project-agnostic? yes: any size budget needs a defined unit
+- Follow-up: recorded in the Review-Methodology issue ("state the commit and the counting command"); `ah bundle` should report the count it uses
+
+## 2026-11-26 A plain clone filed three issues in minutes where the working checkout's hooks held a docs-only push for 22
+
+- Where: Provisional-Issues.md § "Before a review starts" ("Check that you can file"); agent-harbor pre-push hook and landing queue
+- What happened: the guide says to check that you can write to the tracker's mainline but not how, when the campaign worktree's hooks refuse. Filing from a `mktemp -d` plain clone (no managed hooks) and pushing by fast-forward to `agents` (agent-harbor, platform) and `latest` (codetracer-pm) succeeded at once, three tries not needed; no landing queue message appeared. That is the route the manager asked for, and it is in no guide. It also means the queue and the pre-push gate exist only as client hooks: a plain clone bypasses them without `--no-verify`
+- Expected: the guide names the sanctioned route (fresh plain clone, path-limited commit, fast-forward push) for record-only changes, and says whether the queue is meant to apply to them
+- Category: guide-gap, environment
+- Project-agnostic? partly: the "plain clone for a record-only push" route is general; the queue is agent-harbor's
+- Follow-up: none yet
+
+## 2026-11-26 A fix session's agent was killed from outside and nothing told the manager
+
+- Where: `arch:fix-ah-bundle@spec-review` (claude under `ai --ah-lite`), about 02:15 EET
+- What happened: the pane showed `Error: Process exited with non-zero status: 143` and "Resume this session with: claude --resume <id>"; the window dropped to a bare shell. The manager learned of it only on the next monitor run, 15 minutes later, from a pane that looked idle. Who sent the SIGTERM is unknown (not the manager, which kills only its own PIDs). `fleet-campaign relaunch --resume` refused ("the pane is at a shell and no 'ai <agent>' command line is known; relaunch it by hand"), so the session was resumed by typing `ai claude --resume <id>` into the window, then steered with `fleet-campaign send`. The interrupted test build had to be restarted
+- Expected: a manager-owned window whose agent dies is reported as FINAL/DEAD by the watcher, and `relaunch --resume` handles the shell-prompt case it already detects
+- Category: tool-defect (`fleet-campaign relaunch`), environment (the SIGTERM)
+- Project-agnostic? partly: "a supervisor needs to tell a dead agent from an idle one" is general
+- Follow-up: monitor prompt now checks the pane for `Resume this session with` and a shell prompt, not only for liveness of the window
+
+## 2026-11-26 `ah ask` sends one text blob, so two of the three delivery formats cannot be tested
+
+- Where: `crates/ah-cli/src/ask.rs` (attachments read with `read_to_string`, lines 549 and 558), the ChatGPT and Gemini adapters (paste or upload a single `review.md`); found by the service-limits research and verified in the code by the manager
+- What happened: a zip, a binary file, a directory, or several separate files cannot be sent; there is no count or size guard; on timeout the partial text is returned as if complete (to be verified); Gemini `--incognito` has no handling
+- Expected: `specs/CLI/ai-workflow.md` describes `--attach-file` as attaching files as context; the experiment (decision S3) needs real attachments
+- Category: spec-gap and tool-defect
+- Project-agnostic? yes: a tool for reviewing bundles must be able to deliver a bundle in the shape the reviewer can use
+- Follow-up: session `arch:attach-feature@spec-review` verifies and files the two defects, and prototypes real attachments on a branch with a `Proposed` spec amendment; nothing lands without the operator's approval (D6, D10)
