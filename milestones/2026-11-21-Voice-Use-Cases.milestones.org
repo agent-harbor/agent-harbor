@@ -836,6 +836,11 @@
     - test_name: yarn vitest run src/lib/voice/__tests__/pcm-stream.test.ts src/lib/voice/__tests__/audio-capture.test.ts src/lib/voice/__tests__/call-demo-client.test.ts src/components/call/__tests__/call-components.test.tsx src/pages/call-demo/__tests__/call-demo-page-vm.test.ts
       description: vitest: getUserMedia is never called while ringing, nor on Decline, Later or Text me, and once on Answer; every track stops on each end; the PCM framing; the states; Storybook stories for each visual state
       status: passing 2026-11-26 on nixos-ci-bare-002 (load 55-65 on 32 cores; correctness only, no timing asserted beyond the pacing bound), from webui/app in the repository's dev shell: 48 passed in 5 files. Written first, they found two defects before landing: samples captured between the call's end and the microphone's stop were still sent, and a second call could not be staged after one ended; a mutation removing the fix fails the microphone test. Run with the app's vitest config minus its global setup (which records agent sessions these files do not import), so on a cold tree they do not wait on those recordings
+    - test_name: node ../../node_modules/playwright/cli.js test --project call-demo-labs
+      file: webui/e2e-tests/tests/call-demo-labs.spec.ts
+      description: vuc_d1_labs_page. The labs page end to end in a real browser (the repository's Nix Chromium, headless) against the real call server serving the prebuilt labs bundle (VITE_AH_LABS=1 just webui-build-csr), real turn detection and the fake talker (PoC/voice-mode/call-demo/e2e-servers.sh). Stage, ring (getUserMedia not called), answer (called once), the talker's opening and its latency on the page, the brief panel, hang up (the microphone off, tracks stopped, a second call can be staged); and a declined call that captures nothing. getUserMedia is an init-script oscillator stream and every connection to an AudioContext's destination goes through a muted gain node: no browser flag, no microphone, nothing played
+      status: passing 2026-11-26 on nixos-ci-bare-002: 2 passed (22 s). Its first run failed on the test's own expected opening text (the fake talker answers a text item with its canned acknowledgement), fixed to assert that the agent spoke first
+      allowed_mocks: the fake talker (no GPU in automated tests) and the page's microphone and speaker replaced in the page, both justified in the spec's header
     - test_name: PoC/voice-mode/call-demo/smoke.py --talker minicpm
       description: Fixture WAVs (say -o) ask the brief's questions through each talker in a granted window; asserted on data (a reply transcript per turn, a note delivered for a delegated question, the call ended user_requested); nothing played
       status: passing 2026-11-26 in window 1 (granted by voice-mgr with VMP's agreement; gpu2-lock and gpu1-lock held 23:43Z-23:56Z, talker /health 0 clients): the call server on m1-mini (prebuilt page bundle, VMP's venvs, nothing built), the client from nixos-ci-bare-002 through an ssh tunnel, say -o fixtures written on m1-mini, nothing played, no thinking assistant in this window. MiniCPM-o: opening 3.32 s after Answer; end of speech -> first audible reply 1.95, 2.27, 2.14 s, the goodbye 6.16 s; every answer matched the brief (Merge matrices for Linux and Darwin since 23:39; no failed check as of 23:42; the saturation not known); ended user_requested. Cascade (voice-stt -> Qwen3.6-35B-A3B on gpu-server-001 -> Kokoro): opening 26.1 s (the first request on gpu-server-001, under its CI load), then 4.17, 2.82, 2.33 s, the goodbye 4.9 s; answers matched the brief; ended user_requested. Observed, not gated: MiniCPM-o's opening asked what the PR changes rather than the brief's decision question; the cascade's opening proposed option A instead of asking. A first attempt in the window failed on the client side (it stopped streaming after 1.5 s of silence, so a turn Smart Turn held open never ended); fixed with a regression test (test_call_smoke.py, which fails against the previous client)
@@ -1070,19 +1075,20 @@
 
 ** VUC-R1: Read-back latency (Voice-Read-Back.md)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: VUC-T1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] The read-back shown in a fixture page and in the CLI, and spoken to a WAV (no playback)
+    - [x] The read-back shown in a fixture page and in the CLI, and spoken to a WAV (no playback): =PoC/voice-mode/readback/r1_readback.py= (turn end, voice-stt, T4, compose, page and CLI render, voice-tts to WAV), bench =r1_bench.py=, pre-registered in 4190133e125 (=readback/r1_prereg.json=)
 
 *** Verification
-    - test_name: vuc_r1_readback_latency
-      description: From the end of speech to the read-back shown and to its first audio sample, p50 and p90, with a per-stage breakdown (turn end, STT, correction, compose, TTS)
+    - test_name: python3 PoC/voice-mode/readback/check_r1_results.py PoC/voice-mode/readback/results/2026-11-26-m1-mini-r1-latency.json
+      description: vuc_r1_readback_latency. From the end of speech to the read-back shown and to its first audio sample, p50 and p90, with a per-stage breakdown (turn end, STT, correction, compose, TTS)
       threshold: read-back shown p50 ≤ 1.5 s and p90 ≤ 2.5 s after the true end of speech; first audio sample p50 ≤ 2.5 s and p90 ≤ 4.0 s; the per-stage breakdown reported, no stage threshold. Host: m1-mini under its everyday load (load guard, .noindex checkout), STT and TTS on gpu-server-002, written to WAV only and never played; correction is T4 alone, the only strategy current evidence keeps live; approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr; vuc-second-wave-proposal-2026-11-23.md and vuc-first-wave-answers-2026-11-22.md, 2026-11-25 section), as a starting point revisable by evidence in VUC-F1
-      status: pending
+      status: passing 2026-11-26 on m1-mini under its everyday load (checker exit 0; 1-minute load 4.6-26.0 over 43 readings, memory pressure warning, 30-43 % free, two guard pauses; gpu-server-002 load 34-139). T1's 120 utterances, two rounds, the conductor's 0.6 s turn end deciding as pre-registered (240 records): read-back shown median 1.29 s (p10 1.06, p90 1.47), first audio sample median 1.48 s (p10 1.25, p90 1.72); per stage turn end 0.64 s, STT 0.64 s, TTS first byte 0.19 s, correction, compose and render under 3 ms together. Reported, not deciding: with the spec's 1500 ms end-of-input silence, read-back shown median 2.16 s (p90 2.37), over the 1.5 s median; first audio 2.34 s. 0 early read-backs; 240 of 240 transcripts equal to T1's. The page is rendered in-process (written to disk), not painted in a browser. The run is under the guard's original swap rule (since the first check); the rolling 10-minute window decided 2026-11-26 by Zahary Karadjov applies to later benches (a1ef81f8b6a). Open for the operator: which end of input R1's threshold is defined on (vuc-second-wave-results-2026-11-26.md, R1-1)
+      allowed_mocks: none for the run; unit tests fake the endpoints (tests/test_r1.py header)
 
 ** VUC-R2: End of input (Voice-Read-Back.md, Q-B8)
    :PROPERTIES:

@@ -113,3 +113,49 @@ export const DeepThinkingMode: Story = {
       },
     }),
 };
+
+/** A battle streaming: one answer done, the other still being written. */
+export const StreamingPartial: Story = {
+  render: () =>
+    page({
+      category: 'chat',
+      thinkingLevel: 'think',
+      mode: 'balanced',
+      battle: {
+        phase: 'streaming',
+        prompt: TCP_UDP_PROMPT,
+        responseA: TCP_UDP_ANSWER_A,
+        responseB: TCP_UDP_ANSWER_B.slice(0, 260),
+      },
+    }),
+};
+
+const RETRY_CODE = [
+  '```rust',
+  'async fn send_with_retry(socket: &UdpSocket, packet: &[u8]) -> io::Result<()> {',
+  '    for attempt in 0..5 {',
+  '        socket.send(packet).await?;',
+  '        if wait_for_ack(socket, Duration::from_millis(200 << attempt)).await? {',
+  '            return Ok(());',
+  '        }',
+  '    }',
+  '    Err(io::Error::new(io::ErrorKind::TimedOut, "no ack after 5 attempts"))',
+  '}',
+  '```',
+].join('\n');
+
+/** Both answers longer than the viewport, with code blocks: each pane scrolls. */
+export const LongAnswers: Story = {
+  render: () =>
+    page({
+      category: 'coding',
+      thinkingLevel: 'think',
+      mode: 'balanced',
+      battle: {
+        phase: 'voting',
+        prompt: `${TCP_UDP_PROMPT} Show how to add reliability on top of UDP.`,
+        responseA: [TCP_UDP_ANSWER_A, RETRY_CODE, TCP_UDP_ANSWER_A, TCP_UDP_ANSWER_B].join('\n\n'),
+        responseB: [TCP_UDP_ANSWER_B, RETRY_CODE, TCP_UDP_ANSWER_B, RETRY_CODE].join('\n\n'),
+      },
+    }),
+};

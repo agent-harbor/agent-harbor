@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use ah_cli::daemon::vault_sync_startup::{
-    spawn_vault_background_sync, start_if_enrolled, vault_sync_gate,
+    SyncCredential, SyncTarget, spawn_vault_background_sync, start_if_enrolled, vault_sync_gate,
 };
 use ah_cli::login::session::{SessionEntry, SessionStore};
 use ah_vault::Vault;
@@ -74,10 +74,13 @@ async fn test_daemon_startup_starts_periodic_sync_when_logged_in() {
 
     // The exact gate `run_unified_server` -> `start_if_enrolled` evaluates must
     // pass for an enrolled, logged-in host.
-    let binding = vault_sync_gate(&creds, SERVER)
+    let binding = vault_sync_gate(&creds, &SyncTarget::new(SERVER, None))
         .expect("live daemon gate must start sync for an enrolled, logged-in host");
     assert_eq!(binding.server, SERVER);
-    assert_eq!(binding.bearer, "bearer-token");
+    assert_eq!(
+        binding.credential,
+        SyncCredential::Session("bearer-token".to_string())
+    );
 
     // Drive the SAME spawn entry point the live path uses, but inject a fake
     // counting pass in place of `production_sync_pass` (which would require a
@@ -140,28 +143,54 @@ fn test_daemon_startup_skips_periodic_sync_when_not_logged_in() {
     // No vault, no session.
     let (_d0, creds0) = make_host(false, false);
     assert!(
-        start_if_enrolled(&creds0, SERVER).is_none(),
+        start_if_enrolled(&creds0, &SyncTarget::new(SERVER, None)).is_none(),
         "no vault + no session must not start the driver"
     );
 
     // Vault but no session (logged out).
     let (_d1, creds1) = make_host(true, false);
     assert!(
-        start_if_enrolled(&creds1, SERVER).is_none(),
+        start_if_enrolled(&creds1, &SyncTarget::new(SERVER, None)).is_none(),
         "an enrolled-but-logged-out host must not start the driver"
     );
 
     // Session but no vault (not enrolled).
     let (_d2, creds2) = make_host(false, true);
     assert!(
-        start_if_enrolled(&creds2, SERVER).is_none(),
+        start_if_enrolled(&creds2, &SyncTarget::new(SERVER, None)).is_none(),
         "a logged-in-but-unenrolled host must not start the driver"
     );
 
     // Session present, but for a DIFFERENT server than the daemon's.
     let (_d3, creds3) = make_host(true, true);
     assert!(
-        start_if_enrolled(&creds3, "https://other.example").is_none(),
+        start_if_enrolled(&creds3, &SyncTarget::new("https://other.example", None)).is_none(),
         "a session for a different server must not start the driver"
     );
+}
+
+/// Self-Hosted-Fleet.md § 3.6.2: a vault device whose only credential for the
+/// daemon's server is the `[servers.<name>]` catalog entry's API key — a
+/// self-hosted single-user `ah server`, which issues no `ah login` session —
+/// starts background sync through the same production entry point, and the
+/// pass presents the API key. The server is a closed loopback port, so the
+/// pass's request fails at once (logged) without reaching any real host.
+#[tokio::test]
+async fn test_daemon_startup_starts_periodic_sync_with_an_api_key() {
+    const CLOSED: &str = "http://127.0.0.1:9";
+    let (_dir, creds) = make_host(/* vault */ true, /* session */ false);
+    let target = SyncTarget::new(CLOSED, Some("hub-api-key".to_string()));
+
+    let binding = vault_sync_gate(&creds, &target).expect("an API key must start sync");
+    assert_eq!(
+        binding.credential,
+        SyncCredential::ApiKey("hub-api-key".to_string())
+    );
+
+    let handle = start_if_enrolled(&creds, &target)
+        .expect("the daemon entry point must start sync for an API-key server");
+    handle.shutdown().await;
+
+    // The same device without the key (and without a session) does not.
+    assert!(start_if_enrolled(&creds, &SyncTarget::new(CLOSED, None)).is_none());
 }

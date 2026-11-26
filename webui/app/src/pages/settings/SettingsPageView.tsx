@@ -279,10 +279,15 @@ export function SettingsPageView(props: { vm: SettingsPageVM }): JSX.Element {
             <CapabilityPolicySettings />
           </Show>
           <Show when={activeTab() === 'telemetry'}>
-            <TelemetryHealthSettings />
+            <TelemetryHealthSettings client={props.vm.services.telemetryHealth} />
           </Show>
           <Show when={activeTab() === 'badge'}>
-            <TelemetryBadgeSettings />
+            <TelemetryBadgeSettings
+              client={props.vm.services.telemetryBadge}
+              {...(props.vm.services.clipboard !== undefined
+                ? { clipboard: props.vm.services.clipboard }
+                : {})}
+            />
           </Show>
         </div>
       </div>
@@ -1150,8 +1155,10 @@ function ExtrasSettings() {
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
 
-  const installedSet = createMemo(() => new Set(extras()?.installed ?? []));
-  const clampedSet = createMemo(() => new Set(extras()?.clamped ?? []));
+  /** The list, or nothing while the read failed (a failed resource throws when read). */
+  const list = () => (extras.error ? undefined : extras());
+  const installedSet = createMemo(() => new Set(list()?.installed ?? []));
+  const clampedSet = createMemo(() => new Set(list()?.clamped ?? []));
 
   const handleAdd = async (event: Event) => {
     event.preventDefault();
@@ -1222,43 +1229,62 @@ function ExtrasSettings() {
       </form>
 
       <Show when={!extras.loading} fallback={<p class="text-sm text-secondary">Loading Extras…</p>}>
-        <div class="space-y-3">
-          <Show
-            when={(extras()?.default.length ?? 0) > 0}
-            fallback={<p class="text-sm text-secondary">No default Extras configured.</p>}
-          >
-            <For each={extras()?.default ?? []}>
-              {name => (
-                <div
-                  class={`flex items-center justify-between rounded-lg border ${SESSION_CARD_SURFACE} p-4`}
-                >
-                  <div class="flex items-center gap-2">
-                    <p class="text-sm font-medium text-heading">{name}</p>
-                    <Show when={installedSet().has(name)}>
-                      <span class="rounded-full bg-brand/20 px-2 py-0.5 text-xs text-brand">
-                        installed
-                      </span>
-                    </Show>
-                    <Show when={clampedSet().has(name)}>
-                      <span class="rounded-full bg-danger/20 px-2 py-0.5 text-xs text-danger">
-                        clamped
-                      </span>
-                    </Show>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={busy()}
-                    onClick={() => void handleRemove(name)}
-                    aria-label={`Remove ${name}`}
-                    class="rounded-lg border border-bdr px-3 py-1.5 text-sm text-secondary transition-colors hover:border-danger/50 hover:text-danger disabled:cursor-not-allowed disabled:opacity-50"
+        <Show
+          when={!extras.error}
+          fallback={
+            <div
+              role="alert"
+              class="flex items-center gap-3 text-sm text-status-error-text"
+              data-testid="extras-list-error"
+            >
+              <span>
+                The Extras could not be read:{' '}
+                {extras.error instanceof Error ? extras.error.message : String(extras.error)}
+              </span>
+              <button type="button" class="btn btn-secondary btn-sm" onClick={() => void refetch()}>
+                Retry
+              </button>
+            </div>
+          }
+        >
+          <div class="space-y-3">
+            <Show
+              when={(list()?.default.length ?? 0) > 0}
+              fallback={<p class="text-sm text-secondary">No default Extras configured.</p>}
+            >
+              <For each={list()?.default ?? []}>
+                {name => (
+                  <div
+                    class={`flex items-center justify-between rounded-lg border ${SESSION_CARD_SURFACE} p-4`}
                   >
-                    Remove
-                  </button>
-                </div>
-              )}
-            </For>
-          </Show>
-        </div>
+                    <div class="flex items-center gap-2">
+                      <p class="text-sm font-medium text-heading">{name}</p>
+                      <Show when={installedSet().has(name)}>
+                        <span class="rounded-full bg-brand/20 px-2 py-0.5 text-xs text-brand">
+                          installed
+                        </span>
+                      </Show>
+                      <Show when={clampedSet().has(name)}>
+                        <span class="rounded-full bg-danger/20 px-2 py-0.5 text-xs text-danger">
+                          clamped
+                        </span>
+                      </Show>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={busy()}
+                      onClick={() => void handleRemove(name)}
+                      aria-label={`Remove ${name}`}
+                      class="rounded-lg border border-bdr px-3 py-1.5 text-sm text-secondary transition-colors hover:border-danger/50 hover:text-danger disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      Remove
+                    </button>
+                  </div>
+                )}
+              </For>
+            </Show>
+          </div>
+        </Show>
       </Show>
     </div>
   );

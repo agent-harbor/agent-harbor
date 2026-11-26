@@ -50,8 +50,8 @@ use crate::session_watchers::session_attribution::{
 use crate::session_watchers::{
     AntiGravitySessionWatcher, ClaudeCodeSessionWatcher, CodexSessionWatcher,
     CopilotSessionWatcher, GeminiSessionWatcher, GooseSessionWatcher, GrokSessionWatcher,
-    OpenCodeSessionWatcher, QwenSessionWatcher, SessionFileEvent, SessionFileWatcher,
-    stop_and_drain,
+    OpenCodeSessionWatcher, QwenSessionWatcher, SessionFileEvent, SessionFileWatcher, TailNudger,
+    TailWake, stop_and_drain,
 };
 
 /// The shortest time between two discovery passes, and the timer of a
@@ -86,6 +86,20 @@ const DISCOVERY_UNSETTLED_FIRST_RECHECK: Duration = Duration::from_secs(1);
 /// directory cannot be watched (it is a symlink, or the roots cannot be
 /// watched at all). Claude Code writes its entry at startup.
 const REGISTRATION_UNWATCHED_LOOKUP_WINDOW: Duration = Duration::from_secs(60);
+
+/// The longest a followed file's watcher waits at the end of the file for
+/// a nudge before it looks again anyway (`specs/AHR-Event-Fusion.md` §
+/// "Tail wakeups"): the bound on a change the discovery's watch did not
+/// report. A watcher whose file nothing can nudge (the roots cannot be
+/// watched) polls every [`super::DEFAULT_POLL_INTERVAL`] instead.
+const TAIL_NUDGE_FALLBACK: Duration = Duration::from_secs(2);
+
+/// How often a forwarder looks at its watcher and its recording while the
+/// clock is all that can tell it something changed: while it drains a
+/// stopped recording, and until its main transcript is first read to its
+/// end. Otherwise a forwarder wakes only for an event or when discovery
+/// tells it the recording stopped or failed ([`ForwarderAttention`]).
+const FORWARDER_TICK: Duration = Duration::from_millis(50);
 
 /// How often a discovery waiting for changes checks whether it was asked to
 /// stop. This reads a flag; it scans nothing.
@@ -345,6 +359,10 @@ pub struct NativeSessionWatchPlan {
     /// wakeups through the daemon"). `None`: the discovery watches for
     /// itself.
     native_watch_socket: Option<PathBuf>,
+    /// The longest a followed file's watcher waits for a nudge
+    /// ([`TAIL_NUDGE_FALLBACK`]; the tests set it long, so that only a
+    /// nudge can wake a watcher within them).
+    tail_fallback: Duration,
     /// The attribution decisions discovery takes ([`Self::attribution_log`]).
     attribution: AttributionLog,
 }
@@ -360,6 +378,8 @@ pub struct DiscoveryStats {
     polling: AtomicBool,
     watch_events: Arc<AtomicU64>,
     daemon_watch: AtomicBool,
+    tail_wakeups: Arc<AtomicU64>,
+    forwarder_wakeups: Arc<AtomicU64>,
 }
 
 impl DiscoveryStats {
@@ -400,6 +420,115 @@ impl DiscoveryStats {
     #[must_use]
     pub fn watch_events(&self) -> u64 {
         self.watch_events.load(Ordering::Relaxed)
+    }
+
+    /// Waits the followed files' nudged watchers ended, on a nudge or on
+    /// their fallback ([`TAIL_NUDGE_FALLBACK`]): what following an idle
+    /// session costs (`specs/AHR-Event-Fusion.md` § "Tail wakeups"). A
+    /// watcher that polls is not counted.
+    #[must_use]
+    pub fn tail_wakeups(&self) -> u64 {
+        self.tail_wakeups.load(Ordering::Relaxed)
+    }
+
+    /// Times the forwarders woke on their clock ([`FORWARDER_TICK`]) rather
+    /// than for an event or a word from discovery.
+    #[must_use]
+    pub fn forwarder_wakeups(&self) -> u64 {
+        self.forwarder_wakeups.load(Ordering::Relaxed)
+    }
+}
+
+/// The watchers of the files a recording follows, nudged on each change the
+/// discovery's watch reports to their file (`specs/AHR-Event-Fusion.md` §
+/// "Tail wakeups"). Discovery already watches every followed file's
+/// directory, its own watch or the daemon's, so a watcher need not poll its
+/// file to learn that it grew.
+struct TailNudges {
+    /// Each followed file's nudger, under its path as discovery found it and
+    /// as the file system spells it (a change may be reported either way).
+    by_path: HashMap<PathBuf, TailNudger>,
+    fallback: Duration,
+    wakeups: Arc<AtomicU64>,
+    /// Whether discovery runs on its timer: then nothing reports changes,
+    /// and a watcher started now polls.
+    polling: bool,
+}
+
+impl TailNudges {
+    fn new(fallback: Duration, wakeups: Arc<AtomicU64>) -> Self {
+        Self {
+            by_path: HashMap::new(),
+            fallback,
+            wakeups,
+            polling: false,
+        }
+    }
+
+    /// The wake for the watcher that will follow `path`: nudged on each
+    /// reported change to `path`, or polling while discovery runs on its
+    /// timer.
+    fn wake_for(&mut self, path: &Path) -> TailWake {
+        if self.polling {
+            return TailWake::polling();
+        }
+        let (wake, nudger) = TailWake::nudged(self.fallback, Arc::clone(&self.wakeups));
+        if let Ok(canonical) = std::fs::canonicalize(path) {
+            if canonical != path {
+                self.by_path.insert(canonical, nudger.clone());
+            }
+        }
+        self.by_path.insert(path.to_path_buf(), nudger);
+        wake
+    }
+
+    /// The nudger of the watcher following `path`, for its forwarder.
+    fn nudger_of(&self, path: &Path) -> Option<TailNudger> {
+        self.by_path.get(path).cloned()
+    }
+
+    /// Pass `changes` on to the watchers of the files they name; after lost
+    /// events, to every watcher.
+    fn route(&self, changes: &crate::session_watchers::discovery_wake::Changes) {
+        if changes.rescan {
+            self.nudge_all();
+            return;
+        }
+        for path in changes.paths.keys() {
+            if let Some(nudger) = self.by_path.get(path) {
+                nudger.nudge();
+            }
+        }
+    }
+
+    /// Nudge every watcher: discovery runs on its timer, and each of its
+    /// passes stands for the changes it cannot see.
+    fn nudge_all(&self) {
+        for nudger in self.by_path.values() {
+            nudger.nudge();
+        }
+    }
+}
+
+/// Tells a recording's forwarders that the recording stopped or failed
+/// closed, which they would otherwise learn only by polling the flags
+/// (`specs/AHR-Event-Fusion.md` § "Tail wakeups"). Discovery raises it once;
+/// a forwarder that sees it looks at the flags.
+#[derive(Debug, Clone)]
+struct ForwarderAttention(tokio::sync::watch::Sender<bool>);
+
+impl ForwarderAttention {
+    fn new() -> Self {
+        Self(tokio::sync::watch::channel(false).0)
+    }
+
+    /// Raise it, once: later calls notify no one again.
+    fn raise(&self) {
+        self.0.send_if_modified(|raised| !std::mem::replace(raised, true));
+    }
+
+    fn subscribe(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.0.subscribe()
     }
 }
 
@@ -452,6 +581,15 @@ impl NativeSessionWatchPlan {
     #[must_use]
     pub fn with_native_watch_socket(mut self, socket: Option<PathBuf>) -> Self {
         self.native_watch_socket = socket;
+        self
+    }
+
+    /// Let a followed file's watcher wait `fallback` for a nudge before it
+    /// looks again anyway ([`TAIL_NUDGE_FALLBACK`]). Only tests use it.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_tail_fallback(mut self, fallback: Duration) -> Self {
+        self.tail_fallback = fallback;
         self
     }
 
@@ -2478,6 +2616,7 @@ pub fn prepare_recorder_session_watcher_resuming(
         discovery_stats: Arc::new(DiscoveryStats::default()),
         discovery_polling: None,
         native_watch_socket: None,
+        tail_fallback: TAIL_NUDGE_FALLBACK,
         attribution: AttributionLog::default(),
     })
 }
@@ -5282,7 +5421,20 @@ fn native_session_source_still_matches(
         && declared.parent_session_id.as_deref() == expected_parent_session_id
 }
 
+/// The watcher that follows `path`, waiting at its end on the nudges
+/// `tails` routes to it.
 fn make_watcher(
+    agent: &AgentType,
+    path: PathBuf,
+    session_id: &str,
+    tails: &mut TailNudges,
+) -> Option<Box<dyn SessionFileWatcher>> {
+    let mut watcher = make_agent_watcher(agent, path.clone(), session_id)?;
+    watcher.set_tail_wake(tails.wake_for(&path));
+    Some(watcher)
+}
+
+fn make_agent_watcher(
     agent: &AgentType,
     path: PathBuf,
     session_id: &str,
@@ -5696,6 +5848,15 @@ async fn run_watch_loop(
     let mut leases_refreshed_at = tokio::time::Instant::now();
     let fail_closed = Arc::new(AtomicBool::new(false));
     let mut forwarders = Vec::new();
+    // What tells the forwarders the recording stopped or failed, and the
+    // followed files' watchers that their file changed
+    // (`specs/AHR-Event-Fusion.md` § "Tail wakeups").
+    let attention = ForwarderAttention::new();
+    let mut tails = TailNudges::new(
+        plan.tail_fallback,
+        Arc::clone(&plan.discovery_stats.tail_wakeups),
+    );
+    let forwarder_wakeups = Arc::clone(&plan.discovery_stats.forwarder_wakeups);
     let mut drain_discovery_started_at = None;
     let mut reported_late_antigravity_full = HashSet::new();
     let mut plan = plan;
@@ -5735,7 +5896,12 @@ async fn run_watch_loop(
     // joins it as for any discovered session. A second independent session
     // still fails closed below.
     if let Some(resumed) = plan.resumed.take() {
-        let started = match make_watcher(&agent, resumed.path.clone(), &resumed.session_id) {
+        let started = match make_watcher(
+            &agent,
+            resumed.path.clone(),
+            &resumed.session_id,
+            &mut tails,
+        ) {
             Some(mut watcher) => match watcher
                 .start_at(crate::session_watchers::WatchStart::Offset(
                     resumed.start_offset,
@@ -5798,6 +5964,9 @@ async fn run_watch_loop(
             tx.clone(),
             NativeSessionForwardContext {
                 stop: stop.clone(),
+                attention: attention.subscribe(),
+                tail_nudger: tails.nudger_of(&resumed.path),
+                wakeups: Arc::clone(&forwarder_wakeups),
                 session_file: resumed.path,
                 agent: agent.clone(),
                 expected_cwd: plan.expected_cwd.clone(),
@@ -5839,6 +6008,9 @@ async fn run_watch_loop(
             }
         }
         let drain_requested = stop.load(Ordering::Relaxed);
+        if drain_requested {
+            attention.raise();
+        }
 
         // A source followed in a project directory of another name than
         // the launch's is watched there too from now on.
@@ -5863,6 +6035,12 @@ async fn run_watch_loop(
         // reported, and one before it is seen by this pass.
         wake.ensure_watches();
         stats.polling.store(wake.polling(), Ordering::Relaxed);
+        // On its timer, each pass stands for the changes discovery cannot
+        // see, for the followed files' watchers too.
+        tails.polling = wake.polling();
+        if tails.polling {
+            tails.nudge_all();
+        }
         stats.daemon_watch.store(wake.daemon_watching(), Ordering::Relaxed);
         stats.passes.fetch_add(1, Ordering::Relaxed);
         let pass_started_at = tokio::time::Instant::now();
@@ -6018,8 +6196,14 @@ async fn run_watch_loop(
                         } => {}
                     ResumedFind::One(session) => {
                         if let Some((session_file, source_proof, watcher, rx)) =
-                            start_resumed_session(&agent, session, plan.launch_started_at, &tx)
-                                .await
+                            start_resumed_session(
+                                &agent,
+                                session,
+                                plan.launch_started_at,
+                                &tx,
+                                &mut tails,
+                            )
+                            .await
                         {
                             info!(
                                 ?agent,
@@ -6046,6 +6230,9 @@ async fn run_watch_loop(
                                 tx.clone(),
                                 NativeSessionForwardContext {
                                     stop: stop.clone(),
+                                    attention: attention.subscribe(),
+                                    tail_nudger: tails.nudger_of(&session_file),
+                                    wakeups: Arc::clone(&forwarder_wakeups),
                                     session_file,
                                     agent: agent.clone(),
                                     expected_cwd: plan.expected_cwd.clone(),
@@ -6395,7 +6582,9 @@ async fn run_watch_loop(
                 // become the family root merely because it was preselected.
                 continue;
             }
-            let Some(mut watcher) = make_watcher(&agent, session_file.clone(), &session_id) else {
+            let Some(mut watcher) =
+                make_watcher(&agent, session_file.clone(), &session_id, &mut tails)
+            else {
                 continue;
             };
             info!(
@@ -6458,9 +6647,12 @@ async fn run_watch_loop(
             }
             pinned_session_id.get_or_insert_with(|| session_id.clone());
             let session_file_for_forwarder = session_file.clone();
+            let tail_nudger = tails.nudger_of(&session_file);
             watched_sources.insert(session_file, source_proof.clone());
             let tx = tx.clone();
             let stop = stop.clone();
+            let attention_rx = attention.subscribe();
+            let wakeups = Arc::clone(&forwarder_wakeups);
             let ownership_locks = Arc::clone(&plan.ownership_locks);
             let fail_closed = Arc::clone(&fail_closed);
             let agent_for_forwarder = agent.clone();
@@ -6481,6 +6673,9 @@ async fn run_watch_loop(
                     tx,
                     NativeSessionForwardContext {
                         stop,
+                        attention: attention_rx,
+                        tail_nudger,
+                        wakeups,
                         session_file: session_file_for_forwarder,
                         agent: agent_for_forwarder,
                         expected_cwd,
@@ -6607,11 +6802,16 @@ async fn run_watch_loop(
             due,
             follow_up_until,
             || {
-                stop.load(Ordering::Relaxed)
+                let interrupted = stop.load(Ordering::Relaxed)
                     || tx.is_closed()
-                    || fail_closed.load(Ordering::Relaxed)
+                    || fail_closed.load(Ordering::Relaxed);
+                if interrupted {
+                    attention.raise();
+                }
+                interrupted
             },
             |changes| {
+                tails.route(changes);
                 // An entry a change names is read again even when its size
                 // and times look unchanged (a rewrite within one timestamp
                 // tick).
@@ -6644,6 +6844,8 @@ async fn run_watch_loop(
         }
     }
 
+    // However discovery ended, the forwarders look at the flags now.
+    attention.raise();
     for forwarder in forwarders {
         if let Err(error) = forwarder.await {
             warn!(?agent, %error, "recorder session watcher forwarder task failed");
@@ -6661,6 +6863,7 @@ async fn start_resumed_session(
     session: ResumedSession,
     launch_started_at: SystemTime,
     tx: &mpsc::Sender<SessionFileEvent>,
+    tails: &mut TailNudges,
 ) -> Option<(
     PathBuf,
     NativeSessionSourceProof,
@@ -6676,7 +6879,7 @@ async fn start_resumed_session(
             start_offset,
             inode_pin,
         } => {
-            let mut watcher = make_watcher(agent, path.clone(), &session_id)?;
+            let mut watcher = make_watcher(agent, path.clone(), &session_id, tails)?;
             let rx = match watcher
                 .start_at(crate::session_watchers::WatchStart::Offset(start_offset))
                 .await
@@ -6753,6 +6956,14 @@ async fn start_resumed_session(
 
 struct NativeSessionForwardContext {
     stop: Arc<AtomicBool>,
+    /// Raised by discovery once `stop` or `fail_closed` is set
+    /// ([`ForwarderAttention`]).
+    attention: tokio::sync::watch::Receiver<bool>,
+    /// What wakes the watcher at the end of its file, nudged on every tick
+    /// of a drain so that the watcher reads what the agent wrote last.
+    tail_nudger: Option<TailNudger>,
+    /// Counts this forwarder's clock ticks ([`DiscoveryStats::forwarder_wakeups`]).
+    wakeups: Arc<AtomicU64>,
     session_file: PathBuf,
     agent: AgentType,
     expected_cwd: PathBuf,
@@ -6868,7 +7079,19 @@ async fn forward_events(
     context: NativeSessionForwardContext,
 ) {
     let mut drain_started_at = None;
+    let mut attention = context.attention.clone();
+    // Once discovery is gone nothing raises the attention: the clock looks
+    // at the flags instead.
+    let mut attention_open = true;
     let end = loop {
+        // The clock is needed only for what no event or word from discovery
+        // announces: the main transcript read to its end, a drain's progress.
+        let ticking = !attention_open
+            || context.stop.load(Ordering::Relaxed)
+            || context
+                .main_followed
+                .as_ref()
+                .is_some_and(|followed| !followed.load(Ordering::Relaxed));
         tokio::select! {
             event = rx.recv() => {
                 match event {
@@ -6876,48 +7099,61 @@ async fn forward_events(
                         if !forward_event(&tx, &context, ev).await {
                             break ForwardEnd::Abandon;
                         }
+                        continue;
                     }
                     None => break ForwardEnd::Abandon,
                 }
             }
-            _ = tokio::time::sleep(Duration::from_millis(50)) => {
-                // Followed once read to its end with every event the watcher
-                // released forwarded (its own channel empty) and received
-                // (the recorder's empty): no line read so far reaches the
-                // recorder after it marks the ledger's classes known.
-                if let Some(followed) = &context.main_followed {
-                    if !followed.load(Ordering::Relaxed)
-                        && watcher.is_caught_up()
-                        && rx.is_empty()
-                        && tx.capacity() == tx.max_capacity()
-                    {
-                        followed.store(true, Ordering::Relaxed);
-                    }
+            changed = attention.changed(), if attention_open => {
+                if changed.is_err() {
+                    attention_open = false;
                 }
-                if context.fail_closed.load(Ordering::Relaxed) || tx.is_closed() {
-                    break ForwardEnd::Abandon;
-                }
-                if context.stop.load(Ordering::Relaxed) {
-                    let started = *drain_started_at.get_or_insert_with(tokio::time::Instant::now);
-                    let elapsed = started.elapsed();
-                    // The end of the input, not `is_caught_up`: the records
-                    // Claude Code's causal gate still holds are released by
-                    // stopping the watcher, below, not by waiting for its
-                    // clock, and a record the agent never completed (a last
-                    // line without its newline, an unfinished OpenCode part)
-                    // will not complete now that the session has ended.
-                    if elapsed >= WATCHER_DRAIN_MINIMUM && watcher.has_read_to_end() {
-                        break ForwardEnd::Drain;
-                    }
-                    if elapsed >= WATCHER_DRAIN_TIMEOUT {
-                        warn!(
-                            agent = ?context.agent,
-                            session_file = %context.session_file.display(),
-                            "recorder session watcher timed out draining native source"
-                        );
-                        break ForwardEnd::Drain;
-                    }
-                }
+            }
+            () = tx.closed() => break ForwardEnd::Abandon,
+            () = tokio::time::sleep(FORWARDER_TICK), if ticking => {
+                context.wakeups.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        // Followed once read to its end with every event the watcher
+        // released forwarded (its own channel empty) and received
+        // (the recorder's empty): no line read so far reaches the
+        // recorder after it marks the ledger's classes known.
+        if let Some(followed) = &context.main_followed {
+            if !followed.load(Ordering::Relaxed)
+                && watcher.is_caught_up()
+                && rx.is_empty()
+                && tx.capacity() == tx.max_capacity()
+            {
+                followed.store(true, Ordering::Relaxed);
+            }
+        }
+        if context.fail_closed.load(Ordering::Relaxed) || tx.is_closed() {
+            break ForwardEnd::Abandon;
+        }
+        if context.stop.load(Ordering::Relaxed) {
+            // The agent's last writes may not have been reported
+            // yet: the watcher looks on every tick, as it polled.
+            if let Some(nudger) = &context.tail_nudger {
+                nudger.nudge();
+            }
+            let started = *drain_started_at.get_or_insert_with(tokio::time::Instant::now);
+            let elapsed = started.elapsed();
+            // The end of the input, not `is_caught_up`: the records
+            // Claude Code's causal gate still holds are released by
+            // stopping the watcher, below, not by waiting for its
+            // clock, and a record the agent never completed (a last
+            // line without its newline, an unfinished OpenCode part)
+            // will not complete now that the session has ended.
+            if elapsed >= WATCHER_DRAIN_MINIMUM && watcher.has_read_to_end() {
+                break ForwardEnd::Drain;
+            }
+            if elapsed >= WATCHER_DRAIN_TIMEOUT {
+                warn!(
+                    agent = ?context.agent,
+                    session_file = %context.session_file.display(),
+                    "recorder session watcher timed out draining native source"
+                );
+                break ForwardEnd::Drain;
             }
         }
     };
@@ -10806,6 +11042,9 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(4);
         let context = NativeSessionForwardContext {
             stop: Arc::new(AtomicBool::new(false)),
+            attention: ForwarderAttention::new().subscribe(),
+            tail_nudger: None,
+            wakeups: Arc::default(),
             session_file: resumed.path.clone(),
             agent: AgentType::Codex,
             expected_cwd: plan.expected_cwd.clone(),
@@ -15485,6 +15724,208 @@ mod tests {
             anyhow::ensure!(
                 seen.as_deref() == Some("AFTER"),
                 "the session written after the daemon went was not found: {seen:?}; {}",
+                log.failure_hint()
+            );
+            log.append("result=ok")?;
+            Ok(())
+        }
+
+        /// This process's read syscalls (`syscr` in `/proc/self/io`). Each
+        /// test runs in a process of its own (nextest), so they are this
+        /// test's.
+        #[cfg(target_os = "linux")]
+        fn read_syscalls() -> Option<u64> {
+            std::fs::read_to_string("/proc/self/io")
+                .ok()?
+                .lines()
+                .find_map(|line| line.strip_prefix("syscr: ")?.trim().parse().ok())
+        }
+
+        /// `specs/AHR-Event-Fusion.md` § "Tail wakeups": a recording that
+        /// follows its own session while the agent waits for input costs
+        /// nothing on a clock. Its watcher waits for the nudge the
+        /// discovery's watch (`daemon`: the daemon's) gives when the file
+        /// changes, not on a 50 ms poll, and its forwarder waits for an event
+        /// or for the recording to stop, not on a 20 Hz tick. A line the agent
+        /// appends afterwards is forwarded at once, woken by the nudge: the
+        /// watcher's fallback here is longer than the test.
+        async fn an_idle_followed_session_costs_no_wakeups(daemon: bool) -> Result<()> {
+            const IDLE: Duration = Duration::from_secs(3);
+            const PROMPT: Duration = Duration::from_millis(1500);
+            let log = RecorderIngestTestLog::new(if daemon {
+                "tail-wakeups-daemon"
+            } else {
+                "tail-wakeups"
+            })?;
+            let temp = tempfile::TempDir::new().context("create the fixture")?;
+            let base = std::fs::canonicalize(temp.path()).context("canonical fixture")?;
+            let config = claude_home(&base, 2, 2, 2)?;
+            let workspace = base.join("ws");
+            std::fs::create_dir_all(&workspace).context("create the workspace")?;
+            let test_daemon = if daemon {
+                Some(TestDaemon::start(&base)?)
+            } else {
+                None
+            };
+            let watcher_env = env(&[(
+                "CLAUDE_CONFIG_DIR",
+                config.to_str().context("UTF-8 config dir")?,
+            )]);
+            let plan =
+                prepare_recorder_session_watcher(&AgentType::ClaudeCode, &watcher_env, &workspace)?
+                    .with_agent_pid(Some(std::process::id()))
+                    .with_native_watch_socket(test_daemon.as_ref().map(|d| d.socket.clone()))
+                    .with_tail_fallback(Duration::from_secs(60));
+            let stats = plan.discovery_stats();
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut events =
+                spawn_recorder_session_watcher(AgentType::ClaudeCode, plan, stop.clone())
+                    .context("Claude Code has a recorder watcher")?;
+            first_pass(&stats).await?;
+            let session_id = uuid::Uuid::new_v4().to_string();
+            let transcript = own_file(&config, &workspace, &format!("{session_id}.jsonl"))?;
+            std::fs::write(
+                &transcript,
+                claude_user_message_with_lineage(&workspace, &session_id, false, None, "FIRST"),
+            )
+            .context("write our transcript")?;
+            let first = next_message(&mut events, Duration::from_secs(8)).await;
+            // The main transcript is marked followed, the nudge of the first
+            // write is taken, discovery's follow-up passes end, and the
+            // session goes idle.
+            tokio::time::sleep(DISCOVERY_FOLLOW_UP_WINDOW + Duration::from_secs(1)).await;
+            let tail_before = stats.tail_wakeups();
+            let ticks_before = stats.forwarder_wakeups();
+            #[cfg(target_os = "linux")]
+            let reads_before = read_syscalls();
+            tokio::time::sleep(IDLE).await;
+            let tail = stats.tail_wakeups() - tail_before;
+            let ticks = stats.forwarder_wakeups() - ticks_before;
+            #[cfg(target_os = "linux")]
+            let reads = read_syscalls().zip(reads_before).map(|(after, before)| after - before);
+            #[cfg(not(target_os = "linux"))]
+            let reads: Option<u64> = None;
+            let appended_at = std::time::Instant::now();
+            append(
+                &transcript,
+                &claude_user_message_with_lineage(&workspace, &session_id, false, None, "SECOND"),
+            )?;
+            let second = next_message(&mut events, Duration::from_secs(8)).await;
+            let second_after = appended_at.elapsed();
+            log.append(format!(
+                "first={first:?} idle: tail_wakeups={tail} forwarder_wakeups={ticks} \
+                 read_syscalls={reads:?} second={second:?} after {second_after:?} \
+                 daemon_watch={}",
+                stats.daemon_watch()
+            ))?;
+            stop.store(true, Ordering::Relaxed);
+            if let Some(test_daemon) = &test_daemon {
+                test_daemon.stop();
+            }
+            anyhow::ensure!(
+                first.as_deref() == Some("FIRST"),
+                "our session was not followed: {first:?}; {}",
+                log.failure_hint()
+            );
+            anyhow::ensure!(
+                !daemon || stats.daemon_watch(),
+                "the daemon did not watch for the recording; {}",
+                log.failure_hint()
+            );
+            // A 50 ms poll wakes 60 times in 3 s and reads the file each
+            // time; a 20 Hz tick, 60 times.
+            anyhow::ensure!(
+                tail <= 2 && ticks <= 2 && reads.is_none_or(|reads| reads < 20),
+                "an idle followed session cost {tail} watcher wakeups, {ticks} forwarder \
+                 wakeups and {reads:?} reads in {IDLE:?}; {}",
+                log.failure_hint()
+            );
+            anyhow::ensure!(
+                second.as_deref() == Some("SECOND") && second_after < PROMPT,
+                "a line appended to the idle session was not forwarded promptly: {second:?} \
+                 after {second_after:?}; {}",
+                log.failure_hint()
+            );
+            log.append("result=ok")?;
+            Ok(())
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn an_idle_followed_session_costs_no_wakeups_with_its_own_watch() -> Result<()> {
+            an_idle_followed_session_costs_no_wakeups(false).await
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn an_idle_followed_session_costs_no_wakeups_through_the_daemon() -> Result<()> {
+            an_idle_followed_session_costs_no_wakeups(true).await
+        }
+
+        /// A recording stops while its session idles: the forwarder, which
+        /// no longer ticks, learns it from discovery, and the line the agent
+        /// wrote last, which no nudge announced in time, is still read
+        /// (the drain nudges the watcher on every tick).
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn a_stopped_recording_drains_an_idle_session_promptly() -> Result<()> {
+            let log = RecorderIngestTestLog::new("tail-wakeups-stop")?;
+            let temp = tempfile::TempDir::new().context("create the fixture")?;
+            let base = std::fs::canonicalize(temp.path()).context("canonical fixture")?;
+            let config = claude_home(&base, 1, 1, 1)?;
+            let workspace = base.join("ws");
+            std::fs::create_dir_all(&workspace).context("create the workspace")?;
+            let watcher_env = env(&[(
+                "CLAUDE_CONFIG_DIR",
+                config.to_str().context("UTF-8 config dir")?,
+            )]);
+            let plan =
+                prepare_recorder_session_watcher(&AgentType::ClaudeCode, &watcher_env, &workspace)?
+                    .with_agent_pid(Some(std::process::id()))
+                    .with_tail_fallback(Duration::from_secs(60));
+            let stats = plan.discovery_stats();
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut events =
+                spawn_recorder_session_watcher(AgentType::ClaudeCode, plan, stop.clone())
+                    .context("Claude Code has a recorder watcher")?;
+            first_pass(&stats).await?;
+            let session_id = uuid::Uuid::new_v4().to_string();
+            let transcript = own_file(&config, &workspace, &format!("{session_id}.jsonl"))?;
+            std::fs::write(
+                &transcript,
+                claude_user_message_with_lineage(&workspace, &session_id, false, None, "FIRST"),
+            )
+            .context("write our transcript")?;
+            let first = next_message(&mut events, Duration::from_secs(8)).await;
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            append(
+                &transcript,
+                &claude_user_message_with_lineage(&workspace, &session_id, false, None, "LAST"),
+            )?;
+            let stopped_at = std::time::Instant::now();
+            stop.store(true, Ordering::Relaxed);
+            let mut last = None;
+            let closed = tokio::time::timeout(Duration::from_secs(8), async {
+                while let Some(event) = events.recv().await {
+                    if let SessionEntryType::UserMessage { content } = event.entry_type {
+                        last = Some(content);
+                    }
+                }
+            })
+            .await
+            .is_ok();
+            let ended_after = stopped_at.elapsed();
+            log.append(format!(
+                "first={first:?} last={last:?} closed={closed} after {ended_after:?}"
+            ))?;
+            anyhow::ensure!(
+                first.as_deref() == Some("FIRST") && last.as_deref() == Some("LAST"),
+                "the stopped recording did not forward the last line: {first:?} {last:?}; {}",
+                log.failure_hint()
+            );
+            anyhow::ensure!(
+                closed && ended_after < Duration::from_secs(3),
+                "the stopped recording took {ended_after:?} to end (closed: {closed}); {}",
                 log.failure_hint()
             );
             log.append("result=ok")?;
