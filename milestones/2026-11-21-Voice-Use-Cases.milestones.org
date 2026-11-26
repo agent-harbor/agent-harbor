@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: VUC first wave done 2026-11-23: C1 (run 2), R2, E5, T1, R3 completed; E1 partially completed (FES-M16's REST delivery waits on FES-M5 and FES-M13). T2-T5 measured 2026-11-23 on synthetic speech: T4 KEEP, T2, T3 and T5 DROP, all preliminary; on 2026-11-25 the operator redirected them to real use: VUC-T7a (the data-collection spec) approved and applied 2026-11-25; next VUC-T7b, the product's first build of voice input (ah task --voice-input run locally and the desktop hold-to-talk on m1-mini; no TUI voice and nothing over ssh for now (T7-6); T4 live, T2, T3 and T5 in shadow; redaction on; absorbs I3), then a week of his use (T7c) and the pre-registered analysis (T7d); T6 waits for it; R5's scripted recordings dropped (R5 from the collected records); Decision 3 applied as VUC-S16. Second wave measured 2026-11-25/26: R1, I1 and I2 PASS, I4 reported (no pass/fail), R4 FAIL on latency only, its 4th prompt revision approved and running (R4-1); the second wave's spec gaps are being drafted as one approval batch (S-1); D1 and D2 approved 2026-11-24 and applied (VUC-S14); R6 PASS at pause 200 / hold 1200 (2026-11-24), applied with C9-2 as VUC-S15 (approved 2026-11-24); C9 FAIL kept on record, and its Part B re-run (2026-11-24) FAIL too (5 unbacked facts, 13 of 18), then widened into a nudging study, approved 2026-11-24 and run except its last cell M12, which waits for the talker's redeploy (infra PR metacraft-labs/infra#2492); C9-4 applied as part of VUC-S15; the PoC detector defaults to 200 / 1200; the prototype phrases done (VUC-R7). gpu-server-002 holds VMP-M10's arrangement (infra PR metacraft-labs/infra#2463, deployed 2026-11-24, for reboots). E4 waits on the webcam library choice and per-run approval.
+  :next_steps: VUC first wave done 2026-11-23: C1 (run 2), R2, E5, T1, R3 completed; E1 partially completed (FES-M16's REST delivery waits on FES-M5 and FES-M13). T2-T5 measured 2026-11-23 on synthetic speech: T4 KEEP, T2, T3 and T5 DROP, all preliminary; on 2026-11-25 the operator redirected them to real use: VUC-T7a (the data-collection spec) approved and applied 2026-11-25; next VUC-T7b, the product's first build of voice input (ah task --voice-input run locally and the desktop hold-to-talk on m1-mini; no TUI voice and nothing over ssh for now (T7-6); T4 live, T2, T3 and T5 in shadow; redaction on; absorbs I3), then a week of his use (T7c) and the pre-registered analysis (T7d); T6 waits for it; R5's scripted recordings dropped (R5 from the collected records); Decision 3 applied as VUC-S16. Second wave measured 2026-11-25/26: R1, I1 and I2 PASS, I4 reported (no pass/fail), R4 FAIL on latency only, its 4th prompt revision approved and running (R4-1); the second wave's 22 spec gaps approved and applied 2026-11-26 (VUC-S17); D1 and D2 approved 2026-11-24 and applied (VUC-S14); R6 PASS at pause 200 / hold 1200 (2026-11-24), applied with C9-2 as VUC-S15 (approved 2026-11-24); C9 FAIL kept on record, and its Part B re-run (2026-11-24) FAIL too (5 unbacked facts, 13 of 18), then widened into a nudging study, approved 2026-11-24 and run except its last cell M12, which waits for the talker's redeploy (infra PR metacraft-labs/infra#2492); C9-4 applied as part of VUC-S15; the PoC detector defaults to 200 / 1200; the prototype phrases done (VUC-R7). gpu-server-002 holds VMP-M10's arrangement (infra PR metacraft-labs/infra#2463, deployed 2026-11-24, for reboots). E4 waits on the webcam library choice and per-run approval.
   :last_updated: 2026-11-23
   :current_milestone: C1
   :executive_summary: Voice re-shaped around three use cases (prepared calls, review narration, spoken specification); 13 of 13 spec milestones applied; first wave: C1, R2, E5, T1, R3 and T4 completed, E1 partial, T2/T3/T5 dropped (decision pending)
@@ -607,6 +607,46 @@
     - test_name: prek run --files specs/Voice-Transcription.md
       description: The commit hooks on this milestone's spec pass
       status: passing 2026-11-25 on m4
+
+** VUC-S17: The second wave's spec gaps (S-1)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: VUC-R1 VUC-R4 VUC-I1 VUC-I2 VUC-I4 VUC-C9
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [x] The 22 gaps the second wave found, G1-G22, applied as approved: Voice-Read-Back.md (G1-G7), Voice-Dictation-Intents.md (G8-G14), Eye-Tracking.md (G14-G20), Voice-Channel.md (G21, G22)
+
+*** Spec Changes
+    - spec: specs/Voice-Read-Back.md
+      sections: What Is Read Back; Goals; Measurements; The ReadBack Record; Answering a Read-Back
+      summary: G1 with a screen only the action is spoken; G2 "audible" is the first audible sample; G3 `corrected` is the text, its marks in `corrections`; G4 `manager` as a destination; G5 the model fallback may read OK, cancel or a correction; G6 after the one question the read-back stays pending and the keyboard is offered; G7 how marks move when the text changes.
+      commits: 8e867612008
+      approval: approved 2026-11-26 by Zahary Karadjov (S-1, all as proposed; relayed by voice-mgr; vuc-spec-gaps-batch-2026-11-26.md, sha256 fab5d637dc77…)
+    - spec: specs/Voice-Dictation-Intents.md
+      sections: Intent Parsing; Intents; What OK Commits; Structuring; Measurements; Anchoring Feedback
+      summary: G8 `VoiceIntent` follows the Intents table; G9 memo is a surface, not an intent; G10 feedback goes only to a session waiting for input; G11 a parsed task is saved as a draft; G12 TaskDraft field types; G13 one intent bar over all surfaces; G14 one combination rule, the quality-weighted object score.
+      commits: dded045b208
+      approval: approved 2026-11-26 by Zahary Karadjov (S-1, all as proposed; relayed by voice-mgr; vuc-spec-gaps-batch-2026-11-26.md, sha256 fab5d637dc77…)
+    - spec: specs/Eye-Tracking.md
+      sections: Consumers; Pairing utterances with gaze; The gaze record; Source classes
+      summary: G14 the object score defined; G15 an item's moment; G16 the viewport's object is the one under its centre line; G17 the last scroll target is not a record source yet; G18 a kept selection still counts; G19 a viewport-only anchor is offered, never applied; G20 the right-when-named share replaces a default (VUC-F1's rule).
+      commits: 259c995ce2c
+      approval: approved 2026-11-26 by Zahary Karadjov (S-1, all as proposed; relayed by voice-mgr; vuc-spec-gaps-batch-2026-11-26.md, sha256 fab5d637dc77…)
+    - spec: specs/Voice-Channel.md
+      sections: Live Responder Prompt Contract; Real-Time Manager Call Orchestration
+      summary: G21 "it's not known, let me check" when the brief's Not known covers the question; G22 a speech-to-speech talker's text comes after its audio.
+      commits: bd4853d4770
+      approval: approved 2026-11-26 by Zahary Karadjov (S-1, all as proposed; relayed by voice-mgr; vuc-spec-gaps-batch-2026-11-26.md, sha256 fab5d637dc77…)
+
+*** Verification
+    - test_name: prek run --files specs/Voice-Read-Back.md specs/Voice-Dictation-Intents.md specs/Eye-Tracking.md specs/Voice-Channel.md
+      description: The commit hooks on this milestone's specs pass
+      status: passing 2026-11-26 on m4
+
+*** Outstanding Tasks
+    - [ ] G8's knock-on: Communication-Channels.md § Voice Memos and Voice Messages still names the old intents (step 3 and its task_submission example); not in the approved text, so it goes back to the operator
 
 ** VUC-C1: Call brief template and writer (Voice-Channel.md)
    :PROPERTIES:
