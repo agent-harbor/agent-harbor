@@ -227,7 +227,14 @@ upstream's maximum, and delays nothing else that goes to that server: the
 daemon goes on to its other sessions. A server that cannot be reached, does
 not answer in time, or answers `502`, `503` or `504` stops the pass and is
 tried again after the server's backoff, since every session would fail the
-same way. Each session goes to the one
+same way. An overloaded server fails some requests that way and not others
+(a long upload times out while a registration goes through), so that rule
+must starve no session. Each pass first registers every live session that
+the server has not accepted on the current connection, and only then
+uploads. A pass that stopped at a session starts the next one after it, so
+every session is tried in turn (amended 2026-11-26, issue
+`2026-11-26-live-sessions-sorted-after-a-timed-out-upload-are-never-registered-with-the-hub`).
+Each session goes to the one
 server it is routed to ([Session-Routing.md](Session-Routing.md)), and the
 daemon shows the sessions of every server (SR-AREQ3).
 
