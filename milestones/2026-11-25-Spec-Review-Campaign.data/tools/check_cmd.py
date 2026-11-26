@@ -51,18 +51,22 @@ FORBIDDEN = frozenset({
     "--instant", "--think", "--xthink", "--deep-research", "--allow-login",
     "--continue-session", "--session", "--all", "--with-agents",
     "--only-agents", "--include", "--exclude", "--api-base-url",
+    # Appendix A: each would turn isolation off or pick a model by hand.
+    "--no-incognito", "--temporary", "--model",
 })
 # Exactly one of these must be present (``--pro`` is the alias of ``--deep-think``).
 MODALITY_FLAGS = ("--deep-think", "--pro")
 REQUIRED_FLAGS = ("--non-interactive", "--timeout", "--service", "--incognito")
 BOOLEAN_FLAGS = frozenset({"--deep-think", "--pro", "--non-interactive", "--incognito"})
-# Flags that take exactly one value and must therefore appear at most once.
-SINGLE_VALUED = frozenset({"--timeout", "--service"})
+# Appendix A's ONCE: each of these may appear at most once. (The modality pair is
+# counted together below; ``--incognito`` has its own message.)
+SINGLE_VALUED = frozenset({"--timeout", "--service", "--non-interactive"})
 REQUIRED_TIMEOUT = "3600"  # protocol C3: deep-think does not raise the 120 s default
 ALLOWED_SERVICES = ("chatgpt", "gemini")
 SERVICE_CODES = {"chatgpt": "CG", "gemini": "GM"}
-# Values that would switch a boolean flag off when written ``--incognito=no``.
-_TRUE_VALUES = frozenset({"", "true", "yes"})
+# The only values Appendix A accepts after ``--incognito=``; the bare flag is
+# handled apart (``inline is None``).
+_TRUE_VALUES = frozenset({"true", "yes"})
 _FALSE_WORDS = frozenset({"false", "no", "0", "off"})
 
 # Protocol section 6, in order.
@@ -174,6 +178,10 @@ def prompt_file_of(command: str | list[str]) -> str | None:
     return _value_of(occ[0]) if occ else None
 
 
+def _prompt_file_count(command: str | list[str]) -> int:
+    return len(_flag_table(split_command(command)).get("--prompt-file", []))
+
+
 def check_prompt_sha256(command: str | list[str], expected: str,
                         base: Path | None = None) -> list[str]:
     """Violations when the prompt file's sha256 differs from ``expected``
@@ -184,6 +192,8 @@ def check_prompt_sha256(command: str | list[str], expected: str,
         return [f"command cannot be split into tokens: {e}"]
     if name is None:
         return ["no --prompt-file to hash"]
+    if _prompt_file_count(command) != 1:  # Appendix A: "need exactly one --prompt-file"
+        return ["need exactly one --prompt-file"]
     path = Path(name) if base is None else base / name
     try:
         digest = hashlib.sha256(path.read_bytes()).hexdigest()

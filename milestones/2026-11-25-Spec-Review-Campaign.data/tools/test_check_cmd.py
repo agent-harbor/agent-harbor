@@ -100,6 +100,127 @@ class AppendixA(unittest.TestCase):
         self.assertIn("missing --service", c.check(without(without(BASE, "chatgpt"), "--service")))
 
 
+# Protocol section 7 and Appendix A, spelled out literally so that deleting an entry
+# from check_cmd's own tables cannot also delete the test that guards it.
+APPENDIX_A_FORBIDDEN = (
+    "--instant", "--think", "--xthink", "--deep-research", "--allow-login",
+    "--continue-session", "--session", "--all", "--with-agents", "--only-agents",
+    "--include", "--exclude", "--api-base-url", "--no-incognito", "--temporary", "--model",
+)
+
+
+class ProtocolRules(unittest.TestCase):
+    """One test per rule of section 7 / Appendix A that the first version missed
+    or tested only through ``check_cmd``'s own tables."""
+
+    def test_every_appendix_a_forbidden_flag_is_rejected_by_name(self) -> None:
+        for flag in APPENDIX_A_FORBIDDEN:
+            self.assertIn(f"forbidden {flag}", c.check(BASE + " " + flag), flag)
+            # with a value after it, and with the value after `=`
+            self.assertIn(f"forbidden {flag}", c.check(BASE + f" {flag} x"), flag)
+            self.assertIn(f"forbidden {flag}", c.check(BASE + f" {flag}=x"), flag)
+
+    def test_model_temporary_no_incognito(self) -> None:
+        self.assertEqual(c.check(BASE + " --model gpt-4o"), ["forbidden --model"])
+        self.assertEqual(c.check(BASE + " --model=gpt-4o"), ["forbidden --model"])
+        self.assertEqual(c.check(BASE + " --temporary"), ["forbidden --temporary"])
+        # `--no-incognito` is refused even beside a valid `--incognito`.
+        self.assertEqual(c.check(BASE + " --no-incognito"), ["forbidden --no-incognito"])
+
+    def test_instant_hidden_in_equals_forms(self) -> None:
+        for tok in ("--instant=1", "--instant=", "--deep-research=true"):
+            self.assertIn(f"forbidden {tok.partition('=')[0]}", c.check(BASE + " " + tok), tok)
+        # ...and as the value of another flag (fails closed, as Appendix A does)
+        self.assertIn("forbidden --instant", c.check(BASE + " --browser-profile --instant"))
+
+    def test_each_once_flag_given_twice_fails(self) -> None:
+        for extra in ("--non-interactive", "--incognito", "--timeout 3600", "--service chatgpt",
+                      "--service gemini", "--deep-think", "--pro", "--timeout=3600"):
+            self.assertTrue(c.check(BASE + " " + extra), extra)
+        self.assertIn("--non-interactive given more than once",
+                      c.check(BASE + " --non-interactive"))
+        self.assertIn("--service given more than once", c.check(BASE + " --service chatgpt"))
+        self.assertIn("--incognito given more than once", c.check(BASE + " --incognito"))
+        self.assertTrue(c.check(BASE.replace("--deep-think", "--pro --pro")))
+
+    def test_pro_as_a_value_versus_as_a_flag(self) -> None:
+        # A profile named `--pro` as a separate token is a flag token to the
+        # Appendix A parser: with --deep-think already present that is two
+        # modality tokens, so the command is refused (fail closed).
+        self.assertTrue(c.check(BASE + " --browser-profile --pro"))
+        # Written `--browser-profile=--pro` it is one token whose name is
+        # `--browser-profile`, so it is not the modality flag.
+        self.assertEqual(c.check(BASE.replace("--browser-profile P1", "--browser-profile=--pro")), [])
+        # ...and it does not supply the modality when --deep-think is missing.
+        self.assertTrue(c.check(without(BASE, "--deep-think").replace(
+            "--browser-profile P1", "--browser-profile=--pro")))
+        # `--pro` as a real flag in place of --deep-think passes.
+        self.assertEqual(c.check(BASE.replace("--deep-think", "--pro")), [])
+
+    def test_abbreviations_are_not_the_flags(self) -> None:
+        # ah's clap derive does not enable `infer_long_args` (checked: no use in
+        # crates/), so an abbreviation is an error in ah and never a modality or
+        # an isolation flag here.
+        for short in ("--deep", "--deep-thi", "--p"):
+            self.assertTrue(c.check(BASE.replace("--deep-think", short)), short)
+        self.assertIn("missing --incognito", c.check(BASE.replace("--incognito", "--incog")))
+        self.assertIn("missing --non-interactive",
+                      c.check(BASE.replace("--non-interactive", "--non-inter")))
+        # an abbreviation of a forbidden flag is not named forbidden (ah would
+        # reject it); the protocol lists whole flags only.
+        self.assertEqual(c.check(BASE + " --inst"), [])
+
+    def test_short_and_combined_short_flags(self) -> None:
+        # Single-dash tokens are never flags for the check: they neither
+        # satisfy a requirement nor hide one.
+        self.assertEqual(c.check(BASE + " -f x.md -o out.md"), [])
+        self.assertEqual(c.check(BASE + " -vf x.md"), [])
+        self.assertTrue(c.check(without(BASE, "--deep-think") + " -pro"))
+        self.assertTrue(c.check(without(BASE, "--deep-think") + " -deep-think"))
+        self.assertIn("missing --incognito", c.check(without(BASE, "--incognito") + " -incognito"))
+
+    def test_bare_double_dash_in_every_position(self) -> None:
+        msg = ["bare `--` hides later tokens from the check"]
+        self.assertEqual(c.check(BASE + " --"), msg)
+        self.assertEqual(c.check(BASE.replace("--no-stream", "-- --no-stream")), msg)
+        self.assertEqual(c.check(["ah", "ask", "--"] + BASE.split()[2:]), msg)
+        # a token that merely starts with `--` is not the bare terminator
+        self.assertEqual(c.check(BASE + " ---x"), [])
+
+    def test_prompt_file_substring_trap_in_both_spellings(self) -> None:
+        for cmd in (without(BASE, "--deep-think"),
+                    without(BASE, "--deep-think").replace("--prompt-file prompts/P.md",
+                                                          "--prompt-file=prompts/P.md")):
+            self.assertTrue(any("exactly one" in v for v in c.check(cmd)), cmd)
+        # `--pro` hiding as a prefix of a longer flag does not count as present
+        self.assertTrue(c.check(without(BASE, "--deep-think") + " --promptly"))
+
+    def test_incognito_switch_off_forms(self) -> None:
+        for tok in ("--incognito=", "--incognito=0", "--incognito=off", "--incognito=NO",
+                    "--incognito=False"):
+            self.assertIn("--incognito must not be switched off",
+                          c.check(BASE.replace("--incognito", tok)), tok)
+        for tok in ("--incognito=TRUE", "--incognito=Yes"):
+            self.assertEqual(c.check(BASE.replace("--incognito", tok)), [], tok)
+        for word in ("no", "false", "0", "off", "OFF"):
+            self.assertIn("--incognito must not be switched off",
+                          c.check(BASE.replace("--incognito", f"--incognito {word}")), word)
+
+    def test_prompt_file_must_be_exactly_one(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "a.md").write_bytes(b"a\n")
+            (Path(d) / "b.md").write_bytes(b"b\n")
+            sha_a = hashlib.sha256(b"a\n").hexdigest()
+            one = "ah ask --deep-think --prompt-file a.md"
+            self.assertEqual(c.check_prompt_sha256(one, sha_a, Path(d)), [])
+            self.assertEqual(c.check_prompt_sha256("ah ask --prompt-file=a.md", sha_a, Path(d)), [])
+            # a second --prompt-file (even one that matches) is ambiguous
+            for two in (one + " --prompt-file b.md", one + " --prompt-file a.md",
+                        "ah ask --prompt-file b.md --prompt-file a.md"):
+                self.assertEqual(c.check_prompt_sha256(two, sha_a, Path(d)),
+                                 ["need exactly one --prompt-file"], two)
+
+
 class TokenExactness(unittest.TestCase):
     def test_flag_text_inside_other_tokens_is_not_a_flag(self) -> None:
         # Paths and values that merely contain a forbidden flag's text.

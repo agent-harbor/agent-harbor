@@ -128,3 +128,9 @@ item below and in [`INTEGRATION.md`](INTEGRATION.md). The protocol text (section
     written by the builder) tells every tool where they are; `SPEC_REVIEW_INPUTS_DIR` or `--inputs-dir`
     overrides it. On another host, rebuild with `build_inputs.py` from the same pinned commits (the table pins
     them) and compare `--check` against the committed `inputs-manifest.md`.
+
+## Added 2026-11-26 after tightening check_cmd.py
+
+28. `check_cmd.py` rejects a value on a boolean flag (`--deep-think=x`, `--non-interactive=x`), stricter than Appendix A's code, which lets `--non-interactive=false` pass and could switch the flag off. Proposal: state the rule in section 7 and keep the stricter code.
+29. A `--pro` or `--instant` sitting in a value position (for example a browser profile named `--pro`) is treated as a flag and fails closed. Appendix A and the code agree, but only because every `--` token counts as a flag; the protocol text should say so.
+30. The installed `ah ask --help` documents `--pro` as an alias of `--deep-think` and `--temporary` as equivalent to `--incognito`. Appendix A forbids `--temporary` and requires an explicit `--incognito`, which is stricter than needed and harmless.
