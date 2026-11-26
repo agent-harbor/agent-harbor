@@ -7898,6 +7898,27 @@ test.describe('submitResearchBrief with attachments', () => {
     });
   });
 
+  test('an attachment size or digest of the wrong shape is refused', async () => {
+    const bytes = await submitWithAttachments(
+      'gemini',
+      [{ path: '/tmp/a.md', name: 'a.md', bytes: 0 }],
+      2508,
+    );
+    expect(bytes.error).toMatchObject({
+      code: JsonRpcErrorCode.InvalidParams,
+      message: 'options.attachments[0].bytes must be a positive integer',
+    });
+    const digest = await submitWithAttachments(
+      'gemini',
+      [{ path: '/tmp/a.md', name: 'a.md', sha256: 'AB' }],
+      2509,
+    );
+    expect(digest.error).toMatchObject({
+      code: JsonRpcErrorCode.InvalidParams,
+      message: 'options.attachments[0].sha256 must be 64 lowercase hex digits',
+    });
+  });
+
   test('an answer whose attachments the adapter did not report is refused', async () => {
     const response = await submitWithAttachments('gemini', files, 2505);
     expect(response.result).toBeUndefined();

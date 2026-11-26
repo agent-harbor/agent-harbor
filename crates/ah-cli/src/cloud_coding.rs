@@ -887,6 +887,12 @@ pub(crate) struct AttachmentParam {
     pub(crate) path: String,
     /// The file name the service shows.
     pub(crate) name: String,
+    /// The size inspected before submission; the host refuses the file,
+    /// before attaching anything, when the bytes it reads differ.
+    pub(crate) bytes: u64,
+    /// The lowercase hex SHA-256 inspected before submission (checked like
+    /// `bytes`).
+    pub(crate) sha256: String,
 }
 
 /// Engine directive sent to the Electron automation server. `electron` (the
@@ -3922,9 +3928,39 @@ fn attachment_params(uploads: &[crate::ask_upload::UploadFile]) -> Option<Vec<At
             .map(|u| AttachmentParam {
                 path: u.path.to_string_lossy().to_string(),
                 name: u.name.clone(),
+                bytes: u.bytes,
+                sha256: u.sha256.clone(),
             })
             .collect()
     })
+}
+
+#[cfg(test)]
+mod attachment_param_tests {
+    use super::*;
+
+    /// The request carries each file's inspected size and digest, so the host
+    /// can refuse a file that changed before anything is attached.
+    #[test]
+    fn attachments_carry_the_inspected_size_and_digest() {
+        let upload = crate::ask_upload::UploadFile {
+            path: std::path::PathBuf::from("/tmp/a.md"),
+            name: "a.md".to_string(),
+            bytes: 3,
+            sha256: "ab".repeat(32),
+            zip_entries: None,
+        };
+        assert!(attachment_params(&[]).is_none());
+        assert_eq!(
+            serde_json::to_value(attachment_params(&[upload])).unwrap(),
+            serde_json::json!([{
+                "path": "/tmp/a.md",
+                "name": "a.md",
+                "bytes": 3,
+                "sha256": "ab".repeat(32),
+            }])
+        );
+    }
 }
 
 /// Whether `error` says the profile is not signed in to the provider.

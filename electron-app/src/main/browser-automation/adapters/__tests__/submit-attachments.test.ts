@@ -304,6 +304,24 @@ test.describe('submitPrompt attaches real files', () => {
     expect(await sent(page)).toBeUndefined();
   });
 
+  test('ChatGPT: a file that changed after it was inspected is refused before anything is attached', async () => {
+    test.setTimeout(60000);
+    await openChatGpt(page, { fileInput: 'multiple' });
+    const changed = { ...described(files.separate[1]), ...files.separate[1] };
+    const outcome = await collect(
+      new ChatGptAdapter().submitPrompt(page.mainFrame(), QUESTION, {
+        timeout: 30000,
+        attachments: [
+          { ...files.separate[0], ...described(files.separate[0]) },
+          { ...changed, sha256: '0'.repeat(64) },
+        ],
+      }),
+    );
+    expect(outcome.thrown?.message).toContain('changed since it was inspected');
+    expect(await received(page)).toEqual([]);
+    expect(await sent(page)).toBeUndefined();
+  });
+
   test('ChatGPT: a composer with no file input fails the submit and nothing is sent', async () => {
     test.setTimeout(60000);
     await openChatGpt(page, {});

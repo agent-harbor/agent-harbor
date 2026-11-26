@@ -381,6 +381,13 @@ export interface AttachmentSpec {
   path: string;
   /** The file name the service shows. */
   name: string;
+  /**
+   * The size `ah ask` inspected. When given, the file is refused, before
+   * anything is attached, if the bytes read now have another size.
+   */
+  bytes?: number;
+  /** The lowercase hex SHA-256 `ah ask` inspected; checked like `bytes`. */
+  sha256?: string;
 }
 
 /** One file an adapter attached, computed from the bytes it sent. */

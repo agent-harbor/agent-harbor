@@ -7506,6 +7506,24 @@ function validateAttachments(value: unknown, provider: string, deepResearch: boo
         `options.attachments[${i}].name must be a bare file name`,
       );
     }
+    if (
+      item.bytes !== undefined &&
+      (typeof item.bytes !== 'number' || !Number.isSafeInteger(item.bytes) || item.bytes < 1)
+    ) {
+      throw new RpcError(
+        JsonRpcErrorCode.InvalidParams,
+        `options.attachments[${i}].bytes must be a positive integer`,
+      );
+    }
+    if (
+      item.sha256 !== undefined &&
+      (typeof item.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(item.sha256))
+    ) {
+      throw new RpcError(
+        JsonRpcErrorCode.InvalidParams,
+        `options.attachments[${i}].sha256 must be 64 lowercase hex digits`,
+      );
+    }
   });
 }
 

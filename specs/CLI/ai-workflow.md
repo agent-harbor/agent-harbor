@@ -988,16 +988,22 @@ with a message naming the path, the service and the limit when:
   (move the long text into a file and upload it).
 
 ☐ **No silent fallback.** A `-f` file that is not valid UTF-8 is refused with
-an error that points to `--upload`. It is never concatenated or re-encoded. The
-browser adapter sets every file on the composer, then waits until each file
-name shows as an attachment. If one does not show within the confirmation
+an error that points to `--upload`. It is never concatenated or re-encoded.
+`ah ask` sends each file's inspected size and SHA-256 with it, and the
+automation host, which reads each file once, refuses before attaching anything
+a file whose bytes no longer match. The browser adapter then sets every file on
+the composer and waits until each file name shows as an attachment. If one does not show within the confirmation
 deadline, the run fails with an error naming the missing files, and the
 message is not sent.
 
 ☐ **What was attached is recorded.** The automation host returns
 `{name, bytes, sha256}` for each file it attached, computed from the bytes it
-sent. `ah ask` checks that list against the files it asked for (and fails on any
-difference), prints one line per file to stderr
+sent. After the answer, `ah ask` also checks that list against the files it
+asked for and fails on any difference. That check runs after the message was
+sent, so a failure there means an answer came back and is not returned; the
+"nothing is sent" guarantee covers only the checks made before the send (the
+size and digest check and each attachment showing in the composer). On success
+`ah ask` prints one line per file to stderr
 (`Attached [gemini]: a.md (1234 bytes, sha256 9f86d0…)`), and adds
 `"attachments": [{"name", "bytes", "sha256"}]` to each successful result in
 `--json`. A reviewer's answer can then be tied to exactly what it was given.

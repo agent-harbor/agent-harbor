@@ -85,16 +85,26 @@ export async function loadAttachments(specs: AttachmentSpec[]): Promise<LoadedAt
     if (data.length === 0) {
       throw new ChatError('ServiceError', `attachment ${spec.path} is empty`);
     }
-    loaded.push({
+    const info: AttachedFileInfo = {
       name: spec.name,
-      mimeType: mimeTypeFor(spec.name),
-      data,
-      info: {
-        name: spec.name,
-        bytes: data.length,
-        sha256: createHash('sha256').update(data).digest('hex'),
-      },
-    });
+      bytes: data.length,
+      sha256: createHash('sha256').update(data).digest('hex'),
+    };
+    // The caller inspected the file before submitting; a file that changed
+    // since is refused here, before anything is attached or sent, so what is
+    // sent is what the caller recorded.
+    if (
+      (spec.bytes !== undefined && spec.bytes !== info.bytes) ||
+      (spec.sha256 !== undefined && spec.sha256 !== info.sha256)
+    ) {
+      throw new ChatError(
+        'ServiceError',
+        `attachment ${spec.path} changed since it was inspected ` +
+          `(${spec.bytes ?? '?'} bytes, sha256 ${spec.sha256 ?? '?'}; now ${info.bytes} bytes, ` +
+          `sha256 ${info.sha256}); nothing was attached or sent`,
+      );
+    }
+    loaded.push({ name: spec.name, mimeType: mimeTypeFor(spec.name), data, info });
   }
   return loaded;
 }
