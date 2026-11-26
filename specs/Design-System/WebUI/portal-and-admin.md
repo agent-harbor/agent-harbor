@@ -411,14 +411,16 @@ Sizes 900, 1280, 1600, 1920 (height 1000); themes dark and light.
 
 ### Missing stories (capture-tooling agent)
 
-- `pages-portal--api-keys` variants `--empty`, `--loading`, `--error` (the
-  page renders in the portal frame with the hosted `nav-registry` items);
-- popup-open stories ("needs a popup-open story"), also in `popups`:
-  `pages-portal--api-keys-create-modal-open` (play clicks "Create key"),
-  `--key-created-modal` (stand-in create response), `--revoke-modal-open`
-  (play clicks Revoke on the first active key);
-- `components-marketplace-marketplaceframework--catalog-error` and
-  `--capability-approval-open` (once PORT-62 exists);
+- `components-marketplace-marketplaceframework--capability-approval-open`
+  (once PORT-62 exists);
+- (Done 2026-11-26: `pages-portal--api-keys-empty`, `--api-keys-loading`,
+  `--api-keys-error` over the stand-in portal API's options
+  (`stand-ins/portal.ts`: `apiKeys`, `listApiKeys`), and the popup-open
+  stories `pages-portal--api-keys-create-modal-open`,
+  `--api-keys-key-created` and `--api-keys-revoke-modal-open`, whose plays
+  press Create Key / create one / Revoke on the first active key;
+  `components-marketplace-marketplaceframework--catalog-error`, the stand-in
+  registry refusing the browse: the catalog's error with Retry, PORT-64.)
 - (Done 2026-11-24: `Pages/Marketplace` renders `MarketplacePageView` over
   `createMarketplacePageVM` with both tabs in the app frame, on the stand-in
   Extras surface and connector fixtures of `stand-ins/marketplace.ts`; the
