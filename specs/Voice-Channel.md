@@ -261,6 +261,9 @@ talker, a brain and a conductor, and measured it:
   hears the user's audio and answers in audio, with no separate ASR or TTS
   on its path. It must accept text inserted into its conversation (the
   thinking assistants' findings) and report the text of what it said.
+  MiniCPM-o reports that text only after it has generated all of its audio (VUC-C9's nudging
+  study). So its words cannot be checked before the user hears them. A check before speech needs
+  a text reply passed through TTS. _Approved 2026-11-26 by Zahary Karadjov (S-1, G22; relayed by voice-mgr)._
 - A **conductor** owns the microphone and speaker. It detects the end of the
   user's turn, sends the audio to the talker and to ASR at once, keeps one
   conversation record, gives the thinking assistant the user's words and
@@ -359,6 +362,10 @@ The prompt must contain:
     not clippy."
   - **When the brief gives no evidence**, only an acknowledgement: "Let me check that;
     I'll come back to you."
+
+  When the brief's **Not known** names the question, saying so and handing it on ("That isn't
+  known yet; let me check") is the tentative answer. It may add the brief's related Facts, marked
+  as tentative, and states nothing else as settled. _Approved 2026-11-26 by Zahary Karadjov (S-1, G21; relayed by voice-mgr)._
 
   Either way, the answer follows when the finding arrives. A question the brief did not
   expect is normal, not a failure of the brief. A tentative answer rests only on the
