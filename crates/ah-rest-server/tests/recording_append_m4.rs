@@ -639,6 +639,125 @@ async fn enter_topic(state: &ah_rest_server::state::AppState, session_id: &str) 
     });
 }
 
+/// Register `session_id` as a direct session of the machine `origin`
+/// (`PUT /api/v1/sessions/{id}/direct`), whose recording only `origin` uploads.
+async fn register_direct_session(base_url: &str, session_id: &str, origin: &str) {
+    use ah_rest_api_contract::{
+        DIRECT_SESSION_ORIGIN_HEADER, DirectSessionRegistration, SessionStatus,
+    };
+    let response = Client::new()
+        .put(format!("{base_url}/api/v1/sessions/{session_id}/direct"))
+        .header(DIRECT_SESSION_ORIGIN_HEADER, origin)
+        .json(&DirectSessionRegistration::bare(SessionStatus::Running))
+        .send()
+        .await
+        .expect("direct registration request");
+    assert!(response.status().is_success(), "{response:?}");
+}
+
+/// HHP-M4/M5 seam: the events of an uploaded batch reach a direct session's
+/// topic each at its record's `event_idx`, the producer's number for it. The
+/// session is registered as its origin's (`PUT /api/v1/sessions/{id}/direct`),
+/// so the store numbers its topic, entered unsequenced as a follower's first
+/// read enters it, by the producer (`models::topic_numbering`); nothing is
+/// renumbered and the topic keeps its ring.
+#[test]
+fn uploaded_events_reach_the_topic_at_their_event_idx() {
+    // On 8 MiB worker stacks, like `append_commits_are_grouped`: the store's
+    // session load overflows a debug build's 2 MiB test thread.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_stack_size(8 << 20)
+        .enable_all()
+        .build()
+        .expect("the test's runtime");
+    runtime.block_on(async {
+        tokio::spawn(uploaded_events_reach_the_topic_at_their_event_idx_body())
+            .await
+            .expect("the test body")
+    });
+}
+
+async fn uploaded_events_reach_the_topic_at_their_event_idx_body() {
+    let tmp = TempDir::new().expect("tempdir");
+    let recordings = tmp.path().join("recordings");
+    let database = tmp.path().join("hub.sqlite");
+    let (base_url, db, handle, state) =
+        spawn_recording_server_on(&recordings, Some(&database), false).await;
+    let session_id = "published-at-event-idx";
+    let origin = "seam-origin";
+    register_direct_session(&base_url, session_id, origin).await;
+    // A follower's first read loads the session into the store and enters its
+    // topic, unsequenced; the registration alone writes only the row.
+    Box::pin(enter_topic(&state, session_id)).await;
+    let renumbers = ah_rest_server::active_session::topic_renumbers_total();
+
+    let event = |seq: u32| {
+        ah_rest_api_contract::SessionEvent::log(
+            ah_rest_api_contract::SessionLogLevel::Info,
+            format!("uploaded frame {seq}"),
+            None,
+            u64::from(seq),
+        )
+    };
+    let records: Vec<Record> = (1..=3)
+        .map(|seq| agent_record(seq, &serde_json::to_vec(&event(seq)).expect("encode")))
+        .collect();
+    let status = post_binary(
+        &Client::new(),
+        &base_url,
+        session_id,
+        encode_frames(&records),
+        &[
+            ("X-AH-Last-Event-Seq", "3"),
+            ("X-AH-Frame-Count", "3"),
+            (ah_rest_api_contract::DIRECT_SESSION_ORIGIN_HEADER, origin),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let topic = state
+        .session_store
+        .active_sessions()
+        .and_then(|topics| topics.get(session_id))
+        .expect("the session's topic");
+    assert_eq!(
+        topic.numbering(),
+        Some(ah_rest_server::active_session::Numbering::Producer),
+        "a direct session's topic is numbered by its producer"
+    );
+    assert_eq!(topic.history_only(), None, "the topic keeps its ring");
+    let backlog = topic.subscribe(None).backlog;
+    // The uploads are ids `1`, `2`, `3`; the hub's own events on the topic
+    // (the registration's, if it publishes one) are `p.k`, before them.
+    let uploaded: Vec<(String, ah_rest_api_contract::SessionEvent)> = backlog
+        .iter()
+        .map(|encoded| (encoded.id().to_string(), encoded.event().clone()))
+        .filter(|(id, _)| !id.contains('.'))
+        .collect();
+    assert_eq!(
+        uploaded,
+        (1..=3).map(|seq| (seq.to_string(), event(seq))).collect::<Vec<_>>(),
+        "each event at its record's event_idx; the backlog: {:?}",
+        backlog.iter().map(|encoded| encoded.id().to_string()).collect::<Vec<_>>()
+    );
+    assert!(
+        backlog.iter().all(|encoded| encoded.id().to_string().starts_with("0.")
+            || !encoded.id().to_string().contains('.')),
+        "a hub event before the first upload is anchored at 0"
+    );
+    assert_eq!(
+        ah_rest_server::active_session::topic_renumbers_total(),
+        renumbers,
+        "the producer's numbers agreed with the topic's"
+    );
+
+    handle.abort();
+    let _ = handle.await;
+    db.pool().close().await;
+}
+
 /// How many transactions the server's recording-summary maintainer has
 /// committed (0 where the server keeps no summaries).
 fn fold_commits(state: &ah_rest_server::state::AppState) -> u64 {
