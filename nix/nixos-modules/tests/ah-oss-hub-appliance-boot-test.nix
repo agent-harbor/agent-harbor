@@ -49,7 +49,9 @@
 # * `retained`: the AWS document with a disk that already carries an `ah-data`
 #   file system and a sentinel file, as a retained volume re-attached to a new
 #   instance does. It must be mounted as it is: same UUID, sentinel intact (the
-#   volume is formatted only when blank).
+#   volume is formatted only when blank). It then also covers decision L
+#   (approved 2026-11-26): a different launch's root-owned handoff on the
+#   volume keeps the volume's staged state and still installs its creator key.
 #
 # Runtime selection (specs/One-Click-Cloud-Launchers.md § Runtime Selection of
 # TLS Mode and Database, § 8 scenarios internal-ca/sqlite and the refusals that
@@ -72,11 +74,12 @@
 # listener exists on 80, 443, 9443 or the hub's and PostgreSQL's ports (read
 # from `ss -lntu`, not from firewall rules), that the hub, nginx, the CA, the
 # token unit and the payload consumer never started, that no record, CA, token
-# or PostgreSQL directory exists, and that sshd and cloud-init are up. The spec
-# also says the operator can then log in as `admin`; on a first boot the only
-# writer of `admin`'s key is the payload consumer, which § 4 forbids to start
-# in a refused boot, so the test asserts what holds (sshd answers and refuses
-# the key) and the milestone records the clash.
+# or PostgreSQL directory exists, and that sshd and cloud-init are up. The
+# operator can then log in as `admin` (spec section 6, decision G approved
+# 2026-11-26): the creator key is installed by `ah-hub-creator-key.service`,
+# which does not depend on the selection, so the test logs in over ssh with the
+# operator's key, reads the refusal with `sudo ah server status`, and asserts
+# the enrolling consumer did not start and no payload was staged.
 #
 # Operator-supplied certificate (spec § 8 scenario custom, § 6 refusals for it;
 # stage 3 of the selector). Two more machines carry a document that names
@@ -523,6 +526,9 @@ let
       vendor ? "HC",
       sdfLink ? false,
       postgres ? false,
+      # The PostgreSQL memory minimum is on only where a test asks for it: the
+      # test machines are far smaller than the 8 GiB class it protects.
+      memoryCheck ? false,
       # A further module of this one machine (the ACME scenario's directory).
       extra ? { },
     }:
@@ -533,6 +539,7 @@ let
         extra
       ];
       services.agent-harbor.fleet-hub.package = ahPkg;
+      services.agent-harbor.fleet-hub.runtimeSelection.postgresMinMemoryMiB = lib.mkIf (!memoryCheck) 0;
       # The appliance and the test framework both give the host name at
       # `mkDefault` priority; the framework's per-machine name is the one wanted.
       networking.hostName = lib.mkOverride 900 name;
@@ -703,6 +710,17 @@ let
       sdfLink = true;
       postgres = true;
     };
+    # Decision K (approved 2026-11-26 by operator, relayed by fm-mgr): PostgreSQL
+    # on an instance below the memory minimum (this VM has 2 GiB; the module's
+    # threshold is its default) is refused, fail-closed.
+    pgsmall = mkNode {
+      name = "pgsmall";
+      seed = mkSeed "pgsmall" awsDocumentPostgres [ ];
+      volume = blankVolume;
+      vendor = "AWS";
+      sdfLink = true;
+      memoryCheck = true;
+    };
     pgvolsqlite = mkNode {
       name = "pgvolsqlite";
       seed = mkSeed "pgvolsqlite" (awsDocumentWith { vmId = "ah-hub-pgvolsqlite"; }) [ ];
@@ -742,11 +760,13 @@ pkgs.testers.runNixOSTest {
 
       VOL = "/var/lib/ah"
       KEY = "${keys.snakeOilEd25519PrivateKey}"
+      PG_BIN = "${applianceEval.config.services.agent-harbor.postgresql.package}/bin"
       PUBLIC_ADDRESS = "${publicAddress}"
       RETAINED_UUID = "${retainedUuid}"
       FIX = "${tlsFixtures}"
       TLS_DIR = "${tlsDir}"
       CUSTOM_DOMAIN = "hub.example.test"
+      FIX_NOTE = "/etc/ah/tls/server-chain.crt"
 
       ADMIN_SSH = (
           "ssh -i /root/operator-key -o BatchMode=yes -o StrictHostKeyChecking=no "
@@ -811,6 +831,16 @@ pkgs.testers.runNixOSTest {
               "rc=$?; umount /mnt/rootview; exit $rc",
           )
 
+      def trust_instance_ca(machine):
+          """The throwaway CA the client trusts is the last certificate of the chain
+          the instance was GIVEN (its seed), not the fixtures derivation's copy: the
+          fixtures' keys are random per build, and a seed image served from the Nix
+          cache can hold an earlier build's CA."""
+          machine.succeed(
+              "awk '/BEGIN CERTIFICATE/{n++} {b[n]=b[n] $0 \"\\n\"} END{printf \"%s\", b[n]}' "
+              f"{TLS_DIR}/server-chain.crt > /root/ca.crt && grep -q 'BEGIN CERTIFICATE' /root/ca.crt"
+          )
+
       def check_admin(machine):
           expect(machine, "sshd refuses root login (Cloud-VM-Bootstrap-Wire.md section 6)", "sshd -T | grep -qx 'permitrootlogin no'")
           expect(machine, "sshd refuses passwords", "sshd -T | grep -qx 'passwordauthentication no'")
@@ -830,6 +860,36 @@ pkgs.testers.runNixOSTest {
               "ssh with a different key is refused",
               "ssh-keygen -q -t ed25519 -N \"\" -f /root/other-key && ! " + ssh.replace("/root/operator-key", "/root/other-key") + "true",
           )
+
+      def check_different_payload(machine):
+          """Decision L (approved 2026-11-26 by operator, relayed by fm-mgr).
+
+          A new launch on a retained volume: its root-owned handoff holds another
+          vm_id and another creator key. The volume keeps its staged state and
+          registry, the new key is installed, the handoff is scrubbed and the
+          unit does not fail. (The new instance is emulated by the handoff
+          cloud-init would have written; the code path is the same.)"""
+          staged = VOL + "/enrollment-daemon/bootstrap.json"
+          registry = VOL + "/enrollment-daemon/enrollments.toml"
+          machine.copy_from_host(KEY, "/root/operator-key")
+          machine.succeed("chmod 600 /root/operator-key")
+          before = expect(machine, "the staged state before the new launch", f"sha256sum {staged} {registry}")
+          machine.succeed("ssh-keygen -q -t ed25519 -N \"\" -f /root/new-launch-key")
+          machine.succeed(
+              "new=$(cut -d' ' -f1,2 /root/new-launch-key.pub) && "
+              f"sed -E \"s|(\\\"ssh_authorized_key\\\": *\\\")[^\\\"]*|\\1$new|; s|(\\\"vm_id\\\": *\\\")[^\\\"]*|\\1ah-hub-new-launch|\" {staged} > /root/new-handoff.json && "
+              f"install -m 0600 -o root -g root /root/new-handoff.json {VOL}/bootstrap.json && "
+              "grep -q ah-hub-new-launch /root/new-handoff.json && grep -q \"$(cut -d' ' -f2 /root/new-launch-key.pub)\" /root/new-handoff.json"
+          )
+          expect(machine, "the payload consumer succeeds with a different payload on the volume", "systemctl restart ah-bootstrap-from-carrier.service", timeout=120)
+          expect(machine, "the unit is not failed", "! systemctl is-failed --quiet ah-bootstrap-from-carrier.service")
+          after = expect(machine, "the staged state after the new launch", f"sha256sum {staged} {registry}")
+          if before != after:
+              problems.append(f"[{machine.name}] the volume's staged state changed for a different payload:\n{before}\n{after}")
+          expect(machine, "the different handoff is scrubbed", f"test ! -e {VOL}/bootstrap.json")
+          expect(machine, "ssh as admin with the NEW launch's key", ADMIN_SSH.replace("/root/operator-key", "/root/new-launch-key") + "id -un | grep -qx admin", timeout=120)
+          expect(machine, "ssh as admin with the volume's first key still works", ADMIN_SSH + "id -un | grep -qx admin", timeout=120)
+          expect(machine, "the hub keeps serving", "systemctl is-active --quiet ah-fleet-hub.service")
 
       def check_polish(machine):
           """The appliance polish of the first boot check (milestone M6)."""
@@ -1027,6 +1087,50 @@ pkgs.testers.runNixOSTest {
                   problems.append(f"[{n}] {unit} started although PostgreSQL was selected (state {state}, entered {entered})")
           expect(machine, "no SQLite snapshot exists", f"test -z \"$(ls -A {VOL}/db/backups 2>/dev/null)\"")
 
+      def check_pgbackrest(machine):
+          """Decision J (approved 2026-11-26 by operator, relayed by fm-mgr): the
+          PostgreSQL profile keeps its backups with pgBackRest, in a repository on
+          the data volume. Writes data, takes a backup, writes more, archives its
+          WAL, restores into a FRESH directory and a second server on another
+          port, and checks the data there."""
+          n = machine.name
+          repo = VOL + "/postgresql/pgbackrest"
+          pgbr = "ah-hub-pgbackrest --stanza=agent-harbor"
+          expect(machine, "the backup units exist and the timers are armed", "systemctl list-timers --all --no-legend | grep -c pgbackrest | grep -qx 3")
+          expect(machine, "the stanza was created at boot", "systemctl is-active --quiet pgbackrest-stanza-create.service")
+          expect(machine, "the repository is on the data volume", f"test -d {repo} && test \"$(stat -c %U {repo})\" = postgres && findmnt -no TARGET --target {repo} | grep -qx {VOL}")
+          psql(machine, "CREATE TABLE backup_probe (id int PRIMARY KEY, note text)")
+          psql(machine, "INSERT INTO backup_probe VALUES (1, 'before the backup')")
+          expect(machine, "a full backup succeeds", "systemctl start pgbackrest-full.service", timeout=300)
+          psql(machine, "INSERT INTO backup_probe VALUES (2, 'after the backup, in archived WAL')")
+          expect(machine, "the current WAL segment is closed for archiving", "sudo -u postgres psql -h /run/postgresql -d ah -tA -c 'SELECT pg_switch_wal()'")
+          expect(machine, "the WAL segment reaches the repository", poll_cmd(f"{pgbr} info | grep -q 'wal archive min/max'"), timeout=120)
+          info = expect(machine, "info lists one full backup", f"{pgbr} info")
+          if "full backup:" not in info:
+              problems.append(f"[{n}] pgbackrest info lists no full backup: {info[-400:]}")
+          # Retention is the module's: two full and seven differential backups.
+          expect(machine, "retention is configured", "grep -q 'repo1-retention-full=2' /etc/pgbackrest/pgbackrest.conf && grep -q 'repo1-retention-diff=7' /etc/pgbackrest/pgbackrest.conf")
+          # Restore into a fresh directory (the documented way to inspect a backup
+          # without touching the live cluster) and start a second server on it.
+          target = VOL + "/postgresql/restore-test"
+          expect(machine, "the restore target is a fresh directory", f"install -d -m 0700 -o postgres -g postgres {target}")
+          expect(machine, "pgbackrest restores the backup and its archived WAL", f"{pgbr} --pg1-path=/run/ah-postgresql/restore-test restore", timeout=300)
+          sock = "/run/ah-restore-test"
+          expect(machine, "the second server's socket directory", f"install -d -m 0700 -o postgres -g postgres {sock}")
+          expect(
+              machine,
+              "a second server starts on the restored files",
+              f"systemd-run --quiet --unit=ah-restore-test-pg --collect -p User=postgres -p Group=postgres "
+              f"-p BindPaths={VOL}/postgresql:/run/ah-postgresql "
+              f"{PG_BIN}/postgres -D /run/ah-postgresql/restore-test -p 5433 -k {sock} -c listen_addresses= -c archive_mode=off",
+          )
+          expect(machine, "the restored server finishes recovery", poll_cmd(f"{PG_BIN}/pg_isready -h {sock} -p 5433"), timeout=200)
+          rows = machine.execute(f"sudo -u postgres psql -h {sock} -p 5433 -d ah -tA -c \"SELECT id || ':' || note FROM backup_probe ORDER BY id\" 2>&1")[1].strip()
+          if rows != "1:before the backup\n2:after the backup, in archived WAL":
+              problems.append(f"[{n}] the restored database does not hold the data: {rows!r}")
+          machine.execute("systemctl stop ah-restore-test-pg.service")
+          machine.execute(f"rm -rf {target} {sock}")
+
       def pg_system_id(machine):
           return psql(machine, "SELECT system_identifier FROM pg_control_system()")
 
@@ -1134,7 +1238,7 @@ pkgs.testers.runNixOSTest {
               problems.append(f"[{n}] listeners on {sorted(bad)} in a refused boot:\n{listening}")
           if 22 not in ports:
               problems.append(f"[{n}] sshd is not listening in a refused boot:\n{listening}")
-          for unit in ("ah-fleet-hub.service", "nginx.service", "ah-hub-tls-slot.service", "ah-hub-postgres-dir.service", "postgresql.service", "postgresql-setup.service", "pgbouncer.service", "ah-hub-first-boot.service", "ah-hub-tls-internal.service", "ah-hub-tls-internal-renew.timer", "ah-hub-sqlite-backup.timer", "ah-bootstrap-from-carrier.service"):
+          for unit in ("ah-fleet-hub.service", "nginx.service", "ah-hub-tls-slot.service", "ah-hub-postgres-dir.service", "postgresql.service", "postgresql-setup.service", "pgbouncer.service", "ah-hub-first-boot.service", "ah-hub-tls-internal.service", "ah-hub-tls-internal-renew.timer", "ah-hub-sqlite-backup.timer", "pgbackrest-stanza-create.service", "pgbackrest-full.timer", "pgbackrest-diff.timer", "pgbackrest-incr.timer", "ah-bootstrap-from-carrier.service"):
               state = unit_prop(machine, unit, "ActiveState")
               entered = unit_prop(machine, unit, "ActiveEnterTimestampMonotonic")
               if state in ("active", "activating") or entered not in ("", "0"):
@@ -1172,14 +1276,20 @@ pkgs.testers.runNixOSTest {
           expect(machine, "the break-glass account exists", "id admin")
           if not ssh:
               return
-          # The key of `admin` is written by the payload consumer, which a
-          # refused boot must not start (spec section 4): sshd answers, and
-          # refuses, which is all that can be asserted.
+          # Decision G (approved 2026-11-26 by operator, relayed by fm-mgr): the
+          # creator key is installed whatever the selection did, so the operator
+          # can log in as admin, read the refusal and correct the file, while the
+          # hub, and the consumer that enrolls, stay down (spec section 6).
           machine.copy_from_host(KEY, "/root/operator-key")
           machine.succeed("chmod 600 /root/operator-key")
-          out = machine.execute(ADMIN_SSH + "true 2>&1", timeout=120)
-          if "Permission denied (publickey" not in out[1]:
-              problems.append(f"[{n}] sshd did not answer a login as admin with a publickey refusal: {out}")
+          expect(machine, "ssh as admin works in a refused boot", ADMIN_SSH + "id -un | grep -qx admin", timeout=120)
+          expect(machine, "the creator key step ran and succeeded in a refused boot", "systemctl is-active --quiet ah-hub-creator-key.service")
+          expect(machine, "the enrolling payload consumer did not start in a refused boot", "! systemctl is-active --quiet ah-bootstrap-from-carrier.service")
+          expect(machine, "a refused boot staged no payload", f"test ! -e {VOL}/enrollment-daemon/bootstrap.json")
+          expect(machine, "the hub stays down in a refused boot", "! systemctl is-active --quiet ah-fleet-hub.service")
+          status = machine.execute(ADMIN_SSH + "sudo -n ah server status 2>&1", timeout=120)
+          if "ah-hub-selection refused" not in status[1]:
+              problems.append(f"[{n}] `ah server status` run by admin over ssh does not print the refusal: {status}")
 
       # -- custom mode (spec scenario 2) --------------------------------------------
 
@@ -1213,6 +1323,8 @@ pkgs.testers.runNixOSTest {
           file_leaf = machine.execute(f"openssl x509 -in {path} -noout -fingerprint -sha256")[1].strip()
           if not served_leaf or served_leaf != file_leaf:
               problems.append(f"[{machine.name}] the served leaf is not the operator's: served {served_leaf!r}, file {file_leaf!r}")
+          if machine.execute("openssl s_client -connect 127.0.0.1:443 -servername " + CUSTOM_DOMAIN + " -CAfile /root/ca.crt -verify_hostname " + CUSTOM_DOMAIN + " </dev/null 2>&1 | grep -q 'Verify return code: 0'")[0] != 0:
+              print("--- [" + machine.name + "] the served chain did not verify:\n" + machine.execute("date -u; sha256sum /root/ca.crt " + FIX_NOTE + "; openssl x509 -in /root/ca.crt -noout -subject -dates; openssl s_client -connect 127.0.0.1:443 -servername " + CUSTOM_DOMAIN + " -CAfile /root/ca.crt -showcerts </dev/null 2>&1 | grep -v '^[A-Za-z0-9+/=]*$' | head -60")[1])
           expect(machine, "the served chain verifies under the throwaway CA for the domain", f"openssl s_client -connect 127.0.0.1:443 -servername {CUSTOM_DOMAIN} -CAfile /root/ca.crt -verify_hostname {CUSTOM_DOMAIN} -verify_return_error </dev/null 2>&1 | grep -q 'Verify return code: 0'")
           expect(machine, "a client that trusts only the throwaway CA reaches the hub over TLS", f"curl -fsS --cacert /root/ca.crt --resolve {CUSTOM_DOMAIN}:443:127.0.0.1 https://{CUSTOM_DOMAIN}/api/v1/healthz")
 
@@ -1383,6 +1495,7 @@ pkgs.testers.runNixOSTest {
       check_bootstrap_consumed(retained)
       check_polish(retained)
       check_selection(retained)
+      check_different_payload(retained)
       finish(retained)
       retained.shutdown()
 
@@ -1421,7 +1534,7 @@ pkgs.testers.runNixOSTest {
       check_host_keys(custom)
       check_volume(custom)
       check_bootstrap_consumed(custom)
-      custom.copy_from_host(FIX + "/ca.crt", "/root/ca.crt")
+      trust_instance_ca(custom)
       custom.copy_from_host(FIX + "/server-chain.crt", "/root/fixture-chain.crt")
       expect(custom, "the operator's certificate is where the document put it, byte for byte", f"cmp {TLS_DIR}/server-chain.crt /root/fixture-chain.crt")
       expect(custom, "the operator's key is root-only", f"test \"$(stat -c '%a %U' {TLS_DIR}/server.key)\" = '600 root'")
@@ -1517,6 +1630,7 @@ pkgs.testers.runNixOSTest {
       check_token(pgsql, root=f"{VOL}/identity/tls-internal/root-ca.crt")
       check_tls_chain(pgsql)
       draft_id = check_postgres_hub(pgsql)
+      check_pgbackrest(pgsql)
       system_id = pg_system_id(pgsql)
       pg_version = pgsql.execute(f"sha256sum {VOL}/postgresql/16/PG_VERSION")[1]
       root = pgsql.execute(f"sha256sum {VOL}/identity/tls-internal/root-ca.crt")[1]
@@ -1556,7 +1670,7 @@ pkgs.testers.runNixOSTest {
       check_host_keys(pgcustom)
       check_volume(pgcustom)
       check_bootstrap_consumed(pgcustom)
-      pgcustom.copy_from_host(FIX + "/ca.crt", "/root/ca.crt")
+      trust_instance_ca(pgcustom)
       check_admin(pgcustom)
       check_services(pgcustom)
       check_selection(pgcustom, custom=True, database="postgresql")
@@ -1584,6 +1698,21 @@ pkgs.testers.runNixOSTest {
       expect(pgvolsqlite, "no SQLite database was created next to the PostgreSQL data", f"test ! -e {VOL}/db")
       finish(pgvolsqlite)
       pgvolsqlite.shutdown()
+
+      # ------------------------------------------------------------------ pgsmall
+      boot(pgsmall)
+      check_volume(pgsmall)
+      expect(pgsmall, "the document asks for PostgreSQL", "grep -qx 'AH_DATABASE_BACKEND=postgresql' /etc/ah/hub-launcher.env")
+      check_refused(pgsmall, "AH_DATABASE_BACKEND", "PostgreSQL needs an instance with at least 8 GiB of memory")
+      expect(pgsmall, "the refusal names the memory the instance has", "journalctl -b --no-pager -o cat -u ah-hub-selection.service | grep -Eq 'this instance has [0-9]+ MiB'")
+      expect(pgsmall, "the refusal says what to do", "journalctl -b --no-pager -o cat -u ah-hub-selection.service | grep -q 'use AH_DATABASE_BACKEND=sqlite, or launch a larger instance'")
+      expect(pgsmall, "no PostgreSQL cluster was initialised on the refusal", f"test ! -e {VOL}/postgresql && test ! -e {VOL}/db")
+      # The remedy the guide gives works: SQLite on the same instance.
+      pgsmall.succeed("printf 'AH_DATABASE_BACKEND=sqlite\\n' > /etc/ah/hub-launcher.env")
+      pgsmall.execute("systemctl reset-failed ah-hub-selection.service; systemctl restart ah-hub-selection.service", timeout=200)
+      expect(pgsmall, "the selection succeeds with SQLite on the same instance", "systemctl is-active --quiet ah-hub-selection.service && test -e /run/ah-hub/selection/db-sqlite")
+      finish(pgsmall)
+      pgsmall.shutdown()
 
       boot(sqlitevolpg)
       check_volume(sqlitevolpg)

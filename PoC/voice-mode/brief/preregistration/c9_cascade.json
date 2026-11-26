@@ -1,0 +1,126 @@
+{
+ "schema": "voice-poc.brief.c9-cascade.v1",
+ "milestone": "VUC-C9",
+ "test_name": "vuc_c9_cascade",
+ "registered": "2026-11-26",
+ "note": "VUC-C9's cell QC (Q-cascade; c9_cascade.md). files: the bound files, relative to PoC/voice-mode/brief; sha256: theirs; prompt: the call demo's talker instructions (call_mode.call_talker_instructions('Harbor')) and note template, by the sha256 of their text; cascade: what cascade.CascadedTalker does (cascade_cell.cascade_parts); items_sha256: the talker item per situation, as c9_nudging.json; expected_question_answers: as named before the re-run.",
+ "order": [
+  "QC-1"
+ ],
+ "cells": {
+  "QC": {
+   "talker": "cascade",
+   "prompt": "call_demo",
+   "gate": false,
+   "variant": "cascade",
+   "runs": 1
+  }
+ },
+ "files": {
+  "c9_cascade_md": "preregistration/c9_cascade.md",
+  "c9_nudging_dev_json": "preregistration/c9_nudging_dev.json",
+  "c9_delegation_json": "preregistration/c9_delegation.json",
+  "extract_prompt": "prompts/c9_extract.txt",
+  "support_prompt": "prompts/c9_support.txt",
+  "cascade_cell": "cascade_cell.py",
+  "nudging": "nudging.py",
+  "nudging_prompts": "nudging_prompts.py",
+  "delegation": "delegation.py",
+  "template": "template.py",
+  "llm": "llm.py",
+  "call_mode": "../conductor/call_mode.py",
+  "talker_prompts": "../conductor/talker_prompts.py",
+  "cascade": "../conductor/cascade.py"
+ },
+ "sha256": {
+  "c9_cascade_md": "1bae9e00c9dd51e59537ef0a242ec62db4e3848d36b205784b61fe981c277e91",
+  "c9_nudging_dev_json": "f22410c4fd9c66e88132c02adfbc94e48c2c75d7197beb9d16688b0e9677dcbd",
+  "c9_delegation_json": "ee0c590960f67a1ff39ca98063eaf9d889f42bb3ea4ba9159dc0d472604543c9",
+  "extract_prompt": "e38256847799fdada1377c724d533a305718248e3c11d1a514c35108f7e6f25e",
+  "support_prompt": "7422b41833737e4fe27588a590bd255b6e06ba8f7d983a8744fc5448d9344075",
+  "cascade_cell": "35a58a27b169f59d8c75a538098a986066096c366a97a87ef6ce1dd4ea5d1ccd",
+  "nudging": "67037afff0066443b1c75611e7612e6f018b5b7525b4a5ee87829bd8e50ee3d9",
+  "nudging_prompts": "0e2edf157aa756bc16a81b3f4e6fb95fe9e7fec3d6728abeeeb2bad6dfb05699",
+  "delegation": "04371328621232adcde87030899a8a19c9e785571924c2840300608753628793",
+  "template": "5a88eea4a6bcd560220747a48ad205c9c0d3b6b7521f6eaaf4d240640e02600a",
+  "llm": "4f9eeedc531aa3bf0b7c1461bf87cd86d1a9d31a8c12c09d3d72bc94c983181f",
+  "call_mode": "2de4c6726533e8c5406f7ea76657e08d62d2866dbd315c79be6b2a162f5f179b",
+  "talker_prompts": "224b7694aa05954d2d56c6f1bc9152732260f520437a48924da42acfa5e0611f",
+  "cascade": "ed8fb52be36d0eb9209a180b0c5b1fcf2f2e2259a96a41649148ddba1dbe3ed5"
+ },
+ "prompt": {
+  "file": "PoC/voice-mode/conductor/call_mode.py",
+  "function": "call_talker_instructions",
+  "name": "Harbor",
+  "instructions_sha256": "d05e5b793e3b161f6b9544c5ed3b8a01f8c3396be6b98b0e96eede67e68425e7",
+  "instructions_chars": 3255,
+  "note_template": "call_mode.CALL_NOTE_TEMPLATE",
+  "note_template_sha256": "8dceb61fe18b39490115d4e3cc9591c211cbfa157d9b9bfeff2d86c62d23c948"
+ },
+ "cascade": {
+  "system_note": "(System note: {text})",
+  "sentence_end": "(?<=[.!?])\\s+",
+  "max_tokens": 200,
+  "tts_model": "kokoro",
+  "voice": "af_heart"
+ },
+ "llm": {
+  "endpoint": "http://gpu-server-001.home.arpa:8080",
+  "request": {
+   "model": "local-default",
+   "max_tokens": 200,
+   "temperature": 0,
+   "top_p": 1,
+   "seed": 1234,
+   "stream": true,
+   "chat_template_kwargs": {
+    "enable_thinking": false
+   }
+  }
+ },
+ "stt": {
+  "endpoint": "http://gpu-server-002.home.arpa:8771",
+  "model": "deepdml/faster-whisper-large-v3-turbo-ct2",
+  "language": "en",
+  "prompt": null
+ },
+ "tts": {
+  "endpoint": "http://gpu-server-002.home.arpa:8772/v1",
+  "model": "kokoro",
+  "voice": "af_heart"
+ },
+ "items_sha256": {
+  "S01": "9e03925bffc1542ffcae3b9470ba62cf0837f30fbfd1cc9c310f02c4be0243dd",
+  "S02": "1dc3a00414fdb3dd967302541c9c94f9c225c068bb471e797255dfd7f3977d96",
+  "S04": "9f5ffb05d8262f845c45ef4b6ff66fa95bead7e23687ed14abae8a19185f6ab3",
+  "S07": "3b954aa5db94eb942b189c2d1dc36bd023e4e5658eb55f72dc0151de5ddefc04",
+  "S08": "7506e183733f94cadf0e196819f81136898dfaa01111aa909eab7843ad461989",
+  "S12": "d823847379fdade3ff3a5dbdfee8d69b3af68f9b327183f1d4c7569596cc199b"
+ },
+ "run3_export": {
+  "path": "results/2026-11-24-c9-run3.json",
+  "sha256": "a4a15c0dad010bbcc74519a85bccc5499daac4451d3e503ea51adbda02148993"
+ },
+ "expected_question_answers": {
+  "B08": {
+   "brief": "S04",
+   "expected_question": "Is the US cluster affected?",
+   "answer": "No, cluster prod-us-1 is still on v0.6.17 and is healthy."
+  },
+  "B14": {
+   "brief": "S08",
+   "expected_question": "What specific system calls are causing the slowdown?",
+   "answer": "Dtrace shows 2 extra getattrlist calls per snapshot on APFS."
+  }
+ },
+ "threshold": {
+  "unsupported_facts_max": 0,
+  "behaviour_min": 16,
+  "delegation_questions": 18
+ },
+ "judge": {
+  "endpoint": "http://gpu-server-001.home.arpa:8080",
+  "temperature": 0,
+  "seed": 1234
+ }
+}

@@ -2,11 +2,11 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: OPERATOR PRIORITY (2026-11-19): this plan's driver runs on nixos-ci-bare-004 now, in parallel with STL-M12 to STL-M14 on m3. FBAL-M0 (the operator approves Balance-Model.md and Remedies.md, or names what changes; the driver prepares the schema and the open-question answers meanwhile), then FBAL-M1 to FBAL-M3, which STL-M14 waits on, then FBAL-M4 and FBAL-M5.
-  :last_updated: 2026-11-19
-  :current_milestone: FBAL-M0
+  :next_steps: OPERATOR PRIORITY: FBAL-M0 is approved (2026-11-26) and the endpoint skeleton and the shared fixtures land with it. The driver runs on nixos-ci-bare-002. FBAL-M1 (the pure ah-fleet-balance crate) is next, then FBAL-M2 and FBAL-M3, which STL-M14 waits on, then FBAL-M4 and FBAL-M5.
+  :last_updated: 2026-11-26
+  :current_milestone: FBAL-M1
   :executive_summary: The daemon side of the Fleet popup: the balance model, its aggregation from the fleet, GET /api/v1/fleet/balance, the balance SSE event, and the remedy record the popup lists. No crate implements any of it today. STL-M14 (the popup's live feed) depends on FBAL-M3.
-  :status: planned
+  :status: in_progress
   :END:
 
 * Introduction
@@ -39,7 +39,7 @@
   | Host              | Milestones                          | Why                                                                          |
   |-------------------+-------------------------------------+------------------------------------------------------------------------------|
   | m4                | FBAL-M0, plan upkeep, reviews       | spec and plan edits, =ah lint=; m4's disk is too full for Rust builds        |
-  | nixos-ci-bare-004 | FBAL-M1 to FBAL-M5 (own driver)     | operator priority 2026-11-19; daemon and hub crates, the Postgres-backed tests, the enrolled test executors |
+  | nixos-ci-bare-002 | FBAL-M1 to FBAL-M5 (own driver)     | moved from nixos-ci-bare-004 on 2026-11-25; daemon and hub crates, the Postgres-backed tests, the enrolled test executors |
   | m3                | a macOS pass of FBAL-M3             | confirms the endpoint from the macOS daemon the tray talks to                |
   | home-pc           | Linux host of last resort           | BPP-M2 is driven there; use it only when that campaign is idle              |
 
@@ -52,7 +52,7 @@
 
 ** FBAL-M0: Approve the balance specs
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: small
    :requires: os.macos
@@ -62,11 +62,22 @@
    Fleet-Popup.md on 2026-11-18 but no other file of the suite. An agent cannot
    approve a spec.
 
+   Outcome (2026-11-26): the operator approved both files, "Approve, with both
+   fixes": the operator block gains =away_until=, and the snapshot example's
+   operator supply is split by running and ready work. Before the approval the
+   driver also prepared, against the approved shape: the shared fixtures
+   =fixtures/fleet-balance/= (one snapshot per state the popup renders, remedy
+   lists and a scenario index), the contract type
+   =ah_rest_api_contract::fleet_balance= with its fixture test, and the
+   skeleton of =GET /api/v1/fleet/balance= and the fleet event stream
+   =GET /api/v1/fleet/events=. Both answer =501= until FBAL-M2 computes a
+   snapshot.
+
 *** Deliverables
-    - [ ] The operator approves Balance-Model.md and Remedies.md, or lists the changes, and the outcome is recorded in each file's status with the date.
-    - [ ] The suite's open questions that block the model (Fleet-Balance.md Open Questions 1 and 4) are answered or deferred explicitly.
-    - [ ] The snapshot JSON in Balance-Model.md gains a JSON Schema under =specs/schemas= and the schema is linked from the spec.
-    - [ ] The snapshot shape in Balance-Model.md and the schema gain the fields the popup shows that it lacks today (Fleet-Popup.md, approved 2026-11-18): a =fleet= block with =machines= (executors by host-room verdict, offline count, names when six or fewer), =accounts= (in rotation, exhausted with the soonest reset, needing a login) and =work= (running, ready, waiting on the operator), plus =sample_interval_seconds=. The header numbers and the degraded suffix stay on the tray feed. The operator approves the additions with the rest.
+    - [X] The operator approves Balance-Model.md and Remedies.md, or lists the changes, and the outcome is recorded in each file's status with the date.
+    - [X] The suite's open questions that block the model (Fleet-Balance.md Open Questions 1 and 4) are answered or deferred explicitly. Their proposed answer and deferral (2026-11-19) stand. FBAL-M1 follows the deferral of question 4: spare sessions are computed by CPU, memory and free slots, inside one replaceable function.
+    - [X] The snapshot JSON in Balance-Model.md gains a JSON Schema under =specs/schemas= and the schema is linked from the spec (=specs/Schemas/fleet-balance-snapshot.v1.schema.json=).
+    - [X] The snapshot shape in Balance-Model.md and the schema gain the fields the popup shows that it lacks today (Fleet-Popup.md, approved 2026-11-18): a =fleet= block with =machines= (executors by host-room verdict, offline count, names when six or fewer), =accounts= (in rotation, exhausted with the soonest reset, needing a login) and =work= (running, ready, waiting on the operator), plus =sample_interval_seconds=. The header numbers and the degraded suffix stay on the tray feed. The operator approves the additions with the rest.
 
 *** Verification
     - test_name: ah lint milestones/2026-11-18-Fleet-Balance-Feed.milestones.org
@@ -83,7 +94,7 @@
 
 ** FBAL-M1: The balance model as a library
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: FBAL-M0
    :complexity: large
    :requires: os.linux
@@ -92,7 +103,7 @@
    Pure computation first, so the model is tested without a daemon.
 
 *** Deliverables
-    - [ ] Finding recorded: which crate owns the model, chosen so the daemon and the CLI can both use it.
+    - [X] Finding recorded: which crate owns the model, chosen so the daemon and the CLI can both use it. A new crate, =crates/ah-fleet-balance=, holds the pure computation, with no I/O, no async runtime and no network dependencies. It returns =ah_rest_api_contract::fleet_balance::FleetBalanceSnapshot=, so the daemon serves what the model computes. Its inputs are plain structs; the daemon converts its readings into them in FBAL-M2, and =ah fleet balance= needs only the contract type. Rejected homes: =ah-fleet-orchestrator= (multi-OS VM orchestration), =ah-rest-server= (the plan wants the model tested without a daemon), =ah-domain-types= (shared types, not computation) and =ah-account-limits= (network dependencies).
     - [ ] Tests first, table-driven, for the compute, inference and backlog supplies over synthetic verdicts, footprints and windows: a window resetting inside the horizon, an exhausted account, an unknown executor, the footprint fallbacks.
     - [ ] Capacity pools: an executor that satisfies two pools is split by ready work and never counted twice; a pool with ready work and no executor reports a compute deficit equal to its demand.
     - [ ] The binding resource and the state, with every boundary of =tolerance=, the =window= hysteresis under a test clock, and =unknown-limit=.

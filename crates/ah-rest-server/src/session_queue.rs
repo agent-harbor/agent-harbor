@@ -22,8 +22,9 @@
 //! - the **organization** is the daemon's (a single-user daemon only), and
 //!   the session is resolved within it;
 //! - the **reader** is the path's, one of the two stateless readers
-//!   (`native-hook`, `monitor`); the two-phase readers keep per-endpoint
-//!   state and are served only by their launch's endpoint;
+//!   (`native-hook`, `monitor`), or `tui-inject` for its wait alone (RA-M7a):
+//!   the two-phase readers keep per-endpoint state, so their peeks and
+//!   claims are served only by their launch's endpoint;
 //! - the **request** is the endpoint's [`DrainRequest`], whose
 //!   `deny_unknown_fields` refuses any key that would choose a session, an
 //!   organization, a database, a reader or a limit.
@@ -72,6 +73,11 @@ fn stateless(reader: DaemonQueueReader) -> StatelessReader<'static> {
             batch: HOOK_BATCH,
         },
         DaemonQueueReader::Monitor => StatelessReader::Monitor,
+        // Waits only (RA-M7a, 3a): it peeks and claims on its launch's
+        // endpoint.
+        DaemonQueueReader::TuiInject => StatelessReader::Waiter {
+            name: ah_domain_types::tui_inject::TUI_INJECT_READER,
+        },
     }
 }
 
@@ -98,7 +104,8 @@ pub async fn answer(
     let session = session_of(principal)?;
     let reader = DaemonQueueReader::from_segment(&reader).ok_or_else(|| {
         ServerError::NotFound(format!(
-            "the session queue serves the readers `native-hook` and `monitor`, not `{reader}`"
+            "the session queue serves the readers `native-hook`, `monitor` and `tui-inject` (its \
+             wait only), not `{reader}`"
         ))
     })?;
     let refuse = |reason: String| {

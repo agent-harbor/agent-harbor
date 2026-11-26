@@ -657,7 +657,11 @@ pub struct SessionIndexHit {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SessionIndexSearch {
     pub hits: Vec<SessionIndexHit>,
-    /// How many candidate entries were decrypted and verified.
+    /// How many candidate entries the search considered: the SDS8 store
+    /// counts those it decrypted and verified; the index stores read the
+    /// candidates in recency order and stop at the cap, so they count at
+    /// most [`SESSION_SEARCH_MAX_CANDIDATES`] + 1 (more than the cap means
+    /// [`Self::truncated`]).
     pub candidates: usize,
     /// More entries were candidates than [`SESSION_SEARCH_MAX_CANDIDATES`].
     pub truncated: bool,
@@ -2037,7 +2041,9 @@ pub(crate) fn index_rank_at(step: Option<usize>, phrase: bool) -> IndexRank {
 /// The candidates a search ranks (`specs/Encrypted-Chat-History-Database.md`,
 /// "Search ranks from the index"): those of `query`'s agent, the most
 /// recently updated first, at most [`SESSION_SEARCH_MAX_CANDIDATES`]; with
-/// how many there were and whether there were more than the cap.
+/// how many there were and whether there were more than the cap. The index
+/// stores hand it at most the cap and one, the most recent, so the count is
+/// at most that (`history::fts_lookup`, "The latency target").
 pub(crate) fn capped_candidates(
     mut candidates: Vec<IndexCandidate>,
     query: &SessionIndexQuery,

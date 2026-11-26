@@ -88,6 +88,7 @@ fn proposal(title: &str) -> NewProposal {
         conversation: Some("conv_7".into()),
         status: CardStatus::Proposed,
         by: "manager".into(),
+        policy: Some("judgement".into()),
     }
 }
 

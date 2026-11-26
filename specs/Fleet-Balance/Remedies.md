@@ -1,5 +1,5 @@
 ---
-status: Draft
+status: Approved
 last_updated: 2026-11-26
 ---
 
@@ -7,7 +7,9 @@ last_updated: 2026-11-26
 
 # Remedies
 
-> **Status:** ☐ Proposed, 2026-11-09. Serves
+> **Status:** ✓ Approved by the operator, 2026-11-26 (FBAL-M0): "Approve,
+> with both fixes" (the fixes are in [Balance-Model.md](Balance-Model.md)).
+> Proposed 2026-11-09. Serves
 > [FBAL-AREQ3](Fleet-Balance.md#fbal-areq3-an-inference-deficit-can-be-remedied-with-automated-help),
 > [FBAL-AREQ4](Fleet-Balance.md#fbal-areq4-a-compute-deficit-can-be-remedied-with-automated-help) and
 > [FBAL-AREQ5](Fleet-Balance.md#fbal-areq5-a-backlog-deficit-can-be-remedied-with-automated-help),
@@ -32,7 +34,7 @@ resource:
 - [Operator-Remedies.md](Operator-Remedies.md) (_amended 2026-11-24_):
   delegating answers, preferring work that needs the operator least,
   dreaming sessions, the operator interview, and codifying its answers
-- [Away-Hours.md](Away-Hours.md) (_proposed 2026-11-25_): `operator.away_work`,
+- [Away-Hours.md](Away-Hours.md) (_approved 2026-11-26_): `operator.away_work`,
   offered on evidence that compute or inference went unused while the
   operator was away; it asks the fleet manager to set up away-hours work
 
@@ -105,7 +107,7 @@ operator's own actions are in
 
 ## Ranking principles
 
-_Amended 2026-11-25 (☐ proposed,
+_Amended 2026-11-25 (✓ approved by the operator 2026-11-26, "Yes, approve both",
 [FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted))._
 The operator: "Ultimately, our goal is to bring everything to the state
 where the operator is the bottleneck and we've exhausted the resounable

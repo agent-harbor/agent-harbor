@@ -8,6 +8,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+/// The front-end id this launcher's sessions record as their origin.
+const LAUNCHER_FRONT_END_ID: &str = "ah-background";
+
 use ah_core::{
     EmptyWorkspaceFilesEnumerator, RepositoryFile, SplitMode, WorkspaceFilesEnumerator,
     task_manager::{StartingPoint, TaskLaunchParams},
@@ -2132,6 +2135,12 @@ impl LauncherViewModel {
         }
 
         let mut builder = TaskLaunchParams::builder()
+            // The launcher's sessions record it as their origin, in the
+            // extension-id form (`specs/Session-Lifecycle.md` FES-AREQ10;
+            // a provisional manager decision, Note 368).
+            .origin_front_end(ah_domain_types::OriginFrontEnd::Extension(
+                LAUNCHER_FRONT_END_ID.to_string(),
+            ))
             .starting_point(StartingPoint::RepositoryBranch {
                 repository,
                 branch: branch_name,

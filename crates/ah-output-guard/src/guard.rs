@@ -43,8 +43,8 @@
 //! When any limit is exceeded, the guard transitions to redirect mode and
 //! writes remaining output to a file.
 
-use std::path::PathBuf;
-use std::time::Instant;
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -52,6 +52,7 @@ use thiserror::Error;
 use crate::analysis::ContentAnalysis;
 use crate::buffer::RingBuffer;
 use crate::redirect::{FileRedirect, RedirectError};
+use crate::retention;
 use crate::summary::OutputSummary;
 
 /// Configuration for the output guard.
@@ -80,8 +81,29 @@ pub struct OutputGuardConfig {
     /// Default: 10
     pub tail_lines: usize,
 
-    /// Path for redirect file. If None, a temporary path will be generated.
+    /// Path for redirect file. If None, a path is generated in
+    /// [`redirect_dir`](Self::redirect_dir).
     pub redirect_path: Option<PathBuf>,
+
+    /// Directory for generated redirect logs (`output-guard-<pid>-<millis>.log`),
+    /// which the guard also sweeps for dead writers' logs
+    /// ([`crate::retention`]). Default: `/tmp`.
+    #[serde(default)]
+    pub redirect_dir: Option<PathBuf>,
+
+    /// Most bytes a redirect log keeps on disk; past it the log keeps the
+    /// latest output ([`FileRedirect::create_capped`]).
+    /// Default: 64 MiB.
+    #[serde(default = "default_max_redirect_file_bytes")]
+    pub max_redirect_file_bytes: usize,
+}
+
+/// Where generated redirect logs go unless [`OutputGuardConfig::redirect_dir`]
+/// says otherwise.
+pub const DEFAULT_REDIRECT_DIR: &str = "/tmp";
+
+fn default_max_redirect_file_bytes() -> usize {
+    64 * 1024 * 1024
 }
 
 impl Default for OutputGuardConfig {
@@ -93,6 +115,8 @@ impl Default for OutputGuardConfig {
             head_lines: 20,
             tail_lines: 10,
             redirect_path: None,
+            redirect_dir: None,
+            max_redirect_file_bytes: default_max_redirect_file_bytes(),
         }
     }
 }
@@ -139,6 +163,20 @@ impl OutputGuardConfig {
         self
     }
 
+    /// Sets the directory for generated redirect logs.
+    #[must_use]
+    pub fn with_redirect_dir(mut self, dir: PathBuf) -> Self {
+        self.redirect_dir = Some(dir);
+        self
+    }
+
+    /// Sets the most bytes a redirect log keeps on disk.
+    #[must_use]
+    pub fn with_max_redirect_file_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_redirect_file_bytes = max_bytes;
+        self
+    }
+
     /// Creates a configuration optimized for small outputs.
     ///
     /// Lower limits for testing or constrained environments.
@@ -151,6 +189,8 @@ impl OutputGuardConfig {
             head_lines: 5,
             tail_lines: 5,
             redirect_path: None,
+            redirect_dir: None,
+            max_redirect_file_bytes: default_max_redirect_file_bytes(),
         }
     }
 
@@ -166,6 +206,8 @@ impl OutputGuardConfig {
             head_lines: 50,
             tail_lines: 25,
             redirect_path: None,
+            redirect_dir: None,
+            max_redirect_file_bytes: default_max_redirect_file_bytes(),
         }
     }
 }
@@ -464,11 +506,24 @@ impl OutputGuard {
         _total_bytes: usize,
         partial_line: String,
     ) -> Result<(FileRedirect, RingBuffer, String, PathBuf), RedirectError> {
-        // Determine redirect path
-        let redirect_path = self.config.redirect_path.clone().unwrap_or_else(generate_temp_path);
-
-        // Create the redirect file
-        let redirect = FileRedirect::create(&redirect_path)?;
+        let max_bytes = self.config.max_redirect_file_bytes;
+        let (redirect, redirect_path) = match &self.config.redirect_path {
+            Some(path) => (FileRedirect::create_capped(path, max_bytes)?, path.clone()),
+            None => {
+                // A generated log is this process's to clean up: sweep the
+                // dead writers' logs first, and remove this one at exit.
+                let dir = self
+                    .config
+                    .redirect_dir
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(DEFAULT_REDIRECT_DIR));
+                retention::sweep_dead_writer_logs(&dir, SystemTime::now());
+                let path = generate_temp_path(&dir);
+                let redirect = FileRedirect::create_capped(&path, max_bytes)?;
+                retention::remove_at_exit(path.clone());
+                (redirect, path)
+            }
+        };
 
         // Create tail buffer
         let tail_buffer = RingBuffer::new(self.config.tail_lines);
@@ -711,17 +766,12 @@ fn split_complete_lines(buffered: &str) -> (Vec<&str>, &str) {
     }
 }
 
-/// Generates a temporary file path for redirect output.
-fn generate_temp_path() -> PathBuf {
-    use std::process;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
+/// Generates a redirect log path in `dir`, named for this process (the log's
+/// writer) and the current time.
+fn generate_temp_path(dir: &Path) -> PathBuf {
     let timestamp =
         SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-
-    let pid = process::id();
-
-    PathBuf::from(format!("/tmp/output-guard-{pid}-{timestamp}.log"))
+    dir.join(retention::log_name(std::process::id(), timestamp))
 }
 
 #[cfg(test)]
@@ -925,14 +975,14 @@ mod tests {
 
     #[test]
     fn test_generate_temp_path() {
-        let path1 = generate_temp_path();
-        let path2 = generate_temp_path();
-
-        // Paths should be different (different timestamps)
-        // Note: This could fail if called in the same millisecond,
-        // but practically won't in normal test execution
-        assert!(path1.to_string_lossy().contains("/tmp/output-guard-"));
-        assert!(path2.to_string_lossy().contains("/tmp/output-guard-"));
+        let path = generate_temp_path(Path::new("/var/tmp/guard-logs"));
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(path.parent(), Some(Path::new("/var/tmp/guard-logs")));
+        assert!(
+            name.starts_with(&format!("output-guard-{}-", std::process::id())),
+            "{name}"
+        );
+        assert!(name.ends_with(".log"), "{name}");
     }
 
     #[test]
@@ -1081,5 +1131,153 @@ mod multi_byte_tests {
             let summary = guard.finish();
             assert_eq!(summary.tail_lines, LINES, "split at {:?}", first.len());
         }
+    }
+}
+
+/// Redirect log retention through the guard: the cap, the sweep at the start
+/// of a log, and removal when the writer exits normally.
+#[cfg(test)]
+mod retention_tests {
+    use super::*;
+    use std::fs;
+    use std::process::Command;
+    use std::time::Duration;
+    use tempfile::TempDir;
+
+    const CAP: usize = 64 * 1024;
+    const CHILD_DIR: &str = "AH_OUTPUT_GUARD_TEST_CHILD_DIR";
+    const CHILD_END: &str = "AH_OUTPUT_GUARD_TEST_CHILD_END";
+    const CHILD_TEST: &str = "guard::retention_tests::child_writes_a_log_then_ends";
+
+    fn redirecting_guard(dir: &Path) -> OutputGuard {
+        OutputGuard::new(
+            OutputGuardConfig::small()
+                .with_redirect_dir(dir.to_path_buf())
+                .with_max_redirect_file_bytes(CAP),
+        )
+    }
+
+    fn flood(guard: &mut OutputGuard, bytes: usize) {
+        let line = format!("{}\n", "x".repeat(99));
+        for _ in 0..bytes / line.len() {
+            guard.process(line.as_bytes()).unwrap();
+        }
+    }
+
+    fn logs_in(dir: &Path) -> Vec<PathBuf> {
+        let mut logs: Vec<PathBuf> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_string_lossy().contains("output-guard-"))
+            .collect();
+        logs.sort();
+        logs
+    }
+
+    fn age(path: &Path, by: Duration) {
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_times(fs::FileTimes::new().set_modified(SystemTime::now() - by))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_flooding_command_leaves_a_log_within_the_cap() {
+        let dir = TempDir::new().unwrap();
+        let mut guard = redirecting_guard(dir.path());
+        flood(&mut guard, 40 * CAP);
+        let summary = guard.finish();
+
+        let on_disk: u64 = logs_in(dir.path()).iter().map(|p| fs::metadata(p).unwrap().len()).sum();
+        assert!(summary.truncated);
+        assert!(summary.total_bytes >= 39 * CAP);
+        assert!(
+            on_disk <= CAP as u64,
+            "{on_disk} bytes on disk for a {CAP}-byte cap"
+        );
+    }
+
+    #[test]
+    fn starting_a_log_sweeps_a_dead_writers_day_old_log() {
+        let dir = TempDir::new().unwrap();
+        // No process has a pid above `pid_max` (at most 2^22 on Linux).
+        let dead = dir.path().join(retention::log_name(2_000_000_000, 1));
+        fs::write(&dead, b"output of a writer that crashed\n").unwrap();
+        age(&dead, Duration::from_secs(25 * 60 * 60));
+
+        let mut guard = redirecting_guard(dir.path());
+        flood(&mut guard, 2 * 10_240);
+        assert!(guard.is_redirecting());
+
+        assert!(!dead.exists());
+        assert_eq!(
+            logs_in(dir.path()).len(),
+            1,
+            "only this guard's own log remains"
+        );
+    }
+
+    /// The child process of the exit tests below, not a test of its own: it
+    /// returns at once unless they launched it.
+    #[test]
+    fn child_writes_a_log_then_ends() {
+        let (Ok(dir), Ok(end)) = (std::env::var(CHILD_DIR), std::env::var(CHILD_END)) else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        let mut guard = redirecting_guard(&dir);
+        flood(&mut guard, 2 * 10_240);
+        assert!(guard.is_redirecting());
+        fs::write(dir.join("child-wrote-its-log"), b"").unwrap();
+        if end == "exit" {
+            std::process::exit(0);
+        }
+        #[cfg(unix)]
+        // SAFETY: the child kills itself, as a crash would end it.
+        unsafe {
+            libc::kill(libc::getpid(), libc::SIGKILL);
+        }
+    }
+
+    fn run_child(dir: &Path, end: &str) -> std::process::ExitStatus {
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", CHILD_TEST, "--nocapture", "--test-threads=1"])
+            .env(CHILD_DIR, dir)
+            .env(CHILD_END, end)
+            .status()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_writer_that_exits_normally_removes_its_log() {
+        let dir = TempDir::new().unwrap();
+        let status = run_child(dir.path(), "exit");
+
+        assert!(status.success(), "{status}");
+        assert!(dir.path().join("child-wrote-its-log").exists());
+        assert_eq!(logs_in(dir.path()), Vec::<PathBuf>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_crashed_writers_last_log_is_kept_for_a_day_then_swept() {
+        let dir = TempDir::new().unwrap();
+        let status = run_child(dir.path(), "kill");
+
+        assert!(!status.success());
+        let left = logs_in(dir.path());
+        assert_eq!(left.len(), 1, "the crashed writer's log stays: {left:?}");
+        let log = &left[0];
+
+        // A guard starting while the log is fresh keeps it for diagnosis.
+        let mut guard = redirecting_guard(dir.path());
+        flood(&mut guard, 2 * 10_240);
+        drop(guard);
+        assert!(log.exists());
+
+        // Once it is a day old, the next guard to start a log removes it.
+        age(log, Duration::from_secs(25 * 60 * 60));
+        let mut guard = redirecting_guard(dir.path());
+        flood(&mut guard, 2 * 10_240);
+        assert!(!log.exists());
     }
 }

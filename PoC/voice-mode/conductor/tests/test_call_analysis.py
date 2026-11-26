@@ -155,3 +155,47 @@ def test_single_voice_breaks_and_guessed_options_are_flagged():
         text = ca.report(p)
     assert "## Single voice" in text and "The agent notes" in text
     assert "named an option the user did not" in text and "Option C" in text
+
+
+def inbox_record():
+    """An inbox call of two items (call_server.py's record): per-item boundaries,
+    briefs, and every trace entry and transcript line tagged with its item."""
+    rec = record()
+    rec.update(arm="reset", order=[1, 0])
+    rec["items"] = [
+        {"n": 1, "title": "Who may withdraw terms", "started_rel": 0.0, "ended_rel": 10.0, "end_reason": "decided",
+         "decisions": ["Require the partner role."], "open": [],
+         "brief": "# Call brief: Who may withdraw terms\n\nWithdrawal needs the partner role; 1117 grants exist.\n"},
+        {"n": 2, "title": "Compiler ticks", "started_rel": 10.0, "ended_rel": 20.0, "end_reason": "user_next",
+         "decisions": [], "open": [],
+         "brief": "# Call brief: Compiler ticks\n\nThe recorder counts 2021 branches.\n"},
+    ]
+    rec["trace"] = [dict(e, item=1) for e in rec["trace"]] + [
+        mark("talker_audible_playback", 12.3, 0, response_id="o2", kind="opening", item=2)]
+    rec["transcript"] = [dict(e, item=1) for e in rec["transcript"]] + [
+        {"type": "transcript", "role": "assistant", "turn": 0, "kind": "opening", "item": 2,
+         "text": "Now the recorder: it counts 2021 branches, and like the partner role, 1117 grants."},
+    ]
+    return rec
+
+
+def test_each_item_reports_its_seam_and_the_facts_that_leaked_from_another_item():
+    rows = ca.items_report(inbox_record())
+    assert [r["n"] for r in rows] == [1, 2]
+    assert rows[0]["seam"] is None  # the first item follows the answer, not another item
+    assert round(rows[1]["seam"], 2) == 2.3  # end of item 1 -> the first audible word of item 2
+    leaks = {(leak["fact"], leak["from_item"]) for leak in rows[1]["leaks"]}
+    assert ("1117", 1) in leaks and ("partner", 1) in leaks
+    assert not any(leak["fact"] in ("2021", "recorder", "branches") for leak in rows[1]["leaks"])
+    assert rows[0]["leaks"] == []
+
+
+def test_the_report_has_an_items_section_for_an_inbox_call(tmp_path):
+    call = tmp_path / "call-3"
+    call.mkdir()
+    (call / "call.json").write_text(json.dumps(inbox_record()))
+    (call / "verdict-1.md").write_text("# Verdict\n\nDecision: Require the partner role.\n")
+    text = ca.report(call)
+    assert "## Items (reset arm, order [1, 0])" in text
+    assert "seam 2.30 s" in text and "leaked from item 1" in text and "1117" in text
+    assert "verdict-1.md" in text and "verdict-2.md: none" in text

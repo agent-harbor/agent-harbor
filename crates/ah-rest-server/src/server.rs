@@ -3040,6 +3040,10 @@ impl Server {
                 get(handlers::manager_channels::get_status),
             )
             .route(
+                "/manager/baseline",
+                post(handlers::manager_baseline::register_baseline),
+            )
+            .route(
                 "/manager/channels",
                 get(handlers::manager_channels::list_channels),
             )
@@ -3385,7 +3389,13 @@ impl Server {
             // settings endpoints (`telemetry_badge_routes`).
             .merge(telemetry_badge_routes())
             // Tray-icon metrics SSE feed (M8)
-            .route("/metrics/tokens", get(handlers::metrics::tokens_stream));
+            .route("/metrics/tokens", get(handlers::metrics::tokens_stream))
+            // Fleet Balance skeleton (Balance-Model.md, Interfaces): the
+            // snapshot and its `balance` events, served from the source in
+            // `AppState::fleet_balance` until FBAL-M1/M2 compute one. Paths
+            // are `ah_rest_api_contract::fleet_balance::FLEET_*_PATH`.
+            .route("/fleet/balance", get(handlers::fleet_balance::get_balance))
+            .route("/fleet/events", get(handlers::fleet_balance::fleet_events));
 
         // Blind vault-object relay (Credential-Automation M21): the open
         // server is the target of `ah credentials sync`. Opaque ciphertext
@@ -6056,13 +6066,19 @@ mod tests {
         };
         config.execution.project_materializer_dir = Some(materializer_dir.path().to_path_buf());
         let server = Server::new(config).await.expect("construct production dependencies");
-        // Dependency construction spawns three: the executor, the
-        // durable-delivery recovery and the wait-state backfill
+        // Dependency construction spawns seven: the executor, the
+        // durable-delivery recovery, the wait-state backfill
         // (`crate::wait_state::start_backfill`, which a single-user server
-        // over an in-memory database starts as well).
+        // over an in-memory database starts as well), the roster's journal
+        // writer and row checks (HHP-M3), and the session topics' eviction
+        // and warmth router (HHP-M4 F5, F7).
         assert_eq!(
             server.dependency_tasks.names(),
             expected_dependency_task_names(&[
+                task_names::DEPENDENCY_CONSTRUCTION,
+                task_names::DEPENDENCY_CONSTRUCTION,
+                task_names::DEPENDENCY_CONSTRUCTION,
+                task_names::DEPENDENCY_CONSTRUCTION,
                 task_names::DEPENDENCY_CONSTRUCTION,
                 task_names::DEPENDENCY_CONSTRUCTION,
                 task_names::DEPENDENCY_CONSTRUCTION,
