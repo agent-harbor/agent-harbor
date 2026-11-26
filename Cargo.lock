@@ -3640,6 +3640,7 @@ dependencies = [
 name = "ah-output-guard"
 version = "0.6.17"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
