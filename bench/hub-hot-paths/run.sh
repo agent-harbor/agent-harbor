@@ -9,7 +9,14 @@
 # Usage:
 #   bench/hub-hot-paths/run.sh [--ah PATH] [--loadgen PATH] [--work DIR]
 #                              [--port N] [--keep] [--hub-cpus LIST]
-#                              [--loadgen-cpus LIST] [-- <ah-hub-loadgen args>]
+#                              [--loadgen-cpus LIST] [--data-credential]
+#                              [-- <ah-hub-loadgen args>]
+#
+# --data-credential mints a UI credential from the started hub over its
+# control socket (`ah webui --gui-token`) and hands it to the load generator
+# in AH_LOADGEN_DATA_AUTHORIZATION, for the SDS5 data endpoints it calls
+# (GET /account-limits). Without it those requests are refused at the auth
+# check and never reach their handler. The token is never printed.
 #
 # --hub-cpus / --loadgen-cpus pin each process to a CPU list (taskset -c),
 # e.g. --hub-cpus 0-3 for a macbook-2012-class hub and --loadgen-cpus 8-15,
@@ -34,6 +41,7 @@ keep=0
 hub_cpus=""
 loadgen_cpus=""
 loadgen_args=()
+data_credential=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -64,6 +72,10 @@ while [[ $# -gt 0 ]]; do
   --loadgen-cpus)
     loadgen_cpus="$2"
     shift 2
+    ;;
+  --data-credential)
+    data_credential=1
+    shift
     ;;
   --)
     shift
@@ -146,4 +158,25 @@ hub_pid=$!
 echo "hub pid $hub_pid at $base_url, data in $work" >&2
 
 report="$work/report-$(date -u +%Y%m%dT%H%M%SZ).json"
-"${loadgen_pin[@]}" "$loadgen_bin" --base-url "$base_url" --hub-pid "$hub_pid" --report "$report" "${loadgen_args[@]}"
+data_authorization=""
+if [[ $data_credential -eq 1 ]]; then
+  # The control socket answers once the hub is up; give it a minute.
+  token=""
+  for _ in $(seq 1 60); do
+    token="$(env -i PATH="$PATH" HOME="$work/home" AH_HOME="$work/home" \
+      XDG_RUNTIME_DIR="$work/run" AH_SOCKET_DIR="$work/run" \
+      "$ah_bin" webui --gui-token 2>/dev/null |
+      python3 -c 'import json, sys; print(json.loads(sys.stdin.readline())["token"])' 2>/dev/null)" || true
+    [[ -n $token ]] && break
+    sleep 1
+  done
+  if [[ -z $token ]]; then
+    echo "--data-credential: the hub did not mint a UI credential (ah webui --gui-token)" >&2
+    exit 1
+  fi
+  data_authorization="AhUiToken $token"
+  unset token
+  echo "data credential: minted (AhUiToken)" >&2
+fi
+AH_LOADGEN_DATA_AUTHORIZATION="$data_authorization" \
+  "${loadgen_pin[@]}" "$loadgen_bin" --base-url "$base_url" --hub-pid "$hub_pid" --report "$report" "${loadgen_args[@]}"

@@ -361,6 +361,7 @@ mod tests {
                 panel: None,
                 command: (kind == "command").then(|| target.to_string()),
                 href: (kind == "link").then(|| target.to_string()),
+                url: None,
                 extra: Default::default(),
             }),
             extra: Default::default(),

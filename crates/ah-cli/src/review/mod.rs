@@ -59,6 +59,11 @@ use crate::implement::LoopMode;
 pub mod cleanup;
 pub mod conflict;
 mod dispatch;
+// The reviewers' launch envelope, for the launcher's tests that follow a
+// planned account from the envelope to a reviewer's bind
+// (`agent::account_resolution`, SEL-T-136).
+#[cfg(test)]
+pub(crate) use dispatch::{launch_envelope_with_accounts, reparse};
 pub mod invocation;
 pub mod merge;
 mod milestone;

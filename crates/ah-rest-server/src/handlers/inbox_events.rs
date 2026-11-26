@@ -37,8 +37,8 @@ use std::time::Duration;
 
 use ah_local_db::{TeamContext, TenantContext};
 use ah_rest_api_contract::{
-    FilterQuery, INBOX_CHANGED_SSE_EVENT, INBOX_RESYNC_SSE_EVENT, InboxChangeReason,
-    InboxChanged, InboxResync, InboxResyncReason,
+    FilterQuery, INBOX_CHANGED_SSE_EVENT, INBOX_RESYNC_SSE_EVENT, InboxChangeReason, InboxChanged,
+    InboxResync, InboxResyncReason,
 };
 use axum::{
     Extension,
@@ -152,7 +152,11 @@ pub(crate) fn diff(before: &Seen, after: &Seen, epoch: &str, seq: u64) -> Option
         .map(|(id, _)| id.clone())
         .collect::<Vec<_>>();
     let kept_order = |seen: &Seen, other: &Seen| {
-        seen.order.iter().filter(|id| other.claims.contains_key(*id)).cloned().collect::<Vec<_>>()
+        seen.order
+            .iter()
+            .filter(|id| other.claims.contains_key(*id))
+            .cloned()
+            .collect::<Vec<_>>()
     };
     let reordered = kept_order(before, after) != kept_order(after, before);
     let mut reasons = Vec::new();
@@ -186,7 +190,8 @@ struct InboxFeed {
     team: Option<String>,
     allow_unscoped: bool,
     changed: Arc<tokio::sync::Notify>,
-    lifecycle: Option<tokio::sync::broadcast::Receiver<Arc<crate::session_lifecycle::LifecycleRecord>>>,
+    lifecycle:
+        Option<tokio::sync::broadcast::Receiver<Arc<crate::session_lifecycle::LifecycleRecord>>>,
     seq: u64,
     /// What the connection last told its reader about (`None`: nothing yet,
     /// or the last read failed).
@@ -276,11 +281,12 @@ impl InboxFeed {
             })
             .collect::<BTreeMap<_, _>>();
         // Wake again when the order changes by itself or a claim lapses.
-        let deadlines = inbox
-            .next_change_at
-            .map(|at| at.timestamp_millis())
-            .into_iter()
-            .chain(claims.values().flatten().map(|(_, lapse)| i64::try_from(*lapse).unwrap_or(i64::MAX)));
+        let deadlines = inbox.next_change_at.map(|at| at.timestamp_millis()).into_iter().chain(
+            claims
+                .values()
+                .flatten()
+                .map(|(_, lapse)| i64::try_from(*lapse).unwrap_or(i64::MAX)),
+        );
         if let Some(next_ms) = deadlines.min() {
             let wait_ms = next_ms.saturating_sub(i64::try_from(now_ms).unwrap_or(i64::MAX)).max(0);
             let wait = Duration::from_millis(u64::try_from(wait_ms).unwrap_or(u64::MAX));
@@ -314,7 +320,9 @@ impl InboxFeed {
         let previous = previous?;
         let seq = self.seq + 1;
         let changed = diff(&previous, &seen, epoch(), seq)?;
-        Some(self.frame(INBOX_CHANGED_SSE_EVENT, |_, _| serde_json::to_string(&changed)))
+        Some(self.frame(INBOX_CHANGED_SSE_EVENT, |_, _| {
+            serde_json::to_string(&changed)
+        }))
     }
 
     fn frame(

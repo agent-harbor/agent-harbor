@@ -161,7 +161,14 @@ fn decode(bytes: &[u8]) -> anyhow::Result<JournalSnapshot> {
         active: persisted
             .active
             .into_iter()
-            .map(|active| (active.session_id, active.status, active.org_id, active.team.into()))
+            .map(|active| {
+                (
+                    active.session_id,
+                    active.status,
+                    active.org_id,
+                    active.team.into(),
+                )
+            })
             .collect(),
     })
 }
@@ -254,7 +261,9 @@ async fn publish_changes_since_persisted(
     let rows = match state.session_store.roster_rows(Some(&ids)).await {
         Ok(rows) => rows,
         Err(error) => {
-            tracing::warn!("reading the rows of the sessions active before the restart failed: {error:#}");
+            tracing::warn!(
+                "reading the rows of the sessions active before the restart failed: {error:#}"
+            );
             return 0;
         }
     };
@@ -302,7 +311,9 @@ pub async fn run(state: AppState) {
         let path = path.clone();
         match tokio::task::spawn_blocking(move || write(&path, &snapshot)).await {
             Ok(Ok(())) => written = Some(head),
-            Ok(Err(error)) => tracing::warn!("writing the session lifecycle journal failed: {error:#}"),
+            Ok(Err(error)) => {
+                tracing::warn!("writing the session lifecycle journal failed: {error:#}")
+            }
             Err(error) => tracing::warn!("writing the session lifecycle journal failed: {error}"),
         }
     }

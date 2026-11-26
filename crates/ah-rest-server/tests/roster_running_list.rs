@@ -128,18 +128,29 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Statements {
 /// Recognised by their tables, so that the request's own statements are what
 /// the assertions see.
 fn is_background_job(statement: &str) -> bool {
-    ["org_id_text, status from sessions", "from task_operations", "from workflow_runs",
-     "session_delivery_operations", "suggester_kind", "strftime("]
-        .iter()
-        .any(|marker| statement.contains(marker))
+    [
+        "org_id_text, status from sessions",
+        "from task_operations",
+        "from workflow_runs",
+        "session_delivery_operations",
+        "suggester_kind",
+        "strftime(",
+    ]
+    .iter()
+    .any(|marker| statement.contains(marker))
 }
 
 /// Whether `statement` reads or writes a table whose size grows with the
 /// history without naming the sessions it touches by id.
 fn scans_history(statement: &str) -> bool {
-    let touches = ["from sessions", "join sessions", "update sessions", "recording_summaries"]
-        .iter()
-        .any(|table| statement.contains(table));
+    let touches = [
+        "from sessions",
+        "join sessions",
+        "update sessions",
+        "recording_summaries",
+    ]
+    .iter()
+    .any(|table| statement.contains(table));
     let by_id = ["id = ?", "id in (", "id = $", "id = any("]
         .iter()
         .any(|key| statement.contains(key));
@@ -153,7 +164,10 @@ async fn log_statements(db: &Database, statements: &Statements) {
         let with_log = (*pool.connect_options())
             .clone()
             .log_statements(log::LevelFilter::Trace)
-            .log_slow_statements(log::LevelFilter::Trace, std::time::Duration::from_secs(3600));
+            .log_slow_statements(
+                log::LevelFilter::Trace,
+                std::time::Duration::from_secs(3600),
+            );
         pool.set_connect_options(with_log);
         let mut opened = Vec::new();
         for _ in 0..pool.size() {
@@ -163,7 +177,10 @@ async fn log_statements(db: &Database, statements: &Statements) {
             connection.close().await.expect("close");
         }
     }
-    sqlx::query("SELECT 1 AS statement_log_probe").execute(db.pool()).await.expect("probe");
+    sqlx::query("SELECT 1 AS statement_log_probe")
+        .execute(db.pool())
+        .await
+        .expect("probe");
     sqlx::query("SELECT 1 AS read_pool_log_probe")
         .execute(db.read_pool())
         .await
@@ -207,12 +224,19 @@ async fn list_running(
     // A statement of an earlier request may be logged just after it answered
     // (sqlx logs when its worker drops the statement): let the server go
     // quiet first.
-    until_quiet(statements, std::time::Duration::from_millis(500), std::time::Duration::from_secs(60))
-        .await;
+    until_quiet(
+        statements,
+        std::time::Duration::from_millis(500),
+        std::time::Duration::from_secs(60),
+    )
+    .await;
     let mark = statements.len();
     let started = Instant::now();
     let response = reqwest::Client::new()
-        .get(format!("{}/api/v1/sessions?status=running&perPage=50", harness.rest_url))
+        .get(format!(
+            "{}/api/v1/sessions?status=running&perPage=50",
+            harness.rest_url
+        ))
         .header("authorization", format!("ApiKey {key}"))
         .send()
         .await
@@ -238,7 +262,11 @@ async fn list_running(
 /// Wait until no statement has been logged for `quiet`, at most `limit`
 /// (then go on: a busy background job is excluded by
 /// [`is_background_job`]).
-async fn until_quiet(statements: &Statements, quiet: std::time::Duration, limit: std::time::Duration) {
+async fn until_quiet(
+    statements: &Statements,
+    quiet: std::time::Duration,
+    limit: std::time::Duration,
+) {
     let deadline = Instant::now() + limit;
     let mut count = statements.len();
     let mut since = Instant::now();
@@ -274,7 +302,11 @@ async fn running_list_is_constant_in_history() {
     let db = Arc::new(
         Database::open_sqlite_path(
             &dir.path().join("hub.sqlite"),
-            &PoolConfig { min_connections: 0, max_connections: 4, ..PoolConfig::default() },
+            &PoolConfig {
+                min_connections: 0,
+                max_connections: 4,
+                ..PoolConfig::default()
+            },
         )
         .await
         .expect("open the hub database"),
@@ -316,17 +348,27 @@ async fn running_list_is_constant_in_history() {
             .into_iter()
             .next()
             .expect("a session");
-        let mut session =
-            harness.session_store.get_session(&id).await.expect("read").expect("the session");
+        let mut session = harness
+            .session_store
+            .get_session(&id)
+            .await
+            .expect("read")
+            .expect("the session");
         session.session.status = SessionStatus::Running;
         harness.session_store.update_session(&id, &session).await.expect("run it");
         expected.insert(id);
     }
     let topics = harness.session_store.active_sessions().expect("the store keeps topics");
-    assert!(topics.roster.is_seeded(), "the harness seeds the roster before serving");
+    assert!(
+        topics.roster.is_seeded(),
+        "the harness seeds the roster before serving"
+    );
 
     let (listed, without_history, elapsed) = list_running(&harness, &key, &statements).await;
-    log.line(format!("H=0: {} statements in {elapsed:?}", without_history.len()));
+    log.line(format!(
+        "H=0: {} statements in {elapsed:?}",
+        without_history.len()
+    ));
     for statement in &without_history {
         log.line(format!("  {statement}"));
     }
@@ -337,16 +379,28 @@ async fn running_list_is_constant_in_history() {
     // as it never needs to).
     let inserting = Instant::now();
     insert_rows(&db, "history", HISTORY, "completed", true).await;
-    log.line(format!("inserted {HISTORY} ended sessions in {:?}", inserting.elapsed()));
+    log.line(format!(
+        "inserted {HISTORY} ended sessions in {:?}",
+        inserting.elapsed()
+    ));
 
     let (listed, with_history, elapsed) = list_running(&harness, &key, &statements).await;
-    log.line(format!("H={HISTORY}: {} statements in {elapsed:?}", with_history.len()));
+    log.line(format!(
+        "H={HISTORY}: {} statements in {elapsed:?}",
+        with_history.len()
+    ));
     for statement in &with_history {
         log.line(format!("  {statement}"));
     }
-    assert_eq!(listed, expected, "the running sessions, with {HISTORY} ended ones");
+    assert_eq!(
+        listed, expected,
+        "the running sessions, with {HISTORY} ended ones"
+    );
     let scans = with_history.iter().filter(|s| scans_history(s)).cloned().collect::<Vec<_>>();
-    assert!(scans.is_empty(), "no statement scans the history: {scans:#?}");
+    assert!(
+        scans.is_empty(),
+        "no statement scans the history: {scans:#?}"
+    );
     // The statements over the tables that grow with the history are the
     // same with 10,000 ended sessions as with none. The whole count is not
     // compared: background jobs (task operations, delivery sweeps) log their
@@ -387,14 +441,20 @@ async fn running_list_is_constant_in_history() {
     assert_eq!(changed, 1, "the row check sees the one changed row");
     let (listed, _, _) = list_running(&harness, &key, &statements).await;
     expected.remove(&interrupted);
-    assert_eq!(listed, expected, "the interrupted session left the running list");
+    assert_eq!(
+        listed, expected,
+        "the interrupted session left the running list"
+    );
 
     // The same history listed through the store path (a status the roster
     // does not answer) does scan, which is what the roster removes: a guard
     // that the statement log sees the scans this test forbids.
     let mark = statements.len();
     let response = reqwest::Client::new()
-        .get(format!("{}/api/v1/sessions?status=completed&perPage=50", harness.rest_url))
+        .get(format!(
+            "{}/api/v1/sessions?status=completed&perPage=50",
+            harness.rest_url
+        ))
         .header("authorization", format!("ApiKey {key}"))
         .send()
         .await
@@ -402,7 +462,10 @@ async fn running_list_is_constant_in_history() {
     assert_eq!(response.status().as_u16(), 200);
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     let store_path = statements.since(mark);
-    log.line(format!("store path (status=completed): {} statements", store_path.len()));
+    log.line(format!(
+        "store path (status=completed): {} statements",
+        store_path.len()
+    ));
     assert!(
         store_path.iter().any(|s| scans_history(s)),
         "the store path's history scan is visible to the statement log"
