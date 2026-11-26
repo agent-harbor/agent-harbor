@@ -224,22 +224,20 @@ pub async fn search_sessions(
     session_index::catch_up(&state, &org_id, CATCH_UP_BUDGET).await?;
 
     // Ask for more than `limit`: hits the caller may not address are dropped
-    // after ranking.
+    // after ranking. The ranking reads the index alone; only the hits
+    // returned are read for their snippets and metadata
+    // (Encrypted-Chat-History-Database.md, "Search ranks from the index").
+    let index_query = SessionIndexQuery {
+        query: query.clone(),
+        agent: params.agent.clone().filter(|a| !a.trim().is_empty()),
+        limit: limit.saturating_mul(4).max(limit + 16),
+    };
     let mut tx = state.db.begin_tenant_tx(&org_id).await?;
     let found = store
-        .search_session_index(
-            tx.as_mut(),
-            &org_id,
-            &SessionIndexQuery {
-                query: query.clone(),
-                agent: params.agent.clone().filter(|a| !a.trim().is_empty()),
-                limit: limit.saturating_mul(4).max(limit + 16),
-            },
-        )
+        .rank_session_index(tx.as_mut(), &org_id, &index_query)
         .await
         .map_err(crate::handlers::chat_history::map_chat_history_err)?;
     tx.commit().await.map_err(ah_local_db::Error::from)?;
-
     let coverage = SearchCoverage::of(&found);
     let addressable = addressable_sessions(&state, &team, &org_id, &found.hits).await?;
     let ranked: Vec<SessionIndexHit> = found
@@ -248,6 +246,12 @@ pub async fn search_sessions(
         .filter(|hit| addressable.contains(&hit.session_id))
         .take(limit)
         .collect();
+    let mut tx = state.db.begin_tenant_tx(&org_id).await?;
+    let ranked = store
+        .session_index_hit_details(tx.as_mut(), &org_id, &index_query, ranked)
+        .await
+        .map_err(crate::handlers::chat_history::map_chat_history_err)?;
+    tx.commit().await.map_err(ah_local_db::Error::from)?;
     let ranked_ids: Vec<String> = ranked.iter().map(|hit| hit.session_id.clone()).collect();
     let with_snapshots = ah_local_db::SessionStore::for_database(&state.db, &tenant)
         .ids_with_filesystem_snapshots(&ranked_ids)

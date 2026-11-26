@@ -440,6 +440,8 @@ fn write_managed_profile(
     metadata
         .write_to(profile_dir.join("metadata.json"))
         .with_context(|| format!("write {}/metadata.json", profile_dir.display()))?;
+    // A profile created after a site pack was enabled gets its rules.
+    crate::browser_site_pack::apply_enabled_pack_rules(profile_dir)?;
     Ok(())
 }
 

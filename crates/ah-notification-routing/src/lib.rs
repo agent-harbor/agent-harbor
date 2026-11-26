@@ -49,6 +49,7 @@ pub(crate) mod postgres_inbox;
 pub mod postgres_routes;
 pub mod publish_await;
 pub mod queue_forward;
+pub mod queue_signal;
 pub mod reaper;
 pub mod request_attention;
 pub mod resolver;

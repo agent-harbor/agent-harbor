@@ -224,9 +224,8 @@ pub(crate) fn with_stream_anchor(payload: String, anchor: u64) -> String {
     }
 }
 
-/// The stream anchor a stored payload keeps, if any. (Read by the history
-/// reader of HHP-M4's SSE resume, next; until then only by the tests.)
-#[cfg(test)]
+/// The stream anchor a stored payload keeps, if any (read by the history
+/// reader of a producer-numbered session, `handlers::topic_event_stream`).
 pub(crate) fn stream_anchor_of(payload: &str) -> Option<u64> {
     serde_json::from_str::<serde_json::Value>(payload)
         .ok()?
@@ -1071,21 +1070,75 @@ pub(crate) async fn creation_priority<S: SessionStore + ?Sized>(
     if let Some(priority) = request.priority {
         return Ok(priority);
     }
-    let Some(parent_id) = request.parent_session_id.as_deref() else {
-        return Ok(ah_domain_types::SessionPriority::default());
+    Ok(
+        creation_parent(store, request.parent_session_id.as_deref(), "priority")
+            .await?
+            .map(|parent| parent.session.priority)
+            .unwrap_or_default(),
+    )
+}
+
+/// The front-end a session created from `request` records as its origin
+/// (`specs/Session-Lifecycle.md` § Every Session on the Lifecycle Feed,
+/// FES-AREQ10).
+///
+/// The request's own value wins: each client names itself (`cli`, `webui`,
+/// `tui`, `manager`, ...). Without one, a session started by another session
+/// (`parentSessionId`) records its parent's origin, as it inherits its
+/// priority ([`creation_priority`]); any other reads `unknown`, never a
+/// guess.
+pub(crate) async fn creation_origin_front_end<S: SessionStore + ?Sized>(
+    store: &S,
+    request: &CreateTaskRequest,
+) -> anyhow::Result<ah_domain_types::OriginFrontEnd> {
+    origin_front_end_of(
+        store,
+        request.origin_front_end.as_ref(),
+        request.parent_session_id.as_deref(),
+    )
+    .await
+}
+
+/// [`creation_origin_front_end`] for any creation request: `requested`, the
+/// value the request names, else the origin of the session `parent_id`
+/// names, else `unknown`.
+pub(crate) async fn origin_front_end_of<S: SessionStore + ?Sized>(
+    store: &S,
+    requested: Option<&ah_domain_types::OriginFrontEnd>,
+    parent_id: Option<&str>,
+) -> anyhow::Result<ah_domain_types::OriginFrontEnd> {
+    if let Some(origin) = requested {
+        return Ok(origin.clone());
+    }
+    Ok(creation_parent(store, parent_id, "origin front-end")
+        .await?
+        .map(|parent| parent.session.origin_front_end)
+        .unwrap_or_default())
+}
+
+/// The parent session a creation request names (`parentSessionId`), for what
+/// a child inherits at creation (`what`, for the log). A parent that cannot be found
+/// is not an error here: the request's other uses of `parentSessionId`
+/// decide that, and a session must not fail to start over what it inherits.
+/// A store that cannot be read is an error.
+async fn creation_parent<S: SessionStore + ?Sized>(
+    store: &S,
+    parent_id: Option<&str>,
+    what: &str,
+) -> anyhow::Result<Option<InternalSession>> {
+    let Some(parent_id) = parent_id else {
+        return Ok(None);
     };
     let parent = store.get_session(parent_id).await.map_err(|error| {
-        anyhow::anyhow!("failed to read parent session {parent_id} for its priority: {error:#}")
+        anyhow::anyhow!("failed to read parent session {parent_id} for its {what}: {error:#}")
     })?;
-    Ok(
-        parent.map(|parent| parent.session.priority).unwrap_or_else(|| {
-            warn!(
-                parent_session_id = %parent_id,
-                "parent session not found while resolving a child's priority; using normal"
-            );
-            ah_domain_types::SessionPriority::default()
-        }),
-    )
+    if parent.is_none() {
+        warn!(
+            parent_session_id = %parent_id,
+            "parent session not found while resolving a child's {what}; using the default"
+        );
+    }
+    Ok(parent)
 }
 
 pub(crate) fn sort_sessions_newest_first(sessions: &mut [Session]) {
@@ -1649,6 +1702,17 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
         Ok(())
     }
 
+    /// The topic a follower of `session_id` reads (HHP-M4), entered if the
+    /// session has none yet, with its numbering fixed as the publish path
+    /// fixes it. `None` for a store that keeps no topics, or a session it does
+    /// not hold.
+    async fn follower_topic(
+        &self,
+        session_id: &str,
+    ) -> Option<Arc<crate::active_session::ActiveSession>> {
+        self.active_sessions()?.get(session_id)
+    }
+
     /// [`SessionStore::publish_session_event`] for an uploaded event its
     /// producer numbered: `seq` is the uploaded record's `event_idx` (the
     /// daemon recorder's 1-based, gapless `SessionEventSeq`, equal to the
@@ -1905,6 +1969,7 @@ impl SessionStore for InMemorySessionStore {
         let now = Utc::now();
         let now_ms = now.timestamp_millis() as u64;
         let priority = creation_priority(self, request).await?;
+        let origin_front_end = creation_origin_front_end(self, request).await?;
 
         for agent_config in &request.agents {
             // Create multiple sessions based on agent count
@@ -1995,6 +2060,7 @@ impl SessionStore for InMemorySessionStore {
                         logs: format!("/api/v1/sessions/{}/logs", session_id),
                     },
                     priority,
+                    origin_front_end: origin_front_end.clone(),
                     allowed_tools: request.allowed_tools.clone(),
                 };
 
@@ -3474,6 +3540,7 @@ impl DatabaseSessionStore {
             effective_allowed_accounts: None,
             history_exposed_repositories: Vec::new(),
             priority: session.session.priority,
+            origin_front_end: session.session.origin_front_end.clone(),
             governing_data_sources: Vec::new(),
         })
     }
@@ -3663,6 +3730,7 @@ impl DatabaseSessionStore {
                     logs: format!("/api/v1/sessions/{}/logs", session_id),
                 },
                 priority: record.priority,
+                origin_front_end: record.origin_front_end.clone(),
                 allowed_tools: persisted.allowed_tools.clone(),
             },
             logs: vec![],            // TODO: Implement log storage
@@ -4153,12 +4221,25 @@ impl DatabaseSessionStore {
         let topic = match self.active_sessions.get(session_id) {
             Some(topic) => topic,
             None => {
-                let session = self
-                    .sessions
-                    .read()
-                    .await
-                    .get(session_id)
-                    .map(|cached| cached.session.clone())?;
+                let cached =
+                    self.sessions.read().await.get(session_id).map(|cached| cached.session.clone());
+                // A session written without caching it (a direct registration,
+                // `PUT /sessions/:id/direct`) is read from its row once: its
+                // uploads must reach a topic before any follower reads it.
+                let session = match cached {
+                    Some(session) => session,
+                    None => match self.get_session(session_id).await {
+                        Ok(Some(internal)) => internal.session,
+                        Ok(None) => return None,
+                        Err(error) => {
+                            debug!(
+                                session_id,
+                                "no topic for a session whose row cannot be read: {error:#}"
+                            );
+                            return None;
+                        }
+                    },
+                };
                 // Unsequenced: the first publish sequences it.
                 self.active_sessions.get_or_enter(session_id, || {
                     (ActiveSessionMeta::new(session), SEQ_UNKNOWN)
@@ -4198,6 +4279,22 @@ impl DatabaseSessionStore {
             }
         })
         .await
+    }
+
+    /// An upload's delivery to the live broadcasters and its registered
+    /// parents (what `publish_session_event` and `publish_session_event_at`
+    /// both do after their topic step).
+    async fn broadcast_upload(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
+        // The upload is in the recording already (recording upload writes it
+        // before it publishes): a follower tailing the recording reads it now.
+        if let Some(topic) = self.active_sessions.get(session_id) {
+            topic.notify_recorded();
+        }
+        self.broadcast_session_event_only(session_id, event.clone()).await;
+        if !matches!(event, SessionEvent::SubAgent(_)) {
+            self.project_into_registered_parents(session_id, &event).await?;
+        }
+        Ok(())
     }
 
     async fn event_append_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -4267,6 +4364,9 @@ impl DatabaseSessionStore {
         let stored_size = self.persist_event_to_sqlite_anchored(session_id, &event, anchor).await?;
 
         self.write_event_to_ahr_and_index(session_id, &event, event_idx).await;
+        if let Some(topic) = &topic {
+            topic.notify_recorded();
+        }
 
         if let (Some(topic), None) = (&topic, anchor) {
             let size_hint = stored_size.unwrap_or_else(|| encoded_len(&event));
@@ -4893,6 +4993,7 @@ impl DatabaseSessionStore {
         let mut session_ids = Vec::new();
         let owning_team = team.cloned();
         let priority = creation_priority(self, request).await?;
+        let origin_front_end = creation_origin_front_end(self, request).await?;
 
         for agent_config in &request.agents {
             for instance in 0..agent_config.count {
@@ -4999,6 +5100,7 @@ impl DatabaseSessionStore {
                             logs: format!("/api/v1/sessions/{}/logs", session_id),
                         },
                         priority,
+                        origin_front_end: origin_front_end.clone(),
                         allowed_tools: request.allowed_tools.clone(),
                     },
                     logs: vec![],
@@ -5126,6 +5228,7 @@ impl DatabaseSessionStore {
                         effective_allowed_accounts: None,
                         history_exposed_repositories: Vec::new(),
                         priority,
+                        origin_front_end: origin_front_end.clone(),
                         governing_data_sources: Vec::new(),
                     };
                     let task_launch_params = TaskLaunchParamsRecord {
@@ -5929,10 +6032,27 @@ impl SessionStore for DatabaseSessionStore {
     }
 
     async fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {
+        // The last state of a session this store has not cached (a direct
+        // session, whose registrations write only its row; any session after
+        // a restart), read before it is deleted, so `session_removed`
+        // carries it, its origin included (FES-AREQ9, FES-AREQ10). Without
+        // it the journal announces only a session it published itself. A
+        // failed read only leaves the removal to the fallback.
+        let persisted_last = if self.sessions.read().await.contains_key(session_id) {
+            None
+        } else {
+            self.get_session(session_id).await.unwrap_or_else(|error| {
+                debug!(
+                    session_id = %session_id,
+                    "reading a deleted session's last state failed: {error:#}"
+                );
+                None
+            })
+        };
         let removed_session = {
             let mut sessions = self.sessions.write().await;
             self.deleted_sessions.write().await.insert(session_id.to_string());
-            sessions.remove(session_id)
+            sessions.remove(session_id).or(persisted_last)
         };
         self.session_task_ids.write().await.remove(session_id);
         let removed_team = self.session_team_ids.write().await.remove(session_id);
@@ -6578,13 +6698,17 @@ impl SessionStore for DatabaseSessionStore {
         session_id: &str,
         event: SessionEvent,
     ) -> anyhow::Result<()> {
-        self.broadcast_session_event_only(session_id, event.clone()).await;
-
-        if !matches!(event, SessionEvent::SubAgent(_)) {
-            self.project_into_registered_parents(session_id, &event).await?;
+        // HHP-M4: an upload without its number (a recorded session's, or a
+        // direct one's from an uploader that does not pass it) cannot take a
+        // place in the topic's order: its followers are served from history
+        // and the broadcasters from now on. Numbered uploads come through
+        // `publish_session_event_at`.
+        // Entered from the row if need be: its legacy-stream followers wait
+        // on it to read the recording at once ([`Self::broadcast_upload`]).
+        if let Some(topic) = self.session_topic(session_id, None).await {
+            topic.serve_from_history(crate::active_session::HistoryOnlyReason::SourceChanged);
         }
-
-        Ok(())
+        self.broadcast_upload(session_id, event).await
     }
 
     /// HHP-M4: an uploaded event goes to its session's producer-numbered
@@ -6593,6 +6717,15 @@ impl SessionStore for DatabaseSessionStore {
     /// sends it. A gap or a store-numbered topic turns the topic history-only
     /// ([`crate::active_session::HistoryOnlyReason`]); the event still
     /// reaches the broadcasters.
+    async fn follower_topic(
+        &self,
+        session_id: &str,
+    ) -> Option<Arc<crate::active_session::ActiveSession>> {
+        // Unsequenced when entered here: the follower reads the history, and
+        // the first publish sequences the topic.
+        self.session_topic(session_id, None).await
+    }
+
     async fn publish_session_event_at(
         &self,
         session_id: &str,
@@ -6602,7 +6735,7 @@ impl SessionStore for DatabaseSessionStore {
         if let Some(topic) = self.session_topic(session_id, None).await {
             topic.publish_producer(seq, event.clone(), encoded_len(&event));
         }
-        self.publish_session_event(session_id, event).await
+        self.broadcast_upload(session_id, event).await
     }
 
     async fn project_persisted_delivery_event(
@@ -7592,6 +7725,7 @@ mod tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            origin_front_end: None,
             allowed_tools: None,
         }
     }
@@ -7666,11 +7800,53 @@ mod tests {
         Ok(())
     }
 
-    /// HHP-M4: an upload that skips a number turns the direct session's topic
-    /// history-only; the event still reaches the live broadcaster.
+    /// HHP-M4 (the wake): every store write that reaches the recording, an
+    /// upload or the hub's own event, signals the session's topic at once,
+    /// so a follower on the legacy recording tail never waits for its poll.
+    /// The poll stays only for writers outside the store.
     #[tokio::test]
-    async fn a_gap_in_a_direct_sessions_uploads_turns_its_topic_history_only() -> anyhow::Result<()>
-    {
+    async fn every_recording_write_through_the_store_signals_the_topic_at_once()
+    -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = recording_store(tmp.path()).await?;
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+        // A session the store has not cached, with no topic yet: the upload
+        // enters one from the row.
+        store.active_sessions.remove(&session_id);
+        store.sessions.write().await.remove(&session_id);
+        let upload = SessionEvent::log(SessionLogLevel::Info, "uploaded".into(), None, 1);
+        store.publish_session_event(&session_id, upload).await?;
+        let topic = store.active_sessions().and_then(|t| t.get(&session_id)).expect("entered");
+        let mut recorded = topic.watch_recorded();
+        assert!(
+            recorded.borrow_and_update().wrapping_add(0) > 0,
+            "the upload signalled"
+        );
+
+        let quick = std::time::Duration::from_millis(20);
+        store
+            .publish_session_event(
+                &session_id,
+                SessionEvent::log(SessionLogLevel::Info, "again".into(), None, 2),
+            )
+            .await?;
+        tokio::time::timeout(quick, recorded.changed()).await??;
+        store
+            .push_event(
+                &session_id,
+                SessionEvent::log(SessionLogLevel::Info, "from the hub".into(), None, 3),
+            )
+            .await?;
+        tokio::time::timeout(quick, recorded.changed()).await??;
+        Ok(())
+    }
+
+    /// HHP-M4 2b.1: an uploader that numbers every frame (PTY data too) has
+    /// gaps in its agent events' numbers; they are published to the topic,
+    /// which stays producer-numbered, and still reach the broadcaster.
+    #[tokio::test]
+    async fn uploads_numbered_with_gaps_stay_on_a_direct_sessions_topic() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
         let store = recording_store(tmp.path()).await?;
         let session_id =
@@ -7685,15 +7861,95 @@ mod tests {
         store.publish_session_event_at(&session_id, 1, upload(1)).await?;
         store.publish_session_event_at(&session_id, 3, upload(3)).await?;
         let topic = store.active_sessions().and_then(|t| t.get(&session_id)).expect("topic");
-        assert_eq!(
-            topic.history_only(),
-            Some(crate::active_session::HistoryOnlyReason::Gap)
-        );
+        assert_eq!(topic.history_only(), None);
+        let ids: Vec<String> =
+            topic.subscribe(None).backlog.iter().map(|e| e.id().to_string()).collect();
+        assert_eq!(ids, ["1", "3"]);
         for n in [1, 3] {
             let received =
                 tokio::time::timeout(std::time::Duration::from_secs(5), live.recv()).await??;
             assert_eq!(received, upload(n));
         }
+        Ok(())
+    }
+
+    /// HHP-M4 2b.1 (the harness floor): one uploaded event reaches a follower
+    /// of a direct session's topic within 20 ms, and no topic turns
+    /// history-only on the way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_upload_reaches_a_topic_follower_within_20_ms() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = recording_store(tmp.path()).await?;
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+        as_direct_session(&store, &session_id).await;
+        let history_only = || {
+            ["gap", "source_changed", "producer_restarted"]
+                .iter()
+                .map(|reason| {
+                    ah_hub_metrics::hub()
+                        .topic_history_only_total
+                        .get(&[reason])
+                        .map_or(0, |counter| counter.get())
+                })
+                .sum::<u64>()
+        };
+        let before = history_only();
+        // Numbered as the harness numbers them: every frame takes a number.
+        store
+            .publish_session_event_at(
+                &session_id,
+                4,
+                SessionEvent::log(SessionLogLevel::Info, "first".into(), None, 1),
+            )
+            .await?;
+        let topic = store.follower_topic(&session_id).await.expect("the follower's topic");
+        let mut follower = topic.subscribe(topic.last_id());
+        let started = std::time::Instant::now();
+        store
+            .publish_session_event_at(
+                &session_id,
+                9,
+                SessionEvent::log(SessionLogLevel::Info, "hpb:1".into(), None, 2),
+            )
+            .await?;
+        let delivered =
+            tokio::time::timeout(std::time::Duration::from_secs(5), follower.recv()).await?;
+        let elapsed = started.elapsed();
+        match delivered {
+            Some(crate::active_session::Delivery::Event(event)) => {
+                assert_eq!(event.id().to_string(), "9");
+            }
+            other => panic!("expected the upload, got {other:?}"),
+        }
+        assert!(
+            elapsed < std::time::Duration::from_millis(20),
+            "took {elapsed:?}"
+        );
+        assert_eq!(history_only(), before, "no topic turned history-only");
+        Ok(())
+    }
+
+    /// HHP-M4: a session the store has not cached (a direct registration
+    /// writes only its row) still enters its topic on its first upload, from
+    /// its row, so uploads reach followers before anyone reads the session.
+    #[tokio::test]
+    async fn an_upload_for_an_uncached_session_enters_its_topic_from_the_row() -> anyhow::Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let store = recording_store(tmp.path()).await?;
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+        let topics = store.active_sessions().expect("the database store has topics");
+        topics.remove(&session_id);
+        store.sessions.write().await.remove(&session_id);
+
+        let upload = SessionEvent::log(SessionLogLevel::Info, "uploaded".into(), None, 1);
+        store.publish_session_event_at(&session_id, 1, upload).await?;
+        assert!(
+            topics.get(&session_id).is_some(),
+            "the upload entered the session's topic"
+        );
         Ok(())
     }
 
@@ -9235,6 +9491,7 @@ mod tests {
                     logs: format!("/api/v1/sessions/{session_id}/logs"),
                 },
                 priority: Default::default(),
+                origin_front_end: Default::default(),
                 allowed_tools: None,
             },
             logs: Vec::new(),

@@ -43,6 +43,7 @@ pub mod manager_feed;
 pub mod manager_feed_poc;
 #[cfg(feature = "manager-feed-poc")]
 pub mod manager_prefix_norm_poc;
+pub mod manager_seed;
 pub mod metrics;
 pub mod mitm;
 /// Agent Notification Channel M9: the first-response `ah agent monitor`
@@ -75,6 +76,7 @@ pub mod scenario;
 /// starts (the remote relay's credential, the device CA key).
 pub mod secret_fifo;
 pub mod secret_shielding;
+pub mod session_ledger_wire;
 pub mod shielding_launch;
 /// Halt Discovery HD-AREQ2: a session that stops making LLM requests is
 /// noticed, and the silence is classified by how its last exchange ended.

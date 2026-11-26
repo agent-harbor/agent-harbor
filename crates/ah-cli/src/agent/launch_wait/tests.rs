@@ -1171,6 +1171,7 @@ async fn register_launch_row(
             agent: None,
             workers: &[],
             priority: ah_domain_types::SessionPriority::High,
+            origin_front_end: ah_domain_types::OriginFrontEnd::Cli,
             description: None,
             name: None,
             manager: None,

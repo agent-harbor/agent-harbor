@@ -244,6 +244,10 @@ fn main() -> Result<()> {
     // Before anything is started and while this is the only thread: nothing this
     // process starts may inherit what the server handed it.
     ah_proc_contain::launch_secrets::take_at_process_start();
+    // The front-end this launch was started from (FES-AREQ10), taken out of
+    // the environment unless it is `manager`, so a session an agent starts
+    // does not inherit `ah-lite`. Still the only thread.
+    ah_cli::origin_front_end::take_at_process_start();
     // Name the `oq` this package ships beside `ah` in `AH_OQ_BIN` for every
     // process `ah` starts (the TypeScript plan readers run it), unless the
     // operator set the variable. Still the only thread, as `set_var` requires.
@@ -362,7 +366,11 @@ fn main() -> Result<()> {
         if let Some(failed) = error.downcast_ref::<ah_cli::cloud::commands::CloudCommandFailed>() {
             use std::io::Write as _;
             if failed.json {
-                let _ = writeln!(std::io::stdout(), "{}", failed.to_json());
+                // A command that already printed its answer (`land`'s report)
+                // prints no second JSON document.
+                if !failed.answered {
+                    let _ = writeln!(std::io::stdout(), "{}", failed.to_json());
+                }
                 let _ = std::io::stdout().flush();
             } else {
                 let _ = writeln!(std::io::stderr(), "Error: {failed}");
@@ -1232,6 +1240,8 @@ async fn run() -> Result<()> {
             if cli.non_interactive {
                 args.non_interactive = true;
             }
+            // And the global `--repo`, the repository `--attach-bundle` packs from.
+            args.repo = cli.repo.clone();
             args.run(&config_result.config).await
         }
         Some(Commands::Threads(args)) => args.run(&config_result).await,

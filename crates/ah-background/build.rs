@@ -4,7 +4,18 @@
 fn main() {
     emit_cargo_directive("cargo:rerun-if-changed=build.rs");
     emit_cargo_directive("cargo:rerun-if-changed=ui/launcher.slint");
-    slint_build::compile("ui/launcher.slint").expect("failed to compile Tier-1 launcher UI");
+    emit_cargo_directive("cargo:rerun-if-changed=ui/common.slint");
+    emit_cargo_directive("cargo:rerun-if-changed=ui/fleet_popup.slint");
+    // Debug builds carry Slint's element debug info, which the testing
+    // backend's element search (`i_slint_backend_testing::ElementQuery`)
+    // needs to read the accessibility tree in tests (STL-M12's Fleet popup
+    // tests); release builds stay without it.
+    let debug_info = std::env::var("PROFILE").as_deref() == Ok("debug");
+    slint_build::compile_with_config(
+        "ui/launcher.slint",
+        slint_build::CompilerConfiguration::new().with_debug_info(debug_info),
+    )
+    .expect("failed to compile Tier-1 launcher UI");
 
     // Windows gives a process's main thread only a 1 MiB stack by default,
     // whereas Unix targets default to 8 MiB. The Slint renderer — exercised

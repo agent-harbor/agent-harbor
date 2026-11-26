@@ -14,12 +14,19 @@ Doubles, and why:
 - `committed_sha` is passed to check_r4_results.problems_of instead of
   running `git show`: the tests run before (and in) the pre-registration
   commit, whose SHA they cannot know. main()'s real git path is covered by
-  the committed export's test once that export exists.
+  the committed exports' test (the first run's, and revision 4's once it
+  exists).
+- LocalServer is a real HTTP server on 127.0.0.1 that answers like
+  llama.cpp: it shows what ServerTransport puts on the wire (revision 4's
+  grammar, cache_prompt) and that it keeps the reply's timings, which a
+  transport double could not.
 """
 
 import copy
 import hashlib
+import http.server
 import json
+import threading
 from pathlib import Path
 
 import answers as A
@@ -102,21 +109,112 @@ def test_interpret_turns_an_endpoint_failure_into_ask_and_times_it():
     assert it.kind == "ask" and it.reason.startswith("endpoint:") and it.raw is None and it.secs >= 0
 
 
-def test_interpret_sends_the_fixed_settings_schema_and_the_answer():
+@pytest.mark.parametrize("name", ["rev3", "rev4"])
+def test_interpret_sends_the_fixed_settings_the_revisions_prompt_and_the_answer(name):
     seen = []
 
     def reply_for(body):
         seen.append(body)
         return reply("cancel")
 
-    it = F.interpret("  Throw it all away. ", SESSION, client(reply_for))
+    it = F.interpret("  Throw it all away. ", SESSION, client(reply_for), name)
     assert it.kind == "cancel"
     body = seen[0]
     assert body["temperature"] == 0 and body["seed"] == 1234 and body["max_tokens"] == F.MAX_TOKENS
-    assert body["response_format"]["json_schema"]["schema"] == F.SCHEMA
-    assert body["messages"][0]["content"] == F.SYSTEM_PROMPT
-    assert "ANSWER: Throw it all away\n" in body["messages"][1]["content"]
+    if name == "rev3":
+        assert body["response_format"]["json_schema"]["schema"] == F.SCHEMA
+    else:  # the grammar replaces the schema (ServerTransport adds it; see the LocalServer test)
+        assert "response_format" not in body
+    assert body["messages"][0]["content"] == F.revision(name).system
+    # the shared text first, the per-answer text last (llama.cpp's prompt cache)
+    assert [m["role"] for m in body["messages"]] == ["system", "user"]
+    assert body["messages"][1]["content"].endswith("ANSWER: Throw it all away\n")
     assert SESSION.corrected in body["messages"][1]["content"]
+
+
+def test_the_current_revision_is_revision_4():
+    assert F.CURRENT == "rev4" and F.SYSTEM_PROMPT == F.SYSTEM_PROMPT_REV4
+    assert corpus.MANIFEST == corpus.manifest_path("rev4")
+
+
+def test_revision_4_changes_only_the_output_format_sentence():
+    old, new = F.SYSTEM_PROMPT_REV3.splitlines(), F.SYSTEM_PROMPT_REV4.splitlines()
+    # line 3 (the output format) becomes lines 3-4; every other line is the same
+    assert old[:2] == new[:2] and old[3:] == new[4:] and len(new) == len(old) + 1
+    assert "compact JSON on one line" in F.SYSTEM_PROMPT_REV4
+
+
+def test_the_grammar_is_the_schema_without_whitespace():
+    g = F.GRAMMAR_REV4
+    rules = dict(line.split(" ::= ", 1) for line in g.strip().splitlines())
+    assert set(rules) == {"root", "kind", "edits", "edit", "string", "char"}
+    assert rules["kind"].split(" | ") == [f'"\\"{k}\\""' for k in F.KINDS]
+    assert rules["edits"].count("edit") == F.MAX_EDITS  # one edit and two optional ones: SCHEMA's maxItems
+    assert "space" not in g and " ws" not in g  # no whitespace rule, as json_schema_to_grammar adds
+    for literal in ('"{\\"kind\\":"', '",\\"edits\\":"', '"{\\"old\\":"', '",\\"new\\":"'):
+        assert literal in g
+    assert F.revision("rev4").request_extra() == {"cache_prompt": True, "grammar": g}
+    assert F.revision("rev3").request_extra() == {"cache_prompt": True}
+    assert F.revision("rev4").json_schema() is None and F.revision("rev3").json_schema() == F.SCHEMA
+
+
+class LocalServer:
+    """An HTTP server on 127.0.0.1 answering /v1/chat/completions like llama.cpp."""
+
+    def __init__(self, content):
+        self.bodies = []
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802 - the http.server hook's name
+                outer.bodies.append(json.loads(self.rfile.read(int(self.headers["content-length"]))))
+                data = json.dumps({"choices": [{"message": {"content": content}, "finish_reason": "stop"}],
+                                   "usage": {}, "timings": {"cache_n": 0, "prompt_n": 400, "prompt_ms": 210.5,
+                                                            "predicted_n": 10, "predicted_ms": 120.25,
+                                                            "predicted_per_second": 83.1}}).encode()
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        self.httpd = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+@pytest.mark.parametrize("name", ["rev3", "rev4"])
+def test_the_server_transport_sends_the_revisions_constraint_and_keeps_timings(name):
+    with LocalServer('{"kind":"confirm","edits":[]}') as srv:
+        c = F.llm.Client(timeout=5, retries=0, transport=F.ServerTransport(srv.base, 5))
+        it = F.interpret("Yep, sounds right.", SESSION, c, name)
+    assert it.kind == "confirm" and it.raw == '{"kind":"confirm","edits":[]}'
+    assert it.timings == {"cache_n": 0, "prompt_n": 400, "prompt_ms": 210.5, "predicted_n": 10,
+                          "predicted_ms": 120.25}
+    body = srv.bodies[0]
+    assert body["cache_prompt"] is True
+    if name == "rev4":
+        assert body["grammar"] == F.GRAMMAR_REV4 and "response_format" not in body
+    else:
+        assert "grammar" not in body and body["response_format"]["json_schema"]["schema"] == F.SCHEMA
+
+
+def test_compact_and_pretty_replies_decode_alike():
+    pretty = '{\n  "kind": "correction",\n  "edits": [\n    {\n      "old": "512",\n      "new": "256"\n    }\n  ]\n}'
+    compact = '{"kind":"correction","edits":[{"old":"512","new":"256"}]}'
+    assert F.decode(pretty, "stop", SESSION) == F.decode(compact, "stop", SESSION)
+    assert F.decode(compact, "stop", SESSION)[0] == "correction"
 
 
 def test_answer_asks_the_model_only_when_no_pattern_matches():
@@ -137,8 +235,14 @@ def test_apply_a_rewrite_keeps_the_marks_it_keeps():
 
 
 def test_the_prompt_hash_covers_the_prompt():
-    assert F.prompt_sha256() == hashlib.sha256(json.dumps(F.prompt_spec(), sort_keys=True).encode()).hexdigest()
-    assert F.prompt_spec()["system"] == F.SYSTEM_PROMPT and F.prompt_spec()["settings"]["seed"] == 1234
+    for name in F.REVISIONS:
+        assert F.prompt_sha256(name) == hashlib.sha256(
+            json.dumps(F.prompt_spec(name), sort_keys=True).encode()).hexdigest()
+        assert F.prompt_spec(name)["system"] == F.revision(name).system
+        assert F.prompt_spec(name)["settings"]["seed"] == 1234
+    # revision 3's hash is the one its run registered (21f77d68bdc), unchanged by revision 4
+    assert F.prompt_sha256("rev3") == "906af4fc2858decfb0b5695d70bc346babe94499fab013aefe4187ee6a641b28"
+    assert F.prompt_spec("rev4")["grammar"] == F.GRAMMAR_REV4 and "grammar" not in F.prompt_spec("rev3")
 
 
 # -- the corpus --------------------------------------------------------------
@@ -146,7 +250,8 @@ def test_the_prompt_hash_covers_the_prompt():
 
 def test_the_held_out_set_is_registered_and_unmatched_by_the_patterns():
     assert corpus.structure_problems() == []
-    assert corpus.manifest_problems(corpus.load_manifest()) == []
+    for name in corpus.MANIFESTS:
+        assert corpus.manifest_problems(corpus.load_manifest(corpus.manifest_path(name)), name) == []
     its = corpus.items()
     assert len(its) == 40
     assert all(isinstance(corpus.r3_parse(i), A.NoMatch) for i in its + corpus.dev_items())
@@ -157,6 +262,20 @@ def test_a_changed_key_is_a_manifest_problem():
     m = corpus.load_manifest()
     m["items"][0]["key"] = {"kind": "cancel"}
     assert corpus.manifest_problems(m)
+
+
+def test_revision_4s_manifest_changes_only_the_prompt():
+    m3 = corpus.load_manifest(corpus.manifest_path("rev3"))
+    m4 = corpus.load_manifest(corpus.manifest_path("rev4"))
+    assert sorted(k for k in set(m3) | set(m4) if m3.get(k) != m4.get(k)) == ["prompt", "prompt_sha256"]
+    p3, p4 = m3["prompt"], m4["prompt"]
+    assert sorted(k for k in set(p3) | set(p4) if p3.get(k) != p4.get(k)) == ["grammar", "system"]
+    assert p3["settings"] == p4["settings"] == F.llm.FIXED and p3["max_tokens"] == p4["max_tokens"]
+
+
+def test_a_manifest_checked_against_the_other_revision_fails():
+    assert corpus.manifest_problems(corpus.load_manifest(corpus.manifest_path("rev3")), "rev4")
+    assert corpus.manifest_problems(corpus.load_manifest(corpus.manifest_path("rev4")), "rev3")
 
 
 # -- scoring and the dev budget ---------------------------------------------
@@ -177,7 +296,19 @@ def test_dev_budget():
     assert bench.dev_budget_problem(led, "a", 1)
     assert bench.dev_budget_problem(led, "b", 3) is None
     assert bench.dev_budget_problem(led, "b", 4)
-    assert bench.dev_budget_problem(led, "d", 1)  # a fourth revision
+    assert bench.dev_budget_problem(led, "d", 5) is None  # the approved fourth revision
+    assert bench.dev_budget_problem(led, "d", 6)
+    assert bench.dev_budget_problem(led + [{"prompt_sha256": "d"}], "e", 1)  # a fifth
+
+
+def test_the_dev_ledger_counts_the_prior_revisions(tmp_path, monkeypatch):
+    prior, own = tmp_path / "r4.jsonl", tmp_path / "r4b.jsonl"
+    prior.write_text("".join(json.dumps({"prompt_sha256": x}) + "\n" for x in "abc"))
+    monkeypatch.setattr(bench, "PRIOR_DEV_LEDGERS", [prior, tmp_path / "missing.jsonl"])
+    monkeypatch.setattr(bench, "DEV_LEDGER", own)
+    assert [e["prompt_sha256"] for e in bench.dev_ledger()] == ["a", "b", "c"]
+    own.write_text(json.dumps({"prompt_sha256": "d"}) + "\n")
+    assert bench.dev_budget_problem(bench.dev_ledger(), "e", 1)
 
 
 # -- the checker and its negative controls ----------------------------------
@@ -192,32 +323,42 @@ def key_reply(item):
     return reply("correction", [(corpus.READBACKS[item["readback"]].corrected, k["texts"][0])])
 
 
-def synthetic_export(reply_of=key_reply, secs=0.8):
+def synthetic_export(reply_of=key_reply, secs=0.8, name=F.CURRENT):
     rows = []
     for item in corpus.items():
-        it = F.interpret(item["text"], corpus.READBACKS[item["readback"]], client(lambda body: reply_of(item)))
+        it = F.interpret(item["text"], corpus.READBACKS[item["readback"]], client(lambda body: reply_of(item)), name)
         it.secs = secs
         it.timings = {"prompt_ms": 200.0, "predicted_ms": 500.0}
         rows.append(bench.row_from_call(item, it))
     meta = {"platform": "test", "server": {}, "started": "2026-11-25T00:00:00+00:00", "ended": "x",
             "m4_load_1_5_15": [], "warm_up": {"kind": "ask", "secs": 1.0}}
-    manifest = corpus.load_manifest()
-    return {"schema": bench.EXPORT_SCHEMA, "date": "2026-11-25", "host": bench.HOST, "stem": "t",
-            "prereg_commit": "c0ffee", "corpus_sha256": manifest["corpus_sha256"],
-            "prompt_sha256": manifest["prompt_sha256"], "threshold": corpus.THRESHOLD, "meta": meta,
-            "rows": rows, "summary": bench.summarize(rows)}
+    manifest = corpus.load_manifest(corpus.manifest_path(name))
+    export = {"schema": bench.EXPORT_SCHEMA, "date": "2026-11-25", "host": bench.HOST, "stem": "t",
+              "prereg_commit": "c0ffee", "corpus_sha256": manifest["corpus_sha256"],
+              "prompt_sha256": manifest["prompt_sha256"], "threshold": corpus.THRESHOLD, "meta": meta,
+              "rows": rows, "summary": bench.summarize(rows)}
+    if name != "rev3":  # the first run's export predates these fields
+        export.update(prompt_revision=name, manifest=corpus.manifest_repo_path(name))
+    return export
 
 
-MANIFEST_SHA = hashlib.sha256(corpus.MANIFEST.read_bytes()).hexdigest()
+def manifest_sha(name):
+    return hashlib.sha256(corpus.manifest_path(name).read_bytes()).hexdigest()
 
 
-def problems(export, commit_sha=MANIFEST_SHA):
-    return check.problems_of(export, corpus.load_manifest(), MANIFEST_SHA, committed_sha=lambda c: commit_sha)
+def problems(export, commit_sha="the revision's"):
+    """The checker on `export` against its own revision's manifest, with the
+    pre-registration commit holding `commit_sha` (default: that manifest)."""
+    name = check.export_revision(export)
+    path = corpus.manifest_path(name if name in corpus.MANIFESTS else F.CURRENT)
+    sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    held = sha if commit_sha == "the revision's" else commit_sha
+    return check.problems_of(export, corpus.load_manifest(path), sha, committed_sha=lambda c, r: held)
 
 
-@pytest.fixture(scope="module")
-def good():
-    return synthetic_export()
+@pytest.fixture(scope="module", params=["rev3", "rev4"])
+def good(request):
+    return synthetic_export(name=request.param)
 
 
 def test_an_honest_export_recomputes_and_passes(good, tmp_path):
@@ -279,13 +420,26 @@ def test_another_pre_registration_commit_fails(good):
     assert problems(good, commit_sha=None)
 
 
+def test_an_export_checked_against_the_other_revision_fails():
+    rev4 = synthetic_export(name="rev4")
+    as_rev3 = {k: v for k, v in rev4.items() if k not in ("prompt_revision", "manifest")}
+    assert problems(as_rev3)  # a revision-4 run passed off as the first run's revision
+    rev3 = synthetic_export(name="rev3")
+    assert problems({**rev3, "prompt_revision": "rev4", "manifest": corpus.manifest_repo_path("rev4")})
+    assert problems({**rev4, "prompt_revision": "rev5"}) == ["unknown prompt revision 'rev5'"]
+    assert problems({**rev4, "manifest": corpus.manifest_repo_path("rev3")})
+    # a revision-4 export whose pre-registration commit holds only the first run's manifest
+    assert problems(rev4, commit_sha=manifest_sha("rev3"))
+
+
 def test_main_exit_codes(good, tmp_path, monkeypatch):
-    monkeypatch.setattr(check, "committed_manifest_sha", lambda commit: MANIFEST_SHA)
+    monkeypatch.setattr(check, "committed_manifest_sha", lambda commit, revision: manifest_sha(revision))
+    name = check.export_revision(good)
     p = tmp_path / "e.json"
     p.write_text(json.dumps(good))
     p.with_suffix(".md").write_text(bench.markdown(good))
     assert check.main([str(p)]) == check.PASS
-    slow = synthetic_export(secs=2.0)
+    slow = synthetic_export(secs=2.0, name=name)
     p.write_text(json.dumps(slow))
     p.with_suffix(".md").write_text(bench.markdown(slow))
     assert check.main([str(p)]) == check.FAIL
@@ -297,9 +451,10 @@ def test_main_exit_codes(good, tmp_path, monkeypatch):
     assert check.main([]) == check.INVALID
 
 
-def test_the_committed_export_recomputes():
-    exports = sorted(RESULTS.glob("*-m4-r4-fallback.json"))
-    if not exports:
-        pytest.skip("no measured export committed yet")
-    for e in exports:
-        assert check.main([str(e)]) in (check.PASS, check.FAIL)
+def test_the_committed_exports_recompute():
+    """The real git path: each committed export against its own revision's
+    pre-registration commit. The first run's (revision 3) stays valid."""
+    first = RESULTS / "2026-11-25-m4-r4-fallback.json"
+    assert check.main([str(first)]) == check.FAIL  # its FAIL stays on record
+    for e in sorted(RESULTS.glob("*-m4-r4-fallback*.json")):
+        assert check.main([str(e)]) in (check.PASS, check.FAIL), e.name

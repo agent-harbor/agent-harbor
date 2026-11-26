@@ -84,7 +84,14 @@ impl LaunchAccountAffinity {
         // (`crate::run_sessions::LAUNCH_DATABASE_LOCK_WAIT`).
         match Database::open_sqlite_path_with_migration_lock_wait(
             path,
-            &ah_local_db::PoolConfig::default(),
+            // RA-M1b S2: the launch reads the registry while it chooses an
+            // account and then runs for hours; it keeps no connection while
+            // idle, so an idle session holds no descriptor on the file.
+            &ah_local_db::PoolConfig {
+                min_connections: 0,
+                idle_timeout: Some(5),
+                ..ah_local_db::PoolConfig::default()
+            },
             ah_local_db::MigrationLockWait::AtMost(crate::run_sessions::launch_database_lock_wait()),
         )
         .await

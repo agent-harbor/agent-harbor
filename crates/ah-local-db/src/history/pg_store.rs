@@ -245,6 +245,21 @@ struct OwnedRecord {
 }
 
 /// `$start, $start + 1, …` for `count` binds.
+/// `text` as a PostgreSQL `text` value can hold it: PostgreSQL refuses the
+/// NUL character in text (it is the one code point its `text` type cannot
+/// store, <https://www.postgresql.org/docs/current/datatype-character.html>),
+/// and a coding session's transcript can carry one (FSA13's re-run,
+/// 2026-11-26). Each NUL becomes a space. Only the searchable columns are
+/// written this way; the conversation and the record are kept exactly in
+/// their `bytea` columns.
+pub(super) fn pg_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains('\0') {
+        std::borrow::Cow::Owned(text.replace('\0', " "))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
 pub(super) fn placeholders(start: usize, count: usize) -> String {
     (start..start + count).map(|n| format!("${n}")).collect::<Vec<_>>().join(", ")
 }
@@ -459,14 +474,14 @@ pub(super) async fn write_row(
         .bind(&conversation.platform)
         .bind(&conversation.platform_conversation_id)
         .bind(unit_to_str(conversation.unit))
-        .bind(&conversation.title)
+        .bind(pg_text(&conversation.title).as_ref())
         .bind(&participants)
         .bind(&conversation.first_activity)
         .bind(&conversation.last_activity)
         .bind(&activity)
         .bind(i64::from(conversation.message_count))
-        .bind(&conversation.url)
-        .bind(&body)
+        .bind(conversation.url.as_deref().map(|url| pg_text(url).into_owned()))
+        .bind(pg_text(&body).as_ref())
         .bind(&payload)
         .bind(record)
         .bind(index.map(|(hash, _)| hash.to_vec()))
@@ -1483,6 +1498,20 @@ impl ChatSessionStore for PgContentStore {
         _req: &UpsertChatSessionRequest,
     ) -> ChatHistoryResult<String> {
         Err(not_served("bundle import"))
+    }
+}
+
+#[cfg(test)]
+mod pg_text_tests {
+    use super::pg_text;
+
+    #[test]
+    fn nul_characters_become_spaces_and_nothing_else_changes() {
+        assert_eq!(pg_text("a\0b\0"), "a b ");
+        assert!(matches!(
+            pg_text("plain"),
+            std::borrow::Cow::Borrowed("plain")
+        ));
     }
 }
 
