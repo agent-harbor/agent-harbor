@@ -457,8 +457,11 @@ async fn spawn_m2_server_with_recordings_dir_inline(
         grantee_resolver: std::sync::Arc::new(
             ah_rest_server::grantee_resolver::StubGranteeResolver::owner(),
         ),
+        // The server's registry: the step and the connector capabilities.
         capability_registry: std::sync::Arc::new(
-            ah_rest_api_contract::CapabilityRegistry::default(),
+            ah_rest_server::handlers::connector_catalog::load_capability_registry()
+                .await
+                .expect("the capability registry"),
         ),
         daemon_channels: Default::default(),
         session_presence: Default::default(),

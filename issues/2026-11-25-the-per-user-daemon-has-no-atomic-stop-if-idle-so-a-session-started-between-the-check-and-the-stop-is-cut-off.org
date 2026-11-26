@@ -1,0 +1,93 @@
+#+TITLE: The per-user daemon has no atomic "stop if idle", so a session started between the idle check and the stop is cut off
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: spec and code reading on origin/agents 75afe21d86c; nothing was built or run
+  :area: the per-user daemon's stop path (=ah server= / =ah daemon=), and every caller that stops an idle daemon to replace its files: the Windows updater (=BPP-M2u=, [[file:../specs/Packaging.md][Packaging.md]] § "Windows Updates") and the fleet Mac deploy (PKG-AREQ8 item 13)
+  :owner: the Daemon Hot Upgrades plan, [[file:../milestones/Daemon-Hot-Upgrades.milestones.org][Daemon-Hot-Upgrades.milestones.org]], which owns [[file:../specs/Daemon-Hot-Upgrades.md][Daemon-Hot-Upgrades.md]]; its daemon-restart work continues in [[file:../milestones/Live-Upgrades.milestones.org][Live-Upgrades]] (LU-M2: daemon restarts that never mark live sessions stopped)
+  :related: [[file:../specs/Daemon-Hot-Upgrades.md][Daemon-Hot-Upgrades.md]] § "Platform and Installer Requirements" (All Platforms, Windows) and § "Privileged Snapshot Daemon Replacement" (the idle predicate); [[file:../specs/Packaging.md][Packaging.md]] PKG-AREQ8 item 13; [[file:../milestones/2026-11-02-Background-Process-Packaging.milestones.org][BPP]] BPP-M2u
+  :END:
+
+* Observed
+
+  Every caller that stops the per-user daemon "only when it is idle" does it
+  in two separate steps, with nothing holding the state between them:
+
+  1. it asks the daemon which sessions it has, and treats the daemon as idle
+     when none is queued, provisioning, running, pausing, resuming or
+     stopping (the test of [[file:../specs/Packaging.md][Packaging.md]] PKG-AREQ8 item 13);
+  2. it then asks the daemon to stop, with an ordinary stop.
+
+  A session that the daemon accepts between step 1 and step 2 (from the
+  CLI, the WebUI, a manager agent, a scheduled task) is not seen by step 1,
+  and step 2 then stops the daemon under it. Before the Windows activation
+  store exists ([[file:../milestones/Installed-Version-Activation.milestones.org][IVA]] M5), the Windows updater approved on 2026-11-25
+  (BPP-M2u, Packaging.md § "Windows Updates") stops an idle daemon in
+  exactly this way before it runs =msiexec=. The fleet Mac deploy (item 13)
+  checks the same list before it quits the GUI, and a quit of a GUI whose
+  session started in between is the force-quit item 13 forbids.
+
+  No atomic alternative exists. The only implemented idle predicate is the
+  privileged snapshot daemon's (=--idle-exit-after=, in
+  =crates/ah-fs-snapshots-daemon/=; Daemon-Hot-Upgrades.md § "Privileged
+  Snapshot Daemon Replacement" and "Under OpenRC: idle re-exec"). A search
+  of =crates/= on origin/agents 75afe21d86c for =idle_exit_after= and
+  =idle-exit-after= finds it in that crate only, and Daemon-Hot-Upgrades.md
+  names no operation of the per-user daemon that refuses new sessions,
+  re-checks and exits as one step.
+
+  The package guard of BPP-M2u (=AhRefuseWhileRunning=) and the updater's
+  re-check after the wait catch any *runner process* that started in the
+  window. What neither can see is a session the daemon has accepted but
+  whose runner has not started yet: that session is lost with the daemon.
+
+* Expected
+
+  [[file:../specs/Daemon-Hot-Upgrades.md][Daemon-Hot-Upgrades.md]] § "Platform and Installer Requirements" → All
+  Platforms: "If the old daemon does not support hot upgrade, the installer
+  must leave old runners alone and perform a regular daemon restart only
+  when no direct daemon-owned sessions would be killed." A check followed by
+  a separate stop cannot guarantee "would be killed" is false at the moment
+  of the stop; only the daemon can, by deciding both under one lock.
+
+  The exact operation is not specified. Proposed: a daemon request, "stop if
+  idle", which the daemon performs atomically:
+  - it stops accepting new sessions (a request that arrives is refused with
+    a retryable "the daemon is stopping for an update" error, never queued
+    and dropped);
+  - it evaluates the same idle predicate as item 13's test, under the lock
+    that admits sessions;
+  - when idle, it exits cleanly and answers "stopped"; when not, it resumes
+    accepting sessions and answers "busy", with the live sessions, so the
+    caller can keep its update pending.
+
+* Evidence
+
+  - Packaging.md PKG-AREQ8 item 13 (the list, then the quit) and
+    Packaging.md § "Windows Updates" as approved on 2026-11-25 (the GUI's
+    session check, then "asks … an idle daemon to quit"), both on the
+    branch that lands BPP-M2u's spec text.
+  - =git grep -n -e idle_exit_after -e idle-exit-after -- crates/= on
+    origin/agents 75afe21d86c: matches only under
+    =crates/ah-fs-snapshots-daemon/src/=.
+  - The window itself is inferred from the two-step sequence; it has not
+    been reproduced.
+
+* Suggested direction
+
+  Add "stop if idle" to the daemon's control surface, specified in
+  Daemon-Hot-Upgrades.md beside the hand-over, and make the Windows updater
+  and the fleet Mac deploy call it instead of list-then-stop. The trade-off
+  is a short refusal of new sessions while the daemon decides; the
+  alternative, a lease the caller holds across both steps, needs the daemon
+  to time it out and adds a failure mode for a caller that dies holding it.
+
+  Until it lands, the operator accepted the window (UPD6 (a), Zahary
+  Karadjov, 2026-11-25), and Packaging.md § "Windows Updates" documents it.
+
+* Related
+
+  - [[file:../milestones/2026-11-02-Background-Process-Packaging.milestones.org][BPP-M2u]] (the Windows updater), which switches to the atomic stop once it exists.
+  - PKG-AREQ8 item 13 (the fleet Mac deploy), which has the same window.

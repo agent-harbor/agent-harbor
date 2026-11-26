@@ -162,7 +162,7 @@ const SHARED_PGCRYPTO_AUTHORITY_ROOT_SELECTORS: &[&str] = &[
     "package(acp-client-runs-scenario) & binary(scenario_task_only_llm_mocked_m29)",
     "package(ah-cli) & binary(/^(executor_gateway_org_lease|guest_session_kvm_e2e|hosted_executor_identity|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)",
     "package(ah-m16-redteam-check) & binary(m16_redteam)",
-    "package(ah-rest-server) & binary(/^(chat_history_sync_state_tenant_pg|chat_history_tenant_scope_pg|draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)",
+    "package(ah-rest-server) & binary(/^(chat_history_sync_state_tenant_pg|chat_history_tenant_scope_pg|draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot|manager_conversation_tenants|manager_multi_tenant)$/)",
 ];
 /// Platform selectors that must appear in the ROOT config as well as the
 /// platform one, because the package is reachable from the parent's cargo graph
@@ -336,6 +336,24 @@ const ROOT_PGCRYPTO_MUTATION_TARGETS: &[PgcryptoMutationTarget] = &[
         package: "ah-rest-server",
         cargo_target_args: &["--test", "hosted_rls_boot"],
         nextest_target: "ah-rest-server::hosted_rls_boot",
+    },
+    // The Manager's PostgreSQL hub (`#[path]`-included, so it has no target of
+    // its own) prepares its database with `PgNames::with_suffix` and the
+    // designated migrator, so it installs the signed-context layer inside
+    // each binary that includes it: one entry per binary, both naming the
+    // module as their source (FM22, 1cac819bad). Both binaries are in the
+    // `shared-pgcrypto-authority` override of `.config/nextest.toml`.
+    PgcryptoMutationTarget {
+        source: "crates/ah-rest-server/tests/common/hosted_pg_hub.rs",
+        package: "ah-rest-server",
+        cargo_target_args: &["--test", "manager_conversation_tenants"],
+        nextest_target: "ah-rest-server::manager_conversation_tenants",
+    },
+    PgcryptoMutationTarget {
+        source: "crates/ah-rest-server/tests/common/hosted_pg_hub.rs",
+        package: "ah-rest-server",
+        cargo_target_args: &["--test", "manager_multi_tenant"],
+        nextest_target: "ah-rest-server::manager_multi_tenant",
     },
     PgcryptoMutationTarget {
         // Support module for the hosted `task_wait_events` request-login
@@ -602,6 +620,12 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         // The recorder runs on a real pseudo-terminal (`native_pty_system`).
         path: "crates/ah-cli/tests/recorder_relay_e2e.rs",
         filter_fragments: &["package(ah-cli) & binary(recorder_relay_e2e)"],
+    },
+    CoveredPtySource {
+        // `ah session join <link>` runs on a real pseudo-terminal
+        // (`native_pty_system`) and its prompt is answered there.
+        path: "crates/ah-cli/tests/drive_join_from_link.rs",
+        filter_fragments: &["package(ah-cli) & binary(drive_join_from_link)"],
     },
     CoveredPtySource {
         path: "crates/ah-command-trace-e2e-tests/tests/passthrough_recorder.rs",
@@ -1090,6 +1114,13 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         ],
     },
     CoveredPtySource {
+        // `Store::on_pty` runs the real `ah` on an openpty pair as its stdin,
+        // stderr and controlling terminal, to type at the secret prompts
+        // (CRED-AREQ11).
+        path: "crates/ah-cli/tests/credentials_secret_prompts.rs",
+        filter_fragments: &["package(ah-cli)", "binary(credentials_secret_prompts)"],
+    },
+    CoveredPtySource {
         // `run_on_terminal` runs the traced `ah` under a native PTY. Moved out
         // of the `command-trace-e2e` group (which the broad PTY override
         // follows, so it would otherwise win) into the PTY pool, with the same
@@ -1266,6 +1297,32 @@ const UNCONSTRAINED_PTY_SOURCES: &[UnconstrainedPtySource] = &[
          there is nothing for a resource group to serialize. The same shape as the \
          run_sessions.rs entry above.",
         markers: &[("openpty(", 1)],
+    },
+    UnconstrainedPtySource {
+        path: "crates/ah-recorder/src/pty_wait.rs",
+        justification: "The `PtyWaiter` unit tests open one `libc::openpty` pair per test (the \
+         `pty()` helper) and wait on its master in process, writing to and closing the slave \
+         from the test itself. The children some tests spawn (`sleep`, `sh -c 'sleep 0.3'`, \
+         `true`) only give the waiter a pid to watch exit: they get no terminal (stdin is null, \
+         neither side of the pair is passed to them), and the tests kill or reap them before \
+         returning. The signal tests send SIGUSR1 to a thread of the test process with \
+         pthread_kill, under a no-op handler. No program is attached to a terminal, and no \
+         port, daemon or fixed path is used, so there is nothing another test could contend \
+         for; a serializing group would only record a false claim, as for \
+         crates/ah-secret-prompt/src/lib.rs below.",
+        markers: &[("openpty(", 1)],
+    },
+    UnconstrainedPtySource {
+        path: "crates/ah-secret-prompt/src/lib.rs",
+        justification: "The `terminal_tests` unit tests open one `nix::pty::openpty` pair each \
+         and run the secret prompt in process on the slave side, on a thread of the test \
+         process, while the test writes the typed bytes to the master side and reads the \
+         terminal's flags back. No program is attached to the terminal, nothing is spawned, \
+         no signal is sent (the Ctrl-C case calls the handler directly), no port, daemon or \
+         fixed path is used, and the five tests serialize among themselves on a mutex because \
+         the prompt's signal state is process-wide. There is nothing another test could \
+         contend for, so a serializing group would only record a false claim.",
+        markers: &[("openpty(", 5)],
     },
 ];
 

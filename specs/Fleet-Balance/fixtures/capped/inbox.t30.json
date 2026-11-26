@@ -1,0 +1,55 @@
+{
+  "items": [
+    {
+      "id": "inbox-sim-0054",
+      "kind": "ended_turn",
+      "session": {
+        "id": "sim-0054",
+        "title": "Tidy the release notes",
+        "host": "build-02",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 1,
+      "explanation": "Finished its turn",
+      "enteredAt": "2026-11-24T11:26:59Z"
+    },
+    {
+      "id": "inbox-sim-0026",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0026",
+        "title": "Review the cache eviction plan",
+        "host": "gpu-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 2,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T11:27:13Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0052",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0052",
+        "title": "Write the migration for accounts",
+        "host": "rent-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 3,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T11:28:58Z",
+      "question": "Which of the two approaches should I take?"
+    }
+  ],
+  "generatedAt": "2026-11-24T11:30:00Z"
+}

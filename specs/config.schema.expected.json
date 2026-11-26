@@ -815,6 +815,23 @@
       "additionalProperties": false,
       "description": "Minimal history section for schema generation (mirrors `ah_config_types::history::HistoryConfig`).",
       "properties": {
+        "index-features": {
+          "description": "The indexing and search features the history store builds: \"words\" (always on), \"identifier-parts\", \"vocabulary-trigrams\", \"full-trigrams\". Absent, the store keeps what it has (a new store builds words and full trigrams); a change rebuilds the affected index tables.",
+          "items": {
+            "description": "An indexing feature of the history store (mirrors `ah_config_types::history::HistoryIndexFeature`).",
+            "enum": [
+              "words",
+              "identifier-parts",
+              "vocabulary-trigrams",
+              "full-trigrams"
+            ],
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "key-storage": {
           "description": "Where the chat history master key may be kept: \"os-store\" (default; the OS credential store, a 0600 key file only on Linux without a Secret Service) or \"file\" (a 0600 key file; Linux only).",
           "enum": [
@@ -1180,6 +1197,53 @@
           "minimum": 0.0,
           "type": [
             "integer",
+            "null"
+          ]
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "intents": {
+      "additionalProperties": false,
+      "description": "Minimal intents section for schema generation (mirrors `ah_config_types::intents::IntentsConfig`, field for field and with the same descriptions). Its one key is security-critical (`Ladder`).",
+      "properties": {
+        "from-links": {
+          "additionalProperties": false,
+          "description": "`[intents.from-links]`.",
+          "properties": {
+            "session-popup": {
+              "anyOf": [
+                {
+                  "description": "Whether a session popup link from `os` asks first (mirrors `ah_config_types::intents::SessionPopupFromLinks`).",
+                  "oneOf": [
+                    {
+                      "description": "The popup opens with no confirmation (the operator's default, D3).",
+                      "enum": [
+                        "open"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "Agent Harbor asks before it opens the popup.",
+                      "enum": [
+                        "ask"
+                      ],
+                      "type": "string"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Whether a session popup link asks before it opens the popup (default `open`; `ask` turns a confirmation on)."
+            }
+          },
+          "type": [
+            "object",
             "null"
           ]
         }

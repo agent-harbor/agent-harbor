@@ -93,7 +93,9 @@ pub mod safety_controller;
 /// `ah server set-password`: the WebUI sign-in password (Self-Hosted-Fleet §3.9).
 pub mod maintenance;
 pub mod set_password;
+pub mod show_launcher;
 
+pub mod backup_database;
 pub mod bootstrap_token;
 pub mod tls_internal;
 
@@ -222,6 +224,13 @@ pub enum ServerCommands {
     /// reconcile now. A config key and a data row; no unit, no privilege.
     #[command(name = "remote-tasks")]
     RemoteTasks(crate::daemon::modes::RemoteTasksArgs),
+    /// Show the resident launcher (the Background Process's window).
+    ///
+    /// For a keybinding on desktops that cannot register a global shortcut
+    /// (GNOME on Wayland), and for when `background.quick-launch-shortcuts` is
+    /// off. Fails when no Background Process is running; starts nothing.
+    #[command(name = "show-launcher")]
+    ShowLauncher(show_launcher::ShowLauncherArgs),
     /// Print whether the server is running based on the PID file.
     Status(crate::daemon::status::StatusArgs),
     /// Activate an installed Agent Harbor version and hand off a running server.
@@ -248,6 +257,11 @@ pub enum ServerCommands {
     /// (`ah login --server <url> --bootstrap-token <token>`).
     #[command(name = "bootstrap-token")]
     BootstrapToken(bootstrap_token::BootstrapTokenArgs),
+    /// Write an online, consistent copy of `daemon.sqlite` with `VACUUM
+    /// INTO`, keyed as the file is: an encrypted database's copy is encrypted
+    /// under the same daemon key (the fleet hub's snapshot unit runs it).
+    #[command(name = "backup-database")]
+    BackupDatabase(backup_database::BackupDatabaseArgs),
     /// Create or renew the hub's internal TLS root CA and server certificate
     /// (`tls_mode = "internal-ca"`) and print the root's SHA-256 SPKI
     /// fingerprint, the `_fp_` suffix of the bootstrap token.
@@ -326,6 +340,7 @@ impl ServerArgs {
             Some(ServerCommands::Install(args)) => args.run().await,
             Some(ServerCommands::Autostart(args)) => args.run(config, json).await,
             Some(ServerCommands::RemoteTasks(args)) => args.run(config, json).await,
+            Some(ServerCommands::ShowLauncher(args)) => args.run().await,
             Some(ServerCommands::Status(args)) => args.run(json).await,
             Some(ServerCommands::ActivateInstalledVersion(args)) => args.run().await,
             Some(ServerCommands::CleanupInstalledVersion(args)) => args.run().await,
@@ -334,6 +349,7 @@ impl ServerArgs {
             Some(ServerCommands::SetPassword(args)) => args.run(config).await,
             Some(ServerCommands::Maintenance(args)) => args.run().await,
             Some(ServerCommands::BootstrapToken(args)) => args.run().await,
+            Some(ServerCommands::BackupDatabase(args)) => args.run().await,
             Some(ServerCommands::TlsInternal(args)) => args.run().await,
             #[cfg(unix)]
             Some(ServerCommands::HubSelect(args)) => args.run().await,

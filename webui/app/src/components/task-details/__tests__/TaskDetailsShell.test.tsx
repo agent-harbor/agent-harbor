@@ -721,7 +721,9 @@ describe('TaskDetailsShell', () => {
       expect(expanded()).toBe('left');
       fireEvent.pointerUp(window, { pointerId: 1 });
       expect(panel.style.width).toBe('100%');
-      expect(panel.style.transition).toContain('150ms ease-out');
+      expect(panel.style.transition).toContain(
+        'var(--motion-duration-fast) var(--motion-ease-out)',
+      );
     });
 
     it('drags from the widths as drawn in a shell too narrow for both sidebars', () => {
@@ -760,7 +762,9 @@ describe('TaskDetailsShell', () => {
         expect(expanded()).toBe('left');
         // The rest of the drag leaves the widening's animation on.
         fireEvent.pointerMove(window, { clientX: 398, pointerId: 1 });
-        expect(panel.style.transition).toContain('150ms ease-out');
+        expect(panel.style.transition).toContain(
+          'var(--motion-duration-fast) var(--motion-ease-out)',
+        );
         fireEvent.pointerUp(window, { pointerId: 1 });
       } finally {
         vi.unstubAllGlobals();

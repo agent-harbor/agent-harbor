@@ -680,8 +680,23 @@ and validates it against the requirement `anchor apple generic and certificate
 leaf[subject.OU] = "<team>"`, where `<team>` is the daemon's own team
 identifier. An unsigned or ad-hoc-signed daemon (a developer build, or the
 Nix-built app) has no team; it then accepts a peer whose signature is valid
-and whose main executable is either the daemon's own executable file or the
-**same-build CLI** recorded beside it (below). Only credential-minting
+and that either runs **the daemon's own code** or is the **same-build CLI**
+recorded beside it (below). Own code means equal code-directory hashes
+(cdhash, `kSecCodeInfoUnique`), each read after `SecCodeCheckValidity`
+accepted that side: the peer's running code and the daemon's own. It does
+not compare paths. One build often lives at several paths (a Cargo target
+directory holds `debug/ah` and a byte-identical `debug/deps/ah-<hash>`,
+which are two files once a copied target directory breaks their hard link;
+a copied or symlinked build), and a path rule refused the daemon's own
+build started from another of them
+(`issues/2026-11-25-an-unsigned-daemon-refuses-its-own-build-run-from-another-path.org`).
+The cdhash is the identity the kernel validates running code against, so
+the rule is at least as strict as the path rule: a different build is
+refused, a file rebuilt in place at the daemon's path is refused, and a
+daemon whose own executable was replaced on disk after it started fails its
+own validity check and admits nothing. A byte-identical copy elsewhere is
+admitted; it is the same code, which the daemon's user could start from the
+original anyway. Only credential-minting
 requests require the check: the other control-socket requests are also made by
 agents inside sandboxes, which run the same signed binary and are told apart
 by the sandbox attestation instead. Since SDS8 the CLI reads history over REST
@@ -692,7 +707,7 @@ runs two Agent Harbor executables of one revision: the app's bundled
 `Contents/Resources/cli/ah`, which is usually the daemon, and the standalone
 `ah` package on `PATH` (`<store>/bin/ah`, a wrapper that `exec`s
 `<store>/bin/.ah-wrapped`). They are different files with no team identity,
-so the own-executable rule alone refuses every daemon-backed command the
+so the own-code rule alone refuses every daemon-backed command the
 standalone CLI runs (`ah credentials status`). Neither signing key nor
 team can be made available to a sandboxed Nix build, so the trust comes from
 the build instead:
@@ -709,7 +724,7 @@ the build instead:
   neither group nor others, in the strict
   `format=1` / `executable=` / `cdhash=` form; otherwise the record is
   reported as unusable and nothing extra is trusted. No record (every
-  non-Nix build) leaves the own-executable rule as it was.
+  non-Nix build) leaves the own-code rule as it was.
 - A peer is admitted when its resolved executable path equals the recorded
   path as a whole (no prefix match, symlinks resolved on both sides) **and**
   the cdhash of its running code (`kSecCodeInfoUnique`, read after
@@ -723,7 +738,7 @@ daemon executable beside it, so the record gives no one a new way in.
 Neither binary of an ad-hoc-signed pair has the hardened runtime, so a
 process of the daemon's own user can still start either one with
 `DYLD_INSERT_LIBRARIES` and run its code under an accepted identity. The
-own-executable rule always had that limit, and the record extends it to a
+own-code rule always had that limit, and the record extends it to a
 second file rather than widening it; only a Developer ID build with the
 hardened runtime (and the team requirement) closes it. A team-signed
 daemon ignores the record; it keeps requiring
@@ -732,7 +747,12 @@ daemon cannot know the cdhash of an app built after it, so it still accepts
 only itself, and the app's bundled CLI is refused credentials by it. The rule
 is implemented once, in `crates/ah-ipc/src/codesign/same_build_cli.rs`
 (`attest_unsigned_peer`); `crates/ah-ipc/src/codesign.rs` supplies the
-paths and the cdhash from the Security framework. The alternative of making
+paths and both code-directory hashes from the Security framework. The own-code half is
+tested against the kernel by
+`crates/ah-server/tests/ui_credential_same_build_peer.rs`: the same test
+binary, started through a symlink, a hard link, the
+`/System/Volumes/Data` spelling of its path and a byte-identical copy, gets a UI
+credential, and `/usr/bin/nc` is refused. The alternative of making
 the standalone CLI hand every daemon-backed command to the app's bundled CLI
 was rejected: it would make the CLI a user pinned depend on whatever app
 happens to be in `/Applications`, which can be another revision.

@@ -68,10 +68,10 @@ shield_patterns = [
   "tax_id_ein_ssn",
 ]
 read_only_tools = [
-  "gdrive.files.list",
-  "gdocs.documents.markdown",
-  "gdocs.comments.list",
-  "gsheets.values.get",
+  { tool = "gdrive.files.list", capability = "docs.read" },
+  { tool = "gdocs.documents.markdown", capability = "docs.read" },
+  { tool = "gdocs.comments.list", capability = "docs.read" },
+  { tool = "gsheets.values.get", capability = "docs.read" },
 ]
 forbidden_tools = [
   "gdrive.files.delete",

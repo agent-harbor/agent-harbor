@@ -656,6 +656,8 @@ async fn reregister(
                 AdvanceGeneration::Yes,
             )
             .await?;
+            // Committed; the lock is still held (see complete_reimport).
+            crate::ingest_facts::invalidate(state, &row.session_id);
             drop(events_guard);
             stored
         }
@@ -760,6 +762,10 @@ async fn complete_reimport(
         .await
         .map_err(internal)?;
     tx.commit().await.map_err(|e| internal(e.into()))?;
+    // After the commit and before the lock is released: an append that read
+    // the session's ingest facts earlier finds them stale when it re-checks
+    // under this lock (HHP-M5, `crate::ingest_facts`).
+    crate::ingest_facts::invalidate(state, session_id);
     // Released only now: an append waiting for the lock sees the committed
     // generation.
     drop(events_guard);

@@ -5,7 +5,9 @@
 //! the page-encrypted `history.sqlite` (`Fts5HistoryStore`), against the SDS8
 //! store, which keeps the entries as `chat_sessions` rows of `daemon.sqlite`
 //! (`specs/Encrypted-Chat-History-Database.md` § "Page-level encryption of
-//! the history database (SDS2, SDS3)", "The coding-session index").
+//! the history database (SDS2, SDS3)", "The coding-session index", and
+//! "The coding-session index moves onto FTS5": the SDS3 store's entries are
+//! FTS5 segments, the SDS8 store's blind-index rows).
 //!
 //! Both stores get the same sessions and recordings in their
 //! `daemon.sqlite`, then the same writes through the seam: rebuilds in one
@@ -272,9 +274,20 @@ async fn assert_same_index_reads(stores: &Stores, ids: &[&str]) {
                     agent: agent.map(str::to_string),
                     limit: 10,
                 };
-                assert_eq!(
-                    left.search_session_index(&mut lc, org, &search).await.expect("search"),
-                    right.search_session_index(&mut rc, org, &search).await.expect("search"),
+                // The hits, their ranking and the features are the same; the
+                // candidate counts are not compared: the blind index finds
+                // the entries holding every 3-gram of every word, the FTS5
+                // segments those holding every word as a substring, a
+                // smaller set the ranker then verifies alike (operator
+                // decision 2026-11-25; the PostgreSQL seam,
+                // `sds3_session_index_features`, compares them too).
+                let l = left.search_session_index(&mut lc, org, &search).await.expect("search");
+                let r = right.search_session_index(&mut rc, org, &search).await.expect("search");
+                assert_eq!(l.hits, r.hits, "search {org} {query:?} {agent:?}");
+                assert_eq!(l.truncated, r.truncated, "search {org} {query:?} {agent:?}");
+                assert_eq!(l.features, r.features, "search {org} {query:?} {agent:?}");
+                assert!(
+                    r.candidates <= l.candidates,
                     "search {org} {query:?} {agent:?}"
                 );
             }

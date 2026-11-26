@@ -1,0 +1,123 @@
+{
+  "at": "2026-11-24T11:30:00.000Z",
+  "horizon_hours": 5,
+  "sample_interval_seconds": 60,
+  "pools": [
+    {
+      "pool": "any",
+      "label": "Any",
+      "compute": 28.6,
+      "inference": 24,
+      "backlog": 32,
+      "operator": 19,
+      "throughput": 19,
+      "state": "operator",
+      "deficit_sessions": 5,
+      "waiting_on_operator": {
+        "specs": 1,
+        "plans": 2,
+        "initiatives": 0,
+        "inbox": 10,
+        "issues": 0
+      },
+      "unknown": {
+        "executors": 0,
+        "accounts": 0,
+        "operator": 0
+      }
+    }
+  ],
+  "total": {
+    "compute": 28.6,
+    "inference": 24,
+    "backlog": 32,
+    "operator": 19,
+    "throughput": 19,
+    "waiting_on_operator": {
+      "specs": 1,
+      "plans": 2,
+      "initiatives": 0,
+      "inbox": 10,
+      "issues": 0
+    },
+    "unknown": {
+      "executors": 0,
+      "accounts": 0
+    }
+  },
+  "perishable": [
+    {
+      "kind": "quota_resetting_unused",
+      "account": "team-pool-b",
+      "window": "weekly",
+      "session_hours": 24.4,
+      "resets_at": "2026-11-25T07:00:00.000Z"
+    }
+  ],
+  "inference": {
+    "acquisition": "open",
+    "reason": null
+  },
+  "operator": {
+    "verdict": "overwhelmed",
+    "basis": "measured",
+    "attention_per_session_minutes": 1.2,
+    "attention_available_minutes_per_hour": 28,
+    "present_latency_p50_seconds": 308,
+    "target_response_seconds": 900,
+    "oldest_wait_seconds": 1096,
+    "capped": false,
+    "near_limit": "normal"
+  },
+  "fleet": {
+    "machines": {
+      "room": 4,
+      "ok": 2,
+      "full": 0,
+      "unknown": 0,
+      "offline": 0,
+      "executors": [
+        {
+          "name": "build-01",
+          "status": "room"
+        },
+        {
+          "name": "build-02",
+          "status": "ok"
+        },
+        {
+          "name": "build-03",
+          "status": "room"
+        },
+        {
+          "name": "mac-01",
+          "status": "room"
+        },
+        {
+          "name": "gpu-01",
+          "status": "room"
+        },
+        {
+          "name": "rent-01",
+          "status": "ok"
+        }
+      ]
+    },
+    "accounts": {
+      "in_rotation": 4,
+      "exhausted": 0,
+      "soonest_reset_at": null,
+      "needs_login": 0
+    },
+    "work": {
+      "running": 21,
+      "ready": 11,
+      "waiting_on_operator": 10
+    }
+  },
+  "away_waste": {
+    "away_nights": 7,
+    "compute": 192.714,
+    "inference": 187.714
+  }
+}

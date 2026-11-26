@@ -681,8 +681,8 @@ record-store-at = … }`. `resolve` then runs `repro ws restore` into a scratch
   reprobuild-pm issue `2026-11-17-mainline-false-is-accepted-and-reported-as-the-branch-false`).
 - **Reprobuild version.** The adapter needs Reprobuild 0.2.13 or newer (the first
   release with `ws projects resolve --at` and `ws restore`); the dev shell pins
-  the `repro` its tests use (the `repro-pin` flake input) and the tests refuse an
-  older one.
+  the `repro` its tests use (the organisation's pin, metacraft-github-actions
+  `pins/reprobuild.json`) and the tests refuse an older one.
 - **Remaining upstream gap.** Reprobuild cannot list the projects of a metadata
   revision without a working tree
   (reprobuild-pm issue `2026-11-17-projects-list-cannot-read-the-projects-of-a-metadata-revision`),
@@ -781,6 +781,23 @@ or scanning the repositories it does not use.
    created in, with a lifetime of its own: deleting the instance does not
    delete it
    ([snapshot.md § Branches inside branches](CLI/snapshot.md#branches-inside-branches)).
+   Such a branch records the session that created it and its parent, and
+   after the instance is gone `ah branch list` shows it as a root marked
+   `parent <id> (deleted)`. It is a cleanup obligation of its own
+   ([Task-Resource-Management.md § 1](Task-Resource-Management.md#1-model-tasks-branches-resources-providers)),
+   not reclaimed with the session: like any branch it is closed by the user
+   or a managing agent acting on the level-triggered cleanup candidates
+   ([§ 6](Task-Resource-Management.md#6-branch-lifetime-and-user-facing-management), "Cleanup candidates as
+   level-triggered inbox notifications";
+   [Agent-Session-Supervision.md § Relationship to resource and session lifetime](Agent-Session-Supervision.md#relationship-to-resource-and-session-lifetime)).
+   A session that runs in such a branch is supervised like any other: its
+   obligation stays open until an authorized terminal action, whatever became
+   of the branch's parent or of the session that created the branch
+   ([SS-2](Agent-Session-Supervision.md#ss-2-remain-open-until-proven-terminal),
+   [SS-6](Agent-Session-Supervision.md#ss-6-a-lost-or-stopped-execution-does-not-close-the-obligation)),
+   and after a crash or restart the supervisor reconciles it with every other
+   open obligation ([§ 4](Agent-Session-Supervision.md#4-reconciliation-and-exclusive-recovery)).
+   Approved by Zahary Karadjov, 2026-11-25 (HC1).
    It sees what its parent saw at the same paths, including the parking
    directory. The session's sandbox, and so its hidden paths, cover every
    process in the tree. Under hosted placement the session reaches only its

@@ -231,6 +231,32 @@ pub fn is_session_browser_route(path: &str) -> bool {
     })
 }
 
+/// A session's own notification queue, drained or followed through the daemon
+/// by a reader in the agent's sandbox (`POST /api/v1/session-queue/{reader}`,
+/// `crate::session_queue`; SDS3 item 9).
+pub const SESSION_QUEUE_PATH: &str = ah_notification_routing::session_reader::SESSION_QUEUE_PATH;
+
+/// The resource-intent ledger of a session's retained snapshots, written
+/// through the daemon by `ah agent fs snapshot` in the agent's sandbox
+/// (`crate::session_snapshot_intents`; SDS3 item 8).
+pub const SESSION_SNAPSHOT_INTENTS_PATH: &str =
+    ah_snapshot_service::session_intents::SESSION_SNAPSHOT_INTENTS_PATH;
+
+/// Whether `path` is one of the routes through which a process in an agent's
+/// sandbox reaches the daemon database's rows for its own session
+/// ([`SESSION_QUEUE_PATH`], [`SESSION_SNAPSHOT_INTENTS_PATH`], or under one):
+/// the routes that replace opening `daemon.sqlite` inside the sandbox
+/// (`specs/Encrypted-Chat-History-Database.md` § "Who loads the daemon key",
+/// items 8 and 9). Like the browser routes they take a session capability
+/// token and nothing else, and the handlers scope every call to the token's
+/// session.
+pub fn is_session_ledger_route(path: &str) -> bool {
+    [SESSION_QUEUE_PATH, SESSION_SNAPSHOT_INTENTS_PATH].iter().any(|prefix| {
+        path.strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
 /// The account limits ingest route (`POST`, milestone AL15): devices and
 /// proxies post their limit observations here
 /// (`specs/Account-Limits-Dashboard.md` § REST API).
@@ -1037,6 +1063,25 @@ async fn authorize_session_token(
     required: &[&str],
     every: bool,
 ) -> Result<DataPrincipal, ServerError> {
+    authorize_session_token_of(state, token, required, every, SessionState::Live).await
+}
+
+/// Which sessions' tokens an authorization admits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionState {
+    /// Only a session that has not ended.
+    Live,
+    /// Any recorded session, ended or not ([`is_session_ledger_route`]).
+    Recorded,
+}
+
+async fn authorize_session_token_of(
+    state: &AppState,
+    token: &str,
+    required: &[&str],
+    every: bool,
+    admitted: SessionState,
+) -> Result<DataPrincipal, ServerError> {
     let claims = state
         .sdk_tokens
         .validate_session_capability(token)
@@ -1054,7 +1099,7 @@ async fn authorize_session_token(
                 "the session capability token's session does not exist".to_string(),
             ));
         }
-        Some(session) if session.session.status.is_terminal() => {
+        Some(session) if admitted == SessionState::Live && session.session.status.is_terminal() => {
             return Err(ServerError::DataAuthRequired(
                 "the session capability token's session has ended".to_string(),
             ));
@@ -1373,6 +1418,9 @@ pub async fn data_endpoint_auth_middleware(
     }
     if is_session_browser_route(&path) {
         return authorize_session_browser_route(&state, req, next, &path).await;
+    }
+    if is_session_ledger_route(&path) {
+        return authorize_session_ledger_route(&state, req, next, &path).await;
     }
     let Some(required) = data_endpoint_sources(req.method(), &path) else {
         if matches!(
@@ -1982,6 +2030,61 @@ async fn authorize_session_browser_route(
     }
 }
 
+/// Admit a request to a session ledger route ([`is_session_ledger_route`])
+/// only with a session capability token of a recorded session, on a
+/// single-user daemon. The layer requires no data source: the routes serve
+/// the token's own session's rows and nothing else. An ended session's token
+/// is admitted: its own monitor reads the end of its stream here, and the
+/// handlers act only on that session's rows. Every other credential, and
+/// none, is refused (`401`).
+async fn authorize_session_ledger_route(
+    state: &AppState,
+    mut req: Request,
+    next: Next,
+    path: &str,
+) -> Response {
+    let resolved = if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
+        Err(ServerError::DataAuthRequired(
+            "a session's own ledger is served by a single-user daemon only".to_string(),
+        ))
+    } else {
+        match presented_credential(req.headers()) {
+            Presented::SessionToken(token) => {
+                authorize_session_token_of(state, token, &[], true, SessionState::Recorded).await
+            }
+            _ => Err(ServerError::DataAuthRequired(
+                "a session's own ledger routes take the session's capability token \
+                 (AH_SESSION_TOKEN)"
+                    .to_string(),
+            )),
+        }
+    };
+    match resolved {
+        Ok(principal) => {
+            insert_single_user_context(&mut req, &principal);
+            req.extensions_mut().insert(principal);
+            next.run(req).await
+        }
+        Err(error) => {
+            tracing::warn!(
+                target: "ah_audit",
+                event = "session_ledger_auth_failure",
+                path = %path,
+                reason = %error,
+                "refused a request to a session ledger route"
+            );
+            let mut response = error.into_response();
+            if response.status() == StatusCode::UNAUTHORIZED {
+                response.headers_mut().insert(
+                    header::WWW_AUTHENTICATE,
+                    HeaderValue::from_static("AhSessionToken"),
+                );
+            }
+            response
+        }
+    }
+}
+
 /// Admit a request to a human-UI-only route ([`is_human_ui_route`]) only with
 /// a UI credential, and hand the handler its [`DataPrincipal`].
 async fn authorize_human_ui_route(
@@ -2060,6 +2163,7 @@ pub async fn session_listener_gate(
             if data_endpoint_sources(req.method(), req.uri().path()).is_none()
                 && !is_session_tool_route(req.method(), req.uri().path())
                 && !is_session_browser_route(req.uri().path())
+                && !is_session_ledger_route(req.uri().path())
                 && !is_session_manager_route(req.method(), req.uri().path())
             {
                 return ServerError::Forbidden(

@@ -391,6 +391,7 @@ Document-level properties are placed in a `* Document` section at the top of the
 | `:prior_milestones:` | No       | Space- or comma-separated references to prior milestone campaigns or IDs that established relevant groundwork (orients cold-start agents)                                                                                 |
 | `:external_prereqs:` | No       | Space-separated references to external specs or initiatives that must already be green                                                                                                                                    |
 | `:complexity:`       | No       | One of `small`, `medium`, `large`. Optional hint that drives `ah implement --milestone-strategy auto` and, through an operator-configured mapping, the TIER the work is given (see below)                                 |
+| `:review:`           | No       | `passed <YYYY-MM-DD> by <who>`, written only by a passing `ah review milestone`. See [Review Record](#review-record)                                                                                                      |
 | `:requires:`         | No       | Space- or comma-separated executor capabilities the milestone's work needs (`os.windows`, `gpu.metal`, …). See [Platform requirements](#platform-requirements-requires)                                                   |
 
 The optional `:complexity:` property lets a plan author signal how much work a
@@ -844,6 +845,15 @@ what a campaign changed, in the order a reviewer cares about it:
 2. **Tests** — what was developed, which pass and which fail.
 3. **Implementation details** — the architecture of the change.
 4. **Code** — rarely read in full.
+
+**Whether the review passed** is the milestone's `:review:` property (operator
+decision, 2026-11-24): a passing `ah review milestone` writes
+`:review: passed <YYYY-MM-DD> by <who>` into the milestone's drawer beside
+`:status: completed`, and a later passing review rewrites it. Nothing else writes
+it: `ah milestone complete` closes a milestone without a review, and an agent
+does not hand-edit it. The AREQ ledger computes its `reviewed` stage from this
+line, separately from `:status: completed`
+([Manager-Agent.md → FM-AREQ42](../../specs/Manager-Agent.md#fm-areq42-the-areq-lifecycle)).
 
 Agents already maintain these facts as part of their work, so the record costs no
 extra tokens, and it outlives the sessions that wrote it as the long-term account of

@@ -5816,6 +5816,38 @@ the archived resume).
 - [ ] The fleet hub (macbook-2012) upgraded to the same revision. This is a =NEEDS-OPERATOR=
   step, coordinated with =pf-coord=. Afterwards, check that =ah credentials
   pull= still works from one host.
+- [ ] The session index on FTS5 (operator decision 2026-11-25): coding
+  sessions and chat history in one FTS index on both backends, index
+  features configurable, identifier parts indexed (Encrypted-Chat-History-Database.md
+  "The coding-session index moves onto FTS5"); FSA13's local import re-run
+  under options (a) words, (b) plus full trigrams, (c) plus vocabulary
+  trigrams, (d) plus identifier parts, on SQLite and PostgreSQL, with the
+  size per session, the fleet estimate, search latency and the queries each
+  cannot answer recorded in Implementation Details; the default chosen on
+  them, and the fleet estimate fits the hub.
+  — 2026-11-25 (gpu-server-002): built. =[history] index-features=
+  (=words=, =identifier-parts=, =vocabulary-trigrams=, =full-trigrams=) with
+  search reporting its features, unserved words and suggestions; identifier
+  splitting in our own code; on SQLite one set of segment tables
+  (=history_segments= with contentless FTS5 =history_words= (porter
+  unicode61, title, body, identifier parts) and =history_subs= (trigram),
+  and per-tenant vocabulary tables) for coding sessions, chat records and
+  adapter conversations, the token rows and the old FTS5 tables dropped by a
+  resumable rebuild; on PostgreSQL migration =20261125006000_history_index_features=
+  (Snowball =ah_history_stem=, =words_vector=, =parts_vector=,
+  =history_index_words= with =pg_trgm=); the measurement example
+  =index_features_measure=. Spec: Encrypted-Chat-History-Database.md "As
+  implemented (2026-11-25 …)". Tests: =ah-local-db= lib and seven suites
+  (=sds3_session_index_features= new, the three seams, =sds3_history_fts5=,
+  =sds3_migration=, =migration_policy=) 648/648; =ah-cli=
+  =session_search_server= 11/11 (after moving the server's route chain into
+  its own frame: =Server::build_app= plus the router's layering overflowed
+  the 2 MiB test thread once agents added a middleware); =ah-migrate= 7/7;
+  ah-domain-types and ah-config-types 797/798 (the recorded model-defaults
+  guard); =hosted_rls_boot= tests pass alone, and in a parallel run fail on
+  the recorded shared crypto executor drift
+  (=issues/2026-11-13-hosted-boot-pg-tests-fail-after-the-first-in-a-run-on-origin-agents.org=);
+  clippy =-D warnings= clean. Remaining: the measurement run.
 - [ ] Backfill: =ah session import --upload --all= on every host except
   home-pc (home-pc too, if the operator approves). For each host, the
   server's session counts reconcile with the host's store census, with
@@ -5977,9 +6009,15 @@ SDS3 keeps the coding-session index as token rows in =history.sqlite=
 (SDS3 decision 5), not as FTS5: 34,500 rows and 8.9 MB a session, about
 275-300 GB for the fleet. The hub cannot hold it, so the condition of the
 2026-11-12 decision (FSA8 continues when SDS3's FTS5 store runs on the hub)
-does not resolve the capacity. =FSA8 NEEDS-OPERATOR=: choose the session
+does not resolve the capacity. Decided on 2026-11-25 by the operator (Zahary Karadjov, relayed by fsa-mgr), who was asked to choose the session
 index's layout (=issues/2026-11-07-the-session-index-blind-index-costs-339-bytes-a-row.org=,
-"Measured under SDS3"). Also waiting: the hub's pin at or after
+"Measured under SDS3"). One FTS index for coding sessions and chat
+history on both backends, with configurable index features and identifier
+parts (Encrypted-Chat-History-Database.md "The coding-session index moves
+onto FTS5"); FSA13's local import is run again under four options (words;
+plus full trigrams; plus vocabulary trigrams; plus identifier parts) for the
+size per session, the fleet estimate and search latency before FSA8 enables
+more hosts. Also waiting: the hub's pin at or after
 =726b9e25d7= (the agent-upgrades manager, operator decision 2026-11-24).
 
 ** FSA10: Session properties instead of the imported marker

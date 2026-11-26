@@ -1,0 +1,56 @@
+#+TITLE: A command-relay keeper with no child outlived its test by two days and ignored SIGTERM
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: =nixos-ci-bare-001=, a checkout of agent-harbor =session-migration= at =02e8b77b0b1= used for =remote_agent_matrix= real-agent runs (=ah-command-relay= built there, =target/debug/ah-command-relay=)
+  :area: =crates/ah-command-relay/src/keeper.rs= (the keeper's phases after the command exits; its signal forwarding)
+  :spec: =crates/ah-command-relay/src/keeper.rs= module documentation ("the command never outlives the call it belongs to unless it was taken over"; "output its leftovers write later is relayed until they close it")
+  :owner: none found (see "Owner search"); recorded by session-migration
+  :END:
+
+* Observed
+
+  Two =ah-command-relay= processes from =remote_agent_matrix= runs of about
+  47 hours earlier were still running:
+  - each had parent PID 1, no child processes, and about 270 KB resident;
+  - each ran =--exec= of the =sh -c= command the matrix's agent wrapper
+    routes through the relay;
+  - each sat in the login session scope of the test run that started it,
+    long finished.
+
+  =kill= (SIGTERM) left both running; only SIGKILL ended them. No process
+  of the command they had run, and no process naming that run's temporary
+  directory, was left on the host. So nothing visible still held the
+  descriptors a keeper waits on after its command exits.
+
+* Expected
+
+  Once its command and every leftover writer are gone, the keeper relays
+  the last output, closes the agent's descriptors and exits. A keeper with
+  nothing left to forward to does not survive SIGTERM.
+
+* Cause
+
+  Not established. The processes are gone, so the descriptors they held
+  were not examined. Candidates from the module documentation:
+  - the keeper waiting for end-of-file from a writer that had already
+    exited;
+  - a keeper stuck in the taken-over phase after the recorder went away;
+  - SIGTERM forwarded to the command's group, by design, with nothing left
+    to receive it and nothing that then ends the keeper.
+
+* Owner search (2026-11-25)
+
+  The relay appears in Agent-Safety-Prompts, Status-Row-And-Cost-Meter,
+  Live-Upgrades and others as a consumer; none of their open milestones
+  covers the keeper's lifetime after its command exits.
+
+* Evidence
+
+  - 2026-11-25, =nixos-ci-bare-001=: =ps= showed parent 1, state =SN=, no
+    children, elapsed about 170000 s for both; SIGTERM had no effect.
+  - The next one seen should be examined before it is killed:
+    =ls -l /proc/<pid>/fd=, =/proc/<pid>/stack= or =wchan=, and the
+    recorder socket it is connected to.

@@ -569,6 +569,7 @@ impl PayloadSnapshot {
                 );
             }
         }
+        let mut ui_plugin_intents = std::collections::BTreeMap::new();
         for plugin in &manifest.ui_plugins {
             let (parent, name) = parent_dir(root, &plugin.path, false)?;
             capture.tree(&child_dir(&parent, &name)?, &plugin.path)?;
@@ -597,6 +598,20 @@ impl PayloadSnapshot {
                 "ui_plugin '{}' ah-plugin.json is missing a string 'id'",
                 plugin.path
             );
+            // Its intent-form requests (`specs/Intents.md` § Capabilities):
+            // captured from these bytes, never reopened from disk, and an
+            // unknown form or scope fails the install here.
+            let intents =
+                crate::intent_requests::intent_requests_of_plugin_manifest(&plugin_manifest)
+                    .with_context(|| {
+                        format!(
+                            "ui_plugin '{}' ah-plugin.json has an invalid capabilities.intents",
+                            plugin.path
+                        )
+                    })?;
+            if !intents.is_empty() {
+                ui_plugin_intents.insert(plugin.path.clone(), intents);
+            }
         }
         let mut active_proxy_inspection = Vec::new();
         // Executables the payload must carry with execution intent: Active
@@ -701,7 +716,13 @@ impl PayloadSnapshot {
             capture.executables.clear();
         }
         Ok(Self {
-            extra: Extra::from_captured(manifest, raw, address, active_proxy_inspection),
+            extra: Extra::from_captured(
+                manifest,
+                raw,
+                address,
+                active_proxy_inspection,
+                ui_plugin_intents,
+            ),
             manifest_filename,
             files: capture.files,
             directories: capture.directories,

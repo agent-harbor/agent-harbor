@@ -126,11 +126,12 @@
 
 *** Deliverables
     - [-] =mcode exec= (all three formats) and =mcode acp= run against a local Anthropic responder through a =custom_provider= (spec § Measured behaviour); TUI ANSI capture moves to M9; the LLM API proxy run is M7's handshake E2E
-    - [ ] Confirm Node CA trust (=NODE_EXTRA_CA_CERTS=) and the built-in provider's hosts and paths; list auth/telemetry/update hosts
-    - [ ] Capture the =ask_user= questionnaire card, approval prompts and Plan Mode in the TUI; confirm =ask_user= is exposed in the CLI build
-    - [ ] Capture =tools.json= for =agent-requests/minimax-code/<version>/=
+    - [X] Confirm Node CA trust (=NODE_EXTRA_CA_CERTS=, and =SSL_CERT_FILE=) and list the auth/telemetry/update hosts per =MAVIS_REGION= (spec § Measured behaviour); the built-in provider's inference turn needs a live account (M17)
+    - [X] Capture the =ask_user= questionnaire card (M12 golden screens) and Plan Mode (=Shift+Tab= → =PLAN next=) in the TUI; =ask_user= is exposed in the TUI and ACP builds, not in headless =exec= (=tools.json=)
+    - [ ] Capture the approval prompt in the TUI — every =Ask=-mode run that reached a gated call died of the teardown abort first (=issues/2026-11-24-mcode-0-7-6-aborts-in-better-sqlite3-teardown-in-a-third-of-runs.org=, parked)
+    - [X] Capture =tools.json= for =agent-requests/minimax-code/<version>/= (0.7.6, captured in M12)
     - [X] Capture a minimal session (=manifest.json=, =messages.jsonl=, =llm-call.json=; dated directory layout recorded in the spec)
-    - [ ] Confirm a local plugin's =PostToolUse= hook runs without a TUI enablement step; confirm =/rewind= file semantics
+    - [X] Confirm a local plugin's =PostToolUse= hook runs without a TUI enablement step (it does, in =exec= too); confirm =/rewind= file semantics (scope "Conversation and files" reverts the files the rewound turns changed; spec § Measured behaviour)
     - [X] Confirm first-run screens and the self-update opt-out (none with a pre-seeded =config.yaml=; a Nix-store install cannot self-update)
     - [X] Record the upstream teardown abort (=issues/2026-11-24-mcode-0-7-6-aborts-in-better-sqlite3-teardown-in-a-third-of-runs.org=)
 
@@ -157,14 +158,14 @@
 
 ** M3: Credential Discovery and Adapter Plumbing
    :PROPERTIES:
-   :status: in_progress
+   :status: done
    :depends_on: M2
    :END:
 
    Adapter-layer credential plumbing only; full =ah credentials= parity is M18.
 
 *** Deliverables
-    - [ ] Document the OAuth =auth.json= schema, refresh and rotation; where the API key persists; whether =group_id= is needed
+    - [X] Document the OAuth =auth.json= schema, refresh and rotation (from the 0.7.6 bundle: device-authorization login, the credential record, the two-phase refresh commit, rotation honoured client-side); where the API key persists (=config.yaml= =minimax_api.apiKey=, measured); whether =group_id= is needed (no: =mcode= takes none; =op_group_id= comes from the account's membership)
     - [X] =credential_paths()=, =get_user_api_key()= (=MCODE_PROVIDER_API_KEY=)
     - [X] =export_session()= / =import_session()= round-trip for the data dir (excluding logs, caches and the plugin cache)
 
@@ -175,7 +176,7 @@
 
 ** M4: Session File Format Documentation
    :PROPERTIES:
-   :status: in_progress
+   :status: done
    :depends_on: M1
    :END:
 
@@ -183,9 +184,9 @@
    =ledger.jsonl=, =display.jsonl=) and the session index, per pinned version.
 
 *** Deliverables
-    - [-] =docs/research/MiniMax-Code-Session-File-Format.md= with real 0.7.6 entries (user, tool call with id, tool result, final text); the error record is still to capture
+    - [X] =docs/research/MiniMax-Code-Session-File-Format.md= with real 0.7.6 entries (user, tool call with id, tool result, final text, thinking block); an error turn writes no record to =messages.jsonl= (only the user message); the failure is in =runtime-state.sqlite= (session =Error=, agent state =failed=) and the =exec.result=
     - [X] Tool-call id field for AHR event-fusion correlation (=toolCall.id= / =toolResult.toolCallId= carry the provider =tool_use.id= unchanged)
-    - [-] Whether a trimmed =messages.jsonl= is accepted, and what else must change: the history is duplicated in =runtime-state.sqlite= (=local_runtime_message_rows=); the resume measurement is M10's
+    - [X] Whether a trimmed =messages.jsonl= is accepted, and what else must change: it is, and it is authoritative for the model; =local_runtime_message_rows= keeps the trimmed turn for display only; a new session id needs two =runtime-state.sqlite= rows (measured in M10, doc § Writing a session)
 
 *** Verification
     - Session format documented with captured examples for the pinned version
@@ -283,7 +284,7 @@
 
 *** Deliverables
     - [-] Writer and forker registration: =MinimaxCodeSessionWriter= (generate, trim in place, inject) lands and backs =ah session-file=; registering a fork under a new id needs two =runtime-state.sqlite= rows the foreign-SQLite hardening refuses to write (blocker), so no =SessionForker= registration yet
-    - [ ] Time-travel hook plugin projected into the synthetic data dir
+    - [X] Time-travel hook plugin projected into the synthetic data dir: =.minimax/plugins/agent-harbor/= (=PostToolUse= snapshot, =Stop= / =UserPromptSubmit= activity), measured to run in =exec= without an enablement step
 
 *** Verification
     - A forked session resumes in =mcode= at the trimmed point
@@ -321,14 +322,15 @@
 
 ** M13: Launcher, Recording, and Sandbox Matrix Extension
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M6
    :END:
 
    Recording and sandbox-modes matrices.
 
 *** Deliverables
-    - [ ] =recording_env_vars_for_agent=, sandbox-modes cell
+    - [X] =recording_env_vars_for_agent= (=MCODE_PROVIDER_API_KEY=, =AH_MCODE_BINARY=; landed with M6, its test =minimax_code_recording_forwards_key_and_binary_override_only=), and the launcher recording rows ="minimax-code"= / ="mcode"= in =launcher_recording.rs=
+    - [X] Sandbox-modes cells =tests/agent-matrix/sandbox-modes/tests/minimax_code_sandbox_modes.rs=: default, =--no-sandbox=, =--allow-network true= over a fake =mcode= (=AH_MCODE_BINARY=), each asserting a headless =mcode exec= turn, an isolated =MINIMAX_DATA_DIR= and the =config.yaml= custom provider at the launch's =--llm-api= (=10.0.2.2= inside the sandbox), plus the fake's contract self-check
 
 *** Verification
     - Launcher recording and sandbox-mode cells pass
@@ -342,21 +344,23 @@
    Resume-from-AHR, stuck-command and fault-injection vectors.
 
 *** Deliverables
-    - [ ] Vectors for each matrix
+    - [ ] Stuck-command vector: =tests/agent-matrix/stuck-commands/tests/minimax_code_stuck_commands.rs= (=interactive_stdin= over ACP, strict: no skipped verification)
+    - [ ] Resume-from-AHR vectors — the import registers the session under a new id, which needs the two =runtime-state.sqlite= rows the foreign-SQLite hardening refuses (=issues/2026-11-25-the-foreign-sqlite-hardening-refuses-minimax-codes-runtime-state-store.org=, parked)
+    - [ ] Fault-injection rows — the probe's MiniMax Code profile needs the built-in provider's model catalog (=agent.minimax.io=), whose responses are uncaptured: without them the provider refuses its model (spec § Measured behaviour); needs a live account (M18)
 
 *** Verification
     - Matrix cells pass
 
 ** M15: Nix Packaging, Health, Catalog, and UI Surfaces
    :PROPERTIES:
-   :status: in_progress
+   :status: done
    :depends_on: M6
    :END:
 
    Package the npm tarball with a matching Node; health probe; models; pickers.
 
 *** Deliverables
-    - [ ] Nix derivation (=better-sqlite3= rebuilt), devshell binary — open: the reprobuild-llm-agent-packages =minimax-code= interface records why no realization exists yet (the native addon needs install scripts)
+    - [X] Nix derivation (=better-sqlite3= rebuilt), devshell binary: llm-agents.nix's =packages/minimax-code= expression (flake input =llm-agents-minimax-code=, source only) built with nixpkgs-agents in =nix/package-sets/rust-toolchain.nix=, on the dev shell through =aiCodingAgents=; its install check runs =mcode --version= (built on nixos-ci-bare-001, 2026-11-25). The reprobuild-llm-agent-packages interface still has no realization of its own
     - [X] Health probe (=check_minimax_code_health=, strict version provenance), =ah agent models= / TUI picker / REST catalog (=RemoteAgentCatalog= entry: MiniMax-M3 default, MiniMax-M3.1-Flash, =mcode acp= probe); OpenAPI enum regenerated on agents (=fc4eaeca00=)
 
 *** Verification
@@ -397,14 +401,16 @@
 
 ** M19: REST, Task Executor, and Production Wiring
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M6, M10
    :END:
 
    REST launch, task executor and session-forker production path.
 
 *** Deliverables
-    - [ ] REST launch tests; production forker wiring
+    - [X] REST launch credential contract: the executor hands MiniMax Code its provider key as =MCODE_PROVIDER_API_KEY= (=llm_credentials::MINIMAX_CODE_API_KEY_ROLE=) in the environment, never in argv (=RestProviderCredentialTransport::EnvironmentComplete=); the endpoint is the launcher's =--llm-api=; a cloud VM launch is refused (its endpoint needs argv). The adapter writes the key by the shared precedence (configured, else the operator's exported key, else the placeholder) into =config.yaml=. Tests: =minimax_code_llm_provider_env_uses_its_key_and_keeps_it_out_of_argv=, =every_agent_software_has_an_explicit_credential_transport_category=, =cloud_guest_env_refuses_what_it_cannot_carry=, =minimax_code_endpoint_key_follows_the_credential_precedence=, =a_scrubbed_launch_keeps_only_the_agents_own_credentials=; recovery entry r2 declares the credential
+    - [ ] Production forker wiring — waits on the foreign-SQLite decision (=issues/2026-11-25-the-foreign-sqlite-hardening-refuses-minimax-codes-runtime-state-store.org=)
+    - [X] Dormant-session resume: =resumed_agent_cli_name= answers a recipe program that names an agent (=mcode=, the alias of =ah minimax-code=) with the agent's canonical launcher word =minimax-code=; MiniMax Code joins =resumed_agent_cli_name_round_trips_the_resume_mapping= (the resume matrix itself is M14)
 
 *** Verification
     - REST launch test passes
@@ -425,21 +431,21 @@
 
 ** M21: Rolling-Window Release Tracking
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M15
    :END:
 
    Weekly npm releases need the rolling window and CM3 upkeep from the start.
 
 *** Deliverables
-    - [ ] =nix/agent-versions.nix= entries from npm; per-version fixtures
+    - [X] =nix/agent-versions.nix= entries from npm (=minimax-code= 0.7.6–0.7.9, default 0.7.6; per-version lock files under =nix/npm/minimax-code/=, built by =minimax-code-version=, =bin/mcode-<version>= in =agentVersionMatrix=, =mcode --version= in =checks.agent-version-packaging=); per-version fixtures: change-point =tools.json= archives at 0.7.6, 0.7.7 and 0.7.8 (0.7.9 resolves to 0.7.8), and =minimax-code= moved from the allowlist into =scripts/check-agent-archive-coverage.py='s =TOOLS=
 
 *** Verification
     - The rolling-window check covers minimax-code
 
 ** M22: OpenCode minimax Mapping Gaps
    :PROPERTIES:
-   :status: in_progress
+   :status: done
    :depends_on: M0
    :END:
 
@@ -447,8 +453,8 @@
    path). Independent of the native adapter.
 
 *** Deliverables
-    - [ ] Decide =minimax= vs =minimax-coding-plan= for Token Plan keys
-    - [ ] Region companion and =minimax-cn= / =minimax-cn-coding-plan= members
+    - [X] Decide =minimax= vs =minimax-coding-plan= for Token Plan keys: re-keyed to =minimax-coding-plan= (models.dev's plan id, as Z.ai's =zai-coding-plan=); the collector and the coding-plan member list still read =minimax= for earlier accounts (=minimax_key_and_group_are_probed_then_sealed_where_the_collector_reads_them=)
+    - [X] Region companion and =minimax-cn= / =minimax-cn-coding-plan= members: the recipe's optional =region= companion (=global= | =cn=, served in the onboarding descriptor); a China key is sealed under =minimax-cn-coding-plan= unverified, its limits unknown (the collectors read international origins only); an unknown region is refused (=a_china_region_minimax_key_is_sealed_under_its_own_member_unprobed=, =minimax_region_is_optional_and_limited_to_global_and_cn=)
     - [X] =MINIMAX_API_KEY= in =provider_env_keys=; a pinned MiniMax model (=minimax/MiniMax-M3=, offered by all four models.dev MiniMax providers): =opencode_minimax_account_resolves=
 
 *** Verification
