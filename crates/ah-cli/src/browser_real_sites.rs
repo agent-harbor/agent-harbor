@@ -2169,6 +2169,10 @@ impl RealSitesArgs {
 
     fn run_blocking(self) -> Result<(SuiteReport, PathBuf, PathBuf)> {
         refuse_environment()?;
+        // The test-only redirect of a pack's check to a loopback fixture is
+        // refused outright outside the test harness, before anything runs.
+        crate::browser_site_pack::test_site_pack_redirect("")
+            .map_err(|message| anyhow!(message))?;
         let installed = installed_packs();
         let (suite_file, mut suite) = match load_suite() {
             Ok((file, suite)) => (Some(file), suite),
@@ -2395,15 +2399,15 @@ fn run_site(
     })
 }
 
-/// The installed site packs, loaded ([`ah_extensions::site_pack::installed_site_packs`]).
+/// The site packs the suite checks, loaded: every installed pack and every
+/// pack of a bundled Extension a person enabled
+/// ([`ah_extensions::site_pack::checked_site_packs`]).
 fn installed_packs() -> Vec<(
     String,
     std::result::Result<ah_extensions::site_pack::ResolvedSitePack, ah_extensions::ExtraError>,
 )> {
-    let store = ah_extensions::builtin::InstalledWithBuiltins::with_default_ah_lib(
-        ah_extensions::extensions_store_roots(),
-    );
-    ah_extensions::site_pack::installed_site_packs(&store)
+    let context = crate::browser_site_pack::pack_context();
+    ah_extensions::site_pack::checked_site_packs(&context.store, &context.enabled)
 }
 
 /// What a run of the suite covers now: the suite file's site ids (none
@@ -2487,10 +2491,11 @@ fn run_pack_check(
     ));
     let (attempts, outcome, reason, approval_request) = match gate {
         Err(refusal) => {
-            let reason = if refusal.code == crate::browser_site_pack::SITE_PACK_UNAPPROVED {
-                "unapproved"
-            } else {
-                "pack_invalid"
+            let reason = match refusal.code {
+                crate::browser_site_pack::SITE_PACK_UNAPPROVED => "unapproved",
+                // Disabled between the listing and the check.
+                crate::browser_site_pack::SITE_PACK_DISABLED => "disabled",
+                _ => "pack_invalid",
             };
             (
                 Vec::new(),
