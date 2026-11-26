@@ -62,11 +62,12 @@ export interface AreqApproval {
 
 /**
  * `ux-ledger`'s `AreqEntry` (`~/ah/ux-ledger-api.md` §1, authoritative): camelCase.
- * `key` is `<repo>:<ID>` or `proposal:<slug>`; URL-encode it.
+ * `key` is `<repo>:<ID>`, or `<repo>:<ID>@<branch>` while the card edit sits on its one-commit
+ * `areq/<kind>-<id>` branch (5a439e4560: no `proposal:<slug>` form); URL-encode it.
  */
 export interface Areq {
   key: string;
-  /** `null` for a proposal. */
+  /** Always set since 5a439e4560; `null` only from a pre-card ledger. */
   id: string | null;
   namespace?: string;
   repo: string;
