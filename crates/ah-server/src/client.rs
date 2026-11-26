@@ -904,8 +904,25 @@ async fn ensure_daemon_running_after_lock<S: Spawner>(
     // genuinely wedged daemon should surface rather than be respawned in a
     // loop.
     let mut attempt: u32 = 0;
+    // The daemon's home (the directory of its PID file) as this discovery
+    // found it. A home that existed then and is gone before a later attempt
+    // was removed while the daemon kept dying (a test that ended dropped it):
+    // a respawn would rebuild it for a daemon nobody asks for any more. The
+    // check before each attempt closes the gap the `Died` arm's own check
+    // leaves between one attempt and the next (AH-MEM-CAP MEM8: on
+    // nixos-ci-bare-003, 2026-11-26, a respawn 0.3 s after its test removed
+    // its root rebuilt it and came up on the test's database path).
+    let home_at_discovery = existing_state_dir(&opts.pid_file_path);
     loop {
         attempt += 1;
+        if let Some(removed) = home_at_discovery.as_deref().filter(|dir| state_dir_removed(dir)) {
+            return Err(anyhow!(
+                "the daemon's state directory {} was removed while it was being started; not \
+                 starting another one there (attempt {attempt}){}",
+                removed.display(),
+                daemon_log_excerpt(&opts.spawn_args, DaemonFate::Exited)
+            ));
+        }
         // Whether the daemon's home (the directory of its PID file) is there
         // before this attempt: see the `Died` arm below.
         let state_dir_before_spawn = existing_state_dir(&opts.pid_file_path);
