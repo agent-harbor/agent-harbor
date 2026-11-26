@@ -1,0 +1,85 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# One landing queue per instance, as a systemd user service on the gate host
+# (metacraft-dev-guidelines policies/agents-landing-queue.md §4): the template
+# of land-queue.service for a further repository's queue. land-queue.service
+# stays agent-harbor's own unit; this one takes everything that differs
+# between instances from the instance's file,
+#   ~/.config/land-queue/<instance>.env
+# and is installed and started with
+#   cp scripts/land-queue@.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now land-queue@<instance>
+#
+# The instance file is a systemd EnvironmentFile (KEY=value lines; `#`
+# comments). Its variables:
+#   LAND_QUEUE_CHECKOUT   the queue's checkout of the repository, in its own
+#                         reprobuild workspace; its .envrc is the gate's
+#                         environment (`direnv exec`) and its pre-push hooks
+#                         are the gate (--checkout)
+#   LAND_QUEUE_STORE      the record store checkout (--store)
+#   LAND_QUEUE_REPO       the repository's name in the store,
+#                         landing/<repo>/ (--repo)
+#   LAND_QUEUE_STATE_DIR  the queue's state and gate logs (--state-dir)
+#   LAND_QUEUE_METRICS    the node_exporter textfile (--metrics)
+#   LAND_QUEUE_FLAGS      optional: further `run` options, split at
+#                         whitespace (for example --no-lock-records)
+# The first five are required (ExecStartPre refuses to start without them);
+# give absolute paths, since an EnvironmentFile expands neither ~ nor %h.
+# Every variable in the file is also in the queue's environment, so the
+# instance's AH_LANDING_HUB (its --hub, policy §5.1), AH_LANDING_ALERT (its
+# --alert-session) and gate settings such as CARGO_BUILD_JOBS go there too.
+#
+# An example instance file, ~/.config/land-queue/codetracer.env (the test
+# UnitFileTests in scripts/test_land_queue.py parses this example with the
+# ExecStart below, so keep it valid):
+#   LAND_QUEUE_CHECKOUT=/home/user/ct/land-queue/codetracer
+#   LAND_QUEUE_STORE=/home/user/ct/land-queue/.landing-records
+#   LAND_QUEUE_REPO=codetracer
+#   LAND_QUEUE_STATE_DIR=/home/user/.local/state/codetracer-land-queue
+#   LAND_QUEUE_METRICS=/home/user/.local/state/node-exporter-textfile/codetracer_landing_queue.prom
+#   LAND_QUEUE_FLAGS=--no-lock-records --batch-max 2
+#   AH_LANDING_HUB=fleet-hub
+#
+# The queue pings the watchdog every second while idle and while a gate runs.
+# The longest step without a ping is a submodule checkout or a lock record
+# (10 min each), so the watchdog allows 15 min. The gate's own 45 min limit is
+# enforced by the queue, which kills the gate's process group.
+[Unit]
+Description=Landing queue %i
+After=network-online.target
+
+[Service]
+Type=notify
+NotifyAccess=all
+EnvironmentFile=%h/.config/land-queue/%i.env
+# An unset path would otherwise reach the queue as an empty argument, which
+# names the working directory.
+ExecStartPre=/bin/sh -c 'for name in LAND_QUEUE_CHECKOUT LAND_QUEUE_STORE LAND_QUEUE_REPO LAND_QUEUE_STATE_DIR LAND_QUEUE_METRICS; do [ -n "$$(printenv "$$name")" ] || { echo "$$name is not set in %h/.config/land-queue/%i.env" >&2; exit 1; }; done'
+# `direnv exec DIR` loads DIR's .envrc without changing directory, so the
+# script is named by its full path. ${VAR} is one argument; $LAND_QUEUE_FLAGS,
+# unbraced, is split at whitespace and is no argument at all when empty.
+ExecStart=/usr/bin/env direnv exec ${LAND_QUEUE_CHECKOUT} python3 ${LAND_QUEUE_CHECKOUT}/scripts/land_queue.py run --checkout ${LAND_QUEUE_CHECKOUT} --store ${LAND_QUEUE_STORE} --repo ${LAND_QUEUE_REPO} --state-dir ${LAND_QUEUE_STATE_DIR} --metrics ${LAND_QUEUE_METRICS} $LAND_QUEUE_FLAGS
+# A session on this host is told through the host's own daemon, else through
+# its tmux window (`fleet-campaign send`). The tmux socket is in the user's
+# runtime directory, which a service does not inherit (without it, tmux looks
+# in /tmp and finds none).
+Environment=TMUX_TMPDIR=%t
+# The landing-queue GitHub App's private key (metacraft-dev-guidelines
+# policies/agents-landing-queue.md §6), from the hub's vault; the queue reads
+# $CREDENTIALS_DIRECTORY/github-app.pem. Only needed in queue mode, and then
+# in a drop-in for the instance (systemctl --user edit land-queue@<instance>).
+# for example: LoadCredential=github-app.pem:<the vault-provisioned key file>
+Restart=always
+RestartSec=30
+WatchdogSec=15min
+# READY=1 comes only once `direnv exec` has loaded the checkout's dev shell,
+# which after the checkout moves to a new tip can mean evaluating and fetching
+# new flake inputs: longer than the default 90 s (land-queue.service,
+# 2026-11-25).
+TimeoutStartSec=15min
+TimeoutStopSec=90
+KillMode=control-group
+
+[Install]
+WantedBy=default.target

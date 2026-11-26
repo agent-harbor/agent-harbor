@@ -1,0 +1,98 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+"""VUC-D1.3: the thinking assistant on a prepared call.
+
+Voice-Channel.md, Manager Thinking Assistant Contract: "Each assistant's
+first prompt carries the call brief in full". Live Responder Prompt
+Contract, the decision contract: a decision is recorded only after the
+user's OK to its read-back; the brain reports it as `DECISION:`, and the
+conductor's call mode turns it into a page event.
+
+brain.py runs as its own process, as in test_brain_amend.py, driving
+fake_acp_agent.py (justified there: the same ACP over stdio, so brain.py's
+real AcpAgent drives it; the scripted replies stand in for Claude Code's
+judgement, which is not under test). What is asserted is what the agent
+was prompted with and what the brain reported, read from the agent's own
+log and the brain's HTTP stream.
+"""
+
+import json
+import urllib.request
+
+from test_brain_amend import BrainProcess  # noqa: I001 - puts ../brain on sys.path first
+
+import brain as brain_py  # noqa: E402
+
+BRIEF = "# Call brief: Fixture title\n\n_Urgent call_\n\n## Situation\n\nFixture situation, id fx-0001.\n"
+
+
+def ask(brain, events, rid):
+    """One /v1/brain/events request; its streamed events."""
+    body = json.dumps({"id": rid, "name": "Harbor", "events": events, "stream": True}).encode()
+    req = urllib.request.Request(brain.url + "/v1/brain/events", data=body,
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return [json.loads(line) for line in r.read().decode().splitlines() if line.strip()]
+
+
+def start(tmp_path, rules, brief=True):
+    extra = []
+    if brief:
+        path = tmp_path / "brief.md"
+        path.write_text(BRIEF)
+        extra = ["--brief", str(path)]
+    return BrainProcess(tmp_path, rules, extra_args=extra)
+
+
+def test_vuc_d1_the_brief_is_the_thinkers_first_prompt(tmp_path):
+    brain = start(tmp_path, [])
+    try:
+        ask(brain, [{"type": "conversation_start"}, {"type": "user", "text": "Hello?"}], "r1")
+        ask(brain, [{"type": "user", "text": "And now?"}], "r2")
+        first, second = brain.thinker_prompts()
+        assert first.startswith(brain_py.THINKER_INSTRUCTIONS.format(name="Harbor"))
+        # The whole brief, before the first update, once.
+        assert BRIEF.strip() in first
+        assert first.index(BRIEF.strip()) < first.index("[voice conversation update]")
+        assert "DECISION:" in first
+        assert BRIEF.strip() not in second and "fx-0001" not in second
+    finally:
+        brain.stop()
+
+
+def test_vuc_d1_without_a_brief_the_prompt_is_unchanged(tmp_path):
+    brain = start(tmp_path, [], brief=False)
+    try:
+        ask(brain, [{"type": "conversation_start"}, {"type": "user", "text": "Hello?"}], "r1")
+        (first,) = brain.thinker_prompts()
+        assert "call brief" not in first.lower() and "DECISION:" not in first
+    finally:
+        brain.stop()
+
+
+def test_vuc_d1_a_confirmed_decision_is_reported_apart_from_the_note(tmp_path):
+    brain = start(tmp_path, [
+        {"match": "okay", "reply": "DECISION: Cut rc1 at 18:00 without retry-budget.\nNOTE: Noted, I'll tell the team."},
+        {"match": "yes", "reply": "DECISION: Move the cut to tomorrow."},
+    ])
+    try:
+        events = ask(brain, [{"type": "conversation_start"}, {"type": "user", "text": "okay"}], "r1")
+        done = events[-1]
+        assert done["event"] == "done"
+        assert done["decision"] == "Cut rc1 at 18:00 without retry-budget."
+        assert done["note"] == "Noted, I'll tell the team."
+        assert {"event": "decision", "decision": "Cut rc1 at 18:00 without retry-budget."}.items() <= \
+            next(e for e in events if e["event"] == "decision").items()
+        # A decision alone is not a note to speak.
+        done = ask(brain, [{"type": "user", "text": "yes"}], "r2")[-1]
+        assert done["decision"] == "Move the cut to tomorrow." and done["note"] is None
+    finally:
+        brain.stop()
+
+
+def test_vuc_d1_parse_decision_and_note():
+    assert brain_py.parse_decision("NOTHING") is None
+    assert brain_py.parse_decision("decision:   A.  \nNOTHING") == "A."
+    assert brain_py.parse_decision("DECISION:\nNOTE: x") is None
+    assert brain_py.parse_note(brain_py.strip_decision("DECISION: A.\nNOTHING")) is None
+    assert brain_py.parse_note(brain_py.strip_decision("NOTE: found it.\nDECISION: A.")) == "found it."

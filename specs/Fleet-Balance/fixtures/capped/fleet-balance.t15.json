@@ -106,5 +106,10 @@
       "ready": 11,
       "waiting_on_operator": 1
     }
+  },
+  "away_waste": {
+    "away_nights": 7,
+    "compute": 114.286,
+    "inference": 108.571
   }
 }

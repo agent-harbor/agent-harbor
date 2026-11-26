@@ -676,9 +676,17 @@ export function createSimFleetPulseServices(
         steps: attentionSteps(sim, scenario, Math.min(hours, 24 * 31)),
       });
     },
-    // Accepting the away-hours remedy opens a Manager conversation (Away-Hours.md).
+    // Accepting the away-hours or the hunting remedy opens a Manager
+    // conversation (Away-Hours.md; Backlog-Remedies.md § Hunt).
     acceptRemedy: remedy =>
-      ready({ href: remedy.action === 'operator.away_work' ? '/c/conv-away-hours' : remedy.href }),
+      ready({
+        href:
+          remedy.action === 'operator.away_work'
+            ? '/c/conv-away-hours'
+            : remedy.action === 'backlog.hunt'
+              ? '/c/conv-issue-hunting'
+              : remedy.href,
+      }),
     tokensByModel: (from, to) => {
       if (today) return gap('by-model');
       const h = sim.history();

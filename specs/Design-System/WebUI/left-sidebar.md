@@ -504,7 +504,7 @@ stories that render a fixed width (`width-*`) are captured at `1600`
 | `task-details-sessiongraph--parallel-implementations`     | 1600      | both   | components                    |
 | `task-details-sessiongraph--research-recovery`            | 1600      | dark   | components                    |
 | `task-details-sessiongraph--interactive`                  | 1600      | dark   | components                    |
-| `task-details-taskprogressviewer--milestones-view`        | 1600      | both   | popups                        |
+| `pages-taskdetails--pie-popup`                            | 1600      | both   | popups                        |
 | `components-sessioncard--active-with-three-activity-rows` | 1600      | both   | components (with DASH)        |
 | `components-sessioncard--long-prompt-truncated`           | 1600      | dark   | components (with DASH)        |
 

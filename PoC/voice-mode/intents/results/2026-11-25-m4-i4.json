@@ -1,0 +1,3570 @@
+{
+ "breakdown": {
+  "pointer": {
+   "away": {
+    "cursor": 6,
+    "items": 19,
+    "object_score": 8,
+    "preference_order": 8,
+    "record_score": 8,
+    "selection": 6,
+    "viewport": 3
+   },
+   "parked": {
+    "cursor": 7,
+    "items": 24,
+    "object_score": 10,
+    "preference_order": 9,
+    "record_score": 10,
+    "selection": 7,
+    "viewport": 5
+   },
+   "point": {
+    "cursor": 25,
+    "items": 29,
+    "object_score": 24,
+    "preference_order": 24,
+    "record_score": 24,
+    "selection": 4,
+    "viewport": 13
+   }
+  },
+  "selection": {
+   "clear": {
+    "cursor": 3,
+    "items": 12,
+    "object_score": 5,
+    "preference_order": 4,
+    "record_score": 5,
+    "selection": 0,
+    "viewport": 5
+   },
+   "keep": {
+    "cursor": 21,
+    "items": 43,
+    "object_score": 20,
+    "preference_order": 20,
+    "record_score": 20,
+    "selection": 0,
+    "viewport": 12
+   },
+   "select": {
+    "cursor": 14,
+    "items": 17,
+    "object_score": 17,
+    "preference_order": 17,
+    "record_score": 17,
+    "selection": 17,
+    "viewport": 4
+   }
+  }
+ },
+ "gaze_modules_sha256": {
+  "gaze_record.py": "4c163435b7dd8a03231bb7279625081973e0b8bfb094e840ad5b1d1dc33fd4bf",
+  "pairing.py": "e7417ea23d9855e0c5eb51008610c22d6131729d28e19e1472d24678f8eb2d35",
+  "quality.py": "5af25942ba9dba26e02dedcec08f634a3b2a160efeb1198037549def4df130eb",
+  "replay.py": "72fa7c5b82b3ca5b861095ecbacc4c20aa3c7f61467e08bd2f01295be4878ecd",
+  "sources.py": "e873482b24be9ce06f354ca9685837eddf1d3f5f35033645a36b77c118fbfb08"
+ },
+ "generator_params": {
+  "act_from_ms": 200,
+  "items_per_session": 6,
+  "p_away": 0.2,
+  "p_clear": 0.1,
+  "p_in_order": 0.7,
+  "p_point": 0.45,
+  "p_read_on": 0.3,
+  "p_select": 0.25,
+  "p_stay_if_visible": 0.5,
+  "pause_ms": [
+   2500,
+   6000
+  ],
+  "read_on_lines": [
+   5,
+   20
+  ],
+  "scroll_before_speech_ms": 500,
+  "seed": 20261125,
+  "sessions": 12,
+  "speak_ms": [
+   2000,
+   6000
+  ],
+  "viewport_lines": 40
+ },
+ "items": [
+  {
+   "behaviour": {
+    "pointer": "parked",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "id": "s01-i1",
+   "object_score": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "report:summary-p4"
+   },
+   "preference_order": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "report:summary-p4"
+   },
+   "record_score": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "report:summary-p4"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "report:summary-p1",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "report:summary-p4"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "away",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "id": "s01-i2",
+   "object_score": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:session-2"
+   },
+   "preference_order": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:session-2"
+   },
+   "record_score": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:session-2"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "hunk:session-3",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:session-2"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "parked",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "id": "s01-i3",
+   "object_score": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "crates/ah-voice/src/call.rs:61-100"
+   },
+   "preference_order": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "crates/ah-voice/src/call.rs:61-100"
+   },
+   "record_score": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "crates/ah-voice/src/call.rs:61-100"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "hunk:call-3",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "crates/ah-voice/src/call.rs:61-100"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "away",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "id": "s01-i4",
+   "object_score": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:call-1"
+   },
+   "preference_order": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:call-1"
+   },
+   "record_score": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:call-1"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "report:summary-p4",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:call-1"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "away",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "id": "s01-i5",
+   "object_score": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "report:summary-p4"
+   },
+   "preference_order": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "report:summary-p4"
+   },
+   "record_score": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "report:summary-p4"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "report:summary-p2",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "report:summary-p4"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "point",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:spec-3"
+   },
+   "id": "s01-i6",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:spec-3"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:spec-3"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:spec-3"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "hunk:spec-3",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:test-1"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "away",
+    "read_on": true,
+    "scroll": "stay",
+    "selection": "select"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:call-2"
+   },
+   "id": "s02-i1",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:call-2"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:call-2"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:call-2"
+   },
+   "selection": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:call-2"
+   },
+   "target_ref": "hunk:call-2",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "report:summary-p4"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "away",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "select"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:session-1"
+   },
+   "id": "s02-i2",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:session-1"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:session-1"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:session-1"
+   },
+   "selection": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:session-1"
+   },
+   "target_ref": "hunk:session-1",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:call-5"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "parked",
+    "read_on": true,
+    "scroll": "scroll",
+    "selection": "select"
+   },
+   "cursor": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:config-1"
+   },
+   "id": "s02-i3",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:session-3"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:session-3"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:session-3"
+   },
+   "selection": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:session-3"
+   },
+   "target_ref": "hunk:session-3",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:session-4"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "point",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:config-1"
+   },
+   "id": "s02-i4",
+   "object_score": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:session-3"
+   },
+   "preference_order": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:session-3"
+   },
+   "record_score": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:session-3"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:session-3"
+   },
+   "target_ref": "hunk:config-1",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:session-4"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "parked",
+    "read_on": true,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:spec-2"
+   },
+   "id": "s02-i5",
+   "object_score": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:session-3"
+   },
+   "preference_order": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:session-3"
+   },
+   "record_score": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:session-3"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:session-3"
+   },
+   "target_ref": "hunk:spec-2",
+   "viewport": {
+    "correct": true,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:spec-2"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "away",
+    "read_on": true,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:test-1"
+   },
+   "id": "s02-i6",
+   "object_score": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:session-3"
+   },
+   "preference_order": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:session-3"
+   },
+   "record_score": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:session-3"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:session-3"
+   },
+   "target_ref": "hunk:spec-3",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:test-1"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "point",
+    "read_on": true,
+    "scroll": "scroll",
+    "selection": "select"
+   },
+   "cursor": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:spec-2"
+   },
+   "id": "s03-i1",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:config-3"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:config-3"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:config-3"
+   },
+   "selection": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:config-3"
+   },
+   "target_ref": "hunk:config-3",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:spec-2"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "parked",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "select"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   },
+   "id": "s03-i2",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   },
+   "selection": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   },
+   "target_ref": "crates/ah-voice/src/config.rs:40-59",
+   "viewport": {
+    "correct": true,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "point",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:config-1"
+   },
+   "id": "s03-i3",
+   "object_score": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   },
+   "preference_order": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   },
+   "record_score": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   },
+   "target_ref": "hunk:config-1",
+   "viewport": {
+    "correct": true,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:config-1"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "parked",
+    "read_on": true,
+    "scroll": "scroll",
+    "selection": "clear"
+   },
+   "cursor": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:test-1"
+   },
+   "id": "s03-i4",
+   "object_score": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:test-1"
+   },
+   "preference_order": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   },
+   "record_score": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:test-1"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   },
+   "target_ref": "hunk:test-3",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:test-1"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "point",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:test-1"
+   },
+   "id": "s03-i5",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:test-1"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:test-1"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:test-1"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "hunk:test-1",
+   "viewport": {
+    "correct": true,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:test-1"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "point",
+    "read_on": true,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:session-4"
+   },
+   "id": "s03-i6",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:session-4"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:session-4"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:session-4"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "hunk:session-4",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:config-2"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "point",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "report:summary-p4"
+   },
+   "id": "s04-i1",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "report:summary-p4"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "report:summary-p4"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "report:summary-p4"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "report:summary-p4",
+   "viewport": {
+    "correct": true,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "report:summary-p4"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "point",
+    "read_on": false,
+    "scroll": "stay",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:call-2"
+   },
+   "id": "s04-i2",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:call-2"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:call-2"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:call-2"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "hunk:call-2",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "report:summary-p4"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "parked",
+    "read_on": true,
+    "scroll": "scroll",
+    "selection": "select"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:call-3"
+   },
+   "id": "s04-i3",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:call-3"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:call-3"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:call-3"
+   },
+   "selection": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:call-3"
+   },
+   "target_ref": "hunk:call-3",
+   "viewport": {
+    "correct": true,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:call-3"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "away",
+    "read_on": true,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:session-2"
+   },
+   "id": "s04-i4",
+   "object_score": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:call-3"
+   },
+   "preference_order": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:call-3"
+   },
+   "record_score": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:call-3"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:call-3"
+   },
+   "target_ref": "hunk:session-3",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:session-2"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "away",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "clear"
+   },
+   "cursor": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "id": "s04-i5",
+   "object_score": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:session-4"
+   },
+   "preference_order": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:call-3"
+   },
+   "record_score": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:session-4"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:call-3"
+   },
+   "target_ref": "hunk:config-1",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:session-4"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "parked",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "id": "s04-i6",
+   "object_score": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:test-4"
+   },
+   "preference_order": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:test-4"
+   },
+   "record_score": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:test-4"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "ui:request-changes",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:test-4"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "away",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "id": "s05-i1",
+   "object_score": {
+    "correct": true,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:call-5"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:call-5"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:call-5"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "hunk:call-5",
+   "viewport": {
+    "correct": true,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:call-5"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "away",
+    "read_on": false,
+    "scroll": "stay",
+    "selection": "clear"
+   },
+   "cursor": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "id": "s05-i2",
+   "object_score": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:call-5"
+   },
+   "preference_order": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:call-5"
+   },
+   "record_score": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:call-5"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "hunk:session-1",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:call-5"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "parked",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "id": "s05-i3",
+   "object_score": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "report:summary-p4"
+   },
+   "preference_order": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "report:summary-p4"
+   },
+   "record_score": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "report:summary-p4"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "report:summary-p2",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "report:summary-p4"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "parked",
+    "read_on": true,
+    "scroll": "scroll",
+    "selection": "select"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:test-4"
+   },
+   "id": "s05-i4",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:test-4"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:test-4"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:test-4"
+   },
+   "selection": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:test-4"
+   },
+   "target_ref": "hunk:test-4",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:test-2"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "parked",
+    "read_on": true,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:test-4"
+   },
+   "id": "s05-i5",
+   "object_score": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:test-4"
+   },
+   "preference_order": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:test-4"
+   },
+   "record_score": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:test-4"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:test-4"
+   },
+   "target_ref": "ui:request-changes",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:test-4"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "point",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "select"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:call-4"
+   },
+   "id": "s05-i6",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:call-4"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:call-4"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:call-4"
+   },
+   "selection": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:call-4"
+   },
+   "target_ref": "hunk:call-4",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "crates/ah-voice/src/call.rs:61-100"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "parked",
+    "read_on": true,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "id": "s06-i1",
+   "object_score": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:call-1"
+   },
+   "preference_order": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:call-1"
+   },
+   "record_score": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:call-1"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "ui:approve",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:call-1"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "point",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:session-3"
+   },
+   "id": "s06-i2",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:session-3"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:session-3"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:session-3"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "hunk:session-3",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:session-2"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "parked",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   },
+   "id": "s06-i3",
+   "object_score": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   },
+   "preference_order": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   },
+   "record_score": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "hunk:session-4",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:config-2"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "point",
+    "read_on": true,
+    "scroll": "stay",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:config-2"
+   },
+   "id": "s06-i4",
+   "object_score": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:config-2"
+   },
+   "preference_order": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:config-2"
+   },
+   "record_score": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:config-2"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "hunk:config-1",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "away",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "select"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:spec-1"
+   },
+   "id": "s06-i5",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:spec-1"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:spec-1"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:spec-1"
+   },
+   "selection": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:spec-1"
+   },
+   "target_ref": "hunk:spec-1",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "away",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "select"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:spec-3"
+   },
+   "id": "s06-i6",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:spec-3"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:spec-3"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:spec-3"
+   },
+   "selection": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:spec-3"
+   },
+   "target_ref": "hunk:spec-3",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:test-1"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "away",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "clear"
+   },
+   "cursor": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "id": "s07-i1",
+   "object_score": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "crates/ah-voice/src/call.rs:61-100"
+   },
+   "preference_order": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "crates/ah-voice/src/call.rs:61-100"
+   },
+   "record_score": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "crates/ah-voice/src/call.rs:61-100"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "ui:approve",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "crates/ah-voice/src/call.rs:61-100"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "point",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:session-1"
+   },
+   "id": "s07-i2",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:session-1"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:session-1"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:session-1"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "hunk:session-1",
+   "viewport": {
+    "correct": true,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:session-1"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "point",
+    "read_on": true,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:config-1"
+   },
+   "id": "s07-i3",
+   "object_score": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:config-1"
+   },
+   "preference_order": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:config-1"
+   },
+   "record_score": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:config-1"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "hunk:session-3",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:session-4"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "away",
+    "read_on": true,
+    "scroll": "scroll",
+    "selection": "select"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   },
+   "id": "s07-i4",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   },
+   "selection": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   },
+   "target_ref": "crates/ah-voice/src/config.rs:40-59",
+   "viewport": {
+    "correct": true,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "parked",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "select"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:test-2"
+   },
+   "id": "s07-i5",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:test-2"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:test-2"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:test-2"
+   },
+   "selection": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:test-2"
+   },
+   "target_ref": "hunk:test-2",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:test-4"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "parked",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:test-2"
+   },
+   "id": "s07-i6",
+   "object_score": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:test-2"
+   },
+   "preference_order": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:test-2"
+   },
+   "record_score": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:test-2"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:test-2"
+   },
+   "target_ref": "hunk:ci-2",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:test-4"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "parked",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "clear"
+   },
+   "cursor": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "id": "s08-i1",
+   "object_score": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:session-2"
+   },
+   "preference_order": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:session-2"
+   },
+   "record_score": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:session-2"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "hunk:session-4",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:session-2"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "point",
+    "read_on": true,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "crates/ah-voice/src/call.rs:61-100"
+   },
+   "id": "s08-i2",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "crates/ah-voice/src/call.rs:61-100"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "crates/ah-voice/src/call.rs:61-100"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "crates/ah-voice/src/call.rs:61-100"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "crates/ah-voice/src/call.rs:61-100",
+   "viewport": {
+    "correct": true,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "crates/ah-voice/src/call.rs:61-100"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "point",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:call-1"
+   },
+   "id": "s08-i3",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:call-1"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:call-1"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:call-1"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "hunk:call-1",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "report:summary-p4"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "point",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:test-4"
+   },
+   "id": "s08-i4",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:test-4"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:test-4"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:test-4"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "hunk:test-4",
+   "viewport": {
+    "correct": true,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:test-4"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "parked",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:session-1"
+   },
+   "id": "s08-i5",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:session-1"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:session-1"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:session-1"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "hunk:session-1",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:call-5"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "parked",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "select"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:config-1"
+   },
+   "id": "s08-i6",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:config-1"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:config-1"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:config-1"
+   },
+   "selection": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:config-1"
+   },
+   "target_ref": "hunk:config-1",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "parked",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "id": "s09-i1",
+   "object_score": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "report:summary-p4"
+   },
+   "preference_order": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "report:summary-p4"
+   },
+   "record_score": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "report:summary-p4"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "ui:approve",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "report:summary-p4"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "point",
+    "read_on": true,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:call-4"
+   },
+   "id": "s09-i2",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:call-4"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:call-4"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:call-4"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "hunk:call-4",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "crates/ah-voice/src/call.rs:61-100"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "away",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "clear"
+   },
+   "cursor": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "id": "s09-i3",
+   "object_score": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:session-2"
+   },
+   "preference_order": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:session-2"
+   },
+   "record_score": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:session-2"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "hunk:session-3",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:session-2"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "parked",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "id": "s09-i4",
+   "object_score": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:config-2"
+   },
+   "preference_order": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:config-2"
+   },
+   "record_score": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:config-2"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "hunk:config-1",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:config-2"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "point",
+    "read_on": true,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:config-3"
+   },
+   "id": "s09-i5",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:config-3"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:config-3"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:config-3"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "hunk:config-3",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "point",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:spec-2"
+   },
+   "id": "s09-i6",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:spec-2"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:spec-2"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:spec-2"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "hunk:spec-2",
+   "viewport": {
+    "correct": true,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:spec-2"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "parked",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "clear"
+   },
+   "cursor": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "id": "s10-i1",
+   "object_score": {
+    "correct": true,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "crates/ah-voice/src/call.rs:61-100"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "crates/ah-voice/src/call.rs:61-100"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "crates/ah-voice/src/call.rs:61-100"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "crates/ah-voice/src/call.rs:61-100",
+   "viewport": {
+    "correct": true,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "crates/ah-voice/src/call.rs:61-100"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "point",
+    "read_on": true,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:call-5"
+   },
+   "id": "s10-i2",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:call-5"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:call-5"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:call-5"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "hunk:call-5",
+   "viewport": {
+    "correct": true,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:call-5"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "point",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:session-1"
+   },
+   "id": "s10-i3",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:session-1"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:session-1"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:session-1"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "hunk:session-1",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:call-5"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "point",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "clear"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:session-2"
+   },
+   "id": "s10-i4",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:session-2"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:session-2"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:session-2"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "hunk:session-2",
+   "viewport": {
+    "correct": true,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:session-2"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "parked",
+    "read_on": true,
+    "scroll": "scroll",
+    "selection": "select"
+   },
+   "cursor": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:spec-2"
+   },
+   "id": "s10-i5",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   },
+   "selection": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   },
+   "target_ref": "crates/ah-voice/src/config.rs:40-59",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:spec-1"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "away",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:spec-1"
+   },
+   "id": "s10-i6",
+   "object_score": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   },
+   "preference_order": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   },
+   "record_score": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   },
+   "target_ref": "hunk:config-3",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "point",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:spec-3"
+   },
+   "id": "s11-i1",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:spec-3"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:spec-3"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:spec-3"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "hunk:spec-3",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:spec-2"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "point",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "clear"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:call-1"
+   },
+   "id": "s11-i2",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:call-1"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:call-1"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:call-1"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "hunk:call-1",
+   "viewport": {
+    "correct": true,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:call-1"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "point",
+    "read_on": true,
+    "scroll": "stay",
+    "selection": "clear"
+   },
+   "cursor": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:call-1"
+   },
+   "id": "s11-i3",
+   "object_score": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:call-1"
+   },
+   "preference_order": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:call-1"
+   },
+   "record_score": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:call-1"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "ui:approve",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "crates/ah-voice/src/call.rs:61-100"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "away",
+    "read_on": true,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "id": "s11-i4",
+   "object_score": {
+    "correct": true,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:test-4"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:test-4"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:test-4"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "hunk:test-4",
+   "viewport": {
+    "correct": true,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:test-4"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "point",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "clear"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   },
+   "id": "s11-i5",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "crates/ah-voice/src/config.rs:40-59",
+   "viewport": {
+    "correct": true,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "point",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:call-5"
+   },
+   "id": "s11-i6",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:call-5"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:call-5"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:call-5"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "hunk:call-5",
+   "viewport": {
+    "correct": true,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:call-5"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "parked",
+    "read_on": true,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "id": "s12-i1",
+   "object_score": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "report:summary-p4"
+   },
+   "preference_order": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "report:summary-p4"
+   },
+   "record_score": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "report:summary-p4"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "report:summary-p2",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "report:summary-p4"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "point",
+    "read_on": true,
+    "scroll": "stay",
+    "selection": "select"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "report:summary-p3"
+   },
+   "id": "s12-i2",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "report:summary-p3"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "report:summary-p3"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "report:summary-p3"
+   },
+   "selection": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "report:summary-p3"
+   },
+   "target_ref": "report:summary-p3",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:call-1"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "away",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "select"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "ui:approve"
+   },
+   "id": "s12-i3",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "ui:approve"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "ui:approve"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "ui:approve"
+   },
+   "selection": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "ui:approve"
+   },
+   "target_ref": "ui:approve",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:call-2"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "parked",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "clear"
+   },
+   "cursor": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "id": "s12-i4",
+   "object_score": {
+    "correct": true,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:session-2"
+   },
+   "preference_order": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "ui:approve"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:session-2"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "ui:approve"
+   },
+   "target_ref": "hunk:session-2",
+   "viewport": {
+    "correct": true,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:session-2"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "away",
+    "read_on": false,
+    "scroll": "scroll",
+    "selection": "keep"
+   },
+   "cursor": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "id": "s12-i5",
+   "object_score": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   },
+   "preference_order": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   },
+   "record_score": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   },
+   "selection": {
+    "correct": false,
+    "decision": "no_anchor",
+    "quality": null,
+    "ref": null
+   },
+   "target_ref": "hunk:config-3",
+   "viewport": {
+    "correct": false,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "crates/ah-voice/src/config.rs:40-59"
+   }
+  },
+  {
+   "behaviour": {
+    "pointer": "point",
+    "read_on": true,
+    "scroll": "scroll",
+    "selection": "select"
+   },
+   "cursor": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.5,
+    "ref": "hunk:test-1"
+   },
+   "id": "s12-i6",
+   "object_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:test-1"
+   },
+   "preference_order": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:test-1"
+   },
+   "record_score": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:test-1"
+   },
+   "selection": {
+    "correct": true,
+    "decision": "apply",
+    "quality": 0.7,
+    "ref": "hunk:test-1"
+   },
+   "target_ref": "hunk:test-1",
+   "viewport": {
+    "correct": true,
+    "decision": "offer_choice",
+    "quality": 0.2,
+    "ref": "hunk:test-1"
+   }
+  }
+ ],
+ "manifest": {
+  "path": "corpus/i4-manifest.json",
+  "sha256": "fa26cd99f8fcc9180d6bc25cb6f3f52c3d276e3c589137e6ea309695230ecb85"
+ },
+ "meta": {
+  "command": "python3 i4_measure.py --prereg-commit 5b2c3c9847b3597868d33d42f4b608226307ae08 --date 2026-11-25 --host m4",
+  "date": "2026-11-25",
+  "host": "m4",
+  "loadavg": [
+   14.29,
+   15.73,
+   16.11
+  ],
+  "prereg_commit": "5b2c3c9847b3597868d33d42f4b608226307ae08",
+  "python": "3.13.13"
+ },
+ "milestone": "VUC-I4",
+ "prereg": {
+  "accuracy": "correct / items, with a Wilson 95 % score interval (z = 1.959964); items within a session share state, so the interval treats them as independent, which it understates",
+  "breakdown": "accuracy per pointer behaviour and per selection behaviour, so the behaviour model's probabilities can be re-weighted",
+  "combinations": {
+   "object_score": "PRIMARY, Consumers item 3 'the best-scoring object of its moment': each object's score is the sum over every baseline record on it of overlap-with-the-moment x quality; the highest wins (ties: ref)",
+   "preference_order": "Voice-Dictation-Intents 'Anchoring Feedback' order: the first of selection, cursor, viewport that has a record in the moment, then that signal's anchor",
+   "record_score": "the E1 PoC's word alignment (gaze/pairing.py record_for_moment) over all baseline records: the single record with the highest overlap x quality"
+  },
+  "correct": "an item is correct when its anchor's ref is the item's target_ref; an anchor below min_anchor_quality is counted by its top choice and also reported as offered",
+  "decision_quality": "the applied/offered decision uses the anchor's quality: the chosen record's (per signal, record_score, preference_order) or the highest quality among the records on the chosen object (object_score)",
+  "items": 72,
+  "lead_ms": 800,
+  "min_anchor_quality": 0.5,
+  "min_items": 60,
+  "moment": "an item's moment is [item start - lead_ms, item end], the E1 pairing rule for a word applied to the item's span",
+  "per_signal": "a signal's anchor is its record with the highest overlap-with-the-moment x quality (ties: later start, then ref); none overlapping: no anchor, counted wrong",
+  "records": "the traces are replayed by gaze/replay.py with eye tracking disabled, so the baseline signals give the records, with gaze/quality.py's quality (hit rate x dwell factor)",
+  "threshold": "none: no pass/fail; each figure is reported with its 95 % CI (approved 2026-11-25 by Zahary Karadjov)",
+  "weights": {
+   "cursor": 0.5,
+   "selection": 0.7,
+   "viewport": 0.2
+  },
+  "weights_source": "Eye-Tracking.md 'How quality is computed' class defaults, as gaze/quality.py has them"
+ },
+ "schema": "voice-poc.vuc-i4.export.v1",
+ "summary": {
+  "cursor": {
+   "accuracy": 0.5278,
+   "anchored": 51,
+   "applied": 51,
+   "applied_correct": 38,
+   "ci95": [
+    0.414,
+    0.6387
+   ],
+   "correct": 38,
+   "items": 72,
+   "offered": 0,
+   "offered_correct": 0,
+   "precision_ci95": [
+    0.6113,
+    0.8445
+   ],
+   "precision_when_anchored": 0.7451
+  },
+  "object_score": {
+   "accuracy": 0.5833,
+   "anchored": 72,
+   "applied": 51,
+   "applied_correct": 38,
+   "ci95": [
+    0.4681,
+    0.6901
+   ],
+   "correct": 42,
+   "items": 72,
+   "offered": 21,
+   "offered_correct": 4,
+   "precision_ci95": [
+    0.4681,
+    0.6901
+   ],
+   "precision_when_anchored": 0.5833
+  },
+  "preference_order": {
+   "accuracy": 0.5694,
+   "anchored": 72,
+   "applied": 53,
+   "applied_correct": 38,
+   "ci95": [
+    0.4544,
+    0.6774
+   ],
+   "correct": 41,
+   "items": 72,
+   "offered": 19,
+   "offered_correct": 3,
+   "precision_ci95": [
+    0.4544,
+    0.6774
+   ],
+   "precision_when_anchored": 0.5694
+  },
+  "record_score": {
+   "accuracy": 0.5833,
+   "anchored": 72,
+   "applied": 51,
+   "applied_correct": 38,
+   "ci95": [
+    0.4681,
+    0.6901
+   ],
+   "correct": 42,
+   "items": 72,
+   "offered": 21,
+   "offered_correct": 4,
+   "precision_ci95": [
+    0.4681,
+    0.6901
+   ],
+   "precision_when_anchored": 0.5833
+  },
+  "selection": {
+   "accuracy": 0.2361,
+   "anchored": 28,
+   "applied": 28,
+   "applied_correct": 17,
+   "ci95": [
+    0.153,
+    0.346
+   ],
+   "correct": 17,
+   "items": 72,
+   "offered": 0,
+   "offered_correct": 0,
+   "precision_ci95": [
+    0.4241,
+    0.7643
+   ],
+   "precision_when_anchored": 0.6071
+  },
+  "viewport": {
+   "accuracy": 0.2917,
+   "anchored": 72,
+   "applied": 0,
+   "applied_correct": 0,
+   "ci95": [
+    0.1994,
+    0.4051
+   ],
+   "correct": 21,
+   "items": 72,
+   "offered": 72,
+   "offered_correct": 21,
+   "precision_ci95": [
+    0.1994,
+    0.4051
+   ],
+   "precision_when_anchored": 0.2917
+  }
+ },
+ "test_name": "vuc_i4_baseline_anchoring_accuracy"
+}
