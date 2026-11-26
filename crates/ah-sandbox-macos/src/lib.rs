@@ -361,6 +361,7 @@ mod macos {
                 .cloned()
                 .collect();
             let pins = super::rename_pins_for_hidden_subpaths(&pinned);
+            let hidden_sockets = super::hidden_unix_socket_deny_rules(&self.deny_read_subpaths);
             for p in self.deny_read_subpaths {
                 lines.push(format!("(deny file-read* (subpath \"{}\"))", p));
                 lines.push(format!("(deny file-write* (subpath \"{}\"))", p));
@@ -406,6 +407,11 @@ mod macos {
                     &self.deny_loopback_tcp_ports,
                 ));
             }
+            // A hidden path is no socket to connect to, in either network
+            // posture: these follow every network rule, the exact-path
+            // AF_UNIX allowances and `(allow network*)` included, so they
+            // win under the last-rule reading.
+            lines.extend(hidden_sockets);
 
             // Process info and signals
             if self.deny_process_info_global {
@@ -647,6 +653,30 @@ pub fn loopback_allow_rules(ports: &[u16], denied: &[u16]) -> Vec<String> {
     rules
 }
 
+/// One `(deny network-outbound (remote unix-socket (path …)))` rule per hidden
+/// path (SDS1, note of 2026-11-25; `specs/Sandboxing/Local-Sandboxing-on-macOS.md`
+/// §5.2).
+///
+/// A `file-read*` deny does not stop `connect(2)` on a Unix socket: Seatbelt
+/// checks the connect as `network-outbound` against the socket's path, and a
+/// profile with the network allowed admits every one. So a hidden socket (the
+/// daemon's control socket in a visible `AH_HOME`) needs its own rule. The
+/// filter names the exact path, as the allowances do
+/// ([`SbplBuilder::allow_unix_socket`]); a hidden directory gets a rule for
+/// its own path only, which no socket has, and the sockets inside it stay
+/// governed by the network posture (none of Agent Harbor's hidden
+/// directories holds one).
+pub fn hidden_unix_socket_deny_rules(hidden: &[String]) -> Vec<String> {
+    let mut rules: Vec<String> = Vec::new();
+    for path in hidden {
+        let rule = format!("(deny network-outbound (remote unix-socket (path \"{path}\")))");
+        if !rules.contains(&rule) {
+            rules.push(rule);
+        }
+    }
+    rules
+}
+
 #[cfg(test)]
 mod loopback_port_tests {
     use super::{loopback_allow_rules, loopback_port_deny_rules};
@@ -669,6 +699,23 @@ mod loopback_port_tests {
                 .all(|rule| !rule.contains("network-bind") && !rule.contains("network-inbound"))
         );
         assert!(loopback_allow_rules(&[], &[]).is_empty());
+    }
+
+    /// One connect deny per hidden path, each once, by exact path.
+    #[test]
+    fn each_hidden_path_gets_exactly_one_unix_socket_deny() {
+        let hidden =
+            ["/h/ah/daemon.sock", "/h/ah/acp.sock", "/h/ah/daemon.sock"].map(str::to_string);
+        assert_eq!(
+            super::hidden_unix_socket_deny_rules(&hidden),
+            vec![
+                "(deny network-outbound (remote unix-socket (path \"/h/ah/daemon.sock\")))"
+                    .to_string(),
+                "(deny network-outbound (remote unix-socket (path \"/h/ah/acp.sock\")))"
+                    .to_string(),
+            ]
+        );
+        assert!(super::hidden_unix_socket_deny_rules(&[]).is_empty());
     }
 
     #[test]
@@ -1388,6 +1435,87 @@ mod tests {
             std::process::Command::new("/usr/bin/nc")
                 .arg("-U")
                 .arg(&other)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("run nc")
+                .success()
+        );
+    }
+
+    /// A hidden path is no Unix socket to connect to, whatever the network
+    /// posture (SDS1, note of 2026-11-25; `Local-Sandboxing-on-macOS.md`
+    /// §5.2): a read deny alone does not stop `connect(2)`, which Seatbelt
+    /// checks as `network-outbound`. With the network allowed, and with it
+    /// denied but the same path also admitted by an exact-path allowance (a
+    /// caller handing the daemon's control socket as a task-manager
+    /// socket), a socket named by `deny_read_subpath` refuses the connect and
+    /// cannot even be stat'ed, while another socket in the same directory
+    /// stays reachable. Real listeners and the real `sandbox-exec`.
+    #[test]
+    fn a_hidden_unix_socket_refuses_a_connect_in_every_network_posture() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = dir.path().canonicalize().expect("canonical tempdir");
+        let hidden = dir.join("daemon.sock");
+        let other = dir.join("tm.sock");
+        for path in [&hidden, &other] {
+            let listener = std::os::unix::net::UnixListener::bind(path).expect("bind");
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    drop(stream);
+                }
+            });
+        }
+        let base = || {
+            SbplBuilder::new()
+                .allow_read_subpath("/")
+                .allow_exec_subpath("/usr/bin")
+                .allow_exec_subpath("/bin")
+                .allow_write_subpath("/dev")
+                .allow_process_fork()
+                .deny_read_subpath(hidden.to_string_lossy().into_owned())
+        };
+        let network_allowed = base().allow_network().build();
+        let network_denied = base()
+            .allow_unix_socket(hidden.to_string_lossy().into_owned())
+            .allow_unix_socket(other.to_string_lossy().into_owned())
+            .build();
+        let run = |profile: &str, program: &str, args: &[&std::ffi::OsStr]| {
+            std::process::Command::new("/usr/bin/sandbox-exec")
+                .arg("-p")
+                .arg(profile)
+                .arg(program)
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("run sandbox-exec")
+                .success()
+        };
+        for (posture, profile) in [
+            ("network allowed", &network_allowed),
+            ("network denied", &network_denied),
+        ] {
+            assert!(
+                !run(profile, "/usr/bin/nc", &["-U".as_ref(), hidden.as_os_str()]),
+                "{posture}: the hidden socket refuses a connect:\n{profile}"
+            );
+            assert!(
+                !run(profile, "/bin/test", &["-S".as_ref(), hidden.as_os_str()]),
+                "{posture}: the hidden socket cannot be stat'ed:\n{profile}"
+            );
+            assert!(
+                run(profile, "/usr/bin/nc", &["-U".as_ref(), other.as_os_str()]),
+                "{posture}: the socket beside it is reachable:\n{profile}"
+            );
+        }
+        // The control: unsandboxed, the hidden socket is reachable.
+        assert!(
+            std::process::Command::new("/usr/bin/nc")
+                .arg("-U")
+                .arg(&hidden)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
