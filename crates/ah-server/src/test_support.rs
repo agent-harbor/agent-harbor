@@ -89,6 +89,8 @@ fn refresh_known_processes(identities: &[TestDaemonProcessIdentity]) -> System {
     if pids.is_empty() {
         return system;
     }
+    // Test support: reads process status (zombies) for a set of pids and the whole tree, which the identity helper does not report (RA-M6).
+    #[allow(clippy::disallowed_methods)]
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&pids),
         true,
@@ -153,6 +155,8 @@ impl TestDaemonEnvironment {
 
     fn snapshot_owned_process_tree(&self) -> Result<Vec<TestDaemonProcessIdentity>> {
         let mut system = System::new();
+        // Test support: reads process status (zombies) for a set of pids and the whole tree, which the identity helper does not report (RA-M6).
+        #[allow(clippy::disallowed_methods)]
         system.refresh_processes_specifics(ProcessesToUpdate::All, true, owned_tree_refresh_kind());
         let expected_executable =
             self.executable.canonicalize().unwrap_or_else(|_| self.executable.clone());
@@ -527,16 +531,8 @@ mod tests {
         let pid = child.id();
 
         // Capture the child's identity while it is unambiguously alive.
-        let mut probe = System::new();
-        probe.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&[SysPid::from_u32(pid)]),
-            true,
-            ProcessRefreshKind::new(),
-        );
-        let start_time = probe
-            .process(SysPid::from_u32(pid))
-            .expect("spawned child is visible in the process table")
-            .start_time();
+        let start_time = ah_proc_contain::identity::start_time(pid)
+            .expect("spawned child is visible in the process table");
         let identities = vec![TestDaemonProcessIdentity {
             pid,
             start_time,

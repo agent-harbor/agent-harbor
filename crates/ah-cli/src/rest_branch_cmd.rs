@@ -1489,24 +1489,8 @@ async fn spawn_branch_owner_heartbeat(
     branch_id: &str,
     workspace: &WorkspacePrepareOutput,
 ) -> Result<()> {
-    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-
-    let mut system = System::new();
-    let current = Pid::from_u32(std::process::id());
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[current]),
-        true,
-        ProcessRefreshKind::everything(),
-    );
-    let parent = system
-        .process(current)
-        .and_then(|process| process.parent())
+    let parent = ah_proc_contain::identity::parent_pid(std::process::id())
         .ok_or_else(|| anyhow::anyhow!("cannot identify branch owner process"))?;
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[parent]),
-        true,
-        ProcessRefreshKind::everything(),
-    );
     let cleanup_token = workspace
         .cleanup_token
         .as_deref()
@@ -1514,7 +1498,7 @@ async fn spawn_branch_owner_heartbeat(
         .ok_or_else(|| anyhow::anyhow!("ZFS branch owner heartbeat requires a cleanup token"))?;
     crate::agent::workspace::spawn_workspace_owner_heartbeat(
         branch_id,
-        parent.as_u32(),
+        parent,
         Some((cleanup_token, &workspace.exec_path)),
     )
     .await
