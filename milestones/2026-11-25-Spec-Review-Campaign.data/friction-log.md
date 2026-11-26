@@ -363,3 +363,12 @@ Entry format:
 - Category: environment, prompt-gap (the brief did not say to use a shallow clone or to remove it afterwards)
 - Project-agnostic? yes: scratch clones made by agents should be shallow and removed when their push is confirmed
 - Follow-up: sub-agent briefs that clone now say `--depth 1` and cleanup at the end
+
+## 2026-11-26 Manager host disk reached 7.8 GiB free; the largest owner is Agent Harbor's own data
+
+- Where: `/nix` on m4, 17:00 EET: 7.8 GiB free, 100% used (it was 11 GiB twenty minutes earlier, 20 GiB at 14:30)
+- What happened: read-only scan, nothing deleted. `~/Library/Application Support` is 43 GiB, of which `agent-harbor/repository-fetcher` is 16.2 GiB and `agent-harbor/recordings` 5.0 GiB; `~/.cache/reprobuild` is 39.8 GiB (the shared clones cache, load-bearing, must not be pruned); `~/Library/Caches` 12.2 GiB; Google 6.1 GiB. The campaign's own files are about 35 MB. No campaign process is writing
+- Expected: Agent Harbor's fetcher and recordings stores have a size bound and an eviction policy that keeps a workstation above Nix's 32 GiB min-free
+- Category: tool-gap (no disk budget for `repository-fetcher` and `recordings`)
+- Project-agnostic? yes: a long-running agent daemon that caches repositories and recordings needs a budget
+- Follow-up: reported to the operator; candidates for them or the AH owners to bound
