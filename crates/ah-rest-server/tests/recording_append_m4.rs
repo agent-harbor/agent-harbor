@@ -897,6 +897,266 @@ async fn an_uploaded_event_reaches_a_follower_promptly_body() {
     db.pool().close().await;
 }
 
+/// Runs `body` on 8 MiB worker stacks, like `append_commits_are_grouped`: the
+/// store's session load overflows a debug build's 2 MiB test thread.
+fn on_big_stacks<F>(body: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .thread_stack_size(8 << 20)
+        .enable_all()
+        .build()
+        .expect("the test's runtime");
+    runtime.block_on(async { tokio::spawn(body).await.expect("the test body") });
+}
+
+/// The marker the indexed text of uploaded event `seq` carries.
+fn index_marker(seq: u32) -> String {
+    format!("<mark-{seq}>")
+}
+
+/// Append `count` agent events to the direct session `session_id` of
+/// `origin`, numbered on from `seq`, each `len` bytes of text after its
+/// marker. Returns how long the append took.
+async fn append_marked_events(
+    client: &Client,
+    base_url: &str,
+    session_id: &str,
+    origin: &str,
+    seq: &mut u32,
+    count: usize,
+    len: usize,
+) -> Duration {
+    let records: Vec<Record> = (0..count)
+        .map(|_| {
+            *seq += 1;
+            let event = ah_rest_api_contract::SessionEvent::log(
+                ah_rest_api_contract::SessionLogLevel::Info,
+                format!("{} {}", index_marker(*seq), "w".repeat(len)),
+                None,
+                u64::from(*seq),
+            );
+            agent_record(*seq, &serde_json::to_vec(&event).expect("encode"))
+        })
+        .collect();
+    let (last, frames) = (seq.to_string(), count.to_string());
+    let sent = std::time::Instant::now();
+    let status = tokio::time::timeout(
+        Duration::from_secs(10),
+        post_binary(
+            client,
+            base_url,
+            session_id,
+            encode_frames(&records),
+            &[
+                ("X-AH-Last-Event-Seq", last.as_str()),
+                ("X-AH-Frame-Count", frames.as_str()),
+                (ah_rest_api_contract::DIRECT_SESSION_ORIGIN_HEADER, origin),
+            ],
+        ),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the append up to {last} did not answer within 10 s"));
+    assert_eq!(status, StatusCode::OK, "the append up to {last}");
+    sent.elapsed()
+}
+
+/// Wait until `session_id` has no live-append frames queued for its index.
+async fn index_queue_drained(state: &ah_rest_server::state::AppState, session_id: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while state.session_index.append_queued(session_id) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the index queue of {session_id} never drained"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The indexed text of `session_id`'s entry, one string per turn (`None`:
+/// no entry).
+async fn indexed_turns(
+    state: &ah_rest_server::state::AppState,
+    session_id: &str,
+) -> Option<Vec<String>> {
+    let store =
+        ah_rest_server::session_index::index_store_when_ready(state, Duration::from_secs(30))
+            .await
+            .expect("the index store");
+    let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+    let mut tx = state.db.begin_tenant_tx(&org).await.expect("a tenant transaction");
+    let entry = store
+        .session_index_entry(tx.as_mut(), &org, session_id)
+        .await
+        .expect("the entry");
+    tx.commit().await.expect("commit");
+    entry.map(|entry| entry.payload.turns.into_iter().map(|turn| turn.content).collect())
+}
+
+/// HHP-M5: a rebuild of a session's index entry neither holds up the
+/// session's appends nor loses the events they upload. A rebuild used to
+/// hold the session's events lock while it read, rendered, sealed and wrote
+/// the whole entry, so in a daemon's upload shape a fresh session's appends
+/// waited seconds (profile: append max 14.3 s, in the write step). It now
+/// holds the lock only for its snapshot; the frames appended meanwhile wait
+/// in the live-append queue and are added once the rebuild has written.
+///
+/// A fresh direct session uploads 2,000 events: its entry is created from
+/// its first frames, with no rebuild. A rebuild is then held right after its
+/// snapshot while 30 more appends arrive: they answer within 100 ms (p99, a
+/// debug build), and once the rebuild ends the entry holds every event's
+/// text exactly once.
+#[test]
+fn a_rebuild_neither_holds_up_appends_nor_loses_their_events() {
+    on_big_stacks(async {
+        let tmp = TempDir::new().expect("tempdir");
+        let recordings = tmp.path().join("recordings");
+        let database = tmp.path().join("hub.sqlite");
+        let (base_url, db, handle, state) =
+            spawn_recording_server_on(&recordings, Some(&database), true).await;
+        let client = Client::new();
+        let (session_id, origin) = ("rebuilt-while-appending", "rebuild-origin");
+        register_direct_session(&base_url, session_id, origin).await;
+        let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+        let mut seq = 0u32;
+
+        for _ in 0..40 {
+            append_marked_events(&client, &base_url, session_id, origin, &mut seq, 50, 400).await;
+        }
+        index_queue_drained(&state, session_id).await;
+        assert_eq!(
+            state.session_index.entries_created_from_frames(session_id),
+            1,
+            "a fresh session's entry is created from its first frames"
+        );
+        assert_eq!(
+            state.session_index.rebuilds_scheduled(session_id),
+            0,
+            "with no rebuild"
+        );
+
+        let (mut held, permits) = state.session_index.hold_rebuilds_after_snapshot();
+        ah_rest_server::session_index::schedule_rebuild(&state, &org, session_id);
+        let snapshotted = tokio::time::timeout(Duration::from_secs(60), held.recv())
+            .await
+            .expect("the rebuild takes its snapshot");
+        assert_eq!(snapshotted.as_deref(), Some(session_id));
+
+        let mut latencies = Vec::new();
+        for round in 0..30 {
+            latencies.push(
+                append_marked_events(&client, &base_url, session_id, origin, &mut seq, 20, 400)
+                    .await,
+            );
+            if round == 10 {
+                // Past a debounce window: the queue's flusher meets the
+                // running rebuild and keeps its frames.
+                tokio::time::sleep(Duration::from_millis(700)).await;
+            }
+        }
+        latencies.sort();
+        let p99 = latencies[(latencies.len() - 1) * 99 / 100];
+        assert!(
+            p99 < Duration::from_millis(100),
+            "appends during the rebuild: p99 {p99:?} (all: {latencies:?})"
+        );
+
+        permits.add_permits(1);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        while state.session_index.rebuilds_done(session_id) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the rebuild never ended"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        index_queue_drained(&state, session_id).await;
+
+        let turns = indexed_turns(&state, session_id).await.expect("the session's entry");
+        let text = turns.join("\n");
+        let wrong: Vec<(u32, usize)> = (1..=seq)
+            .map(|n| (n, text.matches(&index_marker(n)).count()))
+            .filter(|(_, count)| *count != 1)
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "every uploaded event is indexed exactly once; (event, times) otherwise: {wrong:?}"
+        );
+        assert_eq!(state.session_index.rebuilds_discarded(session_id), 0);
+
+        handle.abort();
+        let _ = handle.await;
+        db.pool().close().await;
+    });
+}
+
+/// HHP-M5: a re-import while a rebuild runs without the session's events
+/// lock makes the rebuild's entry stale (the recording it read is gone); the
+/// rebuild sees the advanced recording generation and removes the entry it
+/// wrote. The test advances the generation the way a re-import does, while
+/// the rebuild is held after its snapshot.
+#[test]
+fn a_rebuild_overtaken_by_a_reimport_discards_its_entry() {
+    on_big_stacks(async {
+        let tmp = TempDir::new().expect("tempdir");
+        let recordings = tmp.path().join("recordings");
+        let database = tmp.path().join("hub.sqlite");
+        let (base_url, db, handle, state) =
+            spawn_recording_server_on(&recordings, Some(&database), true).await;
+        let client = Client::new();
+        let (session_id, origin) = ("overtaken-rebuild", "rebuild-origin");
+        register_direct_session(&base_url, session_id, origin).await;
+        let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+        let mut seq = 0u32;
+        for _ in 0..5 {
+            append_marked_events(&client, &base_url, session_id, origin, &mut seq, 20, 200).await;
+        }
+        index_queue_drained(&state, session_id).await;
+        assert!(
+            indexed_turns(&state, session_id).await.is_some(),
+            "premise: an entry"
+        );
+
+        let (mut held, permits) = state.session_index.hold_rebuilds_after_snapshot();
+        ah_rest_server::session_index::schedule_rebuild(&state, &org, session_id);
+        let snapshotted = tokio::time::timeout(Duration::from_secs(60), held.recv())
+            .await
+            .expect("the rebuild takes its snapshot");
+        assert_eq!(snapshotted.as_deref(), Some(session_id));
+        // A re-import advances the recording generation (here: starts it).
+        let mut tx = db.begin_tenant_tx(&org).await.expect("a tenant transaction");
+        ah_local_db::RecordingGenerations::start(tx.as_mut(), &org, session_id)
+            .await
+            .expect("advance the recording generation");
+        tx.commit().await.expect("commit");
+
+        permits.add_permits(1);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        while state.session_index.rebuilds_done(session_id) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the rebuild never ended"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            state.session_index.rebuilds_discarded(session_id),
+            1,
+            "the rebuild saw the new generation"
+        );
+        assert!(
+            indexed_turns(&state, session_id).await.is_none(),
+            "the stale entry is removed"
+        );
+
+        handle.abort();
+        let _ = handle.await;
+        db.pool().close().await;
+    });
+}
+
 /// How many transactions the server's recording-summary maintainer has
 /// committed (0 where the server keeps no summaries).
 fn fold_commits(state: &ah_rest_server::state::AppState) -> u64 {
