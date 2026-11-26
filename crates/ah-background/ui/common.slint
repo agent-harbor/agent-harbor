@@ -43,6 +43,10 @@ export component Pressable inherits Rectangle {
     horizontal-stretch: 0;
     in property <bool> takes-focus: true;
     in property <string> label;
+    // The keyboard focus ring; a window with its own accent (the Fleet
+    // popup) sets both from its style, the launcher keeps these.
+    in property <color> ring-color: Theme.accent;
+    in property <length> ring-width: 1.5px;
     callback clicked();
     out property <bool> has-hover: touch.has-hover;
     out property <bool> keyboard-focus: focus.has-focus && show-ring;
@@ -82,7 +86,7 @@ export component Pressable inherits Rectangle {
     Rectangle {
         visible: root.keyboard-focus;
         border-radius: root.border-radius;
-        border-width: 1.5px;
-        border-color: Theme.accent;
+        border-width: root.ring-width;
+        border-color: root.ring-color;
     }
 }

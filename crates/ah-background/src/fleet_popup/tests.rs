@@ -9,23 +9,42 @@
 //! spec's worded examples (Fleet-Summary.md § Balance, § Vital signs); the
 //! view model is built from the shared fixtures
 //! (`specs/Fleet-Balance/fixtures/`), which are the API's own response
-//! bodies, read by path from the repository root.
+//! bodies, read by path from the repository root. The view model draws at
+//! the window's own `FleetPopupStyle` metrics, read from a real
+//! `FleetPopupWindow` created on Slint's testing backend
+//! (`i_slint_backend_testing::init_no_event_loop`): the style global exists
+//! only in a component instance, and the testing backend is the platform
+//! that needs no window server; it fakes nothing the view model reads.
 
 use std::path::PathBuf;
 
 use super::{
     DEFAULT_POPUP_KEEP,
     derive::{self, Factor, NearLimitState, PracticalLimitInput},
-    parse_popup_keep,
+    parse_popup_keep, popup_metrics,
     reads::{
         self, AccountLimits, Availability, BalancePool, ExecutorCpu, PoolUnknown, PopupInput,
         Remedy,
     },
-    view_model::{Indicator, PopupTarget, PopupView, Role, RowKind, build_popup_view},
+    view_model::{
+        Indicator, PopupMetrics, PopupTarget, PopupView, Role, RowKind, build_popup_view,
+    },
 };
 use crate::tray_activity::ActivityState;
 
-const PLOT_WIDTH: f32 = 324.0;
+thread_local! {
+    /// The style's metrics, read once per test thread (Slint's platform is
+    /// per thread).
+    static METRICS: PopupMetrics = {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = crate::FleetPopupWindow::new().expect("a Fleet popup window");
+        popup_metrics(&window)
+    };
+}
+
+fn metrics() -> PopupMetrics {
+    METRICS.with(|metrics| *metrics)
+}
 
 fn fixtures() -> PathBuf {
     reads::fixtures_root(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
@@ -36,7 +55,7 @@ fn case(name: &str) -> PopupInput {
 }
 
 fn view(name: &str) -> PopupView {
-    build_popup_view(&case(name), PLOT_WIDTH)
+    build_popup_view(&case(name), &metrics())
 }
 
 fn texts(view: &PopupView, kind: RowKind) -> Vec<String> {
@@ -464,7 +483,7 @@ fn the_saving_line_needs_a_recorded_price() {
             by_model.subscription_cost_usd = None;
         }
     }
-    assert!(texts(&build_popup_view(&input, PLOT_WIDTH), RowKind::Saving).is_empty());
+    assert!(texts(&build_popup_view(&input, &metrics()), RowKind::Saving).is_empty());
 }
 
 #[test]
@@ -729,4 +748,136 @@ fn no_dollar_figure_but_the_saving_line() {
             }
         }
     }
+}
+
+/// Fleet-Summary.md § Accessibility: "dashed frames on unavailable data".
+/// On a server of today the remedies' gap, the CPU indicator (G4 is a gap)
+/// and the "Not measured" waste line are unavailable; with every read
+/// served, nothing is.
+#[test]
+fn unavailable_data_is_drawn_in_a_dashed_frame() {
+    let today = view("today");
+    let gap = today.rows_of(RowKind::Gap).next().expect("the remedies' gap");
+    assert!(gap.unavailable, "the remedies' gap");
+    let cpu = today.rows_of(RowKind::Indicator).nth(2).expect("the CPU indicator");
+    assert!(cpu.unavailable, "the CPU gap: {}", cpu.note);
+    let waste = today
+        .rows
+        .iter()
+        .find(|row| row.text.starts_with("Not measured: "))
+        .expect("the waste line");
+    assert!(waste.unavailable, "{}", waste.text);
+    // Collecting since the popup opened is not a gap: the frames extend it.
+    let sessions = today.rows_of(RowKind::Indicator).next().expect("sessions");
+    assert!(!sessions.unavailable, "{}", sessions.note);
+    for name in ["busy", "calm", "stale"] {
+        let v = view(name);
+        let marked: Vec<&str> = v
+            .rows
+            .iter()
+            .filter(|row| row.unavailable)
+            .map(|row| row.text.as_str())
+            .collect();
+        assert!(marked.is_empty(), "{name}: {marked:?}");
+    }
+}
+
+/// Fleet-Popup.md § Testing Strategy's states the shared fixtures lack (two
+/// binding, balanced, unknown, no remedies), derived in code from `calm`
+/// with the WebUI stories' supplies (`BALANCE_SHAPES`,
+/// webui/app/src/stand-ins/fleet-pulse.ts). The sentences are
+/// Fleet-Summary.md § Balance's wordings, filled in by hand.
+#[test]
+fn derived_cases_render_two_binding_balanced_unknown_and_no_remedies() {
+    let names = reads::fleet_popup_case_names();
+    for name in ["two-binding", "balanced", "unknown", "no-remedies"] {
+        assert!(names.contains(&name), "{name} not in {names:?}");
+    }
+
+    let two = view("two-binding");
+    assert_eq!(
+        texts(&two, RowKind::Verdict),
+        [
+            "The current bottleneck is ready work and machines: 6 sessions can run; 15 could without them."
+        ]
+    );
+    let names: Vec<String> = two.rows_of(RowKind::Capacity).map(|r| r.accessible.clone()).collect();
+    assert_eq!(
+        names,
+        [
+            "You: 15 sessions. Show the operator details",
+            "Inference: 18 sessions. Show the inference details",
+            "Machines: 6 sessions, the bottleneck. Show the compute details",
+            "Ready work: 6.2 sessions, the bottleneck. Show the backlog details",
+        ]
+    );
+
+    let balanced = view("balanced");
+    assert_eq!(
+        texts(&balanced, RowKind::Verdict),
+        ["There is no bottleneck: the four capacities are balanced at 9 sessions."]
+    );
+    assert!(balanced.rows_of(RowKind::Capacity).all(|row| !row.strong));
+
+    let unknown = view("unknown");
+    assert_eq!(
+        texts(&unknown, RowKind::Verdict),
+        ["The current bottleneck is not known: operator not measured."]
+    );
+    let you = unknown.rows_of(RowKind::Capacity).next().expect("You");
+    assert!(
+        you.value.is_empty() && !you.detail.is_empty(),
+        "an unmeasured operator shows what it reports today: {you:?}"
+    );
+
+    let none = view("no-remedies");
+    assert_eq!(
+        texts(&none, RowKind::Verdict),
+        texts(&view("calm"), RowKind::Verdict),
+        "the same balance as calm"
+    );
+    assert_eq!(none.rows_of(RowKind::Remedy).count(), 0);
+    assert_eq!(none.rows_of(RowKind::Gap).count(), 0, "served, just empty");
+    assert!(
+        !texts(&none, RowKind::Heading)
+            .contains(&"What's left before the practical limit".to_owned())
+    );
+}
+
+/// The CPU indicator's name says "Fleet CPU" as its title does
+/// (Fleet-Summary.md § Tray presentation), not lower-cased.
+#[test]
+fn the_cpu_indicator_is_named_fleet_cpu() {
+    let v = view("busy");
+    let cpu = v.rows_of(RowKind::Indicator).nth(2).expect("the CPU indicator");
+    assert!(
+        cpu.accessible.starts_with("Fleet CPU, the last hour: ")
+            && cpu.accessible.ends_with(". Show the Fleet CPU details"),
+        "{}",
+        cpu.accessible
+    );
+    assert!(!cpu.accessible.contains("cpu"), "{}", cpu.accessible);
+}
+
+/// The saving's period is G10's window (`from`/`to`), in the words the
+/// dialog uses for it (`SPAN_WORDS`, FleetDialog.tsx), the week as the tray
+/// presentation words it ("this week").
+#[test]
+fn the_saving_line_names_the_window_g10_covers() {
+    let with_window = |from: &str, to: &str| {
+        let mut input = case("busy");
+        if let Some(reads) = input.reads.as_mut() {
+            if let reads::Read::Ready(by_model) = &mut reads.by_model {
+                by_model.from = Some(from.to_owned());
+                by_model.to = Some(to.to_owned());
+            }
+        }
+        texts(&build_popup_view(&input, &metrics()), RowKind::Saving)
+    };
+    let week = with_window("2026-11-17T11:30:00Z", "2026-11-24T11:30:00Z");
+    assert!(week[0].ends_with(" this week"), "{week:?}");
+    let day = with_window("2026-11-23T11:30:00Z", "2026-11-24T11:30:00Z");
+    assert!(day[0].ends_with(" over the last 24 h"), "{day:?}");
+    let month = with_window("2026-10-25T11:30:00Z", "2026-11-24T11:30:00Z");
+    assert!(month[0].ends_with(" over the last 30 days"), "{month:?}");
 }

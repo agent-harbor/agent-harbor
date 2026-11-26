@@ -27,9 +27,9 @@ use std::{
 use anyhow::Context;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
-pub mod derive;
-pub mod plot;
-pub mod reads;
+pub(crate) mod derive;
+pub(crate) mod plot;
+pub(crate) mod reads;
 pub mod view_model;
 
 #[cfg(test)]
@@ -39,16 +39,13 @@ use crate::{
     FleetPlotLine, FleetPopupLink, FleetPopupRow, FleetPopupStyle, FleetPopupWindow, Theme,
 };
 use reads::PopupInput;
-use view_model::{PopupTarget, PopupView, build_popup_view};
+use view_model::{PopupMetrics, PopupTarget, PopupView, build_popup_view};
 
 /// Seconds a hidden popup window is kept before it is destroyed.
 pub const POPUP_KEEP_SECS_ENV_VAR: &str = "AH_BACKGROUND_POPUP_KEEP_SECS";
 pub const DEFAULT_POPUP_KEEP: Duration = Duration::from_secs(300);
 /// A longer keep is refused: the window's memory would stay for good.
 pub const MAX_POPUP_KEEP: Duration = Duration::from_secs(24 * 60 * 60);
-/// The window's size in logical pixels (Fleet-Popup.md § Window).
-pub const POPUP_WIDTH: u32 = 360;
-pub const POPUP_MAX_HEIGHT: u32 = 560;
 pub const FLEET_POPUP_CAPTURE_THEMES: &[&str] = &["dark", "light"];
 
 /// The keep time from the variable's value, and a warning when the value is
@@ -112,7 +109,7 @@ fn slint_rows(view: &PopupView) -> (Vec<FleetPopupRow>, Vec<PopupTarget>) {
                 .map(|line| FleetPlotLine {
                     commands: SharedString::from(line.commands.as_str()),
                     role: SharedString::from(line.role.key()),
-                    width: line.width,
+                    weight: SharedString::from(line.weight.key()),
                 })
                 .collect();
             FleetPopupRow {
@@ -125,6 +122,7 @@ fn slint_rows(view: &PopupView) -> (Vec<FleetPopupRow>, Vec<PopupTarget>) {
                 fraction: row.fraction,
                 rule: row.rule,
                 strong: row.strong,
+                unavailable: row.unavailable,
                 lines: ModelRc::new(VecModel::from(lines)),
                 note: row.note.as_str().into(),
                 target,
@@ -139,13 +137,29 @@ fn slint_rows(view: &PopupView) -> (Vec<FleetPopupRow>, Vec<PopupTarget>) {
 /// Puts `view` in `window`; returns the targets the rows' indices name.
 pub fn apply_popup_view(window: &FleetPopupWindow, view: &PopupView) -> Vec<PopupTarget> {
     let (rows, targets) = slint_rows(view);
+    window.set_capacity_widest_label(view.widest_capacity_label().into());
     window.set_rows(ModelRc::new(VecModel::from(rows)));
     targets
 }
 
-/// The plots' width the window draws them at (its style global's).
-pub fn popup_plot_width(window: &FleetPopupWindow) -> f32 {
-    window.global::<FleetPopupStyle>().get_plot_width()
+/// The geometry the view model draws at, from the window's style global
+/// (the one source of the popup's visual constants).
+pub fn popup_metrics(window: &FleetPopupWindow) -> PopupMetrics {
+    let style = window.global::<FleetPopupStyle>();
+    PopupMetrics {
+        plot_width: style.get_plot_width(),
+        plot_height: style.get_plot_height(),
+        plot_dash: (style.get_plot_dash(), style.get_plot_dash_gap()),
+        plot_tick: style.get_plot_tick(),
+        plot_headroom: f64::from(style.get_plot_headroom()),
+        burn_target_headroom: f64::from(style.get_burn_target_headroom()),
+        capacity_headroom: f64::from(style.get_capacity_headroom()),
+    }
+}
+
+/// The window's width in logical pixels (`FleetPopupStyle.width`).
+pub fn popup_width(window: &FleetPopupWindow) -> f32 {
+    window.global::<FleetPopupStyle>().get_width()
 }
 
 type TargetHandler = Rc<dyn Fn(PopupTarget)>;
@@ -274,10 +288,10 @@ impl FleetPopupController {
         };
         let theme = self.inner.theme.borrow().clone().unwrap_or_default();
         window.global::<Theme>().set_override(theme.into());
-        let view = build_popup_view(input, popup_plot_width(&window));
+        let view = build_popup_view(input, &popup_metrics(&window));
         *self.inner.targets.borrow_mut() = apply_popup_view(&window, &view);
         window.window().set_size(slint::LogicalSize::new(
-            POPUP_WIDTH as f32,
+            popup_width(&window),
             window.get_popup_height(),
         ));
         window.show().context("showing the Fleet popup")?;
@@ -311,11 +325,12 @@ impl FleetPopupController {
 
 pub fn fleet_popup_capture_file_name(
     case: &str,
+    width: u32,
     height: u32,
     backend: &str,
     theme: &str,
 ) -> String {
-    format!("fleet-popup-{case}-{POPUP_WIDTH}x{height}-{backend}-{theme}.png")
+    format!("fleet-popup-{case}-{width}x{height}-{backend}-{theme}.png")
 }
 
 /// `--capture-fleet-popup <DIR>`: every case of the shared fixtures (read
@@ -338,14 +353,16 @@ pub(crate) fn capture_fleet_popup(output_dir: PathBuf) -> anyhow::Result<()> {
             controller.open(&input)?;
             let window =
                 controller.window_weak().and_then(|w| w.upgrade()).context("the popup window")?;
+            let width = popup_width(&window);
             for (dir, height) in [
                 (&output_dir, window.get_popup_height()),
                 (&full_dir, window.get_content_height()),
             ] {
-                window.window().set_size(slint::LogicalSize::new(POPUP_WIDTH as f32, height));
+                window.window().set_size(slint::LogicalSize::new(width, height));
                 window.window().request_redraw();
                 let path = dir.join(fleet_popup_capture_file_name(
                     case,
+                    width.round() as u32,
                     height.round() as u32,
                     backend,
                     theme,

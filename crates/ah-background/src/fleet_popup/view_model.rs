@@ -28,11 +28,50 @@ pub const SESSIONS_STEP_MS: i64 = 300_000;
 /// minutes for the CPU, Fleet-Summary.md § Fleet CPU over time; the same for
 /// the activity, whose samples come every 15 s).
 pub const MAX_GAP_MS: i64 = 180_000;
-/// The plots' height in logical pixels (Fleet-Summary.md § Tray
-/// presentation: "each a 24 px plot"); `FleetPopupStyle.plot-height` draws it.
-pub const PLOT_HEIGHT: f32 = 24.0;
 /// How many remedies the tray lists (Fleet-Summary.md § Remedies).
 pub const TRAY_REMEDY_COUNT: usize = 2;
+
+/// The geometry the view model draws at: the plots' size, dashes and ticks,
+/// and the scales' headroom. Every value is `FleetPopupStyle`'s
+/// (`ui/fleet_popup.slint`), read from the window ([`super::popup_metrics`]),
+/// so the style global is the one source of the popup's visual constants.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PopupMetrics {
+    /// The plots' size in logical pixels.
+    pub plot_width: f32,
+    pub plot_height: f32,
+    /// A dashed plot line's on and off lengths.
+    pub plot_dash: (f32, f32),
+    /// The ticks where a series leaves the plot above it.
+    pub plot_tick: f32,
+    /// A plot's top over its highest value.
+    pub plot_headroom: f64,
+    /// The burn plot's top over its target.
+    pub burn_target_headroom: f64,
+    /// The capacity bars' scale over the largest capacity.
+    pub capacity_headroom: f64,
+}
+
+/// A plot line's stroke weight; `FleetPopupStyle.plot-stroke` gives its width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineWeight {
+    /// The indicator's own series.
+    Main,
+    /// A second series on the same plot (the waiting sessions).
+    Second,
+    /// Rules and the CPU's faint high and low loads.
+    Thin,
+}
+
+impl LineWeight {
+    pub fn key(self) -> &'static str {
+        match self {
+            LineWeight::Main => "main",
+            LineWeight::Second => "second",
+            LineWeight::Thin => "thin",
+        }
+    }
+}
 
 /// A colour, by meaning; `FleetPopupStyle.role-color` maps it per theme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,7 +249,7 @@ impl RowKind {
 pub struct PlotLine {
     pub commands: String,
     pub role: Role,
-    pub width: f32,
+    pub weight: LineWeight,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -230,6 +269,9 @@ pub struct PopupRow {
     pub fraction: f32,
     pub rule: f32,
     pub strong: bool,
+    /// The row stands for a read the server does not serve: the window
+    /// draws it in a dashed frame (Fleet-Summary.md § Accessibility).
+    pub unavailable: bool,
     pub lines: Vec<PlotLine>,
     pub note: String,
     pub target: Option<PopupTarget>,
@@ -250,6 +292,7 @@ impl PopupRow {
             fraction: 0.0,
             rule: 0.0,
             strong: false,
+            unavailable: false,
             lines: Vec::new(),
             note: String::new(),
             target: None,
@@ -265,6 +308,13 @@ impl PopupRow {
 
     fn detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = detail.into();
+        self
+    }
+
+    /// Marks an indicator whose read is a gap: its note (the gap's words)
+    /// is drawn in a dashed frame.
+    fn gap_note_if(mut self, gap: bool) -> Self {
+        self.unavailable = gap && !self.note.is_empty();
         self
     }
 }
@@ -310,10 +360,19 @@ impl PopupView {
     pub fn rows_of(&self, kind: RowKind) -> impl Iterator<Item = &PopupRow> {
         self.rows.iter().filter(move |row| row.kind == kind)
     }
+
+    /// The longest capacity name, which the window measures to size the
+    /// capacity rows' label column (empty without capacity rows).
+    pub fn widest_capacity_label(&self) -> &str {
+        self.rows_of(RowKind::Capacity)
+            .map(|row| row.text.as_str())
+            .max_by_key(|text| text.chars().count())
+            .unwrap_or_default()
+    }
 }
 
-/// The popup for `input`, its plots `plot_width` logical pixels wide.
-pub fn build_popup_view(input: &PopupInput, plot_width: f32) -> PopupView {
+/// The popup for `input`, drawn at `metrics`.
+pub fn build_popup_view(input: &PopupInput, metrics: &PopupMetrics) -> PopupView {
     let mut rows = Vec::new();
     let Some(reads) = &input.reads else {
         // Fleet-Popup.md § When the daemon is asleep: with no snapshot at
@@ -331,25 +390,45 @@ pub fn build_popup_view(input: &PopupInput, plot_width: f32) -> PopupView {
     let facts = Facts::new(reads);
     header_rows(&mut rows, reads, &facts, input);
     if let Some(saving) = reads.by_model.ready().and_then(derive::subscription_saving) {
-        rows.push(
-            PopupRow::new(
-                RowKind::Saving,
-                format!("Subscriptions saved {} this week", derive::usd(saving)),
-            )
-            .role(Role::Success),
-        );
+        let period = reads.by_model.ready().and_then(saving_period);
+        let text = match period {
+            Some(period) => format!("Subscriptions saved {} {period}", derive::usd(saving)),
+            None => format!("Subscriptions saved {}", derive::usd(saving)),
+        };
+        rows.push(PopupRow::new(RowKind::Saving, text).role(Role::Success));
     }
     rows.push(PopupRow::new(RowKind::Divider, ""));
-    indicator_rows(&mut rows, reads, &facts, plot_width);
+    indicator_rows(&mut rows, reads, &facts, metrics);
     rows.push(PopupRow::new(RowKind::Divider, ""));
     verdict_rows(&mut rows, reads);
     rows.push(PopupRow::new(RowKind::Divider, ""));
-    capacity_rows(&mut rows, reads, &facts);
+    capacity_rows(&mut rows, reads, &facts, metrics);
     rows.push(PopupRow::new(RowKind::Divider, ""));
     waste_rows(&mut rows, reads);
     rows.push(PopupRow::new(RowKind::Divider, ""));
     rows.push(footer_row());
     PopupView { rows }
+}
+
+/// The saving's period: G10's window (`from` to `to`) in the dialog's words
+/// for a span (`SPAN_WORDS`, FleetDialog.tsx), the week as the tray
+/// presentation says it (Fleet-Summary.md § Tray presentation: "this
+/// week"). `None` when the read carries no window.
+fn saving_period(by_model: &super::reads::TokensByModel) -> Option<String> {
+    const HOUR_MS: i64 = 3_600_000;
+    const DAY_MS: i64 = 24 * HOUR_MS;
+    let from = parse_time_ms(by_model.from.as_deref()?).ok()?;
+    let to = parse_time_ms(by_model.to.as_deref()?).ok()?;
+    let hours = ((to - from) as f64 / HOUR_MS as f64).round() as i64;
+    if hours <= 0 {
+        return None;
+    }
+    Some(match hours {
+        h if h * HOUR_MS == 7 * DAY_MS => "this week".to_owned(),
+        h if h <= 24 => format!("over the last {h} h"),
+        h if h % 24 == 0 => format!("over the last {} days", h / 24),
+        h => format!("over the last {h} h"),
+    })
 }
 
 /// The numbers several sections share, derived once.
@@ -550,6 +629,17 @@ fn max_value(points: &[(i64, Option<f64>)]) -> f64 {
     points.iter().filter_map(|p| p.1).fold(0.0, f64::max)
 }
 
+/// An indicator's spoken name in "Show the … details": its title, in the
+/// title's own casing but for the common nouns ("sessions", "token burn";
+/// "Fleet CPU" stays as written).
+fn indicator_name(indicator: Indicator) -> &'static str {
+    match indicator {
+        Indicator::Sessions => "sessions",
+        Indicator::Burn => "token burn",
+        Indicator::Cpu => "Fleet CPU",
+    }
+}
+
 fn indicator_row(
     indicator: Indicator,
     title: &str,
@@ -569,7 +659,7 @@ fn indicator_row(
     row.target = Some(PopupTarget::Indicator(indicator));
     row.accessible = format!(
         "{title}, the last hour: {spoken}. Show the {} details",
-        title.to_lowercase()
+        indicator_name(indicator)
     );
     row
 }
@@ -577,11 +667,18 @@ fn indicator_row(
 /// The three indicators (Fleet-Summary.md § Tray presentation; the tiles of
 /// `IndicatorRow`, FleetDialog.tsx): the numbers above a 24 px plot of the
 /// last hour.
-fn indicator_rows(rows: &mut Vec<PopupRow>, reads: &FleetReads, facts: &Facts, plot_width: f32) {
+fn indicator_rows(
+    rows: &mut Vec<PopupRow>,
+    reads: &FleetReads,
+    facts: &Facts,
+    metrics: &PopupMetrics,
+) {
     let to = reads.as_of_ms;
     let frame_box = |top: f64| PlotFrame {
-        width: plot_width,
-        height: PLOT_HEIGHT,
+        width: metrics.plot_width,
+        height: metrics.plot_height,
+        dash: metrics.plot_dash,
+        tick: metrics.plot_tick,
         from_ms: to - INDICATOR_WINDOW_MS,
         to_ms: to,
         top,
@@ -607,7 +704,8 @@ fn indicator_rows(rows: &mut Vec<PopupRow>, reads: &FleetReads, facts: &Facts, p
         |s| Some(s.active_agents),
         frame.map(|f| f64::from(f.active_agents)),
     );
-    let sessions_box = frame_box(max_value(&working).max(max_value(&waiting)).max(1.0) * 1.15);
+    let sessions_box =
+        frame_box(max_value(&working).max(max_value(&waiting)).max(1.0) * metrics.plot_headroom);
     let step_gap = 2 * SESSIONS_STEP_MS;
     let mut detail = vec![format!(
         "{} working",
@@ -623,26 +721,29 @@ fn indicator_rows(rows: &mut Vec<PopupRow>, reads: &FleetReads, facts: &Facts, p
         None => {}
     }
     let sessions_detail = detail.join(" · ");
-    rows.push(indicator_row(
-        Indicator::Sessions,
-        "Sessions",
-        sessions_detail.clone(),
-        Role::Secondary,
-        vec![
-            PlotLine {
-                commands: plot::step_line(&sessions_box, &working, step_gap),
-                role: Role::Brand,
-                width: 1.5,
-            },
-            PlotLine {
-                commands: plot::dashed_step_line(&sessions_box, &waiting, step_gap),
-                role: Role::WaitingLine,
-                width: 1.25,
-            },
-        ],
-        derive::empty_chart(covered(&raw_working), stream_down).map(str::to_owned),
-        format!("{sessions_detail}; working sessions and those waiting on you"),
-    ));
+    rows.push(
+        indicator_row(
+            Indicator::Sessions,
+            "Sessions",
+            sessions_detail.clone(),
+            Role::Secondary,
+            vec![
+                PlotLine {
+                    commands: plot::step_line(&sessions_box, &working, step_gap),
+                    role: Role::Brand,
+                    weight: LineWeight::Main,
+                },
+                PlotLine {
+                    commands: plot::dashed_step_line(&sessions_box, &waiting, step_gap),
+                    role: Role::WaitingLine,
+                    weight: LineWeight::Second,
+                },
+            ],
+            derive::empty_chart(covered(&raw_working), stream_down).map(str::to_owned),
+            format!("{sessions_detail}; working sessions and those waiting on you"),
+        )
+        .gap_note_if(stream_down),
+    );
 
     // Token burn against its target.
     let rate = activity_points(
@@ -693,31 +794,34 @@ fn indicator_rows(rows: &mut Vec<PopupRow>, reads: &FleetReads, facts: &Facts, p
         ),
     };
     let burn_box = frame_box(if target > 0.0 {
-        target * 1.5
+        target * metrics.burn_target_headroom
     } else {
-        max_value(&rate).max(1.0) * 1.15
+        max_value(&rate).max(1.0) * metrics.plot_headroom
     });
     let mut burn_lines = vec![PlotLine {
         commands: plot::monotone(&burn_box, &rate, MAX_GAP_MS),
         role: Role::Brand,
-        width: 1.5,
+        weight: LineWeight::Main,
     }];
     if target > 0.0 {
         burn_lines.push(PlotLine {
             commands: plot::rule(&burn_box, target, true),
             role: Role::Secondary,
-            width: 1.0,
+            weight: LineWeight::Thin,
         });
     }
-    rows.push(indicator_row(
-        Indicator::Burn,
-        "Token burn",
-        burn_detail,
-        burn_role,
-        burn_lines,
-        derive::empty_chart(covered(&rate), stream_down).map(str::to_owned),
-        burn_spoken,
-    ));
+    rows.push(
+        indicator_row(
+            Indicator::Burn,
+            "Token burn",
+            burn_detail,
+            burn_role,
+            burn_lines,
+            derive::empty_chart(covered(&rate), stream_down).map(str::to_owned),
+            burn_spoken,
+        )
+        .gap_note_if(stream_down),
+    );
 
     // Fleet CPU: the average, highest and lowest loads against the ideal,
     // the machines' status in the corner.
@@ -774,32 +878,33 @@ fn indicator_rows(rows: &mut Vec<PopupRow>, reads: &FleetReads, facts: &Facts, p
             PlotLine {
                 commands: plot::rule(&cpu_box, CPU_TARGET, false),
                 role: Role::Muted,
-                width: 1.0,
+                weight: LineWeight::Thin,
             },
             PlotLine {
                 commands: plot::dashed_polyline(&cpu_box, &lows, MAX_GAP_MS),
                 role: Role::BrandFaint,
-                width: 1.0,
+                weight: LineWeight::Thin,
             },
             PlotLine {
                 commands: plot::polyline(&cpu_box, &highs, MAX_GAP_MS),
                 role: Role::BrandFaint,
-                width: 1.0,
+                weight: LineWeight::Thin,
             },
             PlotLine {
                 commands: plot::ticks_above(&cpu_box, &highs),
                 role: Role::BrandFaint,
-                width: 1.0,
+                weight: LineWeight::Thin,
             },
             PlotLine {
                 commands: plot::polyline(&cpu_box, &means, MAX_GAP_MS),
                 role: Role::Brand,
-                width: 1.5,
+                weight: LineWeight::Main,
             },
         ],
         cpu_note,
         String::new(),
-    );
+    )
+    .gap_note_if(cpu_unavailable);
     // The machines' corner: their number in green while all are online,
     // else a red count of the offline ones after a dashed circle
     // (Fleet-Summary.md § Fleet CPU over time, The executors' corner).
@@ -820,7 +925,8 @@ fn indicator_rows(rows: &mut Vec<PopupRow>, reads: &FleetReads, facts: &Facts, p
         None => "machines not reported".to_owned(),
     };
     cpu_row.accessible = format!(
-        "Fleet CPU, the last hour: {cpu_spoken}; {machines_words}. Show the fleet cpu details"
+        "Fleet CPU, the last hour: {cpu_spoken}; {machines_words}. Show the {} details",
+        indicator_name(Indicator::Cpu)
     );
     rows.push(cpu_row);
 }
@@ -902,10 +1008,10 @@ fn verdict_rows(rows: &mut Vec<PopupRow>, reads: &FleetReads) {
     }
 
     let Some(offered) = offered else {
-        rows.push(
-            PopupRow::new(RowKind::Gap, "Remedies: not reported")
-                .detail(derive::gap_need(Gap::Remedies)),
-        );
+        let mut gap = PopupRow::new(RowKind::Gap, "Remedies: not reported")
+            .detail(derive::gap_need(Gap::Remedies));
+        gap.unavailable = true;
+        rows.push(gap);
         return;
     };
     let items: Vec<super::reads::Remedy> = match state {
@@ -956,7 +1062,12 @@ fn remedy_row(remedy: &super::reads::Remedy, first: bool) -> PopupRow {
 /// Capacity now: the four capacities on one scale with the throughput as a
 /// rule, no trends (`Capacities`, FleetDialog.tsx); without the balance,
 /// what each reports today (`proxy`).
-fn capacity_rows(rows: &mut Vec<PopupRow>, reads: &FleetReads, facts: &Facts) {
+fn capacity_rows(
+    rows: &mut Vec<PopupRow>,
+    reads: &FleetReads,
+    facts: &Facts,
+    metrics: &PopupMetrics,
+) {
     rows.push(PopupRow::new(RowKind::Heading, "Capacity now"));
     let pool = reads.balance.ready().and_then(derive::pool_any);
     let proxy_input = ProxyInput {
@@ -983,7 +1094,7 @@ fn capacity_rows(rows: &mut Vec<PopupRow>, reads: &FleetReads, facts: &Facts) {
             .iter()
             .filter_map(|f| derive::supply_of(p, *f))
             .fold(1.0, f64::max)
-            * 1.08
+            * metrics.capacity_headroom
     });
     for factor in CAPACITY_ROWS {
         let name = factor.capacity_name();
@@ -1035,15 +1146,17 @@ fn waste_rows(rows: &mut Vec<PopupRow>, reads: &FleetReads) {
                 PopupRow::new(RowKind::Note, "Nothing is going to waste.").role(Role::Secondary),
             ),
         },
-        None => rows.push(
-            PopupRow::new(
+        None => {
+            let mut row = PopupRow::new(
                 RowKind::Note,
                 format!(
                     "Not measured: {}",
                     derive::lower_first(derive::gap_need(Gap::Balance))
                 ),
             )
-            .role(Role::Muted),
-        ),
+            .role(Role::Muted);
+            row.unavailable = true;
+            rows.push(row);
+        }
     }
 }

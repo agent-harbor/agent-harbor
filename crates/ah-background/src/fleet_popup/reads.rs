@@ -6,7 +6,9 @@
 //! G1 to G10), and the shared fixtures that carry them
 //! (specs/Fleet-Balance/fixtures/README.md).
 //!
-//! These are private wire types, kept in this one module on purpose: the
+//! These are private wire types (crate-private: only [`PopupInput`], the
+//! popup's input, and the fixture loaders the tests open cases with are
+//! public), kept in this one module on purpose: the
 //! daemon's own contract types (`ah_rest_api_contract::fleet_balance`) are
 //! not on the mainline yet, and STL-M14 swaps these for them. Every type
 //! tolerates unknown fields (serde's default), so a server that adds a field
@@ -25,7 +27,7 @@ use serde::Deserialize;
 /// The reads that can be gaps, named as the WebUI names them
 /// (`FleetGap` in `webui/shared/src/lib/fleet-summary/model.ts`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Gap {
+pub(crate) enum Gap {
     /// A1, `GET /api/v1/metrics/tokens` (a server without tray metrics).
     Activity,
     /// G1, `GET /api/v1/metrics/tokens/history`.
@@ -56,7 +58,7 @@ pub enum Gap {
 
 impl Gap {
     /// The endpoint the read stands for, as `today/gaps.json` names it.
-    pub fn endpoint(self) -> &'static str {
+    pub(crate) fn endpoint(self) -> &'static str {
         match self {
             Gap::Activity => "GET /api/v1/metrics/tokens",
             Gap::ActivityHistory => "GET /api/v1/metrics/tokens/history",
@@ -77,20 +79,20 @@ impl Gap {
 
 /// One read: its body, or the gap it is.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Read<T> {
+pub(crate) enum Read<T> {
     Ready(T),
     Unavailable(Gap),
 }
 
 impl<T> Read<T> {
-    pub fn ready(&self) -> Option<&T> {
+    pub(crate) fn ready(&self) -> Option<&T> {
         match self {
             Read::Ready(value) => Some(value),
             Read::Unavailable(_) => None,
         }
     }
 
-    pub fn gap(&self) -> Option<Gap> {
+    pub(crate) fn gap(&self) -> Option<Gap> {
         match self {
             Read::Ready(_) => None,
             Read::Unavailable(gap) => Some(*gap),
@@ -99,7 +101,7 @@ impl<T> Read<T> {
 }
 
 /// RFC 3339 → Unix milliseconds.
-pub fn parse_time_ms(text: &str) -> anyhow::Result<i64> {
+pub(crate) fn parse_time_ms(text: &str) -> anyhow::Result<i64> {
     Ok(chrono::DateTime::parse_from_rfc3339(text)
         .with_context(|| format!("not an RFC 3339 time: {text}"))?
         .timestamp_millis())
@@ -108,36 +110,36 @@ pub fn parse_time_ms(text: &str) -> anyhow::Result<i64> {
 /// A1: one frame of the activity stream (`TrayActivity` on the wire).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ActivityFrame {
-    pub active_agents: u32,
-    pub tokens_per_sec: f64,
-    pub target_tokens_per_sec: f64,
+pub(crate) struct ActivityFrame {
+    pub(crate) active_agents: u32,
+    pub(crate) tokens_per_sec: f64,
+    pub(crate) target_tokens_per_sec: f64,
     #[serde(default)]
-    pub idle_since_ms: Option<u64>,
+    pub(crate) idle_since_ms: Option<u64>,
     #[serde(default)]
-    pub scope: Option<String>,
+    pub(crate) scope: Option<String>,
     #[serde(default)]
-    pub degraded: bool,
+    pub(crate) degraded: bool,
     #[serde(default)]
-    pub executors: Vec<FrameExecutor>,
+    pub(crate) executors: Vec<FrameExecutor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct FrameExecutor {
-    pub device_name: String,
+pub(crate) struct FrameExecutor {
+    pub(crate) device_name: String,
     #[serde(default)]
-    pub active_agents: u32,
+    pub(crate) active_agents: u32,
     #[serde(default)]
-    pub tokens_per_sec: f64,
+    pub(crate) tokens_per_sec: f64,
     #[serde(default)]
-    pub online: bool,
+    pub(crate) online: bool,
 }
 
 impl ActivityFrame {
     /// The frame as the tray icon reads it, so the popup's header and the
     /// icon grade one value with one classifier.
-    pub fn to_tray_activity(&self) -> crate::tray_activity::TrayActivity {
+    pub(crate) fn to_tray_activity(&self) -> crate::tray_activity::TrayActivity {
         crate::tray_activity::TrayActivity {
             active_agents: self.active_agents,
             tokens_per_sec: self.tokens_per_sec,
@@ -162,115 +164,115 @@ impl ActivityFrame {
 
 /// G1: the activity history's samples.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct ActivityHistory {
-    pub samples: Vec<ActivityHistorySample>,
+pub(crate) struct ActivityHistory {
+    pub(crate) samples: Vec<ActivityHistorySample>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ActivityHistorySample {
-    pub at: String,
-    pub active_agents: f64,
-    pub tokens_per_sec: f64,
-    pub target_tokens_per_sec: f64,
+pub(crate) struct ActivityHistorySample {
+    pub(crate) at: String,
+    pub(crate) active_agents: f64,
+    pub(crate) tokens_per_sec: f64,
+    pub(crate) target_tokens_per_sec: f64,
     #[serde(default)]
-    pub waiting: Option<f64>,
+    pub(crate) waiting: Option<f64>,
 }
 
 /// A2: `AccountLimitsList`, the fields the summary reads.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct AccountLimitsList {
-    pub accounts: Vec<AccountLimits>,
+pub(crate) struct AccountLimitsList {
+    pub(crate) accounts: Vec<AccountLimits>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct AccountLimits {
+pub(crate) struct AccountLimits {
     #[serde(default)]
-    pub name: String,
-    pub availability: Availability,
+    pub(crate) name: String,
+    pub(crate) availability: Availability,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct Availability {
-    pub state: String,
+pub(crate) struct Availability {
+    pub(crate) state: String,
     /// Unix ms; the server may send a fractional value.
     #[serde(default)]
-    pub available_at_ms: Option<f64>,
+    pub(crate) available_at_ms: Option<f64>,
     #[serde(default)]
-    pub reason: Option<String>,
+    pub(crate) reason: Option<String>,
 }
 
 /// A4: `InboxResponse`, the fields the summary reads.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct Inbox {
-    pub items: Vec<InboxItem>,
+pub(crate) struct Inbox {
+    pub(crate) items: Vec<InboxItem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct InboxItem {
-    pub session: InboxSession,
-    pub entered_at: String,
+pub(crate) struct InboxItem {
+    pub(crate) session: InboxSession,
+    pub(crate) entered_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct InboxSession {
-    pub id: String,
+pub(crate) struct InboxSession {
+    pub(crate) id: String,
 }
 
 /// A5: `ExecutorSummaryResponse`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct ExecutorSummary {
-    pub total: u32,
-    pub available: u32,
+pub(crate) struct ExecutorSummary {
+    pub(crate) total: u32,
+    pub(crate) available: u32,
 }
 
 /// G2: the balance snapshot (`fleet-balance-snapshot.v1`), the fields the
 /// popup reads.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct BalanceSnapshot {
-    pub at: String,
-    pub sample_interval_seconds: f64,
-    pub pools: Vec<BalancePool>,
+pub(crate) struct BalanceSnapshot {
+    pub(crate) at: String,
+    pub(crate) sample_interval_seconds: f64,
+    pub(crate) pools: Vec<BalancePool>,
     #[serde(default)]
-    pub perishable: Vec<PerishableEntry>,
+    pub(crate) perishable: Vec<PerishableEntry>,
     #[serde(default)]
-    pub operator: Option<OperatorBlock>,
+    pub(crate) operator: Option<OperatorBlock>,
     #[serde(default)]
-    pub inference: Option<InferenceAcquisition>,
+    pub(crate) inference: Option<InferenceAcquisition>,
     #[serde(default)]
-    pub away_waste: Option<AwayWaste>,
-    pub fleet: FleetBlock,
+    pub(crate) away_waste: Option<AwayWaste>,
+    pub(crate) fleet: FleetBlock,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct BalancePool {
-    pub pool: String,
-    pub compute: f64,
-    pub inference: f64,
-    pub backlog: f64,
+pub(crate) struct BalancePool {
+    pub(crate) pool: String,
+    pub(crate) compute: f64,
+    pub(crate) inference: f64,
+    pub(crate) backlog: f64,
     #[serde(default)]
-    pub operator: Option<f64>,
-    pub throughput: f64,
-    pub state: String,
+    pub(crate) operator: Option<f64>,
+    pub(crate) throughput: f64,
+    pub(crate) state: String,
     #[serde(default)]
-    pub deficit_sessions: Option<f64>,
-    pub unknown: PoolUnknown,
+    pub(crate) deficit_sessions: Option<f64>,
+    pub(crate) unknown: PoolUnknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
-pub struct PoolUnknown {
+pub(crate) struct PoolUnknown {
     #[serde(default)]
-    pub executors: u32,
+    pub(crate) executors: u32,
     #[serde(default)]
-    pub accounts: u32,
+    pub(crate) accounts: u32,
     #[serde(default)]
-    pub operator: Option<u32>,
+    pub(crate) operator: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum PerishableEntry {
+pub(crate) enum PerishableEntry {
     QuotaResettingUnused {
         account: String,
         session_hours: f64,
@@ -283,183 +285,188 @@ pub enum PerishableEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct OperatorBlock {
+pub(crate) struct OperatorBlock {
     #[serde(default)]
-    pub near_limit: Option<String>,
+    pub(crate) near_limit: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct InferenceAcquisition {
-    pub acquisition: String,
+pub(crate) struct InferenceAcquisition {
+    pub(crate) acquisition: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct AwayWaste {
+pub(crate) struct AwayWaste {
     #[serde(default)]
-    pub compute: Option<f64>,
+    pub(crate) compute: Option<f64>,
     #[serde(default)]
-    pub inference: Option<f64>,
+    pub(crate) inference: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct FleetBlock {
-    pub work: FleetWork,
+pub(crate) struct FleetBlock {
+    pub(crate) work: FleetWork,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct FleetWork {
-    pub ready: f64,
+pub(crate) struct FleetWork {
+    pub(crate) ready: f64,
 }
 
 /// G4: each executor's latest CPU sample.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct ExecutorCpuRead {
-    pub at: String,
-    pub executors: Vec<ExecutorCpu>,
+pub(crate) struct ExecutorCpuRead {
+    pub(crate) at: String,
+    pub(crate) executors: Vec<ExecutorCpu>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct ExecutorCpu {
-    pub executor: String,
-    pub cores: f64,
-    pub cpu_util: f64,
+pub(crate) struct ExecutorCpu {
+    pub(crate) executor: String,
+    pub(crate) cores: f64,
+    pub(crate) cpu_util: f64,
     #[serde(default)]
-    pub load1: Option<f64>,
+    pub(crate) load1: Option<f64>,
     #[serde(default)]
-    pub psi_cpu_some: Option<f64>,
+    pub(crate) psi_cpu_some: Option<f64>,
     #[serde(default)]
-    pub steal: Option<f64>,
-    pub online: bool,
+    pub(crate) steal: Option<f64>,
+    pub(crate) online: bool,
 }
 
 /// G4: the fleet's CPU over time, one step a minute.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct CpuHistory {
-    pub steps: Vec<CpuHistoryStep>,
+pub(crate) struct CpuHistory {
+    pub(crate) steps: Vec<CpuHistoryStep>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct CpuHistoryStep {
-    pub at: String,
-    pub online: u32,
-    pub total: u32,
+pub(crate) struct CpuHistoryStep {
+    pub(crate) at: String,
+    pub(crate) online: u32,
+    pub(crate) total: u32,
     #[serde(default)]
-    pub mean: Option<f64>,
+    pub(crate) mean: Option<f64>,
     #[serde(default)]
-    pub min: Option<f64>,
+    pub(crate) min: Option<f64>,
     #[serde(default)]
-    pub max: Option<f64>,
+    pub(crate) max: Option<f64>,
     #[serde(default)]
-    pub overloaded: u32,
+    pub(crate) overloaded: u32,
 }
 
 /// G5: the offered remedies, ranked.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct RemediesList {
-    pub items: Vec<Remedy>,
+pub(crate) struct RemediesList {
+    pub(crate) items: Vec<Remedy>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct Remedy {
-    pub id: String,
-    pub kind: String,
-    pub action: String,
+pub(crate) struct Remedy {
+    pub(crate) id: String,
+    pub(crate) kind: String,
+    pub(crate) action: String,
     #[serde(default)]
-    pub summary: String,
+    pub(crate) summary: String,
     #[serde(default)]
-    pub runs_inline: bool,
+    pub(crate) runs_inline: bool,
     #[serde(default)]
-    pub href: String,
+    pub(crate) href: String,
 }
 
 /// G6: the operator response latency over 24 h.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct ResponseTimes {
-    pub window_seconds: f64,
-    pub count: u32,
+pub(crate) struct ResponseTimes {
+    pub(crate) window_seconds: f64,
+    pub(crate) count: u32,
     #[serde(default)]
-    pub median_seconds: Option<f64>,
+    pub(crate) median_seconds: Option<f64>,
 }
 
 /// G7: who answered, per step.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct OperatorHistory {
-    pub steps: Vec<OperatorHistoryStep>,
+pub(crate) struct OperatorHistory {
+    pub(crate) steps: Vec<OperatorHistoryStep>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct OperatorHistoryStep {
-    pub at: String,
-    pub by_responder: ByResponder,
+pub(crate) struct OperatorHistoryStep {
+    pub(crate) at: String,
+    pub(crate) by_responder: ByResponder,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct ByResponder {
+pub(crate) struct ByResponder {
     #[serde(default)]
-    pub operator: f64,
+    pub(crate) operator: f64,
     #[serde(default)]
-    pub manager: f64,
+    pub(crate) manager: f64,
     #[serde(default)]
-    pub auto_answer: f64,
+    pub(crate) auto_answer: f64,
 }
 
 /// G8: the operator's attention, per step and surface.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct Attention {
-    pub steps: Vec<AttentionStep>,
+pub(crate) struct Attention {
+    pub(crate) steps: Vec<AttentionStep>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct AttentionStep {
-    pub at: String,
-    pub surfaces: Vec<AttentionSurface>,
+pub(crate) struct AttentionStep {
+    pub(crate) at: String,
+    pub(crate) surfaces: Vec<AttentionSurface>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct AttentionSurface {
-    pub active_seconds: f64,
+pub(crate) struct AttentionSurface {
+    pub(crate) active_seconds: f64,
 }
 
 /// G10: tokens per model with the API-rate equivalent, and what the
 /// subscriptions cost over the window (`null` without a recorded price).
+/// `from` and `to` are the window the sums cover (RFC 3339).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct TokensByModel {
-    pub models: Vec<ModelUsage>,
+pub(crate) struct TokensByModel {
     #[serde(default)]
-    pub subscription_cost_usd: Option<f64>,
+    pub(crate) from: Option<String>,
+    #[serde(default)]
+    pub(crate) to: Option<String>,
+    pub(crate) models: Vec<ModelUsage>,
+    #[serde(default)]
+    pub(crate) subscription_cost_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct ModelUsage {
-    pub billing: String,
+pub(crate) struct ModelUsage {
+    pub(crate) billing: String,
     #[serde(default)]
-    pub api_rate_equivalent_usd: Option<f64>,
+    pub(crate) api_rate_equivalent_usd: Option<f64>,
 }
 
 /// Everything the popup reads, as one set received at `as_of_ms`.
 #[derive(Debug, Clone, PartialEq)]
-pub struct FleetReads {
+pub(crate) struct FleetReads {
     /// When the Background Process received these reads (Unix ms).
-    pub as_of_ms: i64,
-    pub frame: Read<ActivityFrame>,
-    pub activity_history: Read<ActivityHistory>,
-    pub accounts: Read<AccountLimitsList>,
-    pub inbox: Read<Inbox>,
-    pub executors: Read<ExecutorSummary>,
-    pub balance: Read<BalanceSnapshot>,
-    pub cpu: Read<ExecutorCpuRead>,
-    pub cpu_history: Read<CpuHistory>,
-    pub remedies: Read<RemediesList>,
-    pub response_times: Read<ResponseTimes>,
-    pub operator_history: Read<OperatorHistory>,
-    pub attention: Read<Attention>,
-    pub by_model: Read<TokensByModel>,
+    pub(crate) as_of_ms: i64,
+    pub(crate) frame: Read<ActivityFrame>,
+    pub(crate) activity_history: Read<ActivityHistory>,
+    pub(crate) accounts: Read<AccountLimitsList>,
+    pub(crate) inbox: Read<Inbox>,
+    pub(crate) executors: Read<ExecutorSummary>,
+    pub(crate) balance: Read<BalanceSnapshot>,
+    pub(crate) cpu: Read<ExecutorCpuRead>,
+    pub(crate) cpu_history: Read<CpuHistory>,
+    pub(crate) remedies: Read<RemediesList>,
+    pub(crate) response_times: Read<ResponseTimes>,
+    pub(crate) operator_history: Read<OperatorHistory>,
+    pub(crate) attention: Read<Attention>,
+    pub(crate) by_model: Read<TokensByModel>,
 }
 
 /// Whether the local daemon is running (Fleet-Popup.md § When the daemon is
 /// asleep: the Background Process never starts it to feed the popup).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DaemonState {
+pub(crate) enum DaemonState {
     Awake,
     Asleep,
 }
@@ -468,13 +475,13 @@ pub enum DaemonState {
 /// when the popup never received any).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PopupInput {
-    pub now_ms: i64,
-    pub daemon: DaemonState,
-    pub reads: Option<FleetReads>,
+    pub(crate) now_ms: i64,
+    pub(crate) daemon: DaemonState,
+    pub(crate) reads: Option<FleetReads>,
 }
 
 /// The shared scenarios (fixtures/README.md § Scenarios), in its order.
-pub const FLEET_FIXTURE_SCENARIOS: &[&str] = &[
+pub(crate) const FLEET_FIXTURE_SCENARIOS: &[&str] = &[
     "calm",
     "busy",
     "overloaded",
@@ -485,14 +492,100 @@ pub const FLEET_FIXTURE_SCENARIOS: &[&str] = &[
     "today",
 ];
 
-/// The cases the shared set lacks and Fleet-Popup.md requires, derived in
-/// code from the `busy` scenario: a snapshot older than its sample interval,
-/// the daemon asleep with its last snapshot, and asleep with none.
-pub const FLEET_DERIVED_CASES: &[&str] = &["stale", "asleep", "asleep-empty"];
+/// The cases the shared set lacks and Fleet-Popup.md § Testing Strategy
+/// requires, derived in code: from `busy`, a snapshot older than its sample
+/// interval, the daemon asleep with its last snapshot, and asleep with none;
+/// from `calm`, the balance states no scenario has (two binding, balanced,
+/// unknown) and an empty remedies list.
+pub(crate) const FLEET_DERIVED_CASES: &[&str] = &[
+    "stale",
+    "asleep",
+    "asleep-empty",
+    "two-binding",
+    "balanced",
+    "unknown",
+    "no-remedies",
+];
+
+/// A derived balance state: `pool: any`'s supplies and state, the WebUI
+/// stories' (`BALANCE_SHAPES`, webui/app/src/stand-ins/fleet-pulse.ts), so
+/// the popup and the dialog are reviewed on the same shapes.
+struct BalanceShape {
+    state: &'static str,
+    compute: f64,
+    inference: f64,
+    backlog: f64,
+    operator: Option<f64>,
+    /// What runs: the lowest supply (the binding one's).
+    throughput: f64,
+    /// How many more could run without the binding capacities: the next
+    /// lowest supply less the throughput.
+    deficit: Option<f64>,
+}
+
+impl BalanceShape {
+    fn of(name: &str) -> Option<Self> {
+        Some(match name {
+            // Ready work and machines bind together at 6; the next lowest
+            // supply is the operator's 15, so 9 more could run without them.
+            "two-binding" => Self {
+                state: "backlog+compute",
+                compute: 6.0,
+                inference: 18.0,
+                backlog: 6.2,
+                operator: Some(15.0),
+                throughput: 6.0,
+                deficit: Some(9.0),
+            },
+            // Every supply within the balance tolerance of 9.
+            "balanced" => Self {
+                state: "balanced",
+                compute: 9.0,
+                inference: 9.5,
+                backlog: 9.0,
+                operator: Some(10.5),
+                throughput: 9.0,
+                deficit: None,
+            },
+            // The operator is not measured.
+            "unknown" => Self {
+                state: "unknown",
+                compute: 14.0,
+                inference: 22.0,
+                backlog: 6.0,
+                operator: None,
+                throughput: 6.0,
+                deficit: None,
+            },
+            _ => return None,
+        })
+    }
+
+    /// `reads` with `pool: any` in this shape.
+    fn apply(&self, reads: &mut FleetReads) -> anyhow::Result<()> {
+        let Read::Ready(balance) = &mut reads.balance else {
+            return Err(anyhow!("the scenario serves no balance"));
+        };
+        let pool = balance
+            .pools
+            .iter_mut()
+            .find(|pool| pool.pool == "any")
+            .ok_or_else(|| anyhow!("the scenario has no pool any"))?;
+        pool.state = self.state.to_owned();
+        pool.compute = self.compute;
+        pool.inference = self.inference;
+        pool.backlog = self.backlog;
+        pool.operator = self.operator;
+        pool.throughput = self.throughput;
+        pool.deficit_sessions = self.deficit;
+        pool.unknown.operator = Some(u32::from(self.operator.is_none()));
+        Ok(())
+    }
+}
 
 /// How long after `busy`'s reads the derived cases look at them.
-pub const STALE_CASE_AGE_MS: i64 = 12 * 60 * 1000;
-pub const ASLEEP_CASE_AGE_MS: i64 = 2 * 60 * 60 * 1000;
+pub(crate) const STALE_CASE_AGE_MS: i64 = 12 * 60 * 1000;
+pub(crate) const ASLEEP_CASE_AGE_MS: i64 = 2 * 60 * 60 * 1000;
 
 /// The shared fixtures under a repository root.
 pub fn fixtures_root(repo_root: &Path) -> PathBuf {
@@ -508,6 +601,27 @@ pub fn fleet_popup_case_names() -> Vec<&'static str> {
 pub fn fleet_popup_case(fixtures: &Path, name: &str) -> anyhow::Result<PopupInput> {
     if FLEET_FIXTURE_SCENARIOS.contains(&name) {
         let reads = load_scenario(&fixtures.join(name))?;
+        return Ok(PopupInput {
+            now_ms: reads.as_of_ms,
+            daemon: DaemonState::Awake,
+            reads: Some(reads),
+        });
+    }
+    if let Some(shape) = BalanceShape::of(name) {
+        let mut reads = load_scenario(&fixtures.join("calm"))?;
+        shape.apply(&mut reads).with_context(|| format!("deriving {name} from calm"))?;
+        return Ok(PopupInput {
+            now_ms: reads.as_of_ms,
+            daemon: DaemonState::Awake,
+            reads: Some(reads),
+        });
+    }
+    if name == "no-remedies" {
+        let mut reads = load_scenario(&fixtures.join("calm"))?;
+        match &mut reads.remedies {
+            Read::Ready(list) => list.items.clear(),
+            Read::Unavailable(_) => return Err(anyhow!("calm serves no remedies")),
+        }
         return Ok(PopupInput {
             now_ms: reads.as_of_ms,
             daemon: DaemonState::Awake,
@@ -541,7 +655,7 @@ pub fn fleet_popup_case(fixtures: &Path, name: &str) -> anyhow::Result<PopupInpu
 /// (the `today` scenario serves A1 to A5 only); `gaps.json`, where present,
 /// must name exactly the missing reads. A file that does not parse is an
 /// error: the fixtures are generated, so drift must fail loudly here.
-pub fn load_scenario(dir: &Path) -> anyhow::Result<FleetReads> {
+pub(crate) fn load_scenario(dir: &Path) -> anyhow::Result<FleetReads> {
     fn read<T: serde::de::DeserializeOwned>(
         dir: &Path,
         file: &str,

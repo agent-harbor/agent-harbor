@@ -246,6 +246,10 @@ touches the part named here.
   `agent-harbor://fleet/<factor>`, which disagreed with "The tree stays in the
   app" in § Tray presentation and with the WebUI's `parseFleetPath`), found
   while building STL-M12.
+- 2026-11-26: the tray's saving line names G10's window (its `from` and
+  `to`): "this week" for the 7 days G10 serves, else the dialog's words for
+  the span ("over the last 24 h", "over the last 30 days"). The section gave
+  only the week's wording; found while fixing STL-M12's verification.
 
 ## Summary
 
@@ -1064,7 +1068,9 @@ this content in a 360 px window, top to bottom:
   88% on 5 machines").
 - **Saving** (the operator, 2026-11-25): one line under the header,
   "Subscriptions saved $15.7k this week" ([§ The tree of details → Money](#the-tree-of-details)),
-  when G10 and a recorded price are served; otherwise nothing.
+  when G10 and a recorded price are served; otherwise nothing. The period is
+  G10's window (_amended 2026-11-26_): "this week" for 7 days, else the
+  dialog's words for the span ("over the last 24 h").
 - **Indicators**: the three, each a 24 px plot of the last hour (no window
   switch, no axes: the numbers are printed above each plot), the sessions'
   two lines, the burn against its target line, the CPU's three loads against

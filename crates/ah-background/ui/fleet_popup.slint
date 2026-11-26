@@ -12,11 +12,11 @@
 import { Theme, Pressable } from "common.slint";
 
 // One line of an indicator's plot: SVG path data in the plot's logical
-// pixels, a colour role and a stroke width in logical pixels.
+// pixels, a colour role and a stroke weight (`FleetPopupStyle.plot-stroke`).
 export struct FleetPlotLine {
     commands: string,
     role: string,
-    width: float,
+    weight: string,
 }
 
 export struct FleetPopupLink {
@@ -25,6 +25,8 @@ export struct FleetPopupLink {
 }
 
 // One row (RowKind in view_model.rs names the kinds and their fields).
+// `unavailable`: the row stands for a read the server does not serve, drawn
+// in a dashed frame.
 export struct FleetPopupRow {
     kind: string,
     text: string,
@@ -35,6 +37,7 @@ export struct FleetPopupRow {
     fraction: float,
     rule: float,
     strong: bool,
+    unavailable: bool,
     lines: [FleetPlotLine],
     note: string,
     target: int,
@@ -42,29 +45,79 @@ export struct FleetPopupRow {
     links: [FleetPopupLink],
 }
 
-// The popup's sizes and its colour roles. The colours are the WebUI's
-// tokens (webui/app/src/app.css, specs/Design-System/Themes.md): Graphite in
-// the dark theme, Figma Clean in the light one; coloured text uses the
-// `-text` variants, which meet 4.5:1.
+// Every visual constant of the popup: its sizes, weights and colour roles,
+// and the plot and bar geometry the view model reads from here
+// (`PopupMetrics` in view_model.rs), so a design change is an edit here. The
+// colours are the WebUI's tokens (webui/app/src/app.css,
+// specs/Design-System/Themes.md): Graphite in the dark theme, Figma Clean in
+// the light one; coloured text uses the `-text` variants, which meet 4.5:1.
 export global FleetPopupStyle {
+    // The window (Fleet-Popup.md § Window).
     out property <length> width: 360px;
     out property <length> max-height: 560px;
     out property <length> padding: 14px;
-    out property <length> plot-width: self.width - 2 * self.padding - 2 * self.control-padding;
-    out property <length> plot-height: 24px;
-    out property <length> row-gap: 4px;
-    out property <length> control-padding: 4px;
     out property <length> radius: 10px;
-    out property <length> control-radius: 6px;
+    out property <length> border-width: 1px;
+    out property <length> row-gap: 4px;
+
+    // Type.
     out property <length> font-size: 12px;
     out property <length> small-font-size: 11px;
     out property <length> header-font-size: 13px;
     out property <length> verdict-font-size: 13.5px;
-    out property <length> bar-height: 10px;
-    out property <length> rule-overhang: 3px;
-    out property <length> capacity-label-width: 70px;
+    out property <int> weight-normal: 400;
+    out property <int> weight-strong: 600;
+    out property <int> weight-bold: 700;
+
+    // Spacing inside rows.
+    out property <length> line-gap: 2px;
+    out property <length> inline-gap: 6px;
+    out property <length> heading-padding-top: 2px;
+    out property <length> divider-padding: 4px;
+    out property <length> hairline: 1px;
+    out property <length> control-padding: 4px;
+    out property <length> control-radius: 6px;
+    out property <length> wake-padding: 7px;
+    out property <length> remedy-padding-x: 8px;
+    out property <length> remedy-padding-y: 5px;
+    out property <length> gap-padding: 6px;
+    out property <length> gap-line-gap: 1px;
+
+    // Capacity rows: the label column is as wide as the widest label at
+    // `weight-bold` (FleetPopupWindow measures it).
+    out property <length> capacity-padding-y: 3px;
+    out property <length> capacity-gap: 8px;
     out property <length> capacity-value-width: 30px;
+    out property <length> bar-height: 10px;
+    out property <length> bar-radius: 2px;
+    out property <length> rule-overhang: 3px;
+    // The bars' scale over the largest capacity (`Capacities`,
+    // FleetDialog.tsx).
+    out property <float> capacity-headroom: 1.08;
+
+    // The keyboard focus ring, in the popup's one accent (Fleet-Popup.md §
+    // Window: "one accent"); on the brand-filled Wake button, `on-brand`.
     out property <length> focus-ring-width: 1.5px;
+    out property <color> focus-ring: role-color("brand");
+
+    // Dashed frames on unavailable data (Fleet-Summary.md § Accessibility).
+    out property <length> dash-length: 4px;
+    out property <length> dash-gap: 3px;
+
+    // The indicator plots (Fleet-Summary.md § Tray presentation: "each a
+    // 24 px plot"). The view model draws their geometry at these sizes.
+    out property <length> plot-width: self.width - 2 * self.padding - 2 * self.control-padding;
+    out property <length> plot-height: 24px;
+    out property <length> plot-main-width: 1.5px;
+    out property <length> plot-second-width: 1.25px;
+    out property <length> plot-thin-width: 1px;
+    out property <length> plot-dash: 3px;
+    out property <length> plot-dash-gap: 2px;
+    out property <length> plot-tick: 4px;
+    // The value at a plot's top edge over its highest value, and a burn
+    // target's place (the top at 1.5 targets).
+    out property <float> plot-headroom: 1.15;
+    out property <float> burn-target-headroom: 1.5;
 
     out property <bool> dark: Theme.dark;
     out property <color> surface: dark ? #181818 : #ffffff;
@@ -90,6 +143,14 @@ export global FleetPopupStyle {
             : role == "rule" ? (dark ? #4a4a4a : #c3cad6)
             : (dark ? #cccccc : #111827);
     }
+
+    // A plot line's stroke width by its weight (`LineWeight` in
+    // view_model.rs).
+    public pure function plot-stroke(weight: string) -> length {
+        return weight == "main" ? plot-main-width
+            : weight == "second" ? plot-second-width
+            : plot-thin-width;
+    }
 }
 
 component Label inherits Text {
@@ -98,12 +159,80 @@ component Label inherits Text {
     vertical-alignment: center;
 }
 
-// A control drawn as one row: hover fill, keyboard focus ring (Pressable).
+// A control drawn as one row: hover fill, keyboard focus ring (Pressable) in
+// the popup's accent.
 component RowButton inherits Pressable {
     in property <bool> highlighted;
     horizontal-stretch: 1;
     border-radius: FleetPopupStyle.control-radius;
+    ring-color: FleetPopupStyle.focus-ring;
+    ring-width: FleetPopupStyle.focus-ring-width;
     background: self.highlighted ? FleetPopupStyle.brand-fill : self.has-hover ? FleetPopupStyle.hover : transparent;
+}
+
+// A dashed rectangular frame, sized to its parent where it is used
+// (Fleet-Summary.md §
+// Accessibility: "dashed frames on unavailable data"). Slint has no dash
+// pattern, so each edge is a run of short rectangles: as many as fit at
+// `dash-length` with at least `dash-gap` between them, spread so the first
+// and the last touch the corners.
+component DashedFrame {
+    in property <color> color: FleetPopupStyle.border;
+    property <length> dash: FleetPopupStyle.dash-length;
+    property <length> line: FleetPopupStyle.hairline;
+    property <int> across: max(2, floor((self.width + FleetPopupStyle.dash-gap) / (self.dash + FleetPopupStyle.dash-gap)));
+    property <int> down: max(2, floor((self.height + FleetPopupStyle.dash-gap) / (self.dash + FleetPopupStyle.dash-gap)));
+    property <length> step-x: (self.width - self.dash) / (self.across - 1);
+    property <length> step-y: (self.height - self.dash) / (self.down - 1);
+
+    for index in root.across: Rectangle {
+        x: index * root.step-x;
+        y: 0;
+        width: root.dash;
+        height: root.line;
+        background: root.color;
+    }
+    for index in root.across: Rectangle {
+        x: index * root.step-x;
+        y: root.height - root.line;
+        width: root.dash;
+        height: root.line;
+        background: root.color;
+    }
+    for index in root.down: Rectangle {
+        x: 0;
+        y: index * root.step-y;
+        width: root.line;
+        height: root.dash;
+        background: root.color;
+    }
+    for index in root.down: Rectangle {
+        x: root.width - root.line;
+        y: index * root.step-y;
+        width: root.line;
+        height: root.dash;
+        background: root.color;
+    }
+}
+
+// Words in a dashed frame: what an unavailable read needs.
+component GapNote inherits Rectangle {
+    in property <string> text;
+    in property <length> font-size: FleetPopupStyle.small-font-size;
+    in property <string> role: "muted";
+    DashedFrame {
+        width: parent.width;
+        height: parent.height;
+    }
+    VerticalLayout {
+        padding: FleetPopupStyle.gap-padding;
+        Label {
+            text: root.text;
+            font-size: root.font-size;
+            color: FleetPopupStyle.role-color(root.role);
+            wrap: word-wrap;
+        }
+    }
 }
 
 component Plot inherits Rectangle {
@@ -118,7 +247,7 @@ component Plot inherits Rectangle {
         viewbox-height: FleetPopupStyle.plot-height / 1px;
         commands: line.commands;
         stroke: FleetPopupStyle.role-color(line.role);
-        stroke-width: line.width * 1px;
+        stroke-width: FleetPopupStyle.plot-stroke(line.weight);
         fill: transparent;
         visible: line.commands != "";
     }
@@ -126,15 +255,17 @@ component Plot inherits Rectangle {
 
 component RowView {
     in property <FleetPopupRow> data;
+    // The capacity rows' label column (FleetPopupWindow measures it).
+    in property <length> capacity-label-width;
     callback activate(int);
 
     VerticalLayout {
         if root.data.kind == "header": VerticalLayout {
-            spacing: 2px;
+            spacing: FleetPopupStyle.line-gap;
             Label {
                 text: root.data.text;
                 font-size: FleetPopupStyle.header-font-size;
-                font-weight: 600;
+                font-weight: FleetPopupStyle.weight-strong;
                 wrap: word-wrap;
             }
             Label {
@@ -143,33 +274,38 @@ component RowView {
                 wrap: word-wrap;
             }
         }
-        if root.data.kind == "stale" || root.data.kind == "saving" || root.data.kind == "note" || root.data.kind == "capacity-key" || root.data.kind == "verdict-note": Label {
+        if !root.data.unavailable && (root.data.kind == "stale" || root.data.kind == "saving" || root.data.kind == "note" || root.data.kind == "capacity-key" || root.data.kind == "verdict-note"): Label {
             text: root.data.text;
             color: FleetPopupStyle.role-color(root.data.role);
             font-size: root.data.kind == "saving" || root.data.kind == "note" ? FleetPopupStyle.font-size : FleetPopupStyle.small-font-size;
             wrap: word-wrap;
         }
+        if root.data.unavailable && root.data.kind == "note": GapNote {
+            text: root.data.text;
+            font-size: FleetPopupStyle.font-size;
+            role: root.data.role;
+        }
         if root.data.kind == "verdict": Label {
             text: root.data.text;
             color: FleetPopupStyle.role-color(root.data.role);
             font-size: FleetPopupStyle.verdict-font-size;
-            font-weight: root.data.role == "text" ? 600 : 400;
+            font-weight: root.data.role == "text" ? FleetPopupStyle.weight-strong : FleetPopupStyle.weight-normal;
             wrap: word-wrap;
         }
         if root.data.kind == "heading": VerticalLayout {
-            padding-top: 2px;
+            padding-top: FleetPopupStyle.heading-padding-top;
             Label {
                 text: root.data.text;
                 color: FleetPopupStyle.role-color("secondary");
                 font-size: FleetPopupStyle.small-font-size;
-                font-weight: 600;
+                font-weight: FleetPopupStyle.weight-strong;
             }
         }
         if root.data.kind == "divider": VerticalLayout {
-            padding-top: 4px;
-            padding-bottom: 4px;
+            padding-top: FleetPopupStyle.divider-padding;
+            padding-bottom: FleetPopupStyle.divider-padding;
             Rectangle {
-                height: 1px;
+                height: FleetPopupStyle.hairline;
                 background: FleetPopupStyle.divider;
             }
         }
@@ -177,16 +313,18 @@ component RowView {
             label: root.data.accessible;
             border-radius: FleetPopupStyle.control-radius;
             background: FleetPopupStyle.role-color("brand");
+            ring-color: FleetPopupStyle.on-brand;
+            ring-width: FleetPopupStyle.focus-ring-width;
             clicked => {
                 root.activate(root.data.target);
             }
             HorizontalLayout {
-                padding: 7px;
+                padding: FleetPopupStyle.wake-padding;
                 alignment: center;
                 Label {
                     text: root.data.text;
                     color: FleetPopupStyle.on-brand;
-                    font-weight: 600;
+                    font-weight: FleetPopupStyle.weight-strong;
                 }
             }
         }
@@ -197,12 +335,12 @@ component RowView {
             }
             VerticalLayout {
                 padding: FleetPopupStyle.control-padding;
-                spacing: 2px;
+                spacing: FleetPopupStyle.line-gap;
                 HorizontalLayout {
-                    spacing: 6px;
+                    spacing: FleetPopupStyle.inline-gap;
                     Label {
                         text: root.data.text;
-                        font-weight: 600;
+                        font-weight: FleetPopupStyle.weight-strong;
                     }
                     Label {
                         text: root.data.detail;
@@ -213,7 +351,7 @@ component RowView {
                     if root.data.value != "": Label {
                         text: root.data.value;
                         color: FleetPopupStyle.role-color(root.data.value-role);
-                        font-weight: 700;
+                        font-weight: FleetPopupStyle.weight-bold;
                     }
                     Label {
                         text: "›";
@@ -223,12 +361,16 @@ component RowView {
                 if root.data.note == "": Plot {
                     lines: root.data.lines;
                 }
-                if root.data.note != "": Label {
+                if root.data.note != "" && !root.data.unavailable: Label {
                     min-height: FleetPopupStyle.plot-height;
                     text: root.data.note;
                     font-size: FleetPopupStyle.small-font-size;
                     color: FleetPopupStyle.role-color("muted");
                     wrap: word-wrap;
+                }
+                if root.data.note != "" && root.data.unavailable: GapNote {
+                    min-height: FleetPopupStyle.plot-height;
+                    text: root.data.note;
                 }
             }
         }
@@ -239,16 +381,16 @@ component RowView {
                 root.activate(root.data.target);
             }
             HorizontalLayout {
-                padding-left: 8px;
-                padding-right: 8px;
-                padding-top: 5px;
-                padding-bottom: 5px;
-                spacing: 6px;
+                padding-left: FleetPopupStyle.remedy-padding-x;
+                padding-right: FleetPopupStyle.remedy-padding-x;
+                padding-top: FleetPopupStyle.remedy-padding-y;
+                padding-bottom: FleetPopupStyle.remedy-padding-y;
+                spacing: FleetPopupStyle.inline-gap;
                 Label {
                     text: root.data.text;
                     horizontal-stretch: 1;
                     wrap: word-wrap;
-                    font-weight: root.data.strong ? 600 : 400;
+                    font-weight: root.data.strong ? FleetPopupStyle.weight-strong : FleetPopupStyle.weight-normal;
                 }
                 Label {
                     text: "→";
@@ -257,16 +399,17 @@ component RowView {
             }
         }
         if root.data.kind == "gap": Rectangle {
-            border-radius: FleetPopupStyle.control-radius;
-            border-width: 1px;
-            border-color: FleetPopupStyle.border;
+            DashedFrame {
+                width: parent.width;
+                height: parent.height;
+            }
             VerticalLayout {
-                padding: 6px;
-                spacing: 1px;
+                padding: FleetPopupStyle.gap-padding;
+                spacing: FleetPopupStyle.gap-line-gap;
                 Label {
                     text: "◌ " + root.data.text;
                     color: FleetPopupStyle.role-color("secondary");
-                    font-weight: 600;
+                    font-weight: FleetPopupStyle.weight-strong;
                 }
                 Label {
                     text: root.data.detail;
@@ -284,14 +427,14 @@ component RowView {
             HorizontalLayout {
                 padding-left: FleetPopupStyle.control-padding;
                 padding-right: FleetPopupStyle.control-padding;
-                padding-top: 3px;
-                padding-bottom: 3px;
-                spacing: 8px;
+                padding-top: FleetPopupStyle.capacity-padding-y;
+                padding-bottom: FleetPopupStyle.capacity-padding-y;
+                spacing: FleetPopupStyle.capacity-gap;
                 Label {
-                    width: FleetPopupStyle.capacity-label-width;
+                    width: root.capacity-label-width;
                     text: root.data.text;
                     color: FleetPopupStyle.role-color(root.data.role);
-                    font-weight: root.data.strong ? 700 : 400;
+                    font-weight: root.data.strong ? FleetPopupStyle.weight-bold : FleetPopupStyle.weight-normal;
                 }
                 bar := Rectangle {
                     horizontal-stretch: 1;
@@ -300,13 +443,13 @@ component RowView {
                         x: 0;
                         width: bar.width * root.data.fraction;
                         height: bar.height;
-                        border-radius: 2px;
+                        border-radius: FleetPopupStyle.bar-radius;
                         background: root.data.strong ? FleetPopupStyle.role-color("brand") : FleetPopupStyle.bar;
                     }
                     if root.data.detail == "": Rectangle {
                         x: round(bar.width * root.data.rule / 1px) * 1px;
                         y: -FleetPopupStyle.rule-overhang;
-                        width: 1px;
+                        width: FleetPopupStyle.hairline;
                         height: bar.height + 2 * FleetPopupStyle.rule-overhang;
                         background: FleetPopupStyle.role-color("text");
                     }
@@ -324,7 +467,7 @@ component RowView {
                     width: FleetPopupStyle.capacity-value-width;
                     text: root.data.value;
                     horizontal-alignment: right;
-                    font-weight: 600;
+                    font-weight: FleetPopupStyle.weight-strong;
                 }
                 Label {
                     text: "›";
@@ -338,10 +481,10 @@ component RowView {
             wrap: word-wrap;
         }
         if root.data.kind == "footer": HorizontalLayout {
-            spacing: 2px;
+            spacing: FleetPopupStyle.line-gap;
             alignment: start;
             for link[index] in root.data.links: HorizontalLayout {
-                spacing: 2px;
+                spacing: FleetPopupStyle.line-gap;
                 if index > 0: Label {
                     text: "·";
                     color: FleetPopupStyle.role-color("muted");
@@ -367,6 +510,9 @@ component RowView {
 
 export component FleetPopupWindow inherits Window {
     in property <[FleetPopupRow]> rows;
+    // The capacity label that sets the label column's width (the longest;
+    // view_model::PopupView::widest_capacity_label).
+    in property <string> capacity-widest-label;
     // A control was chosen: its index in the controller's target list.
     callback activate(int);
     // Esc (Fleet-Popup.md § Opening and closing).
@@ -385,6 +531,15 @@ export component FleetPopupWindow inherits Window {
     // every open: the rows are rebuilt, so a focused row may be gone).
     public function focus-start() {
         keys.focus();
+    }
+
+    // Measures `capacity-widest-label` at the bold weight, so the column fits
+    // it whichever row binds.
+    label-measure := Text {
+        visible: false;
+        text: root.capacity-widest-label;
+        font-size: FleetPopupStyle.font-size;
+        font-weight: FleetPopupStyle.weight-bold;
     }
 
     card := Rectangle {
@@ -412,6 +567,7 @@ export component FleetPopupWindow inherits Window {
                 alignment: start;
                 for row in root.rows: RowView {
                     data: row;
+                    capacity-label-width: label-measure.preferred-width;
                     activate(target) => {
                         root.activate(target);
                     }
@@ -421,7 +577,7 @@ export component FleetPopupWindow inherits Window {
     }
 
     Rectangle {
-        border-width: 1px;
+        border-width: FleetPopupStyle.border-width;
         border-color: FleetPopupStyle.border;
         border-radius: FleetPopupStyle.radius;
     }

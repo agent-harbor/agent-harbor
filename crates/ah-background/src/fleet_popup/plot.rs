@@ -17,14 +17,15 @@ use std::fmt::Write as _;
 pub struct PlotFrame {
     pub width: f32,
     pub height: f32,
+    /// A dashed line's on and off lengths (`FleetPopupStyle.plot-dash`).
+    pub dash: (f32, f32),
+    /// A tick's length (`FleetPopupStyle.plot-tick`).
+    pub tick: f32,
     pub from_ms: i64,
     pub to_ms: i64,
     /// The value at the top edge; higher values are drawn at the top.
     pub top: f64,
 }
-
-/// A dash pattern: on and off lengths in logical pixels.
-pub const DASH: (f32, f32) = (3.0, 2.0);
 
 impl PlotFrame {
     /// Keeps a stroke inside the box: the line's centre never touches an edge.
@@ -189,7 +190,7 @@ pub fn dashed_step_line(
     points: &[(i64, Option<f64>)],
     max_gap_ms: i64,
 ) -> String {
-    dashed_runs(&step_points(frame, points, max_gap_ms), DASH)
+    dashed_runs(&step_points(frame, points, max_gap_ms), frame.dash)
 }
 
 pub fn dashed_polyline(
@@ -197,7 +198,7 @@ pub fn dashed_polyline(
     points: &[(i64, Option<f64>)],
     max_gap_ms: i64,
 ) -> String {
-    dashed_runs(&frame.runs(points, max_gap_ms), DASH)
+    dashed_runs(&frame.runs(points, max_gap_ms), frame.dash)
 }
 
 /// A horizontal rule at `value` across the whole plot, on a whole pixel.
@@ -205,7 +206,7 @@ pub fn rule(frame: &PlotFrame, value: f64, dashed: bool) -> String {
     let y = frame.rule_y(value);
     let run = vec![vec![(0.0, y), (frame.width, y)]];
     if dashed {
-        dashed_runs(&run, DASH)
+        dashed_runs(&run, frame.dash)
     } else {
         let mut out = String::new();
         emit_polyline(&mut out, &run[0]);
@@ -286,7 +287,7 @@ pub fn ticks_above(frame: &PlotFrame, points: &[(i64, Option<f64>)]) -> String {
         if v.is_some_and(|v| v > frame.top) {
             let x = frame.x(t).floor() + 0.5;
             move_to(&mut out, (x, 0.0));
-            line_to(&mut out, (x, 4.0));
+            line_to(&mut out, (x, frame.tick));
         }
     }
     out.trim_end().to_owned()

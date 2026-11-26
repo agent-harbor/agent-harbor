@@ -84,14 +84,12 @@ pub use autostart::{
 };
 pub use fleet_popup::{
     DEFAULT_POPUP_KEEP, FLEET_POPUP_CAPTURE_THEMES, FleetPopupController, MAX_POPUP_KEEP,
-    POPUP_KEEP_SECS_ENV_VAR, POPUP_MAX_HEIGHT, POPUP_WIDTH, apply_popup_view,
-    fleet_popup_capture_file_name, parse_popup_keep, popup_keep_from_env, popup_plot_width,
-    reads::{
-        DaemonState, FLEET_DERIVED_CASES, FLEET_FIXTURE_SCENARIOS, FleetReads, Gap, PopupInput,
-        Read, fixtures_root, fleet_popup_case, fleet_popup_case_names, load_scenario,
-    },
+    POPUP_KEEP_SECS_ENV_VAR, apply_popup_view, fleet_popup_capture_file_name, parse_popup_keep,
+    popup_keep_from_env, popup_metrics, popup_width,
+    reads::{PopupInput, fixtures_root, fleet_popup_case, fleet_popup_case_names},
     view_model::{
-        Indicator, PlotLine, PopupRow, PopupTarget, PopupView, Role, RowKind, build_popup_view,
+        Indicator, LineWeight, PlotLine, PopupMetrics, PopupRow, PopupTarget, PopupView, Role,
+        RowKind, build_popup_view,
     },
 };
 pub use tray::{
