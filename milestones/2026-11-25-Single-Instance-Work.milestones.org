@@ -58,7 +58,8 @@
    | RA-M4     | The idle session wakes on events        | =ra-idle-floor@agent-upgrades=              | at once                                      | everything                   | =ingest-watch@ah-idle-cpu= (R3 is theirs; the same files, =record.rs=) |
    | RA-M5     | A quiet proxy                           | =ra-proxy-quiet@agent-upgrades=             | at once                                      | everything                   | the credential-broker owners (TPWI)                                   |
    | RA-M6     | No hidden process-table walks           | =ra-cli-start= (reassigned 2026-11-26)      | after RA-M5                                  | everything                   | —                                                                     |
-   | RA-M7     | The monitor and injection are pushed to | =ra-db-routing= (continues after RA-M1b)    | after RA-M1a and RA-M1b                      | M2–M6                        | notification-routing owners                                           |
+   | RA-M7a    | The monitor is pushed to (1, 2, 4)      | =ra-cli-start= (split 2026-11-26)           | at once (no RA-M1b file touched)             | everything                   | =ra-db-routing= (the drain wire, the 30 s backstop)                   |
+   | RA-M7b    | The proxy's last DB reads go (5)        | =ra-db-routing= (continues after RA-M1b)    | after RA-M1a and RA-M1b                      | M2–M6                        | notification-routing owners                                           |
    | RA-M8     | Launch without unused work              | =ra-cli-start= (continues after RA-M2)      | after RA-M2                                  | everything                   | —                                                                     |
    | RA-M9     | Verified at 1, 10 and 50 sessions       | lead                                        | after each milestone, and at the end         | —                            | agent-upgrades (the pin to deploy)                                    |
    | RA-M10    | Remote traffic report on one connection | =ra-proxy-quiet= (after RA-M5)              | at once                                      | everything                   | the remote proxy's operators (deploy of =serve-remote=)               |
@@ -363,11 +364,20 @@
    :END:
 
 *** Deliverables
+    Split on 2026-11-26: deliverables 1-4 are RA-M7a (=ra-cli-start=), deliverable 5 is RA-M7b
+    (=ra-db-routing=). Every queue write wakes a waiting monitor while the daemon is up: the daemon signals
+    its own writes, and its own 1 s =data_version= watch of the queue's SQLite file signals the ones written
+    straight to it (a write it declines with =falls_back_to_direct_write=, case (c) of ra-db-routing's survey),
+    by the rows they added. The queue is SQLite in every mode (single-owner PostgreSQL keeps it per host), so
+    the watch covers every daemon.
+    So the backstop a monitor holding waits reads at (=monitor.rs= =WAIT_BACKSTOP=) is 90 s. A monitor whose
+    wait is refused or fails polls at =POLL_INTERVAL= (250 ms) and keeps its heartbeat. S4 removes the watcher
+    only once case (c) cannot happen while the daemon is up.
     - [ ] The daemon pushes "queue S changed" to the monitor's open connection, or to the drain endpoint for a sandboxed monitor. The 250 ms poll (=monitor.rs:142=) becomes a backstop of at least 30 s.
     - [ ] Presence is the open connection, so the 5 s heartbeat is removed.
     - [ ] The recorder's injection peek (=notification_inject.rs:115=) waits on the same push.
     - [ ] Delivery stays at most once (=record_delivery=).
-    - [ ] The proxy's notification injection writes its reader cursor through the daemon instead of =NotificationStore= on =daemon.sqlite=. The proxy's last read-only connection goes: cached limit windows and monitor presence come from the daemon (the windows on the daemon's account-limits stream, the one RA-M3 gives the wrappers). Then the proxy holds no descriptor on =daemon.sqlite=.
+    - [ ] (RA-M7b) The proxy's notification injection writes its reader cursor through the daemon instead of =NotificationStore= on =daemon.sqlite=. The proxy's last read-only connection goes: cached limit windows and monitor presence come from the daemon (the windows on the daemon's account-limits stream, the one RA-M3 gives the wrappers). Then the proxy holds no descriptor on =daemon.sqlite=.
 
 *** Verification
     - test_name: a_queued_notification_reaches_an_idle_monitor_without_a_poll
