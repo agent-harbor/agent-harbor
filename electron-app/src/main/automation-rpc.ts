@@ -639,6 +639,7 @@ interface BrowserAutomationInstance {
   chromiumProfilePath: string;
   electronSession: Session;
   window: BrowserWindow;
+  childWindows: BrowserWindow[];
   /** Playwright Page attached over CDP for script-level page operations. */
   page?: Page;
   startedAt: Date;
@@ -1591,6 +1592,20 @@ export class AutomationRpcServer {
     const profileSession = usesManagedDefaultSession
       ? electronSession.defaultSession
       : electronSession.fromPath(electronSessionProfilePath);
+    const defaultProfilePath = resolveManagedExistingDirectoryChild(
+      chromiumProfilePath,
+      chromiumProfilePath,
+      'Default',
+    );
+    if (
+      defaultProfilePath !== null &&
+      resolve(defaultProfilePath) !== resolve(electronSessionProfilePath)
+    ) {
+      await primeLinuxChromiumCookiesIntoSession(
+        profileSession,
+        resolveManagedChromiumCookieDbPath(defaultProfilePath, chromiumProfilePath),
+      );
+    }
     await primeLinuxChromiumCookiesIntoSession(
       profileSession,
       resolveManagedChromiumCookieDbPath(electronSessionProfilePath, chromiumProfilePath),
@@ -1618,7 +1633,23 @@ export class AutomationRpcServer {
       },
     });
     window.setContentSize(width, height);
-    window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    window.webContents.setWindowOpenHandler(() => ({
+      action: 'allow',
+      overrideBrowserWindowOptions: {
+        show: !headless,
+        width: Math.min(width, 640),
+        height: Math.min(height, 560),
+        useContentSize: true,
+        paintWhenInitiallyHidden: true,
+        webPreferences: {
+          session: profileSession,
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: true,
+          offscreen: headless,
+        },
+      },
+    }));
 
     const instance: BrowserAutomationInstance = {
       id: instanceId,
@@ -1626,12 +1657,18 @@ export class AutomationRpcServer {
       chromiumProfilePath,
       electronSession: profileSession,
       window,
+      childWindows: [],
       startedAt: new Date(),
       timeout,
       network: [],
       networkStartedAt: Date.now(),
       pendingRequests: new Map(),
     };
+
+    window.webContents.on('did-create-window', childWindow => {
+      childWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+      instance.childWindows.push(childWindow);
+    });
 
     this.browserInstances.set(instanceId, instance);
     this.attachBrowserInstanceObservers(instance);
@@ -1972,6 +2009,7 @@ export class AutomationRpcServer {
             approvedUrl,
             operationTimeout(opts?.timeout),
             'navigation timed out',
+            opts?.waitUntil,
           );
           await this.installBrowserPageEventBridge(instance);
           return { url: webContents.getURL(), status: 200 };
@@ -2057,6 +2095,40 @@ export class AutomationRpcServer {
             ? `(${jsExprOrFn.toString()})(...${JSON.stringify(args)})`
             : String(jsExprOrFn);
         return runInPage<unknown>(`Promise.resolve(${source})`);
+      },
+      popups: async () => {
+        instance.childWindows = instance.childWindows.filter(w => !w.isDestroyed());
+        return instance.childWindows.map((w, index) => ({
+          index,
+          url: w.webContents.getURL(),
+          title: typeof w.getTitle === 'function' ? w.getTitle() : '',
+        }));
+      },
+      evaluatePopup: async (
+        indexOrExpr: number | string | ((...args: unknown[]) => unknown),
+        maybeExpr?: string | ((...args: unknown[]) => unknown),
+        ...args: unknown[]
+      ) => {
+        instance.childWindows = instance.childWindows.filter(w => !w.isDestroyed());
+        const index =
+          typeof indexOrExpr === 'number' ? indexOrExpr : instance.childWindows.length - 1;
+        const expr = typeof indexOrExpr === 'number' ? maybeExpr : indexOrExpr;
+        const popup = instance.childWindows[index];
+        if (!popup || popup.isDestroyed()) {
+          throw browserError('SELECTOR_NOT_FOUND', `popup window not found at index ${index}`);
+        }
+        const source =
+          typeof expr === 'function'
+            ? `(${expr.toString()})(...${JSON.stringify(args)})`
+            : String(expr);
+        try {
+          return await popup.webContents.executeJavaScript(`Promise.resolve(${source})`, true);
+        } catch (error) {
+          throw browserError(
+            errorCodeFromMessage(error, 'EVAL_ERROR'),
+            error instanceof Error ? error.message : String(error),
+          );
+        }
       },
       fetch: async (url: string, init?: RequestInit) => {
         const approvedUrl = validateAutomationFetchUrl(url);
@@ -2241,14 +2313,42 @@ export class AutomationRpcServer {
     url: string,
     timeoutMs: number,
     timeoutMessage: string,
+    waitUntil?: string,
   ): Promise<void> {
+    const webContents = instance.window.webContents;
     let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    let domReady = false;
+    let resolveEarly: (() => void) | undefined;
+    const waitForDomOnly = waitUntil === 'domcontentloaded' || waitUntil === 'commit';
+    const onDomReady = (): void => {
+      domReady = true;
+      resolveEarly?.();
+    };
+    webContents.on('dom-ready', onDomReady);
     try {
-      await Promise.race([
-        instance.window.loadURL(url),
-        new Promise<never>((_, reject) => {
+      const loadPromise = instance.window.loadURL(url).catch(async (error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        const errno = (error as { errno?: number } | null)?.errno;
+        if (errno === -3 || message.includes('ERR_ABORTED')) {
+          if (domReady) {
+            return;
+          }
+          await new Promise<void>(resolve => {
+            resolveEarly = resolve;
+          });
+          return;
+        }
+        throw error;
+      });
+      const candidates: Promise<void>[] = [
+        loadPromise,
+        new Promise<void>((resolve, reject) => {
           timeoutHandle = setTimeout(
             () => {
+              if (domReady) {
+                resolve();
+                return;
+              }
               if (!instance.window.isDestroyed()) {
                 instance.window.webContents.stop();
               }
@@ -2257,11 +2357,24 @@ export class AutomationRpcServer {
             Math.max(1, timeoutMs),
           );
         }),
-      ]);
+      ];
+      if (waitForDomOnly) {
+        candidates.push(
+          new Promise<void>(resolve => {
+            if (domReady) {
+              resolve();
+              return;
+            }
+            resolveEarly = resolve;
+          }),
+        );
+      }
+      await Promise.race(candidates);
     } finally {
       if (timeoutHandle) {
         clearTimeout(timeoutHandle);
       }
+      webContents.removeListener('dom-ready', onDomReady);
     }
   }
 
@@ -2341,7 +2454,11 @@ export class AutomationRpcServer {
     // via `AH_BROWSER_HEADED=1` to run on the nested display the automation
     // process already inherits (WAYLAND_DISPLAY / XDG_RUNTIME_DIR). Default stays
     // headless so a normal invocation needs no display.
-    const headed = process.env.AH_BROWSER_HEADED === '1';
+    const headed =
+      process.env.AH_BROWSER_HEADED === '1' ||
+      (process.platform === 'linux' &&
+        Boolean(process.env.WAYLAND_DISPLAY) &&
+        process.env.AH_BROWSER_HEADED !== '0');
 
     // `--password-store=basic` matches the login flow so Chromium does not block
     // on a system keyring; the next two suppress first-run/default-browser
@@ -3400,6 +3517,13 @@ export class AutomationRpcServer {
       clearTimeout(instance.timeoutHandle);
     }
 
+    for (const childWindow of instance.childWindows) {
+      if (!childWindow.isDestroyed()) {
+        childWindow.close();
+      }
+    }
+    instance.childWindows = [];
+
     if (!instance.window.isDestroyed()) {
       instance.window.close();
     }
@@ -4396,15 +4520,25 @@ async function primeLinuxChromiumCookiesIntoSession(
       continue;
     }
 
-    const sameSite = electronSameSiteFromChromium(row.sameSite);
+    const isHostPrefix = row.name.startsWith('__Host-');
+    const isSecurePrefix = row.name.startsWith('__Secure-');
+    const effectiveSecure = row.isSecure || isHostPrefix || isSecurePrefix;
+    const effectivePath = isHostPrefix ? '/' : row.path || '/';
+    const rawSameSite = electronSameSiteFromChromium(row.sameSite);
+    const sameSite =
+      rawSameSite === 'no_restriction' && !effectiveSecure ? 'unspecified' : rawSameSite;
     await profileSession.cookies
       .set({
-        url: cookieUrlForChromiumRow(row),
+        url: cookieUrlForChromiumRow({
+          ...row,
+          isSecure: effectiveSecure,
+          path: effectivePath,
+        }),
         name: row.name,
         value,
-        domain: row.hostKey.startsWith('.') ? row.hostKey : undefined,
-        path: row.path,
-        secure: row.isSecure,
+        domain: !isHostPrefix && row.hostKey.startsWith('.') ? row.hostKey : undefined,
+        path: effectivePath,
+        secure: effectiveSecure,
         httpOnly: row.isHttpOnly,
         expirationDate: row.hasExpires ? chromiumUtcToUnixSeconds(row.expiresUtc) : undefined,
         ...(sameSite !== undefined ? { sameSite } : {}),
@@ -4435,12 +4569,33 @@ async function primePlaywrightContextCookiesFromManagedProfile(
     join(userDataDir, 'Default', 'Cookies'),
     join(userDataDir, 'Network', 'Cookies'),
     join(userDataDir, 'Cookies'),
-  ];
-  const cookieDbPath = candidatePaths.find(p => existsSync(p));
-  if (!cookieDbPath) {
+  ].filter(p => existsSync(p));
+  if (candidatePaths.length === 0) {
     return;
   }
-  const rows = readLinuxChromiumCookieRows(cookieDbPath);
+  const mergedRows = new Map<string, ChromiumCookieRow>();
+  for (const cookieDbPath of candidatePaths) {
+    for (const rawRow of readLinuxChromiumCookieRows(cookieDbPath)) {
+      let resolvedValue = rawRow.value;
+      if (!resolvedValue && rawRow.encryptedValueHex) {
+        try {
+          resolvedValue = decryptLinuxBasicChromiumCookieValue(rawRow.encryptedValueHex) ?? '';
+        } catch {
+          resolvedValue = '';
+        }
+      }
+      const row: ChromiumCookieRow = { ...rawRow, value: resolvedValue };
+      const key = `${row.hostKey}\0${row.name}\0${row.path}`;
+      const existing = mergedRows.get(key);
+      if (
+        !existing ||
+        (row.value && !existing.value) ||
+        (Boolean(row.value) === Boolean(existing.value) && row.expiresUtc >= existing.expiresUtc)
+      ) {
+        mergedRows.set(key, row);
+      }
+    }
+  }
   const cookiesToAdd: Array<{
     name: string;
     value: string;
@@ -4453,26 +4608,22 @@ async function primePlaywrightContextCookiesFromManagedProfile(
     sameSite?: 'Strict' | 'Lax' | 'None';
   }> = [];
 
-  for (const row of rows) {
+  for (const row of mergedRows.values()) {
     if (row.hasExpires && isExpiredChromiumCookie(row.expiresUtc)) {
       continue;
     }
     if (!isValidChromiumCookieName(row.name) || !isValidChromiumCookieHost(row.hostKey)) {
       continue;
     }
-    let value = row.value;
-    if (!value) {
-      try {
-        value = decryptLinuxBasicChromiumCookieValue(row.encryptedValueHex) ?? '';
-      } catch {
-        continue;
-      }
-    }
+    const value = row.value;
     if (!value || Buffer.byteLength(value, 'utf8') > MAX_CHROMIUM_COOKIE_VALUE_BYTES) {
       continue;
     }
-    const sameSite = playwrightSameSiteFromChromium(row.sameSite);
     const isHostPrefix = row.name.startsWith('__Host-');
+    const isSecurePrefix = row.name.startsWith('__Secure-');
+    const effectiveSecure = row.isSecure || isHostPrefix || isSecurePrefix;
+    const rawSameSite = playwrightSameSiteFromChromium(row.sameSite);
+    const sameSite = rawSameSite === 'None' && !effectiveSecure ? undefined : rawSameSite;
     if (isHostPrefix) {
       cookiesToAdd.push({
         name: row.name,
@@ -4491,18 +4642,24 @@ async function primePlaywrightContextCookiesFromManagedProfile(
         path: row.path || '/',
         expires: row.hasExpires ? chromiumUtcToUnixSeconds(row.expiresUtc) : -1,
         httpOnly: row.isHttpOnly,
-        secure: row.isSecure,
+        secure: effectiveSecure,
         ...(sameSite !== undefined ? { sameSite } : {}),
       });
     }
   }
 
   if (cookiesToAdd.length > 0) {
-    await context.addCookies(cookiesToAdd).catch(error => {
-      writeProtocolSafeDiagnostic(
-        `[AutomationRpcServer] Failed to prime Playwright context cookies: ${formatUnknownError(error)}`,
-      );
-    });
+    try {
+      await context.addCookies(cookiesToAdd);
+    } catch {
+      for (const cookie of cookiesToAdd) {
+        await context.addCookies([cookie]).catch(error => {
+          writeProtocolSafeDiagnostic(
+            `[AutomationRpcServer] Failed to prime Playwright cookie ${cookie.name}: ${formatUnknownError(error)}`,
+          );
+        });
+      }
+    }
   }
 }
 

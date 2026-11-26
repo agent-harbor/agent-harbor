@@ -606,26 +606,57 @@ impl BrowserProfileVaultPayload {
             .map_err(|e| format!("cannot load profile metadata: {e}"))?;
         let default_chromium = profile_dir.join("browsers").join("chromium").join("Default");
         let root_chromium = profile_dir.join("browsers").join("chromium");
-        let store_dir =
-            if browser_credentials_migration::chromium::ChromiumCookieStore::new(&default_chromium)
-                .cookie_db_path()
-                .exists()
-            {
-                default_chromium
-            } else {
-                root_chromium
-            };
-        let store = browser_credentials_migration::chromium::ChromiumCookieStore::new(&store_dir);
-        if !store.cookie_db_path().exists() {
+        let default_store =
+            browser_credentials_migration::chromium::ChromiumCookieStore::new(&default_chromium);
+        let root_store =
+            browser_credentials_migration::chromium::ChromiumCookieStore::new(&root_chromium);
+        if !default_store.cookie_db_path().exists() && !root_store.cookie_db_path().exists() {
             return Err("no Chromium Cookies database in profile".to_string());
         }
-        let mut cookies = store
-            .read_all_cookies_decrypted()
-            .map_err(|e| format!("cannot read cookies: {e}"))?;
+
+        let cookie_rank = |c: &browser_credentials_migration::Cookie| -> (bool, i64, i64, i64) {
+            let has_plaintext = matches!(
+                &c.value,
+                browser_credentials_migration::CookieValue::Plaintext(v) if !v.is_empty()
+            );
+            let exp = match c.expires {
+                browser_credentials_migration::CookieExpiry::AtUnixSeconds(ts) => ts,
+                browser_credentials_migration::CookieExpiry::Session => 0,
+            };
+            (has_plaintext, exp, c.last_accessed, c.created)
+        };
+
+        let mut merged: std::collections::BTreeMap<
+            (String, String, String),
+            browser_credentials_migration::Cookie,
+        > = std::collections::BTreeMap::new();
+        for store in [&default_store, &root_store] {
+            if !store.cookie_db_path().exists() {
+                continue;
+            }
+            let store_cookies = store
+                .read_all_cookies_decrypted()
+                .map_err(|e| format!("cannot read cookies: {e}"))?;
+            for cookie in store_cookies {
+                let key = (
+                    cookie.domain.clone(),
+                    cookie.name.clone(),
+                    cookie.path.clone(),
+                );
+                let replace = match merged.get(&key) {
+                    None => true,
+                    Some(existing) => cookie_rank(&cookie) >= cookie_rank(existing),
+                };
+                if replace {
+                    merged.insert(key, cookie);
+                }
+            }
+        }
+
+        let cookies: Vec<browser_credentials_migration::Cookie> = merged.into_values().collect();
         if cookies.is_empty() {
             return Err("profile cookie database is empty".to_string());
         }
-        cookies.sort_by(|a, b| (&a.domain, &a.name, &a.path).cmp(&(&b.domain, &b.name, &b.path)));
 
         let now = Utc::now().timestamp();
         let expires_at = cookies

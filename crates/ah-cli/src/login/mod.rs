@@ -446,18 +446,34 @@ fn resolve_server_entry(flag: Option<&str>, config: &ConfigResult) -> Result<Res
         .or_else(|| config.config.network().service_base_url.clone())
         .or_else(|| std::env::var("AH_REMOTE_SERVER").ok().filter(|s| !s.is_empty()))
         .or_else(|| std::env::var("AH_REST_BASE_URL").ok().filter(|s| !s.is_empty()));
+    let catalog = crate::server_catalog::load_user_catalog(&config.paths.user)
+        .context("read the [servers] catalog")?;
     let Some(server) = candidate else {
+        let mut enabled = catalog.iter().filter(|(_, entry)| entry.enabled);
+        if let (Some((name, entry)), None) = (enabled.next(), enabled.next()) {
+            return Ok(ResolvedServer::Catalog {
+                name: name.clone(),
+                entry: entry.clone(),
+            });
+        }
         bail!(
             "ah login requires a server: pass --server <NAME|URL>, set remote-server in config, \
              or export AH_REMOTE_SERVER / AH_REST_BASE_URL"
         );
     };
     if is_http_url(&server) {
+        if let Some((name, entry)) = catalog
+            .iter()
+            .find(|(_, entry)| entry.url.trim_end_matches('/') == server.trim_end_matches('/'))
+        {
+            return Ok(ResolvedServer::Catalog {
+                name: name.clone(),
+                entry: entry.clone(),
+            });
+        }
         return Ok(ResolvedServer::Url(server));
     }
 
-    let catalog = crate::server_catalog::load_catalog(&config.paths.user)
-        .context("read the [servers] catalog")?;
     match catalog.get(&server) {
         Some(entry) => Ok(ResolvedServer::Catalog {
             entry: entry.clone(),
