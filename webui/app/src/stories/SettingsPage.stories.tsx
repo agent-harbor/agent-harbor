@@ -13,6 +13,7 @@ import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { expect, userEvent, within } from 'storybook/test';
 
 import { neverSavedBadgeFixture } from '@agent-harbor/webui-shared/viewmodel/__fixtures__/telemetry-badge';
+import { testExportSuccessFixture } from '@agent-harbor/webui-shared/viewmodel/__fixtures__/telemetry-health';
 
 import { SettingsPageView } from '../pages/settings/SettingsPageView';
 import { createSettingsPageVM, type TabId } from '../pages/settings/settings-page-vm';
@@ -71,7 +72,7 @@ export const Extras: Story = {
   render: () =>
     page('extras', {
       extras: {
-        default: ['spec-review'],
+        default: ['spec-review', 'figma-wireframing'],
         installed: ['spec-review', 'repo-guard', 'figma-wireframing'],
         clamped: ['figma-wireframing'],
       },
@@ -110,13 +111,17 @@ export const TelemetryTestRunning: Story = {
   },
 };
 
-/** Self-test failed: the collector refused the export. */
+/** Self-test failed: the collector refused the export, the checks say which failed. */
 export const TelemetryTestFailed: Story = {
   render: () =>
     page('telemetry', {
       telemetryTestExport: {
-        status: 502,
-        detail: 'The collector at http://127.0.0.1:4318 refused the export (connection refused).',
+        ...testExportSuccessFixture(),
+        ok: false,
+        accepted: false,
+        exportedSpans: 0,
+        exportedMetricPoints: 0,
+        error: 'The collector at http://127.0.0.1:4318 refused the connection.',
       },
     }),
   play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {

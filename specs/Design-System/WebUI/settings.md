@@ -659,7 +659,8 @@ production hard-coding):
 - (Done 2026-11-26, over the stand-in settings services'
   options, `stand-ins/settings.ts`: `pages-settings--keyboard-shortcuts`,
   `--active-agents`, `--extras` (installed, and one clamped out of the
-  default set), `--extras-error`; `--telemetry` (every process reporting),
+  default set), `--extras-error` (the list's read refused: the reason and
+  Retry in place of the list, SET-8; until 2026-11-26 the tab threw); `--telemetry` (every process reporting),
   `--telemetry-loading`, `--telemetry-forbidden`, `--telemetry-dropped-items`,
   `--telemetry-test-running`, `--telemetry-test-failed`; `--public-badge`,
   `--public-badge-disabled`, `--public-badge-dirty`, `--public-badge-saved`,
