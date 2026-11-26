@@ -1,0 +1,45 @@
+#+TITLE: A nested ah sandbox inside an interpose branch cannot build its mount tree
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-26
+  :observed_in: agent-harbor =wa3b-impl-5= (WA3b slice 6, F1), home-pc, =f1_nested_sandbox_keeps_the_binding= (=crates/ah-cli/tests/branch_exec_interpose.rs=)
+  :area: =crates/sandbox-core/src/process/fs_policy.rs= (the private mount tree), =crates/agentharborfs-interpose-shim/src/unix/mod.rs= (hooks reached by the sandbox's own setup)
+  :owner: =milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org= WA3b (deliverable "Interpose branches can be bound (F1, A1)", bullet "A nested =ah sandbox= / =ah <agent>= inside a bound process keeps the binding")
+  :severity: medium (a bound process cannot start a sandbox; nothing leaks: the sandbox fails before it runs its command)
+  :END:
+
+* Observed
+
+  =ah branch exec <B> -- ah sandbox --mode static -- sh -c 'echo z > n'=, with
+  B an AgentHarborFS interpose branch, exits 1 before running =sh=:
+
+  - workspace under the test's =TMPDIR= (home directory): "Failed to
+    establish the sandbox's private mount tree: … recreate a kept host
+    symlink: IO error: Permission denied (os error 13)";
+  - workspace under =/tmp=: "… re-attach carried sandbox mount: Mount
+    operation failed: move_mount onto <workspace>/: No such file or
+    directory (os error 2)".
+
+  The nested =ah= is itself a bound process (the shim is preloaded into it),
+  so the sandbox's mount-tree construction, which runs in the new mount
+  namespace before the command, goes through the shim's hooks: its
+  =mkdir=/=symlink= under the hidden =/run= and its mount target at the
+  workspace path are mediated as operations of the branch, not of the
+  namespace being built.
+
+* Expected
+
+  =specs/CLI/snapshot.md= § =ah branch exec=, "Branches isolated by process
+  interposition": "A nested =ah sandbox= or =ah <agent>= inside =CMD= stays
+  in the branch and binds every process it starts."
+
+* Fix plan (test first)
+
+  The red test exists: =f1_nested_sandbox_keeps_the_binding=. Make the
+  sandbox's setup phase reach the kernel directly (the shim's hooks bypassed
+  for the launcher's own namespace construction, as they are for its system
+  paths), and keep the shim, the endpoint and the branch id in the
+  environment of the command it then starts, so that command and its
+  descendants are bound.
