@@ -107,6 +107,7 @@ async fn spawn_export_server(
         server_port: None,
         ahr_event_writers: None,
         tray_metrics: None,
+        fleet_balance: None,
         multi_server_tray: None,
         servers_catalog_observer: None,
         task_context_files: Arc::new(TaskContextFileRegistry::new()),

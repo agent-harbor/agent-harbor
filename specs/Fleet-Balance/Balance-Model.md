@@ -1,11 +1,14 @@
 ---
-status: Draft
+status: Approved
 last_updated: 2026-11-26
 ---
 
 # Balance Model
 
-> **Status:** ☐ Proposed, 2026-11-09. Serves
+> **Status:** ✓ Approved by the operator, 2026-11-26 (FBAL-M0): "Approve,
+> with both fixes". The fixes, made the same day, are the operator block's
+> `away_until` and the snapshot example's operator supply split by running and
+> ready work ([Snapshot additions](#snapshot-additions)). Proposed 2026-11-09. Serves
 > [FBAL-AREQ1](Fleet-Balance.md#fbal-areq1-the-balance-of-inference-compute-and-backlog-is-measured-and-shown).
 > Part of the [Fleet Balance](Fleet-Balance.md) suite.
 >
@@ -25,7 +28,7 @@ pure function of the verdicts and measurements
 signals of [Operator-Capacity.md](Operator-Capacity.md), plus the measured
 footprints. It holds no state except the [balance history](#balance-history).
 
-_Amended 2026-11-25 (☐ proposed,
+_Amended 2026-11-25 (✓ approved by the operator 2026-11-26, "Yes, approve both",
 [FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)):_
 the four are not symmetric. The operator: "The ultimate objective of agent
 harbor is to develop projects as fast as possible. The ultimate bottleneck
@@ -310,7 +313,7 @@ per `fleet.balance.sample-interval` (default 5 minutes). It also records
   inference had slack.
 - `operator_bound` (_amended 2026-11-24_): hours in which the operator bound
   while the other three had slack, tagged `present` or `away`.
-- `away_unused` (_proposed 2026-11-25_): per [away window](Away-Hours.md#away-windows),
+- `away_unused` (_approved 2026-11-26 with [Away-Hours.md](Away-Hours.md)_): per [away window](Away-Hours.md#away-windows),
   the session-hours of compute and of inference no session used, and the
   session-hours worked by origin. The samples also record `I_away`, the
   inference the operator's own hours do not need
@@ -343,6 +346,18 @@ turns into recommendations.
   and HELP text, is
   [Fleet-Observability.md §5.2](../Fleet-Observability.md#52-fleet-balance-and-operator-capacity-metrics).
 - **CLI.** [CLI/fleet.md → `ah fleet balance`](../CLI/fleet.md#ah-fleet-balance).
+- **The fleet event stream** (proposed 2026-11-25, approved 2026-11-26). The stream
+  this section and [Remedies.md](Remedies.md#rest) call "the fleet event
+  stream" is `GET /api/v1/fleet/events` (Server-Sent Events): it sends the
+  current snapshot as a `balance` event on connect, when one exists, then the
+  events above, and later the `remedy` events of Remedies.md, each under its
+  own event name. A server that does not compute the balance (none does
+  before FBAL-M1 and FBAL-M2) answers both with `501 Not Implemented` and a
+  problem body, which the WebUI and the tray read as the designed unavailable
+  state (gap G2 of [Fleet-Summary.md](Fleet-Summary.md#data-sources-and-gaps)).
+  A server that computes it answers the snapshot endpoint with `501` until
+  the first snapshot exists; the stream is open from the start and sends that
+  snapshot when it is computed.
 - **History fields** `[status:proposed]` (2026-11-24): the history sample's
   `running`, `ready` and `waiting_on_operator`, its `detail=executors`
   per-executor CPU samples and the response shape are specified in
@@ -366,12 +381,12 @@ example includes the proposed additions below:
       "compute": 14,
       "inference": 22,
       "backlog": 6,
-      "operator": 16,
+      "operator": 14,
       "throughput": 6,
       "state": "backlog",
       "deficit_sessions": 8,
       "waiting_on_operator": { "specs": 1, "plans": 2, "initiatives": 0, "inbox": 3, "issues": 0 },
-      "unknown": { "executors": 1, "accounts": 1 }
+      "unknown": { "executors": 1, "accounts": 1, "operator": 0 }
     },
     {
       "pool": "macos-arm64",
@@ -379,22 +394,22 @@ example includes the proposed additions below:
       "compute": 2,
       "inference": 18.33,
       "backlog": 5,
-      "operator": 7.5,
+      "operator": 11.67,
       "throughput": 2,
       "state": "compute",
       "deficit_sessions": 3,
       "waiting_on_operator": { "specs": 0, "plans": 0, "initiatives": 0, "inbox": 0, "issues": 0 },
-      "unknown": { "executors": 0, "accounts": 1 }
+      "unknown": { "executors": 0, "accounts": 1, "operator": 0 }
     }
   ],
   "total": {
     "compute": 16,
     "inference": 40.33,
     "backlog": 11,
-    "operator": 23.5,
+    "operator": 25.67,
     "throughput": 8,
     "waiting_on_operator": { "specs": 1, "plans": 2, "initiatives": 0, "inbox": 3, "issues": 0 },
-    "unknown": { "executors": 1, "accounts": 1 }
+    "unknown": { "executors": 1, "accounts": 1, "operator": 0 }
   },
   "perishable": [
     {
@@ -432,19 +447,19 @@ example includes the proposed additions below:
     "verdict": "ok",
     "basis": "measured",
     "attention_per_session_minutes": 1.2,
-    "attention_available_minutes_per_hour": 28.2,
+    "attention_available_minutes_per_hour": 30.8,
     "present_latency_p50_seconds": 410,
     "target_response_seconds": 900,
     "oldest_wait_seconds": 1260,
-    "capped": false
+    "capped": false,
+    "away_until": null
   }
 }
 ```
 
-### Snapshot additions `[status:proposed]`
+### Snapshot additions
 
-Proposed 2026-11-19 for the operator's approval together with the rest of
-this file. They add what the approved [Fleet popup](Fleet-Popup.md#layout)
+Proposed 2026-11-19 and approved with the rest of this file on 2026-11-26. They add what the approved [Fleet popup](Fleet-Popup.md#layout)
 shows and the shape before 2026-11-19 lacked, and they settle points the text
 above leaves open. The tray header's numbers and its `degraded` suffix are not
 added: they stay on the tray feed, so the popup and the icon read one source
@@ -543,6 +558,14 @@ for them.
   from S1 and S2, `priors`); the two derived numbers `a` (in minutes per
   session-hour) and `A_H` (in minutes per hour); the median present latency
   of the last 2 hours and the target; the oldest present wait; and `capped`.
+  _Approved fix, 2026-11-26:_ `away_until` is when the operator is expected
+  back, the end of the current away span in the
+  [presence](Operator-Capacity.md#presence) forecast, so the headline can say
+  "Limited by you, away until 09:00". It is `null` when the verdict is not
+  `away` or the forecast does not say. The example's operator supply is
+  `A_H / a = 30.8 / 1.2 = 25.67`, split by running and ready work as
+  [Capacity pools](#capacity-pools) requires: 6 of 11 to `any` (14) and 5 of
+  11 to macOS (11.67), as its inference is (22 and 18.33).
   `unknown` gains `operator` (0 or 1). The states gain `operator` and its
   combinations, joined by `+` in alphabetical order (`backlog+operator`).
 
@@ -565,6 +588,13 @@ Per [Designing Automated Tests](../../docs/contributors/Designing-Automated-Test
 - **History.** A window rollover with known unused quota records one
   `quota_expired` event of the expected size. A rented executor idle for two
   hours records two idle hours tagged `managed`.
+- **Fixtures** (proposed 2026-11-25, approved 2026-11-26). `fixtures/fleet-balance/`
+  holds complete snapshots for each state (each resource binding, two and
+  three binding, balanced, unknown), perishable surplus and a fleet of more
+  than six machines, with offered-remedy lists and a scenario index (render
+  time, daemon awake or asleep) for the popup's screenshot tests. A contract
+  test validates every snapshot against the schema and checks its arithmetic
+  against the rules above, so the fixtures cannot drift from this file.
 - **End to end.** A hub with two enrolled test executors, the LLM proxy scenario
   mock reporting limit headers, and a fixture milestones file. Making each
   resource scarce in turn names it the binding resource in REST, SSE and the

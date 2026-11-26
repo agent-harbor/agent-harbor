@@ -1,0 +1,34 @@
+{
+  "items": [
+    {
+      "id": "rem_01JD0000000000000000000001",
+      "kind": "backlog",
+      "action": "backlog.unblock",
+      "pool": "any",
+      "status": "offered",
+      "summary": "Review 2 plans waiting on you",
+      "runs_inline": true,
+      "href": "/inbox"
+    },
+    {
+      "id": "rem_01JD0000000000000000000002",
+      "kind": "backlog",
+      "action": "backlog.hunt",
+      "pool": "any",
+      "status": "offered",
+      "summary": "Start a spec-review hunt in agent-harbor",
+      "runs_inline": false,
+      "href": "/fleet/remedies/rem_01JD0000000000000000000002"
+    },
+    {
+      "id": "rem_01JD0000000000000000000003",
+      "kind": "compute",
+      "action": "compute.rent_managed",
+      "pool": "macos-arm64",
+      "status": "offered",
+      "summary": "Rent a macOS executor for 3 sessions",
+      "runs_inline": false,
+      "href": "/fleet/remedies/rem_01JD0000000000000000000003"
+    }
+  ]
+}
