@@ -4227,6 +4227,11 @@ impl DatabaseSessionStore {
     /// parents (what `publish_session_event` and `publish_session_event_at`
     /// both do after their topic step).
     async fn broadcast_upload(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
+        // The upload is in the recording already (recording upload writes it
+        // before it publishes): a follower tailing the recording reads it now.
+        if let Some(topic) = self.active_sessions.get(session_id) {
+            topic.notify_recorded();
+        }
         self.broadcast_session_event_only(session_id, event.clone()).await;
         if !matches!(event, SessionEvent::SubAgent(_)) {
             self.project_into_registered_parents(session_id, &event).await?;
@@ -4301,6 +4306,9 @@ impl DatabaseSessionStore {
         let stored_size = self.persist_event_to_sqlite_anchored(session_id, &event, anchor).await?;
 
         self.write_event_to_ahr_and_index(session_id, &event, event_idx).await;
+        if let Some(topic) = &topic {
+            topic.notify_recorded();
+        }
 
         if let (Some(topic), None) = (&topic, anchor) {
             let size_hint = stored_size.unwrap_or_else(|| encoded_len(&event));
@@ -6617,7 +6625,9 @@ impl SessionStore for DatabaseSessionStore {
         // place in the topic's order: its followers are served from history
         // and the broadcasters from now on. Numbered uploads come through
         // `publish_session_event_at`.
-        if let Some(topic) = self.active_sessions.get(session_id) {
+        // Entered from the row if need be: its legacy-stream followers wait
+        // on it to read the recording at once ([`Self::broadcast_upload`]).
+        if let Some(topic) = self.session_topic(session_id, None).await {
             topic.serve_from_history(crate::active_session::HistoryOnlyReason::SourceChanged);
         }
         self.broadcast_upload(session_id, event).await
@@ -7708,6 +7718,48 @@ mod tests {
             stream_anchor_of(rows[0].payload.as_deref().expect("payload")),
             None
         );
+        Ok(())
+    }
+
+    /// HHP-M4 (the wake): every store write that reaches the recording, an
+    /// upload or the hub's own event, signals the session's topic at once,
+    /// so a follower on the legacy recording tail never waits for its poll.
+    /// The poll stays only for writers outside the store.
+    #[tokio::test]
+    async fn every_recording_write_through_the_store_signals_the_topic_at_once()
+    -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = recording_store(tmp.path()).await?;
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+        // A session the store has not cached, with no topic yet: the upload
+        // enters one from the row.
+        store.active_sessions.remove(&session_id);
+        store.sessions.write().await.remove(&session_id);
+        let upload = SessionEvent::log(SessionLogLevel::Info, "uploaded".into(), None, 1);
+        store.publish_session_event(&session_id, upload).await?;
+        let topic = store.active_sessions().and_then(|t| t.get(&session_id)).expect("entered");
+        let mut recorded = topic.watch_recorded();
+        assert!(
+            recorded.borrow_and_update().wrapping_add(0) > 0,
+            "the upload signalled"
+        );
+
+        let quick = std::time::Duration::from_millis(20);
+        store
+            .publish_session_event(
+                &session_id,
+                SessionEvent::log(SessionLogLevel::Info, "again".into(), None, 2),
+            )
+            .await?;
+        tokio::time::timeout(quick, recorded.changed()).await??;
+        store
+            .push_event(
+                &session_id,
+                SessionEvent::log(SessionLogLevel::Info, "from the hub".into(), None, 3),
+            )
+            .await?;
+        tokio::time::timeout(quick, recorded.changed()).await??;
         Ok(())
     }
 
