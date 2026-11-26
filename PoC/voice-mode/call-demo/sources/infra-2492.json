@@ -1,0 +1,371 @@
+{
+ "captured_at": "2026-11-25T21:42:25Z",
+ "source": "gh pr view 2492 --repo metacraft-labs/infra (read-only)",
+ "number": 2492,
+ "title": "feat(gpu-server-002): build the voice talker from a pinned revision",
+ "head": "gpu-server-002-voice-talker-decoding",
+ "base": "live",
+ "created_at": "2026-11-24T12:53:13Z",
+ "review_decision": "",
+ "commits": 1,
+ "body": "## What\n\ngpu-server-002's `voice-talker` image is now built by a systemd unit, `voice-talker-image`, from a pinned agent-harbor revision. That revision is the new `agent-harbor-voice-talker` flake input, which is source only (`flake = false`). Until now the image was built by hand with agent-harbor's `PoC/voice-mode/talker/gpu/deploy.sh`.\n\n- **Inputs:** the unit takes only the five files the Dockerfile copies, so it restarts only when the image's inputs change.\n- **The container:** it is recreated with the settings it was created with (GPU 0 by CDI, `:8770`, `TALKER_NICE=-20`, the model cache at `/hf`), and only when the built image differs from the one it runs.\n- **Untouched:** voice-stt, voice-tts, `voice-containers.service` and llm-serve, which stays stopped.\n\n## Why\n\nFor one cell of the Voice Use Cases nudging study (VUC-C9, M12), the talker needs a new per-session setting, `x_text_decoding`, which allows greedy text decoding. The operator approved, on 2026-11-24 (Zahary Karadjov), this talker change and its redeploy through the host's config, by PR.\n\n## What changes at runtime\n\n- **The pin:** agent-harbor `agents` `dcdab571c7d`. Its talker sources differ from the deployed ones only by the new setting, whose default keeps today's sampling.\n- **The deployed digests now:** server.py `625cb015679c`, onset.py `6f1693215755`, minicpm.py `d22bafb9012a`. These match `agents` before the change.\n- **The digests after the deploy:** server.py `c7db7e8a3247`, minicpm.py `f959b4a9962c`, onset.py unchanged.\n- **The build:** the Dockerfile and requirements are unchanged, so Docker's layer cache keeps the installed packages.\n\n## Checked locally\n\n- The filtered source holds exactly the five files, with the digests above.\n- `nix eval .#nixosConfigurations.gpu-server-002.config.systemd.services.voice-talker-image.script` evaluates. The rendered `docker create` mount matches the live container's (`docker inspect`, read-only).\n",
+ "checks": [
+  {
+   "name": "Prime the pinned agent-harbor builds in Attic",
+   "status": "COMPLETED",
+   "conclusion": "SKIPPED",
+   "started_at": "2026-11-24T12:53:18Z",
+   "completed_at": "2026-11-24T12:53:17Z"
+  },
+  {
+   "name": "Wait for the agent-harbor prime",
+   "status": "COMPLETED",
+   "conclusion": "SKIPPED",
+   "started_at": "2026-11-24T12:53:18Z",
+   "completed_at": "2026-11-24T12:53:17Z"
+  },
+  {
+   "name": "Windows runner service-safe install",
+   "status": "COMPLETED",
+   "conclusion": "SKIPPED",
+   "started_at": "2026-11-24T12:53:18Z",
+   "completed_at": "2026-11-24T12:53:17Z"
+  },
+  {
+   "name": "cleanup",
+   "status": "COMPLETED",
+   "conclusion": "SKIPPED",
+   "started_at": "2026-11-24T12:53:18Z",
+   "completed_at": "2026-11-24T12:53:17Z"
+  },
+  {
+   "name": "no known-real identifier outside its declared home",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-24T17:33:15Z",
+   "completed_at": "2026-11-24T17:37:21Z"
+  },
+  {
+   "name": "Classify changed paths",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-24T17:39:06Z",
+   "completed_at": "2026-11-24T17:39:23Z"
+  },
+  {
+   "name": "checks/ gates that need Nix",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-24T17:45:53Z",
+   "completed_at": "2026-11-24T18:29:48Z"
+  },
+  {
+   "name": "lint / lint",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-24T17:59:11Z",
+   "completed_at": "2026-11-24T18:00:41Z"
+  },
+  {
+   "name": "Classify changed paths",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-24T18:05:20Z",
+   "completed_at": "2026-11-24T18:05:34Z"
+  },
+  {
+   "name": "compare-disko-configs / compare-disko-configs",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-24T19:08:09Z",
+   "completed_at": "2026-11-24T19:18:01Z"
+  },
+  {
+   "name": "nix-diff / nix-diff",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-24T19:35:06Z",
+   "completed_at": "2026-11-24T22:28:06Z"
+  },
+  {
+   "name": "deploy",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-24T21:42:17Z",
+   "completed_at": "2026-11-24T21:44:41Z"
+  },
+  {
+   "name": "VM gates (built when changed)",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-24T22:54:38Z",
+   "completed_at": "2026-11-24T23:07:36Z"
+  },
+  {
+   "name": "ci-darwin / post-initial-comment",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-25T00:19:27Z",
+   "completed_at": "2026-11-25T00:19:38Z"
+  },
+  {
+   "name": "ci / Compute MCL Reference",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-25T00:19:29Z",
+   "completed_at": "2026-11-25T00:19:45Z"
+  },
+  {
+   "name": "ci / post-initial-comment",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-25T00:20:40Z",
+   "completed_at": "2026-11-25T00:20:51Z"
+  },
+  {
+   "name": "ci-darwin / Compute MCL Reference",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-25T00:20:40Z",
+   "completed_at": "2026-11-25T00:20:46Z"
+  },
+  {
+   "name": "ci / shard-matrix",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-25T06:27:41Z",
+   "completed_at": "2026-11-25T06:36:05Z"
+  },
+  {
+   "name": "ci-darwin / shard-matrix",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-25T06:29:11Z",
+   "completed_at": "2026-11-25T06:37:39Z"
+  },
+  {
+   "name": "ci / eval-matrix (matrix-pre-x86_64-linux-shard-07.json, mcl.shard-matrix.result.shardsPerSystem.x86_6...",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-25T12:26:56Z",
+   "completed_at": "2026-11-25T12:39:00Z"
+  },
+  {
+   "name": "ci / eval-matrix (matrix-pre-x86_64-linux-shard-00.json, mcl.shard-matrix.result.shardsPerSystem.x86_6...",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-25T12:27:27Z",
+   "completed_at": "2026-11-25T12:53:16Z"
+  },
+  {
+   "name": "ci / eval-matrix (matrix-pre-x86_64-linux-shard-12.json, mcl.shard-matrix.result.shardsPerSystem.x86_6...",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-25T12:29:05Z",
+   "completed_at": "2026-11-25T12:50:51Z"
+  },
+  {
+   "name": "ci / eval-matrix (matrix-pre-x86_64-linux-shard-09.json, mcl.shard-matrix.result.shardsPerSystem.x86_6...",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-25T12:29:26Z",
+   "completed_at": "2026-11-25T12:44:05Z"
+  },
+  {
+   "name": "ci / eval-matrix (matrix-pre-x86_64-linux-shard-03.json, mcl.shard-matrix.result.shardsPerSystem.x86_6...",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-25T12:30:10Z",
+   "completed_at": "2026-11-25T12:44:33Z"
+  },
+  {
+   "name": "ci / eval-matrix (matrix-pre-x86_64-linux-shard-10.json, mcl.shard-matrix.result.shardsPerSystem.x86_6...",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-25T12:31:12Z",
+   "completed_at": "2026-11-25T12:50:23Z"
+  },
+  {
+   "name": "ci / eval-matrix (matrix-pre-x86_64-linux-shard-01.json, mcl.shard-matrix.result.shardsPerSystem.x86_6...",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-25T12:31:19Z",
+   "completed_at": "2026-11-25T12:46:53Z"
+  },
+  {
+   "name": "ci / eval-matrix (matrix-pre-x86_64-linux-shard-08.json, mcl.shard-matrix.result.shardsPerSystem.x86_6...",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-25T12:32:14Z",
+   "completed_at": "2026-11-25T12:56:15Z"
+  },
+  {
+   "name": "ci / eval-matrix (matrix-pre-x86_64-linux-shard-16.json, mcl.shard-matrix.result.shardsPerSystem.x86_6...",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-25T12:35:12Z",
+   "completed_at": "2026-11-25T12:49:09Z"
+  },
+  {
+   "name": "ci / eval-matrix (matrix-pre-x86_64-linux-shard-14.json, mcl.shard-matrix.result.shardsPerSystem.x86_6...",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-25T12:37:47Z",
+   "completed_at": "2026-11-25T12:47:46Z"
+  },
+  {
+   "name": "ci / eval-matrix (matrix-pre-x86_64-linux-shard-15.json, mcl.shard-matrix.result.shardsPerSystem.x86_6...",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-25T12:42:03Z",
+   "completed_at": "2026-11-25T12:59:54Z"
+  },
+  {
+   "name": "ci / eval-matrix (matrix-pre-x86_64-linux-shard-11.json, mcl.shard-matrix.result.shardsPerSystem.x86_6...",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-25T12:42:13Z",
+   "completed_at": "2026-11-25T13:02:13Z"
+  },
+  {
+   "name": "ci / eval-matrix (matrix-pre-x86_64-linux-shard-25.json, mcl.shard-matrix.result.shardsPerSystem.x86_6...",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-25T12:44:11Z",
+   "completed_at": "2026-11-25T13:07:48Z"
+  },
+  {
+   "name": "ci / eval-matrix (matrix-pre-x86_64-linux-shard-17.json, mcl.shard-matrix.result.shardsPerSystem.x86_6...",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-25T12:45:27Z",
+   "completed_at": "2026-11-25T13:02:10Z"
+  },
+  {
+   "name": "ci / eval-matrix (matrix-pre-x86_64-linux-shard-22.json, mcl.shard-matrix.result.shardsPerSystem.x86_6...",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-25T12:46:41Z",
+   "completed_at": "2026-11-25T12:54:16Z"
+  },
+  {
+   "name": "ci / eval-matrix (matrix-pre-x86_64-linux-shard-19.json, mcl.shard-matrix.result.shardsPerSystem.x86_6...",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-25T12:48:06Z",
+   "completed_at": "2026-11-25T13:06:32Z"
+  },
+  {
+   "name": "ci / eval-matrix (matrix-pre-x86_64-linux-shard-04.json, mcl.shard-matrix.result.shardsPerSystem.x86_6...",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-25T12:49:02Z",
+   "completed_at": "2026-11-25T13:13:43Z"
+  },
+  {
+   "name": "ci / eval-matrix (matrix-pre-x86_64-linux-shard-21.json, mcl.shard-matrix.result.shardsPerSystem.x86_6...",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-25T12:51:34Z",
+   "completed_at": "2026-11-25T13:09:37Z"
+  },
+  {
+   "name": "ci / eval-matrix (matrix-pre-x86_64-linux-shard-02.json, mcl.shard-matrix.result.shardsPerSystem.x86_6...",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-25T12:55:02Z",
+   "completed_at": "2026-11-25T13:00:31Z"
+  },
+  {
+   "name": "ci / eval-matrix (matrix-pre-x86_64-linux-shard-24.json, mcl.shard-matrix.result.shardsPerSystem.x86_6...",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-25T12:59:14Z",
+   "completed_at": "2026-11-25T13:22:28Z"
+  },
+  {
+   "name": "ci / eval-matrix (matrix-pre-x86_64-linux-shard-13.json, mcl.shard-matrix.result.shardsPerSystem.x86_6...",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-25T13:00:25Z",
+   "completed_at": "2026-11-25T13:21:57Z"
+  },
+  {
+   "name": "ci / eval-matrix (matrix-pre-x86_64-linux-shard-23.json, mcl.shard-matrix.result.shardsPerSystem.x86_6...",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-25T13:03:14Z",
+   "completed_at": "2026-11-25T13:26:30Z"
+  },
+  {
+   "name": "ci / eval-matrix (matrix-pre-x86_64-linux-shard-18.json, mcl.shard-matrix.result.shardsPerSystem.x86_6...",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-25T13:03:16Z",
+   "completed_at": "2026-11-25T13:22:14Z"
+  },
+  {
+   "name": "ci / eval-matrix (matrix-pre-x86_64-linux-shard-05.json, mcl.shard-matrix.result.shardsPerSystem.x86_6...",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-25T13:08:39Z",
+   "completed_at": "2026-11-25T13:26:28Z"
+  },
+  {
+   "name": "ci / eval-matrix (matrix-pre-x86_64-linux-shard-20.json, mcl.shard-matrix.result.shardsPerSystem.x86_6...",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-25T13:15:58Z",
+   "completed_at": "2026-11-25T13:36:39Z"
+  },
+  {
+   "name": "ci / eval-matrix (matrix-pre-x86_64-linux-shard-06.json, mcl.shard-matrix.result.shardsPerSystem.x86_6...",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-25T13:27:29Z",
+   "completed_at": "2026-11-25T13:52:52Z"
+  },
+  {
+   "name": "ci-darwin / eval-matrix (matrix-pre-aarch64-darwin-shard-1.json, mcl.shard-matrix.result.shardsPerSystem.aarc...",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-25T13:37:14Z",
+   "completed_at": "2026-11-25T13:49:48Z"
+  },
+  {
+   "name": "ci-darwin / eval-matrix (matrix-pre-aarch64-darwin-shard-2.json, mcl.shard-matrix.result.shardsPerSystem.aarc...",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-25T13:41:59Z",
+   "completed_at": "2026-11-25T13:56:40Z"
+  },
+  {
+   "name": "ci-darwin / eval-matrix (matrix-pre-aarch64-darwin-shard-0.json, mcl.shard-matrix.result.shardsPerSystem.aarc...",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-25T13:46:48Z",
+   "completed_at": "2026-11-25T13:56:35Z"
+  },
+  {
+   "name": "ci-darwin / eval-matrix (matrix-pre-aarch64-darwin-shard-3.json, mcl.shard-matrix.result.shardsPerSystem.aarc...",
+   "status": "COMPLETED",
+   "conclusion": "SUCCESS",
+   "started_at": "2026-11-25T13:50:44Z",
+   "completed_at": "2026-11-25T14:11:03Z"
+  },
+  {
+   "name": "ci / Merge matrices",
+   "status": "IN_PROGRESS",
+   "conclusion": "",
+   "started_at": "2026-11-25T21:39:35Z",
+   "completed_at": "0001-01-01T00:00:00Z"
+  },
+  {
+   "name": "ci-darwin / Merge matrices",
+   "status": "IN_PROGRESS",
+   "conclusion": "",
+   "started_at": "2026-11-25T21:39:50Z",
+   "completed_at": "0001-01-01T00:00:00Z"
+  }
+ ]
+}
