@@ -1,0 +1,96 @@
+#+TITLE: ah research ignores --repo for its workspace and its attached bundles
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-11-26
+  :observed_in: agent-harbor @ 896006bcc6
+  :area: crates/ah-cli/src/research_cmd.rs (DiscoverArgs::run, run_in_this_process, run_legacy), ah-lib/loops/rigid/research.ts (withAttachedBundles)
+  :kind: divergence
+  :severity: low
+  :source: verifier finding on the ah-bundle fixes (spec-review campaign, 2026-11-26), code read at 896006bcc6
+  :END:
+
+  Found while fixing =ah ask --attach-bundle= on branch =bundle-fixes=, which
+  made =ah ask= and =ah bundle= resolve bundle patterns against the repository
+  of "Repository discovery". =ah research= was left out of that change: its
+  repository is the working directory, whatever =--repo= says.
+
+* Observed
+
+  Read, not run.
+
+  - =crates/ah-cli/src/research_cmd.rs=, =DiscoverArgs::run_in_this_process=
+    (discovery form): the workflow is started with
+    =let repo_root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));=
+    and =exec.run(&repo_root, config, ah_lib)=. The global =--repo= never
+    reaches =ResearchArgs= (=main.rs= calls =args.run(&config_result.config, &ah_lib)=).
+  - =DiscoverArgs::run=: the detached-session record takes
+    =repo_root: std::env::current_dir().ok()=.
+  - =ah-lib/loops/rigid/research.ts=, =withAttachedBundles=: each
+    =--attach-bundle= is packed by =deps.runAh(['bundle', name, '--stdout'])=,
+    with no =--repo=, so the child =ah bundle= discovers its repository from
+    the workflow's working directory.
+  - =DiscoverArgs::run_legacy= (=--deep-research= form) builds =AskArgs= with
+    =repo: None=, so =--attach-bundle= there discovers the repository from the
+    working directory.
+
+  The configuration itself IS read from =--repo= (=main= loads it with
+  =cli.repo=), so =ah --repo <path> research --attach-bundle <b>= run from
+  inside another repository takes the bundle's declaration from =<path>= and
+  packs its patterns from the other repository. That is the defect fixed for
+  =ah bundle= in a5dac6060c, surviving in =ah research=. Run from outside any
+  repository, the patterns' unmatched-file refusal now stops it (the child
+  =ah bundle= refuses, and =runAh= throws on its non-zero exit), so the
+  silent-empty-bundle half does not survive.
+
+* Expected
+
+  [[file:../specs/Configuration.md][Configuration.md]] § "Repository discovery": the repository is "the directory
+  named by =--repo=, when given; otherwise the nearest version-control root at
+  or above the working directory", one rule "for every consumer of repository
+  configuration". [[file:../specs/CLI/ai-workflow.md][ai-workflow.md]] § "ah bundle":
+  "=ah ask --attach-bundle= and =ah research --attach-bundle= pack exactly as
+  =ah bundle --stdout= does, with the same repository and the same refusal."
+
+* Evidence
+
+  Inferred from reading the code at agent-harbor 896006bcc6 (the files and
+  symbols above); nothing was run. A measurement needs =ah research= to reach
+  a provider, which this session may not do. The independent-reader check of
+  ah-lib/guides/Provisional-Issues.md § "Check it before you file it" step 4
+  was NOT made: the session had used its sub-agent allowance on the two fix
+  reviews. Treat the reading as unchecked.
+
+* Suggested direction
+
+  Carry =--repo= into =ResearchArgs= the way =main= now carries it into
+  =AskArgs= (an =#[arg(skip)]= field), use =crate::bundle::bundle_repo_root=
+  (or =config_commands::config_repo_root=) for the workflow's workspace and
+  the detach record, pass it to =run_legacy='s =AskArgs=, and have
+  =withAttachedBundles= forward it as =ah --repo <root> bundle ...=. The
+  trade-off: the discovery workflow's default output directory
+  (=specs/<Project>/features=) is relative to its working directory, so moving
+  the workspace to the repository root also moves where catalogs are written
+  when the command runs in a subdirectory; that needs a decision.
+
+* Related
+
+  - The =ah bundle= fixes a5dac6060c (=--repo=) and c4392cf410 (unmatched
+    patterns), and the =ah ask --attach-bundle= fix on branch =bundle-fixes=.
+  - [[file:../specs/Configuration.md][Configuration.md]] § "Repository discovery".
+
+* Confirmation
+
+  Not yet confirmed. Owning repository: agent-harbor. Drive
+  =ah --repo <fixture-A> research --deep-research --attach-bundle probe Q= from
+  the root of a second git repository <fixture-B>, where <fixture-A> holds
+  =.agents/config.toml= with =[bundles.probe] include = ["only-in-a.md"]= and
+  the file =only-in-a.md=, and <fixture-B> holds a different =only-in-a.md=.
+  Assert the prompt handed to the providers contains A's file content, not
+  B's. For the legacy path this is a unit test next to =ask.rs='s
+  =attach_bundle_packs_from_the_repository_named_by_repo=: build the =AskArgs=
+  that =run_legacy= builds (factor its construction out) and assert
+  =repo= is the =--repo= value. For the discovery path, a test in
+  =ah-lib/tests/= with a mocked =runAh= asserting the bundle call carries
+  =--repo <fixture-A>=. Both on Linux; exact containment checks.

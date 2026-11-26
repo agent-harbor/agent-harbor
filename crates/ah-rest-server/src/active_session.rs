@@ -193,8 +193,8 @@ pub enum Numbering {
 /// `ah_hub_topic_history_only_total`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HistoryOnlyReason {
-    /// A producer frame skipped a number (an in-VM or import upload, whose
-    /// numbers are not contiguous over events).
+    /// The hub's own event was numbered below an event the topic already
+    /// published (a restart's floor was wrong).
     Gap,
     /// Producer frames reached a topic the store numbers (an odd import).
     SourceChanged,
@@ -823,10 +823,10 @@ impl ActiveSession {
                 Some(last) if seq <= last => {
                     return fanout.ring.iter().rev().find(|e| e.id == EventId::from(seq)).cloned();
                 }
-                Some(last) if seq > last + 1 => {
-                    fanout.turn_history_only(&self.id, &self.tx, HistoryOnlyReason::Gap);
-                    return None;
-                }
+                // A later number, contiguous or not: an uploader may number
+                // every frame it sends, not only the events (the in-VM
+                // uploader, an import), and history gives each upload the
+                // same `event_idx`, so ids still agree.
                 Some(_) => {}
                 None => {
                     // The first producer event this topic sees: everything
