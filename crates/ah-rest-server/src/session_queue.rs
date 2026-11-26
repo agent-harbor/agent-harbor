@@ -184,3 +184,23 @@ pub async fn answer(
         Err(reason) => Ok(refuse(reason)),
     }
 }
+
+/// Wake the monitors waiting on this route for queue writes the daemon did
+/// not make (RA-M7a): one it declined with "write it yourself"
+/// (`RefusalKind::falls_back_to_direct_write`) is written straight to the
+/// file, and its writer's process cannot signal this one.
+///
+/// [`ForeignQueueWrites::watch`](ah_notification_routing::queue_signal::ForeignQueueWrites::watch)
+/// on the notification store's SQLite pool, which holds the queue whatever
+/// the daemon's main database is, once a second, for the process's
+/// lifetime.
+pub fn spawn_foreign_queue_write_watch(pool: sqlx::SqlitePool) -> tokio::task::JoinHandle<()> {
+    use ah_notification_routing::queue_signal::{
+        FOREIGN_WRITE_LOOK_INTERVAL, ForeignQueueWrites, QueueSignals,
+    };
+    tokio::spawn(ForeignQueueWrites::watch(
+        pool,
+        QueueSignals::global(),
+        FOREIGN_WRITE_LOOK_INTERVAL,
+    ))
+}

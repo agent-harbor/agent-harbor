@@ -365,8 +365,14 @@
 
 *** Deliverables
     Split on 2026-11-26: deliverables 1-4 are RA-M7a (=ra-cli-start=), deliverable 5 is RA-M7b
-    (=ra-db-routing=). Whichever of the two lands second raises the backstop (=monitor.rs= =POLL_INTERVAL=)
-    to at least 30 s.
+    (=ra-db-routing=). Every queue write wakes a waiting monitor while the daemon is up: the daemon signals
+    its own writes, and its own 1 s =data_version= watch of the queue's SQLite file signals the ones written
+    straight to it (a write it declines with =falls_back_to_direct_write=, case (c) of ra-db-routing's survey),
+    by the rows they added. The queue is SQLite in every mode (single-owner PostgreSQL keeps it per host), so
+    the watch covers every daemon.
+    So the backstop a monitor holding waits reads at (=monitor.rs= =WAIT_BACKSTOP=) is 90 s. A monitor whose
+    wait is refused or fails polls at =POLL_INTERVAL= (250 ms) and keeps its heartbeat. S4 removes the watcher
+    only once case (c) cannot happen while the daemon is up.
     - [ ] The daemon pushes "queue S changed" to the monitor's open connection, or to the drain endpoint for a sandboxed monitor. The 250 ms poll (=monitor.rs:142=) becomes a backstop of at least 30 s.
     - [ ] Presence is the open connection, so the 5 s heartbeat is removed.
     - [ ] The recorder's injection peek (=notification_inject.rs:115=) waits on the same push.

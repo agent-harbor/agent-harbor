@@ -322,6 +322,16 @@ pub async fn answer(
                         .to_string(),
                 );
             };
+            // An ended session is a change the queue signals do not carry
+            // (its status is written outside the queue): answered at once,
+            // so the monitor reads the end within one wait, and nothing is
+            // recorded for it.
+            if target.lifecycle.has_ended() {
+                return Ok(DrainResponse::Waited {
+                    changed: true,
+                    version: after,
+                });
+            }
             // Alive now, on receipt: a monitor that dies during the hold
             // must not be kept present by the answer. At most once per
             // heartbeat interval, as the monitor's own heartbeat was, so a

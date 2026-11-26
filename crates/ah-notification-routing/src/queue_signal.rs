@@ -26,9 +26,17 @@
 //! leaving removes it ([`QueueSignals::prune`], at every signal and every
 //! wait), and [`QueueSignals::session_ended`] removes it outright.
 //!
-//! Writes this process does not make (another process's direct write to
-//! `daemon.sqlite`, before RA-M1b routes every write through the daemon)
-//! signal nothing: the readers keep a backstop poll for them.
+//! **Writes this process does not make.** While the daemon is up every queue
+//! write goes through it (RA-M1b), except one it declines with "write it
+//! yourself" (`RefusalKind::falls_back_to_direct_write`), which the writer
+//! makes straight to the file. The daemon sees those with
+//! [`ForeignQueueWrites::watch`]: once a second it reads
+//! `PRAGMA data_version` on a connection of its own, and when another
+//! connection committed, it names the sessions that gained a queue row and
+//! they are signalled; when it cannot tell, every waiter is. It watches the
+//! queue's own SQLite file, so it works whatever the daemon's main database
+//! is (in single-owner PostgreSQL mode the queue stays in a per-host SQLite
+//! file). The readers keep a long backstop read for anything else.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -77,6 +85,16 @@ impl QueueSignals {
             } else {
                 sender.send_replace(version);
             }
+        }
+    }
+
+    /// Wake every waiter: a change happened whose sessions are not known.
+    pub fn signal_all(&self) {
+        let version = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut sessions = self.sessions.lock().unwrap_or_else(|poison| poison.into_inner());
+        sessions.retain(|_, sender| sender.receiver_count() > 0);
+        for sender in sessions.values() {
+            sender.send_replace(version);
         }
     }
 
@@ -174,6 +192,124 @@ impl QueueSignals {
 /// [`QueueSignals::signal`] on this process's signals.
 pub fn signal(org_id: &str, session_id: &str) {
     QueueSignals::global().signal(org_id, session_id);
+}
+
+/// The queue rows another connection added, found by rowid.
+///
+/// Every write a reader must be woken for adds a row to
+/// `agent_session_events`: an append of a new event, a replacement and a
+/// retraction event alike. A coalesced append or a withdrawal changes a row
+/// in place, which needs no wake: a reader reads the rows past its position,
+/// so an unread row is read with its new content and a read one is not read
+/// again. No code deletes queue rows, so the implicit rowid only grows, and
+/// "rows past the highest rowid seen" are exactly the rows added since
+/// (<https://www.sqlite.org/rowidtable.html>). Without `AUTOINCREMENT`,
+/// SQLite reuses the highest rowid once its row is deleted, which would hide
+/// the row written next: `queue_rows_are_never_deleted` fails when any
+/// non-test code deletes from the queue table.
+#[derive(Debug, Default)]
+pub struct ForeignQueueWrites {
+    /// The highest rowid seen; `None` before the first look.
+    seen: Option<i64>,
+}
+
+impl ForeignQueueWrites {
+    /// Signal each session that gained a row since the last look, and
+    /// return how many. The first look only records where the table stands.
+    /// On an error nothing is recorded, so the next look covers the rows
+    /// again; the caller wakes every waiter ([`QueueSignals::signal_all`]).
+    pub async fn check(
+        &mut self,
+        pool: &sqlx::SqlitePool,
+        signals: &QueueSignals,
+    ) -> Result<usize, sqlx::Error> {
+        let Some(seen) = self.seen else {
+            let newest: i64 =
+                sqlx::query_scalar("SELECT COALESCE(MAX(rowid), 0) FROM agent_session_events")
+                    .fetch_one(pool)
+                    .await?;
+            self.seen = Some(newest);
+            return Ok(0);
+        };
+        let added: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT org_id, session_id, MAX(rowid) FROM agent_session_events \
+             WHERE rowid > ? GROUP BY org_id, session_id",
+        )
+        .bind(seen)
+        .fetch_all(pool)
+        .await?;
+        for (org_id, session_id, newest) in &added {
+            signals.signal(org_id, session_id);
+            self.seen = Some(self.seen.unwrap_or(seen).max(*newest));
+        }
+        Ok(added.len())
+    }
+
+    /// Every `interval`, look for other connections' commits to `pool`'s
+    /// database and signal the sessions that gained a queue row. Runs until
+    /// dropped (the daemon runs it for its lifetime).
+    ///
+    /// `PRAGMA data_version` on a connection detached from the pool changes
+    /// when any *other* connection commits
+    /// (<https://www.sqlite.org/pragma.html#pragma_data_version>), the
+    /// pool's own included, so an unchanged value skips the look. The
+    /// daemon's own writes are signalled already; looking after them finds
+    /// their rows and signals them again, which costs a woken reader one
+    /// read that finds nothing new. When the database cannot be read, every
+    /// waiter is woken, each tick, until it can.
+    pub async fn watch(pool: sqlx::SqlitePool, signals: &QueueSignals, interval: Duration) {
+        let mut foreign = Self::default();
+        let mut connection: Option<sqlx::SqliteConnection> = None;
+        let mut last: Option<i64> = None;
+        let mut ticks = tokio::time::interval(interval);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticks.tick().await;
+            let version = match data_version(&pool, &mut connection).await {
+                Ok(version) => version,
+                Err(error) => {
+                    tracing::debug!(
+                        component = "ah-notification-routing",
+                        operation = "queue_signal",
+                        "could not read the queue database's data_version; waking every \
+                         waiter: {error}"
+                    );
+                    connection = None;
+                    signals.signal_all();
+                    continue;
+                }
+            };
+            if last == Some(version) {
+                continue;
+            }
+            last = Some(version);
+            if let Err(error) = foreign.check(&pool, signals).await {
+                tracing::debug!(
+                    component = "ah-notification-routing",
+                    operation = "queue_signal",
+                    "could not look for queue writes this process did not make; waking every \
+                     waiter: {error}"
+                );
+                signals.signal_all();
+            }
+        }
+    }
+}
+
+/// How often the daemon looks for queue writes it did not make.
+pub const FOREIGN_WRITE_LOOK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// `PRAGMA data_version` on the watch's own connection, detached from the
+/// pool so the pool's commits count as another connection's.
+async fn data_version(
+    pool: &sqlx::SqlitePool,
+    connection: &mut Option<sqlx::SqliteConnection>,
+) -> Result<i64, sqlx::Error> {
+    if connection.is_none() {
+        *connection = Some(pool.acquire().await?.detach());
+    }
+    let connection = connection.as_mut().ok_or(sqlx::Error::PoolClosed)?;
+    sqlx::query_scalar("PRAGMA data_version").fetch_one(connection).await
 }
 
 #[cfg(test)]
