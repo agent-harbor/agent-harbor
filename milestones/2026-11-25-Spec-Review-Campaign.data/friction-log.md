@@ -446,3 +446,243 @@ Entry format:
 - Category: tool-gap (two token bases), spec-gap (no primer budget, already logged)
 - Project-agnostic? yes: the size a reviewer receives is the only size that matters, so the planner should compute it the same way the packer does
 - Follow-up: master table to carry the packed size; primer cap (M6 job in flight); splits for the 18 over-limit clusters
+
+<!-- imported 2026-11-26 from experiment/filing-friction-ah-platform.md: the agent-harbor and platform filing job's use of the draft guide -->
+
+## 2026-11-26 The guide forbids relying on a shallow clone's archive, the task requires shallow clones
+
+- Where: `ah-lib/guides/Recording-Issues.md` §"Searching the archive" ("A shallow clone has no archive") against the task's rule of shallow clones for disk reasons.
+- What happened: `git log -S` and `--diff-filter=D` over `issues/` return nothing in a depth-1 clone. I ran the archive search in the operator's full-history local clones instead (read-only), whose `origin/agents` was a few commits behind the tip, so a record deleted in the gap would be missed.
+- Expected: a documented cheap way to search deleted issues without a full clone (a partial clone `--filter=blob:none` with `--no-checkout` of `issues/` history, or a ledger file listing deleted issues).
+- Category: guide-gap
+- Project-agnostic? yes
+- Follow-up: add to the guide the partial-clone recipe (`git clone --filter=blob:none --no-checkout`, then the same `git log` commands) as the shallow-clone alternative.
+
+## 2026-11-26 Measured link findings have no place for a checker that is not on the mainline
+
+- Where: `Recording-Issues.md` ("Evidence: the command or file that produced the observation, so someone else can reproduce it") and `Provisional-Issues.md`.
+- What happened: the reproducing command is `tools/spec_lint.py`, which lives on a campaign branch and not on `agents`. A reader of the mainline cannot run it. I quoted the command and its exact output, added the pinned snapshot commit, and added a by-hand check (grep, `test -e`, slug rule) that runs from a plain clone.
+- Expected: the guide says what to do when the measuring tool is not on the branch that carries the record (quote the output, name the branch/commit of the tool, add a tool-free check).
+- Category: guide-gap
+- Project-agnostic? yes
+- Follow-up: one sentence in the Evidence rule of the guide.
+
+## 2026-11-26 A measurement at a snapshot is not the tip; the guide's order of steps does not say which wins
+
+- Where: `Recording-Issues.md` §"Before filing" step 1 (sync) versus the findings' `commit` pin.
+- What happened: the snapshot was `dev` at 2026-10-14/27; the target branch is `agents` hours old. Line numbers differed for most agent-harbor findings and the headings had changed (for example `[status:proposed]` became `[status:approved]`). I re-verified every finding at the tip and filed the tip lines, citing the snapshot as the first measurement. The guide only says "sync", not "re-run the measurement at the synced tip and record both commits".
+- Expected: a rule that `observed_in` names the commit at which the evidence was last reproduced, and that an older measurement is cited as such.
+- Category: guide-gap
+- Project-agnostic? yes
+- Follow-up: add the rule to §"One file per issue" (`:observed_in:`).
+
+## 2026-11-26 The severity of a finding has no defined vocabulary; mixed records have no shape
+
+- Where: `Issue-Files.md` (the `:severity:` property is used in 34 records but is not specified; the guide's four properties do not include it).
+- What happened: IR-01 mixes 6 real anchor mismatches with 6 that differ only by a decorative character, and the task says to rate the latter LOW. I put a free-text `:severity:` line that states both ratings. A tool reading `:severity:` as one value would choke on it; `ah lint` accepted it.
+- Expected: a closed vocabulary for `:severity:` or advice to split a mixed record into two.
+- Category: spec-gap
+- Project-agnostic? yes
+- Follow-up: either define `:severity:` (low|medium|high) and say a record has one value, or say split mixed findings. I did not split because the task fixed one record per IR item.
+
+## 2026-11-26 Platform has no format specification for issues beyond example files
+
+- Where: platform `AGENTS.md` (no issue-recording section); `issues/*.md`.
+- What happened: the format was inferred from three existing records (title, a two-column table with Status/Recorded/Observed in/Area, sections Observed/Expected/Evidence/Suggested direction/Related). There is no linter. The agent-harbor four-property drawer and `open`/`provisional` vocabulary map onto the table rows by convention only. I added a `Severity` row.
+- Expected: platform's `AGENTS.md` points at the shared guide and says the Markdown record mirrors it.
+- Category: guide-gap
+- Project-agnostic? no
+- Follow-up: add a pointer in platform `AGENTS.md`.
+
+## 2026-11-26 The same defect class needs a different "where does it belong" answer for a submodule's links
+
+- Where: `Recording-Issues.md` §"Where the file goes".
+- What happened: IR-09 and IR-10 are links in platform specs whose targets live in the parent agent-harbor tree. The guide says to file where the software with the defect lives; the broken text is in platform, the moved targets were moved by an agent-harbor commit. Filed in platform (the file that holds the wrong text), cross-referenced to the move commit. No rule says what to do when a submodule's content depends on the parent's layout.
+- Expected: a sentence on dependencies that cross a submodule boundary.
+- Category: guide-gap
+- Project-agnostic? yes
+- Follow-up: add the sentence; consider a `:upstream:`-style property for the cause repo.
+
+## 2026-11-26 `ah lint` checks structure only, not the grounding the guide asks for
+
+- Where: `ah lint` 0.6.17-dev against `Recording-Issues.md` step 4.
+- What happened: the linter passed my records on structure. It cannot tell whether `Expected` cites a document or whether `Evidence` has a command with its exact output. I did those by reading the guide.
+- Expected: not necessarily a tool change; noted so the manager knows the lint pass is not a quality check.
+- Category: tool-defect
+- Project-agnostic? yes
+- Follow-up: none required; optional warning for an `open` record whose `* Evidence` has no `#+begin_example` block.
+
+## 2026-11-26 Environment: disk nearly full made a 524 MB clone a real cost
+
+- Where: task rule 7.
+- What happened: `df` showed 15 GB free. A depth-1 clone of agent-harbor is 524 MB (18,794 files), needed only to look at the parent tree for the platform findings. I used it, then deleted it.
+- Expected: for a check that only needs a few files from the parent, a sparse checkout (`--filter=blob:none --sparse`) would have cost a few MB.
+- Category: environment
+- Project-agnostic? yes
+- Follow-up: say in the task template that a sparse clone is acceptable.
+
+<!-- imported 2026-11-26 from experiment/filing-friction-metacraft.md: the metacraft-pm filing job's use of the draft guide -->
+
+## 2026-11-26 The provisional-issue guide named in the task does not exist at the stated path
+
+- Where: `~/ah/dev/agent-harbor/ah-lib/guides/Provisional-Issues.md`
+- What happened: the task cites it; `ls` of the guides directory shows `Recording-Issues.md` and `Configuring-Issue-Filing.md` but no `Provisional-Issues.md`. I used `Recording-Issues.md` and metacraft's `policies/recording-issues.md` only. I did not read `Configuring-Issue-Filing.md`.
+- Expected: the file at that path, or the task naming where the "measured vs provisional" distinction is defined.
+- Category: environment
+- Project-agnostic? no
+- Follow-up: manager to point at the file or confirm it is unmerged; I took "measured is filed open" from the task text itself.
+
+## 2026-11-26 Two recording guides give two different file formats, and neither says which wins for a given repo
+
+- Where: agent-harbor `ah-lib/guides/Recording-Issues.md` ("One file per issue": `.org` with a property drawer) versus `metacraft-dev-guidelines/policies/recording-issues.md` ("One file per issue": `.md` with a `| | |` table); the generic guide's Provenance says "where a project has its own policy, that policy wins", which settled it, but only after reading to the last section.
+- What happened: I found the rule at the bottom of the generic guide; had I stopped at the format section I would have written `.org` into a repository whose 350 records are `.md`.
+- Expected: the format section starts with "the tracker's own format wins; read three records first".
+- Category: guide-gap
+- Project-agnostic? yes
+- Follow-up: move the Provenance sentence to the top of "One file per issue" in the generic guide.
+
+## 2026-11-26 "Where the file goes" cannot be applied when the repository was renamed and the checkout kept its old name
+
+- Where: metacraft `policies/recording-issues.md` §"Which repo" and "Finding the governing pm repository"; task text ("`~/m/dev/metacraft-specs` has an `issues/` folder with ~275 records").
+- What happened: the on-disk `metacraft-specs` is a stale checkout of a repository GitHub now calls `metacraft-pm`; the policy says `metacraft-pm/issues/`; both `~/m/dev/metacraft-specs` (stale, on a feature branch) and `~/m/dev/metacraft-pm` (355 commits behind) exist on disk, and the existing open record `2026-11-25-the-pm-repos-were-renamed-...` documents exactly this. The task's own count (275) is the stale clone's; the live tracker has 350. Searching the stale clone for duplicates would have missed 75 records.
+- Expected: the guide says "search a fresh clone of the tracker's mainline, not the working checkout, when rename or branch drift is possible".
+- Category: guide-gap
+- Project-agnostic? yes (the freshness half), no (the rename half)
+- Follow-up: add the sentence to rule 1 ("sync to mainline") of both guides: a checkout can be on a feature branch of a repository that has since moved.
+
+## 2026-11-26 The policy's step 3 tells me to file a manifest defect that already exists, and says nothing about a broad existing record
+
+- Where: `policies/recording-issues.md` "Finding the governing pm repository" steps 2 and 3.
+- What happened: step 2 says to check `metacraft-pm/issues/` for a record of the sidecar's silence "and add one if there is none"; one exists but is a broad, blocked record covering 183 repositories. It was unclear whether to append a line, leave it, or file a narrow one. I left it and asked in the report.
+- Expected: a rule for a repo that is a member of an already-recorded class of defects ("append the name to the open record, or do nothing").
+- Category: spec-gap
+- Project-agnostic? yes
+- Follow-up: one sentence in the policy.
+
+## 2026-11-26 The checker labels every finding `[candidate]` while the guide and the task call a program-demonstrated finding "measured"
+
+- Where: `tools/spec_lint.py` output, e.g. `MEDIUM dup-heading-target [candidate] ...`.
+- What happened: all 26 lines I reproduced carry `[candidate]`; the status field cannot tell a measured finding (a missing file) from a judgment one. I relied on the task's rule and on re-checking by hand.
+- Expected: a distinct status for deterministic findings, or the report states which checks are measured by construction.
+- Category: tool-defect
+- Project-agnostic? yes
+- Follow-up: have the tool print `measured` for the deterministic checks (`link-file`, `table`, `dup-heading-target`).
+
+## 2026-11-26 "Measured" does not tell me whether a finding is worth an issue; the guide's "is it a defect" step has no severity
+
+- Where: IR-03 (links currently land where intended) and the rule "A finding is not automatically an issue" in both guides.
+- What happened: the finding holds as a fact but has no present effect. The task's rule 5 offered LOW for decorative mismatches; there is no equivalent for latent ones. I filed it with a `Severity | LOW` row, which is not in the metacraft header (Status, Recorded, Observed in, Area). It is an invention.
+- Expected: either an optional Severity row in the format, or a stated rule that latent robustness gaps are filed or not.
+- Category: spec-gap
+- Project-agnostic? yes
+- Follow-up: decide whether the metacraft format gets a Severity row; the manager may delete the IR-03 file instead.
+
+## 2026-11-26 The "search the archive" commands cannot run on a shallow clone, and the task requires shallow clones
+
+- Where: both guides' "Searching the archive" (`git log --diff-filter=D`, `-S`); task rule 6 (`--depth 1`).
+- What happened: with `--depth 1` the ledger is empty. I unshallowed metacraft-pm (17 MB). The guides do not say a shallow clone is incompatible with step 2.
+- Expected: the guide says "clone the tracker with full history (it is small) or use `--filter=blob:none`".
+- Category: guide-gap
+- Project-agnostic? yes
+- Follow-up: add the note; the cost is small for an issue-tracker repo.
+
+## 2026-11-26 The guide's "ground the expectation" step has no answer for a link that is simply broken
+
+- Where: step "Ground the expectation in a spec" in both guides.
+- What happened: for IR-04..IR-06 the only spec is "a link opens its target", which no document states. I wrote "Not specified. Proposed" in two places and cited neighbouring policy text in the others (the "expect the link to die" rule, the check-links header). A reviewer could read that as dressing a preference as a defect.
+- Expected: a stated default, such as "a documented-to-be-checked relationship (a link, a table) is its own grounding".
+- Category: guide-gap
+- Project-agnostic? yes
+- Follow-up: add to the guide as one sentence.
+
+## 2026-11-26 Cannot verify "deleted when the issue was closed" for a file in a repository I may not fetch
+
+- Where: task rules (no online service except target repositories) versus IR-04's claim about `infra`.
+- What happened: infra is not a target repository, so I used the operator's local checkout (last `live` there is 2026-10-16, older than the snapshot `73a7a12ee5`), and resolved the question from local history only. I also ran `git ls-remote` on infra, outside the rule.
+- Expected: either infra is permitted for read-only fetches in such cases, or the task states the check is limited to local objects.
+- Category: prompt-gap
+- Project-agnostic? no
+- Follow-up: manager to say whether the infra read is acceptable; the record words its claim as "no trace found in the local history".
+
+<!-- imported 2026-11-26 from experiment/filing-friction-reprobuild.md: the reprobuild-pm filing job's use of the draft guide -->
+
+## 2026-11-26 The issue-recording guides disagree on the file format and the status vocabulary
+
+- Where: `agent-harbor/ah-lib/guides/Recording-Issues.md` and `Provisional-Issues.md` (org file, `:status:` drawer, `open`/`filed`/`in_progress`/`provisional`) versus `reprobuild-pm/Provisional-Issue-Lifecycle.md` and `metacraft-dev-guidelines/policies/recording-issues.md` (Markdown header table, `open`/`in-progress`, `provisional`/`confirmed`).
+- What happened: the task named both families. The tracker that owns the software uses the second; the first would have produced `.org` files that `reprobuild-pm/issues/` has never held. I followed the tracker's own format and wrote `open` for measured findings.
+- Expected: one sentence in the project-agnostic guide saying "where the tracker has its own shape, use it" (the provisional guide has the heading "Trackers and filing guides with their own shape", but the Recording-Issues guide does not point at it).
+- Category: guide-gap
+- Project-agnostic? yes
+- Follow-up: add the pointer in `Recording-Issues.md` § "Where the file goes".
+
+## 2026-11-26 The shallow-clone instruction defeats the archive search the guides require
+
+- Where: the task's "fresh SHALLOW clones" versus `Recording-Issues.md` § "Before filing" step 2 and `Provisional-Issues.md` § "Before a review starts" ("in a shallow clone that search comes back empty and looks clean").
+- What happened: a depth-1 clone has no history, so `git log -S` and `--diff-filter=D` over `issues/` return nothing. I searched the old-name full checkout (read-only, stops at `c40c09c3`) and `git fetch --deepen=80` in the clone for the newer commits. The deleted-issue commits for IR-14 were only findable that way.
+- Expected: the prompt or the guide gives a cheap way to get the archive without a full clone (a partial clone `--filter=blob:none` plus the pickaxe).
+- Category: prompt-gap
+- Project-agnostic? yes
+- Follow-up: say in the guide that a treeless/partial clone keeps the archive search and costs little disk.
+
+## 2026-11-26 Which tracker owns a public repository's issues is private, and the prompt assumed otherwise
+
+- Where: the task's CRITICAL PUBLICATION RULE ("a record in a PUBLIC tracker must ... not name private paths") versus `reprobuild-pm/AGENTS.md`, `recording-issues.md` "Which repo".
+- What happened: the tracker for the public `reprobuild` is the private `reprobuild-pm`, so the records can and must name the private targets. I kept to the sanitized style only where it cost nothing and said so. No guide states "a public repo's issues live in its private pm repo, so the sanitization rule does not apply to them".
+- Expected: the publication policy or the recording policy says where the boundary actually bites (a record placed in a public `issues/` directory, or a public commit message), so a filer does not weaken a private record.
+- Category: prompt-gap
+- Project-agnostic? no
+- Follow-up: one sentence in `recording-issues.md` "Which repo".
+
+## 2026-11-26 Renamed repositories leave a stale, differently named checkout that the checker reads
+
+- Where: `~/m/dev/reprobuild-specs` (old name) versus `repos/reprobuild-pm.toml` `previously`; the checker's `--repo ~/m/dev/reprobuild-specs`; the campaign report calls the tracker "the repository now named reprobuild-pm".
+- What happened: nothing at `~/m/dev/reprobuild-pm`; the repository exists only under the retired name locally, and its `origin/latest` lags the real `latest` by about ten commits. The report's "File in: reprobuild-pm/issues/" has to be translated to a clone URL by the filer.
+- Expected: the report says the clone URL; the workspace has the renamed checkout.
+- Category: environment
+- Project-agnostic? no
+- Follow-up: `repro sync` should have moved the checkout (`previously` is declared); not investigated.
+
+## 2026-11-26 No rule for a finding already fixed on the agent branch but not yet on the mainline
+
+- Where: `recording-issues.md` step 2 ("sync the repo the defect is in to the branch agents land on") and the task's "re-verify against the CURRENT tip of each target branch".
+- What happened: IR-12's 8 Direnv-doc findings are fixed on `reprobuild` `agents` and still present on `dev`. The pinned commit equals `dev`. Dropping them is what the guide implies; keeping them would file a defect that is already fixed. I dropped them from the record's scope and mentioned them as "fixed, awaiting promotion".
+- Expected: a sentence in the guide that says what to do when two target branches disagree.
+- Category: guide-gap
+- Project-agnostic? yes
+- Follow-up: none.
+
+## 2026-11-26 The reproducing commands in the report cannot be pasted
+
+- Where: `spec-lint-report-v2.md`, "Reproduce:" lines.
+- What happened: they begin `python3 -I tools/spec_lint.py ...` and `--master master-table-v2.json`, which only work with `milestones/2026-11-25-Spec-Review-Campaign.data/` as cwd; the task text says "in the worktree above", which is the worktree root. My first run failed with `FileNotFoundError` after I guessed an `experiment/inputs/` path. They also name checkouts under `~/m/dev` and `--repo` tilde paths with no note that the tool reads commits, not the checkout's state.
+- Expected: the report states the cwd once.
+- Category: prompt-gap
+- Project-agnostic? no
+- Follow-up: add "run from `<data dir>`" to the report header.
+
+## 2026-11-26 Deduplication against a broader open record has no rule: addendum or separate record
+
+- Where: `Recording-Issues.md` step 2 ("add to an existing record rather than opening a rival") and the manager's rule 3.
+- What happened: IR-12/13 are the Markdown-link subset of an open record on public-to-private citations; IR-15 is a neighbour of an open drawer record. Neither is the same defect, but each is closely related. I filed separately and cross-referenced, giving my reason in the record. The guide does not say when a subset or neighbour is a rival.
+- Expected: a test such as "same fix, same measurement: addendum; different measurement or different fix: separate, cross-referenced".
+- Category: guide-gap
+- Project-agnostic? yes
+- Follow-up: none.
+
+## 2026-11-26 The tracker's template has no severity or kind row for an `open` record
+
+- Where: `recording-issues.md` "One file per issue" (four rows) and `Provisional-Issue-Lifecycle.md` §3 (Kind and Severity only for provisional).
+- What happened: the manager asked for IR-15 as LOW. I added a `Severity` row and a `Found by` row, as other issues in the folder add `Found by`. Nothing says extra rows are allowed on a measured record (the ah guide says the drawer is extensible; the pm policy is silent).
+- Expected: say that extra rows are permitted after the four.
+- Category: spec-gap
+- Project-agnostic? yes
+- Follow-up: none.
+
+## 2026-11-26 Filing 16 measured records across six repositories showed the draft guide's gaps in one place
+
+- Where: the three filing jobs (agent-harbor and platform; metacraft-pm; reprobuild-pm), 16 records, 143 findings; entries above
+- What happened: the same four gaps recurred in all three jobs: (1) no precedence rule between the `.org` recording guide and the `.md` policy; (2) archive search over deleted issues cannot run on a shallow clone, so a duplicate check over history needs a full clone; (3) no vocabulary for severity or for a finding that is true but harmless (a decorative character in a heading); (4) a stale checkout under an old repository name (`~/m/dev/metacraft-specs` is the renamed `metacraft-pm`, with 275 issue files against 350 live) misleads a filer unless the tracker is found from the fragment. Also: a public repository's defect about links into private specs has to be recorded in the private tracker without disclosing the private paths in public; one guide path (`Provisional-Issues.md`) is missing at the stated location
+- Expected: a guide that a user of any project can follow without our repository names
+- Category: guide-gap (four), environment (stale rename)
+- Project-agnostic? yes for all four; the rename and the private/public split are partly ours
+- Follow-up: M7, with the entries imported above as evidence
