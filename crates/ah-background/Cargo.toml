@@ -129,3 +129,12 @@ objc2 = "0.6"
 objc2-foundation = "0.3"
 objc2-user-notifications = "0.3"
 raw-window-handle = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# The monitors' work area (`GetMonitorInfoW`) that the Fleet popup is kept
+# inside (src/fleet_popup/work_area.rs); the windows-sys the workspace
+# already locks.
+windows-sys = { version = "0.60", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+] }

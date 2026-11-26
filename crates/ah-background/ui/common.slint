@@ -37,7 +37,6 @@ export global Theme {
     out property <color> knob: #ffffff;
 }
 
-// Shows a focus ring only for keyboard focus, so pointer use stays quiet.
 // The window lost the activation (the window manager gave another window
 // the focus) while one of its controls had the keyboard focus. Slint tells
 // only the focused element (`FocusReason.window-activation`), so every
@@ -47,6 +46,7 @@ export global WindowFocus {
     callback deactivated();
 }
 
+// Shows a focus ring only for keyboard focus, so pointer use stays quiet.
 export component Pressable inherits Rectangle {
     in property <bool> enabled: true;
     horizontal-stretch: 0;

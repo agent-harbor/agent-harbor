@@ -52,6 +52,22 @@ impl ScreenRect {
             && other.bottom() <= self.bottom()
     }
 
+    /// The part of `self` inside `other`; `None` when they do not overlap.
+    pub fn intersection(&self, other: &ScreenRect) -> Option<ScreenRect> {
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        let right = self.right().min(other.right());
+        let bottom = self.bottom().min(other.bottom());
+        let width = u32::try_from(i64::from(right) - i64::from(x)).ok().filter(|w| *w > 0)?;
+        let height = u32::try_from(i64::from(bottom) - i64::from(y)).ok().filter(|h| *h > 0)?;
+        Some(ScreenRect {
+            x,
+            y,
+            width,
+            height,
+        })
+    }
+
     fn center(&self) -> ScreenPoint {
         ScreenPoint {
             x: self.x.saturating_add_unsigned(self.width / 2),
@@ -72,19 +88,13 @@ pub struct TrayAnchor {
     pub pointer: Option<ScreenPoint>,
 }
 
-impl TrayAnchor {
-    pub fn is_known(&self) -> bool {
-        self.icon.is_some() || self.pointer.is_some()
-    }
-}
-
 /// One monitor: its bounds, the part of it windows may use, and its scale.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MonitorArea {
     pub bounds: ScreenRect,
-    /// The bounds without the menu bar, panels and taskbars. Where the
-    /// platform does not report it (winit 0.30 reports no work area on any
-    /// platform), the caller passes the bounds.
+    /// The bounds without the menu bar, panels and taskbars, as the platform
+    /// reports them (`work_area.rs`). Where it reports none (Wayland), or
+    /// asking fails, the caller passes the bounds.
     pub work_area: ScreenRect,
     /// Physical pixels per logical pixel.
     pub scale: f64,

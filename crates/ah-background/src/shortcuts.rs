@@ -14,9 +14,13 @@
 
 use std::sync::mpsc;
 
-use global_hotkey::{GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
 
-use crate::tray::TrayUpdate;
+use crate::{
+    LauncherMode,
+    fleet_popup::anchor::TrayAnchor,
+    tray::{TrayAction, TrayUpdate},
+};
 
 /// The launcher's global shortcuts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -193,20 +197,137 @@ pub fn with_popup_hotkey(
     requested
 }
 
-/// The popup hotkey from the environment, writing the diagnostic when it
-/// does not parse.
-pub fn popup_hotkey_from_env(diagnostics: &mut dyn FnMut(String)) -> Option<HotKey> {
-    let value = std::env::var(POPUP_HOTKEY_ENV_VAR).ok();
-    parse_popup_hotkey(value.as_deref()).unwrap_or_else(|diagnostic| {
-        diagnostics(diagnostic);
-        None
-    })
-}
-
 /// Whether a global-hotkey event is the popup hotkey being pressed (a
 /// release does nothing: one press, one toggle).
 pub fn popup_hotkey_activates(popup: Option<HotKey>, event_id: u32, state: HotKeyState) -> bool {
     state == HotKeyState::Pressed && popup.is_some_and(|popup| popup.id() == event_id)
+}
+
+/// What a global shortcut asks the process to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShortcutCommand {
+    /// The coding-task or web-chat shortcut was pressed: open the launcher.
+    OpenLauncher(LauncherMode),
+    /// The hold-to-talk shortcut went down (`true`) or up (`false`).
+    HoldToTalk(bool),
+    /// The Fleet popup's shortcut was pressed: the tray action that toggles
+    /// the popup, as a click on the icon does.
+    Popup(TrayAction),
+}
+
+/// The global shortcuts the process registers at start, and what each of
+/// their events means. Both the OS hotkey manager (global-hotkey) and the
+/// Wayland portal path of `lib.rs` are wired from this one value.
+///
+/// - The launcher's shortcuts, only when quick-launch is on
+///   (specs/Slint-Tier1-Launcher-PRD.md, "Quick-launch mode").
+/// - The Fleet popup's, read from [`POPUP_HOTKEY_ENV_VAR`] and opt-in on its
+///   own, so quick-launch does not gate it
+///   (specs/Fleet-Balance/Fleet-Popup.md § Opening and closing).
+#[derive(Debug, Clone, Default)]
+pub struct StartupShortcuts {
+    requested: Vec<(ShortcutKind, HotKey)>,
+}
+
+impl StartupShortcuts {
+    /// `env` reads an environment variable (`std::env::var` in the process);
+    /// `diagnostics` receives the line for an invalid popup hotkey and the
+    /// note that quick-launch is off.
+    pub fn new(
+        quick_launch: bool,
+        launcher: Vec<(ShortcutKind, HotKey)>,
+        env: &dyn Fn(&str) -> Option<String>,
+        diagnostics: &mut dyn FnMut(String),
+    ) -> Self {
+        let requested = requested_shortcuts(quick_launch, launcher);
+        if requested.is_empty() {
+            diagnostics(format!(
+                "ah-background: {QUICK_LAUNCH_SHORTCUTS_KEY} is off; no launcher shortcuts are \
+                 registered (the tray and `ah server show-launcher` still open the launcher)"
+            ));
+        }
+        let popup =
+            parse_popup_hotkey(env(POPUP_HOTKEY_ENV_VAR).as_deref()).unwrap_or_else(|diagnostic| {
+                diagnostics(diagnostic);
+                None
+            });
+        Self {
+            requested: with_popup_hotkey(requested, popup),
+        }
+    }
+
+    /// The shortcuts to register, in order.
+    pub fn requested(&self) -> &[(ShortcutKind, HotKey)] {
+        &self.requested
+    }
+
+    /// Registers every requested shortcut (see [`register_startup_shortcuts`]).
+    pub fn register(
+        &self,
+        registrar: &dyn HotKeyRegistrar,
+        tray_updates: &mpsc::Sender<TrayUpdate>,
+        diagnostics: &mut dyn FnMut(String),
+    ) -> ShortcutRegistration {
+        register_startup_shortcuts(registrar, &self.requested, tray_updates, diagnostics)
+    }
+
+    fn hotkey(&self, kind: ShortcutKind) -> Option<HotKey> {
+        self.requested.iter().find(|(have, _)| *have == kind).map(|(_, hotkey)| *hotkey)
+    }
+
+    /// What a global-hotkey event asks for; `None` for an event that is not
+    /// one of these shortcuts, and for the release of a shortcut that acts on
+    /// the press.
+    pub fn command_for(&self, event: GlobalHotKeyEvent) -> Option<ShortcutCommand> {
+        if popup_hotkey_activates(self.hotkey(ShortcutKind::FleetPopup), event.id, event.state) {
+            return Some(ShortcutCommand::Popup(TrayAction::TogglePopup(
+                TrayAnchor::default(),
+            )));
+        }
+        let is = |kind| self.hotkey(kind).is_some_and(|hotkey| hotkey.id() == event.id);
+        if is(ShortcutKind::HoldToTalk) {
+            return Some(ShortcutCommand::HoldToTalk(
+                event.state == HotKeyState::Pressed,
+            ));
+        }
+        if event.state != HotKeyState::Pressed {
+            return None;
+        }
+        if is(ShortcutKind::Coding) {
+            Some(ShortcutCommand::OpenLauncher(LauncherMode::CodingTask))
+        } else if is(ShortcutKind::WebChat) {
+            Some(ShortcutCommand::OpenLauncher(LauncherMode::WebChat))
+        } else {
+            None
+        }
+    }
+}
+
+/// The XDG desktop portal's id and description of each shortcut
+/// ([`portal_shortcut_command`] maps the ids back).
+#[cfg(target_os = "linux")]
+pub fn portal_shortcut(kind: ShortcutKind) -> (&'static str, &'static str) {
+    match kind {
+        ShortcutKind::Coding => ("coding", "Open Agent Harbor coding task launcher"),
+        ShortcutKind::WebChat => ("chat", "Open Agent Harbor web chat launcher"),
+        ShortcutKind::HoldToTalk => ("hold-to-talk", "Hold to send Agent Harbor voice message"),
+        ShortcutKind::FleetPopup => ("fleet-popup", "Show or hide the Agent Harbor Fleet popup"),
+    }
+}
+
+/// What a portal shortcut's activation (`true`) or deactivation (`false`)
+/// asks for.
+#[cfg(target_os = "linux")]
+pub fn portal_shortcut_command(shortcut_id: &str, activated: bool) -> Option<ShortcutCommand> {
+    match (shortcut_id, activated) {
+        ("fleet-popup", true) => Some(ShortcutCommand::Popup(TrayAction::TogglePopup(
+            TrayAnchor::default(),
+        ))),
+        ("coding", true) => Some(ShortcutCommand::OpenLauncher(LauncherMode::CodingTask)),
+        ("chat", true) => Some(ShortcutCommand::OpenLauncher(LauncherMode::WebChat)),
+        ("hold-to-talk", pressed) => Some(ShortcutCommand::HoldToTalk(pressed)),
+        _ => None,
+    }
 }
 
 /// One shortcut that is not registered, with the reason.

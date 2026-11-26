@@ -100,13 +100,12 @@ differ, Fleet-Summary.md's content and this document's presentation hold.
   platform does not report the icon's position (some StatusNotifierItem hosts),
   it opens at the pointer.
   _Amended 2026-11-26 (STL-M13):_ an icon left or right of the work area (a
-  side panel) puts the popup beside it. Where the work area is not reported
-  (winit reports none on any platform), the monitor's bounds stand for it and
-  the icon's own rectangle keeps the popup off its bar. With neither the icon
-  nor the pointer known (the menu item on a host that never reported one, the
-  hotkey), the popup opens at the top-right corner of the primary monitor.
-  Wayland compositors ignore client positioning; there the compositor
-  places it.
+  side panel) puts the popup beside it. Where a platform reports no work
+  area, or asking for it fails, the monitor's bounds stand for it. With
+  neither the icon nor the pointer known (the menu item on a host that never
+  reported one, the hotkey), the popup opens at the top-right corner of the
+  primary monitor. Wayland compositors ignore client positioning; there the
+  compositor places it.
 - Visual language of the launcher
   ([Slint-Tier1-Launcher-PRD.md → Visual Requirements](../Slint-Tier1-Launcher-PRD.md#visual-requirements)):
   neutral surfaces, one accent, amber for warnings and red for errors, macOS

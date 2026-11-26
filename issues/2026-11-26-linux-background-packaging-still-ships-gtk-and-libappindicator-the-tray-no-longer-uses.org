@@ -1,0 +1,90 @@
+#+TITLE: The Linux Background Process packaging still ships GTK and libappindicator, which the tray no longer uses
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-26
+  :observed_in: agent-harbor @ 33ac97133e (branch fleet-popup, STL-M13)
+  :area: Background Process packaging (Linux), dev shell
+  :END:
+
+  This applies only if the operator keeps the direct-StatusNotifierItem
+  design of STL-M13. Whether to keep it is still open: with no
+  =org.kde.StatusNotifierWatcher= (an XEmbed-only tray), the direct item
+  shows no icon, where libappindicator fell back to XEmbed. If the operator
+  brings a GTK or libappindicator path back, these references are correct
+  again and this issue closes as not needed.
+
+* Observed
+
+  Since STL-M13 the Linux tray of =crates/ah-background= exports its
+  StatusNotifierItem and dbusmenu itself over zbus (=src/tray_sni.rs=).
+  =tray-icon= is a dependency only on macOS and Windows
+  (=crates/ah-background/Cargo.toml=), and =Cargo.lock= no longer holds gtk,
+  gdk, glib, gio, cairo, pango, atk or libappindicator. Nothing in the
+  Background Process links or loads GTK any more. These files still say or
+  act as if it does:
+
+  - =nix/linux-background.nix=
+    - line 4: the comment "Linux Tier 1 keeps its GTK tray".
+    - line 25: =libappindicator-gtk3= in =runtimeLibraries=, the explicit
+      dlopen roots of the portable runtime. It pulls GTK 3 and its closure
+      into =lib/ah-background/= although nothing opens it.
+    - lines 45-46: =gtk3= and =libappindicator-gtk3= in the binary's
+      =buildInputs=.
+  - =scripts/linux-background-package.py:56=: =verify= requires
+    =libgtk-3.so.0= in =runtime.json=. Today it is present only because of
+    the dlopen root above, so dropping that root alone fails =verify=.
+  - =scripts/bundle-linux-background.py= (module docstring, "GTK cannot be
+    linked into the static-musl CLI payload") and
+    =scripts/stage-linux-cli-binaries.sh= (header comment, "its complete
+    GTK/Skia runtime").
+  - =specs/Packaging.md:4909=, the Background Process row of the Linux
+    table: "GTK cannot be linked statically, so it ships …", with
+    appindicator first among the dlopen libraries.
+  - =specs/Agent-Harbor-GUI.md=, row A8: the Linux helper runtime is "429
+    files and 106 MiB for x64 0.6.16", measured while the GTK closure was
+    part of it (not measured without it).
+  - =nix/devshell.nix:485-490=: =gtk3=, =gtk3.dev=, =libappindicator-gtk3=
+    and =libappindicator-gtk3.dev= (with =gtk4= and
+    =gobject-introspection=), under the comment "required when the reserved
+    Tier-1 tray feature is built by all-features lint hooks". Another crate
+    or hook may still need some of them; check before removing any.
+
+* Expected
+
+  The packaging carries what the binary loads.
+  [[file:../specs/Packaging.md][Packaging.md]] § Linux, Background Process
+  row: the runtime is "its complete ELF closure, including the libraries
+  loaded with =dlopen=", and every file is listed in =runtime.json=; a
+  library nothing loads is not part of that closure.
+  [[file:../specs/Fleet-Balance/Fleet-Popup.md][Fleet-Popup.md]] § Opening
+  and closing (amended 2026-11-26, STL-M13) records that Linux now exports
+  the StatusNotifierItem itself and that libappindicator is not kept.
+
+* Evidence
+
+  - STL-M13 commit 33ac97133e: =Cargo.lock= drops atk(-sys), cairo-rs(-sys),
+    gdk(-sys), gdk-pixbuf(-sys), gio(-sys), glib(-sys, -macros),
+    gobject-sys, gtk(-sys), gtk3-macros, libappindicator(-sys), libloading
+    and pango(-sys).
+  - The independent STL-M13 verification (2026-11-26) listed the files
+    above. STL milestones do not edit packaging files
+    ([[file:../milestones/2026-11-18-Slint-Tray-and-Launcher.milestones.org][the STL plan]],
+    "Relationship to the Background Process Packaging plan"), so they were
+    recorded, not changed.
+
+* Suggested direction
+
+  Once the operator confirms the direct-StatusNotifierItem design, in the
+  Background Process Packaging plan: drop =libappindicator-gtk3= from the
+  dlopen roots and =gtk3=/=libappindicator-gtk3= from =buildInputs=, replace
+  =libgtk-3.so.0= in =verify='s required set with a library the binary does
+  load (=libxkbcommon.so.0= is already there), refresh the comments and the
+  Packaging.md row, and re-measure A8. Check the dev shell's GTK packages
+  against the other crates and hooks before removing them.
+
+* Related
+
+  - [[file:../specs/Fleet-Balance/Fleet-Popup.md][Fleet-Popup.md]] § Opening and closing.
+  - [[file:../milestones/2026-11-02-Background-Process-Packaging.milestones.org][Background-Process-Packaging]].

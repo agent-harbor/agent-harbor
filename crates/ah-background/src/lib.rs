@@ -37,7 +37,9 @@ use futures::StreamExt;
 #[cfg(target_os = "linux")]
 use global_hotkey::hotkey::{Code, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
-use shortcuts::{HotKeyRegistrar, ShortcutKind, UnavailableRegistrar, register_startup_shortcuts};
+use shortcuts::{
+    HotKeyRegistrar, ShortcutCommand, ShortcutKind, StartupShortcuts, UnavailableRegistrar,
+};
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 #[doc(hidden)]
@@ -2432,11 +2434,16 @@ fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
     );
 
     let _hotkeys = RegisteredLauncherShortcuts::new(
-        shortcuts::read_quick_launch(),
-        config.coding_hotkey()?,
-        config.chat_hotkey()?,
-        config.hold_to_talk_hotkey()?,
-        shortcuts::popup_hotkey_from_env(&mut |line| write_diagnostic(format_args!("{line}"))),
+        StartupShortcuts::new(
+            shortcuts::read_quick_launch(),
+            vec![
+                (ShortcutKind::Coding, config.coding_hotkey()?),
+                (ShortcutKind::WebChat, config.chat_hotkey()?),
+                (ShortcutKind::HoldToTalk, config.hold_to_talk_hotkey()?),
+            ],
+            &|name| env::var(name).ok(),
+            &mut |line| write_diagnostic(format_args!("{line}")),
+        ),
         LauncherShortcutContext {
             launcher: controller.weak(),
             view_model: controller.view_model_state(),
@@ -4347,40 +4354,19 @@ struct LauncherShortcutContext {
 
 impl RegisteredLauncherShortcuts {
     fn new(
-        quick_launch: bool,
-        coding_hotkey: HotKey,
-        chat_hotkey: HotKey,
-        hold_to_talk_hotkey: HotKey,
-        popup_hotkey: Option<HotKey>,
+        shortcuts: StartupShortcuts,
         context: LauncherShortcutContext,
         tray_updates: &mpsc::Sender<tray::TrayUpdate>,
     ) -> Self {
-        // Off registers nothing: no OS hotkey manager, no Wayland portal
-        // session (specs/Slint-Tier1-Launcher-PRD.md, "Quick-launch mode").
-        let requested = shortcuts::requested_shortcuts(
-            quick_launch,
-            vec![
-                (ShortcutKind::Coding, coding_hotkey),
-                (ShortcutKind::WebChat, chat_hotkey),
-                (ShortcutKind::HoldToTalk, hold_to_talk_hotkey),
-            ],
-        );
-        if requested.is_empty() {
-            write_diagnostic(format_args!(
-                "ah-background: {} is off; no launcher shortcuts are registered \
-                 (the tray and `ah server show-launcher` still open the launcher)",
-                shortcuts::QUICK_LAUNCH_SHORTCUTS_KEY
-            ));
-        }
-        // The Fleet popup's shortcut is opt-in on its own
-        // (AH_BACKGROUND_POPUP_HOTKEY), so quick-launch does not gate it.
-        let requested = shortcuts::with_popup_hotkey(requested, popup_hotkey);
-        if requested.is_empty() {
+        // Nothing requested registers nothing: no OS hotkey manager, no
+        // Wayland portal session (specs/Slint-Tier1-Launcher-PRD.md,
+        // "Quick-launch mode").
+        if shortcuts.requested().is_empty() {
             return Self::Off;
         }
         #[cfg(target_os = "linux")]
         if env::var_os("WAYLAND_DISPLAY").is_some() {
-            match LinuxPortalLauncherHotKeys::new(requested.clone(), context.clone()) {
+            match LinuxPortalLauncherHotKeys::new(shortcuts.requested().to_vec(), context.clone()) {
                 Ok(portal) => return Self::Portal(portal),
                 Err(err) => {
                     write_diagnostic(format_args!(
@@ -4391,7 +4377,7 @@ impl RegisteredLauncherShortcuts {
         }
 
         Self::Global(RegisteredLauncherHotKeys::new(
-            &requested,
+            shortcuts,
             context,
             tray_updates,
         ))
@@ -4406,7 +4392,7 @@ struct RegisteredLauncherHotKeys {
 
 impl RegisteredLauncherHotKeys {
     fn new(
-        requested: &[(ShortcutKind, HotKey)],
+        shortcuts: StartupShortcuts,
         context: LauncherShortcutContext,
         tray_updates: &mpsc::Sender<tray::TrayUpdate>,
     ) -> Self {
@@ -4418,77 +4404,12 @@ impl RegisteredLauncherHotKeys {
                 reason: format!("failed to create global hotkey manager: {err}"),
             }),
         };
-        let outcome =
-            register_startup_shortcuts(registrar.as_ref(), requested, tray_updates, &mut |line| {
-                write_diagnostic(format_args!("{line}"))
-            });
-
-        let hotkey_of = |kind: ShortcutKind| {
-            requested.iter().find(|(have, _)| *have == kind).map(|(_, hotkey)| *hotkey)
-        };
-        let id_of = |kind: ShortcutKind| hotkey_of(kind).map(|hotkey| hotkey.id());
-        let coding_hotkey_id = id_of(ShortcutKind::Coding);
-        let chat_hotkey_id = id_of(ShortcutKind::WebChat);
-        let hold_to_talk_hotkey_id = id_of(ShortcutKind::HoldToTalk);
-        let popup_hotkey = hotkey_of(ShortcutKind::FleetPopup);
-        let launcher = Arc::new(context.launcher);
-        let view_model = context.view_model;
-        let visible = context.visible;
-        let animation = context.animation;
-        let audio_controller = context.audio_controller;
-        GlobalHotKeyEvent::set_event_handler(Some({
-            let launcher = Arc::clone(&launcher);
-            let view_model = Arc::clone(&view_model);
-            let visible = Arc::clone(&visible);
-            let animation = Arc::clone(&animation);
-            move |event: GlobalHotKeyEvent| {
-                if shortcuts::popup_hotkey_activates(popup_hotkey, event.id(), event.state()) {
-                    queue_resident_popup_action(TrayAction::TogglePopup(TrayAnchor::default()));
-                    return;
-                }
-                if Some(event.id()) == hold_to_talk_hotkey_id {
-                    match event.state() {
-                        HotKeyState::Pressed => {
-                            audio_controller.send(AudioEntryCommand::HoldToTalkPressed);
-                        }
-                        HotKeyState::Released => {
-                            audio_controller.send(AudioEntryCommand::HoldToTalkReleased);
-                        }
-                    }
-                    return;
-                }
-                if event.state() != HotKeyState::Pressed {
-                    return;
-                }
-
-                let mode = if Some(event.id()) == coding_hotkey_id {
-                    LauncherMode::CodingTask
-                } else if Some(event.id()) == chat_hotkey_id {
-                    LauncherMode::WebChat
-                } else {
-                    return;
-                };
-
-                let launcher = Arc::clone(&launcher);
-                let view_model = Arc::clone(&view_model);
-                let visible = Arc::clone(&visible);
-                let animation = Arc::clone(&animation);
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(ui) = launcher.upgrade() {
-                        if let Err(err) = apply_launcher_hotkey_activation(
-                            &ui,
-                            &view_model,
-                            &visible,
-                            &animation,
-                            mode,
-                            true,
-                        ) {
-                            write_diagnostic(format_args!(
-                                "ah-background direct hotkey activation failed: {err:#}"
-                            ));
-                        }
-                    }
-                });
+        let outcome = shortcuts.register(registrar.as_ref(), tray_updates, &mut |line| {
+            write_diagnostic(format_args!("{line}"))
+        });
+        GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
+            if let Some(command) = shortcuts.command_for(event) {
+                run_shortcut_command(command, &context);
             }
         }));
 
@@ -4496,6 +4417,27 @@ impl RegisteredLauncherHotKeys {
             registrar,
             registered: outcome.registered.into_iter().map(|(_, hotkey)| hotkey).collect(),
         }
+    }
+}
+
+/// Carries out what a global shortcut asked for, from the OS hotkey
+/// manager's or the Wayland portal's thread.
+fn run_shortcut_command(command: ShortcutCommand, context: &LauncherShortcutContext) {
+    match command {
+        ShortcutCommand::Popup(action) => queue_resident_popup_action(action),
+        ShortcutCommand::HoldToTalk(true) => {
+            context.audio_controller.send(AudioEntryCommand::HoldToTalkPressed);
+        }
+        ShortcutCommand::HoldToTalk(false) => {
+            context.audio_controller.send(AudioEntryCommand::HoldToTalkReleased);
+        }
+        ShortcutCommand::OpenLauncher(mode) => queue_direct_entry_activation(
+            context.launcher.clone(),
+            Arc::clone(&context.view_model),
+            Arc::clone(&context.visible),
+            Arc::clone(&context.animation),
+            mode,
+        ),
     }
 }
 
@@ -4572,7 +4514,7 @@ async fn run_linux_global_shortcuts_portal(
         .context("creating XDG global shortcuts session")?;
     let mut shortcuts = Vec::with_capacity(requested.len());
     for (kind, hotkey) in requested {
-        let (id, description) = portal_shortcut(kind);
+        let (id, description) = shortcuts::portal_shortcut(kind);
         shortcuts.push(
             NewShortcut::new(id, description)
                 .preferred_trigger(Some(xdg_shortcut_trigger_for_hotkey(hotkey)?.as_str())),
@@ -4629,49 +4571,13 @@ async fn run_linux_global_shortcuts_portal(
     }
 }
 
-/// The portal's id and description of each shortcut (`handle_portal_shortcut`
-/// matches the ids).
-#[cfg(target_os = "linux")]
-fn portal_shortcut(kind: ShortcutKind) -> (&'static str, &'static str) {
-    match kind {
-        ShortcutKind::Coding => ("coding", "Open Agent Harbor coding task launcher"),
-        ShortcutKind::WebChat => ("chat", "Open Agent Harbor web chat launcher"),
-        ShortcutKind::HoldToTalk => ("hold-to-talk", "Hold to send Agent Harbor voice message"),
-        ShortcutKind::FleetPopup => ("fleet-popup", "Show or hide the Agent Harbor Fleet popup"),
-    }
-}
-
 #[cfg(target_os = "linux")]
 fn handle_portal_shortcut(shortcut_id: &str, activated: bool, context: &LauncherShortcutContext) {
-    match (shortcut_id, activated) {
-        ("fleet-popup", true) => {
-            queue_resident_popup_action(TrayAction::TogglePopup(TrayAnchor::default()));
-        }
-        ("coding", true) => queue_direct_entry_activation(
-            context.launcher.clone(),
-            Arc::clone(&context.view_model),
-            Arc::clone(&context.visible),
-            Arc::clone(&context.animation),
-            LauncherMode::CodingTask,
-        ),
-        ("chat", true) => queue_direct_entry_activation(
-            context.launcher.clone(),
-            Arc::clone(&context.view_model),
-            Arc::clone(&context.visible),
-            Arc::clone(&context.animation),
-            LauncherMode::WebChat,
-        ),
-        ("hold-to-talk", true) => {
-            context.audio_controller.send(AudioEntryCommand::HoldToTalkPressed);
-        }
-        ("hold-to-talk", false) => {
-            context.audio_controller.send(AudioEntryCommand::HoldToTalkReleased);
-        }
-        _ => {}
+    if let Some(command) = shortcuts::portal_shortcut_command(shortcut_id, activated) {
+        run_shortcut_command(command, context);
     }
 }
 
-#[cfg(target_os = "linux")]
 fn queue_direct_entry_activation(
     launcher: slint::Weak<LauncherWindow>,
     view_model: Arc<Mutex<LauncherViewModel>>,
@@ -4685,7 +4591,7 @@ fn queue_direct_entry_activation(
                 apply_launcher_hotkey_activation(&ui, &view_model, &visible, &animation, mode, true)
             {
                 write_diagnostic(format_args!(
-                    "ah-background portal hotkey activation failed: {err:#}"
+                    "ah-background hotkey activation failed: {err:#}"
                 ));
             }
         }

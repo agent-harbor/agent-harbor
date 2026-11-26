@@ -34,6 +34,7 @@ pub(crate) mod derive;
 pub(crate) mod plot;
 pub(crate) mod reads;
 pub mod view_model;
+pub mod work_area;
 
 #[cfg(test)]
 mod tests;
@@ -335,15 +336,34 @@ impl FleetPopupController {
     /// Shows the popup for `input` placed by `anchor` (Fleet-Popup.md §
     /// Window), creating its window when there is none.
     pub fn open_anchored(&self, input: &PopupInput, anchor: &TrayAnchor) -> anyhow::Result<()> {
+        use slint::winit_030::WinitWindowAccessor;
+
         self.open(input)?;
-        let window = self.inner.window.borrow().as_ref().map(|w| w.clone_strong());
-        if let Some(window) = window {
-            let size = (popup_width(&window), window.get_popup_height());
-            if let Some(at) = anchor_popup(anchor, &monitor_areas(window.window()), size) {
-                window.window().set_position(slint::PhysicalPosition::new(at.x, at.y));
-            }
+        let Some(window) = self.inner.window.borrow().as_ref().map(|w| w.clone_strong()) else {
+            return Ok(());
+        };
+        if window.window().has_winit_window() {
+            place_popup(&window, anchor);
+            return Ok(());
         }
-        Ok(())
+        // A window shown for the first time gets its winit window on the
+        // event loop's next turn (Slint registers it and creates it then),
+        // and the monitors are only known through it: the popup is placed
+        // as soon as it exists. The future resolves at once with an error
+        // for a window winit does not back (Slint's testing backend).
+        let anchor = *anchor;
+        let placed = slint::spawn_local(async move {
+            if window.window().winit_window().await.is_ok() {
+                place_popup(&window, &anchor);
+            }
+        });
+        match placed {
+            Ok(_) => Ok(()),
+            // No event loop runs (the testing backend without one): there is
+            // no screen to place the popup on.
+            Err(slint::EventLoopError::NoEventLoopProvider) => Ok(()),
+            Err(err) => Err(err).context("placing the Fleet popup"),
+        }
     }
 
     /// A click on the tray icon or the popup hotkey: opens the popup when it
@@ -404,11 +424,19 @@ pub fn apply_tray_popup_action(
     }
 }
 
-/// The monitors as winit reports them, the primary first. winit 0.30
-/// reports no work area on any platform, so each monitor's bounds stand for
-/// it; the icon's own rectangle still keeps the popup off the bar that holds
-/// it. Empty without a winit window (the testing backend), and on Wayland,
-/// where a client cannot place its window, the position is ignored anyway.
+/// Moves `window` to where `anchor` puts it on the monitors winit reports.
+fn place_popup(window: &FleetPopupWindow, anchor: &TrayAnchor) {
+    let size = (popup_width(window), window.get_popup_height());
+    if let Some(at) = anchor_popup(anchor, &monitor_areas(window.window()), size) {
+        window.window().set_position(slint::PhysicalPosition::new(at.x, at.y));
+    }
+}
+
+/// The monitors as winit reports them, the primary first, each with the
+/// work area the platform reports for it (`work_area.rs`); its bounds where
+/// the platform reports none or the query fails (with a diagnostic). Empty
+/// without a winit window (the testing backend). On Wayland, where a client
+/// cannot place its window, the position is ignored anyway.
 fn monitor_areas(window: &slint::Window) -> Vec<MonitorArea> {
     use slint::winit_030::WinitWindowAccessor;
 
@@ -417,7 +445,7 @@ fn monitor_areas(window: &slint::Window) -> Vec<MonitorArea> {
             let primary = winit_window.primary_monitor();
             let mut monitors: Vec<_> = winit_window.available_monitors().collect();
             monitors.sort_by_key(|monitor| Some(monitor) != primary.as_ref());
-            monitors
+            let monitors: Vec<_> = monitors
                 .into_iter()
                 .map(|monitor| {
                     let position = monitor.position();
@@ -428,11 +456,23 @@ fn monitor_areas(window: &slint::Window) -> Vec<MonitorArea> {
                         width: size.width,
                         height: size.height,
                     };
-                    MonitorArea {
-                        bounds,
-                        work_area: bounds,
-                        scale: monitor.scale_factor(),
-                    }
+                    (monitor, bounds)
+                })
+                .collect();
+            let work_areas = work_area::work_areas(winit_window, &monitors).unwrap_or_else(|err| {
+                crate::write_diagnostic(format_args!(
+                    "ah-background: the monitors' work area is unknown ({err:#}); \
+                     the Fleet popup is kept inside their bounds"
+                ));
+                vec![None; monitors.len()]
+            });
+            monitors
+                .iter()
+                .zip(work_areas)
+                .map(|((monitor, bounds), work_area)| MonitorArea {
+                    bounds: *bounds,
+                    work_area: work_area.unwrap_or(*bounds),
+                    scale: monitor.scale_factor(),
                 })
                 .collect()
         })

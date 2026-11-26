@@ -278,6 +278,16 @@ impl Item {
     /// item asks the host to show the dbusmenu it exports
     /// (`ItemActivationRequested` on the root), as the process draws no menu
     /// of its own.
+    ///
+    /// Known gap (STL-M13 verification, medium): hosts that read the
+    /// exported `Menu` (Plasma, Waybar, the GNOME AppIndicator extension, the
+    /// Xfce panel) show it themselves on a secondary click and never call
+    /// `ContextMenu`. A host that does call it while using no dbusmenu
+    /// client gets only this signal, which it may ignore (Plasma's
+    /// DBusMenuImporter ignores id 0), so there the right click shows no
+    /// menu and the menu's items (Quit among them) are out of reach. The
+    /// process deliberately draws no menu window of its own; STL-M17 checks
+    /// the real hosts.
     async fn context_menu(
         &self,
         x: i32,
