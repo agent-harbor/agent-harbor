@@ -86,6 +86,17 @@ pub enum CloudError {
 impl CloudError {
     /// The stable code of the error, as the CLI prints it in
     /// `{"error": {"code", "message"}}`.
+    /// Whether a later attempt of the same call may succeed: a transport
+    /// failure or a 5xx answer. Every other error (a 4xx, a refused login, a
+    /// malformed answer) would fail the same way again.
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::Transport { .. } => true,
+            Self::Api { status, .. } => *status >= 500,
+            _ => false,
+        }
+    }
+
     pub fn code(&self) -> &'static str {
         match self {
             Self::LoginMissing { .. } => "login_missing",
