@@ -401,6 +401,30 @@ pub struct QueueWriteWireResponse {
     pub result_json: Vec<u8>,
 }
 
+/// RA-M1b S2 (`specs/Auto-Daemonization.md` § "Work that runs once per host"):
+/// a wrapper's write to the session registry (`daemon.sqlite`), performed by
+/// the daemon, which is that file's only writer.
+///
+/// `payload_json` is an `ah-cli` `SessionWriteRequest`. It is opaque here for
+/// the reason [`QueueWriteWireRequest`]'s is: the contract lives with the
+/// registry code in `ah-cli`, and the framing must stay stable while the
+/// operations grow. Only a peer the kernel attests runs outside every sandbox
+/// may send it (`ah-server`'s steering gate).
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct SessionWriteWireRequest {
+    pub request_id: u64,
+    pub payload_json: Vec<u8>,
+}
+
+/// Reply to [`SessionWriteWireRequest`]: `result_json` is a JSON
+/// `Result<ah-cli SessionWriteReply, String>`. The `Err` side is a daemon that
+/// could not even look at the request (no session writer wired in).
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct SessionWriteWireResponse {
+    pub request_id: u64,
+    pub result_json: Vec<u8>,
+}
+
 /// Federated-Remote-Daemon M2: subscribe to a remote session's fine-grained
 /// event and PTY streams (`specs/Remote-Mode.md` §3.2, "Granular Telemetry
 /// Elevation").
@@ -1013,6 +1037,8 @@ pub enum ControlRequest {
     MintBrowserSession(MintBrowserSessionRequest),
     // M11 (AUL-AREQ2): the primary dashboard registry. Appended.
     Dashboard(DashboardRequest),
+    // RA-M1b S2: a wrapper's session-registry write. Appended.
+    SessionWrite(SessionWriteWireRequest),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
@@ -1078,6 +1104,8 @@ pub enum ControlResponse {
     /// Server-pushed: a target for the dashboard registered on this
     /// connection (M11). Appended.
     DashboardPush(DashboardPush),
+    /// RA-M1b S2: the reply to `SessionWrite`. Appended.
+    SessionWrite(SessionWriteWireResponse),
 }
 
 impl ControlRequest {
@@ -1121,6 +1149,7 @@ impl ControlRequest {
             ControlRequest::QueueWrite(r) => r.request_id,
             ControlRequest::MintBrowserSession(r) => r.request_id,
             ControlRequest::Dashboard(r) => r.request_id,
+            ControlRequest::SessionWrite(r) => r.request_id,
         }
     }
 
@@ -1535,6 +1564,33 @@ mod tests {
             result_json: br#"{"Ok":{"outcome":"mirrored"}}"#.to_vec(),
         });
         assert_eq!(reply.as_ssz_bytes()[0], previous + 1);
+        round_trip_response(reply).await;
+    }
+
+    /// RA-M1b S2: `SessionWrite` round-trips and is appended after `Dashboard`
+    /// (requests) and `DashboardPush` (replies), so every earlier union tag is
+    /// unchanged and an older daemon, which does not know this tag, closes the
+    /// connection on it (the wrapper then writes the registry itself).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn session_write_round_trips_as_the_last_variant() {
+        let previous = ControlRequest::Dashboard(DashboardRequest {
+            request_id: 1,
+            op_json: Vec::new(),
+        })
+        .as_ssz_bytes()[0];
+        let request = ControlRequest::SessionWrite(SessionWriteWireRequest {
+            request_id: 53,
+            payload_json: br#"{"version":1}"#.to_vec(),
+        });
+        assert_eq!(request.request_id(), 53);
+        assert_eq!(request.as_ssz_bytes()[0], previous + 1);
+        round_trip_request(request).await;
+
+        let reply = ControlResponse::SessionWrite(SessionWriteWireResponse {
+            request_id: 53,
+            result_json: br#"{"Ok":"done"}"#.to_vec(),
+        });
         round_trip_response(reply).await;
     }
 

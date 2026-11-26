@@ -13,6 +13,10 @@
 //! copy decides only the reads that run inside the session: a `read_only`
 //! tool is forwarded to the session's connector server only when the copy
 //! gives its `(capability, read_only)` operation the effect `unattended`.
+//! For a write-gated tool the copy only refuses early: when it makes the
+//! rule's own `(capability, write_gated)` operation `denied`, the gateway
+//! refuses the call without sending it to the server, which would refuse it
+//! too.
 //! [`PolicyCache`] keeps that copy:
 //!
 //! - it is read from `GET /api/v1/sessions/{id}/capability-policy` (through
@@ -20,8 +24,9 @@
 //!   decision needs it, which [`super::gateway::GatewayArgs::run`] makes at
 //!   start;
 //! - it is read again before the next decision once a server answer carried a
-//!   newer revision ([`PolicyCache::note_revision`]: `policyRevision` on
-//!   `POST /api/v1/proposals`, APR-AREQ11), and once it is
+//!   newer revision ([`PolicyCache::note_revision`]: `policy_revision` in the
+//!   answer of `POST /api/v1/proposals`, and in the `errors` of its `403`
+//!   `capability-denied`, APR-AREQ11), and once it is
 //!   [`POLICY_MAX_AGE`] old, so no decision uses a copy read more than 30
 //!   seconds earlier;
 //! - **it fails closed.** A read that fails discards the copy the gateway had
@@ -61,6 +66,9 @@ pub const POLICY_MAX_AGE: Duration = Duration::from_secs(30);
 
 /// The tier token of a read-tier operation in the effective policy.
 pub const READ_ONLY_TIER: &str = "read_only";
+
+/// The tier token of a write-gated operation in the effective policy.
+pub const WRITE_GATED_TIER: &str = "write_gated";
 
 /// The call log's file name in the session's state directory.
 pub const CALL_LOG_FILE: &str = "connector-calls.jsonl";

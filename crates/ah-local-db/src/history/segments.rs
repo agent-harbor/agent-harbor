@@ -30,6 +30,14 @@
 //! Secrets are blanked from the indexed text, as the token rows the segments
 //! replace blanked them (`chat_history::tokenize_words`): neither a secret
 //! nor a fragment of one is a term of any index.
+//!
+//! # Text classes
+//!
+//! A search ranks from the index alone (`specs/Encrypted-Chat-History-Database.md`,
+//! "Search ranks from the index"), so the word index tells apart the
+//! [`TextClass`]es the ranking needs: a segment's words are indexed as one
+//! row per class its turns hold ([`render_segment_words`]); the full-trigram
+//! table keeps one row per segment ([`render_segment`]).
 
 use std::collections::BTreeSet;
 
@@ -39,6 +47,7 @@ pub use ah_domain_types::history_index_features::{HistoryIndexFeature, HistoryIn
 
 use super::identifiers::{parts_stream, query_part_phrase};
 use crate::chat_history::ChatTurn;
+use crate::chat_history::session_index::{IndexedTurnKind, MatchTier};
 
 /// The turns of the header segment: a coding entry's metadata, linked pull
 /// requests and URL list (`chat_history::session_index::FIRST_EVENT_TURN`).
@@ -52,7 +61,9 @@ pub const SEGMENT_TARGET_BYTES: usize = 64 * 1024;
 /// its tables were built with and rebuilds them when it differs.
 /// Version 2 (2026-11-25): chat records and adapter conversations are
 /// segments too, and the segment keys carry their source.
-pub const SEGMENT_FORMAT: u32 = 2;
+/// Version 3 (2026-11-26): the word table holds one row per text class of a
+/// segment ([`render_segment_words`]).
+pub const SEGMENT_FORMAT: u32 = 3;
 
 /// The shortest query word the trigram indexes can look up, in characters.
 pub const MIN_TRIGRAM_CHARS: usize = 3;
@@ -179,6 +190,155 @@ pub fn render_text(title: &str, body: &str, features: HistoryIndexFeatures) -> S
         String::new()
     };
     SegmentText { title, body, parts }
+}
+
+/// The classes of a record's text that the ranking tells apart, from the
+/// weakest to the strongest: the URL list, what the session observed (tool
+/// output, logs), what it authored (the title, its metadata, messages,
+/// thinking, tool calls) and what it created (pull requests). A turn's class
+/// follows its kind's tier ([`IndexedTurnKind::tier`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TextClass {
+    Urls = 0,
+    Observed = 1,
+    Authored = 2,
+    Created = 3,
+}
+
+impl TextClass {
+    /// Every class, weakest first.
+    pub const ALL: [Self; 4] = [Self::Urls, Self::Observed, Self::Authored, Self::Created];
+
+    /// The class of a turn of `kind`.
+    pub const fn of_kind(kind: IndexedTurnKind) -> Self {
+        match kind.tier() {
+            MatchTier::Created => Self::Created,
+            MatchTier::Authored => Self::Authored,
+            MatchTier::Observed | MatchTier::Scattered => {
+                if matches!(kind, IndexedTurnKind::Urls) {
+                    Self::Urls
+                } else {
+                    Self::Observed
+                }
+            }
+        }
+    }
+
+    /// The class's number: its row's offset within a segment's word rows
+    /// ([`word_rowid`]), and its bit in a [`ClassMask`].
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
+    /// The class of `code`, if it is one.
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Urls),
+            1 => Some(Self::Observed),
+            2 => Some(Self::Authored),
+            3 => Some(Self::Created),
+            _ => None,
+        }
+    }
+
+    /// The class's bit.
+    pub const fn bit(self) -> ClassMask {
+        1 << self.code()
+    }
+}
+
+/// A set of [`TextClass`]es, one bit per class.
+pub type ClassMask = u8;
+
+/// How many word-table rows one segment can have: one per [`TextClass`].
+pub const WORD_ROWS_PER_SEGMENT: i64 = 4;
+
+/// The rowid of the word-table row of `class` of segment `seg`. The word
+/// table's rows of a segment are `seg * 4` to `seg * 4 + 3`, so its segment
+/// is `rowid / 4` ([`WORD_ROW_SEGMENT`]) and its class `rowid % 4`.
+pub fn word_rowid(seg: i64, class: TextClass) -> i64 {
+    seg * WORD_ROWS_PER_SEGMENT + i64::from(class.code())
+}
+
+/// The SQL expression of a word-table row's segment (over its `rowid`).
+pub const WORD_ROW_SEGMENT: &str = "rowid / 4";
+
+/// The SQL expression of a word-table row's class code (over its `rowid`).
+pub const WORD_ROW_CLASS: &str = "rowid % 4";
+
+/// The word-table rows of `range` of a record with `title`, `turns` and
+/// turn `kinds` (`chat_history::session_index`'s per-turn kinds, the role's
+/// kind where the record states none): for each class some turn of the
+/// range holds (the header's title counts as authored), the text of those
+/// turns, rendered as [`render_text`] renders a segment, weakest class first.
+/// Derived from the payload alone, as [`render_segment`] is, so a contentless
+/// delete can give the same values again.
+pub fn render_segment_words(
+    title: &str,
+    turns: &[ChatTurn],
+    kinds: &[IndexedTurnKind],
+    range: SegmentRange,
+    features: HistoryIndexFeatures,
+) -> Vec<(TextClass, SegmentText)> {
+    let start = (range.start as usize).min(turns.len());
+    let end = (range.end as usize).min(turns.len()).max(start);
+    let mut bodies: [Vec<&str>; 4] = Default::default();
+    for (index, turn) in turns.iter().enumerate().take(end).skip(start) {
+        let kind = kinds.get(index).copied().unwrap_or(IndexedTurnKind::UserMessage);
+        bodies[usize::from(TextClass::of_kind(kind).code())].push(turn.content.as_str());
+    }
+    let title = if range.is_header() { title } else { "" };
+    TextClass::ALL
+        .into_iter()
+        .filter_map(|class| {
+            let body = bodies[usize::from(class.code())].join("\n\n");
+            let class_title = if class == TextClass::Authored {
+                title
+            } else {
+                ""
+            };
+            (!body.is_empty() || !class_title.is_empty())
+                .then(|| (class, render_text(class_title, &body, features)))
+        })
+        .collect()
+}
+
+/// The most bytes of text one PostgreSQL index row holds
+/// (`history_index_segments`, migration `20261126001000_history_index_segments`).
+/// PostgreSQL refuses a `tsvector` over 1 MiB
+/// (<https://www.postgresql.org/docs/current/textsearch-limitations.html>);
+/// a vector is at most about four times its text's bytes (a one-letter word,
+/// its separator, its position and its entry), so a row of 64 KiB stays far
+/// below the limit whatever the text, and the URL list (up to 1 MiB) or a
+/// long run of turns of one class spans several rows.
+pub const PG_ROW_MAX_BYTES: usize = 64 * 1024;
+
+/// `text` cut into pieces of at most `max` bytes, each ending at whitespace
+/// where the text has some within the piece (so no word is cut), else at a
+/// character boundary. Every byte of `text` is in exactly one piece, in
+/// order; an empty text has none.
+pub fn bounded_pieces(text: &str, max: usize) -> Vec<&str> {
+    let max = max.max(4);
+    let mut pieces = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        if rest.len() <= max {
+            pieces.push(rest);
+            break;
+        }
+        let mut end = max;
+        while !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        let cut = rest[..end]
+            .rfind(char::is_whitespace)
+            .map(|at| at + rest[at..].chars().next().map_or(1, char::len_utf8))
+            .filter(|at| *at > 0)
+            .unwrap_or(end);
+        pieces.push(&rest[..cut]);
+        rest = &rest[cut..];
+    }
+    pieces
 }
 
 /// The distinct words of `text` as the word tokenizer splits them (runs of
@@ -422,6 +582,114 @@ mod tests {
         assert_eq!(event.parts, "parse http request");
         let plain = render_segment("t", &turns, range(3, 4), HistoryIndexFeatures::default());
         assert_eq!(plain.parts, "", "no parts without the feature");
+    }
+
+    #[test]
+    fn a_segment_has_one_word_row_per_class_it_holds() {
+        use IndexedTurnKind::{
+            LinkedPullRequest, Metadata, PullRequestCall, ToolCall, ToolResult, Urls, UserMessage,
+        };
+        let turns: Vec<ChatTurn> = [
+            "meta",
+            "pr link",
+            "https://example.invalid/x",
+            "ask about walrusParser",
+            "run the parser",
+            "parser output",
+            "gh pr create",
+            "more output",
+        ]
+        .into_iter()
+        .map(turn)
+        .collect();
+        let kinds = [
+            Metadata,
+            LinkedPullRequest,
+            Urls,
+            UserMessage,
+            ToolCall,
+            ToolResult,
+            PullRequestCall,
+            ToolResult,
+        ];
+        let header = render_segment_words(
+            "Heron Notes",
+            &turns,
+            &kinds,
+            range(0, 3),
+            HistoryIndexFeatures::ALL,
+        );
+        let classes: Vec<TextClass> = header.iter().map(|(class, _)| *class).collect();
+        assert_eq!(
+            classes,
+            [TextClass::Urls, TextClass::Authored, TextClass::Created]
+        );
+        assert_eq!(header[1].1.title, "Heron Notes", "the title is authored");
+        assert_eq!(header[1].1.body, "meta");
+        let events = render_segment_words(
+            "Heron Notes",
+            &turns,
+            &kinds,
+            range(3, 8),
+            HistoryIndexFeatures::ALL,
+        );
+        let bodies: Vec<(TextClass, &str)> =
+            events.iter().map(|(class, text)| (*class, text.body.as_str())).collect();
+        assert_eq!(
+            bodies,
+            [
+                (TextClass::Observed, "parser output\n\nmore output"),
+                (
+                    TextClass::Authored,
+                    "ask about walrusParser\n\nrun the parser"
+                ),
+                (TextClass::Created, "gh pr create"),
+            ]
+        );
+        assert!(events.iter().all(|(_, text)| text.title.is_empty()));
+        assert_eq!(
+            events[1].1.parts, "walrus parser",
+            "parts follow their class"
+        );
+        // Every word of the segment is in exactly one of its rows.
+        let whole = render_segment(
+            "Heron Notes",
+            &turns,
+            range(3, 8),
+            HistoryIndexFeatures::ALL,
+        );
+        let mut words: Vec<&str> = whole.body.split_whitespace().collect();
+        let mut split: Vec<&str> =
+            events.iter().flat_map(|(_, text)| text.body.split_whitespace()).collect();
+        words.sort_unstable();
+        split.sort_unstable();
+        assert_eq!(words, split);
+        assert_eq!(word_rowid(7, TextClass::Created), 31);
+        assert_eq!(TextClass::from_code(3), Some(TextClass::Created));
+        assert_eq!(TextClass::from_code(4), None);
+    }
+
+    #[test]
+    fn bounded_pieces_cut_at_whitespace_and_keep_every_byte() {
+        assert!(bounded_pieces("", 8).is_empty());
+        assert_eq!(bounded_pieces("short", 8), ["short"]);
+        assert_eq!(
+            bounded_pieces("alpha beta gamma", 8),
+            ["alpha ", "beta ", "gamma"]
+        );
+        assert_eq!(
+            bounded_pieces("abcdefghij", 4),
+            ["abcd", "efgh", "ij"],
+            "no whitespace"
+        );
+        let text = "héron ".repeat(5000);
+        let pieces = bounded_pieces(&text, 1000);
+        assert!(pieces.iter().all(|piece| piece.len() <= 1000));
+        assert!(
+            pieces.iter().all(|piece| piece.ends_with(' ')),
+            "no word is cut"
+        );
+        assert_eq!(pieces.concat(), text);
     }
 
     #[test]

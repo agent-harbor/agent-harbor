@@ -1,0 +1,26 @@
+{
+  "server": [
+    {
+      "Id": 1000001,
+      "Hardware": {
+        "CPU": { "Name": "Example CPU 8-Core", "CoreCount": 1 },
+        "RAM": { "RealSize": 65536, "Size": 64, "SizeUnit": "GB", "Amount": 4, "ecc": true },
+        "Storage": { "Size": 1024, "SizeUnit": "GB", "Amount": 2, "Disks": ["512 GB NVMe SSD", "512 GB NVMe SSD"] }
+      },
+      "Prices": { "monthly": { "EUR": 42, "USD": 46 }, "hourly": { "EUR": 0.0673, "USD": 0.0737 }, "setup": { "EUR": 0, "USD": 0 }, "fixed": false },
+      "Details": { "Datacenter": { "Name": "EX1-DC1" } }
+    },
+    {
+      "Id": 1000002,
+      "Hardware": {
+        "CPU": { "Name": "Example CPU 4-Core", "CoreCount": 1 },
+        "RAM": { "RealSize": 32768, "Size": 32, "SizeUnit": "GB", "Amount": 2, "ecc": false },
+        "Storage": { "Size": 4096, "SizeUnit": "GB", "Amount": 2, "Disks": ["2.0 TB HDD", "2.0 TB HDD"] }
+      },
+      "Prices": { "monthly": { "EUR": 29, "USD": 32 }, "hourly": { "EUR": 0.0465, "USD": 0.0513 }, "setup": { "EUR": 0, "USD": 0 }, "fixed": false },
+      "Details": { "Datacenter": { "Name": "EX1-DC2" } }
+    }
+  ],
+  "filter": {},
+  "serverCount": 2
+}

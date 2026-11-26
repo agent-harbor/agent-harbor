@@ -298,6 +298,27 @@ pub(crate) mod local {
                 })?;
             let kind = crate::continuous_snapshots::parse_selector(&workspace.provider)
                 .map(|selector| selector.provider_kind());
+            // An interpose branch is reached through the daemon its record
+            // names, not through a path: the provider snapshots it there, by
+            // its daemon branch id, and records the socket and the source
+            // path so a later `ah branch create --from-snapshot` in another
+            // process branches it through the same daemon.
+            if let Some((endpoint, daemon_branch)) = workspace.interpose_binding() {
+                // Safety: set before the capture, the only reader, starts; no
+                // thread of this command reads them concurrently.
+                unsafe {
+                    std::env::set_var(crate::branch_context::ENV_INTERPOSE_SOCKET, endpoint);
+                    std::env::set_var(
+                        crate::branch_context::ENV_INTERPOSE_BRANCH_ID,
+                        daemon_branch,
+                    );
+                }
+                return Ok((
+                    PathBuf::from(&workspace.source_path),
+                    Some(workspace.branch_id),
+                    kind,
+                ));
+            }
             // The provider path: where a snapshot of this branch resolves
             // (the bound view's source path is the branch only inside it).
             return Ok((

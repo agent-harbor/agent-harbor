@@ -70,9 +70,12 @@ pub fn hosted_history_owner_predicate(security_schema: &str) -> String {
 /// `history_index_words` (migration `20261125006000_history_index_features`)
 /// is the vocabulary of a tenant's coding sessions (`vocabulary-trigrams`):
 /// its rows are the tenant's (owner `''`), as a coding session's
-/// conversation is.
-pub const HISTORY_CONTENT_TABLES: [&str; 3] = [
+/// conversation is. `history_index_segments` (migration
+/// `20261126001000_history_index_segments`) holds a coding session's index
+/// rows, the tenant's as well.
+pub const HISTORY_CONTENT_TABLES: [&str; 4] = [
     "conversations",
+    "history_index_segments",
     "history_index_words",
     "history_sync_cursors",
 ];
@@ -85,7 +88,10 @@ pub const TENANT_WIDE_OWNER: &str = "";
 /// Whether `relation` holds tenant-wide rows (owned by [`TENANT_WIDE_OWNER`])
 /// beside its members' rows, so that its owner policy admits `''` too.
 pub fn history_relation_holds_tenant_rows(relation: &str) -> bool {
-    relation == "conversations" || relation == "history_index_words"
+    matches!(
+        relation,
+        "conversations" | "history_index_segments" | "history_index_words"
+    )
 }
 
 /// Whether `relation` carries [`HOSTED_HISTORY_OWNER_POLICY`] on a hosted
