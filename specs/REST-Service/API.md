@@ -303,12 +303,14 @@ run is made on reference-class hardware before a change to a hot path lands.
 
 A scaled-down run (factor 0.05) is part of CI, gated against the stored
 baseline of the CI host. A path regresses when its p99 rises more than 25 %
-over the baseline's, or when the requests it leaves incomplete per run rise by
-more than max(1, 10 %) over the baseline's (both counts jitter between runs). Incomplete requests are a property of today's hub (the
+over the baseline's, or when the requests it leaves incomplete, or that hit the load
+generator's client timeout (`timed_out`, counted apart from errors), rise per
+run by more than max(1, 10 %) over the baseline's (the counts jitter between
+runs). Incomplete and timed-out requests are a property of today's hub (the
 pathology this work tracks), so a first baseline is stored with them. A run in
 which a gated path's error rate is over 1 % is never stored: that is a broken
 harness or setup. (A path measured fewer than 50 times per run is not gated, on
-its errors either.) An improvement (fewer incomplete requests, a lower p99) never fails
+its errors either.) An improvement (fewer incomplete or timed-out requests, a lower p99) never fails
 and is reported as one. The baseline follows an improvement only through a
 manual re-baselining (`workflow_dispatch` with `update_baseline`), never
 automatically, so a lucky run never becomes the reference. Until this
