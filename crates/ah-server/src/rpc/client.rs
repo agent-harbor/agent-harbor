@@ -220,6 +220,7 @@ fn route_response(resp: ControlResponse, pending: &Arc<Pending>, events: &Arc<Ev
                 ControlResponse::DesktopRequestGrant(r) => r.request_id,
                 ControlResponse::GetFleetEnrollments(r) => r.request_id,
                 ControlResponse::QueueWrite(r) => r.request_id,
+                ControlResponse::SessionWrite(r) => r.request_id,
                 ControlResponse::MintBrowserSession(r) => r.request_id,
                 ControlResponse::Dashboard(r) => r.request_id,
                 // A dashboard push goes to a registration connection, which
@@ -944,6 +945,42 @@ pub async fn queue_write_on_stream(
             String::from_utf8_lossy(&e.message)
         )),
         other => Err(format!("unexpected reply to QueueWrite: {other:?}")),
+    }
+}
+
+/// RA-M1b S2: send `payload_json` (an `ah-cli` `SessionWriteRequest`) to the
+/// daemon on an already-connected control stream and return its JSON reply.
+///
+/// `Err` is a daemon that could not perform the write at all: none wired in, a
+/// sandboxed caller (refused by the steering gate), or one that predates the
+/// request, which closes the connection. The caller treats every `Err` as "the
+/// daemon is unavailable" and writes the registry itself; it does not time the
+/// exchange out itself, so it must wrap this in its own deadline.
+pub async fn session_write_on_stream(
+    stream: &mut BoxedIpcStream,
+    payload_json: Vec<u8>,
+) -> std::result::Result<serde_json::Value, String> {
+    use ah_core::control_plane_wire::SessionWriteWireRequest;
+    let request_id: u64 = 1;
+    let req = ControlRequest::SessionWrite(SessionWriteWireRequest {
+        request_id,
+        payload_json,
+    });
+    req.write_to(stream).await.map_err(|e| format!("write SessionWrite: {e}"))?;
+    let resp = ControlResponse::read_from(stream)
+        .await
+        .map_err(|e| format!("read SessionWrite response: {e}"))?;
+    match resp {
+        ControlResponse::SessionWrite(r) if r.request_id == request_id => {
+            serde_json::from_slice::<std::result::Result<serde_json::Value, String>>(&r.result_json)
+                .unwrap_or_else(|e| Err(format!("decode SessionWrite result: {e}")))
+        }
+        ControlResponse::Error(e) => Err(format!(
+            "daemon error (kind={}): {}",
+            e.kind,
+            String::from_utf8_lossy(&e.message)
+        )),
+        other => Err(format!("unexpected reply to SessionWrite: {other:?}")),
     }
 }
 
