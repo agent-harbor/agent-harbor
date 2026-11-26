@@ -1661,6 +1661,139 @@ mod electron_rpc_timeout_tests {
         );
     }
 
+    /// The fake host's opening: `ready`, then read the one request and keep
+    /// its id (the last field `JsonRpcRequest` serialises) in `$id`.
+    #[cfg(unix)]
+    const FAKE_HOST_READS_THE_SUBMIT: &str = "echo '{\"jsonrpc\":\"2.0\",\"method\":\"ready\",\"params\":{}}'\n\
+         read request\n\
+         id=$(printf '%s' \"$request\" | sed 's/.*\"id\":\\([0-9]*\\)}$/\\1/')\n";
+
+    /// The host's report that it typed a five-character message.
+    #[cfg(unix)]
+    const FAKE_HOST_REPORTS_DELIVERY: &str = "echo '{\"jsonrpc\":\"2.0\",\"method\":\"researchBriefDelivery\",\"params\":{\"provider\":\"gemini\",\"delivery\":{\"message\":{\"chars\":5,\"sha256\":\"cd\"}}}}'\n";
+
+    /// Submit through [`submit_on_ready_client`] to a fake host running
+    /// `script` (after [`FAKE_HOST_READS_THE_SUBMIT`]), and return the
+    /// result with every line the run's `-v` record wrote, read from the
+    /// copy that would have gone to stderr.
+    #[cfg(unix)]
+    fn submit_to_fake_host(
+        script: &str,
+        name: &str,
+    ) -> (Result<SubmitResearchBriefResponse>, Vec<String>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = fake_electron(&format!("{FAKE_HOST_READS_THE_SUBMIT}{script}"), &[]);
+        #[cfg(target_os = "linux")]
+        let display = crate::display_session::DisplaySession::for_test_wayland(name);
+        #[cfg(not(target_os = "linux"))]
+        let display = crate::display_session::DisplaySession::ensure().expect("display session");
+        let mut client =
+            ElectronRpcClient::spawn(&config, dir.path(), &display).expect("spawn fake electron");
+        client.wait_for_ready(Duration::from_secs(10)).expect("fake electron ready");
+        let terminal = crate::ask_upload::tests::SharedBuffer::default();
+        let result = submit_on_ready_client(
+            client,
+            "gemini",
+            SubmitResearchBriefParams {
+                provider: "gemini".to_string(),
+                profile_path: dir.path().display().to_string(),
+                research_brief: "hello".to_string(),
+                options: None,
+            },
+            &[],
+            false,
+            Duration::from_secs(2),
+            &crate::ask_upload::DeliveryLog::copying_to(terminal.clone()),
+        );
+        let lines = terminal.text().lines().map(str::to_string).collect();
+        (result, lines)
+    }
+
+    /// The record of `hello` going to Gemini: the submission line, then
+    /// the host's report of the typed message.
+    #[cfg(unix)]
+    fn submitted_and_delivered() -> Vec<String> {
+        vec![
+            format!(
+                "ask [gemini] submitting: prompt 5 chars, sha256 {}",
+                crate::ask_upload::text_digest("hello").sha256
+            ),
+            "ask [gemini] delivered: typed message 5 chars, sha256 cd".to_string(),
+            "ask [gemini] delivered: whole prompt typed; nothing pasted".to_string(),
+        ]
+    }
+
+    /// An answered submit records what was submitted and delivered.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn an_answered_submit_writes_its_delivery_record() {
+        let (result, lines) = submit_to_fake_host(
+            &format!(
+                "{FAKE_HOST_REPORTS_DELIVERY}\
+                 echo \"{{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":$id,\\\"result\\\":{{\\\"sessionId\\\":\\\"s\\\",\\\"content\\\":\\\"ok\\\"}}}}\"\n\
+                 exec sleep 300\n"
+            ),
+            "wayland-test-record-answered",
+        );
+        assert_eq!(result.expect("answered").content, "ok");
+        assert_eq!(lines, submitted_and_delivered());
+    }
+
+    /// A submit the host fails after the delivery keeps the record, and
+    /// does not claim that nothing was reported.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_failed_submit_writes_its_delivery_record() {
+        let (result, lines) = submit_to_fake_host(
+            &format!(
+                "{FAKE_HOST_REPORTS_DELIVERY}\
+                 echo \"{{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":$id,\\\"error\\\":{{\\\"code\\\":-32003,\\\"message\\\":\\\"Streaming failed: x\\\"}}}}\"\n\
+                 exec sleep 300\n"
+            ),
+            "wayland-test-record-failed",
+        );
+        assert!(result.is_err());
+        assert_eq!(lines, submitted_and_delivered());
+    }
+
+    /// A submit that times out after the delivery keeps the record.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_timed_out_submit_writes_its_delivery_record() {
+        let (result, lines) = submit_to_fake_host(
+            &format!("{FAKE_HOST_REPORTS_DELIVERY}exec sleep 300\n"),
+            "wayland-test-record-timeout",
+        );
+        let error = result.expect_err("a silent host times out");
+        assert!(
+            error.to_string().contains("Timeout waiting for response"),
+            "{error}"
+        );
+        assert_eq!(lines, submitted_and_delivered());
+    }
+
+    /// A failure the host reported no delivery for says so.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_failure_without_a_delivery_says_nothing_was_reported() {
+        let (result, lines) = submit_to_fake_host(
+            "echo \"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":$id,\\\"error\\\":{\\\"code\\\":-32003,\\\"message\\\":\\\"attachment did not show\\\"}}\"\n\
+             exec sleep 300\n",
+            "wayland-test-record-nothing",
+        );
+        assert!(result.is_err());
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0], submitted_and_delivered()[0]);
+        assert!(
+            lines[1].starts_with("ask [gemini] delivered: nothing reported before the failure"),
+            "{lines:?}"
+        );
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn electron_stdout_receive_times_out_when_process_stays_silent() {
@@ -3859,7 +3992,6 @@ fn query_chat_service_once(
         .map_err(|e| anyhow!("The browser automation host cannot start: {}", e))?;
 
     let mut client = ElectronRpcClient::spawn(&electron_config, profile_path, display_session)?;
-    client.delivery_log = delivery_log.clone();
     let ready_timeout = Duration::from_secs(
         std::env::var("AH_ELECTRON_READY_TIMEOUT_SECS")
             .ok()
@@ -3892,19 +4024,45 @@ fn query_chat_service_once(
         }),
     };
 
-    delivery_log.lines(crate::ask_upload::submission_log_lines(
+    submit_on_ready_client(
+        client,
         &service.to_provider_string(),
+        params,
+        uploads,
+        stream,
+        Duration::from_secs(timeout_secs),
+        delivery_log,
+    )
+}
+
+/// Submit `params` on a client whose host is ready, shut the host down, and
+/// return the response once its attachments match `uploads`.
+///
+/// This is where the `-v` delivery record is written: the submission lines
+/// before the submit, the host's delivery lines as they arrive, and, for a
+/// failure the host reported nothing for, a line saying so. They are written
+/// whatever the outcome, so a failed or timed-out submit keeps them.
+fn submit_on_ready_client(
+    mut client: ElectronRpcClient,
+    service: &str,
+    params: SubmitResearchBriefParams,
+    uploads: &[crate::ask_upload::UploadFile],
+    stream: bool,
+    timeout: Duration,
+    delivery_log: &crate::ask_upload::DeliveryLog,
+) -> Result<SubmitResearchBriefResponse> {
+    client.delivery_log = delivery_log.clone();
+    delivery_log.lines(crate::ask_upload::submission_log_lines(
+        service,
         &params.research_brief,
         uploads,
     ));
 
-    let timeout = Duration::from_secs(timeout_secs);
     let result = client.call_submit_research_brief(params, stream, timeout);
     if result.is_err() && client.last_delivery.is_none() {
         delivery_log.line(&format!(
-            "ask [{}] delivered: nothing reported before the failure (the message was not sent, \
-             or the host predates delivery records)",
-            service.to_provider_string()
+            "ask [{service}] delivered: nothing reported before the failure (the message was not \
+             sent, or the host predates delivery records)"
         ));
     }
 
@@ -3915,11 +4073,7 @@ fn query_chat_service_once(
     let response = result?;
     // What the host attached must be exactly what was asked for, so the
     // answer can be tied to the files the reviewer was given.
-    crate::ask_upload::verify_attached(
-        &service.to_provider_string(),
-        uploads,
-        &response.attachments,
-    )?;
+    crate::ask_upload::verify_attached(service, uploads, &response.attachments)?;
     Ok(response)
 }
 

@@ -542,7 +542,7 @@ pub(crate) fn attached_lines(service: &str, files: &[UploadFile]) -> Vec<String>
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Cursor;
 
