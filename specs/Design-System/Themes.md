@@ -184,8 +184,11 @@ dark theme is tinted (navy, purple, blue-grey, teal).
   layout) reading and writing the one state (`useTheme`), so a choice in one
   is checked in the others at once; there is no second chooser and no select.
   They show the choice in effect: the saved one, unless the theme on screen is not the one
-  it gives (the root was themed from outside the setting, e.g. Storybook's
-  toolbar), then the theme on screen.
+  it gives (the root was themed from outside the setting, e.g. `?theme=` or
+  Storybook's toolbar), then the theme on screen, so a list never says
+  "System" while another theme shows. "System (dark/light)" names the theme
+  it shows now as its meta text ("→ Graphite", "→ Figma Clean"), and the
+  hamburger menu's Theme row reads "System → Graphite".
 - The document's head applies the device's copy before the first paint (an
   inline script, `themeBootScript`), so a page never flashes the default
   theme first. When the account's value differs (it was changed on another
@@ -244,52 +247,52 @@ Checked for every theme by `webui/app/src/__tests__/theme-contrast.test.ts`
 
 The key tokens of every theme (the full set: the theme's block in app.css).
 
-| Token                    | `dark`        | `light`               | `nocturne`    | `fjord`       | `onyx`        | `solar-dark`  | `solar-light`         | `daylight`            | `graphite` | `charcoal` | `dusk`     |
-| ------------------------ | ------------- | --------------------- | ------------- | ------------- | ------------- | ------------- | --------------------- | --------------------- | ---------- | ---------- | ---------- |
-| `--surface-page`         | `#05070d`     | `#ffffff`             | `#1b1c24`     | `#242933`     | `#1b1e23`     | `#00212b`     | `#fdf6e3`             | `#ffffff`             | `#181818`  | `#1e1f22`  | `#1c2128`  |
-| `--surface-section`      | `#111a2e`     | `#ffffff`             | `#282a36`     | `#2e3440`     | `#282c34`     | `#002b36`     | `#fdf6e3`             | `#ffffff`             | `#1f1f1f`  | `#2b2d30`  | `#22272e`  |
-| `--surface-card`         | `#0a101f`     | `#f3f3f3`             | `#21222c`     | `#2a2f3a`     | `#21252b`     | `#002630`     | `#f6efdb`             | `#ffffff`             | `#1c1c1c`  | `#232427`  | `#22272e`  |
-| `--surface-elevated`     | `#131b2e`     | `#f8fafc`             | `#2c2e3b`     | `#323845`     | `#2c313a`     | `#032f3b`     | `#fbf4e1`             | `#ffffff`             | `#252526`  | `#2f3134`  | `#2d333b`  |
-| `--surface-popup`        | `#16213a`     | `#ffffff`             | `#2f3141`     | `#353c4a`     | `#2f343e`     | `#05333f`     | `#fffbf0`             | `#ffffff`             | `#262626`  | `#313337`  | `#2d333b`  |
-| `--surface-hover`        | `#1a2542`     | `#f1f3f5`             | `#363949`     | `#3b4252`     | `#333842`     | `#073642`     | `#eee8d5`             | `#eef1f4`             | `#2a2d2e`  | `#393b40`  | `#333a43`  |
-| `--surface-input`        | `#0e1628`     | `#ffffff`             | `#21222c`     | `#2a2f3a`     | `#21252b`     | `#002630`     | `#fffbf0`             | `#ffffff`             | `#313131`  | `#2b2d30`  | `#22272e`  |
-| `--text-primary`         | `#f7f5fd`     | `#111827`             | `#f8f8f2`     | `#eceff4`     | `#d7dae0`     | `#eee8d5`     | `#073642`             | `#1f2328`             | `#cccccc`  | `#dfe1e5`  | `#adbac7`  |
-| `--text-secondary`       | `#abaab1`     | `#4b5563`             | `#c8cad8`     | `#d8dee9`     | `#b4bac6`     | `#a9b7b7`     | `#3f5a62`             | `#424a53`             | `#b4b4b4`  | `#bcbec4`  | `#a3afbb`  |
-| `--text-muted`           | `#8190b5`     | `#626b79`             | `#a4a8c0`     | `#a7b1c6`     | `#9ba2af`     | `#8fa1a3`     | `#53686f`             | `#59636e`             | `#9d9d9d`  | `#a4a7ae`  | `#9ca8b4`  |
-| `--text-heading`         | `#f7f5fd`     | `#000000`             | `#ffffff`     | `#eceff4`     | `#e6e8ec`     | `#fdf6e3`     | `#002b36`             | `#1f2328`             | `#e7e7e7`  | `#f0f1f3`  | `#cdd9e5`  |
-| `--text-inverse`         | `#05070d`     | `#ffffff`             | `#1b1c24`     | `#242933`     | `#1b1e23`     | `#002b36`     | `#fdf6e3`             | `#ffffff`             | `#141414`  | `#1e1f22`  | `#1c2128`  |
-| `--border-default`       | `#243049`     | `#d9dfe8`             | `#44475a`     | `#434c5e`     | `#3a3f4b`     | `#0d4351`     | `#e4ddc8`             | `#d1d9e0`             | `#363636`  | `#43454a`  | `#3d444d`  |
-| `--border-interactive`   | `#5f73a0`     | `#7f8a9c`             | `#7c87bb`     | `#8792ab`     | `#7a839b`     | `#5f7f87`     | `#74868a`             | `#818b98`             | `#808080`  | `#868a92`  | `#8492a0`  |
-| `--border-popup`         | `#5a6e9a`     | `#7f8a9c`             | `#7f8ac0`     | `#8590a8`     | `#7a8396`     | `#6b8a91`     | `#74868a`             | `#818b98`             | `#8b8b8b`  | `#8c9099`  | `#8d9aa8`  |
-| `--brand-primary`        | `#8ff5ff`     | `#1a66d9`             | `#bd93f9`     | `#88c0d0`     | `#61afef`     | `#6cb4ea`     | `#1b6aa6`             | `#0969da`             | `#4daafc`  | `#7aa7ff`  | `#6cb6ff`  |
-| `--brand-hover`          | `#00deec`     | `#0044ff`             | `#ff79c6`     | `#8fbcbb`     | `#82c0f3`     | `#2aa198`     | `#155a8d`             | `#0550ae`             | `#73bcfd`  | `#99bbff`  | `#96d0ff`  |
-| `--status-active`        | `#38bdf8`     | `#0891b2`             | `#8be9fd`     | `#58a3e6`     | `#47c6bf`     | `#268bd2`     | `#2888dd`             | `#054a9c`             | `#3cc6c0`  | `#3fc1c9`  | `#3fd0c6`  |
-| `--status-queued`        | `#a78bfa`     | `#7c3aed`             | `#ff79c6`     | `#c895bf`     | `#c678dd`     | `#8d8adc`     | `#7a52b3`             | `#8250df`             | `#c586c0`  | `#c08af0`  | `#b083f0`  |
-| `--status-waiting`       | `#fbbf24`     | `#b98000`             | `#f1fa8c`     | `#ebcb8b`     | `#e5c07b`     | `#b58900`     | `#977a00`             | `#9a6700`             | `#e2c08d`  | `#d6ae58`  | `#dbb02b`  |
-| `--status-warning`       | `#fb923c`     | `#ea580c`             | `#ffb86c`     | `#e09868`     | `#d19a66`     | `#e7782f`     | `#b25a00`             | `#c55a00`             | `#f0883e`  | `#e08855`  | `#e0823d`  |
-| `--status-error`         | `#ff716c`     | `#dc2626`             | `#ff5555`     | `#de6873`     | `#e06c75`     | `#e8504c`     | `#c8283a`             | `#d0213a`             | `#f14c4c`  | `#f75464`  | `#ef5f57`  |
-| `--status-success`       | `#4ade80`     | `#15803d`             | `#50fa7b`     | `#a5bf84`     | `#98c379`     | `#5fa83c`     | `#3d7f2a`             | `#1a7f37`             | `#89d185`  | `#5fb865`  | `#57ab5a`  |
-| `--status-paused`        | `#94a3b8`     | `#64748b`             | `#a2aacb`     | `#8a8f99`     | `#8b93a3`     | `#839496`     | `#6b7f86`             | `#6e7781`             | `#8f8f8f`  | `#90939a`  | `#8593a1`  |
-| `--status-skipped`       | `#6b7280`     | `#7b8494`             | `#7c82a0`     | `#8792a8`     | `#7d8491`     | `#6c8188`     | `#7c878b`             | `#818b98`             | `#808080`  | `#8a8d95`  | `#7d8995`  |
-| `--status-active-text`   | `#7dd3fc`     | `#075985`             | `#8be9fd`     | `#9ccbef`     | `#7fd3d6`     | `#6db5ec`     | `#175d91`             | `#054a9c`             | `#72d6d1`  | `#7ad3d8`  | `#6fdcd4`  |
-| `--status-queued-text`   | `#c4b5fd`     | `#6d28d9`             | `#ff9fd5`     | `#dcb5d5`     | `#d7a0e8`     | `#a9adea`     | `#643f9c`             | `#6639ba`             | `#d7a6d3`  | `#d4b0f7`  | `#dcbdfb`  |
-| `--status-waiting-text`  | `#fcd34d`     | `#855800`             | `#f1fa8c`     | `#ebcb8b`     | `#e5c07b`     | `#d9a92a`     | `#735d00`             | `#7d4e00`             | `#e2c08d`  | `#e0c07a`  | `#e3bd4a`  |
-| `--status-warning-text`  | `#fdba74`     | `#a63c0c`             | `#ffc98f`     | `#e0a593`     | `#deb38b`     | `#f08d62`     | `#8f4700`             | `#953800`             | `#f5a56c`  | `#eaa47c`  | `#f69d50`  |
-| `--status-error-text`    | `#fca5a5`     | `#b91c1c`             | `#ff8b8b`     | `#e6a0a6`     | `#ec9aa0`     | `#f58784`     | `#a81f30`             | `#a40e26`             | `#f48771`  | `#fa8a95`  | `#ff938a`  |
-| `--status-success-text`  | `#86efac`     | `#166534`             | `#8bf9a5`     | `#bcd3a8`     | `#b4d59c`     | `#8ccf6a`     | `#2f6620`             | `#116329`             | `#a9dfa6`  | `#8ccf90`  | `#8ddb8c`  |
-| `--status-paused-text`   | `#cbd5e1`     | `#475569`             | `#c8cde0`     | `#c6c9cf`     | `#bcc2cd`     | `#a9b7b7`     | `#4f6369`             | `#57606a`             | `#bdbdbd`  | `#bcbec4`  | `#adbac7`  |
-| `--status-skipped-text`  | `#9ca3af`     | `#575f6c`             | `#a6abc4`     | `#a9b2c4`     | `#a4aab6`     | `#93a1a1`     | `#57696f`             | `#59636e`             | `#a8a8a8`  | `#a4a7ae`  | `#9ca8b4`  |
-| `--question-fg`          | `#fcd34d`     | `#92400e`             | `#ffc98f`     | `#ebcb8b`     | `#e5c07b`     | `#d9a92a`     | `#6e5200`             | `#7d4e00`             | `#e2c08d`  | `#e0c07a`  | `#e3bd4a`  |
-| `--manager-accent`       | `#c084fc`     | `#7e22ce`             | `#d6acff`     | `#c9a5c2`     | `#d293e5`     | `#ec7fa8`     | `#5c61b8`             | `#8250df`             | `#d7a6d3`  | `#c9adf8`  | `#dcbdfb`  |
-| `--cmd-op`               | `#c084fc`     | `#7e22ce`             | `#ff79c6`     | `#deb9d7`     | `#db8cf3`     | `#94a717`     | `#576800`             | `#c9182b`             | `#c586c0`  | `#dc9fd3`  | `#ff938a`  |
-| `--cmd-string`           | `#5eead4`     | `#116f75`             | `#f1fa8c`     | `#7cd3bd`     | `#56b6c2`     | `#35ada2`     | `#006e68`             | `#0a3069`             | `#ce9178`  | `#dba386`  | `#96d0ff`  |
-| `--cmd-path`             | `#60a5fa`     | `#1d4ed8`             | `#8be9fd`     | `#95cddd`     | `#61afef`     | `#4aa3e3`     | `#1666a2`             | `#8041d6`             | `#9cdcfe`  | `#70b6f7`  | `#6cb6ff`  |
-| `--surface-chrome`       | = section     | = section             | = section     | = section     | = section     | = section     | `#f6efdb`             | `#f6f8fa`             | = section  | = section  | = section  |
-| `--action-primary`       | = brand       | = brand               | = brand       | = brand       | = brand       | = brand       | = brand               | `#1f883d`             | `#0078d4`  | `#2e6ce6`  | `#347d39`  |
-| `--action-primary-hover` | = brand hover | = brand hover         | = brand hover | = brand hover | = brand hover | = brand hover | = brand hover         | `#1a7f37`             | `#026ec1`  | `#2862d9`  | `#2f7535`  |
-| `--modal-backdrop`       | black 60 %    | `rgb(15 23 42 / 0.3)` | black 60 %    | black 60 %    | black 60 %    | black 60 %    | `rgb(0 43 54 / 0.28)` | `rgb(31 35 40 / 0.3)` | black 60 % | black 60 % | black 60 % |
-| `--terminal-bg`          | `#0b1222`     | `#151a24`             | `#1e1f29`     | `#272c36`     | `#1e2127`     | `#002430`     | `#002b36`             | `#161b22`             | `#181818`  | `#1e1f22`  | `#1c2128`  |
-| `--terminal-fg`          | `#e6e9f2`     | `#e6e9f2`             | `#f8f8f2`     | `#e5e9f0`     | `#d7dae0`     | `#e6e0cd`     | `#eee8d5`             | `#e6edf3`             | `#cccccc`  | `#dfe1e5`  | `#adbac7`  |
+| Token                    | `dark`        | `light`               | `nocturne`    | `fjord`       | `onyx`        | `solar-dark`  | `solar-light`        | `daylight`            | `graphite` | `charcoal` | `dusk`     |
+| ------------------------ | ------------- | --------------------- | ------------- | ------------- | ------------- | ------------- | -------------------- | --------------------- | ---------- | ---------- | ---------- |
+| `--surface-page`         | `#05070d`     | `#ffffff`             | `#1b1c24`     | `#242933`     | `#1b1e23`     | `#00212b`     | `#fdf6e3`            | `#ffffff`             | `#181818`  | `#1e1f22`  | `#1c2128`  |
+| `--surface-section`      | `#111a2e`     | `#ffffff`             | `#282a36`     | `#2e3440`     | `#282c34`     | `#002b36`     | `#fdf6e3`            | `#ffffff`             | `#1f1f1f`  | `#2b2d30`  | `#22272e`  |
+| `--surface-card`         | `#0a101f`     | `#f3f3f3`             | `#21222c`     | `#2a2f3a`     | `#21252b`     | `#002630`     | `#f6efdb`            | `#ffffff`             | `#1c1c1c`  | `#232427`  | `#22272e`  |
+| `--surface-elevated`     | `#131b2e`     | `#f8fafc`             | `#2c2e3b`     | `#323845`     | `#2c313a`     | `#032f3b`     | `#fbf4e1`            | `#ffffff`             | `#252526`  | `#2f3134`  | `#2d333b`  |
+| `--surface-popup`        | `#16213a`     | `#ffffff`             | `#2f3141`     | `#353c4a`     | `#2f343e`     | `#05333f`     | `#fffbf0`            | `#ffffff`             | `#262626`  | `#313337`  | `#2d333b`  |
+| `--surface-hover`        | `#1a2542`     | `#f1f3f5`             | `#363949`     | `#3b4252`     | `#333842`     | `#073642`     | `#eee8d5`            | `#eef1f4`             | `#2a2d2e`  | `#393b40`  | `#333a43`  |
+| `--surface-input`        | `#0e1628`     | `#ffffff`             | `#21222c`     | `#2a2f3a`     | `#21252b`     | `#002630`     | `#fffbf0`            | `#ffffff`             | `#313131`  | `#2b2d30`  | `#22272e`  |
+| `--text-primary`         | `#f7f5fd`     | `#111827`             | `#f8f8f2`     | `#eceff4`     | `#d7dae0`     | `#eee8d5`     | `#073642`            | `#1f2328`             | `#cccccc`  | `#dfe1e5`  | `#adbac7`  |
+| `--text-secondary`       | `#abaab1`     | `#4b5563`             | `#c8cad8`     | `#d8dee9`     | `#b4bac6`     | `#a9b7b7`     | `#3f5a62`            | `#424a53`             | `#b4b4b4`  | `#bcbec4`  | `#a3afbb`  |
+| `--text-muted`           | `#8190b5`     | `#626b79`             | `#a4a8c0`     | `#a7b1c6`     | `#9ba2af`     | `#8fa1a3`     | `#53686f`            | `#59636e`             | `#9d9d9d`  | `#a4a7ae`  | `#9ca8b4`  |
+| `--text-heading`         | `#f7f5fd`     | `#000000`             | `#ffffff`     | `#eceff4`     | `#e6e8ec`     | `#fdf6e3`     | `#002b36`            | `#1f2328`             | `#e7e7e7`  | `#f0f1f3`  | `#cdd9e5`  |
+| `--text-inverse`         | `#05070d`     | `#ffffff`             | `#1b1c24`     | `#242933`     | `#1b1e23`     | `#002b36`     | `#fdf6e3`            | `#ffffff`             | `#141414`  | `#1e1f22`  | `#1c2128`  |
+| `--border-default`       | `#243049`     | `#d9dfe8`             | `#44475a`     | `#434c5e`     | `#3a3f4b`     | `#0d4351`     | `#e4ddc8`            | `#d1d9e0`             | `#363636`  | `#43454a`  | `#3d444d`  |
+| `--border-interactive`   | `#5f73a0`     | `#7f8a9c`             | `#7c87bb`     | `#8792ab`     | `#7a839b`     | `#5f7f87`     | `#74868a`            | `#818b98`             | `#808080`  | `#868a92`  | `#8492a0`  |
+| `--border-popup`         | `#5a6e9a`     | `#7f8a9c`             | `#7f8ac0`     | `#8590a8`     | `#7a8396`     | `#6b8a91`     | `#74868a`            | `#818b98`             | `#8b8b8b`  | `#8c9099`  | `#8d9aa8`  |
+| `--brand-primary`        | `#8ff5ff`     | `#1a66d9`             | `#bd93f9`     | `#88c0d0`     | `#61afef`     | `#6cb4ea`     | `#1b6aa6`            | `#0969da`             | `#4daafc`  | `#7aa7ff`  | `#6cb6ff`  |
+| `--brand-hover`          | `#00deec`     | `#0044ff`             | `#ff79c6`     | `#8fbcbb`     | `#82c0f3`     | `#2aa198`     | `#155a8d`            | `#0550ae`             | `#73bcfd`  | `#99bbff`  | `#96d0ff`  |
+| `--status-active`        | `#38bdf8`     | `#0891b2`             | `#8be9fd`     | `#58a3e6`     | `#47c6bf`     | `#268bd2`     | `#2888dd`            | `#054a9c`             | `#3cc6c0`  | `#3fc1c9`  | `#3fd0c6`  |
+| `--status-queued`        | `#a78bfa`     | `#7c3aed`             | `#ff79c6`     | `#c895bf`     | `#c678dd`     | `#8d8adc`     | `#7a52b3`            | `#8250df`             | `#c586c0`  | `#c08af0`  | `#b083f0`  |
+| `--status-waiting`       | `#fbbf24`     | `#b98000`             | `#f1fa8c`     | `#ebcb8b`     | `#e5c07b`     | `#b58900`     | `#977a00`            | `#9a6700`             | `#e2c08d`  | `#d6ae58`  | `#dbb02b`  |
+| `--status-warning`       | `#fb923c`     | `#ea580c`             | `#ffb86c`     | `#e09868`     | `#d19a66`     | `#e7782f`     | `#b25a00`            | `#c55a00`             | `#f0883e`  | `#e08855`  | `#e0823d`  |
+| `--status-error`         | `#ff716c`     | `#dc2626`             | `#ff5555`     | `#de6873`     | `#e06c75`     | `#e8504c`     | `#c8283a`            | `#d0213a`             | `#f14c4c`  | `#f75464`  | `#ef5f57`  |
+| `--status-success`       | `#4ade80`     | `#15803d`             | `#50fa7b`     | `#a5bf84`     | `#98c379`     | `#5fa83c`     | `#3d7f2a`            | `#1a7f37`             | `#89d185`  | `#5fb865`  | `#57ab5a`  |
+| `--status-paused`        | `#94a3b8`     | `#64748b`             | `#a2aacb`     | `#8a8f99`     | `#8b93a3`     | `#839496`     | `#6b7f86`            | `#6e7781`             | `#8f8f8f`  | `#90939a`  | `#8593a1`  |
+| `--status-skipped`       | `#6b7280`     | `#7b8494`             | `#7c82a0`     | `#8792a8`     | `#7d8491`     | `#6c8188`     | `#7c878b`            | `#818b98`             | `#808080`  | `#8a8d95`  | `#7d8995`  |
+| `--status-active-text`   | `#7dd3fc`     | `#075985`             | `#8be9fd`     | `#9ccbef`     | `#7fd3d6`     | `#6db5ec`     | `#175d91`            | `#054a9c`             | `#72d6d1`  | `#7ad3d8`  | `#6fdcd4`  |
+| `--status-queued-text`   | `#c4b5fd`     | `#6d28d9`             | `#ff9fd5`     | `#dcb5d5`     | `#d7a0e8`     | `#a9adea`     | `#643f9c`            | `#6639ba`             | `#d7a6d3`  | `#d4b0f7`  | `#dcbdfb`  |
+| `--status-waiting-text`  | `#fcd34d`     | `#855800`             | `#f1fa8c`     | `#ebcb8b`     | `#e5c07b`     | `#d9a92a`     | `#735d00`            | `#7d4e00`             | `#e2c08d`  | `#e0c07a`  | `#e3bd4a`  |
+| `--status-warning-text`  | `#fdba74`     | `#a63c0c`             | `#ffc98f`     | `#e0a593`     | `#deb38b`     | `#f08d62`     | `#8f4700`            | `#953800`             | `#f5a56c`  | `#eaa47c`  | `#f69d50`  |
+| `--status-error-text`    | `#fca5a5`     | `#b91c1c`             | `#ff8b8b`     | `#e6a0a6`     | `#ec9aa0`     | `#f58784`     | `#a81f30`            | `#a40e26`             | `#f48771`  | `#fa8a95`  | `#ff938a`  |
+| `--status-success-text`  | `#86efac`     | `#166534`             | `#8bf9a5`     | `#bcd3a8`     | `#b4d59c`     | `#8ccf6a`     | `#2f6620`            | `#116329`             | `#a9dfa6`  | `#8ccf90`  | `#8ddb8c`  |
+| `--status-paused-text`   | `#cbd5e1`     | `#475569`             | `#c8cde0`     | `#c6c9cf`     | `#bcc2cd`     | `#a9b7b7`     | `#4f6369`            | `#57606a`             | `#bdbdbd`  | `#bcbec4`  | `#adbac7`  |
+| `--status-skipped-text`  | `#9ca3af`     | `#575f6c`             | `#a6abc4`     | `#a9b2c4`     | `#a4aab6`     | `#93a1a1`     | `#57696f`            | `#59636e`             | `#a8a8a8`  | `#a4a7ae`  | `#9ca8b4`  |
+| `--question-fg`          | `#fcd34d`     | `#92400e`             | `#ffc98f`     | `#ebcb8b`     | `#e5c07b`     | `#d9a92a`     | `#6e5200`            | `#7d4e00`             | `#e2c08d`  | `#e0c07a`  | `#e3bd4a`  |
+| `--manager-accent`       | `#c084fc`     | `#7e22ce`             | `#d6acff`     | `#c9a5c2`     | `#d293e5`     | `#ec7fa8`     | `#5c61b8`            | `#8250df`             | `#d7a6d3`  | `#c9adf8`  | `#dcbdfb`  |
+| `--cmd-op`               | `#c084fc`     | `#7e22ce`             | `#ff79c6`     | `#deb9d7`     | `#db8cf3`     | `#94a717`     | `#576800`            | `#c9182b`             | `#c586c0`  | `#dc9fd3`  | `#ff938a`  |
+| `--cmd-string`           | `#5eead4`     | `#116f75`             | `#f1fa8c`     | `#7cd3bd`     | `#56b6c2`     | `#35ada2`     | `#006e68`            | `#0a3069`             | `#ce9178`  | `#dba386`  | `#96d0ff`  |
+| `--cmd-path`             | `#60a5fa`     | `#1d4ed8`             | `#8be9fd`     | `#95cddd`     | `#61afef`     | `#4aa3e3`     | `#1666a2`            | `#8041d6`             | `#9cdcfe`  | `#70b6f7`  | `#6cb6ff`  |
+| `--surface-chrome`       | = section     | = section             | = section     | = section     | = section     | = section     | `#f6efdb`            | `#f6f8fa`             | = section  | = section  | = section  |
+| `--action-primary`       | = brand       | = brand               | = brand       | = brand       | = brand       | = brand       | = brand              | `#1f883d`             | `#0078d4`  | `#2e6ce6`  | `#347d39`  |
+| `--action-primary-hover` | = brand hover | = brand hover         | = brand hover | = brand hover | = brand hover | = brand hover | = brand hover        | `#1a7f37`             | `#026ec1`  | `#2862d9`  | `#2f7535`  |
+| `--modal-backdrop`       | black 60 %    | `rgb(15 23 42 / 0.5)` | black 60 %    | black 60 %    | black 60 %    | black 60 %    | `rgb(0 43 54 / 0.5)` | `rgb(31 35 40 / 0.5)` | black 60 % | black 60 % | black 60 % |
+| `--terminal-bg`          | `#0b1222`     | `#151a24`             | `#1e1f29`     | `#272c36`     | `#1e2127`     | `#002430`     | `#002b36`            | `#161b22`             | `#181818`  | `#1e1f22`  | `#1c2128`  |
+| `--terminal-fg`          | `#e6e9f2`     | `#e6e9f2`             | `#f8f8f2`     | `#e5e9f0`     | `#d7dae0`     | `#e6e0cd`     | `#eee8d5`            | `#e6edf3`             | `#cccccc`  | `#dfe1e5`  | `#adbac7`  |
 
 ## THM-8 The theme is an account preference
 
