@@ -818,7 +818,7 @@
 *** Outstanding Tasks
     - [x] The prototype's talker summary carries the brief's Expected questions (C9-4, Voice-Channel.md as amended in VUC-S15), before any further run (ef5b07b5135)
     - [x] The nudging study: design and thresholds approved 2026-11-24 by Zahary Karadjov, pre-registered (de6b5092fa2), seven cells run
-    - [ ] The nudging study's cell M12, after the talker's redeploy (infra#2492)
+    - [ ] The nudging study's cell M12. Decided 2026-11-26 by Zahary Karadjov (the operator, in call 1, confirmed to voice-mgr): deploy the pinned talker by hand today with =PoC/voice-mode/talker/gpu/deploy.sh= (sources c7db7e8a3247 / 6f1693215755 / f959b4a9962c, with =--cpu-shares 8192=), under the gpu2 lock after call-demo's 3b window releases it; check =/health=, run M12, and let infra#2492 reconcile the container when it lands
     - [x] Pre-register and run Part B once more (vuc_c9_delegation_rerun), whatever the result (pre-registered 21ac8126b0a, results 630a4399e8e)
     - [x] Propose the threshold to the operator and pre-register it before the run (approved 2026-11-24 by Zahary Karadjov; talker option (b), spoken through gpu-server-002's voice-talker)
 
