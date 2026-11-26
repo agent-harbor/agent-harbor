@@ -805,7 +805,7 @@
     - [x] D1.3 The thinking assistant: the brief in full as its first prompt; decisions reported only after the read-back's OK
     - [x] D1.4 Both talkers switchable per call: MiniCPM-o on gpu-server-002, and the cascaded talker (voice-stt → Qwen on gpu-server-001 → Kokoro voice-tts) behind the same talker interface
     - [x] D1.5 The call record on m1-mini (0700/0600): the operator's turns as WAV, the transcript, per-turn timings and the decisions; labelled as evidence for VUC-T7 and VUC-C9; nothing uploaded
-    - [ ] D1.6 The WebUI labs page (incoming call, call panel, per-turn latencies, the transcript beside the brief's facts), built on this host as a static bundle and served by the call server on m1-mini at localhost
+    - [x] D1.6 The WebUI labs page (incoming call, call panel, per-turn latencies, the transcript beside the brief's facts), built on this host as a static bundle and served by the call server on m1-mini at localhost
     - [ ] D1.7 A smoke run on fixture WAVs against the GPU servers in a window voice-mgr grants, then the operator's own session
 
 *** Spec Changes
@@ -836,16 +836,17 @@
     - test_name: yarn vitest run src/lib/voice/__tests__/pcm-stream.test.ts src/lib/voice/__tests__/audio-capture.test.ts src/lib/voice/__tests__/call-demo-client.test.ts src/components/call/__tests__/call-components.test.tsx src/pages/call-demo/__tests__/call-demo-page-vm.test.ts
       description: vitest: getUserMedia is never called while ringing, nor on Decline, Later or Text me, and once on Answer; every track stops on each end; the PCM framing; the states; Storybook stories for each visual state
       status: passing 2026-11-26 on nixos-ci-bare-002 (load 55-65 on 32 cores; correctness only, no timing asserted beyond the pacing bound), from webui/app in the repository's dev shell: 48 passed in 5 files. Written first, they found two defects before landing: samples captured between the call's end and the microphone's stop were still sent, and a second call could not be staged after one ended; a mutation removing the fix fails the microphone test. Run with the app's vitest config minus its global setup (which records agent sessions these files do not import), so on a cold tree they do not wait on those recordings
-    - test_name: vuc_d1_smoke_gpu
+    - test_name: PoC/voice-mode/call-demo/smoke.py --talker minicpm
       description: Fixture WAVs (say -o) ask the brief's questions through each talker in a granted window; asserted on data (a reply transcript per turn, a note delivered for a delegated question, the call ended user_requested); nothing played
-      status: pending
+      status: passing 2026-11-26 in window 1 (granted by voice-mgr with VMP's agreement; gpu2-lock and gpu1-lock held 23:43Z-23:56Z, talker /health 0 clients): the call server on m1-mini (prebuilt page bundle, VMP's venvs, nothing built), the client from nixos-ci-bare-002 through an ssh tunnel, say -o fixtures written on m1-mini, nothing played, no thinking assistant in this window. MiniCPM-o: opening 3.32 s after Answer; end of speech -> first audible reply 1.95, 2.27, 2.14 s, the goodbye 6.16 s; every answer matched the brief (Merge matrices for Linux and Darwin since 23:39; no failed check as of 23:42; the saturation not known); ended user_requested. Cascade (voice-stt -> Qwen3.6-35B-A3B on gpu-server-001 -> Kokoro): opening 26.1 s (the first request on gpu-server-001, under its CI load), then 4.17, 2.82, 2.33 s, the goodbye 4.9 s; answers matched the brief; ended user_requested. Observed, not gated: MiniCPM-o's opening asked what the PR changes rather than the brief's decision question; the cascade's opening proposed option A instead of asking. A first attempt in the window failed on the client side (it stopped streaming after 1.5 s of silence, so a turn Smart Turn held open never ended); fixed with a regression test (test_call_smoke.py, which fails against the previous client)
     - test_name: vuc_d1_operator_session
       description: The operator completes a call on m1-mini: it rang, he answered, at least one answer from the brief, one finding delivered, a decision read back and confirmed, a clean end; his verdict recorded as given
       status: pending
 
 *** Outstanding Tasks
-    - [ ] The gpu2 lock's protocol from VMP, and the windows (Q5), through voice-mgr
-    - [ ] The conductor's environment on m1-mini without building there (call-demo-question-1.md Q1)
+    - [x] The gpu2 lock's protocol from VMP, and the windows (Q5), through voice-mgr (VMP's answers of 2026-11-25 and 2026-11-26)
+    - [x] The conductor's environment on m1-mini without building there: VMP's venvs reused (lock hashes equal), sources copied to ~/call-demo.noindex (call-demo-question-1.md Q1, question-2 Q1)
+    - [ ] The operator's session (window 2), when he chooses; then his verdict here
 
 ** VUC-W1: Wake routing (Voice-Activation.md, Q-B5)
    :PROPERTIES:
