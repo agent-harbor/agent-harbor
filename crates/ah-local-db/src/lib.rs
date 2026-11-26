@@ -18,6 +18,7 @@ pub mod chat_history;
 pub mod chat_history_keys;
 pub mod chat_history_lock;
 pub mod chat_install_resolvers;
+pub mod cloud_session_watch;
 pub mod cloud_sessions;
 pub mod command_journal;
 pub mod commands;
@@ -333,6 +334,9 @@ pub use account_standings::AccountStandingStore;
 /// which the cache-warmth estimate fits a surface's lifetime
 /// (specs/Inbox-Prioritization.md).
 pub use cache_gap_samples::{CacheGapSampleRow, CacheGapSampleStore};
+/// The cloud-session watcher's rows, event log and sink checkpoints
+/// (Claude-Code-Web.md § Design: events and waiting states, CLD-M4).
+pub use cloud_session_watch::{CloudWatchRow, CloudWatchStore, NewCloudEvent, StoredCloudEvent};
 /// The cloud-session registry (Claude-Code-Web.md § Registry, CLD-AREQ1).
 pub use cloud_sessions::{CloudSessionStore, StoredCloudSession};
 pub use credential_pool_claims::{
@@ -364,10 +368,10 @@ pub use prompt_snapshots::{PromptSnapshotStore, StoredPromptSnapshot};
 /// The remote LLM proxy's tokens, device revocations and fingerprint report
 /// (specs/Remote-LLM-Proxy.md).
 pub use llm_proxy::{
-    ACCOUNT_LIMITS_WRITE_SCOPE, DeviceTokenRefusal, LLM_USAGE_WRITE_SCOPE, LlmProxyStore,
-    NewProxyToken, ProxyRegistrationRow, ProxyTokenFilter, ProxyTokenKind, ProxyTokenRow,
-    RevokedDeviceRow, SERVICE_TOKEN_SCOPES, SESSION_LAUNCHERS_CHUNK, session_launchers_on,
-    session_launchers_sql,
+    ACCOUNT_LIMITS_READ_SCOPE, ACCOUNT_LIMITS_WRITE_SCOPE, DeviceTokenRefusal,
+    LLM_USAGE_WRITE_SCOPE, LlmProxyStore, NewProxyToken, ProxyRegistrationRow, ProxyTokenFilter,
+    ProxyTokenKind, ProxyTokenRow, RevokedDeviceRow, SERVICE_TOKEN_SCOPES, SESSION_LAUNCHERS_CHUNK,
+    session_launchers_on, session_launchers_sql,
 };
 
 /// Delegated Agent audit-log row (re-exported from the domain-types

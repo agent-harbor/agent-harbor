@@ -5552,7 +5552,9 @@ So, following
   opens no other route: the list, one account, the refresh `POST`s, the
   credentials tree and the ingest refuse it, and `account-limits:write` does
   not read. The history rows carry account ids, readings and the reporting
-  devices' ids, never an alias or a secret.
+  devices' ids, never an alias or a secret. A daemon that relays its account
+  limits to a hub (AL40) relays this read too, under its own hub credential,
+  as it relays every other read of the tree.
 
   The server takes `device_id` from the credential, never from the payload.
 

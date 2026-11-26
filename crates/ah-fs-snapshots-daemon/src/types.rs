@@ -173,6 +173,19 @@ pub struct ZfsCloneTeardownPlan {
     /// and is not the one its cleanup token names: deleted after the clone.
     /// A promoted branch's origin is the one charged to it by the promote.
     pub origin: Option<String>,
+    /// Retained (`retained-snapshot`) snapshots of the clone that nothing
+    /// depends on and that the promote would move. Nothing was promoted:
+    /// the teardown deletes them through their own obligations, as it does
+    /// every retained snapshot of a clone it deletes, and asks again.
+    #[serde(default)]
+    pub retained_first: Vec<String>,
+    /// Snapshots the promote moved to the promoted clone and charged to the
+    /// promoted branch: retained snapshots a branch still depends on, and
+    /// snapshots charged to the deleted branch. Each now carries the
+    /// promoted branch's identity, lifecycle `ephemeral-workspace` and
+    /// [`ZFS_CHARGED_FROM_PROPERTY`] naming its former owner.
+    #[serde(default)]
+    pub charged: Vec<String>,
 }
 
 /// The ZFS property a promote stamps on a snapshot it charges to the

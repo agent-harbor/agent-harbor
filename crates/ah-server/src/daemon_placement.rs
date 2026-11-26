@@ -130,11 +130,137 @@ pub struct DaemonSpawn<'a> {
     pub exact_env: bool,
 }
 
+/// A daemon started as the main process of a user unit of its own.
+///
+/// No readiness pipe crosses `systemd-run`, so the client that started it
+/// learns that it died during initialisation by watching this process
+/// ([`StartedUnit::alive`]); before it did, such a daemon was waited for until
+/// the discovery deadline (120 s), with the spawn lock held, and never
+/// respawned (AH-MEM-CAP MEM7, `specs/Auto-Daemonization.md` § On-demand
+/// spawn).
+#[derive(Debug)]
+pub struct StartedUnit {
+    /// The unit's name, without `.service`.
+    pub unit: String,
+    /// Its main process: the daemon.
+    pub pid: u32,
+    /// A pidfd of that process where the kernel offers one (Linux 5.3+): it
+    /// stays bound to this process, so a pid reused after it exits is not
+    /// taken for it.
+    #[cfg(target_os = "linux")]
+    pidfd: Option<std::os::fd::OwnedFd>,
+    /// Its program had already ended when the unit was asked for its main
+    /// process ([`crate::spawn::UnitEndedAtStart`]).
+    ended_at_start: bool,
+}
+
+impl StartedUnit {
+    /// The unit `unit` whose main process is `pid`, watched from now on.
+    pub fn new(unit: String, pid: u32) -> Self {
+        Self {
+            unit,
+            pid,
+            #[cfg(target_os = "linux")]
+            pidfd: open_pidfd(pid),
+            ended_at_start: false,
+        }
+    }
+
+    /// The unit `unit`, whose daemon ended before it could be watched: a
+    /// death during initialisation like any other.
+    pub fn ended_at_start(unit: String) -> Self {
+        Self {
+            unit,
+            pid: 0,
+            #[cfg(target_os = "linux")]
+            pidfd: None,
+            ended_at_start: true,
+        }
+    }
+
+    /// Whether the daemon process is still running. Without a pidfd, a
+    /// process that `kill(pid, 0)` finds (or may not signal) counts as alive.
+    pub fn alive(&self) -> bool {
+        if self.ended_at_start {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(pidfd) = &self.pidfd {
+            use std::os::fd::AsRawFd;
+            let mut poll = libc::pollfd {
+                fd: pidfd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd, no wait; a pidfd turns readable once
+            // its process has exited (pidfd_open(2)).
+            let ready = unsafe { libc::poll(&mut poll, 1, 0) };
+            return !(ready > 0 && poll.revents & libc::POLLIN != 0);
+        }
+        process_exists(self.pid)
+    }
+
+    /// How the unit ended, as the user manager reports it (`ActiveState`,
+    /// `Result`, `ExecMainStatus`), for the error that reports a daemon that
+    /// died; empty once the manager has collected the unit.
+    pub fn end_state(&self) -> String {
+        use ah_process_output::ReliableOutput as _;
+        let output = std::process::Command::new("systemctl")
+            .args([
+                "--user",
+                "show",
+                "--property=ActiveState",
+                "--property=Result",
+                "--property=ExecMainStatus",
+            ])
+            .arg(format!("{}.service", self.unit))
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .reliable_output();
+        match output {
+            Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join(" "),
+            _ => String::new(),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_pidfd(pid: u32) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    let pid = libc::pid_t::try_from(pid).ok()?;
+    // SAFETY: pidfd_open takes a pid and flags and returns a new descriptor
+    // or -1 (pidfd_open(2)).
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    // SAFETY: a non-negative result is a descriptor this process now owns.
+    (fd >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) })
+}
+
+#[cfg(unix)]
+fn process_exists(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: signal 0 checks for the process without sending anything.
+    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    alive || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Off Unix no unit is ever started, so nothing asks.
+#[cfg(not(unix))]
+fn process_exists(_pid: u32) -> bool {
+    true
+}
+
 /// Start the daemon `spawn` describes in a user unit of its own, when
-/// [`PLACEMENT_ENV`] allows it. `Ok(Some(pid))`: started, its main pid;
-/// `Ok(None)`: not placed, the caller starts the detached child; an error only
-/// for `unit`, which allows no fallback.
-pub fn start(spawn: &DaemonSpawn<'_>) -> Result<Option<u32>> {
+/// [`PLACEMENT_ENV`] allows it. `Ok(Some(unit))`: started; `Ok(None)`: not
+/// placed, the caller starts the detached child; an error only for `unit`,
+/// which allows no fallback.
+pub fn start(spawn: &DaemonSpawn<'_>) -> Result<Option<StartedUnit>> {
     let lookup_env = |name: &str| -> Option<String> {
         spawn
             .env
@@ -186,7 +312,15 @@ pub fn start(spawn: &DaemonSpawn<'_>) -> Result<Option<u32>> {
                 memory_max = ?properties.first(),
                 "started the daemon in a user unit of its own"
             );
-            Ok(Some(pid))
+            Ok(Some(StartedUnit::new(unit, pid)))
+        }
+        // The daemon died before the manager could name its main process:
+        // reported to the spawner as a death, which it respawns, rather than
+        // as a unit that could not be started (which `auto` would answer with
+        // a detached child, outside the daemon's cgroup).
+        Err(error) if error.downcast_ref::<crate::spawn::UnitEndedAtStart>().is_some() => {
+            tracing::warn!(unit, "the daemon's unit ended as it started");
+            Ok(Some(StartedUnit::ended_at_start(unit)))
         }
         Err(error) if placement == Placement::Auto => {
             warn_once(

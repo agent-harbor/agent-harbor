@@ -22,6 +22,37 @@ pub fn ref_key(workspace: &Path, session_id: &str) -> String {
     format!("{:x}", digest.finalize())
 }
 
+/// One repository's private ref for one `endpoint` (`start`, `end` or
+/// `stat`) of a session's inspection. Repositories of one workspace can share
+/// a ref store as well: linked worktrees of one repository, as sibling
+/// workspaces often hold, share their common directory's refs. So the name
+/// also carries the repository's path in the workspace; without it, two such
+/// worktrees pin the same ref, and the second either fails on the first's
+/// lock or replaces its target.
+pub fn endpoint_ref(
+    workspace: &Path,
+    session_id: &str,
+    repository: &Path,
+    endpoint: &str,
+) -> String {
+    let path = repository.to_string_lossy().replace('\\', "/");
+    let repository_key = format!("{:x}", Sha256::digest(path.as_bytes()));
+    format!(
+        "refs/ah/session-git/{}/{}/{endpoint}",
+        ref_key(workspace, session_id),
+        &repository_key[..16]
+    )
+}
+
+/// The ref every repository of a session shared for `endpoint` before
+/// [`endpoint_ref`]: still read and removed for sessions recorded then.
+pub fn legacy_endpoint_ref(workspace: &Path, session_id: &str, endpoint: &str) -> String {
+    format!(
+        "refs/ah/session-git/{}/{endpoint}",
+        ref_key(workspace, session_id)
+    )
+}
+
 /// Atomic publication: the baseline and first finalized endpoint win.
 /// Implementations must bound database/lock waits and never hold a transaction
 /// while capturing Git. The value is private host data, not client session input.
@@ -98,7 +129,7 @@ pub async fn remove_refs(value: String) -> Result<()> {
                 repository.path.components().all(|c| matches!(c, Component::Normal(_))),
                 "invalid inspection path"
             );
-            let repo = saved.workspace.join(repository.path);
+            let repo = saved.workspace.join(&repository.path);
             if !repo.join(".git").exists() {
                 continue;
             }
@@ -106,7 +137,18 @@ pub async fn remove_refs(value: String) -> Result<()> {
                 std::fs::canonicalize(&repo)?.starts_with(&workspace),
                 "inspection repository escaped workspace"
             );
-            for endpoint in ["start", "end", "stat"] {
+            let names = ["start", "end", "stat"].into_iter().flat_map(|endpoint| {
+                [
+                    endpoint_ref(
+                        &saved.workspace,
+                        &saved.session_id,
+                        &repository.path,
+                        endpoint,
+                    ),
+                    legacy_endpoint_ref(&saved.workspace, &saved.session_id, endpoint),
+                ]
+            });
+            for name in names {
                 let mut command = Command::new("git");
                 for (name, _) in std::env::vars_os() {
                     if name.to_string_lossy().starts_with("GIT_") {
@@ -123,14 +165,7 @@ pub async fn remove_refs(value: String) -> Result<()> {
                             "-C",
                         ])
                         .arg(&repo)
-                        .args([
-                            "update-ref",
-                            "-d",
-                            &format!(
-                                "refs/ah/session-git/{}/{endpoint}",
-                                ref_key(&saved.workspace, &saved.session_id)
-                            ),
-                        ]),
+                        .args(["update-ref", "-d", &name]),
                     None,
                 )
                 .context("remove inspection ref")?;
