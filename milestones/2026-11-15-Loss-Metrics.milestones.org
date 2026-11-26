@@ -1272,7 +1272,7 @@
       retention"): checkpoint plus segments of 64 MiB, at most one older segment, sessions idle
       7 days leave the checkpoint, a start that reads the checkpoint and streams the newer
       entries; the existing 756 MB file is read once, as the first segment, then rotated.
-    - [ ] D5. ULL with the real binary: LOSS-T-19 (=serve-remote= with a hub verifier and a
+    - [ ] D5. ULL with the real binary: LOSS-T-19 (done and passing 2026-11-26; the fleet half waits for the deploy) (=serve-remote= with a hub verifier and a
       read-scoped token exports both ULL families); after the deploy of LSM2b, the fleet shows
       both families (with LSM7's fleet check).
     - [X] D6. The standing fallback stated as a lower bound in =specs/Loss-Metrics.md= (Design,
@@ -1306,11 +1306,11 @@
       falsifying_mutation: LOSS-MUT-10 (the checkpoint omits the totals) and LOSS-MUT-11 (no rotation) each turn it red.
       vacuity_guard: the run writes more than two segments' worth of entries, so a missing rotation shows.
     - test_name: serve_remote_exports_the_unspent_limit_loss_from_the_hub
-      file: crates/llm-api-proxy/tests/admin_surface.rs
+      file: crates/llm-api-proxy/tests/server_introspection_verifier.rs
       description: LOSS-T-19. The real =serve-remote= binary, its token verifier on the real hub in process, a service token with =account-limits:read=: after a window the proxy reported has ended, =/metrics= carries both ULL families with the loss; with a write-only token it carries none.
-      status: pending
-      allowed_mocks: the simulated provider of =admin_surface.rs= (its header's justification)
-      falsifying_mutation: the history source not wired in =main.rs=: red at the families.
+      status: passing 2026-11-26 (nextest, llm-api-proxy: 1 run, 1 passed; two real =serve-remote= processes, one read-scoped and one write-only, against the hub in process; the weekly window resets six seconds after the reading)
+      allowed_mocks: the simulated provider (the test file's header), which supplies the limit headers
+      falsifying_mutation: the history source not wired in =main.rs=: red at the families. Observed 2026-11-26: red ("reader: one weekly window ended as a loss").
       vacuity_guard: the hub answers the history read with the reported rows before the scrape.
     - test_name: fleet check (with LSM7)
       file: https://high-mem-server.home.arpa:9090 (Prometheus)
