@@ -2551,6 +2551,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-fleet-balance"
+version = "0.6.17"
+dependencies = [
+ "ah-domain-types",
+ "ah-rest-api-contract",
+ "chrono",
+ "serde_json",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "ah-fleet-orchestrator"
 version = "0.6.17"
 dependencies = [

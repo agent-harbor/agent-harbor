@@ -157,6 +157,10 @@ members = [
   "crates/ah-extensions",
   # CFG7: shared file-reference resolver (ah-db:// virtual files + ah-lib:// assets)
   "crates/ah-file-ref",
+  # The fleet balance model (specs/Fleet-Balance/Balance-Model.md, FBAL-M1):
+  # pure computation of the snapshot from verdicts and measurements; no I/O,
+  # no async runtime, the clock injected.
+  "crates/ah-fleet-balance",
   "crates/ah-fleet-orchestrator",
   "crates/ah-fleetctl",
   "crates/ah-followerd",
@@ -629,6 +633,7 @@ ah-executor-features = { path = "./crates/ah-executor-features" }
 ah-extensions = { path = "./crates/ah-extensions" }
 ah-extras = { package = "ah-extensions", path = "./crates/ah-extensions" }
 ah-file-ref = { path = "./crates/ah-file-ref" }
+ah-fleet-balance = { path = "./crates/ah-fleet-balance" }
 ah-fleet-orchestrator = { path = "./crates/ah-fleet-orchestrator" }
 ah-fleetctl = { path = "./crates/ah-fleetctl" }
 ah-followerd = { path = "./crates/ah-followerd" }
