@@ -605,6 +605,10 @@
       5. The arrival at a follower: one read-only =GET /api/v1/sessions/{id}/events= (=Accept: text/event-stream=) to H from D, with a read-only credential, timestamping each SSE event as it arrives. The SSE =id= is the ordinal on a producer-numbered topic. Without 2b, match by the payload instead.
       6. Take ~10 minutes, then read D's =events.ahr= read-only with an =AhrReader=-based dump of (ordinal, =ts_ns=) for agent events: a small tool built off-host, never writing to the file. Join the three times by ordinal. Report p50/p99 of: daemon write → acknowledged (the daemon's wait plus the upload; this is where 013ca5cb1f shows), acknowledged → follower (the hub's append and fan-out), and write → follower (end to end), against HPA-AREQ2's 20 ms fan-out p99.
       7. Caveats: the follower is one more connection on H, a read; agent-upgrades' go covers it. The last block of a live =events.ahr= may not be flushed yet, so it is read after the window. A session with idle stretches gives few samples, so pick a busy one.
+      8. Approved by the lead (2026-11-26), with conditions:
+         - it waits for both daemon fixes and 2b to be deployed, since the SSE id is the ordinal only with 2b. The lead then asks agent-upgrades for the go, naming the daemon host, the session and the one extra read-only follower;
+         - on D nothing is installed system-wide (=inotifywait= from a user-level nix shell if it is missing). Writes go only under hub-perf-ingest's scratch directory, the dump tool is built off-host, and the follower's credential is one allowed for reads and is never printed;
+         - a "before" window under the same conditions on the current deployment, if agent-upgrades allows it, so the report shows the change.
 
 ** HHP-M6: Late joiners read the recent past from memory and older history by index
    :PROPERTIES:
