@@ -12950,8 +12950,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // LU-M5: the checkpoint the daemon can query, published on every change.
     let mut checkpoint_publisher = ah_agent_activity::CheckpointPublisher::new();
     let mut snapshot_publisher = ah_agent_activity::SnapshotPublisher::new();
-    let mut checkpoint_tick = tokio::time::interval(std::time::Duration::from_secs(1));
-    checkpoint_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // RA-M4: the look at the record is due when the screen settled after output,
+    // when the record changed, and at the checkpoint's heartbeat; it is not a timer.
+    let mut checkpoint_schedule = crate::checkpoint_schedule::CheckpointSchedule::new();
     // M11: the watched agent's own wording for a command it left running in
     // the background, read in its results only (none without a watcher).
     let mut background_launches = recorder_watcher_agent_type
@@ -13438,6 +13439,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // recognized/answered. This 500ms tick guarantees a late-rendered question is
     // still picked up (the pipe's own state machine is idempotent: it only parks +
     // auto-answers ONCE per question, so re-checking is safe).
+    // The tick is armed only while the pipe `needs_settle` (bytes or a resize since
+    // its last settle, or a question parked): an idle session neither wakes for it
+    // nor replays the window (RA-M4).
     let mut question_safety_tick = tokio::time::interval(std::time::Duration::from_millis(500));
     question_safety_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -13603,6 +13607,24 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 .as_ref()
                 .is_some_and(|relay| relay.redraw_deferred() && relay.terminal_busy())
         });
+        let checkpoint_due = {
+            let now = std::time::Instant::now();
+            let now_ms = chrono::Utc::now().timestamp_millis() as u64;
+            checkpoint_schedule.next_look(
+                activity.record(),
+                question_pipe.as_ref().is_some_and(|pipe| pipe.is_parked()),
+                Duration::from_millis(
+                    checkpoint_publisher.heartbeat_due_ms().saturating_sub(now_ms),
+                ),
+                // The look also drives the upgrade, the hand-over and the resume
+                // watch, each on its own clock: while one runs, look every second.
+                upgrade_runner.as_ref().is_some_and(|runner| runner.needs_ticks())
+                    || native_stop.is_some()
+                    || native_pending.is_some()
+                    || resume_watch.is_some(),
+                now,
+            )
+        };
         tokio::select! {
                     // A frame is owed and its interval has passed: the loop
                     // comes back round and draws it.
@@ -14710,7 +14732,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             None => signals.into_iter().for_each(|signal| activity.apply(signal)),
                         }
                     }
-                    _ = checkpoint_tick.tick() => {
+                    _ = async {
+                        match checkpoint_due {
+                            Some(at) => tokio::time::sleep_until(at.into()).await,
+                            None => future::pending::<()>().await,
+                        }
+                    } => {
                         let now_ms = chrono::Utc::now().timestamp_millis() as u64;
                         let emitted = checkpoint_look(
                             &mut activity,
@@ -14772,6 +14799,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, confirmed);
                             }
                         }
+                        checkpoint_schedule.looked(
+                            activity.record(),
+                            question_pipe.as_ref().is_some_and(|pipe| pipe.is_parked()),
+                            std::time::Instant::now(),
+                        );
                     }
                     // The agent has had its time to obey the quit of the hand-over:
                     // the supervisor retires its tree, SIGTERM first.
@@ -14921,7 +14953,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     // above): periodically re-run the pipe's settle so a question the
                     // debounced settle missed (e.g. cursor's dialog arriving as a final
                     // burst after the rolling buffer capped) is still recognized + answered.
-                    _ = question_safety_tick.tick(), if question_pipe.is_some() => {
+                    _ = question_safety_tick.tick(), if question_pipe.as_ref().is_some_and(|pipe| pipe.needs_settle()) => {
                         if let Some(pipe) = question_pipe.as_mut() {
                             let emitted = pipe.on_settled();
                             emit_question_pipe_events(&session, &mut agent_event_idx, &mut daemon_client, state_feed.as_mut(), &mut activity, emitted);
@@ -15032,6 +15064,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 // every branch below records all of it, in order.
                                 let pty_offset_before = session.current_byte_offset();
                                 needs_redraw = true;
+                                checkpoint_schedule.screen_changed(std::time::Instant::now());
                                 if let PtyEvent::Data(ref data) = pty_event {
                                     last_pty_output_at = Some(std::time::Instant::now());
                                     // Feed the agent's terminal output into the native-TUI
