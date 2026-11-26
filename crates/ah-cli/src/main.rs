@@ -1225,7 +1225,7 @@ async fn run() -> Result<()> {
             AgentCommands::StaticSupervise(ref args) => args.clone().run(),
             AgentCommands::StaticHybrid(ref args) => args.clone().run(),
         },
-        Some(Commands::Bundle(args)) => args.run(&config_result.config).await,
+        Some(Commands::Bundle(args)) => args.run(&config_result.config, cli.repo.as_deref()).await,
         Some(Commands::Ask(mut args)) => {
             // Apply the global `--non-interactive` flag so a headless caller
             // never diverts into an interactive login surface.
