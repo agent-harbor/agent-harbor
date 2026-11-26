@@ -429,3 +429,145 @@ async fn the_list_carries_the_cost_only_for_a_session_with_usage() {
         "no usage source, no cost: {plain}"
     );
 }
+
+/// HHP-M4 F8: an active session's card is read from what the hub keeps
+/// current, with no history load: the open, a counted record (the cost), a
+/// question (awaits-input, from the wait row), and the session's end (the
+/// status, from its topic). Each figure reaches the card as a change.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_card_follows_its_session_without_loading_history() {
+    let mut log = TestLog::new("a_card_follows_its_session_without_loading_history");
+    let env = Env::start(Some(SHORT_KEEP_ALIVE)).await;
+    let auth = Env::auth(&env.alice_key);
+    let session = env.create_session("alice").await;
+    env.append_usage(&session, &[record("req_f8_1", 60_000)]).await;
+    // A question loads history elsewhere in the server (not for a card):
+    // count it on a session with no card open, the control.
+    let control = env.create_session("alice").await;
+    let question = || {
+        ah_rest_api_contract::SessionEvent::agent_question(
+            "q-f8",
+            ah_rest_api_contract::SessionAgentQuestionKind::FreeForm,
+            "Which branch?",
+            &[],
+            now_ms(),
+        )
+    };
+    let control_before = ah_rest_server::handlers::sessions::history_loads();
+    env.append_events(&control, &[question()]).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let question_loads = ah_rest_server::handlers::sessions::history_loads() - control_before;
+    log.line(format!("a question alone loads {question_loads}"));
+    let topics = env.state.session_store.active_sessions().expect("topics");
+    assert!(
+        topics.get(&session).is_some(),
+        "the active session has a topic"
+    );
+
+    let loads = ah_rest_server::handlers::sessions::history_loads();
+    let mut card = env
+        .open_sse(&watch_path(&session, "card"), Some(&auth), &[])
+        .await
+        .expect("card stream");
+    let before = snapshot_of(&mut card).await;
+    log.line(format!(
+        "snapshot: {before}; loads {}",
+        ah_rest_server::handlers::sessions::history_loads() - loads
+    ));
+    assert_eq!(before["awaitsInput"], json!(false));
+    assert!(before["cost"]["apiEquivalentMicroUsd"].as_u64().unwrap_or(0) > 0);
+
+    env.append_usage(&session, &[record("req_f8_2", 60_000)]).await;
+    let changes = changes_within(&mut card, Duration::from_secs(5)).await;
+    log.line(format!(
+        "after a record: {changes:?}; loads {}",
+        ah_rest_server::handlers::sessions::history_loads() - loads
+    ));
+    let costed = changes.last().expect("a counted record sends a change");
+    assert_ne!(before["cost"], costed["cost"], "the displayed cost moved");
+
+    env.append_events(&session, &[question()]).await;
+    let changes = changes_within(&mut card, Duration::from_secs(5)).await;
+    log.line(format!(
+        "after a question: {changes:?}; loads {}",
+        ah_rest_server::handlers::sessions::history_loads() - loads
+    ));
+    assert!(
+        changes.iter().any(|change| change["awaitsInput"] == json!(true)),
+        "the question parks the session: {changes:?}"
+    );
+
+    env.append_completed(&session).await;
+    let changes = changes_within(&mut card, Duration::from_secs(5)).await;
+    log.line(format!(
+        "after the end: {changes:?}; loads {}",
+        ah_rest_server::handlers::sessions::history_loads() - loads
+    ));
+    assert!(
+        changes.iter().any(|change| change["status"] == json!("completed")),
+        "the end reaches the card: {changes:?}"
+    );
+    assert_eq!(
+        ah_rest_server::handlers::sessions::history_loads() - loads,
+        question_loads,
+        "the card loaded no history (only the question's own loads)"
+    );
+    // The figures are the usage summary's own (read after: it loads history).
+    let summary = env.summary_ok(&session).await;
+    assert!(
+        same_list_cost(&costed["cost"], &summary),
+        "the card cost is the summary's"
+    );
+}
+
+/// HHP-M4 F8: an ended session's card is read once from its lingering
+/// topic, with no history load: its figures are final. After the topic is
+/// evicted the card keeps the folding stream, with the same cost.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ended_cards_figures_are_read_once() {
+    let env = Env::start(Some(SHORT_KEEP_ALIVE)).await;
+    let auth = Env::auth(&env.alice_key);
+    let session = env.create_session("alice").await;
+    env.append_usage(&session, &[record("req_f8_end", 60_000)]).await;
+    env.append_completed(&session).await;
+    let topics = env.state.session_store.active_sessions().expect("topics");
+    let topic = topics.get(&session).expect("the ended session's topic lingers");
+    for _ in 0..50 {
+        if topic.meta().ended.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        topic.meta().ended.is_some(),
+        "the topic knows the session ended"
+    );
+
+    let loads = ah_rest_server::handlers::sessions::history_loads();
+    let mut card = env
+        .open_sse(&watch_path(&session, "card"), Some(&auth), &[])
+        .await
+        .expect("card stream");
+    let data = snapshot_of(&mut card).await;
+    assert_eq!(data["status"], json!("completed"), "{data}");
+    assert!(
+        data["cost"]["apiEquivalentMicroUsd"].as_u64().unwrap_or(0) > 0,
+        "{data}"
+    );
+    assert_eq!(
+        ah_rest_server::handlers::sessions::history_loads(),
+        loads,
+        "an ended card loads no history"
+    );
+
+    // Evicted: the folding stream, with the same cost.
+    topics.remove(&session);
+    let mut folded = env
+        .open_sse(&watch_path(&session, "card"), Some(&auth), &[])
+        .await
+        .expect("card stream");
+    let again = snapshot_of(&mut folded).await;
+    assert_eq!(again["cost"], data["cost"], "{again}");
+    let summary = env.summary_ok(&session).await;
+    assert!(same_list_cost(&data["cost"], &summary));
+}
