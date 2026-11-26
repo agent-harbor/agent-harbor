@@ -647,7 +647,7 @@ class Gpu2Lock:
 def guard_with_lock(lg, checks: list, pauses: list, lock: Gpu2Lock | None) -> dict:
     """The load guard, releasing the gpu2 lock for as long as it pauses."""
     snap = guard.host_load()
-    reasons = es.guard_reasons(snap, lg.first, es.GUARD_LIMITS)
+    reasons = lg.reasons(snap)
     if reasons:
         print(f"    guard: {'; '.join(reasons)}", flush=True)
         if lock is not None:
@@ -777,7 +777,8 @@ def export(args) -> int:
             "generated": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "versions": runs[0].get("versions") if runs else None,
             "prereg_commit": args.prereg_commit, "deviation_commits": args.deviation_commit or [],
             "frame_secs": FRAME_SECS, "lead_secs": LEAD_SECS,
-            "start_secs": START_SECS, "guard_limits": es.GUARD_LIMITS, "tts_model": TTS_MODEL, "tts_voice": TTS_VOICE,
+            "start_secs": START_SECS, "guard_rule": es.stamp_guard_rule(es.lg_first(sd)),
+            "guard_limits": es.GUARD_RULES[es.stamp_guard_rule(es.lg_first(sd))], "tts_model": TTS_MODEL, "tts_voice": TTS_VOICE,
             "t1_export": str(T1_EXPORT.relative_to(REPO)) if t1_records is not None else None}
     ex = build_export(runs, manifest, cm.sha256_of(Path(args.manifest)), meta, t1_records)
     md, js = write_export(ex, Path(args.export))

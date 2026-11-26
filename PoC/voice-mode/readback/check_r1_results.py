@@ -32,6 +32,9 @@ It checks that:
 - every rule's summary (each stage, each total, per context, the
   diagnostics), the verdicts, the overall verdict and the load summary
   equal a recomputation from the stored timestamps;
+- the load guard's rule version the export names (meta.guard_rule; none:
+  the original "since-first-check") is the one every run's guard checks
+  were made under, with that version's limits;
 - the markdown beside the JSON states the verdict and carries
   guard.EVERYDAY_LABEL.
 
@@ -133,6 +136,23 @@ def check_prereg(ex: dict, repo: Path) -> list[str]:
     return out
 
 
+def check_guard_rule(ex: dict) -> list[str]:
+    """The load guard's rule version the export names is the one every run's checks were made under."""
+    es = bench.es
+    meta = ex.get("meta") or {}
+    rule = meta.get("guard_rule", es.ORIGINAL_GUARD_RULE)
+    if rule not in es.GUARD_RULES:
+        return [f"unknown guard rule {rule!r}"]
+    out = []
+    if meta.get("guard_limits") != es.GUARD_RULES[rule]:
+        out.append(f"guard limits {meta.get('guard_limits')} are not rule {rule}'s")
+    for run in ex.get("runs") or []:
+        used = {c.get("guard_rule", es.ORIGINAL_GUARD_RULE) for c in run.get("guard_checks") or []}
+        if used - {rule}:
+            out.append(f"{run.get('name')}: guard checks under {sorted(used)}, the export names {rule}")
+    return out
+
+
 def check_records(ex: dict, manifest: dict) -> list[str]:
     """Re-run correction, composition and the renders on every counted record's stored transcript."""
     out = []
@@ -171,6 +191,7 @@ def check(path: Path, repo: Path | None = None) -> tuple[int, list[str], dict]:
     if ex.get("primary") != bench.PRIMARY:
         problems.append(f"primary rule {ex.get('primary')!r}, registered {bench.PRIMARY!r}")
     problems += check_prereg(ex, repo)
+    problems += check_guard_rule(ex)
     manifest = bench.load_manifest(repo / bench.PREREG["corpus"]["manifest"])
     for run in ex.get("runs") or []:
         stripped = {k: v for k, v in run.items() if k != "reasons"}

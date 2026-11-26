@@ -165,7 +165,7 @@ def synthetic_run(rule, repeat, te=0.62, stt=0.3, tfb=0.1, started=1000.0):
     return {"name": f"syn-{rule}-r{repeat}", "stamp": "syn", "rule": rule, "stop_ms": bench.RULES[rule],
             "repeat": repeat, "limited": False, "started": started, "wall": 600.0, "load_before": snap(),
             "load_after": snap(7.0), "server_before": {"loadavg": [100.0]}, "server_after": {"loadavg": [110.0]},
-            "guard_checks": [], "guard_pauses": [], "records": recs, "feed_lag_max": 0.001, "process_max": 0.002,
+            "guard_checks": [{"host": snap(), "reasons": []}], "guard_pauses": [], "records": recs, "feed_lag_max": 0.001, "process_max": 0.002,
             "file_sha256": bench.file_hashes(), "versions": {}}
 
 
@@ -197,7 +197,8 @@ def prereg_repo(tmp_path_factory):
 
 
 def write(tmp_path, runs, sha, name="x"):
-    meta = {"stamp": "syn", "host": "m1-mini", "generated": "now", "prereg_commit": sha, "t1_export": None}
+    meta = {"stamp": "syn", "host": "m1-mini", "generated": "now", "prereg_commit": sha, "t1_export": None,
+            "guard_rule": "since-first-check", "guard_limits": bench.es.GUARD_RULES["since-first-check"]}
     ex = bench.build_export(runs, MANIFEST, bench.PREREG["corpus"]["manifest_sha256"], meta)
     md, js = bench.write_export(ex, tmp_path / name)
     return ex, js
@@ -341,7 +342,14 @@ def _mutations():
         for r in ex["runs"][0]["records"]:
             r["true_end_t"] += 0.2
 
-    return [time_, true_end, corrected, threshold, manifest_sha, dropped, verdict, code_hash, summary, run_removed, reasons]
+    def guard_rule(ex):  # the runs were guarded by the original rule
+        ex["meta"]["guard_rule"] = "rolling-10-min"
+        ex["meta"]["guard_limits"] = bench.es.GUARD_RULES["rolling-10-min"]
+
+    def guard_check(ex):
+        ex["runs"][0]["guard_checks"] = [{"host": {}, "reasons": [], "guard_rule": "rolling-10-min"}]
+
+    return [time_, true_end, guard_rule, guard_check, corrected, threshold, manifest_sha, dropped, verdict, code_hash, summary, run_removed, reasons]
 
 
 @pytest.mark.parametrize("mutate", _mutations(), ids=lambda f: f.__name__)
@@ -497,6 +505,7 @@ def test_checker_accepts_only_declared_bench_only_deviations(tmp_path, prereg_re
     ex, js = write(tmp_path, runs, sha, name="dev-undeclared")
     assert check.check(js, root)[0] == check.INVALID
     meta = {"stamp": "syn", "host": "m1-mini", "generated": "now", "prereg_commit": sha, "t1_export": None,
+            "guard_rule": "since-first-check", "guard_limits": bench.es.GUARD_RULES["since-first-check"],
             "deviation_commits": [dev]}
     ex = bench.build_export(runs, MANIFEST, bench.PREREG["corpus"]["manifest_sha256"], meta)
     bench.write_export(ex, tmp_path / "dev-declared")
