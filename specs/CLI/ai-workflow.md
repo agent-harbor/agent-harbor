@@ -1041,7 +1041,11 @@ message <chars> chars, sha256 <hex>`), and one line saying how the rest of the
 prompt went: `… delivered: PASTED prompt text as a "Pasted text" attachment,
 …` (ChatGPT), `… delivered: prompt text SENT AS review.md, …` (Gemini), or
 `… delivered: whole prompt typed; nothing pasted`. Lengths are Unicode code
-points; digests are SHA-256 of the UTF-8 text or of the file's bytes. Because
+points; digests are SHA-256 of the UTF-8 text or of the file's bytes. The
+prompt's length and digest are of the text `ah ask` sends, which is the prompt
+with leading and trailing whitespace trimmed, not of the bytes of a
+`--prompt-file`, `-f` file or stdin it was read from: a prompt file that ends
+in a newline has a different digest from `sha256sum` of that file. Because
 the record is sent before the message, a submit that then fails or times out
 still has these lines. A failed submit with no delivery record logs
 `… delivered: nothing reported before the failure`: either the message was not
