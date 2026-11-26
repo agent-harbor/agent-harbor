@@ -1396,9 +1396,10 @@ off, and a preconnect hint opens no socket
 
 **Default mode.** Inside the pack's domains the operator's explicit site-mode
 rules hold; a declared domain the profile names no rule for gets the stricter
-of the profile's default and the pack's default mode (SITE-AREQ4). Writing
-the pack's default mode into a profile's `siteModes` when a pack is enabled is
-milestone SP4.
+of the profile's default and the pack's default mode (SITE-AREQ4). Enabling
+a pack's Extension also writes that default mode into every profile's
+`siteModes` ([Bundled packs (SP4)](#bundled-packs-sp4)), so it binds every
+agent-driven use of the profile, not only the pack's own runs.
 
 **Audit.** Every gate decision (`run_allowed` with its basis: bundled,
 marketplace publisher, or the approving person; `run_refused` with its code)
@@ -1407,8 +1408,9 @@ and every refused host (`domain_refused`) is appended to
 `AH_HOME` is set) and logged under the `ah_audit` tracing target.
 
 **Not in SP1.** Enablement of bundled packs (disabled until a person enables
-one) is SP4; promotion and publication are SP2; scheduled health checks are
-SP3 ([Health checks (SP3)](#health-checks-sp3)).
+one) is SP4 ([Bundled packs (SP4)](#bundled-packs-sp4)); promotion and
+publication are SP2; scheduled health checks are SP3
+([Health checks (SP3)](#health-checks-sp3)).
 
 ### Promotion and publication (SP2)
 
@@ -1594,7 +1596,8 @@ check and removing one takes it out of the schedule, without the schedule being 
 `schedule status` lists the checks the next run covers (`pack_checks`) and
 whether they are scheduled (`pack_checks_scheduled`, false while no
 schedule is installed: the checks are then listed as not scheduled). A
-bundled pack is checked once a person enabled it (SP4). A pack whose default
+bundled pack is checked once a person enabled it
+([Bundled packs (SP4)](#bundled-packs-sp4)). A pack whose default
 mode is `operator-only` is not run (agents may not use the site) and is listed
 as skipped.
 
@@ -1625,7 +1628,7 @@ under it. Whatever else it returns stays out of the report.
 | `challenge` | a captcha or bot-check interstitial on the check's page or on the page the failed script left; never retried                                                                                                                                                                      |
 | `block`     | HTTP `403`/`429`, an access-denied page or a refused connection, there; retried at most the suite's `retries` times in the run                                                                                                                                                    |
 | `broken`    | the site answered with ordinary pages and the script failed on them (`script_failed`, `selector_not_found`, `navigation_failed`, `timeout`, `outside_pack_domains`, `site_mode_refused`, a reason it returned), or the check's page is gone (`http_404`, `http_410`); not retried |
-| `error`     | not judged: the version is not approved (`unapproved`, the gate's approval request named), the pack does not load (`pack_invalid`), or the run itself failed (no envelope, the host busy)                                                                                         |
+| `error`     | not judged: the version is not approved (`unapproved`, the gate's approval request named), a bundled pack was disabled since it was listed (`disabled`), the pack does not load (`pack_invalid`), or the run itself failed (no envelope, the host busy)                           |
 
 SITE-AREQ5's "blocked" is the suite's `block`. Only `broken` counts against
 the pack. A site that starts blocking is reported and retried no harder: at
@@ -1694,6 +1697,85 @@ immutable versions); the ledger keeps only the latest state.
 (outcome, reason, and what it raised), beside the gate's own `run_refused`
 for an unapproved version; the gate's `run_allowed` is written once per check,
 by the pack's run.
+
+### Bundled packs (SP4)
+
+Fixed by milestone SP4. Packs for sites used worldwide ship as built-in
+Extensions in `ah-lib/extensions/` (SITE-AREQ2), one Extension per site, each
+declaring one `[[site_packs]]` entry with its fixtures and health check. They
+are add-ons like any other: nothing in the product's code names them.
+
+**Disabled until a person enables them.** A bundled site-pack Extension
+declares no `default_enabled`, so a fresh install has it available and none
+enabled. `ah extensions list` shows it with the packs it declares
+(`sitePacks` in `--json`, `site packs:` in the text) and `enabled: false`. A
+person enables one as any Extension, by writing `extensions.<name>.enabled`
+(`ah extensions enable <name>`); the gate and the suite read the same
+effective set `ah extensions list` reports (`configured_effective_names`),
+from the configuration of the process that decides: the workspace's at a
+terminal, the host's own in the daemon's browser host.
+
+**The gate.** Signed is not the same as wanted: `ah browser run-script --pack`
+refuses a bundled pack whose Extension is not enabled with
+`SITE_PACK_DISABLED`, naming the command that enables it, before anything is
+launched (audited as `run_refused`). A configuration that cannot be read
+enables no bundled pack. An installed Extension of the same name shadows the
+built-in, and its packs follow the rules of its own source.
+
+**Health checks.** The real-site suite checks the packs of every enabled
+bundled Extension besides the installed ones
+(`ah_extensions::site_pack::checked_site_packs`), as publisher
+`agent-harbor`; a disabled one is neither checked nor listed in
+`schedule status`. A pack disabled between the listing and its check is
+reported `error` / `disabled`. An `operator-only` pack is skipped, as SP3
+skips every such pack.
+
+**Enabling writes the pack's default mode into the profiles** (SITE-AREQ4).
+`ah extensions enable <name>` of an Extension that declares site packs adds,
+to every Agent Browser Profile, one `siteModes.sites[]` entry per declared
+domain that no entry of the profile covers: the stricter of the profile's
+default mode and the pack's default mode, with
+`source = "site-pack:<extension>/<pack>"` as the stated reason
+([Agent-Browser-Profiles § Site modes](Agent-Browsers/Agent-Browser-Profiles.md#site-modes)).
+An existing entry (the operator's, or another pack's) is never touched, so the
+operator's explicit modes hold and a pack never loosens a profile. A profile
+created afterwards (`ah browser-profiles create`, `ah browser`'s own creation,
+an import) gets the rules of every enabled pack; one that cannot be given them
+is not created. `ah extensions disable <name>` (or a `--clear` that leaves the
+Extension not effective) removes exactly the entries carrying its packs'
+sources. Each profile's change is reported (`sitePackRules` in `--json`); a
+profile that cannot be changed (a malformed `siteModes` block) is named and
+the command exits non-zero after changing the others. A configuration edited
+by hand writes nothing: the commands are the way a pack is enabled.
+
+**The bundled packs** (`ah-lib/extensions/`):
+
+| Extension                | Pack             | Domains                           | Terms posture    | Default mode    |
+| ------------------------ | ---------------- | --------------------------------- | ---------------- | --------------- |
+| `ebay`                   | `ebay`           | `ebay.com` and 13 country domains | `forbids-agents` | `operator-only` |
+| `hetzner-server-auction` | `server-auction` | `www.hetzner.com`                 | `allows-reading` | `read-only`     |
+
+Each cites the clause of the site's terms its posture rests on, and the date
+it was read, in its descriptor and README. eBay's User Agreement (section 3,
+"Using eBay") forbids automated access by agents, so its pack ships
+`operator-only`: agents read eBay's alert mail (the README names how to
+recognize it) and its one script, `read-item`, runs only on a profile whose
+operator lowered eBay's mode. Hetzner's terms are silent on automated reading
+of its public site, so its pack declares no more than reading; its script
+`list-lots` reads the public server auction's lots with one GET and never
+orders (renting goes through the approval and prepared-order flows).
+
+**Fixtures and the test-only redirect.** A bundled pack's fixtures are laid
+out by host and path (`fixtures/<host>/<path>`; a directory serves its
+`index.html`, a path without a file `<path>.html`). Its tests serve them on a
+loopback host and point the check at it with
+`AH_TEST_SITE_PACK_REDIRECT=<extension>/<pack>=<origin>`: the check's page
+keeps its path and moves to that origin, and the run's confinement becomes the
+fixture host instead of the declared domains. The shipped pack is never
+edited. The variable is test-only configuration: it is honored only under the
+test harness (`NEXTEST` or `AH_TEST_HARNESS` set), its origin must be an
+`http(s)` URL on a loopback host, and anywhere else `ah browser real-sites`
+refuses to run at all and the gate refuses the pack (`SITE_PACK_INVALID`).
 
 ## Extensions Marketplace
 

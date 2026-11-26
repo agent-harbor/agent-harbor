@@ -131,6 +131,18 @@ pub const ENV_BRANCH_PROVIDER: &str = "AH_BRANCH_PROVIDER";
 pub const ENV_BRANCH_TASK_ID: &str = "AH_BRANCH_TASK_ID";
 /// `AH_SNAPSHOT_CLEANUP_TOKEN` — an *outer* workspace's token, always cleared.
 pub const ENV_SNAPSHOT_CLEANUP_TOKEN: &str = "AH_SNAPSHOT_CLEANUP_TOKEN";
+/// `AH_BRANCH_BINDING` — how the branch is entered when a directory is not
+/// enough: `interpose` for an AgentHarborFS interpose branch, whose bound
+/// processes carry the shim, the daemon endpoint
+/// (`AGENTHARBORFS_INTERPOSE_SOCKET`) and the daemon branch id
+/// (`AGENTHARBORFS_BRANCH_ID`). Unset for every other branch.
+pub const ENV_BRANCH_BINDING: &str = "AH_BRANCH_BINDING";
+/// The [`ENV_BRANCH_BINDING`] value of an interpose branch.
+pub const BINDING_INTERPOSE: &str = ah_local_db::branch_workspaces::BINDING_INTERPOSE;
+/// The interpose shim's daemon endpoint variable.
+pub const ENV_INTERPOSE_SOCKET: &str = "AGENTHARBORFS_INTERPOSE_SOCKET";
+/// The interpose shim's branch variable: the daemon's branch id it binds to.
+pub const ENV_INTERPOSE_BRANCH_ID: &str = "AGENTHARBORFS_BRANCH_ID";
 
 /// The provider names `AH_SNAPSHOT_PROVIDER` may carry, per
 /// `specs/Composable-Branch-Agent-Workflow.md`: "the provider that created this
@@ -221,6 +233,10 @@ pub fn branch_env(ctx: &BranchContext<'_>) -> Vec<(&'static str, Option<OsString
         // prepared. Leaving it set would make a snapshot taken inside this
         // branch address that other workspace.
         (ENV_SNAPSHOT_CLEANUP_TOKEN, None),
+        // Set again by the interpose launcher for an interpose branch
+        // ([`run_in_branch`]); an outer interpose binding must not describe
+        // this one.
+        (ENV_BRANCH_BINDING, None),
     ]
 }
 
@@ -348,6 +364,28 @@ pub enum BranchView {
         /// The original workspace path — the bind target.
         source_path: PathBuf,
     },
+    /// Run bound to an AgentHarborFS interpose branch, at the source path,
+    /// where only bound processes see the branch (`specs/CLI/snapshot.md`
+    /// § `ah branch exec`, "Branches isolated by process interposition").
+    Interposed(InterposeView),
+}
+
+/// An AgentHarborFS interpose branch as a process enters it: bound through
+/// the interpose shim to a branch the daemon at `endpoint` serves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterposeView {
+    /// The source path, where bound processes see the branch; the value of
+    /// `AH_BRANCH_PATH` (the branch is path-preserving by construction).
+    pub source_path: PathBuf,
+    /// Where the daemon keeps the branch's upper layer, as the provider
+    /// reported it; the value of `AH_BRANCH_EXEC_PATH`. No process uses it
+    /// as a working directory. Equal to `source_path` when the provider
+    /// reported no separate upper (a branch made inside a bound process).
+    pub upper_path: PathBuf,
+    /// The daemon endpoint (`AGENTHARBORFS_INTERPOSE_SOCKET`).
+    pub endpoint: PathBuf,
+    /// The daemon's id of the branch (`AGENTHARBORFS_BRANCH_ID`).
+    pub daemon_branch_id: String,
 }
 
 impl BranchView {
@@ -356,6 +394,7 @@ impl BranchView {
         match self {
             BranchView::AtProviderPath(path) => path,
             BranchView::BoundOverSourcePath { source_path, .. } => source_path,
+            BranchView::Interposed(view) => &view.source_path,
         }
     }
 
@@ -381,6 +420,7 @@ impl BranchView {
         match self {
             BranchView::AtProviderPath(path) => path,
             BranchView::BoundOverSourcePath { exec_path, .. } => exec_path,
+            BranchView::Interposed(view) => &view.upper_path,
         }
     }
 }
@@ -931,7 +971,47 @@ pub fn claim_presence(view: &BranchView) -> ViewPresence {
         BranchView::AtProviderPath(path) => {
             fingerprint_presence(path, std::env::var(ENV_BRANCH_EXEC_INODE).ok().as_deref())
         }
+        BranchView::Interposed(view) => interpose_presence(view),
     }
+}
+
+/// [`claim_presence`] for an interpose branch: this process is inside it
+/// when the interpose shim is loaded into it and binds it to the claimed
+/// daemon branch. The variables alone prove nothing: a plain process with
+/// them set sees the source, not the branch.
+pub fn interpose_presence(view: &InterposeView) -> ViewPresence {
+    let bound_to = std::env::var(ENV_INTERPOSE_BRANCH_ID).ok();
+    if bound_to.as_deref() != Some(view.daemon_branch_id.as_str()) {
+        return ViewPresence::Unverifiable(format!(
+            "{ENV_INTERPOSE_BRANCH_ID} does not name the interpose branch {}",
+            view.daemon_branch_id
+        ));
+    }
+    if !interpose_shim_loaded() {
+        return ViewPresence::Unverifiable(
+            "the AgentHarborFS interpose shim is not loaded into this process, so it is not \
+             bound to the interpose branch its environment names"
+                .to_string(),
+        );
+    }
+    ViewPresence::Inside
+}
+
+/// Whether the AgentHarborFS interpose shim is mapped into this process.
+#[cfg(target_os = "linux")]
+fn interpose_shim_loaded() -> bool {
+    std::fs::read_to_string("/proc/self/maps")
+        .is_ok_and(|maps| maps.contains("libagentharborfs_interpose_shim"))
+}
+
+/// Whether the AgentHarborFS interpose shim is preloaded into this process.
+/// macOS has no `/proc/self/maps`; `dyld` loads what `DYLD_INSERT_LIBRARIES`
+/// names into every image the shim can load into (`ah branch exec` refuses
+/// to start any other).
+#[cfg(not(target_os = "linux"))]
+fn interpose_shim_loaded() -> bool {
+    std::env::var("DYLD_INSERT_LIBRARIES")
+        .is_ok_and(|value| value.contains("agentharborfs_interpose_shim"))
 }
 
 /// [`claim_presence`] for a branch at its provider path, given the exported
@@ -985,6 +1065,15 @@ pub fn inherited_branch_view() -> Option<BranchView> {
         |key: &str| std::env::var_os(key).map(PathBuf::from).filter(|path| path.is_absolute());
     let visible = absolute(ENV_BRANCH_PATH);
     let provider = absolute(ENV_BRANCH_EXEC_PATH);
+    if std::env::var(ENV_BRANCH_BINDING).ok().as_deref() == Some(BINDING_INTERPOSE) {
+        let source_path = visible?;
+        return Some(BranchView::Interposed(InterposeView {
+            upper_path: provider.unwrap_or_else(|| source_path.clone()),
+            source_path,
+            endpoint: absolute(ENV_INTERPOSE_SOCKET)?,
+            daemon_branch_id: std::env::var(ENV_INTERPOSE_BRANCH_ID).ok()?,
+        }));
+    }
     match (visible, provider) {
         (Some(visible), Some(provider)) if visible != provider => {
             Some(BranchView::BoundOverSourcePath {
@@ -1035,7 +1124,10 @@ fn provider_path_within(view: &BranchView, path: &Path) -> Option<PathBuf> {
                 exec_path.join(relative)
             })
         }
-        BranchView::AtProviderPath(_) => None,
+        // An interpose branch is entered by binding, at the source path
+        // itself: a provider resolves it through the daemon (the bound
+        // process's own branch), not through another path.
+        BranchView::AtProviderPath(_) | BranchView::Interposed(_) => None,
     }
 }
 
@@ -1074,6 +1166,9 @@ pub async fn run_in_branch(
     let cwd = view.working_directory(exec_cwd)?;
     match view {
         BranchView::AtProviderPath(_) => exec_at_path(&cwd, argv),
+        BranchView::Interposed(interposed) => {
+            crate::branch_interpose::exec_bound(ctx.branch_id, interposed, &cwd, argv)
+        }
         BranchView::BoundOverSourcePath {
             exec_path,
             source_path,
@@ -1093,7 +1188,7 @@ pub async fn run_in_branch(
 }
 
 /// Replace this process with `argv`, running in `path`.
-fn exec_at_path(path: &Path, argv: &[OsString]) -> Result<std::convert::Infallible> {
+pub(crate) fn exec_at_path(path: &Path, argv: &[OsString]) -> Result<std::convert::Infallible> {
     // chdir first, and fail loudly: with the cwd wrong, a relative `./tool`
     // would resolve outside the branch, and a missing working copy would be
     // misreported as "command not found".

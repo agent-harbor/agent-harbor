@@ -512,12 +512,18 @@ mod tests {
             response.contains("content-type: text/plain; version=0.0.4; charset=utf-8"),
             "{response}"
         );
-        assert!(response.contains("# TYPE ah_hub_history_loads_total counter"), "{response}");
+        assert!(
+            response.contains("# TYPE ah_hub_history_loads_total counter"),
+            "{response}"
+        );
         assert!(
             response.contains("ah_hub_history_loads_total{source=\"test_listener\"} 1"),
             "{response}"
         );
-        assert!(response.contains("ah_hub_build_info{version="), "{response}");
+        assert!(
+            response.contains("ah_hub_build_info{version="),
+            "{response}"
+        );
     }
 
     #[tokio::test]

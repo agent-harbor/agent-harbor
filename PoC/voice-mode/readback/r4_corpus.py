@@ -6,8 +6,15 @@
 milestones/2026-11-21-Voice-Use-Cases.milestones.org, VUC-R4,
 vuc_r4_answer_model_fallback).
 
-    python3 r4_corpus.py --freeze    # write corpus/r4-manifest.json (once, before any measured call)
-    python3 r4_corpus.py --check     # the code against the manifest
+    python3 r4_corpus.py --freeze [--revision rev4]   # write the revision's manifest (once, before its run)
+    python3 r4_corpus.py --check [--revision rev3]    # the code against a revision's manifest
+
+Each prompt revision that has a measured run has its own manifest
+(MANIFESTS): corpus/r4-manifest.json for revision 3 (the first run,
+2026-11-25) and corpus/r4-rev4-manifest.json for revision 4 (approved
+2026-11-26 by Zahary Karadjov, R4-1 (a); corpus/r4-rev4.md). The two differ
+only in the prompt and its hash; the answers, keys, read-backs, warm-up,
+threshold and scoring are the same (test_r4.py checks it).
 
 The held-out set is 40 answers, written fresh for VUC-R4, that VUC-R3's
 pattern parser (answers.py, the spec's confirm words) does not match: the
@@ -16,7 +23,8 @@ other branch"). Each is keyed as a correction (with every accepted corrected
 read-back text), a confirmation or a cancel. None of them is sent to the
 model before the manifest is committed. The development answers (DEV) are a
 separate set, used only to develop the prompt (at most 5 calls per prompt
-revision, at most 3 revisions; r4_bench.py dev enforces both).
+revision, at most 3 revisions, and the 4th the operator approved;
+r4_bench.py dev enforces both).
 
 The answers are text: what a transcript of them reads. VUC-R4 measures the
 interpretation, not the STT (R3 measured that, and R5 measures both on the
@@ -58,8 +66,20 @@ import fallback as F  # noqa: E402
 import r3_corpus  # noqa: E402
 
 SCHEMA = "voice-poc.vuc-r4.corpus.v1"
-MANIFEST = HERE / "corpus" / "r4-manifest.json"
-MANIFEST_REPO_PATH = "PoC/voice-mode/readback/corpus/r4-manifest.json"
+MANIFESTS = {"rev3": "r4-manifest.json", "rev4": "r4-rev4-manifest.json"}  # per prompt revision (fallback.REVISIONS)
+
+
+def manifest_path(revision: str = F.CURRENT) -> Path:
+    return HERE / "corpus" / MANIFESTS[revision]
+
+
+def manifest_repo_path(revision: str = F.CURRENT) -> str:
+    return f"PoC/voice-mode/readback/corpus/{MANIFESTS[revision]}"
+
+
+MANIFEST = manifest_path()  # the current revision's
+MANIFEST_REPO_PATH = manifest_repo_path()
+
 CONFIRM_WORDS = A.DEFAULT_CONFIRM_WORDS  # the spec's, as answers.py's default (Voice-Read-Back.md § Configuration)
 THRESHOLD = {"right_min": 0.80, "asked_max": 0.15, "wrong_commits_max": 0, "latency_p90_max_s": 1.5}
 THRESHOLD_TEXT = ("on the held-out answers: >= 80 % interpreted right, <= 15 % asked about, 0 wrong commits "
@@ -227,28 +247,30 @@ def structure_problems() -> list[str]:
     return problems
 
 
-def build_manifest() -> dict:
+def build_manifest(revision: str = F.CURRENT) -> dict:
+    """The manifest of prompt revision `revision`: the same corpus for every
+    revision, that revision's prompt and hash."""
     held = items()
     rbs = readback_table()
     return {"schema": SCHEMA, "count": len(held), "corpus_sha256": corpus_sha256(held, rbs),
             "items": held, "readbacks": rbs, "dev_items": dev_items(), "confirm_words": list(CONFIRM_WORDS),
             "warm_up": {"readback": WARM_UP[0], "text": WARM_UP[1]},
-            "prompt_sha256": F.prompt_sha256(), "prompt": F.prompt_spec(),
+            "prompt_sha256": F.prompt_sha256(revision), "prompt": F.prompt_spec(revision),
             "threshold": THRESHOLD, "threshold_text": THRESHOLD_TEXT,
             "scoring": __doc__.split("Pre-registered scoring")[1].split("Standard library only.")[0].strip()}
 
 
-def manifest_problems(manifest: dict) -> list[str]:
+def manifest_problems(manifest: dict, revision: str = F.CURRENT) -> list[str]:
     problems = structure_problems()
-    want = build_manifest()
+    want = build_manifest(revision)
     for key in want:
         if manifest.get(key) != want[key]:
             problems.append(f"the manifest's {key} is not the code's")
     return problems
 
 
-def load_manifest(path: Path = MANIFEST) -> dict:
-    return json.loads(path.read_text())
+def load_manifest(path: Path | None = None) -> dict:
+    return json.loads((path or MANIFEST).read_text())
 
 
 def main(argv=None) -> int:
@@ -256,19 +278,21 @@ def main(argv=None) -> int:
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--freeze", action="store_true")
     g.add_argument("--check", action="store_true")
-    ap.add_argument("--manifest", type=Path, default=MANIFEST)
+    ap.add_argument("--revision", choices=sorted(MANIFESTS), default=F.CURRENT)
+    ap.add_argument("--manifest", type=Path, help="default: the revision's manifest")
     args = ap.parse_args(argv)
+    args.manifest = args.manifest or manifest_path(args.revision)
     if args.freeze:
         problems = structure_problems()
         if problems:
             raise SystemExit("not frozen: " + "; ".join(problems))
-        m = build_manifest()
+        m = build_manifest(args.revision)
         args.manifest.write_text(json.dumps(m, indent=1, sort_keys=True) + "\n")
         print(f"froze {m['count']} answers, corpus sha256 {m['corpus_sha256']}, prompt sha256 "
               f"{m['prompt_sha256']}; wrote {args.manifest}")
         return 0
     try:
-        problems = manifest_problems(load_manifest(args.manifest))
+        problems = manifest_problems(load_manifest(args.manifest), args.revision)
     except (OSError, ValueError) as e:
         problems = [f"cannot read the manifest {args.manifest}: {e}"]
     for p in problems:

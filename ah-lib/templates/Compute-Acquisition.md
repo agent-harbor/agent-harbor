@@ -32,8 +32,11 @@ quotes) and where they are. -->
 ## Agentic procedures
 
 <!-- When a review runs; what it produces and where it is filed; what research
-agents may do; the rental policy and why; what agents prepare for people;
-what agents must never do. -->
+agents may do, and which sources they prefer (an API or the sellers' mail
+first, then an installed site pack, then a Marketplace pack, then a tool of
+their own shaped as a site pack: the guide's "reuse before you write"); the
+rental policy and why; what agents prepare for people; what agents must never
+do. -->
 
 ## Human procedures
 

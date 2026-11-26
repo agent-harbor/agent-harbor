@@ -290,6 +290,7 @@ fn new_event(event: &CloudEvent, dedupe_key: Option<String>) -> CmdResult<NewClo
         code: "output".into(),
         message: format!("cannot encode an event: {e}"),
         json: false,
+        answered: false,
     })?;
     Ok(NewCloudEvent {
         kind: event.kind.clone(),
