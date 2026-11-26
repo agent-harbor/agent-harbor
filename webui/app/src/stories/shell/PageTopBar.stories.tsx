@@ -18,7 +18,7 @@ import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { expect, userEvent, waitFor, within } from 'storybook/test';
 
 import { PageTopBar } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
-import { storyInboxItems } from '../../stand-ins/inbox';
+import { storyBudgetPauseItem, storyInboxItems } from '../../stand-ins/inbox';
 import { agentsTaskDetailsFixture, defaultTaskDetailsFixture } from '../../stand-ins/task-details';
 import { page as homePage } from '../pages/home-page';
 import { page as taskPage } from '../pages/task-details-page';
@@ -109,6 +109,27 @@ export const SearchFails: Story = {
     ),
   play: searchFor('auth'),
 };
+
+/** The search while the index has not answered: "Searching…". */
+export const SearchLoading: Story = {
+  render: () =>
+    taskPage(
+      defaultTaskDetailsFixture(),
+      {},
+      {
+        services: services => {
+          // The stand-in API with its search never answering.
+          const api = Object.create(services.api) as typeof services.api;
+          api.semanticSearch = () => new Promise(() => undefined);
+          return { ...services, api };
+        },
+      },
+    ),
+  play: searchFor('auth'),
+};
+
+/** A query no file matches: "No matches". */
+export const SearchNoMatches: Story = { render: taskPageBars, play: searchFor('zqxjvw') };
 
 /** The home page's Manager conversation: the minimal configuration. */
 export const Conversation: Story = {
@@ -214,4 +235,79 @@ export const StatusBarAllShortcutsOpen: Story = {
   name: 'Status bar, all shortcuts open',
   render: taskPageBars,
   play: openPopup(byTestId('shortcut-all-shortcuts'), s => s.findByTestId('shortcut-help')),
+};
+
+/** The bell pressed with nothing waiting: "Nothing waits for you." */
+export const StatusBarInboxOpenEmpty: Story = {
+  name: 'Status bar, inbox open, empty',
+  render: () => taskPage(defaultTaskDetailsFixture(), {}, { inboxItems: [] }),
+  play: openPopup(byTestId('input-required-trigger'), s => s.findByTestId('inbox-list')),
+};
+
+/** The inbox's first read still in flight, the list open. */
+export const StatusBarInboxLoading: Story = {
+  name: 'Status bar, inbox loading',
+  render: () =>
+    taskPage(
+      defaultTaskDetailsFixture(),
+      {},
+      {
+        inboxItems: [],
+        inbox: { loaded: false, readStatus: { state: 'loading', sinceMs: Date.now() - 4_000 } },
+      },
+    ),
+  play: openPopup(byTestId('input-required-trigger'), s => s.findByTestId('inbox-list')),
+};
+
+/** The inbox's read failed: the reason and Retry, in the bar and the open list. */
+export const StatusBarInboxFailed: Story = {
+  name: 'Status bar, inbox failed',
+  render: () =>
+    taskPage(
+      defaultTaskDetailsFixture(),
+      {},
+      { inbox: { readStatus: { state: 'failed', message: 'The hub did not answer.' } } },
+    ),
+  play: openPopup(byTestId('input-required-trigger'), s => s.findByTestId('inbox-list')),
+};
+
+/** A connected hub not read: the list names it above the items. */
+export const StatusBarInboxDegraded: Story = {
+  name: 'Status bar, inbox degraded',
+  render: () =>
+    taskPage(
+      defaultTaskDetailsFixture(),
+      {},
+      { inbox: { degraded: [{ server: 'build-farm.internal', reason: 'unreachable' }] } },
+    ),
+  play: openPopup(byTestId('input-required-trigger'), s => s.findByTestId('inbox-list-degraded')),
+};
+
+/** A budget pause first in the inbox, the list open. */
+export const StatusBarBudgetPauseOpen: Story = {
+  name: 'Status bar, budget pause open',
+  render: () =>
+    taskPage(
+      defaultTaskDetailsFixture(),
+      {},
+      { inboxItems: [storyBudgetPauseItem(), ...storyInboxItems(2)] },
+    ),
+  play: openPopup(byTestId('input-required-trigger'), s => s.findByTestId('inbox-list')),
+};
+
+/** Keyboard focus on Next in inbox: its focus ring fully visible in the bar. */
+export const StatusBarFocus: Story = {
+  name: 'Status bar, focus',
+  render: taskPageBars,
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const next = await within(canvasElement).findByTestId('inbox-next');
+    next.focus();
+    await expect(next).toHaveFocus();
+  },
+};
+
+/** The live agents' Manager chevron pressed: the Message Manager popover (TOP-21). */
+export const ManagerPopupOpen: Story = {
+  render: () => taskPage(agentsTaskDetailsFixture(6)),
+  play: openPopup(byTestId('manager-chevron-button'), s => s.findByTestId('manager-popover')),
 };
