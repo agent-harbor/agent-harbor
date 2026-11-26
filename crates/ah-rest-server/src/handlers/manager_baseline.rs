@@ -5,9 +5,14 @@
 //! adopted by this server's Manager, which then forks it at events
 //! (`specs/Manager-Agent.md` § "The seed script"; `FM-AREQ33`, `FM-AREQ36`).
 //!
-//! The route is the local daemon's: only an owner or admin of the default
-//! organization of a server that runs a Manager for the same workspace adopts
-//! one. The request chooses the directory, the environment (`PATH` included)
+//! The route is the local daemon's, and a human UI credential's only
+//! (`data_auth::is_human_ui_route`): a GUI token or the WebUI cookie is
+//! admitted, an agent's session token (`AH_SESSION_TOKEN`), an SDK token and
+//! the no-credential single-user path are refused, on a single-user daemon
+//! too. `ah manager tui` calls it with a GUI token bound to its control-socket
+//! connection, which the daemon mints only for a peer that attests
+//! unsandboxed. Only an owner or admin of the default organization of a
+//! server that runs a Manager for the same workspace adopts one. The request chooses the directory, the environment (`PATH` included)
 //! and the system prompt file the Manager's forks run with, under the
 //! Manager's account, so no other principal may (FM14 review, 2026-11-26). A
 //! daemon without `AH_MANAGER_WORKSPACE_ROOT`, or for another workspace,

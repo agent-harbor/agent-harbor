@@ -223,11 +223,18 @@ directory with the seed in its feed spec. When S's ledger records
 to the terminal. A failed seed ends the command with the proxy's reason. The
 state of each launch (feed state, the system prompt file, the captures with
 S's ledger) is under `<ah state>/manager-seed/<conversation>/`.
-Before attaching the terminal, the command registers S with the server
-(`--server`/`--url`, default the local daemon; `POST /api/v1/manager/baseline`), whose
+Before attaching the terminal, the command registers S with the running local
+daemon (`POST /api/v1/manager/baseline`), whose
 Manager then forks S at events, in S's launch configuration, with
-`AH_MANAGER_FORK_ROLE=event`. Only an owner or admin may register one, since
-the launch configuration chooses what the Manager's forks run. The server
+`AH_MANAGER_FORK_ROLE=event`. The launch configuration chooses what the
+Manager's forks run, so the route admits only a human UI credential
+([Sensitive-Data-Sources.md](../Sensitive-Data-Sources.md) § Daemon authentication):
+the command calls it with a GUI token bound to its control-socket connection,
+which the daemon mints only for a peer that attests unsandboxed, and an
+agent's session token is refused. The caller must also be an owner or admin.
+On Windows the control pipe cannot attest its peer yet
+(`issues/2026-10-13-windows-cannot-attest-a-recorder-control-peer.org`), so
+there the pipe's owner-only access is the boundary. The server
 refuses when it runs no Manager (`AH_MANAGER_WORKSPACE_ROOT` unset), runs one
 for another workspace, or is handed a configuration that pins an executor; the
 command then says that events will not fork this Manager, and the operator's
