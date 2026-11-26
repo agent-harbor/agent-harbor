@@ -140,8 +140,8 @@ pub fn host_env_value() -> Option<String> {
     Some(Value::Array(list).to_string())
 }
 
-/// Register the core providers this server's configuration asks for: today
-/// `core:github` when a GitHub token is configured ([`GithubTokenSource`]).
+/// Register the core providers this server's environment asks for: today
+/// `core:github` when a GitHub token is set for it ([`GithubTokenSource`]).
 /// Only behind `experimental.plugins`; a configuration error is logged and
 /// leaves the provider out (plugins then find no GitHub provider), it does not
 /// stop the server.
@@ -149,9 +149,7 @@ pub fn register_configured_core_providers() {
     if !crate::plugin_frames::plugin_frames_enabled() {
         return;
     }
-    let paths = config_core::paths::discover_paths(None);
-    let loaded = config_core::load_all(&paths, None).ok();
-    let source = GithubTokenSource::from_env_and_config(loaded.as_ref().map(|l| &l.json));
+    let source = GithubTokenSource::from_env();
     match source.resolve() {
         Ok(Some((token, url))) => match ReqwestTransport::new(url.clone(), token) {
             Ok(transport) => {

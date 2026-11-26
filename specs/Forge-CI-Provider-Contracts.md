@@ -355,18 +355,19 @@ ever receives that token. Its capabilities are the 1.1 reads only: `refs`,
 `compare`, `prChecks` true; `history`, `reviews`, `reviewRequests`, `events`,
 `mergedBy` and `lineStats` false.
 
-- **Token.** `AH_PLUGIN_FORGE_GITHUB_TOKEN` (the token), or a token file:
-  `AH_PLUGIN_FORGE_GITHUB_TOKEN_FILE`, else the configuration key
-  `experimental.plugins.forgeProviders.github.tokenFile`. A token file is read
-  only when it is a private regular file, as the server's API key file is.
+- **Token.** The server's environment only: `AH_PLUGIN_FORGE_GITHUB_TOKEN`
+  (the token), or a token file, `AH_PLUGIN_FORGE_GITHUB_TOKEN_FILE`. There is
+  no configuration key: `experimental.plugins` is a boolean in a section that
+  denies unknown fields ([Configuration](Configuration.md)). A token file is
+  read only when it is a private regular file, as the server's API key file
+  is.
   Setting both the token and a file is an error. Both variable names match the
   server-secret rule (an `AH_*` name containing `TOKEN`), so they are scrubbed
   from everything the server starts, the plugin host included; the host is
   also started without `GH_TOKEN` and `GITHUB_TOKEN`. With no token configured
   the server offers no `core:github`. The endpoint is
-  `https://api.github.com/graphql`, or
-  `experimental.plugins.forgeProviders.github.graphqlUrl` /
-  `AH_PLUGIN_FORGE_GITHUB_GRAPHQL_URL` (GitHub Enterprise Server): an
+  `https://api.github.com/graphql`, or `AH_PLUGIN_FORGE_GITHUB_GRAPHQL_URL`
+  (GitHub Enterprise Server): an
   `https://` URL (plain `http://` only on the loopback address, for a local
   test double) without credentials of its own. It is registered only behind
   `experimental.plugins`.

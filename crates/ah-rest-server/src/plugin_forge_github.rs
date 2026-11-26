@@ -201,16 +201,20 @@ impl GraphqlTransport for ReqwestTransport {
     }
 }
 
-/// Where the server's GitHub token comes from, resolved once at startup:
+/// Where the server's GitHub token comes from, resolved once at startup, from
+/// the server's environment only:
 ///
-/// - env [`TOKEN_ENV`]: the token itself; or
-/// - env [`TOKEN_FILE_ENV`], else config
-///   `experimental.plugins.forgeProviders.github.tokenFile`: a file holding it,
-///   read only when it is a private regular file (the rule
-///   [`crate::config::ApiKeySources`] applies to the API key file);
-/// - env [`GRAPHQL_URL_ENV`], else config
-///   `experimental.plugins.forgeProviders.github.graphqlUrl`: the endpoint
-///   (default [`DEFAULT_GRAPHQL_URL`]).
+/// - [`TOKEN_ENV`]: the token itself; or
+/// - [`TOKEN_FILE_ENV`]: a file holding it, read only when it is a private
+///   regular file (the rule [`crate::config::ApiKeySources`] applies to the
+///   API key file);
+/// - [`GRAPHQL_URL_ENV`]: the endpoint (default [`DEFAULT_GRAPHQL_URL`]).
+///
+/// There is no configuration key for any of them: `experimental.plugins` is a
+/// boolean in a section that denies unknown fields
+/// (`ah_config_types::experimental::ExperimentalConfig`), so keys under it
+/// would make the configuration fail to load, and a new key needs the
+/// operator's approval.
 ///
 /// Setting both the token and a token file is an error. Every name holding a
 /// token matches the server-secret rule (`AH_*` with `TOKEN`), so it is
@@ -223,28 +227,14 @@ pub struct GithubTokenSource {
 }
 
 impl GithubTokenSource {
-    /// Read the environment and the loaded configuration (`config` is the
-    /// merged JSON of the configuration layers).
-    pub fn from_env_and_config(config: Option<&Value>) -> Self {
+    /// Read the server's environment ([`TOKEN_ENV`], [`TOKEN_FILE_ENV`],
+    /// [`GRAPHQL_URL_ENV`]); an empty value counts as unset.
+    pub fn from_env() -> Self {
         let nonempty = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
-        let github = config
-            .and_then(|c| c.get("experimental"))
-            .and_then(|e| e.get("plugins"))
-            .and_then(|p| p.get("forgeProviders"))
-            .and_then(|f| f.get("github"));
-        let config_str = |key: &str| {
-            github
-                .and_then(|g| g.get(key))
-                .and_then(Value::as_str)
-                .filter(|v| !v.trim().is_empty())
-                .map(str::to_string)
-        };
         Self {
             token: nonempty(TOKEN_ENV),
-            token_file: nonempty(TOKEN_FILE_ENV)
-                .or_else(|| config_str("tokenFile"))
-                .map(std::path::PathBuf::from),
-            graphql_url: nonempty(GRAPHQL_URL_ENV).or_else(|| config_str("graphqlUrl")),
+            token_file: nonempty(TOKEN_FILE_ENV).map(std::path::PathBuf::from),
+            graphql_url: nonempty(GRAPHQL_URL_ENV),
         }
     }
 
@@ -253,10 +243,7 @@ impl GithubTokenSource {
     pub fn resolve(&self) -> Result<Option<(zeroize::Zeroizing<String>, String)>, String> {
         let token = match (&self.token, &self.token_file) {
             (Some(_), Some(_)) => {
-                return Err(format!(
-                    "set only one of {TOKEN_ENV} and a GitHub token file ({TOKEN_FILE_ENV} or \
-                     experimental.plugins.forgeProviders.github.tokenFile)"
-                ));
+                return Err(format!("set only one of {TOKEN_ENV} and {TOKEN_FILE_ENV}"));
             }
             (Some(token), None) => zeroize::Zeroizing::new(token.trim().to_string()),
             (None, Some(path)) => {
@@ -1282,6 +1269,48 @@ mod tests {
         assert_eq!(
             (token.as_str(), url.as_str()),
             ("ghp_x", DEFAULT_GRAPHQL_URL)
+        );
+    }
+
+    /// The token source reads the three environment variables and nothing
+    /// else: no configuration key can carry them (`experimental.plugins` is a
+    /// boolean in a section that denies unknown fields), so there is no
+    /// configuration input at all. nextest runs each test in its own process,
+    /// so the variables set here are this test's own.
+    #[test]
+    fn the_token_source_reads_only_its_environment_variables() {
+        for name in [TOKEN_ENV, TOKEN_FILE_ENV, GRAPHQL_URL_ENV] {
+            std::env::remove_var(name);
+        }
+        let none = GithubTokenSource::from_env();
+        assert!(
+            none.token.is_none() && none.token_file.is_none() && none.graphql_url.is_none(),
+            "{none:?}"
+        );
+        assert!(none.resolve().unwrap().is_none(), "no token: no provider");
+        std::env::set_var(TOKEN_FILE_ENV, "/run/secrets/gh");
+        std::env::set_var(GRAPHQL_URL_ENV, "https://ghe.example/api/graphql");
+        std::env::set_var(TOKEN_ENV, "  ");
+        let set = GithubTokenSource::from_env();
+        assert_eq!(set.token, None, "an empty value counts as unset");
+        assert_eq!(
+            set.token_file.as_deref(),
+            Some(std::path::Path::new("/run/secrets/gh"))
+        );
+        assert_eq!(
+            set.graphql_url.as_deref(),
+            Some("https://ghe.example/api/graphql")
+        );
+        let both = GithubTokenSource {
+            token: Some("t".into()),
+            ..set
+        };
+        let err = both.resolve().unwrap_err();
+        assert!(
+            err.contains(TOKEN_ENV)
+                && err.contains(TOKEN_FILE_ENV)
+                && !err.contains("experimental"),
+            "{err}"
         );
     }
 

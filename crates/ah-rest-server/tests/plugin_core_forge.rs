@@ -814,7 +814,7 @@ fn register_server_provider(capture: Arc<Capture>) -> (Arc<CaptureTransport>, Gi
     std::env::set_var(TOKEN_ENV, TOKEN_SENTINEL);
     std::env::set_var("GITHUB_TOKEN", SHELL_TOKEN_SENTINEL);
     std::env::set_var("GH_TOKEN", SHELL_TOKEN_SENTINEL);
-    let (token, _url) = GithubTokenSource::from_env_and_config(None)
+    let (token, _url) = GithubTokenSource::from_env()
         .resolve()
         .expect("a token source")
         .expect("a configured token");

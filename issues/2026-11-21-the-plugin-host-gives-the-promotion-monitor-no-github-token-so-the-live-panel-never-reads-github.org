@@ -156,3 +156,11 @@
   through the core). The field-check rerun on a server with
   =experimental.plugins= on is PMON-M4's next step.
 
+
+  Note (2026-11-26): the server's GitHub token for =core:github= comes from
+  the server's environment only (=AH_PLUGIN_FORGE_GITHUB_TOKEN= or
+  =AH_PLUGIN_FORGE_GITHUB_TOKEN_FILE=, and =AH_PLUGIN_FORGE_GITHUB_GRAPHQL_URL=
+  for the endpoint). The configuration key
+  =experimental.plugins.forgeProviders.github.tokenFile= named above was never
+  usable (=experimental.plugins= is a boolean in a section that denies unknown
+  fields) and is no longer read.
