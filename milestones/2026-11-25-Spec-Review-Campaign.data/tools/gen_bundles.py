@@ -46,6 +46,21 @@ in both shapes). Two files that would share a flat name (four ``README.md`` in
 one cluster get four distinct names; ``a/b.md`` against ``a__b.md`` do collide)
 make the generator fail instead of overwriting one. The packed shape is
 unchanged: it keeps ``## `path` `` headings and no flat names.
+
+Snapshot mode (``pack --snapshot-rev refs.json``). The working-tree mode packs
+whatever a checkout holds on disk, which on the operator's machines is often a
+feature branch, a detached HEAD or a dirty tree. Snapshot mode packs a REF
+instead: ``refs.json`` maps each checkout (as written in the table, e.g.
+``"~/m/dev/runquota"``, or its basename) to a git ref such as ``origin/dev``.
+Each listed file is read with ``git ls-tree`` / ``git cat-file`` (read-only: no
+checkout, no index or working-tree change, no fetch), written into a temporary
+tree that keeps the relative paths, and packed by ``ah bundle`` run from that
+tree. A path absent at the ref (or not a regular file there) is reported as
+``missing-at-ref`` and left out; it is never dropped silently. Every packed
+file then starts with a provenance comment block (``provenance_header``:
+cluster, repository, ref, commit, commit date, blob SHA prefixes, generator
+version), which ``ah bundle`` itself does not record; MANIFEST.md of the files
+and zip shapes carries the same block.
 """
 
 from __future__ import annotations
@@ -58,6 +73,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -70,6 +86,8 @@ HOME = Path(os.environ.get("CAMPAIGN_HOME", str(Path.home())))
 # warns above it. The figure is a placeholder pending the M3 experiment.
 DEFAULT_MAX_TOKENS = 200_000
 BYTES_PER_TOKEN = 4  # same estimator as the master table (bytes / 4)
+GENERATOR_VERSION = "gen_bundles.py 1.1 (snapshot mode)"
+SHAPES = ("packed", "files", "zip")
 
 
 class BundleError(Exception):
@@ -420,7 +438,8 @@ def flat_names(bundles: list[Bundle]) -> dict[tuple[str, str], str]:
     return mapping
 
 
-def manifest_text(cluster: dict, bundles: list[Bundle], states: dict[str, dict]) -> str:
+def manifest_text(cluster: dict, bundles: list[Bundle], states: dict[str, dict],
+                  preamble: str = "") -> str:
     """MANIFEST.md: cluster, persona, scope, files (flat name, original path,
     repository, commit, size), seams, checkout commit and dirty flag. Same text
     in the files directory and the zip.
@@ -430,7 +449,8 @@ def manifest_text(cluster: dict, bundles: list[Bundle], states: dict[str, dict])
     (internal baseline and campaign remarks that would prime the reviewer).
     """
     flat = flat_names(bundles)
-    L = ["<!-- cspell:disable -->", "", f"# Manifest: {cluster['name']}", "",
+    L = ["<!-- cspell:disable -->"] + ([preamble.rstrip("\n")] if preamble else [])
+    L += ["", f"# Manifest: {cluster['name']}", "",
          f"- Persona: {cluster.get('persona') or 'n/a'}",
          f"- Review scope: {cluster.get('rationale') or 'n/a'}"]
     L += [f"- Tier: {cluster.get('tier')}   Wave: {cluster.get('wave')}", "",
@@ -459,6 +479,13 @@ def manifest_text(cluster: dict, bundles: list[Bundle], states: dict[str, dict])
                 L.append(f"| {role} | `{flat[(b.name, p)]}` | `{p}` | {repo} | `{commit}` | "
                          f"{n} | {est_tokens(n)} |")
     L += [f"| total | {sum(len(b.paths) for b in bundles)} files | | | | {tb} | {est_tokens(tb)} |", ""]
+    gone = [(b, p) for b in bundles for p in states[b.name].get("missing_at_ref", [])]
+    if gone:
+        L += ["## Listed but missing at the ref", "",
+              "These paths are in the cluster listing but do not exist as regular files "
+              "at the snapshot ref, so they are not part of this bundle.", ""]
+        L += [f"- `{os.path.basename(b.checkout.rstrip('/'))}`: `{p}`" for b, p in gone]
+        L.append("")
     led = [(b, p) for b in bundles for p in b.ledgers_excluded]
     if led:
         L += ["## Excluded ledger files (decision D2)", ""]
@@ -476,12 +503,12 @@ def manifest_text(cluster: dict, bundles: list[Bundle], states: dict[str, dict])
 
 
 def make_files_dir(cluster: dict, bundles: list[Bundle], states: dict[str, dict],
-                   dest: Path) -> list[str]:
+                   dest: Path, preamble: str = "") -> list[str]:
     """Copy primer and include files into ``dest`` (recreated) under their FLAT
     names (``flat_names``; fails before touching ``dest`` on a collision), and
     write MANIFEST.md. Returns the file list (MANIFEST.md first, then sorted)."""
     flat = flat_names(bundles)
-    manifest = manifest_text(cluster, bundles, states)
+    manifest = manifest_text(cluster, bundles, states, preamble)
     if dest.exists():
         shutil.rmtree(dest)
     dest.mkdir(parents=True)
@@ -570,6 +597,196 @@ def pack_cluster(cluster: dict, out_dir: Path, home: Path = HOME,
 
 
 # --------------------------------------------------------------------------
+# Snapshot mode: pack a git ref, not a working tree
+# --------------------------------------------------------------------------
+MISSING_AT_REF = "missing-at-ref"
+
+
+@dataclasses.dataclass
+class Snapshot:
+    """What one bundle's snapshot read: the ref, its commit and date, and per
+    path either a blob SHA (``files``) or the reason it is absent (``missing``)."""
+
+    bundle: str
+    checkout: str
+    ref: str
+    commit: str
+    date: str
+    files: dict[str, str] = dataclasses.field(default_factory=dict)  # path -> blob sha
+    missing: dict[str, str] = dataclasses.field(default_factory=dict)  # path -> reason
+
+
+def load_refs(path: Path) -> dict[str, str]:
+    """``refs.json``: ``{checkout-or-basename: git ref}``; all values strings."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) and v for k, v in data.items()):
+        raise BundleError(f"{path}: expected a JSON object mapping checkout to git ref")
+    return data
+
+
+def ref_for(b: Bundle, refs: dict[str, str]) -> str:
+    """The ref for ``b``'s checkout, matched by the table spelling, then by
+    basename. A checkout with no entry is an error: the mode must never fall
+    back to a working tree."""
+    for key in (b.checkout, b.checkout.rstrip("/"), os.path.basename(b.checkout.rstrip("/"))):
+        if key in refs:
+            return refs[key]
+    raise BundleError(f"{b.name}: no ref given for checkout {b.checkout}")
+
+
+def _tree_index(root: Path, commit: str) -> dict[str, tuple[str, str, str]]:
+    """``path -> (mode, type, sha)`` of every entry of ``commit``'s tree, read
+    with one ``git ls-tree -r -z`` (literal names: no pathspec or glob rules)."""
+    r = subprocess.run(["git", "-C", str(root), "ls-tree", "-r", "-z", "--full-tree", commit],
+                       capture_output=True)
+    if r.returncode != 0:
+        raise BundleError(f"git ls-tree {commit} failed in {root}: "
+                          f"{r.stderr.decode('utf-8', 'replace').strip()}")
+    index = {}
+    for rec in r.stdout.split(b"\0"):
+        if not rec:
+            continue
+        meta, _, name = rec.partition(b"\t")
+        mode, typ, sha = meta.decode("ascii").split(" ")
+        index[name.decode("utf-8", "surrogateescape")] = (mode, typ, sha)
+    return index
+
+
+def read_snapshot(b: Bundle, ref: str, dest: Path) -> Snapshot:
+    """Materialise ``b``'s listed files from ``ref`` into ``dest`` (read-only
+    on the checkout). Regular files (modes 100644 / 100755) are written; a
+    symlink, submodule or absent path is recorded as ``missing-at-ref``."""
+    root = b.checkout_path
+    r = subprocess.run(["git", "-C", str(root), "log", "-1", "--format=%H%n%cI", ref, "--"],
+                       capture_output=True, text=True)
+    if r.returncode != 0 or r.stdout.count("\n") < 2:
+        raise BundleError(f"{b.name}: cannot resolve ref {ref!r} in {root}: {r.stderr.strip()}")
+    commit, date = r.stdout.split("\n")[:2]
+    snap = Snapshot(b.name, b.checkout, ref, commit, date)
+    index = _tree_index(root, commit)
+    for p in b.paths:
+        ent = index.get(p)
+        if ent is None:
+            snap.missing[p] = f"{MISSING_AT_REF}: no such path"
+            continue
+        mode, typ, sha = ent
+        if typ != "blob" or mode not in ("100644", "100755"):
+            snap.missing[p] = f"{MISSING_AT_REF}: not a regular file (mode {mode}, {typ})"
+            continue
+        data = subprocess.run(["git", "-C", str(root), "cat-file", "blob", sha],
+                              capture_output=True)
+        if data.returncode != 0:
+            raise BundleError(f"{b.name}: git cat-file {sha} failed for {p}")
+        full = dest / p
+        full.parent.mkdir(parents=True, exist_ok=True)
+        full.write_bytes(data.stdout)
+        snap.files[p] = sha
+    return snap
+
+
+def _c(s: str) -> str:
+    """Make ``s`` safe inside an HTML comment (one line, no ``-->``)."""
+    return s.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r").replace("-->", "-- >")
+
+
+def provenance_header(cluster_name: str, snaps: list[Snapshot]) -> str:
+    """The comment block prepended to snapshot output: cluster, repository,
+    ref, commit, commit date, per-file blob SHA prefixes (12 characters), the
+    generator version, and the statement that this is a snapshot of a ref.
+    ``ah bundle`` records none of this. Repositories are named by the table's
+    ``~`` spelling (no user name or home path)."""
+    L = ["<!-- SNAPSHOT PROVENANCE (added by the bundle generator; `ah bundle` records none)",
+         f"cluster: {_c(cluster_name)}",
+         f"generator: {GENERATOR_VERSION}",
+         "This is a snapshot of a ref, not a working tree: file contents are the git blobs "
+         "at the commit below, read without checking anything out."]
+    for s in snaps:
+        L += ["", f"repository: {_c(s.checkout)}", f"ref: {_c(s.ref)}", f"commit: {s.commit}",
+              f"commit date: {s.date}", "files (git blob sha, first 12 characters):"]
+        L += [f"  {sha[:12]}  {_c(p)}" for p, sha in s.files.items()]
+        L += [f"  {MISSING_AT_REF}  {_c(p)}" for p in s.missing]
+    L.append("-->")
+    return "\n".join(L) + "\n"
+
+
+def pack_cluster_snapshot(cluster: dict, out_dir: Path, refs: dict[str, str],
+                          home: Path = HOME, max_tokens: int = DEFAULT_MAX_TOKENS,
+                          ah: str = "ah", shapes: tuple[str, ...] = SHAPES,
+                          tmp_parent: Path | None = None) -> dict:
+    """Snapshot counterpart of ``pack_cluster``: reads each checkout's listed
+    files at its ref into a temporary tree, packs from there (``ah bundle``
+    resolves patterns against the current directory), prepends the provenance
+    header to each packed file and puts it in MANIFEST.md of the files and zip
+    shapes. The tree is removed on return. The report records, per bundle, the
+    ref, commit and the ``missing-at-ref`` paths."""
+    bad = [s for s in shapes if s not in SHAPES]
+    if bad:
+        raise BundleError(f"unknown shape(s): {bad}")
+    planned = plan_cluster(cluster, home, max_tokens)
+    base = out_dir / cluster["name"]
+    base.mkdir(parents=True, exist_ok=True)
+    report: dict = {"cluster": cluster["name"], "persona": cluster.get("persona"),
+                    "mode": "snapshot", "generator": GENERATOR_VERSION, "snapshots": {},
+                    "warnings": {b.name: b.warnings for b in planned if b.warnings},
+                    "packed": {}, "files": {}, "zip": {}}
+    with tempfile.TemporaryDirectory(prefix="genb-snap-", dir=tmp_parent) as tmp:
+        bundles, snaps = [], {}
+        for i, b in enumerate(planned):
+            tree = Path(tmp) / str(i)
+            tree.mkdir()
+            snap = read_snapshot(b, ref_for(b, refs), tree)
+            snaps[b.name] = snap
+            bundles.append(dataclasses.replace(
+                b, checkout_path=tree, primer=[p for p in b.primer if p in snap.files],
+                include=[p for p in b.include if p in snap.files]))
+            report["snapshots"][b.name] = {
+                "checkout": b.checkout, "ref": snap.ref, "commit": snap.commit,
+                "commit_date": snap.date, "files": len(snap.files),
+                "missing_at_ref": snap.missing, "blobs": {p: s[:12] for p, s in snap.files.items()}}
+        config = base / "bundles.toml"
+        config.write_text(render_toml(bundles), encoding="utf-8")
+        report["config"] = str(config)
+        if "packed" in shapes:
+            for b in bundles:
+                out = base / "packed" / f"{b.name}.md"
+                if not b.paths:
+                    report["packed"][b.name] = {"verify": {"ok": False, "error": "no listed file exists at the ref"}}
+                    continue
+                res = run_pack(b, config, out, ah)
+                if out.is_file() and res["returncode"] == 0:
+                    head = provenance_header(cluster["name"], [snaps[b.name]])
+                    out.write_text(head + out.read_text(encoding="utf-8"), encoding="utf-8")
+                    res["header_bytes"] = len(head.encode("utf-8"))
+                    res["bytes"] = out.stat().st_size
+                    res["est_tokens"] = est_tokens(res["bytes"])
+                    res["verify"] = verify_packed(out.read_text(encoding="utf-8"), b)
+                report["packed"][b.name] = res
+        if "files" in shapes or "zip" in shapes:
+            states = {b.name: {"head": snaps[b.name].commit, "branch": f"{snaps[b.name].ref} (snapshot)",
+                               "dirty": False, "dirty_entries": 0, "dirty_packed_files": [],
+                               "missing_at_ref": list(snaps[b.name].missing)} for b in bundles}
+            fdir = base / "files"
+            names = make_files_dir(cluster, bundles, states, fdir,
+                                   provenance_header(cluster["name"], list(snaps.values())))
+            nbytes = sum((fdir / n).stat().st_size for n in names)
+            flat = flat_names(bundles)
+            report["files"] = {"dir": str(fdir), "file_count": len(names), "bytes": nbytes,
+                               "est_tokens": est_tokens(nbytes),
+                               "name_map": {flat[(b.name, p)]: f"{os.path.basename(b.checkout.rstrip('/'))}:{p}"
+                                            for b in bundles for p in b.paths}}
+            if "zip" in shapes:
+                zpath = base / f"{cluster['name']}.zip"
+                znames = make_zip(fdir, zpath)
+                report["zip"] = {"path": str(zpath), "file_count": len(znames),
+                                 "bytes": zpath.stat().st_size, "unpacked_bytes": nbytes,
+                                 "verify": verify_zip(zpath, names)}
+    (base / "report.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n",
+                                      encoding="utf-8")
+    return report
+
+
+# --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
 def main(argv: list[str] | None = None) -> int:
@@ -587,16 +804,30 @@ def main(argv: list[str] | None = None) -> int:
         if name == "pack":
             p.add_argument("--out-dir", type=Path, required=True)
             p.add_argument("--ah", default="ah")
+            p.add_argument("--snapshot-rev", type=Path, metavar="REFS.json",
+                           help="pack git refs instead of working trees: JSON object "
+                                "checkout -> ref (e.g. origin/dev); see the module docstring")
+            p.add_argument("--shapes", default=",".join(SHAPES),
+                           help="snapshot mode only: comma list of packed,files,zip")
+            p.add_argument("--tmp-dir", type=Path, help="snapshot mode: where temp trees go")
     args = ap.parse_args(argv)
     table = json.loads(args.table.read_text(encoding="utf-8"))
     try:
         if args.cmd == "pack":
             rc = 0
+            refs = load_refs(args.snapshot_rev) if args.snapshot_rev else None
             for c in select_clusters(table, args.cluster, args.tier):
-                rep = pack_cluster(c, args.out_dir, args.home, args.max_tokens, args.ah)
+                if refs is None:
+                    rep = pack_cluster(c, args.out_dir, args.home, args.max_tokens, args.ah)
+                else:
+                    rep = pack_cluster_snapshot(
+                        c, args.out_dir, refs, args.home, args.max_tokens, args.ah,
+                        tuple(s for s in args.shapes.split(",") if s), args.tmp_dir)
                 ok = (all(v["verify"]["ok"] for v in rep["packed"].values())
-                      and rep["zip"]["verify"]["ok"])
-                print(f"{c['name']}: {'ok' if ok else 'MISMATCH'}")
+                      and (not rep["zip"] or rep["zip"]["verify"]["ok"]))
+                gone = sum(len(v["missing_at_ref"]) for v in rep.get("snapshots", {}).values())
+                print(f"{c['name']}: {'ok' if ok else 'MISMATCH'}"
+                      + (f" ({gone} missing-at-ref)" if gone else ""))
                 rc |= 0 if ok else 1
             return rc
         bundles = plan(table, args.cluster, args.tier, args.home, args.max_tokens)

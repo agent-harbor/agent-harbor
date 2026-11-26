@@ -401,3 +401,12 @@ Entry format:
 - Category: spec-gap (three specs disagree), tool-gap (`ah lint` refinement-ledger mode needs `:generated_by:`)
 - Project-agnostic? yes: any project following the refinement process meets the same three mismatches
 - Follow-up: D15; M6 candidate for the ledger format
+
+## 2026-11-26 The pilot bundles were packed from a tree 8,835 commits behind mainline, in a layout mainline no longer has
+
+- Where: `~/m/dev/reprobuild-specs` (branch `docs/reprobuild-m4-deploy-status`, 8,835 commits behind `origin/latest`); master table M1 listed every path "verified" against that checkout; the mainline re-pack (`experiment/mainline-repack.md`) compared the two
+- What happened: at `origin/latest` the documents sit under `spec/` (189 entries) and only 4 `.md` files remain at the root; the working checkout has them at the root. 437 listed paths in 28 clusters are `missing-at-ref` (401 of them exist under `spec/` at the same ref), 29 of the 75 first-wave bundles changed by more than 10 percent, one (`runquota-shared-memory-transport`) packs empty from mainline. Separately `codetracer-cairo-recorder` local `dev` is 197 commits ahead and 289 behind `origin/dev`: 197 local commits not on origin. The three pilot bundles and the 75 working-tree bundles are therefore NOT what a reviewer should receive
+- Expected: a review is of the current mainline; the master table says which revision its paths were resolved at and refuses a layout change
+- Category: tool-gap (M1 verified paths against whatever was checked out), environment (feature-branch checkouts), spec-gap (the campaign had no rule that bundles come from mainline snapshots; decision D3 was left open)
+- Project-agnostic? yes: a review pipeline must pack from a named revision, never from a working tree
+- Follow-up: master table v2 resolved against mainline refs (remap job); bundles packed with `--snapshot-rev`; the 197 unpushed commits on `codetracer-cairo-recorder` are reported to the operator

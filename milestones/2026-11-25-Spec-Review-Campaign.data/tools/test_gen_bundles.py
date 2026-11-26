@@ -12,6 +12,12 @@ under test is what `ah bundle` does with escaped patterns and empty matches,
 so a fake would test nothing). They skip themselves when `ah` is absent. The
 last class checks the committed master-table.json against the checkouts on
 this machine and skips itself where they are absent.
+
+The snapshot-mode tests (class SnapshotMode) use a throw-away git repository
+built in a temporary directory, not the operator's checkouts: hermetic (the
+result cannot depend on which branch, dirty state or remote a machine has),
+fast (two tiny commits), and safe (the mode is read-only, which one test
+asserts on the fixture). The packing ones skip without `ah`, like the above.
 """
 
 import json
@@ -348,6 +354,157 @@ class FlatNames(unittest.TestCase):
             v = g.verify_zip(Path(d) / "n.zip", names)
             self.assertFalse(v["ok"])
             self.assertEqual(v["nested"], ["sub/a.md"])
+
+
+class SnapshotMode(unittest.TestCase):
+    """Snapshot mode against a fixture whose working tree differs from the ref."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="genb-snap-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.repo = self.tmp / "repo"
+        make_repo(self.repo, {"a.md": "# A at ref\n", "b.md": "# B at ref\n", "g.md": "# G\n",
+                              "d/[x]*?.md": "# hostile\n", "L.milestones.org": "* led\n"})
+        git(self.repo, "update-ref", "refs/remotes/origin/dev", "HEAD")
+        self.first = subprocess.run(["git", "-C", str(self.repo), "rev-parse", "HEAD"],
+                                    capture_output=True, text=True, check=True).stdout.strip()
+        # The working tree moves on: a.md edited and committed, b.md deleted, a new
+        # file added; the ref (origin/dev) stays at the first commit.
+        (self.repo / "a.md").write_text("# A in the working tree\n", encoding="utf-8")
+        (self.repo / "b.md").unlink()
+        (self.repo / "later.md").write_text("# later\n", encoding="utf-8")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "second")
+        self.cl = cluster(files={"~/repo": [["a.md", 1], ["b.md", 1], ["later.md", 1],
+                                            ["gone.md", 1], ["d/[x]*?.md", 1],
+                                            ["L.milestones.org", 1, "L"]]},
+                          primer={"~/repo": [["g.md", 1]]})
+        self.refs = {"~/repo": "origin/dev"}
+
+    def snapshot(self):
+        (b,) = g.plan_cluster(self.cl, self.tmp)
+        dest = self.tmp / "tree"
+        dest.mkdir()
+        return b, g.read_snapshot(b, "origin/dev", dest), dest
+
+    def test_reads_the_ref_not_the_working_tree_and_records_missing(self) -> None:
+        b, snap, dest = self.snapshot()
+        self.assertEqual(snap.commit, self.first)
+        self.assertEqual((dest / "a.md").read_text(encoding="utf-8"), "# A at ref\n")
+        self.assertEqual((dest / "b.md").read_text(encoding="utf-8"), "# B at ref\n")
+        self.assertEqual((dest / "d/[x]*?.md").read_text(encoding="utf-8"), "# hostile\n")
+        self.assertEqual(sorted(snap.missing), ["gone.md", "later.md"])
+        self.assertTrue(all(r.startswith(g.MISSING_AT_REF) for r in snap.missing.values()))
+        self.assertFalse((dest / "later.md").exists())
+        self.assertNotIn("L.milestones.org", snap.files)  # ledgers never planned
+
+    def test_blob_shas_match_git(self) -> None:
+        _, snap, _ = self.snapshot()
+        want = subprocess.run(["git", "-C", str(self.repo), "rev-parse", f"{self.first}:a.md"],
+                              capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual(snap.files["a.md"], want)
+
+    def test_header_has_every_provenance_field(self) -> None:
+        _, snap, _ = self.snapshot()
+        h = g.provenance_header("c1", [snap])
+        for want in ("cluster: c1", "repository: ~/repo", "ref: origin/dev", f"commit: {self.first}",
+                     "commit date: " + snap.date, g.GENERATOR_VERSION,
+                     "snapshot of a ref, not a working tree",
+                     f"  {snap.files['a.md'][:12]}  a.md", f"  {g.MISSING_AT_REF}  gone.md"):
+            self.assertIn(want, h)
+        self.assertNotIn(snap.files["a.md"][:13], h)  # first 12 characters only
+        self.assertTrue(h.startswith("<!--") and h.endswith("-->\n"))
+        self.assertEqual(h.count("-->"), 1)
+
+    def test_header_cannot_close_its_own_comment(self) -> None:
+        snap = g.Snapshot("b", "~/r", "origin/x-->y", "c" * 40, "2026-01-01T00:00:00+00:00",
+                          {"p-->q.md\nz": "a" * 40})
+        h = g.provenance_header("c", [snap])
+        self.assertEqual(h.count("-->"), 1)
+        self.assertEqual(len(h.splitlines()), len(g.provenance_header("c", [snap]).splitlines()))
+        self.assertNotIn("p-->q", h)
+
+    def test_unknown_ref_and_unmapped_checkout_are_errors(self) -> None:
+        (b,) = g.plan_cluster(self.cl, self.tmp)
+        with self.assertRaises(g.BundleError):
+            g.read_snapshot(b, "origin/nope", self.tmp / "x")
+        with self.assertRaises(g.BundleError):
+            g.ref_for(b, {"~/other": "origin/dev"})
+        self.assertEqual(g.ref_for(b, {"repo": "origin/dev"}), "origin/dev")  # basename match
+
+    def test_load_refs_validates(self) -> None:
+        good = self.tmp / "refs.json"
+        good.write_text(json.dumps(self.refs), encoding="utf-8")
+        self.assertEqual(g.load_refs(good), self.refs)
+        for bad in ("[]", '{"a": 1}', '{"a": ""}'):
+            good.write_text(bad, encoding="utf-8")
+            with self.assertRaises(g.BundleError):
+                g.load_refs(good)
+
+    def test_pack_all_shapes_with_header_and_missing(self) -> None:
+        if not AH:
+            self.skipTest("ah not installed")
+        before = subprocess.run(["git", "-C", str(self.repo), "status", "--porcelain=v2", "--branch"],
+                                capture_output=True, text=True, check=True).stdout
+        rep = g.pack_cluster_snapshot(self.cl, self.tmp / "out", self.refs, self.tmp,
+                                      ah=AH, tmp_parent=self.tmp)
+        (packed,) = rep["packed"].values()
+        self.assertEqual(packed["returncode"], 0, packed)
+        self.assertTrue(packed["verify"]["ok"], packed["verify"])
+        self.assertEqual(packed["verify"]["found_once"], 4)  # g, a, b, hostile
+        text = (self.tmp / "out/c1/packed/c1.md").read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("<!-- SNAPSHOT PROVENANCE"))
+        self.assertIn("# A at ref", text)
+        self.assertNotIn("working tree\n", text.split("-->", 1)[1])
+        self.assertNotIn("later.md`", text.split("-->", 1)[1])  # no heading for a missing file
+        self.assertEqual(rep["snapshots"]["c1"]["missing_at_ref"].keys(), {"gone.md", "later.md"})
+        self.assertEqual(rep["snapshots"]["c1"]["commit"], self.first)
+        # files + zip shapes: manifest carries the same block and lists the missing paths
+        man = (self.tmp / "out/c1/files/MANIFEST.md").read_text(encoding="utf-8")
+        self.assertTrue(man.startswith("<!-- cspell:disable -->\n<!-- SNAPSHOT PROVENANCE"))
+        self.assertIn("Listed but missing at the ref", man)
+        self.assertIn(f"{g.MISSING_AT_REF}  later.md", man)
+        self.assertEqual((self.tmp / "out/c1/files/a.md").read_text(encoding="utf-8"), "# A at ref\n")
+        self.assertTrue(rep["zip"]["verify"]["ok"], rep["zip"]["verify"])
+        with zipfile.ZipFile(self.tmp / "out/c1/c1.zip") as z:
+            self.assertEqual(z.read("MANIFEST.md").decode("utf-8"), man)
+        # read-only on the checkout: same status, no fetch, no checkout
+        after = subprocess.run(["git", "-C", str(self.repo), "status", "--porcelain=v2", "--branch"],
+                               capture_output=True, text=True, check=True).stdout
+        self.assertEqual(before, after)
+        self.assertEqual((self.repo / "a.md").read_text(encoding="utf-8"), "# A in the working tree\n")
+        self.assertEqual(list(self.tmp.glob("genb-snap-*")), [])  # temp tree removed
+
+    def test_shapes_selection_and_all_missing_bundle(self) -> None:
+        if not AH:
+            self.skipTest("ah not installed")
+        rep = g.pack_cluster_snapshot(self.cl, self.tmp / "out", self.refs, self.tmp, ah=AH,
+                                      shapes=("packed",), tmp_parent=self.tmp)
+        self.assertEqual(rep["files"], {})
+        self.assertFalse((self.tmp / "out/c1/files").exists())
+        cl2 = cluster(files={"~/repo": [["nothing.md", 1]]}, primer={})
+        rep2 = g.pack_cluster_snapshot(cl2, self.tmp / "out2", self.refs, self.tmp, ah=AH,
+                                       shapes=("packed",), tmp_parent=self.tmp)
+        (v,) = rep2["packed"].values()
+        self.assertFalse(v["verify"]["ok"])
+        self.assertEqual(list(rep2["snapshots"]["c1"]["missing_at_ref"]), ["nothing.md"])
+        self.assertFalse((self.tmp / "out2/c1/packed/c1.md").exists())
+        with self.assertRaises(g.BundleError):
+            g.pack_cluster_snapshot(self.cl, self.tmp / "o3", self.refs, self.tmp, shapes=("bogus",))
+
+    def test_cli_snapshot_rev(self) -> None:
+        if not AH:
+            self.skipTest("ah not installed")
+        table = self.tmp / "table.json"
+        table.write_text(json.dumps({"clusters": [self.cl]}), encoding="utf-8")
+        refs = self.tmp / "refs.json"
+        refs.write_text(json.dumps(self.refs), encoding="utf-8")
+        rc = g.main(["--table", str(table), "--home", str(self.tmp), "pack", "--cluster", "c1",
+                     "--out-dir", str(self.tmp / "cli"), "--snapshot-rev", str(refs),
+                     "--shapes", "packed", "--ah", AH, "--tmp-dir", str(self.tmp)])
+        self.assertEqual(rc, 0)
+        self.assertIn("SNAPSHOT PROVENANCE",
+                      (self.tmp / "cli/c1/packed/c1.md").read_text(encoding="utf-8"))
 
 
 class CommittedTable(unittest.TestCase):
