@@ -505,8 +505,8 @@ fn resumed_runtime_uses_exact_native_resume_args_without_nested_workspace_creati
 
 /// A dormant session resumes under the agent CLI it was launched with: the
 /// canonical software-to-type conversion and the relaunch's launcher word
-/// (the registry recipe's program) agree for every agent with a session
-/// writer.
+/// (the registry recipe's program, in its canonical spelling) agree for
+/// every agent with a session writer.
 #[test]
 #[serial_test::parallel(env)]
 fn resumed_agent_cli_name_round_trips_the_resume_mapping() {
@@ -520,6 +520,8 @@ fn resumed_agent_cli_name_round_trips_the_resume_mapping() {
         AgentSoftware::Qwen,
         AgentSoftware::Grok,
         AgentSoftware::AntiGravity,
+        // The recipe's program is `mcode`, the alias of `ah minimax-code`.
+        AgentSoftware::MinimaxCode,
     ] {
         let agent_type = AgentType::for_software(software);
         assert_eq!(
