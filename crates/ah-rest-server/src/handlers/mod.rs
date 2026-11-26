@@ -66,6 +66,7 @@ pub mod extras;
 pub mod extras_defaults;
 pub mod feedback;
 pub mod file_content;
+pub mod fleet_balance;
 pub mod fleet_servers;
 pub mod fleet_sessions;
 pub mod github_oauth;

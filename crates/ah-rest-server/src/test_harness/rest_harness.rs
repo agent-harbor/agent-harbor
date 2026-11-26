@@ -295,6 +295,7 @@ impl RestHarness {
             server_port: None,
             ahr_event_writers: None,
             tray_metrics: None,
+            fleet_balance: None,
             multi_server_tray: None,
             servers_catalog_observer: None,
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
