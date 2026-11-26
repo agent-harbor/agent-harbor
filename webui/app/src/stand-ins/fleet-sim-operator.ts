@@ -15,10 +15,50 @@
 
 import type {
   AttentionSurface,
+  BalanceSnapshot,
   PoliciesCodified,
+  RemedySummary,
 } from '@agent-harbor/webui-shared/lib/fleet-summary/model';
+import {
+  practicalLimit,
+  sumAttention,
+} from '@agent-harbor/webui-shared/lib/fleet-summary/operator-numbers';
+
+import {
+  awayCapacityUnused,
+  awayEvidenceHolds,
+  type AwayEvidence,
+  awayHours,
+  awaySummary,
+  awayWaste,
+} from '@agent-harbor/webui-shared/lib/fleet-summary/away-capacity';
 
 import type { FleetSim, SimScenario } from './fleet-sim';
+import { simBalance, simHistory, simNight, simRemedies } from './fleet-sim-balance';
+
+/**
+ * The evidence `away-capacity-unused` of the simulated week
+ * (Away-Hours.md), and the remedy line it yields; `null` while it does not
+ * hold. The weekly quota stands in for the accounts' weekly windows: each
+ * account serves about six sessions, for about 55 % of the week.
+ */
+export function awayInputs(
+  sim: FleetSim,
+  scenario: SimScenario,
+): { summary: string; evidence: AwayEvidence } | null {
+  const att = { step_seconds: 3600, steps: attentionSteps(sim, scenario, 168) };
+  const away = awayHours(att);
+  const present = att.steps.filter(x => !away.has(x.t)).length;
+  const history = simHistory(scenario, '7d', sim.now(), sim.balanceSamples());
+  const evidence = awayCapacityUnused(history.samples, away, history.step_seconds, present, {
+    acquisition: simBalance(sim.state()).inference,
+    weeklyQuota: sim.state().accounts.length * 6 * 168 * 0.55,
+  });
+  const span = 7 * 86_400_000;
+  return awayEvidenceHolds(evidence, span)
+    ? { summary: awaySummary(evidence, span), evidence }
+    : null;
+}
 
 const HOUR = 3_600_000;
 
@@ -31,8 +71,10 @@ const FOR_YOU_PER_ANSWER: Record<SimScenario, number> = {
   calm: 0.3,
   busy: 0.5,
   overloaded: 0.4,
-  away: 0,
+  away: 0.5,
   limit: 6,
+  'remedies-left': 6,
+  capped: 0.5,
 };
 /** The operator's active seconds per answer: long reviews at the limit. */
 const ACTIVE_PER_ANSWER: Record<SimScenario, number> = {
@@ -41,21 +83,42 @@ const ACTIVE_PER_ANSWER: Record<SimScenario, number> = {
   overloaded: 1,
   away: 1,
   limit: 3.2,
+  'remedies-left': 3.2,
+  capped: 1,
 };
 /** Answers given without the operator in an hour: the manager answers while they are away too. */
 function forYou(scenario: SimScenario, operatorAnswers: number, hourStart: number): number {
-  const hour = new Date(hourStart).getUTCHours();
-  if (scenario === 'away' || hour < 7 || hour >= 22) return scenario === 'calm' ? 0 : 2;
+  if (simNight(scenario, hourStart)) return scenario === 'calm' ? 0 : 2;
   return Math.round(operatorAnswers * FOR_YOU_PER_ANSWER[scenario]);
 }
 
 /** Answers in an hour before the simulation ran: the scenario's pace, nobody answering at night or while away. */
 function pastAnswers(scenario: SimScenario, hourStart: number): { count: number; median: number } {
   const hour = new Date(hourStart).getUTCHours();
-  if (scenario === 'away' || hour < 7 || hour >= 22) return { count: 0, median: 0 };
-  const base = { calm: 4, busy: 9, overloaded: 11, away: 0, limit: 4 }[scenario];
-  const median = { calm: 180, busy: 300, overloaded: 240, away: 0, limit: 600 }[scenario];
-  return { count: base + (hour % 3), median: median * (1 + 0.1 * (hour % 4)) };
+  // The away fleet's operator kept normal days before this one; they are away now.
+  if (simNight(scenario, hourStart)) return { count: 0, median: 0 };
+  const base: Record<SimScenario, number> = {
+    calm: 4,
+    busy: 9,
+    overloaded: 11,
+    away: 6,
+    limit: 4,
+    'remedies-left': 4,
+    capped: 9,
+  };
+  const median: Record<SimScenario, number> = {
+    calm: 180,
+    busy: 300,
+    overloaded: 240,
+    away: 300,
+    limit: 600,
+    'remedies-left': 600,
+    capped: 300,
+  };
+  return {
+    count: base[scenario] + (hour % 3),
+    median: median[scenario] * (1 + 0.1 * (hour % 4)),
+  };
 }
 
 /** The `count` hour steps ending with the hour that holds `now`. */
@@ -164,7 +227,17 @@ export function policiesCodified(
   to: number,
 ): PoliciesCodified {
   const days = Math.max(0, (to - from) / 86_400_000);
-  const perDay = { calm: 0.6, busy: 1.4, overloaded: 1, away: 0.3, limit: 2.2 }[scenario];
+  const perDay = (
+    {
+      calm: 0.6,
+      busy: 1.4,
+      overloaded: 1,
+      away: 0.3,
+      limit: 2.2,
+      'remedies-left': 2.2,
+      capped: 1.4,
+    } satisfies Record<SimScenario, number>
+  )[scenario];
   const count = Math.round(days * perDay);
   const spec = Math.floor(count / 3);
   const knowledge = Math.floor(count / 4);
@@ -176,4 +249,43 @@ export function policiesCodified(
       knowledge_base: knowledge,
     },
   };
+}
+
+/**
+ * The snapshot as the hub will serve it, with the operator block's
+ * `near_limit` (Remedies.md § Near the practical limit), and the remedies
+ * it offers: both from the simulated week (7 days, the activity span).
+ */
+export function simOffer(
+  sim: FleetSim,
+  scenario: SimScenario,
+): { snapshot: BalanceSnapshot; remedies: RemedySummary[] } {
+  const snapshot = simBalance(sim.state());
+  const away = awayInputs(sim, scenario);
+  const remedies = simRemedies(snapshot, sim.state(), away);
+  // What the away hours waste, beside the perishable surplus (Away-Hours.md § Going to waste).
+  const waste = away ? awayWaste(away.evidence, 7 * 86_400_000) : null;
+  if (waste) snapshot.away_waste = waste;
+  const pool = snapshot.pools[0]!;
+  let answers = 0;
+  let forYouCount = 0;
+  for (const s of responseSteps(sim, scenario, 168)) {
+    answers += s.by_responder.operator;
+    forYouCount += s.by_responder.manager + s.by_responder.auto_answer;
+  }
+  const active = sumAttention(
+    { step_seconds: 3600, steps: attentionSteps(sim, scenario, 168) },
+    -Infinity,
+    Infinity,
+  ).activeSeconds;
+  const limit = practicalLimit({
+    operatorBinds: pool.state.split('+').includes('operator'),
+    answers,
+    forYou: forYouCount,
+    activeSeconds: active,
+    spanMs: 7 * 86_400_000,
+    remedies,
+  });
+  if (snapshot.operator) snapshot.operator.near_limit = limit.state;
+  return { snapshot, remedies };
 }

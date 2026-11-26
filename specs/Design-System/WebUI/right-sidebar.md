@@ -676,22 +676,23 @@ changes sidebar's, and no spec places the other two.)
 
 ### Missing stories (needed for this brief)
 
-- `changes-sidebar--filter-key-menu-open` — the `?` menu open (play: type
-  `?`), RSB-10.
-- `changes-sidebar--filter-advanced-open` — the advanced panel open in
-  branch scope, RSB-11.
-- `changes-sidebar--loading` — the changes service pending, RSB-50.
+- (Done 2026-11-26: `changes-sidebar--loading` (the stand-in changes API's
+  `pending` option, RSB-50) and `changes-sidebar--empty-scope` (a branch with
+  an empty record, no AREQ and no milestone, RSB-52). The `?` menu is
+  `changes-sidebar--filter-key-menu-open`; the advanced panel open is
+  `pages-taskdetails--changes-filter-options-open`, RSB-11.)
 - `changes-sidebar--error` — the service failing after a first load,
-  RSB-51.
-- `changes-sidebar--empty-scope` — a scope with no changes in any tab,
-  RSB-52.
+  RSB-51: the stand-in has no "fail from the next read" mode yet, and the
+  stories do not poll.
 - `changes-sidebar--manager-conversation-scope` — a non-main conversation
-  with the switch to all branches (RS-AREQ10).
+  with the switch to all branches (RS-AREQ10): the stand-in does not model
+  per-conversation branches.
 - `changes-areq-card--action-failed` and `changes-areq-card--approving` —
-  RSB-17.
-- `changes-areq-card--agent-added` — RSB-19 (FM-AREQ50).
+  RSB-17; `changes-areq-card--agent-added` — RSB-19 (FM-AREQ50).
 - `changes-files-panel--diff-loading-and-error` and
-  `changes-files-panel--binary-and-no-diff` — RSB-40.
+  `changes-files-panel--binary-and-no-diff` — RSB-40: the files panel's
+  stories are hand-written props (on the WTA-AREQ10 rule-6 allowlist); they
+  come with its move onto the stand-in changes API.
 
 ### Target and stop criteria
 

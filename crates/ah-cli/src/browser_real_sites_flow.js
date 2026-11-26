@@ -163,6 +163,16 @@ async function realSiteFlow(CFG) {
     }
     // Let an interstitial's own script draw its widget before reading the page.
     await sleep(CFG.settle_ms);
+    return judgePage(step, started, url);
+  }
+
+  /**
+   * Judge the page the browser shows now, recorded in `step`: a challenge,
+   * a block, an error page, a sign-in redirect, or an ordinary page. `url`
+   * is the URL that was loaded (null when the page is judged where another
+   * script left it, so no sign-in redirect is inferred).
+   */
+  async function judgePage(step, started, url) {
     const page = await browser.evaluate(INSPECT);
     let status = page.status;
     if (!status) {
@@ -190,7 +200,7 @@ async function realSiteFlow(CFG) {
     // A page the site sent to its sign-in page: the profile is not signed in
     // (a console, before the person signed in once with
     // `ah browser real-sites sign-in`). The flow never signs in itself.
-    if (SIGN_IN.test(pathAndQuery(page.href)) && !SIGN_IN.test(pathAndQuery(url)))
+    if (url && SIGN_IN.test(pathAndQuery(page.href)) && !SIGN_IN.test(pathAndQuery(url)))
       return { verdict: 'error', reason: 'sign_in_required' };
     return { verdict: 'ok', reason: null, consent: page.consent };
   }
@@ -540,6 +550,27 @@ async function realSiteFlow(CFG) {
     return { verdict: 'pass', reason: null };
   }
 
+  // A site pack's health check (SITE-AREQ5; `crate::browser_site_pack_health`)
+  // runs the pack's own script between two judgements of this flow:
+  //
+  // - `health_start`: load the check's URL (a GET) and judge it as the
+  //   suite's start page is judged, so a challenge or a block is reported as
+  //   such before the pack's script runs at all;
+  // - `health_after`: judge the page the pack's script left, without loading
+  //   anything, after the script failed: a challenge or a block it ran into
+  //   is the site's doing, not a broken pack.
+  async function healthStart() {
+    const r = await visit('start', CFG.start_url);
+    return r.verdict === 'ok' ? { verdict: 'pass', reason: null } : r;
+  }
+
+  async function healthAfter() {
+    const step = { kind: 'after' };
+    steps.push(step);
+    const r = await judgePage(step, Date.now(), null);
+    return r.verdict === 'ok' ? { verdict: 'pass', reason: null } : r;
+  }
+
   async function flow() {
     let r = await visit('start', CFG.start_url);
     if (r.verdict !== 'ok') return r;
@@ -616,7 +647,13 @@ async function realSiteFlow(CFG) {
   const listings = [];
   let verdict;
   try {
-    verdict = await (CFG.sign_in_check === true ? signInCheck() : flow());
+    verdict = await (CFG.sign_in_check === true
+      ? signInCheck()
+      : CFG.health === 'start'
+        ? healthStart()
+        : CFG.health === 'after'
+          ? healthAfter()
+          : flow());
   } catch (error) {
     // An unexpected failure of the flow itself; its message may quote the
     // page, so only its code travels.

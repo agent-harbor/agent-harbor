@@ -94,9 +94,11 @@
 pub mod children;
 pub mod executable;
 mod scan;
+pub mod state;
 
 use ah_process_output::ReliableWaitWithOutput;
 pub use executable::{retry_while_text_file_busy, write_executable, write_executable_with_mode};
+pub use state::{pid_running, pid_terminated, ps_program};
 
 use std::collections::BTreeMap;
 use std::io;

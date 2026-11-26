@@ -320,15 +320,15 @@ speed I guess".
 - **Tokens** (webui/app/src/app.css, "Motion Tokens"). Every duration in the
   WebUI's CSS is one of these, or a multiple of `cycle`:
 
-  | Token                     | Normal | Use                                                  |
-  | ------------------------- | ------ | ---------------------------------------------------- |
-  | `--motion-duration-fast`  | 120 ms | hover, focus, colour and check feedback              |
-  | `--motion-duration-base`  | 200 ms | a panel, row or popup that opens, moves or fades     |
-  | `--motion-duration-slow`  | 300 ms | a bar that fills, a large area that changes          |
-  | `--motion-duration-cycle` | 1 s    | the period unit of a loop (spinner ×1, pulse ×1.4–2) |
-  | `--motion-ease-standard`  |        | a change in place (`cubic-bezier(0.4, 0, 0.2, 1)`)   |
-  | `--motion-ease-out`       |        | what enters, decelerating                            |
-  | `--motion-ease-in`        |        | what leaves, accelerating                            |
+  | Token                     | Normal | Use                                                                    |
+  | ------------------------- | ------ | ---------------------------------------------------------------------- |
+  | `--motion-duration-fast`  | 120 ms | hover, focus, colour and check feedback; a question row's grow (FB-27) |
+  | `--motion-duration-base`  | 200 ms | a panel, row or popup that opens, moves or fades                       |
+  | `--motion-duration-slow`  | 300 ms | a bar that fills, a large area that changes                            |
+  | `--motion-duration-cycle` | 1 s    | the period unit of a loop (spinner ×1, pulse ×1.4–2)                   |
+  | `--motion-ease-standard`  |        | a change in place (`cubic-bezier(0.4, 0, 0.2, 1)`)                     |
+  | `--motion-ease-out`       |        | what enters, decelerating                                              |
+  | `--motion-ease-in`        |        | what leaves, accelerating                                              |
 
   Each duration is its base times `--motion-scale`. Tailwind's motion
   utilities read them: `transition` (and `transition-colors` etc.) defaults

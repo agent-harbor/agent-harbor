@@ -717,7 +717,7 @@ async fn an_import_under_load_leaves_token_introspection_responsive() {
     );
 }
 
-/// Log the session index's size: entries, blind-index rows, and the bytes of
+/// Log the session index's size: entries, FTS5 segments, and the bytes of
 /// each table and index (SQLite's `dbstat`, when the build has it).
 async fn log_index_size(log: &mut FailureLog, server: &HubServer, native_bytes: usize) {
     let history = history_db::open_history_with_master(&server.database_path, [0x13; 32]);
@@ -727,14 +727,14 @@ async fn log_index_size(log: &mut FailureLog, server: &HubServer, native_bytes: 
             .and_then(|db| db.query_row(sql, [], |row| row.get(0)).ok())
             .unwrap_or(-1)
     };
-    let rows = count("SELECT count(*) FROM chat_session_tokens");
+    let rows = count("SELECT count(*) FROM history_segments");
     let entries = count("SELECT count(*) FROM chat_sessions");
     let database_bytes = std::fs::metadata(&server.database_path).map(|m| m.len()).unwrap_or(0);
     let history_bytes = std::fs::metadata(history_db::history_path(&server.database_path))
         .map(|m| m.len())
         .unwrap_or(0);
     log.note(&format!(
-        "index: {entries} entries, {rows} token rows; database file {database_bytes} bytes, \
+        "index: {entries} entries, {rows} segments; database file {database_bytes} bytes, \
          history.sqlite {history_bytes} bytes; native {native_bytes} bytes"
     ));
     let pool = server.db.pool();

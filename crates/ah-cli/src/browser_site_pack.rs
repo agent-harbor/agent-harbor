@@ -74,6 +74,9 @@ pub(crate) struct PackRun {
 pub(crate) struct PackRefusal {
     pub code: &'static str,
     pub message: String,
+    /// The approval request the refusal names (raised, pending or
+    /// rejected), when there is one.
+    pub request: Option<String>,
 }
 
 impl std::fmt::Display for PackRefusal {
@@ -107,7 +110,22 @@ pub(crate) async fn gate(
     script_name: &str,
     profile: &str,
 ) -> std::result::Result<PackRun, PackRefusal> {
-    let requested_by = requester();
+    gate_as(reference, script_name, profile, &requester(), true).await
+}
+
+/// [`gate`] for `requested_by`. With `audit_allowed` false an allowed
+/// decision is not written to the audit log: the real-site suite asks the
+/// gate before it loads a pack's site, and the run that follows (the
+/// `run-script --pack` child) passes the gate again and audits that. A
+/// refusal is always audited.
+pub(crate) async fn gate_as(
+    reference: &str,
+    script_name: &str,
+    profile: &str,
+    requested_by: &str,
+    audit_allowed: bool,
+) -> std::result::Result<PackRun, PackRefusal> {
+    let requested_by = requested_by.to_string();
     let refuse =
         |code: &'static str, message: String, hash: Option<String>, request: Option<String>| {
             audit(&SitePackAuditRecord {
@@ -119,9 +137,13 @@ pub(crate) async fn gate(
                 profile: profile.to_string(),
                 requested_by: requested_by.clone(),
                 detail: format!("{code}: {message}"),
-                approval_request: request,
+                approval_request: request.clone(),
             });
-            PackRefusal { code, message }
+            PackRefusal {
+                code,
+                message,
+                request,
+            }
         };
     let store = ah_extensions::builtin::InstalledWithBuiltins::with_default_ah_lib(
         ah_extensions::extensions_store_roots(),
@@ -207,17 +229,19 @@ pub(crate) async fn gate(
             }
         }
     };
-    audit(&SitePackAuditRecord {
-        timestamp: Utc::now().to_rfc3339(),
-        event: "run_allowed".to_string(),
-        pack: qualified.clone(),
-        pack_hash: Some(resolved.hash.clone()),
-        script: Some(script_name.to_string()),
-        profile: profile.to_string(),
-        requested_by,
-        detail: basis,
-        approval_request: request,
-    });
+    if audit_allowed {
+        audit(&SitePackAuditRecord {
+            timestamp: Utc::now().to_rfc3339(),
+            event: "run_allowed".to_string(),
+            pack: qualified.clone(),
+            pack_hash: Some(resolved.hash.clone()),
+            script: Some(script_name.to_string()),
+            profile: profile.to_string(),
+            requested_by,
+            detail: basis,
+            approval_request: request,
+        });
+    }
     Ok(PackRun {
         qualified_name: qualified.clone(),
         script_name: script_name.to_string(),

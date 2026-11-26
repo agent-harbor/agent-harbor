@@ -229,43 +229,34 @@ impl CommandTraceServer {
         info!(path = %self.socket_path.display(), "Command trace server listening");
 
         loop {
-            // Use timeout to make the server cancellable
-            match tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept())
-                .await
-            {
-                Ok(Ok(stream)) => {
-                    debug!("Accepted connection");
-                    let handler = handler.clone();
-                    let allowlist = self.allowlist.clone();
-                    let exec_policy = self.exec_policy.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) =
-                            Self::handle_connection(stream, handler, allowlist, exec_policy).await
-                        {
-                            error!(error = ?e, "Error handling connection");
-                        }
-                    });
-                }
-                Ok(Err(e)) => {
-                    error!(error = ?e, "Accept error");
-                    return Err(ServerError::Io(e));
-                }
-                Err(_) => {
-                    // Check if shutdown was requested
-                    match shutdown.try_recv() {
-                        Ok(_) => {
-                            return Ok(());
-                        }
-                        Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                            return Ok(());
-                        }
-                        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                            // No shutdown requested yet, continue
-                        }
+            // Wait for a connection or for shutdown. The shutdown receiver is
+            // awaited in the `select!` itself, so an idle server has no timer
+            // to wake for (AD-AREQ9, finding R7: the 100 ms accept timeout it
+            // replaced woke every idle session's proxy ten times a second).
+            // A sent signal and a dropped sender both end the server, as
+            // before.
+            let stream = tokio::select! {
+                biased;
+                _ = &mut shutdown => return Ok(()),
+                accepted = listener.accept() => match accepted {
+                    Ok(stream) => stream,
+                    Err(e) => {
+                        error!(error = ?e, "Accept error");
+                        return Err(ServerError::Io(e));
                     }
-                    // Timeout - continue loop
+                },
+            };
+            debug!("Accepted connection");
+            let handler = handler.clone();
+            let allowlist = self.allowlist.clone();
+            let exec_policy = self.exec_policy.clone();
+            tokio::spawn(async move {
+                if let Err(e) =
+                    Self::handle_connection(stream, handler, allowlist, exec_policy).await
+                {
+                    error!(error = ?e, "Error handling connection");
                 }
-            }
+            });
         }
     }
 

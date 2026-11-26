@@ -1,0 +1,54 @@
+#+TITLE: The version probe fails codex 0.154.0, the dev shell's pinned codex, at resume_restores_history
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-26
+  :observed_in: agent-harbor lu-m5 (local, from agents b69068b3d2), high-mem-server, codex-cli 0.154.0 (the dev shell's pin, reprobuild-llm-agent-packages packages/vendor/codex) and 0.167.1 (user profile)
+  :area: crates/ah-agent-activity/src/probe_screen.rs (=run_screen_checks=, the resume and history checks), crates/ah-agent-activity/tests/probe_lab_agents.rs
+  :spec: specs/Live-Upgrades.md § Versions no declaration covers (the probe's =resume= check: "the mock receives the earlier turns")
+  :END:
+
+* Observed
+
+  The LU-M5 lab test =the_probe_passes_the_real_codex= runs the whole version
+  probe (=ExecutableProbeRunner= with =LabScreenDriver=) on the codex it finds
+  first on =AH_PROBE_LAB_AGENT_DIR=, then =PATH=:
+
+  - codex 0.154.0, run 2026-11-25 inside =nix develop=, where the dev shell's
+    pinned codex is first on =PATH=:
+    #+begin_example
+    assertion `left == right` failed: codex 0.154.0
+      left: Failed { check: ResumeRestoresHistory }
+     right: Probed
+    #+end_example
+    In the same run the relay check passed on 0.154.0
+    (=codex_runs_its_tool_call_under_the_relay=), so the probe got through the
+    turn end, the relay and the quit, and stopped at the resume.
+  - codex 0.167.1, run 2026-11-26 with =AH_PROBE_LAB_AGENT_DIR=~/.nix-profile/bin=:
+    the same test passes; the probe gives =Probed=, =resume_restores_history=
+    included.
+
+  =ResumeRestoresHistory= fails when the resumed agent does not draw the
+  earlier reply at its idle prompt, or when the mock's request log does not
+  hold one request with both prompts (=probe_screen.rs=,
+  =ScreenObservation::resume_shows_reply= and =resume_history_sent=). Which
+  of the two failed on 0.154.0 is not known: the probe's scratch home, with
+  its screen and request log, is removed after the run.
+
+* Why it matters
+
+  The dev shell pins codex 0.154.0, so Agent Harbor's own tests and lab runs
+  inside =nix develop= exercise that version. Either 0.154.0's resume does not
+  restore the conversation against the scenario mock (a real failure of that
+  version: a live upgrade or a recovery onto it would lose history), or the
+  probe's resume step does not fit 0.154.0 (its resume command, the id it
+  reads, or the screen it waits for), which would make the probe fail a good
+  version.
+
+* Not done
+
+  The cause was not looked into (decided by the lead, 2026-11-26). To chase
+  it: keep the probe's scratch home for a failing run (screen captures, the
+  =--request-log= with =--log-body=), and compare the resume screen and the
+  request log of 0.154.0 with 0.167.1's.

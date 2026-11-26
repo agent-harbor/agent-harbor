@@ -4513,7 +4513,6 @@ impl AgentLaunch {
             match crate::tui::TuiArgs::get_headless_record_dependencies(
                 None,               // repo
                 None,               // experimental_features
-                None,               // repositories config
                 Default::default(), // tui config
             )
             .await

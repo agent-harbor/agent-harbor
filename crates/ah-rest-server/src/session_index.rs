@@ -37,7 +37,7 @@
 //! re-import can neither be indexed half-way nor be followed by an entry of
 //! the recording it removed.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -119,8 +119,19 @@ pub struct SessionIndexService {
     /// Sessions with a rebuild scheduled and not yet finished
     /// ([`schedule_rebuild`]): at most one each.
     rebuild_pending: Mutex<HashSet<String>>,
+    /// Frames of live appends waiting to be added to their session's entry
+    /// ([`queue_appended_frames`]). A session has an entry here exactly while
+    /// its one flusher is scheduled or running.
+    append_queue: Mutex<HashMap<String, QueuedAppend>>,
     #[cfg(feature = "test-support")]
     hooks: Mutex<test_hooks::Hooks>,
+}
+
+/// A session's live-append frames waiting for its flusher.
+struct QueuedAppend {
+    org_id: String,
+    frames: Vec<IndexedFrame>,
+    acknowledged_seq: u64,
 }
 
 impl Default for SessionIndexService {
@@ -133,6 +144,7 @@ impl Default for SessionIndexService {
             background: Mutex::default(),
             rebuilds: tokio::sync::Semaphore::new(MAX_CONCURRENT_REBUILDS),
             rebuild_pending: Mutex::default(),
+            append_queue: Mutex::default(),
             #[cfg(feature = "test-support")]
             hooks: Mutex::default(),
         }
@@ -163,6 +175,9 @@ mod test_hooks {
         pub(super) turn_waits: Option<tokio::sync::mpsc::UnboundedSender<String>>,
         pub(super) rebuild_scheduled: HashMap<String, usize>,
         pub(super) rebuild_done: HashMap<String, usize>,
+        /// Per session: the debounced index appends made, and the frames
+        /// they carried ([`super::queue_appended_frames`]).
+        pub(super) index_appends: HashMap<String, (usize, usize)>,
     }
 }
 
@@ -194,6 +209,29 @@ impl SessionIndexService {
             .ok()
             .and_then(|hooks| hooks.rebuild_done.get(session_id).copied())
             .unwrap_or(0)
+    }
+
+    /// How many debounced index appends `session_id` got, and how many
+    /// frames they carried in all ([`queue_appended_frames`]).
+    pub fn index_appends(&self, session_id: &str) -> (usize, usize) {
+        self.hooks
+            .lock()
+            .ok()
+            .and_then(|hooks| hooks.index_appends.get(session_id).copied())
+            .unwrap_or((0, 0))
+    }
+
+    /// Whether `session_id` has frames queued or a flusher running.
+    pub fn append_queued(&self, session_id: &str) -> bool {
+        self.append_queue.lock().is_ok_and(|queue| queue.contains_key(session_id))
+    }
+
+    fn count_index_append(&self, session_id: &str, frames: usize) {
+        if let Ok(mut hooks) = self.hooks.lock() {
+            let entry = hooks.index_appends.entry(session_id.to_string()).or_default();
+            entry.0 += 1;
+            entry.1 += frames;
+        }
     }
 
     fn count_rebuild_scheduled(&self, session_id: &str) {
@@ -296,7 +334,9 @@ pub async fn index_store(state: &AppState) -> IndexResult<IndexStore> {
     // migration to wait for. On a SQLite file they live in `history.sqlite`
     // (SDS3 cutover step 3).
     if state.db.backend() == DatabaseBackend::Postgres {
-        let store: IndexStore = Arc::new(ah_local_db::history::PgSessionIndex::new());
+        let store: IndexStore = Arc::new(ah_local_db::history::PgSessionIndex::with_features(
+            state.config.history_index_features.unwrap_or_default(),
+        ));
         *state.session_index.store.lock().await = Some(Arc::clone(&store));
         return Ok(store);
     }
@@ -463,8 +503,10 @@ async fn open_index_store(state: &AppState) -> Result<IndexStore, ChatHistoryErr
     .await?;
     // On a SQLite file the entries live in `history.sqlite` (SDS3 cutover
     // step 3); on PostgreSQL in its `chat_sessions`, as before.
-    let backend = ah_local_db::history::open_history_backend(store).await?;
-    Ok(backend.into_index())
+    let backend =
+        ah_local_db::history::open_history_backend_with(store, state.config.history_index_features)
+            .await?;
+    Ok(backend.into_index_with(state.config.history_index_features))
 }
 
 /// The store for eager indexing, or `None` when eager indexing is off or the
@@ -973,6 +1015,151 @@ pub async fn index_session_full(
     Ok(())
 }
 
+/// How long a session's first queued live-append frames wait for more
+/// before they are added to its entry ([`queue_appended_frames`]).
+pub const APPEND_DEBOUNCE: Duration = Duration::from_millis(500);
+
+/// Queue the frames a live session's recording append wrote for its entry,
+/// and return at once: the append does not wait for the index (Hub Hot-Path
+/// Performance HHP-M5, audit row I8).
+///
+/// Each session has at most one flusher. It waits [`APPEND_DEBOUNCE`] for
+/// more appends, then adds every frame queued meanwhile to the entry in one
+/// [`index_appended_frames`], and again while frames keep arriving. So a
+/// session appending many small batches costs one entry update per debounce
+/// window instead of one per append. The index is derived state: frames
+/// queued when the process stops are covered by the next search's catch-up,
+/// which rebuilds a missing or stale entry (§4 "When").
+///
+/// TODO(sds3-fix): this only debounces. Each update still decrypts, merges,
+/// reseals and re-tokenizes the whole entry
+/// (`ah_local_db::chat_history::session_index`, build_session_index_append)
+/// and that runs on an async worker. Append-only index rows, built on the
+/// blocking pool, are sds3-fix's change to the index format (HHP-M5 I8 is
+/// coordinated with home-pc:sds3-fix@agent-upgrades); once they land this
+/// queue stays as the batching in front of them.
+pub fn queue_appended_frames(
+    state: &AppState,
+    org_id: &str,
+    session_id: &str,
+    frames: Vec<IndexedFrame>,
+    acknowledged_seq: u64,
+) {
+    if !state.config.index_recordings_on_upload || frames.is_empty() {
+        return;
+    }
+    {
+        let Ok(mut queue) = state.session_index.append_queue.lock() else {
+            return;
+        };
+        if let Some(queued) = queue.get_mut(session_id) {
+            // Its flusher takes these with the rest.
+            queued.frames.extend(frames);
+            queued.acknowledged_seq = queued.acknowledged_seq.max(acknowledged_seq);
+            return;
+        }
+        queue.insert(
+            session_id.to_string(),
+            QueuedAppend {
+                org_id: org_id.to_string(),
+                frames,
+                acknowledged_seq,
+            },
+        );
+    }
+    let state = state.clone();
+    let session_id = session_id.to_string();
+    tokio::spawn(async move {
+        // Clears the session's queue entry if the flusher panics, so a later
+        // append starts a new one instead of queuing behind a dead flusher.
+        struct ClearOnPanic<'a>(&'a AppState, &'a str);
+        impl Drop for ClearOnPanic<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    if let Ok(mut queue) = self.0.session_index.append_queue.lock() {
+                        queue.remove(self.1);
+                    }
+                }
+            }
+        }
+        let _clear = ClearOnPanic(&state, &session_id);
+        loop {
+            tokio::time::sleep(APPEND_DEBOUNCE).await;
+            let taken = {
+                let Ok(mut queue) = state.session_index.append_queue.lock() else {
+                    return;
+                };
+                let Some(queued) = queue.get_mut(&session_id) else {
+                    return;
+                };
+                if queued.frames.is_empty() {
+                    // Nothing arrived while the last update ran: done. A later
+                    // append finds no entry and starts a new flusher.
+                    queue.remove(&session_id);
+                    return;
+                }
+                (
+                    queued.org_id.clone(),
+                    std::mem::take(&mut queued.frames),
+                    queued.acknowledged_seq,
+                )
+            };
+            let (org_id, frames, acknowledged_seq) = taken;
+            #[cfg(feature = "test-support")]
+            state.session_index.count_index_append(&session_id, frames.len());
+            index_appended_frames(&state, &org_id, &session_id, &frames, acknowledged_seq).await;
+        }
+    });
+}
+
+/// Add the live-append frames queued for `org_id`'s sessions (all of them,
+/// or only `only`) to their entries now, instead of when their debounced
+/// flushers wake ([`queue_appended_frames`]). A search and an excerpt run
+/// this before their catch-up, so a session's text is found as soon as its
+/// append is acknowledged (Fleet-Session-Archive.md §4: what was recorded
+/// is what is found), while appends with no reader waiting keep sharing one
+/// update per debounce window (HHP-M5, I8).
+///
+/// The frames are taken out of the queue; the session's flusher, which keeps
+/// its queue entry, finds nothing left and ends, or takes what arrives
+/// meanwhile. A flush racing the flusher's own update is safe: an append
+/// adds only events newer than the entry holds, and retries a lost
+/// compare-and-set.
+pub async fn flush_queued_appends(state: &AppState, org_id: &str, only: Option<&str>) {
+    let taken: Vec<(String, Vec<IndexedFrame>, u64)> = {
+        let Ok(mut queue) = state.session_index.append_queue.lock() else {
+            return;
+        };
+        queue
+            .iter_mut()
+            .filter(|(session_id, queued)| {
+                queued.org_id == org_id
+                    && !queued.frames.is_empty()
+                    && only.is_none_or(|only| only == session_id.as_str())
+            })
+            .map(|(session_id, queued)| {
+                (
+                    session_id.clone(),
+                    std::mem::take(&mut queued.frames),
+                    queued.acknowledged_seq,
+                )
+            })
+            .collect()
+    };
+    for (session_id, frames, acknowledged_seq) in taken {
+        #[cfg(feature = "test-support")]
+        state.session_index.count_index_append(&session_id, frames.len());
+        Box::pin(index_appended_frames(
+            state,
+            org_id,
+            &session_id,
+            &frames,
+            acknowledged_seq,
+        ))
+        .await;
+    }
+}
+
 /// Index the frames a live session's recording append wrote: add them to the
 /// session's entry, or build the entry whole when it has none.
 pub async fn index_appended_frames(
@@ -1104,6 +1291,10 @@ pub async fn catch_up(state: &AppState, org_id: &str, budget: usize) -> IndexRes
     if !tenant_transactions_available(state) {
         return Ok(());
     }
+    // Appends acknowledged but still queued for the index first, so the
+    // backlog judges the entries as the appends left them and the search
+    // finds what was recorded.
+    flush_queued_appends(state, org_id, None).await;
     let backlog = backlog(
         state,
         &store,
@@ -1341,6 +1532,7 @@ pub async fn refresh_session(
     session_id: &str,
     has_session_row: bool,
 ) -> IndexResult<()> {
+    flush_queued_appends(state, org_id, Some(session_id)).await;
     let acknowledged = RecordingsIndexStore::new(state.db.pool())
         .get(session_id)
         .await?
@@ -1492,6 +1684,66 @@ mod tests {
                 ))
             }
         });
+    }
+
+    /// HHP-M5 (I8): a live session's appends do not each update its index
+    /// entry. 20 appends queued within the debounce window reach the store in
+    /// at most two updates (one, unless the window closes between two
+    /// queueings), carrying all 20 frames, and the queue drains.
+    #[cfg(feature = "test-support")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
+    async fn appends_within_the_debounce_window_share_one_index_update() {
+        let config = crate::ServerConfig {
+            deployment_mode: DeploymentMode::SingleUser,
+            index_recordings_on_upload: true,
+            ..crate::ServerConfig::default()
+        };
+        let mut state = crate::mock_dependencies::MockServerDependencies::new(config)
+            .await
+            .expect("mock dependencies")
+            .into_state();
+        state.chat_history_keys = Arc::new(FixedKey);
+        let session_id = "7a0c5e1e-0000-4000-8000-0000000c0042";
+        sqlx::query("INSERT INTO sessions (id, status, started_at) VALUES (?, 'running', ?)")
+            .bind(session_id)
+            .bind("2026-11-24T20:00:00Z")
+            .execute(state.db.pool())
+            .await
+            .expect("session row");
+        let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+
+        for seq in 1..=20_u32 {
+            let message = serde_json::to_value(SessionEvent::log(
+                ah_rest_api_contract::SessionLogLevel::Info,
+                format!("append {seq}"),
+                None,
+                u64::from(seq),
+            ))
+            .expect("encode the event");
+            queue_appended_frames(
+                &state,
+                &org,
+                session_id,
+                vec![frame(seq, message)],
+                u64::from(seq),
+            );
+        }
+        assert!(state.session_index.append_queued(session_id));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while state.session_index.append_queued(session_id) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the queued frames were never flushed"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (updates, frames) = state.session_index.index_appends(session_id);
+        assert_eq!(frames, 20, "every queued frame reached the store");
+        assert!(
+            (1..=2).contains(&updates),
+            "20 appends took {updates} index updates"
+        );
     }
 
     /// After a failed background open the store is still not open, and a

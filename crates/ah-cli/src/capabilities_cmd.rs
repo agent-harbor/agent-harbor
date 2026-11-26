@@ -254,7 +254,7 @@ pub fn render_registry(list: &[CapabilitySummary]) -> Vec<String> {
         return vec!["No capability matches.".to_string()];
     }
     let mut out = vec![format!(
-        "{:<34} {:<8} {:<8} {:<20} {:>7}  {}",
+        "{:<34} {:<9} {:<8} {:<20} {:>7}  {}",
         "CAPABILITY", "FAMILY", "CLASS", "BUNDLE", "WINDOW", "LIMITS"
     )];
     for summary in list {
@@ -265,7 +265,7 @@ pub fn render_registry(list: &[CapabilitySummary]) -> Vec<String> {
             name.push_str(&format!(" < {parent}"));
         }
         out.push(format!(
-            "{name:<34} {:<8} {:<8} {:<20} {:>6}s  {}",
+            "{name:<34} {:<9} {:<8} {:<20} {:>6}s  {}",
             entry.family,
             entry.class.as_str(),
             entry.bundle.as_str(),
@@ -485,6 +485,57 @@ mod tests {
         assert!(text.ends_with(CHANGE_POLICY_HINT), "{text}");
         let registry_text = render_registry(&summaries).join("\n");
         assert!(registry_text.contains("pay") && registry_text.contains("spend.approve"));
+    }
+
+    /// The registry listing shows the connector capabilities beside the step
+    /// capabilities, with one effect line per tier, when the server's
+    /// registry holds them. The registry is built by the function the server
+    /// uses, over the built-in connector manifests (embedded, no fake).
+    #[test]
+    fn the_registry_listing_shows_connector_capabilities_per_tier() {
+        let catalog =
+            ah_extensions::builtin::BuiltinCatalog::discover(&ah_lib_loader::AhLib::embedded());
+        let connectors: Vec<_> = catalog
+            .entries()
+            .filter(|entry| entry.manifest.has_category(ah_extensions::SAAS_CONNECTOR_CATEGORY))
+            .map(|entry| &entry.manifest)
+            .collect();
+        let registry =
+            ah_extensions::connector_capability::connector_capability_registry(connectors)
+                .expect("a valid registry");
+        let empty = Default::default();
+        let rows = effective_effects(
+            &registry,
+            ah_rest_api_contract::PolicyRef {
+                preset: Preset::Standard,
+                effects: &empty,
+            },
+            &[],
+        );
+        let summaries: Vec<CapabilitySummary> = registry
+            .entries()
+            .map(|entry| CapabilitySummary {
+                entry: entry.clone(),
+                effects: rows.iter().filter(|row| row.capability == entry.name).cloned().collect(),
+            })
+            .collect();
+        let lines = render_registry(&summaries);
+        let text = lines.join("\n");
+        assert!(text.contains("ledger.read [read_only]"), "{text}");
+        assert!(text.contains("ledger.read [write_gated]"), "{text}");
+        assert!(text.contains("docs.suggest.legal < docs.suggest"), "{text}");
+        let header_family = lines[0].find("FAMILY").expect("a header");
+        let analytics = lines
+            .iter()
+            .find(|line| line.starts_with("analytics.read "))
+            .expect("analytics.read is listed");
+        assert_eq!(
+            analytics.find("analytics "),
+            Some(header_family),
+            "{analytics}"
+        );
+        assert!(analytics.contains("publication.approve"), "{analytics}");
+        assert!(text.contains("pay"), "{text}");
     }
 
     #[test]

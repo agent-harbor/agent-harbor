@@ -3027,7 +3027,8 @@ impl ProcessManager {
 
     /// Hide Agent Harbor's sensitive state
     /// ([`ah_domain_types::agent_harbor_state`]): the daemon and CLI
-    /// databases, the key files, `recordings/` and the credential vault, and
+    /// databases, the key files, `recordings/`, the credential vault, the
+    /// daemon's own endpoints (`daemon.sock`, `acp.sock`, `server.pid`), and
     /// the rest of the `sensitive-data` set it resolves: the mail and chat
     /// client stores ([`ah_domain_types::client_stores`]) and the person's
     /// browser profile directories ([`ah_domain_types::browser_stores`]),
@@ -3049,7 +3050,8 @@ impl ProcessManager {
         mounted_overlays: &[std::path::PathBuf],
     ) -> Result<()> {
         use ah_domain_types::agent_harbor_state::{
-            StatePlatform, agent_harbor_sensitive_paths_on_host, entries_of_state_root,
+            StatePlatform, agent_harbor_sensitive_paths_on_host, daemon_endpoints_of_state_root,
+            entries_of_state_root,
         };
         let lookup = |key: &str| child_env.get(key).map(std::ffi::OsStr::to_os_string);
         let mut paths = agent_harbor_sensitive_paths_on_host(StatePlatform::Linux, &lookup);
@@ -3057,11 +3059,16 @@ impl ProcessManager {
         // resolved it (`ProcessManager::with_agent_harbor_daemon_dir`): the
         // workload's environment may not name that daemon, because
         // `ah agent start` removes `AH_HOME` and `AH_DAEMON_DB_PATH` before
-        // it launches.
+        // it launches. Its endpoints (`daemon.sock`, `acp.sock`, `server.pid`)
+        // are hidden with the rest: in a visible `AH_HOME` the control socket
+        // would otherwise be one `connect(2)` away (SDS1, note of 2026-11-25).
         if let Some(daemon_dir) =
             protected.daemon_step_up_factors.as_deref().and_then(std::path::Path::parent)
         {
-            for entry in entries_of_state_root(daemon_dir) {
+            for entry in entries_of_state_root(daemon_dir).chain(daemon_endpoints_of_state_root(
+                StatePlatform::Linux,
+                daemon_dir,
+            )) {
                 if !paths.contains(&entry) {
                     paths.push(entry);
                 }
@@ -3090,10 +3097,14 @@ impl ProcessManager {
         for path in &paths {
             if !path.exists() {
                 // Nothing to cover yet. A mount can only cover an existing
-                // path; the roots themselves are never hidden (they hold the
-                // daemon socket under `AH_HOME`; see
+                // path; the roots themselves are never hidden (they hold what
+                // the workload uses: the task-manager socket's
+                // `run/task-manager/` leaf, the agents' managed homes; see
                 // `ah_domain_types::agent_harbor_state`). An entry created
-                // later, while this sandbox runs, is NOT hidden from it. In
+                // later, while this sandbox runs, is NOT hidden from it: that
+                // includes a daemon endpoint bound by a daemon that starts or
+                // restarts during the session (issue
+                // `2026-11-25-a-daemon-endpoint-created-after-a-linux-sandbox-starts-is-visible-to-it`). In
                 // general the sandbox does not create a missing entry itself,
                 // because an empty placeholder would change how its owner
                 // creates it (a key file, a database). The exceptions are the
