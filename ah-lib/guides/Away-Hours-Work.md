@@ -135,6 +135,10 @@ into a schedule for you to check.
 - **Hunt for more.** `ah fleet hunt` starts a campaign; choose the kind by
   measured yield, and let the yield and precision floors stop it
   ([Issue-Hunting-Campaigns.md → Yield and stopping](../../specs/Fleet-Balance/Issue-Hunting-Campaigns.md#yield-and-stopping)).
+  The night hunt is one of the triggers in
+  [Issue-Hunting-Triggers.md](Issue-Hunting-Triggers.md); if hunting
+  triggers already exist, extend them rather than adding a second policy
+  for the night.
 - **Advance ready milestones** of approved plans whose next items need no
   decision, at the priority the plans already have.
 - **Dream.** A dreaming session reads past sessions for the decisions the
