@@ -5253,6 +5253,10 @@ impl DefaultServerDependencies {
                 notification_awaiters.clone(),
             );
             let _handle = reaper.spawn(ah_notification_routing::DEFAULT_REAPER_INTERVAL);
+            // RA-M7a: queue writes the daemon did not make wake their
+            // sessions' waiting monitors. Runs for the process's lifetime.
+            let _watch =
+                crate::session_queue::spawn_foreign_queue_write_watch(store.pool().clone());
         }
 
         // Create AHR event writer registry if recordings directory is configured

@@ -1,0 +1,36 @@
+{
+ "schema": "voice-poc.bulgarian.stress-pairs.v1",
+ "note": "Ten Bulgarian stress minimal pairs (research § 6, TTS quality check 2). Each pair is one written word with two stresses and two meanings; each reading has a carrier sentence whose context needs it. The TTS gets the sentence without stress marks. The acute accent below is for the key only. Proposed by an agent, not by a native speaker: the rater may strike a pair that is not a true minimal pair, and a struck pair is left out of the counts.",
+ "pairs": [
+  {"pair": "p01", "word": "вълна", "readings": [
+   {"stress": "въ́лна", "meaning": "wave", "sentence": "Голяма вълна заля брега."},
+   {"stress": "вълна́", "meaning": "wool", "sentence": "Пуловерът е изплетен от вълна."}]},
+  {"pair": "p02", "word": "пара", "readings": [
+   {"stress": "па́ра", "meaning": "steam", "sentence": "От чайника излиза гореща пара."},
+   {"stress": "пара́", "meaning": "coin, money", "sentence": "Нямам нито пара в джоба си."}]},
+  {"pair": "p03", "word": "роден", "readings": [
+   {"stress": "ро́ден", "meaning": "native", "sentence": "Това е моят роден град."},
+   {"stress": "роде́н", "meaning": "born", "sentence": "Той е роден през зимата."}]},
+  {"pair": "p04", "word": "замък", "readings": [
+   {"stress": "за́мък", "meaning": "castle", "sentence": "Посетихме стария замък на хълма."},
+   {"stress": "замъ́к", "meaning": "lock", "sentence": "Купих нов замък за вратата."}]},
+  {"pair": "p05", "word": "прави", "readings": [
+   {"stress": "пра́ви", "meaning": "makes, does", "sentence": "Той прави кафе всяка сутрин."},
+   {"stress": "прави́", "meaning": "straight (plural)", "sentence": "Линиите на чертежа са прави."}]},
+  {"pair": "p06", "word": "пари", "readings": [
+   {"stress": "па́ри", "meaning": "money", "sentence": "Нямаме достатъчно пари за ремонта."},
+   {"stress": "пари́", "meaning": "it burns, scalds", "sentence": "Чаят е толкова горещ, че пари."}]},
+  {"pair": "p07", "word": "атлас", "readings": [
+   {"stress": "а́тлас", "meaning": "atlas", "sentence": "Купих нов атлас на света."},
+   {"stress": "атла́с", "meaning": "satin", "sentence": "Роклята е ушита от червен атлас."}]},
+  {"pair": "p08", "word": "коли", "readings": [
+   {"stress": "ко́ли", "meaning": "cars", "sentence": "Пред къщата има две коли."},
+   {"stress": "коли́", "meaning": "slaughters", "sentence": "За празника дядо коли агне."}]},
+  {"pair": "p09", "word": "цели", "readings": [
+   {"stress": "це́ли", "meaning": "goals", "sentence": "Имаме ясни цели за годината."},
+   {"stress": "цели́", "meaning": "aims (verb)", "sentence": "Стрелецът цели точно в центъра."}]},
+  {"pair": "p10", "word": "бели", "readings": [
+   {"stress": "бе́ли", "meaning": "white (plural)", "sentence": "Тя носи бели обувки."},
+   {"stress": "бели́", "meaning": "peels", "sentence": "Мама бели картофи за супата."}]}
+ ]
+}

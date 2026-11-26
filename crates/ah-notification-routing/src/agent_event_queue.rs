@@ -571,6 +571,9 @@ impl AgentEventQueue {
         };
 
         tx.commit().await?;
+        // Readers waiting on this session's queue learn of the write only
+        // once it is committed (`crate::queue_signal`, RA-M7a).
+        crate::queue_signal::signal(org_id, session_id);
 
         Ok(NotificationEvent {
             id: id as EventId,
@@ -755,6 +758,9 @@ impl AgentEventQueue {
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
+        // Readers waiting on this session's queue learn of the write only
+        // once it is committed (`crate::queue_signal`, RA-M7a).
+        crate::queue_signal::signal(org_id, session_id);
 
         Ok(Supersession {
             replaced,
@@ -1078,6 +1084,9 @@ impl AgentEventQueue {
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
+        // Readers waiting on this session's queue learn of the write only
+        // once it is committed (`crate::queue_signal`, RA-M7a).
+        crate::queue_signal::signal(org_id, session_id);
 
         Ok(Retraction {
             retraction: NotificationEvent {

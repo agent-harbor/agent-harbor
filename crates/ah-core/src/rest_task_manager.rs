@@ -1053,6 +1053,7 @@ pub fn create_task_request_for_launch(
         )),
         sub_session_launch: None,
         priority: None,
+        origin_front_end: params.origin_front_end().cloned(),
         allowed_tools: None,
     }
 }
