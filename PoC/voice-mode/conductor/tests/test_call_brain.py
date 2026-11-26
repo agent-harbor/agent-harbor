@@ -96,3 +96,59 @@ def test_vuc_d1_parse_decision_and_note():
     assert brain_py.parse_decision("DECISION:\nNOTE: x") is None
     assert brain_py.parse_note(brain_py.strip_decision("DECISION: A.\nNOTHING")) is None
     assert brain_py.parse_note(brain_py.strip_decision("NOTE: found it.\nDECISION: A.")) == "found it."
+
+
+def test_vuc_d1_findings_on_a_prepared_call_are_phrased_for_the_ear():
+    """Window 2's verdict (2026-11-26): findings in plain words, no identifiers
+    unless the user asked for one; and no promise of a lookup it cannot make."""
+    text = brain_py.CALL_BRIEF
+    assert "plain words" in text and "why it matters" in text
+    for kind in ("pull request", "commit hashes", "file names", "ids"):
+        assert kind in text, kind
+    assert "unless the user asked" in text
+
+
+VERDICT = ("# Verdict\n\n## Question\n\nHow should M12 get its talker?\n\n## Decision\n\nWait for the PR "
+           "(option A).\n")
+
+
+def test_vuc_d1_the_verdict_prompt_asks_for_every_part():
+    prompt = brain_py.verdict_prompt(
+        [{"role": "assistant", "turn": 0, "text": "Shall we wait?"}, {"role": "user", "turn": 1, "text": "Yes, wait."}],
+        [{"turn": 2, "text": "Wait for the PR."}])
+    for part in ("## Question", "## Decision", "## Reasoning", "## Conditions and follow-ups", "## Still open",
+                 "## Confidence"):
+        assert part in prompt, part
+    assert 'User (turn 1): "Yes, wait."' in prompt and "Wait for the PR." in prompt
+    assert "exact option" in prompt and "plain words" in prompt
+    # It writes nothing itself: the reply is the verdict, the call server keeps it.
+    assert "Do not write" in prompt and "files" in prompt
+
+
+def test_vuc_d1_the_brain_answers_the_verdict_and_writes_nothing(tmp_path):
+    brain = start(tmp_path, [{"match": "yes, wait", "reply": VERDICT}])
+    try:
+        ask(brain, [{"type": "conversation_start"}, {"type": "user", "text": "Hello?"}], "r1")
+        reply = brain.post("/v1/brain/verdict", {
+            "transcript": [{"role": "assistant", "turn": 0, "text": "Shall we wait?"},
+                           {"role": "user", "turn": 1, "text": "Yes, wait."}],
+            "decisions": [{"turn": 2, "text": "Wait for the PR."}]})
+        assert reply["status"] == "completed" and reply["verdict"] == VERDICT.strip()
+        assert reply["elapsed"] >= 0
+        prompts = brain.thinker_prompts()
+        assert "final verdict" in prompts[-1] and "Wait for the PR." in prompts[-1]
+        # The workspace it reads is untouched: the brain writes no file.
+        assert list((tmp_path / "workspace").iterdir()) == []
+    finally:
+        brain.stop()
+
+
+def test_vuc_d1_a_verdict_before_any_update_still_carries_the_brief(tmp_path):
+    brain = start(tmp_path, [{"match": "yes, wait", "reply": VERDICT}])
+    try:
+        brain.post("/v1/brain/verdict", {"transcript": [{"role": "user", "turn": 1, "text": "Yes, wait."}],
+                                         "decisions": []})
+        (prompt,) = brain.thinker_prompts()
+        assert BRIEF.strip() in prompt and prompt.index(BRIEF.strip()) < prompt.index("final verdict")
+    finally:
+        brain.stop()

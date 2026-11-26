@@ -63,7 +63,8 @@ def read_pcm(path: Path) -> bytes:
         return w.readframes(w.getnframes())
 
 
-async def run_call(url, *, talker, fixtures, turn_timeout=60.0, end_timeout=30.0, opening_timeout=60.0):
+async def run_call(url, *, talker, fixtures, turn_timeout=60.0, end_timeout=30.0, opening_timeout=60.0,
+                   answer_after=3.0):
     """One staged call through the page's WebSocket; the report (see check())."""
     import aiohttp
 
@@ -105,6 +106,10 @@ async def run_call(url, *, talker, fixtures, turn_timeout=60.0, end_timeout=30.0
         ring = await wait_for(lambda e: e["type"] in ("ring", "error"), 30)
         if ring["type"] != "ring":
             raise RuntimeError(f"the call was not staged: {ring}")
+        # A person takes a moment to answer; the server warms the talker meanwhile.
+        rang = time.monotonic()
+        await asyncio.sleep(answer_after)
+        report["rang_secs"] = round(time.monotonic() - rang, 3)
         await ws.send_json({"type": "answer", "call_id": ring["call_id"]})
         opening = await wait_for(lambda e: e["type"] in ("transcript", "ended") and e.get("role") != "user",
                                  opening_timeout)
@@ -199,11 +204,14 @@ def main(argv=None):
     ap.add_argument("--talker", choices=["minicpm", "cascade"], required=True)
     ap.add_argument("--wav-dir", help="q1.wav, q2.wav, ... instead of say -o")
     ap.add_argument("--out", help="write the report (JSON) here")
+    ap.add_argument("--answer-after", type=float, default=3.0, metavar="SECS",
+                    help="how long the call rings before the smoke client answers, as a person would")
     opts = ap.parse_args(argv)
     with tempfile.TemporaryDirectory() as tmp:
         wavs = ([Path(opts.wav_dir) / f"q{i}.wav" for i in range(1, len(QUESTIONS) + 1)] if opts.wav_dir
                 else say_wavs(QUESTIONS, Path(tmp)))
-        report = asyncio.run(run_call(opts.server, talker=opts.talker, fixtures=list(zip(QUESTIONS, wavs))))
+        report = asyncio.run(run_call(opts.server, talker=opts.talker, fixtures=list(zip(QUESTIONS, wavs)),
+                                      answer_after=opts.answer_after))
     text = json.dumps(report, indent=1)
     if opts.out:
         Path(opts.out).write_text(text)

@@ -134,3 +134,52 @@ may delete it.
 
 - Stop the call server and the brain, killing only those PIDs.
 - Release the locks.
+
+### 7. A call about a real waiting session (brief_from_session.py)
+
+The operator's request of 2026-11-26: instead of a hand-written brief, a
+call about a fleet session that is waiting on his answer. The session
+belongs to another manager, so voice-mgr clears it with that manager first.
+Nothing is ever typed into or sent to the session.
+
+1. **Find it:** `fleet-campaign harvest > harvest.txt` lists every session
+   waiting for input, with its question (read from its transcript).
+2. **Snapshot its workspace, read-only:** a `git archive` of the relevant
+   repo's HEAD, streamed over ssh into a directory of your own, so nothing
+   is written on the session's host (never `git worktree add`, which writes
+   into its `.git`):
+   ```sh
+   ssh -o ControlPath=none HOST 'cd WS/agent-harbor && git rev-parse HEAD && date -u +%FT%TZ' > SNAPSHOT
+   ssh -o ControlPath=none HOST 'cd WS/agent-harbor && git archive --format=tar HEAD -- specs milestones issues' \
+     | tar -x -C snap/agent-harbor
+   ```
+   If the session's question or state changes before the call, take it again.
+3. **The brief:** the situation record from the report and the snapshot,
+   then the writer (gpu-server-001's model: needs gpu1-lock):
+   ```sh
+   ./run.sh session-brief --harvest harvest.txt --session HOST:ai:N \
+     --snapshot snap/agent-harbor --repo agent-harbor --revision SHA --taken-at TIME \
+     --workspace WS --out brief-session/
+   ```
+   It writes `situation.json`, `brief.md` and `summary.txt` (0600).
+4. **The thinking assistant** reads the snapshot (copied with rsync to
+   `~/call-demo.noindex/`), never the live checkout: step 3's command with
+   `--cwd ~/call-demo.noindex/<snapshot>` and `--brief .../brief-session/brief.md`.
+5. **The call server** stages calls from that brief:
+   `run.sh serve --brief-dir ~/call-demo.noindex/brief-session`.
+6. **After the call:** the decision stays in the call record and in the
+   thinking assistant's `verdict.md`. voice-mgr shows it to the operator;
+   only if he confirms it does the session's own manager relay it.
+
+### 8. Reading a call afterwards
+
+```sh
+~/.cache/agent-harbor/voice-poc/conductor/venv/bin/python ../conductor/call_analysis.py ~/call-demo.noindex/records/<call-id>
+```
+
+The report gives, per turn, where the time went (turn detection, the commit,
+the talker's first audio, the pacing to audible), the playback's underruns
+and the talker's chunk gaps, the thinking assistant's requests and
+outcomes, the numbers and identifiers the agent said that neither the brief
+nor a finding holds, the hosts' load during the call (sampled read-only
+every 15 s), and `verdict.md` against the decisions the conductor recorded.
