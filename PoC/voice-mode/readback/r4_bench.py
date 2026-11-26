@@ -248,7 +248,8 @@ def markdown(export: dict) -> str:
         f"max {lat['max']:.3f}); {'met' if s['checks']['latency_p90'] else 'NOT met'} (p90 <= 1.5 s).", "",
         "## Setup", "",
         f"- Client: {HOST} ({m['platform']}); model: gpu-server-001's llama.cpp ({m['server'].get('model_path')}, "
-        f"build {m['server'].get('build_info')}), temperature 0, top_p 1, seed 1234, thinking off, JSON schema.",
+        f"build {m['server'].get('build_info')}), temperature 0, top_p 1, seed 1234, thinking off, "
+        f"{'the JSON schema' if rev == 'rev3' else 'a compact-JSON grammar'}.",
         f"- Pre-registration commit {export['prereg_commit']}; corpus sha256 {export['corpus_sha256']}; "
         f"prompt {rev}, sha256 {export['prompt_sha256']}.",
         f"- Server timings per call (llama.cpp `timings`, medians; min-max): cache_n {t['cache_n']}, "

@@ -154,6 +154,13 @@ gpu-server-001's load was 121-140 during the run, and the server's own time
 per call had a median of 0.78 s; the reply's pretty-printed JSON about
 doubles the tokens generated.
 
+**Result, prompt revision 4 (2026-11-26, m4):** compact JSON. 39 of 40
+interpreted right (97.5 %), 1 asked about (2.5 %), 0 wrong commits, latency
+median 0.70 s (p10 0.49, p90 1.10): **PASS**
+([results/2026-11-26-m4-r4-fallback-rev4.md](results/2026-11-26-m4-r4-fallback-rev4.md)).
+gpu-server-001's load was 127-130, and llama.cpp reused no cached prompt
+(`cache_n` 0).
+
 ## Read-back latency (VUC-R1)
 
 The read-back's latency of
