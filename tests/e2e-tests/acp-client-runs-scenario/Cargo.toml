@@ -389,7 +389,7 @@ ah-analytics = { workspace = true }
 agentharborfs = { workspace = true }
 
 # NSP5 (`nsp5_contraction_e2e`): ah-cache-algebra, ah-named-starting-points
-# and ah-session-view, for named starting points prepared on the ZFS test
+# and ah-session-subset, for named starting points prepared on the ZFS test
 # dataset, their cache backends, and the session views the executor prepares
 # from them.
 ah-cache-algebra = { workspace = true }
@@ -404,7 +404,7 @@ ah-execution-profiles = { workspace = true }
 ah-named-starting-points = { workspace = true }
 ah-project-materializer = { workspace = true }
 ah-repo = { workspace = true }
-ah-session-view = { workspace = true }
+ah-session-subset = { workspace = true }
 
 # Scenario format support
 ah-config-types = { workspace = true }

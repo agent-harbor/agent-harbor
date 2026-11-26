@@ -165,6 +165,7 @@ pub mod plugin_frame_relay;
 pub mod plugin_frames;
 pub mod plugin_host_supervisor;
 pub mod plugin_install;
+pub mod plugin_intents;
 pub mod plugin_sessions;
 pub mod plugin_tenancy;
 pub mod plugin_webhook;

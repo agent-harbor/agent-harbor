@@ -2009,6 +2009,11 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       summary: The =manager.executor= key (=--manager-executor=, =AH_MANAGER_EXECUTOR=) names the executor an unpinned Manager runs on; absent, the standard selection decides.
       commits: pending
       approval: approved 2026-11-24 by operator (relayed by fm-mgr)
+    - spec: specs/REST-Service/API.md
+      sections: Who may decide, and the session listener
+      summary: A Manager session is recognized by its execution contract's launch caller kind (=manager=), checked on every Manager route, not by the =ah.manager.role= label; on a multi-tenant hub the Manager routes admit the session token for the session's own tenant and team, and the four AREQ ledger reads are refused until FM25 (the ledger is not tenant-scoped). Records the decision of the issue =2026-11-26-a-manager-fork-cannot-reply-on-a-hosted-hub-and-the-manager-marker-is-spoofable.org=, option 1.
+      commits: pending
+      approval: approved 2026-11-26 by operator (relayed by fm-mgr)
 
 *** Deliverables
     - [X] The multi-tenant bail removed from =manager_fresh_spawn.rs= (=install=, the =DeploymentMode::MultiTenant= refusal): a multi-tenant server, PostgreSQL-backed included, installs the Manager.
@@ -2049,10 +2054,38 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       allowed_mocks: LLM API Proxy scenario mock for the LLM only; a three-executor in-process fleet
       note: it builds the production request (=manager_task_request=) and submits it, minus the =managerFeed= setting, to the hub, so it covers the request's executor label and the hub's placement for a pinned launch on the hub's own executor; fork launches by the local launcher (which renders =managerFeed=) are FM21's tests. A pinned launch is local by design (Follow-ups 1).
 
+    - test_name: a_manager_on_a_hosted_hub_can_reply
+      file: crates/ah-rest-server/tests/manager_fork_reply.rs
+      description: On the hosted PostgreSQL hub a tenant's operator starts a conversation, the tenant's Manager session (launched by the server, so its contract's caller kind is =manager=) posts a reply with its session capability token, and the operator reads it as a Manager turn whose fork is the token's session, not the body's.
+      status: passed 2026-11-26
+      allowed_mocks: the executors are a database fleet nothing claims work from (no agent runs)
+      falsifying_mutation: taking the tenant from the default context instead of the session's makes it fail (checked 2026-11-26).
+    - test_name: a_manager_session_of_tenant_a_cannot_read_tenant_b
+      file: crates/ah-rest-server/tests/manager_fork_reply.rs
+      description: A Manager session of tenant A starts a conversation and posts a Manager turn in A's conversation, and gets 404 on every conversation route for tenant B's conversation and does not list it; B's conversation gains no Manager turn.
+      status: passed 2026-11-26
+      negative_control: A's own conversation is listed, readable and written by the same token.
+      falsifying_mutation: taking the tenant from the default context makes it fail (checked 2026-11-26).
+    - test_name: a_worker_carrying_the_manager_label_is_refused
+      file: crates/ah-rest-server/tests/manager_fork_reply.rs
+      description: A worker whose task carries =ah.manager.role= but whose contract caller kind is not =manager= gets 403 on every Manager route (conversations, turns, settle, reopen, =/areqs=, =/areqs/{key}=, =/active-branches=, =/initiatives=), on the hosted hub and on a single-user hub.
+      status: passed 2026-11-26
+      negative_control: the Manager session's own token reads its conversation on both hubs.
+      falsifying_mutation: recognizing a Manager by its label instead of its contract makes it fail (checked 2026-11-26).
+    - test_name: the_ledger_routes_are_refused_to_a_session_on_a_multi_tenant_hub
+      file: crates/ah-rest-server/tests/manager_fork_reply.rs
+      description: On the hosted hub a Manager session token gets 403 naming FM25 on the four ledger routes; on a single-user hub the same token is not refused.
+      status: passed 2026-11-26
+      falsifying_mutation: admitting the ledger routes on a multi-tenant hub makes it fail (checked 2026-11-26).
+    - test_name: a_single_user_manager_session_still_replies
+      file: crates/ah-rest-server/tests/manager_fork_reply.rs
+      description: A single-user hub's Manager session still posts a reply as the Manager, with its fork taken from the token.
+      status: passed 2026-11-26
+
 *** Follow-ups
     Found by FM22 (c) (2026-11-25).
     1. Open item, not a defect (mgr-seed-launch, FM21, answer of 2026-11-25). Intended for now: a seeded Manager is started by =ah manager tui= on the machine whose daemon hosts it; S's Claude Code transcript lives in that machine's working directory, so every fork of S runs there, through that daemon's own launcher, the one that renders =managerFeed= (=executor::manager_feed_cli_args=). =pinnedExecutor= names that daemon's own executor, never an enrolled one. =validate_manager_feed='s refusal on an enrolled executor STAYS: a remote executor would launch the agent without the feed stage. Remote delivery through the gateway's =ExecuteAgent= is NOT planned in FM21; it is needed only if a Manager is hosted on one server (e.g. the PostgreSQL hub, BRM1) while its seeded baseline lives on another machine, and then it is FM22's (placement and gateway: =hosted_placement.rs=, the =ExecuteAgent= request, the remote launcher), with FM21's two conditions: the env carried stays exactly =launchConfig.env= (named variables only; operator-env never travels) and the remote launcher renders the feed stage or refuses.
-    2. On a hosted multi-tenant hub a Manager fork cannot use its session capability token (=data_auth.rs=, the multi-tenant branch answers 401 for a local session or UI token), and would post with its owner's credential as an operator-authored turn. Researched 2026-11-26, not built: the gate cannot simply be widened, because the Manager marker is spoofable and most of these routes have no Manager check; the options and the decision needed are in =issues/2026-11-26-a-manager-fork-cannot-reply-on-a-hosted-hub-and-the-manager-marker-is-spoofable.org= (operator decision pending).
+    2. Done (2026-11-26; decision approved 2026-11-26 by operator, relayed by fm-mgr: option 1 of =issues/2026-11-26-a-manager-fork-cannot-reply-on-a-hosted-hub-and-the-manager-marker-is-spoofable.org=). A Manager session is the one whose execution contract's caller kind is =manager= (=data_auth::manager_session=), checked in the route layer on every Manager route; a hosted hub admits its token for the session's own tenant and team (no user, no organization role), and the =ah.manager.role= label is no longer trusted. A worker carrying the label is refused =403= on every route, single-user included. The four ledger routes (=/areqs=, =/areqs/{key}=, =/active-branches=, =/initiatives=) stay refused to a session token on a multi-tenant hub until FM25 (the ledger is not tenant-scoped). Evidence: the tests =a_manager_on_a_hosted_hub_can_reply=, =a_manager_session_of_tenant_a_cannot_read_tenant_b=, =a_worker_carrying_the_manager_label_is_refused=, =the_ledger_routes_are_refused_to_a_session_on_a_multi_tenant_hub= and =a_single_user_manager_session_still_replies= in =crates/ah-rest-server/tests/manager_fork_reply.rs= (Verification below).
     3. The AREQ ledger is global, and the evaluation scheduler and the inbox run only for the default tenant: another tenant's Manager answers conversations but does not evaluate its own inbox. This belongs to FM25.
 
 ** FM23: A Manager Starts Workers with the Ordinary CLI and Labels Them with Their Conversation (Bridge Manager BRM2)

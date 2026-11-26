@@ -58,21 +58,25 @@ def _diff(a, b):
 def turn_breakdown(rec) -> list[dict]:
     """Per user turn: end of speech -> turn end -> commit -> talker response -> first chunk -> audible."""
     trace = _trace(rec)
-    turns = sorted({e["turn"] for e in trace if e.get("stage") == "turn_complete" and e.get("turn")})
+    # An inbox call's reset items count their turns from 1 again: a turn is (item, turn).
+    turns = sorted({(e.get("item") or 0, e["turn"]) for e in trace
+                    if e.get("stage") == "turn_complete" and e.get("turn")})
     out = []
-    for n in turns:
-        pause = _first(trace, "vad_pause", n)
+    for item, n in turns:
+        sel = {"item": item or None}
+        pause = _first(trace, "vad_pause", n, **sel)
         eos = pause.get("vad_eos") if pause else None
-        done = _first(trace, "turn_complete", n)
-        commit = _first(trace, "commit_sent", n)
-        created = _first(trace, "talker_response_created", n, after=commit["t"] if commit else None)
+        done = _first(trace, "turn_complete", n, **sel)
+        commit = _first(trace, "commit_sent", n, **sel)
+        created = _first(trace, "talker_response_created", n, after=commit["t"] if commit else None, **sel)
         rid = created.get("response_id") if created else None
-        chunk = _first(trace, "talker_first_audio_chunk", n, response_id=rid) if rid else None
-        audible = _first(trace, "talker_audible_playback", n, response_id=rid) if rid else None
-        stt = _first(trace, "stt_result", n)
-        verdict = _first(trace, "smart_turn_verdict", n)
+        chunk = _first(trace, "talker_first_audio_chunk", n, response_id=rid, **sel) if rid else None
+        audible = _first(trace, "talker_audible_playback", n, response_id=rid, **sel) if rid else None
+        stt = _first(trace, "stt_result", n, **sel)
+        verdict = _first(trace, "smart_turn_verdict", n, **sel)
         t = lambda e: e["t"] if e else None  # noqa: E731
         out.append({
+            "item": item or None,
             "turn": n,
             "user": (stt or {}).get("text"),
             "how": (done or {}).get("how"),
@@ -123,6 +127,88 @@ def facts_vs_brief(rec) -> list[dict]:
     return out
 
 
+# A second agent heard in speech (the call is one mind: Voice-Channel.md, S4).
+# Only a second speaker reporting something: "the agent" is also often the subject
+# of a call (a coding agent), as in "so the agent never notices" (window 3b).
+_OTHER_AGENT = re.compile(r"\bthinking assistant\b|\b(the|my|our) (agent|assistant|colleague) (notes|noted|confirms|"
+                          r"confirmed|points out|pointed out|says|said|finds|found|reports|suggests|mentions|thinks|"
+                          r"checked|tells|told|explains|adds|added)\b", re.IGNORECASE)
+_OPTION = re.compile(r"\boption [A-Z]\b", re.IGNORECASE)
+
+
+def voice_breaks(rec) -> list[dict]:
+    """Spoken lines that refer to an agent or assistant: breaks of the single voice."""
+    return [{"turn": e.get("turn"), "text": e.get("text")} for e in rec.get("transcript") or []
+            if e.get("role") == "assistant" and _OTHER_AGENT.search(e.get("text") or "")]
+
+
+def guessed_options(rec) -> list[dict]:
+    """Replies that name an option to user words that named none: a reframing the talker
+    may have mapped to an option itself (window 3b: "optional" taken for option C)."""
+    out, last_user = [], None
+    for e in rec.get("transcript") or []:
+        if e.get("role") == "user":
+            last_user = e
+        elif (e.get("kind") == "reply" and last_user and last_user.get("turn") == e.get("turn")
+              and not re.match(r"\s*so:", e.get("text") or "", re.IGNORECASE)):  # a read-back is not a guess
+            if _OPTION.search(e.get("text") or "") and not re.search(r"\boptions?\b", last_user.get("text") or "",
+                                                                      re.IGNORECASE):
+                out.append({"turn": e.get("turn"), "user": last_user.get("text"), "reply": e.get("text")})
+    return out
+
+
+# Words every brief has (the template's headings and the call's own vocabulary):
+# not evidence that one item's facts leaked into another.
+_BRIEF_WORDS = {
+    "because", "before", "brief", "briefs", "decide", "decided", "decision", "decisions", "expected", "figures",
+    "identifiers", "matters", "option", "options", "others", "plain", "question", "questions", "recommend",
+    "recommendation", "recommended", "repositories", "session", "sessions", "should", "situation", "through",
+    "whether", "without", "within", "would", "could", "about", "their", "there", "which", "after", "being",
+    "between", "change", "choice", "nothing", "something", "waiting", "unknown", "answer", "answered",
+}
+_WORD = re.compile(r"[A-Za-z][A-Za-z'-]{4,}")
+
+
+def _item_terms(brief: str) -> set[str]:
+    """The facts (numbers, identifiers) and distinctive words (6+ letters, not brief vocabulary) of a brief."""
+    words = {w.lower() for w in _WORD.findall(brief or "") if len(w) >= 6} - _BRIEF_WORDS
+    return set(_FACT.findall(brief or "")) | words
+
+
+def items_report(rec) -> list[dict]:
+    """Per item of an inbox call (Voice-Channel.md § The Inbox Voice Mode, the experiment):
+    the seam (the previous item's end to this item's first audible word) and the
+    cross-item leaks (a fact or distinctive word of another item's brief, said during
+    this item and absent from its own brief). A heuristic list to check by hand."""
+    items = rec.get("items") or []
+    trace = _trace(rec)
+    terms = {i["n"]: _item_terms(i.get("brief") or "") for i in items}
+    out = []
+    for k, info in enumerate(items):
+        n = info["n"]
+        first = next((e for e in trace if e.get("stage") == "talker_audible_playback" and e.get("item") == n), None)
+        seam = None
+        if k and first is not None and items[k - 1].get("ended_rel") is not None:
+            seam = first.get("rel", 0.0) - items[k - 1]["ended_rel"]
+        spoken = [e for e in rec.get("transcript") or [] if e.get("item") == n and e.get("role") == "assistant"]
+        own = terms.get(n, set())
+        leaks, seen = [], set()
+        for e in spoken:
+            text = e.get("text") or ""
+            said = set(_FACT.findall(text)) | {w.lower() for w in _WORD.findall(text) if len(w) >= 6}
+            for other in items:
+                if other["n"] == n:
+                    continue
+                for fact in sorted((said & terms.get(other["n"], set())) - own):
+                    if (fact, other["n"]) not in seen:
+                        seen.add((fact, other["n"]))
+                        leaks.append({"fact": fact, "from_item": other["n"], "turn": e.get("turn"), "text": text})
+        out.append({"n": n, "title": info.get("title"), "end_reason": info.get("end_reason"),
+                    "decisions": info.get("decisions") or [], "open": info.get("open") or [],
+                    "duration": _diff(info.get("started_rel"), info.get("ended_rel")), "seam": seam, "leaks": leaks})
+    return out
+
+
 def _secs(v):
     return "—" if v is None else f"{v:.2f}"
 
@@ -141,8 +227,23 @@ def report(call_dir) -> str:
         lines.append("| turn | user | how | " + " | ".join(c.replace("_", " ") for c in cols) + " |")
         lines.append("|" + "---|" * (3 + len(cols)))
         for t in turn_breakdown(rec):
-            lines.append(f"| {t['turn']} | {t['user'] or ''} | {t['how'] or ''} ({t['smart_turn'] or '-'}) | "
+            turn = t["turn"] if t["item"] is None else f"{t['item']}.{t['turn']}"
+            lines.append(f"| {turn} | {t['user'] or ''} | {t['how'] or ''} ({t['smart_turn'] or '-'}) | "
                          + " | ".join(_secs(t[c]) for c in cols) + " |")
+        lines.append("")
+
+    if rec.get("items"):
+        lines += [f"## Items ({rec.get('arm')} arm, order {rec.get('order')})", ""]
+        for row in items_report(rec):
+            verdict = call_dir / f"verdict-{row['n']}.md"
+            lines.append(f"- item {row['n']}, {row['title']}: {_secs(row['duration'])} s, ended {row['end_reason']}"
+                         + (f"; seam {_secs(row['seam'])} s" if row["seam"] is not None else "")
+                         + (f"; decided: {' '.join(row['decisions'])}" if row["decisions"] else "")
+                         + (f"; open: {' '.join(row['open'])}" if row["open"] else "")
+                         + (f"; {verdict.name}" if verdict.exists() else f"; {verdict.name}: none"))
+            for leak in row["leaks"]:
+                lines.append(f"  - {leak['fact']!r} leaked from item {leak['from_item']} (turn {leak['turn']}): "
+                             f"\"{leak['text']}\"")
         lines.append("")
     for t in rec.get("timings") or []:
         lines.append(f"- page timing: turn {t.get('turn')} {t.get('what')} {_secs(t.get('secs'))} s")
@@ -200,6 +301,16 @@ def report(call_dir) -> str:
     else:
         flagged = facts_vs_brief(rec)
         lines += [f"- turn {f['turn']}: {f['fact']!r} in \"{f['text']}\"" for f in flagged] or ["(none flagged)"]
+    lines.append("")
+
+    lines += ["## Single voice", ""]
+    breaks = voice_breaks(rec)
+    lines += [f"- turn {b['turn']}: \"{b['text']}\"" for b in breaks] or ["(no spoken line refers to an agent)"]
+    guesses = guessed_options(rec)
+    if guesses:
+        lines.append("")
+        lines.append("Replies that named an option the user did not (check the mapping):")
+        lines += [f"- turn {g['turn']}: user \"{g['user']}\" -> \"{g['reply']}\"" for g in guesses]
     lines.append("")
 
     lines += ["## Hosts", ""]

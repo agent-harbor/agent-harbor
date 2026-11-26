@@ -4017,6 +4017,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             );
         }
         shutdown_uploader = uploader.clone();
+        // Where the upload state of each session is kept, for the marks of the
+        // sessions a server has not accepted yet (below).
+        let upstream_recordings_dir = recordings_dir.clone();
         let aggregator =
             ah_server::recorder::RecordingAggregator::with_uploader_and_recordings_index(
                 recordings_dir,
@@ -4073,6 +4076,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 pid_file_path.clone(),
                 Arc::clone(&recheck),
                 aggregator.upgrade_frames(),
+                upstream_recordings_dir.clone(),
             ));
             // The `eager` agent policy (`specs/Live-Upgrades.md` § Policy): the
             // runner of a session with an upgrade pending is asked to prepare

@@ -11,7 +11,7 @@
 //! stores on disk, WA3's baselines captured as ZFS snapshots through this
 //! checkout's snapshots daemon on the ZFS test dataset
 //! (`specs/Test-Filesystem.md` § "Real-ZFS tests stay on the test dataset"),
-//! session views cloned from them, and a session's first command run in the
+//! session subsets cloned from them, and a session's first command run in the
 //! Linux session sandbox. Every test fails, naming the remedy, when the ZFS
 //! test dataset or the daemon is missing; none skips.
 //!
@@ -61,9 +61,9 @@ use ah_project_materializer::{
     ProjectMaterializerPreparer, capability,
 };
 use ah_repo::test_helpers::multi_repo::WorkspaceFixture;
-use ah_session_view::abort_points::{ABORT_AT_ENV, PREPARATION_STAGES};
-use ah_session_view::{
-    CowProvider, ExecutorPlacement, SessionViewRequest, SessionViewStore, ZfsDaemonProvider,
+use ah_session_subset::abort_points::{ABORT_AT_ENV, PREPARATION_STAGES};
+use ah_session_subset::{
+    CowProvider, ExecutorPlacement, SessionSubsetRequest, SessionSubsetStore, ZfsDaemonProvider,
 };
 use serde_json::{Value, json};
 
@@ -344,7 +344,7 @@ fn preparer(ws: &Ws, mode: CacheMode) -> Preparer {
     let owner = std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "ah-local".into());
     let provider: Arc<dyn CowProvider> =
         Arc::new(ZfsDaemonProvider::new(ws.client.clone(), owner, 3600));
-    let views = SessionViewStore::new(state.views_dir(), Some(provider)).expect("views");
+    let views = SessionSubsetStore::new(state.subsets_dir(), Some(provider)).expect("views");
     Preparer::new(
         state,
         materializer(&ws.dirs),
@@ -460,7 +460,7 @@ fn prepared(outcome: PreparationOutcome) -> Publication {
 fn teardown(preparer: &Preparer, log: &mut TestLog) {
     let views = preparer.views();
     for record in views.instances().unwrap() {
-        if record.phase == ah_session_view::InstancePhase::Published {
+        if record.phase == ah_session_subset::InstancePhase::Published {
             views.end_session(&record.id).unwrap();
         }
     }
@@ -499,7 +499,7 @@ impl Drop for ReleaseOnPanic<'_> {
     }
 }
 
-/// Start a session from `publication`: a session view cloned from its
+/// Start a session from `publication`: a session subset cloned from its
 /// baseline, then the session's first command in the session sandbox, which
 /// prints every repository's built output. Returns the instance id and the
 /// output.
@@ -510,7 +510,7 @@ async fn start_session(
 ) -> (String, String) {
     let view = preparer
         .views()
-        .prepare(&SessionViewRequest {
+        .prepare(&SessionSubsetRequest {
             session_id: session.to_string(),
             baseline_id: publication.baseline_id.clone(),
             selection: publication.closure.clone(),
@@ -1133,7 +1133,7 @@ async fn nsp3_crash_helper() {
     let backend = shipped_backend(&state, CacheMode::WholeWorkspace).expect("backend");
     let owner = std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "ah-local".into());
     let provider: Arc<dyn CowProvider> = Arc::new(ZfsDaemonProvider::new(client, owner, 3600));
-    let views = SessionViewStore::new(state.views_dir(), Some(provider)).expect("views");
+    let views = SessionSubsetStore::new(state.subsets_dir(), Some(provider)).expect("views");
     let preparer = Preparer::new(
         state,
         materializer(&PreparerDirs {

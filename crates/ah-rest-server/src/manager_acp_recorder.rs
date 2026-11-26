@@ -176,6 +176,7 @@ impl StoreRecorder {
                 head_snapshot: None,
                 activity: Default::default(),
                 priority: Default::default(),
+                origin_front_end: Default::default(),
                 description: None,
                 handle: None,
                 withheld: Vec::new(),

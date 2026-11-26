@@ -3,7 +3,7 @@
 
 //! VAM-M1: the VCS activity metrics commit cache and last report
 //! (`specs/VCS-Activity-Metrics.md` § "Computation and cost"; migration
-//! `20261126001100_vcs_activity_metrics`).
+//! `20261126001200_vcs_activity_metrics`).
 //!
 //! # Mocks
 //!

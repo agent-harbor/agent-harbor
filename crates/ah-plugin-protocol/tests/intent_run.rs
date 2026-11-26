@@ -78,3 +78,46 @@ fn an_intent_slot_action_carries_its_url() {
         golden
     );
 }
+
+/// A viewer takes an `intent` action only for an `agent-harbor://` URL of at
+/// most 2048 bytes with no control character; any other is no action
+/// (`specs/Intents.md` § A status row widget's `intent` action).
+#[test]
+fn an_intent_action_is_taken_only_for_an_agent_harbor_url() {
+    use ah_plugin_protocol::messages::SlotAction;
+    use ah_plugin_protocol::slot::StatusWidgetAction;
+    let action = |url: Option<&str>| SlotAction {
+        kind: "intent".to_string(),
+        panel: None,
+        command: None,
+        href: None,
+        url: url.map(str::to_string),
+        extra: Default::default(),
+    };
+    let popup = "agent-harbor://session/01JDX7Q3ABCDEF/popup/cost";
+    assert_eq!(
+        StatusWidgetAction::from_wire(&action(Some(popup))),
+        Some(StatusWidgetAction::Intent(popup.to_string()))
+    );
+    assert_eq!(
+        StatusWidgetAction::from_wire(&action(Some("AGENT-HARBOR://account-limits"))),
+        Some(StatusWidgetAction::Intent(
+            "AGENT-HARBOR://account-limits".to_string()
+        ))
+    );
+    for refused in [
+        None,
+        Some("https://example.com/"),
+        Some("file:///etc/passwd"),
+        Some("agent-harbor:/x"),
+        Some("agent-harbor://task/abc\u{1b}[2Jdef"),
+    ] {
+        assert_eq!(
+            StatusWidgetAction::from_wire(&action(refused)),
+            None,
+            "{refused:?}"
+        );
+    }
+    let long = format!("agent-harbor://task/{}", "a".repeat(2048));
+    assert_eq!(StatusWidgetAction::from_wire(&action(Some(&long))), None);
+}

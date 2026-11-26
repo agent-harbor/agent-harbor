@@ -914,6 +914,7 @@ impl SessionStore for ScenarioSessionStore {
                         logs: format!("/api/v1/sessions/{}/logs", session_id),
                     },
                     priority: request.priority.unwrap_or_default(),
+                    origin_front_end: Default::default(),
                     allowed_tools: request.allowed_tools.clone(),
                 };
 

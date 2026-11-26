@@ -46,8 +46,8 @@ use ah_project_materializer::{
 };
 use ah_rest_api_contract::ContractContraction;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use ah_session_view::ZfsDaemonProvider;
-use ah_session_view::{CowProvider, ExecutorPlacement, SessionViewStore};
+use ah_session_subset::ZfsDaemonProvider;
+use ah_session_subset::{CowProvider, ExecutorPlacement, SessionSubsetStore};
 
 use crate::config::DeploymentMode;
 use crate::state::AppState;
@@ -292,7 +292,7 @@ fn open_preparer(
         shipped_backend(&state, publication.backend.mode).map_err(|error| error.to_string())?;
     // `ZfsDaemonProvider` is the only `CowProvider` implemented so far, and
     // it is `#[cfg(any(target_os = "linux", target_os = "macos"))]`-gated in
-    // `ah-session-view` (see its module doc's "Known defect": session views
+    // `ah-session-subset` (see its module doc's "Known defect": session subsets
     // are not yet wired to the platform's real providers, so a host without
     // the ZFS daemon client — Windows included — takes the fallback path
     // below regardless of what the caller asked for).
@@ -314,12 +314,12 @@ fn open_preparer(
     let provider: Option<Arc<dyn CowProvider>> = {
         // No `CowProvider` exists for this platform yet, so a caller's
         // request is honored the same way a request without one is: the
-        // fallback path in `SessionViewStore::new` below.
+        // fallback path in `SessionSubsetStore::new` below.
         let _ = copy_on_write;
         None
     };
-    let views =
-        SessionViewStore::new(state.views_dir(), provider).map_err(|error| error.to_string())?;
+    let views = SessionSubsetStore::new(state.subsets_dir(), provider)
+        .map_err(|error| error.to_string())?;
     let client = ProjectMaterializerClient::new(materializer)
         .map_err(|error| format!("cannot use the plain Git materializer: {error}"))?;
     let options = PreparerOptions {

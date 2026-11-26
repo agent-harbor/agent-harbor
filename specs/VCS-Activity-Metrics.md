@@ -752,7 +752,7 @@ three windows, recomputed per pass; `1d` revisited after use).
 commit id and the two versions of `ah_vcs_activity_info`: author email and
 date, signing-key feature, parents count, patch-id digest, message digest,
 and lines per `(file_type, change)`. As implemented (amended in VAM-M1, approval pending operator review): the
-cache (`vcs_activity_commits`, migration `20261126001100`) also keeps the
+cache (`vcs_activity_commits`, migration `20261126001200`) also keeps the
 author name (`%an`), read only to match a `.mailmap` entry that names the
 commit's author (gitmailmap's fourth form) and never counted or exported;
 the signing-key feature waits for VAM-M3. A second table,

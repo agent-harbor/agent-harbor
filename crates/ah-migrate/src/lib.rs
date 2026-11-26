@@ -851,7 +851,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The VCS activity metrics consumer's commit cache and last report
 /// (VCS-Activity-Metrics.md "Computation and cost"; migration
-/// `20261126001100_vcs_activity_metrics`), which only a single-tenant daemon
+/// `20261126001200_vcs_activity_metrics`), which only a single-tenant daemon
 /// or server keeps: a multi-tenant server refuses to start with
 /// `vcs-activity-metrics.enabled = true`, so no hosted path reads or writes
 /// them:
@@ -3257,6 +3257,18 @@ async fn converge_session_delivery_policy(
                     )
                     .await?;
                 }
+                // `cloud_session_events` (CLD-M4) is unserved like the tables
+                // above but its `bigserial` is `seq`, not `id`: without this
+                // the request role kept the schema-wide USAGE/SELECT on
+                // `cloud_session_events_seq_seq` and the hosted boot check
+                // refused every hosted server.
+                converge_owned_sequence_acl(
+                    transaction.as_mut(),
+                    &format!("{schema}.\"cloud_session_events\""),
+                    "seq",
+                    None,
+                )
+                .await?;
 
                 // `start_token_uses` is the chat start-token JTI anti-replay
                 // set. The platform keeps it out of org RLS on purpose as a
