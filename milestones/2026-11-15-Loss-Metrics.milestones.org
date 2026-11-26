@@ -5,7 +5,7 @@
   :manager: @selection-and-accounts
   :next_steps: LSM2 is implemented, reviewed and verified (see its Verification and Notes); it stays partially_completed because three inputs it needs in production do not exist yet. LSM3 (the at-risk gauge) is completed and reviewed 2026-11-16. LSM5 (backtest) is completed 2026-11-16 over the EWS2 fixture (4 of 47 at 5%; the fresh Prometheus export and the CCL backtest are open, see its Notes). Next: LSM6. LSM4 is `lsm-b@loss-metrics` (nixos-ci-bare-001). Both drivers are pinned to the Claude account account-C, which resets on Monday 2026-11-16 (`fleet-campaign launch --account`). The manager then does the dotfiles link in losses.md and LSM7. Open for the manager (LSM2 Notes, "Review 2026-11-15"): the standing source (MRP16), a source of banked-reset claims, the proxy's access to the hub's history route (LSM2b, in progress 2026-11-25: the =account-limits:read= scope), and the 400-series bound against the fleet's worst case.
   :last_updated: 2026-11-25
-  :current_milestone: LSM6
+  :current_milestone: LSM8
   :executive_summary: Two losses are made visible in Prometheus. Unspent Limits Loss (ULL) is the quota of a limit window that was never spent before the window reset, summed per account, agent and window kind. Cold Cache Loss (CCL) is the extra cost of the turns that rebuilt a provider prompt cache after the cache expired or after the session moved to another account. Neither has an Agent Harbor spec today: CCL is defined in the operator's dotfiles document docs/development-economics/losses.md only, and ULL is not defined anywhere. The recorded baseline for ULL is 4 of 47 completed weekly windows (2026-11-02..14, 0.76 account-weeks) that ended with more than 5% unspent and were never limited (7 of the 47 ended below 100% and were never limited at any unspent share; manager's correction, 2026-11-16). This plan writes both definitions into a new spec, exports both from the proxy and the hub, adds the infra alert and dashboard rules and backtests the numbers on the recorded series.
   :END:
 
@@ -70,7 +70,7 @@
   | nixos-ci-bare-003 (lsm-a, fresh)| LSM2, LSM3, LSM5, LSM6    | the limit-window chain: rollover, gauge, backtest, infra rules; one Rust build at a time |
   | nixos-ci-bare-001 (lsm-b, fresh)| LSM4                      | the proxy-side cache loss; independent of the limit chain |
   | (manager)                      | LSM1, LSM7                | spec text and the operator's confirmation; landing through infra and agent-upgrades |
-  | nixos-ci-bare-003 (selmetrics@selection-and-accounts) | LSM2b | the proxy's read of the hub's history (assigned 2026-11-25), branch =selmetrics= |
+  | nixos-ci-bare-003 (selmetrics@selection-and-accounts) | LSM2b, LSM8 | the proxy's read of the hub's history; the loss metrics end to end (assigned 2026-11-25), branch =selmetrics= |
 
 * Milestones
 
@@ -450,7 +450,7 @@
 
 ** LSM2b: The proxy reads the hub's limit history (the loss counters fill)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: LSM2
    :complexity: small
    :requires: os.linux
@@ -507,8 +507,9 @@
       (=--scope account-limits:read=); doc comments of =server_verifier.rs= and
       =IssueServiceTokenRequest=.
     - [X] Independent review with mutations; every finding fixed or recorded (see Verification and Notes, "Review").
-    - [ ] Landed through the queue (docs first, then the code).
-    - [ ] Deploy note below followed on the fleet (the manager's deploy; LSM7 checks it).
+    - [X] Landed through the queue (docs first, then the code): docs a3cdc50edba5 as
+      2085d592e82a (2026-11-25), code e8b1ef599135 as aa2a7cb87a76 (2026-11-26).
+    - The deploy note below is the deployer's to follow; LSM8 verifies the result on the fleet.
 
 *** Verification
     - test_name: test_a_write_only_proxy_token_is_refused_the_history_read
@@ -583,7 +584,10 @@
     - *Executor.* =selmetrics@selection-and-accounts= on nixos-ci-bare-003, branch =selmetrics=,
       assigned 2026-11-25 by the selection-and-accounts manager (the operator's addition: the
       fix holds at the token scope and at the data-auth layer, not at one of them).
-    - *Docs slice landed* 2026-11-25: a3cdc50edba5 as 2085d592e82a.
+    - *Landed.* Docs a3cdc50edba5 as 2085d592e82a (2026-11-25T11:15:58Z); code e8b1ef599135 as
+      aa2a7cb87a76 (2026-11-26T03:34:33Z), after one R2 bounce (the branch lacked the merge of its
+      own previous landing) and a regenerated =public-repo/api/openapi.json= (the contract's
+      scope docs).
     - *Regression check of LSM2's exporter test.* =test_exporter_serves_the_loss_series_with_bounded_labels=
       (LSM2, =FixtureHub=: the exporter fills from a hub answering 200) passes with LSM2b, in
       the =loss_metrics_export= runs of 2026-11-25 and 2026-11-26 (11 run, 11 passed).
@@ -1215,3 +1219,127 @@
       =account-A=, =account-B=); =account-C= is active.
     - The pin does not make an account immune to its 5-hour limit; the drivers stop and
       wait on it like any session.
+
+** LSM8: The loss metrics work end to end in production
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: LSM2b
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+   The operator, 2026-11-25 (relayed by the selection-and-accounts manager): "You also need to
+   fix everything to make the loss metrics properly working and adequately organized in
+   Grafana." And, on the history source: "We can consider supporting other time-series
+   databases as well, especially if they support our use cases better than Prometheus." This
+   milestone owns the proxy side; the Grafana dashboards are observability-mgr's (OBS-M13 and
+   the loss dashboard), told the exact metric names when each part lands.
+
+   *What was measured (the manager, macbook-2012, 2026-11-25).* The proxy's ledger
+   =/var/lib/agent-harbor-llm-proxy/ca/cold-cache-ledger.jsonl= exists, is 756 MB after 25
+   days and is still written; =/metrics= has no =ah_llm_proxy_cold_cache_*= series after
+   65,724 successful requests and 593 capture sessions. The proxy binary contains the ULL code;
+   its loss series are empty because its token could not read the hub's history (LSM2b).
+
+   *What the code says (read 2026-11-26; this executor cannot read the proxy's state directory
+   on macbook-2012).*
+   - The wiring is complete: every completed exchange is recorded (=record_cold_cache= in
+     =remote/injection.rs=), the feed opened on the state directory replays the ledger at start
+     (=open_cold_cache_feed=, =ColdCacheFeed::open=), and =/metrics= renders that feed's
+     snapshot. The three families are written only once a turn is classified cold
+     (=render_cold_cache_loss=), so no series means no turn was ever classified cold.
+   - The start reads the whole file into one string and parses every entry before serving
+     (=AccountCacheLedger::resume=); it keeps no entry in memory afterwards (=retain: false=).
+     At 756 MB that is a slow start and a transient allocation of the file's size and more.
+   - Likely cause, to be confirmed by D1 and D2: a turn is paired with the previous served turn
+     of its AH session (LOSS-AREQ3, "Honest limits": interleaved conversations are new
+     prefixes). Agents interleave side requests between main turns, so a main turn's
+     predecessor is usually another conversation, the turn is =new_prefix=, and nothing is
+     ever cold. The class counter (D1) shows this in production without reading the ledger.
+
+*** Deliverables
+    - [X] D1. The class counter =ah_llm_proxy_cold_cache_classified_turns_total{class}=
+      (LOSS-AREQ4): seven classes, zero-born, no agent, account or session label; pinned in
+      =tests/admin_surface.rs=.
+    - [X] D2. The offline report =llm-api-proxy cold-cache-ledger report --state-dir <dir>=
+      (LOSS-AREQ4): class counts, cold turns by cause, and how many =new_prefix= turns would
+      continue an earlier served turn of the session; streaming, read-only. The operator (or
+      the proxy's user) runs it on macbook-2012 and the numbers go to the open point of
+      =specs/Loss-Metrics.md= on the predecessor rule.
+    - [ ] D3. The predecessor rule, only after the operator decides it on D2's numbers (the
+      open point in =specs/Loss-Metrics.md=); not built before.
+    - [ ] D4. Ledger retention (LOSS-AREQ4, Design "Classifier counters and ledger
+      retention"): checkpoint plus segments of 64 MiB, at most one older segment, sessions idle
+      7 days leave the checkpoint, a start that reads the checkpoint and streams the newer
+      entries; the existing 756 MB file is read once, as the first segment, then rotated.
+    - [ ] D5. ULL with the real binary: LOSS-T-19 (=serve-remote= with a hub verifier and a
+      read-scoped token exports both ULL families); after the deploy of LSM2b, the fleet shows
+      both families (with LSM7's fleet check).
+    - [X] D6. The standing fallback stated as a lower bound in =specs/Loss-Metrics.md= (Design,
+      "Standing is a lower bound"); MRP16 does not exist in code, the fault-span fallback stays.
+    - [X] D7. The proposed requirement LOSS-AREQ5 (a time-series database as a history source,
+      backend-neutral, with the retention table, the test plan and the missing inputs); no
+      code.
+    - [ ] D8. observability-mgr told the metric names when each part lands (LSM2b's two ULL
+      families: told with the LSM2b report).
+
+*** Verification
+    - test_name: test_every_turn_is_counted_under_its_class
+      file: crates/llm-api-proxy/tests/cold_cache_loss.rs
+      description: LOSS-T-17. A ledger with two interleaved conversations in one session: each class counted as a hand-count says; the seven series at 0 before any turn; the offline report prints the same counts and the number of =new_prefix= turns that continue an earlier turn of the session.
+      status: passing 2026-11-26 (nextest, llm-api-proxy, binaries cold_cache_loss and admin_surface and the observability unit tests: 40 run, 40 passed after the review's fixes; the report also through the real binary's =--json=)
+      allowed_mocks: none (recorded ledger exchanges, the real exporter and report)
+      falsifying_mutation: LOSS-MUT-9 (=new_prefix= not counted): red at the class count. Observed 2026-11-26: red (left [1, 1, 1, 0, 1, 1, 1], right [1, 1, 1, 2, 1, 1, 1]).
+      vacuity_guard: the ledger holds at least one turn of every class.
+    - test_name: test_the_report_looks_back_seven_turns_before_the_previous_one
+      file: crates/llm-api-proxy/tests/cold_cache_loss.rs
+      description: LOSS-T-17, the report's look-back. A =new_prefix= follow-up is matched against the 7 served turns before the immediately preceding one (a match 8 served turns back counts, one 9 back does not), a refused turn takes no place in the window, and a match that cached nothing is reported and reclassified =nothing_was_warm=; the other match is reclassified =cold= (a gap).
+      status: passing 2026-11-26 (with the review's fixes: cold_cache_loss, admin_surface and the observability unit tests, 40 run, 40 passed)
+      allowed_mocks: none (recorded ledger exchanges, the real report)
+      falsifying_mutation: the window never drops a turn (unbounded look-back): red at the match count (3, not 2). Observed 2026-11-26: red (=new_prefix_with_an_earlier_match: 3=).
+      vacuity_guard: the three follow-ups are =new_prefix= under the current rule.
+    - test_name: test_the_ledger_rotates_and_a_restart_keeps_the_counters
+      file: crates/llm-api-proxy/tests/cold_cache_loss.rs
+      description: LOSS-T-18. Driven past the segment bound, the state directory holds at most two segments and one checkpoint; a restart after the rotation exports the same counters as before it; a session idle past the retention period starts again with =first_turn=; a ledger from before the checkpoint existed is read once and rotated.
+      status: pending
+      allowed_mocks: none (the real feed on a temporary state directory); a fake clock for the retention period
+      falsifying_mutation: LOSS-MUT-10 (the checkpoint omits the totals) and LOSS-MUT-11 (no rotation) each turn it red.
+      vacuity_guard: the run writes more than two segments' worth of entries, so a missing rotation shows.
+    - test_name: serve_remote_exports_the_unspent_limit_loss_from_the_hub
+      file: crates/llm-api-proxy/tests/admin_surface.rs
+      description: LOSS-T-19. The real =serve-remote= binary, its token verifier on the real hub in process, a service token with =account-limits:read=: after a window the proxy reported has ended, =/metrics= carries both ULL families with the loss; with a write-only token it carries none.
+      status: pending
+      allowed_mocks: the simulated provider of =admin_surface.rs= (its header's justification)
+      falsifying_mutation: the history source not wired in =main.rs=: red at the families.
+      vacuity_guard: the hub answers the history read with the reported rows before the scrape.
+    - test_name: fleet check (with LSM7)
+      file: https://high-mem-server.home.arpa:9090 (Prometheus)
+      description: After the deploys: both ULL families on macbook-2012:9111; the class counter, and with it why no turn is cold; the ledger directory within its bound.
+      status: pending
+      allowed_mocks: none
+
+*** Notes
+    - *Executor.* =selmetrics@selection-and-accounts= on nixos-ci-bare-003, branch
+      =selmetrics=, assigned 2026-11-25 by the selection-and-accounts manager, after LSM2b.
+    - *D1 and D2 (2026-11-26).* The class counter is
+      =ah_llm_proxy_cold_cache_classified_turns_total{class}=, written by
+      =render_cold_cache_classes= from the first scrape; =tests/admin_surface.rs= now pins
+      50 =serve-remote= families and checks that the three loss families are still absent
+      before the first cold turn while the class counter is there at 0. The report is
+      =llm-api-proxy cold-cache-ledger report --state-dir <dir> [--json]=; it reads
+      =cold-cache-ledger.jsonl= line by line and never writes. For the operator on
+      macbook-2012 (as the proxy's user, which can read its state directory):
+      =llm-api-proxy cold-cache-ledger report --state-dir /var/lib/agent-harbor-llm-proxy/ca=.
+    - *Review of D1 and D2 (2026-11-26, independent, read-only).* No blocker. Fixed: the
+      report's diagnostic now matches as the proposed rule would (the most recent earlier turn
+      whose full-prefix fingerprint is in this turn's chain, no warmth filter) and reports what
+      those turns would be classified as against it, not only a count; the look-back window is
+      pinned by its own test; ledger errors name the line and the file; the report reads bytes,
+      so a line cut mid-character while the proxy writes is a torn tail; the JSON counts are
+      keyed by class; =specs/Remote-LLM-Proxy.md= § Metrics lists the four cold-cache families
+      (and no longer calls the usage families unexported). For D4: the report must read the
+      checkpoint and the segments too.
+    - *Order.* Docs slice first (this entry, =specs/Loss-Metrics.md= LOSS-AREQ4, LOSS-AREQ5,
+      the design bullets, the open point, LOSS-T-17 to LOSS-T-19, ledger row R72); then D1 and
+      D2 together (they share the class names), then D4, then D5. D3 waits for the
+      operator's decision.

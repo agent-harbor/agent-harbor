@@ -997,6 +997,48 @@ pub fn inherited_branch_view() -> Option<BranchView> {
     }
 }
 
+/// Where the enclosing branch's working copy holds `path`, for a provider
+/// that must snapshot that branch's current state (`specs/CLI/snapshot.md`
+/// § `ah branch create`, "Parent").
+///
+/// Inside a branch bound over its source path, the source path shows the
+/// branch only in this process's mount namespace. A provider whose snapshot
+/// is taken by a daemon outside that namespace (the Btrfs snapshots daemon)
+/// or by path inside a filesystem whose branches are directories
+/// (AgentHarborFS) would otherwise capture the source the branch was made
+/// from. The branch context names the provider path that a snapshot of this
+/// branch must resolve (`AH_BRANCH_EXEC_PATH`), and the same relative path
+/// under it is `path` inside the branch.
+///
+/// `None` when this process is not confirmed inside a branch bound over its
+/// source ([`claim_presence`]), or `path` lies outside that source: the
+/// caller then snapshots `path` itself, as for a root branch.
+pub fn enclosing_provider_path(path: &Path) -> Option<PathBuf> {
+    let view = inherited_branch_view()?;
+    if claim_presence(&view) != ViewPresence::Inside {
+        return None;
+    }
+    provider_path_within(&view, path)
+}
+
+/// [`enclosing_provider_path`] for a given view, without the presence check.
+fn provider_path_within(view: &BranchView, path: &Path) -> Option<PathBuf> {
+    match view {
+        BranchView::BoundOverSourcePath {
+            exec_path,
+            source_path,
+        } => {
+            let relative = path.strip_prefix(source_path).ok()?;
+            Some(if relative.as_os_str().is_empty() {
+                exec_path.clone()
+            } else {
+                exec_path.join(relative)
+            })
+        }
+        BranchView::AtProviderPath(_) => None,
+    }
+}
+
 /// Exit the way `status` says the command ended.
 ///
 /// A signal death is re-raised on ourselves rather than turned into an exit
@@ -1406,6 +1448,39 @@ async fn run_in_bound_view(
 
 #[cfg(test)]
 mod tests {
+    /// A path inside a branch bound over its source maps to the same
+    /// relative path under the branch's provider path; a path outside the
+    /// source, or a branch at its provider path (nothing is bound over the
+    /// source), maps to nothing.
+    #[test]
+    fn a_path_inside_a_bound_branch_maps_to_its_provider_path() {
+        let view = BranchView::BoundOverSourcePath {
+            exec_path: PathBuf::from("/mnt/btrfs/ah_workspace_b"),
+            source_path: PathBuf::from("/mnt/btrfs/ws"),
+        };
+        assert_eq!(
+            provider_path_within(&view, Path::new("/mnt/btrfs/ws")),
+            Some(PathBuf::from("/mnt/btrfs/ah_workspace_b"))
+        );
+        assert_eq!(
+            provider_path_within(&view, Path::new("/mnt/btrfs/ws/sub/dir")),
+            Some(PathBuf::from("/mnt/btrfs/ah_workspace_b/sub/dir"))
+        );
+        assert_eq!(
+            provider_path_within(&view, Path::new("/mnt/btrfs/other")),
+            None
+        );
+        assert_eq!(
+            provider_path_within(&view, Path::new("/mnt/btrfs/wsx")),
+            None
+        );
+        let at_provider = BranchView::AtProviderPath(PathBuf::from("/tmp/worktree"));
+        assert_eq!(
+            provider_path_within(&at_provider, Path::new("/tmp/worktree")),
+            None
+        );
+    }
+
     use super::*;
 
     fn env_of<'a>(

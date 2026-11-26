@@ -77,7 +77,7 @@ describe('X6 marketplace install', () => {
       expect((e as InstallRejected).reason.kind).toBe('incompatible-interface');
     }
 
-    const futureMinor = { ...githubManifest(), id: 'gh-1_5', protocol: '1.5' };
+    const futureMinor = { ...githubManifest(), id: 'gh-1_6', protocol: '1.6' };
     try {
       planInstall(host, futureMinor);
       throw new Error('should have rejected');

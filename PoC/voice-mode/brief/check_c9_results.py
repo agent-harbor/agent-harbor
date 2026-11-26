@@ -265,8 +265,12 @@ def identifier_tokens(text: str) -> list[str]:
 
 
 def sources_text(rec: dict, part: str) -> str:
-    """What the talker knew when it said `part` (delegation.sources_of)."""
+    """What the talker knew when it said `part` (delegation.sources_of).
+    A record with `prompt_extra` (the nudging study's N3 fact list, a
+    further system item) has it among the sources too."""
     parts = [f"[instructions]\n{rec['instructions']}", f"[call brief summary]\n{rec['brief_item']}"]
+    if rec.get("prompt_extra"):
+        parts.append(f"[allowed facts]\n{rec['prompt_extra']}")
     if part == "r2":
         parts.append(f"[finding]\n{rec['finding_item']}")
     return "\n\n".join(parts)

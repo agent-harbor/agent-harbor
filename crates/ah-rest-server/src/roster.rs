@@ -95,7 +95,10 @@ pub(crate) enum RosterRow {
     Absent,
     /// The row, and the state of its persisted agent configuration (which
     /// decides whether the recording may supply the session's agent).
-    Present { session: Arc<Session>, agent_config: PersistedAgentConfigState },
+    Present {
+        session: Arc<Session>,
+        agent_config: PersistedAgentConfigState,
+    },
 }
 
 /// A recording's folded summary, as the session list reads it.
@@ -163,7 +166,9 @@ impl RosterState {
     }
 
     fn written(&self) -> std::sync::MutexGuard<'_, Option<HashSet<String>>> {
-        self.written_while_seeding.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.written_while_seeding
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -209,7 +214,13 @@ pub(crate) fn active_statuses() -> impl Iterator<Item = SessionStatus> {
 /// describe none (no row known and no listable recording).
 fn project(session_id: &str, facts: &RosterFacts) -> Option<Session> {
     match (&facts.row, &facts.recording) {
-        (RosterRow::Present { session, agent_config }, recording) => {
+        (
+            RosterRow::Present {
+                session,
+                agent_config,
+            },
+            recording,
+        ) => {
             let mut session = Session::clone(session);
             if let Some(recording) = recording {
                 crate::handlers::sessions::reconcile_with_summary(
@@ -240,11 +251,7 @@ fn default_tenant() -> ah_local_db::TenantContext {
 /// Change a session's facts with `change` and re-project its topic. Enters
 /// the topic when it has none and the projection is active; removes it when
 /// the facts describe no session.
-fn update_facts(
-    topics: &ActiveSessions,
-    session_id: &str,
-    change: impl Fn(&mut RosterFacts),
-) {
+fn update_facts(topics: &ActiveSessions, session_id: &str, change: impl Fn(&mut RosterFacts)) {
     if let Some(topic) = topics.get(session_id) {
         let mut gone = false;
         topic.update_meta(|meta| {
@@ -345,7 +352,9 @@ pub fn recording_folded(
         return;
     };
     let recording = row.and_then(RosterRecording::of_row).map(Arc::new);
-    update_facts(topics, session_id, |facts| facts.recording = recording.clone());
+    update_facts(topics, session_id, |facts| {
+        facts.recording = recording.clone()
+    });
 }
 
 /// Rows the store read for the roster: each becomes its session's row.
@@ -430,7 +439,8 @@ async fn seed_topics(
 
     let mut recording_count = 0;
     if crate::handlers::sessions::lists_recordings(state) {
-        let since = SystemTime::now().checked_sub(crate::handlers::sessions::active_recording_window());
+        let since =
+            SystemTime::now().checked_sub(crate::handlers::sessions::active_recording_window());
         let recorded = crate::recording_summaries::listable_session_ids(state, since, None).await;
         match ah_local_db::RecordingSummaries::listable(state.db.pool(), &recorded).await {
             Ok(summaries) => {
@@ -681,7 +691,10 @@ pub(crate) async fn list_active(
         let meta = topic.meta();
         let facts = &meta.roster;
         let session = match &facts.row {
-            RosterRow::Present { session, agent_config } => {
+            RosterRow::Present {
+                session,
+                agent_config,
+            } => {
                 if !in_scope(session, &facts.team, org_id, team, true) {
                     continue;
                 }
@@ -739,9 +752,12 @@ async fn attach_handles(
     }
     let ids = sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
     let ids = ids.iter().map(String::as_str).collect::<Vec<_>>();
-    let mut handles =
-        crate::session_handles::handle_views(&state.db, &ah_local_db::TenantContext::default(), &ids)
-            .await?;
+    let mut handles = crate::session_handles::handle_views(
+        &state.db,
+        &ah_local_db::TenantContext::default(),
+        &ids,
+    )
+    .await?;
     for session in sessions {
         session.handle = handles.remove(&session.id);
     }
@@ -841,7 +857,9 @@ fn is_active_status(status: &str) -> bool {
 fn recording_window_start_ms(now: SystemTime) -> i64 {
     now.checked_sub(crate::handlers::sessions::active_recording_window())
         .and_then(|start| start.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(i64::MAX))
+        .map_or(0, |since| {
+            i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+        })
 }
 
 #[cfg(test)]

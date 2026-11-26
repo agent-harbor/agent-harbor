@@ -116,9 +116,14 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Statements {
 /// Whether `statement` queries the `sessions` or `recording_summaries`
 /// table (the tables that grow with the history).
 fn reads_history_tables(statement: &str) -> bool {
-    [" sessions ", " sessions)", " sessions,", "recording_summaries"]
-        .iter()
-        .any(|table| format!("{statement} ").contains(table))
+    [
+        " sessions ",
+        " sessions)",
+        " sessions,",
+        "recording_summaries",
+    ]
+    .iter()
+    .any(|table| format!("{statement} ").contains(table))
 }
 
 fn config(dir: &std::path::Path) -> ServerConfig {
@@ -261,8 +266,17 @@ async fn inbox_read_is_independent_of_history() {
     };
 
     let first = read().await;
-    assert_eq!(first.items.len(), WAITING, "the waiting sessions, first read");
-    until_quiet(&statements, Duration::from_millis(500), Duration::from_secs(60)).await;
+    assert_eq!(
+        first.items.len(),
+        WAITING,
+        "the waiting sessions, first read"
+    );
+    until_quiet(
+        &statements,
+        Duration::from_millis(500),
+        Duration::from_secs(60),
+    )
+    .await;
 
     let mark = statements.len();
     let started = Instant::now();
@@ -270,19 +284,21 @@ async fn inbox_read_is_independent_of_history() {
     let elapsed = started.elapsed();
     tokio::time::sleep(Duration::from_millis(200)).await;
     let read_statements = statements.since(mark);
-    log.line(format!("inbox read: {} statements in {elapsed:?}", read_statements.len()));
+    log.line(format!(
+        "inbox read: {} statements in {elapsed:?}",
+        read_statements.len()
+    ));
     for statement in &read_statements {
         log.line(format!("  {statement}"));
     }
-    let mut listed = inbox
-        .items
-        .iter()
-        .map(|item| item.session.id.clone())
-        .collect::<Vec<_>>();
+    let mut listed = inbox.items.iter().map(|item| item.session.id.clone()).collect::<Vec<_>>();
     listed.sort();
     assert_eq!(listed, waiting_ids, "the waiting sessions, and only them");
-    let history_reads =
-        read_statements.iter().filter(|s| reads_history_tables(s)).cloned().collect::<Vec<_>>();
+    let history_reads = read_statements
+        .iter()
+        .filter(|s| reads_history_tables(s))
+        .cloned()
+        .collect::<Vec<_>>();
     assert!(
         history_reads.is_empty(),
         "no query over the sessions or recording_summaries tables: {history_reads:#?}"
@@ -308,7 +324,10 @@ async fn inbox_read_is_independent_of_history() {
     .expect("the claim check");
     tokio::time::sleep(Duration::from_millis(200)).await;
     let claim_statements = statements.since(mark);
-    log.line(format!("claim check: {} statements", claim_statements.len()));
+    log.line(format!(
+        "claim check: {} statements",
+        claim_statements.len()
+    ));
     for statement in &claim_statements {
         log.line(format!("  {statement}"));
     }

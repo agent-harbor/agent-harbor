@@ -232,14 +232,16 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// (`20261120000200_session_wait_state`), which only a single-user server
 /// keeps, the cloud-session registry
 /// (`20261125000100_cloud_sessions`), whose routes the open server alone
-/// mounts, and the recorded workspace circuit-breaker states
+/// mounts, the cloud-session watcher's state
+/// (`20261126000100_cloud_session_watch`), which only `ah cloud watch` keeps
+/// in a device's own database, and the recorded workspace circuit-breaker states
 /// (`20261123000100_workspace_breaker_states`), which the dispatch gate
 /// writes beside the spend ledger and no hosted path reads or writes yet. The
 /// feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 42] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 45] = [
     "agents",
     "runtimes",
     "operations",
@@ -264,6 +266,9 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 42] = [
     "account_limit_latest_bindings",
     "account_standings",
     "cloud_sessions",
+    "cloud_session_watch",
+    "cloud_session_events",
+    "cloud_event_sink_checkpoints",
     "cache_gap_samples",
     "direct_sessions",
     "direct_session_deletions",
@@ -6283,8 +6288,7 @@ impl DefaultServerDependencies {
         // changes, and compares the active sessions' rows with the roster for
         // the writers that change a row without the store.
         if start_executor {
-            let persist =
-                tokio::spawn(crate::session_lifecycle_persist::run(state.clone()));
+            let persist = tokio::spawn(crate::session_lifecycle_persist::run(state.clone()));
             background_abort_handles.push(persist.abort_handle());
             let checks = tokio::spawn(crate::roster::run_row_checks(state.clone()));
             background_abort_handles.push(checks.abort_handle());
