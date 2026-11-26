@@ -1,0 +1,173 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `POST /api/v1/manager/baseline`: a baseline seeded by `ah manager tui` is
+//! adopted by this server's Manager, which then forks it at events
+//! (`specs/Manager-Agent.md` § "The seed script"; `FM-AREQ33`, `FM-AREQ36`).
+//!
+//! The route is the local daemon's: only the default organization of a
+//! server that runs a Manager for the same workspace adopts one. A daemon
+//! without `AH_MANAGER_WORKSPACE_ROOT`, or for another workspace, refuses
+//! rather than installing a Manager on registration (agreed with FM14,
+//! 2026-11-26).
+
+use std::path::PathBuf;
+
+use ah_domain_types::manager_feed_launch::{ManagerFeedLaunch, ManagerLaunchConfig};
+use ah_local_db::TenantContext;
+use axum::Extension;
+use axum::Json;
+use axum::extract::State;
+use serde::{Deserialize, Serialize};
+
+use crate::ServerResult;
+use crate::error::ServerError;
+use crate::manager_proxy_fed::AdoptedBaseline;
+use crate::state::AppState;
+
+/// The baseline to adopt.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RegisterBaselineRequest {
+    /// S, a UUID.
+    pub conversation: String,
+    /// S's feed-stage state directory, absolute.
+    pub state_dir: PathBuf,
+    /// The workspace S was seeded from; must be this server's Manager's.
+    pub workspace_root: PathBuf,
+    /// The launch configuration S runs with (`managerFeed.launchConfig`).
+    pub launch_config: serde_json::Value,
+}
+
+/// What was adopted.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegisterBaselineResponse {
+    /// S.
+    pub adopted: String,
+    /// The baseline it replaced, if one was adopted before.
+    pub replaced: Option<String>,
+}
+
+/// `POST /api/v1/manager/baseline`
+pub async fn register_baseline(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Json(request): Json<RegisterBaselineRequest>,
+) -> ServerResult<Json<RegisterBaselineResponse>> {
+    if tenant_ctx.org_id().as_str() != ah_local_db::DEFAULT_TENANT_ID {
+        return Err(ServerError::Forbidden(
+            "a Manager baseline is adopted only by the server's own organization".into(),
+        ));
+    }
+    let Some(spawn) = &state.config.manager_spawn else {
+        return Err(ServerError::Conflict(
+            "this server runs no Manager (AH_MANAGER_WORKSPACE_ROOT is unset), so nothing would \
+             fork the baseline"
+                .into(),
+        ));
+    };
+    let ours = dunce::canonicalize(&spawn.seed.root).unwrap_or_else(|_| spawn.seed.root.clone());
+    let theirs = dunce::canonicalize(&request.workspace_root)
+        .unwrap_or_else(|_| request.workspace_root.clone());
+    if ours != theirs {
+        return Err(ServerError::Conflict(format!(
+            "this server's Manager is for the workspace {}, not {}",
+            ours.display(),
+            theirs.display()
+        )));
+    }
+    let adopted = adopted_baseline(&request)?;
+    if !adopted.state_dir.is_dir() {
+        return Err(ServerError::BadRequest(format!(
+            "stateDir {} is not a directory on this host",
+            adopted.state_dir.display()
+        )));
+    }
+    let conversation = adopted.conversation.clone();
+    let replaced = state
+        .config
+        .manager_adopted
+        .adopt(adopted)
+        .map(|previous| previous.conversation);
+    tracing::info!(%conversation, ?replaced, "adopted a Manager baseline launched by ah manager tui");
+    Ok(Json(RegisterBaselineResponse {
+        adopted: conversation,
+        replaced,
+    }))
+}
+
+/// The request as an adopted baseline, validated as a `managerFeed` setting
+/// is: S a UUID, the state directory absolute, the launch configuration
+/// usable and naming its directory.
+fn adopted_baseline(request: &RegisterBaselineRequest) -> Result<AdoptedBaseline, ServerError> {
+    let launch_config = ManagerLaunchConfig::from_value(&request.launch_config)
+        .map_err(|error| ServerError::BadRequest(error.to_string()))?;
+    if launch_config.workdir.is_none() {
+        return Err(ServerError::BadRequest(
+            "launchConfig.workdir is required: forks of the baseline must run where it does".into(),
+        ));
+    }
+    // The setting's own checks for the conversation and the state directory.
+    let setting = std::collections::HashMap::from([(
+        ah_domain_types::manager_feed_launch::SETTING_MANAGER_FEED.to_string(),
+        serde_json::json!({
+            "conversation": request.conversation,
+            "launch": "fork",
+            "stateDir": request.state_dir,
+        }),
+    )]);
+    let launch = ManagerFeedLaunch::from_settings(&setting)
+        .map_err(|error| ServerError::BadRequest(error.to_string()))?
+        .ok_or_else(|| ServerError::BadRequest("no baseline named".into()))?;
+    Ok(AdoptedBaseline {
+        conversation: launch.conversation,
+        state_dir: launch.state_dir,
+        launch_config,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(config: serde_json::Value) -> RegisterBaselineRequest {
+        RegisterBaselineRequest {
+            conversation: "4B8D6C3E-2F1A-4C5D-9E7F-0A1B2C3D4E5F".into(),
+            state_dir: PathBuf::from("/state/manager-seed/s/feed"),
+            workspace_root: PathBuf::from("/home/op/m/manager"),
+            launch_config: config,
+        }
+    }
+
+    /// A usable request becomes the adopted baseline, S in its canonical
+    /// spelling.
+    #[test]
+    fn a_usable_request_is_adopted() {
+        let adopted = adopted_baseline(&request(serde_json::json!({
+            "workdir": "/home/op/dotfiles",
+            "env": { "PATH": "/tools/bin" },
+            "appendSystemPromptFile": "/state/manager-seed/s/system-prompt.md",
+        })))
+        .unwrap();
+        assert_eq!(adopted.conversation, "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f");
+        assert_eq!(
+            adopted.launch_config.workdir,
+            Some(PathBuf::from("/home/op/dotfiles"))
+        );
+    }
+
+    /// A configuration without its directory, or a malformed one, or a bad
+    /// conversation or state directory, is refused.
+    #[test]
+    fn an_unusable_request_is_refused() {
+        assert!(adopted_baseline(&request(serde_json::json!({ "env": {} }))).is_err());
+        assert!(adopted_baseline(&request(serde_json::json!({ "workdir": "relative" }))).is_err());
+        let mut bad = request(serde_json::json!({ "workdir": "/w" }));
+        bad.conversation = "not-a-uuid".into();
+        assert!(adopted_baseline(&bad).is_err());
+        let mut bad = request(serde_json::json!({ "workdir": "/w" }));
+        bad.state_dir = PathBuf::from("relative/feed");
+        assert!(adopted_baseline(&bad).is_err());
+    }
+}

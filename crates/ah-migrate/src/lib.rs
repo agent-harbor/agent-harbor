@@ -851,7 +851,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The VCS activity metrics consumer's commit cache and last report
 /// (VCS-Activity-Metrics.md "Computation and cost"; migration
-/// `20261126001200_vcs_activity_metrics`), which only a single-tenant daemon
+/// `20261126001300_vcs_activity_metrics`), which only a single-tenant daemon
 /// or server keeps: a multi-tenant server refuses to start with
 /// `vcs-activity-metrics.enabled = true`, so no hosted path reads or writes
 /// them:

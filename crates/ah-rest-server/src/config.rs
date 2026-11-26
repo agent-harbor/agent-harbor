@@ -803,6 +803,10 @@ pub struct ServerConfig {
     /// [`Self::manager_evaluation`] stays the default tenant's slot, the
     /// single-user server's one tenant.
     pub manager_tenants: crate::manager_fresh_spawn::ManagerTenantSlots,
+    /// The baseline `ah manager tui` registered with this server, which the
+    /// default organization's proxy-fed Manager forks at events
+    /// (`POST /api/v1/manager/baseline`).
+    pub manager_adopted: crate::manager_proxy_fed::AdoptedBaselineSlot,
 
     /// What the server's configuration resolved `manager.agent` and
     /// `manager.model` to (`specs/Configuration.md` → `[manager]` Section),
@@ -1644,6 +1648,7 @@ impl Default for ServerConfig {
             badge_observation_delivery: Default::default(),
             manager_evaluation: Default::default(),
             manager_tenants: Default::default(),
+            manager_adopted: Default::default(),
             manager_agent: None,
             inbox_claims: Default::default(),
             areq_ledger: crate::areq_ledger::AreqLedgerService::new(Default::default()),

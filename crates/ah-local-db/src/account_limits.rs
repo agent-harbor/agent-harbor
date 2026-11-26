@@ -863,8 +863,9 @@ impl<'a> AccountLimitStore<'a> {
     /// A store over `database` whose writes are announced to the subscribers
     /// of its change notification ([`crate::Database::watch_account_limit_changes`]),
     /// so that the dashboard's SSE stream shows them at once. Writes through
-    /// [`AccountLimitStore::new`] or another process are seen too, by the
-    /// watcher, within about a second.
+    /// [`AccountLimitStore::new`] or another process are seen only on
+    /// PostgreSQL, by the watcher, within about a second; on SQLite the
+    /// daemon is the only writer and writes through this constructor.
     pub fn for_database(database: &'a crate::Database) -> Self {
         Self {
             pool: database.pool(),

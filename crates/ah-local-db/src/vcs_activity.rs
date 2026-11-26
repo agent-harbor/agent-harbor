@@ -3,7 +3,7 @@
 
 //! The VCS activity metrics consumer's commit cache and last report
 //! (`specs/VCS-Activity-Metrics.md` § "Computation and cost"; milestone
-//! VAM-M1; migration `20261126001200_vcs_activity_metrics`).
+//! VAM-M1; migration `20261126001300_vcs_activity_metrics`).
 //!
 //! * [`VcsActivityCommit`] is what the consumer read of one commit in a
 //!   repository state fetcher mirror, cached so a commit is diffed once over

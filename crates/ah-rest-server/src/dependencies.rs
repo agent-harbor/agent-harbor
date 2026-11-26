@@ -239,7 +239,7 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// (`20261123000100_workspace_breaker_states`), which the dispatch gate
 /// writes beside the spend ledger and no hosted path reads or writes yet, and
 /// the VCS activity metrics' commit cache and last report
-/// (`20261126001200_vcs_activity_metrics`), which only a single-tenant daemon
+/// (`20261126001300_vcs_activity_metrics`), which only a single-tenant daemon
 /// or server keeps (a multi-tenant server refuses to run the consumer). The
 /// feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
@@ -5007,6 +5007,25 @@ impl DefaultServerDependencies {
         // X3); `wal_autocheckpoint` only bounds it should this fall behind.
         // Nothing on PostgreSQL or in-memory SQLite.
         let _wal_checkpointer = db.spawn_wal_checkpointer(HUB_WAL_CHECKPOINT_INTERVAL);
+        // HHP-M5: the appends' group commits, totals since start, read at
+        // each scrape: how many appends a commit carries, and where its time
+        // goes (the write lock against the fsync). Weak: the collector never
+        // keeps a closed database alive.
+        {
+            let db = Arc::downgrade(&db);
+            ah_hub_metrics::register_collector("group_commit", move || {
+                if let Some(db) = db.upgrade() {
+                    let totals = db.hwm_commit_breakdown();
+                    ah_hub_metrics::set_group_commit_totals(
+                        totals.commits,
+                        totals.bumps,
+                        totals.acquire,
+                        totals.statements,
+                        totals.commit,
+                    );
+                }
+            });
+        }
         if real_hosted {
             let names = config
                 .hosted_pg_names
@@ -5988,6 +6007,7 @@ impl DefaultServerDependencies {
             server_port: None,
             ahr_event_writers,
             tray_metrics: None,
+            fleet_balance: None,
             multi_server_tray: None,
             servers_catalog_observer: None,
             task_context_files: Arc::new(crate::state::TaskContextFileRegistry::new()),
