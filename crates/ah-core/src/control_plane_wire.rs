@@ -950,6 +950,10 @@ pub const ERROR_KIND_UNIMPLEMENTED: u8 = 1;
 pub const ERROR_KIND_INTERNAL: u8 = 2;
 pub const ERROR_KIND_LAGGED: u8 = 3;
 pub const ERROR_KIND_DECODE: u8 = 4;
+/// The daemon refused the request to this peer (a control-socket gate in
+/// `ah_server::rpc::server`), for a request whose own response carries no
+/// failure (`SetMcpConfigPath`). The message says why.
+pub const ERROR_KIND_REFUSED: u8 = 5;
 
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
 pub struct ErrorResponse {
@@ -1211,6 +1215,15 @@ impl ControlResponse {
             request_id,
             kind: ERROR_KIND_DECODE,
             message: what.as_bytes().to_vec(),
+        })
+    }
+
+    /// The request was refused to this peer ([`ERROR_KIND_REFUSED`]).
+    pub fn refused(request_id: u64, why: &str) -> Self {
+        ControlResponse::Error(ErrorResponse {
+            request_id,
+            kind: ERROR_KIND_REFUSED,
+            message: why.as_bytes().to_vec(),
         })
     }
 }

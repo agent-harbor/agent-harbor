@@ -62,7 +62,8 @@ impl Drop for TestLog {
 }
 
 async fn spawn_recording_server(recordings_dir: &Path) -> (String, Arc<Database>, JoinHandle<()>) {
-    spawn_recording_server_on(recordings_dir, None, false).await
+    let (base_url, db, handle, _) = spawn_recording_server_on(recordings_dir, None, false).await;
+    (base_url, db, handle)
 }
 
 /// A fixed chat-history master key, so a server that indexes uploads opens its
@@ -87,7 +88,12 @@ async fn spawn_recording_server_on(
     recordings_dir: &Path,
     database_path: Option<&Path>,
     index: bool,
-) -> (String, Arc<Database>, JoinHandle<()>) {
+) -> (
+    String,
+    Arc<Database>,
+    JoinHandle<()>,
+    ah_rest_server::state::AppState,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind to ephemeral port");
     let addr = listener.local_addr().expect("local addr");
     drop(listener);
@@ -109,6 +115,7 @@ async fn spawn_recording_server_on(
         state.chat_history_keys = Arc::new(FixedHistoryKey);
     }
     let db = state.db.clone();
+    let shared = state.clone();
     let server = Server::with_state(config, state).await.expect("server");
     let base_url = format!("http://{addr}");
     let handle = tokio::spawn(async move {
@@ -118,7 +125,7 @@ async fn spawn_recording_server_on(
         }
     });
     wait_for_health(&base_url).await;
-    (base_url, db, handle)
+    (base_url, db, handle, shared)
 }
 
 /// Insert a minimal `sessions` row directly via SQL so the M3 recording
@@ -607,6 +614,41 @@ fn report_measurement(line: &str) {
     }
 }
 
+/// Whether the end-to-end append test enters each session's topic first, as
+/// the hub does for a session it holds (its store's publish path):
+/// on unless `AH_TEST_APPEND_TOPICS=0`, which leaves every append on the
+/// database path (HHP-M5's comparison of I2's ingest slot).
+fn enter_topics() -> bool {
+    std::env::var("AH_TEST_APPEND_TOPICS").map_or(true, |value| value != "0")
+}
+
+/// Enter `session_id`'s topic, unsequenced, from the session the store
+/// loads, as the store's publish path does for a session it holds.
+async fn enter_topic(state: &ah_rest_server::state::AppState, session_id: &str) {
+    use ah_rest_server::active_session::{ActiveSessionMeta, SEQ_UNKNOWN};
+    let session = state
+        .session_store
+        .get_session(session_id)
+        .await
+        .expect("load the session")
+        .expect("the session exists")
+        .session;
+    let topics = state.session_store.active_sessions().expect("the store keeps topics");
+    topics.get_or_enter(session_id, || {
+        (ActiveSessionMeta::new(session), SEQ_UNKNOWN)
+    });
+}
+
+/// How many transactions the server's recording-summary maintainer has
+/// committed (0 where the server keeps no summaries).
+fn fold_commits(state: &ah_rest_server::state::AppState) -> u64 {
+    state
+        .ahr_event_writers
+        .as_ref()
+        .and_then(|registry| registry.recording_summaries())
+        .map_or(0, |maintainer| maintainer.fold_commits())
+}
+
 /// The end-to-end append test's shape: how many sessions append at once
 /// (`AH_TEST_APPEND_SESSIONS`, default 10) and how many appends each makes in
 /// turn (`AH_TEST_APPEND_ROUNDS`, default 10). HHP-M5's experiments: longer
@@ -644,15 +686,32 @@ fn index_uploads() -> bool {
 /// Every acknowledged frame is in the recording, once, after the server is
 /// restarted on the same files, and the restarted server filters a
 /// retransmission of all of them by the committed marks.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn append_commits_are_grouped() {
+#[test]
+fn append_commits_are_grouped() {
+    // The body runs as a task on worker threads with 8 MiB stacks, not on
+    // the test thread: in a debug build the store's session load and the
+    // hub's request handling nest deep enough to overflow a 2 MiB thread
+    // (issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-
+    // near-their-2-mib-stack.org). A panic in it fails the test.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .thread_stack_size(8 << 20)
+        .enable_all()
+        .build()
+        .expect("the test's runtime");
+    runtime.block_on(async {
+        tokio::spawn(append_commits_are_grouped_body()).await.expect("the test body")
+    });
+}
+
+async fn append_commits_are_grouped_body() {
     use ah_recorder::reader::AhrReader;
 
     let mut log = TestLog::new("append-commits-are-grouped");
     let tmp = TempDir::new().expect("tempdir");
     let recordings = tmp.path().join("recordings");
     let database = tmp.path().join("hub.sqlite");
-    let (base_url, db, handle) =
+    let (base_url, db, handle, state) =
         spawn_recording_server_on(&recordings, Some(&database), index_uploads()).await;
     let client = Client::new();
     let (session_count, rounds) = append_shape();
@@ -661,8 +720,14 @@ async fn append_commits_are_grouped() {
         (0..session_count).map(|index| format!("grouped-{index}")).collect();
     for session_id in &sessions {
         register_session_for_recording(&db, session_id).await;
+        if enter_topics() {
+            // Boxed: the store's session load is a large future, and the test
+            // thread's 2 MiB stack polls this test's own.
+            Box::pin(enter_topic(&state, session_id)).await;
+        }
     }
     let commits_before = db.hwm_group_commits();
+    let fold_commits_before = fold_commits(&state);
     // The server runs in this process: its per-step append timing
     // (`ah_rest_server::append_timing`) covers exactly the appends below.
     ah_rest_server::append_timing::reset();
@@ -759,9 +824,25 @@ async fn append_commits_are_grouped() {
         per_commit(breakdown.statements),
         per_commit(breakdown.commit),
     );
-    log.record(format!("session index on upload: {}", index_uploads()));
+    log.record(format!(
+        "session index on upload: {}; topics entered: {}",
+        index_uploads(),
+        enter_topics()
+    ));
     log.record(&commit_line);
-    report_measurement(&format!("index_uploads={} {commit_line}", index_uploads()));
+    report_measurement(&format!(
+        "index_uploads={} topics={} {commit_line}",
+        index_uploads(),
+        enter_topics()
+    ));
+    // The recording summaries' folds commit beside the high-water marks, on
+    // the same SQLite writer (HHP-M5, audit row I10).
+    let fold_line = format!(
+        "summary fold commits: {} for {appends} appends",
+        fold_commits(&state).saturating_sub(fold_commits_before)
+    );
+    log.record(&fold_line);
+    report_measurement(&fold_line);
     let steps = ah_rest_server::append_timing::report();
     log.record(format!("append steps (mean/runs): {steps}"));
     // On stdout too, so a run's output shows where an append's time goes
@@ -778,7 +859,7 @@ async fn append_commits_are_grouped() {
     db.pool().close().await;
     drop(db);
 
-    let (base_url, db, handle) =
+    let (base_url, db, handle, _) =
         spawn_recording_server_on(&recordings, Some(&database), index_uploads()).await;
     for session_id in &sessions {
         let path = events_ahr_path(&recordings, session_id);

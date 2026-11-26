@@ -248,6 +248,64 @@ describe("the task page's twelve questions", () => {
     );
   });
 
+  it('its resize observer writes nothing in its own callback: the measure runs in the next frame', async () => {
+    // jsdom has no ResizeObserver, so this one is a stand-in that hands its
+    // callback to the test. A write inside the callback would resize the
+    // observed strip in the same observation round, which a browser reports
+    // as "ResizeObserver loop completed with undelivered notifications".
+    const callbacks: ResizeObserverCallback[] = [];
+    const frames: FrameRequestCallback[] = [];
+    const saved = {
+      observer: globalThis.ResizeObserver,
+      raf: globalThis.requestAnimationFrame,
+      caf: globalThis.cancelAnimationFrame,
+    };
+    globalThis.ResizeObserver = class {
+      constructor(callback: ResizeObserverCallback) {
+        callbacks.push(callback);
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+    globalThis.requestAnimationFrame = callback => frames.push(callback);
+    globalThis.cancelAnimationFrame = () => {};
+    try {
+      const base = twelve();
+      const rect = (top: number, bottom: number) => () => ({ top, bottom }) as DOMRect;
+      let dock: HTMLDivElement | undefined;
+      render(() => (
+        <div ref={el => (el.getBoundingClientRect = rect(0, 1000))}>
+          <QuestionStrip
+            questions={base.feedback}
+            openId="fb-many-1"
+            onOpen={() => {}}
+            asker={() => 'codex'}
+            form={() => <div />}
+            bottomEdge={() => dock}
+          />
+          <div ref={el => ((dock = el), (el.getBoundingClientRect = rect(820, 1000)))} />
+        </div>
+      ));
+      const form = screen.getByTestId('feedback-request-form-fb-many-1');
+      await waitFor(() => expect(callbacks).toHaveLength(1));
+      const before = form.style.maxHeight;
+      // The strip's size changes: the rows end lower.
+      screen.getByTestId('feedback-requests-rows').getBoundingClientRect = rect(0, 114);
+      callbacks[0]!([], {} as ResizeObserver);
+      callbacks[0]!([], {} as ResizeObserver);
+      expect(form.style.maxHeight).toBe(before);
+      // Two notifications, one measure, in the next frame.
+      expect(frames).toHaveLength(1);
+      frames.splice(0).forEach(run => run(0));
+      expect(form.style.maxHeight).toBe('706px');
+    } finally {
+      globalThis.ResizeObserver = saved.observer;
+      globalThis.requestAnimationFrame = saved.raf;
+      globalThis.cancelAnimationFrame = saved.caf;
+    }
+  });
+
   it('three questions or fewer: no header, every row', async () => {
     const base = defaultTaskDetailsFixture();
     const fixture = { ...base, feedback: manyFeedbackRequests(base.session.id, 3) };

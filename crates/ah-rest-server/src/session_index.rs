@@ -334,7 +334,9 @@ pub async fn index_store(state: &AppState) -> IndexResult<IndexStore> {
     // migration to wait for. On a SQLite file they live in `history.sqlite`
     // (SDS3 cutover step 3).
     if state.db.backend() == DatabaseBackend::Postgres {
-        let store: IndexStore = Arc::new(ah_local_db::history::PgSessionIndex::new());
+        let store: IndexStore = Arc::new(ah_local_db::history::PgSessionIndex::with_features(
+            state.config.history_index_features.unwrap_or_default(),
+        ));
         *state.session_index.store.lock().await = Some(Arc::clone(&store));
         return Ok(store);
     }
@@ -501,8 +503,10 @@ async fn open_index_store(state: &AppState) -> Result<IndexStore, ChatHistoryErr
     .await?;
     // On a SQLite file the entries live in `history.sqlite` (SDS3 cutover
     // step 3); on PostgreSQL in its `chat_sessions`, as before.
-    let backend = ah_local_db::history::open_history_backend(store).await?;
-    Ok(backend.into_index())
+    let backend =
+        ah_local_db::history::open_history_backend_with(store, state.config.history_index_features)
+            .await?;
+    Ok(backend.into_index_with(state.config.history_index_features))
 }
 
 /// The store for eager indexing, or `None` when eager indexing is off or the
@@ -1108,6 +1112,54 @@ pub fn queue_appended_frames(
     });
 }
 
+/// Add the live-append frames queued for `org_id`'s sessions (all of them,
+/// or only `only`) to their entries now, instead of when their debounced
+/// flushers wake ([`queue_appended_frames`]). A search and an excerpt run
+/// this before their catch-up, so a session's text is found as soon as its
+/// append is acknowledged (Fleet-Session-Archive.md §4: what was recorded
+/// is what is found), while appends with no reader waiting keep sharing one
+/// update per debounce window (HHP-M5, I8).
+///
+/// The frames are taken out of the queue; the session's flusher, which keeps
+/// its queue entry, finds nothing left and ends, or takes what arrives
+/// meanwhile. A flush racing the flusher's own update is safe: an append
+/// adds only events newer than the entry holds, and retries a lost
+/// compare-and-set.
+pub async fn flush_queued_appends(state: &AppState, org_id: &str, only: Option<&str>) {
+    let taken: Vec<(String, Vec<IndexedFrame>, u64)> = {
+        let Ok(mut queue) = state.session_index.append_queue.lock() else {
+            return;
+        };
+        queue
+            .iter_mut()
+            .filter(|(session_id, queued)| {
+                queued.org_id == org_id
+                    && !queued.frames.is_empty()
+                    && only.is_none_or(|only| only == session_id.as_str())
+            })
+            .map(|(session_id, queued)| {
+                (
+                    session_id.clone(),
+                    std::mem::take(&mut queued.frames),
+                    queued.acknowledged_seq,
+                )
+            })
+            .collect()
+    };
+    for (session_id, frames, acknowledged_seq) in taken {
+        #[cfg(feature = "test-support")]
+        state.session_index.count_index_append(&session_id, frames.len());
+        Box::pin(index_appended_frames(
+            state,
+            org_id,
+            &session_id,
+            &frames,
+            acknowledged_seq,
+        ))
+        .await;
+    }
+}
+
 /// Index the frames a live session's recording append wrote: add them to the
 /// session's entry, or build the entry whole when it has none.
 pub async fn index_appended_frames(
@@ -1239,6 +1291,10 @@ pub async fn catch_up(state: &AppState, org_id: &str, budget: usize) -> IndexRes
     if !tenant_transactions_available(state) {
         return Ok(());
     }
+    // Appends acknowledged but still queued for the index first, so the
+    // backlog judges the entries as the appends left them and the search
+    // finds what was recorded.
+    flush_queued_appends(state, org_id, None).await;
     let backlog = backlog(
         state,
         &store,
@@ -1476,6 +1532,7 @@ pub async fn refresh_session(
     session_id: &str,
     has_session_row: bool,
 ) -> IndexResult<()> {
+    flush_queued_appends(state, org_id, Some(session_id)).await;
     let acknowledged = RecordingsIndexStore::new(state.db.pool())
         .get(session_id)
         .await?

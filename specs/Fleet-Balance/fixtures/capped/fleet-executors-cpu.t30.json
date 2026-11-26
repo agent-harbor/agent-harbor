@@ -13,8 +13,8 @@
     {
       "executor": "build-02",
       "cores": 16,
-      "cpu_util": 0.22,
-      "load1": 3.5,
+      "cpu_util": 0.112,
+      "load1": 1.8,
       "psi_cpu_some": 0,
       "steal": null,
       "online": true
@@ -40,8 +40,8 @@
     {
       "executor": "gpu-01",
       "cores": 32,
-      "cpu_util": 0.332,
-      "load1": 10.6,
+      "cpu_util": 0.277,
+      "load1": 8.9,
       "psi_cpu_some": 0,
       "steal": null,
       "online": true
@@ -49,8 +49,8 @@
     {
       "executor": "rent-01",
       "cores": 8,
-      "cpu_util": 0.355,
-      "load1": 2.8,
+      "cpu_util": 0.138,
+      "load1": 1.1,
       "psi_cpu_some": 0,
       "steal": null,
       "online": true

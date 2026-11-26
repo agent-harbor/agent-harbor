@@ -1180,6 +1180,10 @@ The Task Information modal displays read-only execution metadata for active and 
 - Proper spacing between field groups (blank lines)
 - Fixed "Esc close" hint at bottom (left-aligned, with "Esc" in primary bold)
 
+#### Session contraction record
+
+A session started from a named starting point shows its **contraction record**, read from its admitted execution contract (`GET /api/v1/sessions/{id}/execution-contract`, `contract.contraction`; [Named Starting Points](Named-Starting-Points.md) § "A contracted session (NSP4)"): the starting point, its cache mode and artifact, each removed repository with why it was removed (admission's per-repository `removalReasons`, else the record's `reason`), the remaining repositories, and the removed or rebuilt artifacts; a session over the full selection reads "full selection: nothing removed". The text is the contract type's canonical `ContractContraction::display_lines`, which the CLI prints too. `ah_tui::view_model::session_contraction` holds the state and the read (a session without an admitted contract, `404`, shows that it has none), and `ah_tui::view::session_contraction_view::render_session_contraction` draws the **Contraction** panel. No live viewer hosts the panel yet; the Task Information modal is its intended host.
+
 ### Real-Time Behavior
 
 #### Live Event Streaming

@@ -113,7 +113,9 @@ pub mod hosted_workspace;
 pub mod inbound_email;
 pub mod inbound_messages;
 pub mod inbox;
+pub mod inbox_upkeep;
 pub mod inbox_claims;
+pub mod ingest_facts;
 pub mod irc_inbound;
 /// Stops and cancels that reach a session while its launch is in progress.
 pub mod launch_fence;
@@ -139,6 +141,7 @@ pub mod mock_dependencies;
 pub mod mock_spend_ledger;
 pub mod models;
 pub mod named_starting_point_maintenance;
+pub mod named_starting_point_sessions;
 pub mod notification_routes;
 pub mod oauth_token_crypto;
 pub mod operation_effects;
@@ -147,6 +150,9 @@ pub mod operation_registry;
 /// The outbound address policy, moved to `ah-outbound-address` so the
 /// repository state fetcher shares it; re-exported under its old path.
 pub use ah_outbound_address as outbound_address;
+/// RA-M1a (Auto-Daemonization R1): when each session's runner last repeated
+/// its unchanged safe-checkpoint report, held in memory instead of recorded.
+pub mod checkpoint_liveness;
 pub mod output_schema;
 pub mod payment_methods;
 pub mod perf;
@@ -176,6 +182,7 @@ pub mod repository_fetcher;
 pub mod request_activity;
 pub mod resume_machinery;
 pub mod review_record;
+pub mod roster;
 pub mod safety_fallback;
 pub mod sandbox_defaults;
 pub mod sandbox_jobs;
@@ -195,6 +202,7 @@ pub mod session_git;
 pub mod session_handles;
 pub mod session_index;
 pub mod session_lifecycle;
+pub mod session_lifecycle_persist;
 pub mod session_list_filters;
 pub mod session_presence;
 pub(crate) mod session_prompt;

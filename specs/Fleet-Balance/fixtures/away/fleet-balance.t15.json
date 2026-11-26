@@ -6,13 +6,13 @@
     {
       "pool": "any",
       "label": "Any",
-      "compute": 27.4,
-      "inference": 30,
+      "compute": 23.4,
+      "inference": 27,
       "backlog": 28,
       "operator": 3,
       "throughput": 3,
       "state": "operator",
-      "deficit_sessions": 24.4,
+      "deficit_sessions": 20.4,
       "waiting_on_operator": {
         "specs": 1,
         "plans": 2,
@@ -28,8 +28,8 @@
     }
   ],
   "total": {
-    "compute": 27.4,
-    "inference": 30,
+    "compute": 23.4,
+    "inference": 27,
     "backlog": 28,
     "operator": 3,
     "throughput": 3,
@@ -48,10 +48,10 @@
   "perishable": [
     {
       "kind": "quota_resetting_unused",
-      "account": "team-pool-b",
+      "account": "night-pool",
       "window": "weekly",
-      "session_hours": 59.3,
-      "resets_at": "2026-11-25T07:00:00.000Z"
+      "session_hours": 53.3,
+      "resets_at": "2026-11-25T05:00:00.000Z"
     },
     {
       "kind": "rented_compute_idling",
@@ -78,19 +78,19 @@
   },
   "fleet": {
     "machines": {
-      "room": 3,
-      "ok": 3,
+      "room": 6,
+      "ok": 0,
       "full": 0,
       "unknown": 0,
       "offline": 0,
       "executors": [
         {
           "name": "build-01",
-          "status": "ok"
+          "status": "room"
         },
         {
           "name": "build-02",
-          "status": "ok"
+          "status": "room"
         },
         {
           "name": "build-03",
@@ -102,7 +102,7 @@
         },
         {
           "name": "gpu-01",
-          "status": "ok"
+          "status": "room"
         },
         {
           "name": "rent-01",
@@ -121,5 +121,10 @@
       "ready": 10,
       "waiting_on_operator": 18
     }
+  },
+  "away_waste": {
+    "away_nights": 8,
+    "compute": 135.25,
+    "inference": 135.25
   }
 }

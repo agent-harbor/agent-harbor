@@ -1240,6 +1240,8 @@ impl TestFilesystemCapabilities {
             AgentType::AntiGravity => self.llm_proxy_available && self.antigravity_available,
             // No cached probe field for MiniMax Code; check the binary directly.
             AgentType::MinimaxCode => self.llm_proxy_available && which::which("mcode").is_ok(),
+            // No cached probe field for ZCode; check the binary directly.
+            AgentType::Zcode => self.llm_proxy_available && which::which("zcode").is_ok(),
         }
     }
 

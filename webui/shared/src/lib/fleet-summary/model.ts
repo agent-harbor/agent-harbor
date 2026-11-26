@@ -198,17 +198,20 @@ export interface GitActivity {
   }>;
 }
 
-/** Compact duration for the strip: 45s, 4m, 1h12, 3d. */
+/**
+ * The fleet summary's one duration format, the app's compact one
+ * (account-limits' `formatCompactDuration`): 45s, 4m, 2h, 1h58m, 55h35m.
+ * Hours are not folded into days: a sum of active time is not a calendar
+ * span.
+ */
 export function fmtDuration(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return '–';
   if (seconds < 60) return `${Math.round(seconds)}s`;
-  if (seconds < 3600) return `${Math.round(seconds / 60)}m`;
-  if (seconds < 86_400) {
-    const h = Math.floor(seconds / 3600);
-    const m = Math.round((seconds % 3600) / 60);
-    return m > 0 && h < 10 ? `${h}h${String(m).padStart(2, '0')}` : `${h}h`;
-  }
-  return `${Math.round(seconds / 86_400)}d`;
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return `${minutes}m`;
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  return m > 0 ? `${h}h${String(m).padStart(2, '0')}m` : `${h}h`;
 }
 
 /** The three resources of the balance (Balance-Model.md). */
@@ -291,6 +294,18 @@ export type PerishableEntry =
 
 export type MachineStatus = 'room' | 'ok' | 'full' | 'unknown' | 'offline';
 
+/**
+ * The compute and inference that went unused while the operator was away,
+ * per night (an away window) over the evidence's span, in session-hours,
+ * capped by the observed peak: only the resources whose unused share raised the
+ * evidence, the other `null` (Away-Hours.md § Going to waste).
+ */
+export interface AwayWaste {
+  away_nights: number;
+  compute: number | null;
+  inference: number | null;
+}
+
 /** The balance snapshot (`fleet-balance-snapshot.v1`). */
 export interface BalanceSnapshot {
   at: string;
@@ -311,6 +326,11 @@ export interface BalanceSnapshot {
   operator?: OperatorBlock;
   /** Whether more inference can be bought (absent from a server before 2026-11-25: read as open). */
   inference?: InferenceAcquisition;
+  /**
+   * What the away hours waste (Away-Hours.md § Going to waste, proposed
+   * 2026-11-26): present while the evidence `away-capacity-unused` holds.
+   */
+  away_waste?: AwayWaste;
   fleet: {
     machines: {
       room: number;
@@ -361,6 +381,12 @@ export interface BalanceSample {
   running: number;
   ready: number;
   waiting_on_operator: number;
+  /**
+   * Σ `spare_sessions` over the online executors, from their measured CPU
+   * and memory (Balance-Model.md § Compute supply): the compute no session
+   * uses (Fleet-Summary.md G3, amended 2026-11-26).
+   */
+  spare_compute: number;
 }
 
 /** Per-executor CPU samples (`?detail=executors`, Fleet-Summary.md § Compute). */
@@ -370,6 +396,12 @@ export interface ExecutorCpuSeries {
   cores: number;
   /** Busy cores / cores, 0..1 per sample; `null` while offline. */
   points: SeriesPoint[];
+  /**
+   * The load per sample (Fleet CPU profile: the busy share plus the
+   * pressure, so an overloaded machine reads above 1), `null` while offline;
+   * the busy share alone where a sample carries no pressure.
+   */
+  load: SeriesPoint[];
   /** Sessions running per sample. */
   sessions: SeriesPoint[];
 }
@@ -463,14 +495,14 @@ export function balanceHeadline(pool: BalancePool): string {
  */
 export const CAPACITY_NAME: Record<Factor, string> = {
   operator: 'You',
-  inference: 'Accounts',
+  inference: 'Inference',
   compute: 'Machines',
   backlog: 'Ready work',
 };
 /** A capacity as the bottleneck sentence names it. */
 export const BOTTLENECK_PHRASE: Record<Factor, string> = {
   operator: 'your answers',
-  inference: 'accounts',
+  inference: 'inference',
   compute: 'machines',
   backlog: 'ready work',
 };
@@ -486,12 +518,7 @@ export function bottleneckSentence(
   pool: BalancePool,
   options: { inferenceCapped?: boolean } = {},
 ): string {
-  // While the workspace caps acquisition, inference is named as its choice
-  // (Inference-Remedies.md § Acquisition open or capped).
-  const phrase = (f: string) =>
-    f === 'inference' && options.inferenceCapped
-      ? "inference, at the workspace's limit"
-      : (BOTTLENECK_PHRASE[f as Factor] ?? f);
+  const phrase = (f: string) => BOTTLENECK_PHRASE[f as Factor] ?? f;
   const names = (state: string) => state.split('+').map(phrase).join(' and ');
   if (pool.state === 'unknown') {
     const headline = balanceHeadline(pool);
@@ -505,7 +532,15 @@ export function bottleneckSentence(
   if (pool.state === 'balanced')
     return `There is no bottleneck: the four capacities are balanced at ${fmtSessions(pool.throughput)} sessions.`;
   const next = pool.throughput + (pool.deficit_sessions ?? 0);
-  return `The current bottleneck is ${names(pool.state)}: ${fmtSessions(pool.throughput)} sessions can run; ${fmtSessions(next)} could without it.`;
+  // Two capacities at once are "them", one is "it".
+  const them = pool.state.includes('+') ? 'them' : 'it';
+  // While the workspace caps acquisition, the verdict says so after it
+  // (the operator, 2026-11-25; Inference-Remedies.md § Acquisition open or capped).
+  const capped =
+    options.inferenceCapped && pool.state.split('+').includes('inference')
+      ? " Inference is at the workspace's limit."
+      : '';
+  return `The current bottleneck is ${names(pool.state)}: ${fmtSessions(pool.throughput)} sessions can run; ${fmtSessions(next)} could without ${them}.${capped}`;
 }
 
 /** A session count as the summary prints it: whole numbers, one decimal under 10. */
@@ -550,41 +585,51 @@ export function sessionHours(points: readonly SeriesPoint[], stepSeconds: number
 
 /**
  * What each gap needs from the server, in the words the unavailable states
- * show (Fleet-Summary.md § Data sources and gaps holds the full list).
+ * show: what is missing, never a route or a gap's id (Fleet-Summary.md §
+ * Data sources and gaps holds the full list; `GAP_SOURCE` names the read
+ * for a tooltip).
  */
 export const GAP_NEEDS: Record<FleetGap, string> = {
-  activity: 'This server does not stream fleet activity (GET /api/v1/metrics/tokens answers 501).',
-  'activity-history':
-    'Activity before this page opened needs the server to keep it (GET /api/v1/metrics/tokens/history).',
-  balance: 'The server does not compute the balance yet (GET /api/v1/fleet/balance).',
-  'balance-history':
-    'Needs the balance history the server does not record yet (GET /api/v1/fleet/balance/history).',
-  'executor-history':
-    'Needs executors to report CPU counters and the server to keep them (balance history ?detail=executors).',
-  accounts:
-    'The account limits store is not available to this browser (GET /api/v1/account-limits).',
-  'account-history':
-    'The account limits history is not available (GET /api/v1/account-limits/{account}/history).',
-  remedies: 'The server does not offer remedies yet (GET /api/v1/fleet/remedies).',
-  'executor-cpu':
-    'Executors do not report CPU use yet: the heartbeat carries load and free slots only (GET /api/v1/fleet/executors/cpu).',
-  'executor-cpu-history':
-    'CPU before this page opened needs the server to keep it (GET /api/v1/fleet/executors/cpu/history).',
-  'operator-history':
-    'Needs the server to keep the operator response latency and who answered over time (G7).',
-  attention:
-    'Needs the attention store on your own daemon (active time by surface, input volume, reading estimate; G8).',
-  'response-times':
-    'The server does not record when requests are answered yet (GET /api/v1/inbox/response-times).',
-  'by-model':
-    'Needs the server to count tokens per model (GET /api/v1/metrics/tokens/by-model, G10).',
-  'sessions-breakdown':
-    'Needs the server to group sessions by project and agent (GET /api/v1/sessions/breakdown, G11).',
-  'response-histogram':
-    'Needs the server to keep the answer times as a distribution (GET /api/v1/inbox/response-times/histogram, G12).',
-  'git-activity': 'Needs the git activity collector (GET /api/v1/operator/git-activity, G13).',
-  policies:
-    'Needs the server to count the policies codified from operator interviews (GET /api/v1/operator/policies/codified, G9).',
+  activity: 'This server does not stream fleet activity yet.',
+  'activity-history': 'The server does not keep activity from before this page opened yet.',
+  balance: 'The server does not measure the four capacities yet.',
+  'balance-history': 'The server does not record the capacities over time yet.',
+  'executor-history': 'Machines do not report their CPU over time yet.',
+  accounts: 'The account limits are not available to this browser.',
+  'account-history': 'The server does not record the account limits over time yet.',
+  remedies: 'The server does not suggest remedies.',
+  'executor-cpu': 'Machines report their load and free slots, not their CPU use, yet.',
+  'executor-cpu-history': 'The server does not keep CPU from before this page opened yet.',
+  'operator-history': 'The server does not record your answer times and who answered yet.',
+  attention: 'Your own daemon does not record your active time, input and reading yet.',
+  'response-times': 'The server does not record when requests are answered yet.',
+  'by-model': 'The server does not count tokens per model yet.',
+  'sessions-breakdown': 'The server does not group sessions by project and agent yet.',
+  'response-histogram': 'The server does not keep how long your answers took yet.',
+  'git-activity': 'The git activity collector is not running yet.',
+  policies: 'The server does not count the policies codified from your interviews yet.',
+};
+
+/** The read each gap stands for (Fleet-Summary.md § Data sources and gaps), for a tooltip. */
+export const GAP_SOURCE: Record<FleetGap, string> = {
+  activity: 'GET /api/v1/metrics/tokens, the activity stream (A1)',
+  'activity-history': 'GET /api/v1/metrics/tokens/history (G1)',
+  balance: 'GET /api/v1/fleet/balance (G2)',
+  'balance-history': 'GET /api/v1/fleet/balance/history (G3)',
+  'executor-history': 'GET /api/v1/fleet/balance/history?detail=executors (G4)',
+  accounts: 'GET /api/v1/account-limits (A2)',
+  'account-history': 'GET /api/v1/account-limits/{account_id}/history (A3)',
+  remedies: 'GET /api/v1/fleet/remedies (G5)',
+  'executor-cpu': 'GET /api/v1/fleet/executors/cpu (G4)',
+  'executor-cpu-history': 'GET /api/v1/fleet/executors/cpu/history (G4)',
+  'operator-history': 'GET /api/v1/inbox/response-times/history (G7)',
+  attention: 'GET /api/v1/operator/attention on your own daemon (G8)',
+  'response-times': 'GET /api/v1/inbox/response-times (G6)',
+  'by-model': 'GET /api/v1/metrics/tokens/by-model (G10)',
+  'sessions-breakdown': 'GET /api/v1/sessions/breakdown (G11)',
+  'response-histogram': 'GET /api/v1/inbox/response-times/histogram (G12)',
+  'git-activity': 'GET /api/v1/operator/git-activity (G13)',
+  policies: 'GET /api/v1/operator/policies/codified (G9)',
 };
 
 function finite(value: unknown, field: string): number {

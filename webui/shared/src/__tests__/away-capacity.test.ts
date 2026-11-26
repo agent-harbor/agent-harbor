@@ -12,6 +12,7 @@ import {
   awayEvidenceHolds,
   awayHours,
   awaySummary,
+  awayWaste,
   fmtWindow,
   typicalAwayWindow,
 } from '../lib/fleet-summary/away-capacity';
@@ -47,13 +48,26 @@ const week: OperatorAttention = {
   }),
 };
 
-const sample = (t: number, compute: number, inference: number, running: number, waiting: number) =>
+/**
+ * A sample whose spare compute is, unless given, the compute less the
+ * sessions working: a session waiting on the operator uses almost no CPU, so
+ * its executor's idle cores are spare (Balance-Model.md § Compute supply).
+ */
+const sample = (
+  t: number,
+  compute: number,
+  inference: number,
+  running: number,
+  waiting: number,
+  spare = Math.max(0, compute - (running - waiting)),
+) =>
   ({
     t,
     compute,
     inference,
     running,
     waiting_on_operator: waiting,
+    spare_compute: spare,
     backlog: 30,
     throughput: 3,
     state: 'operator',
@@ -68,27 +82,32 @@ describe('away-capacity-unused', () => {
     expect(fmtWindow(w)).toBe('22:00–07:00');
   });
 
-  it('counts compute against every session and inference against working ones', () => {
-    // 02:00, away: C 12, I 20, 5 sessions of which 2 wait: U_C = 7, U_I = 17, U = 7.
+  it('counts the measured spare compute and inference against working sessions', () => {
+    // 02:00, away: C 12, I 20, 5 sessions of which 2 wait: the measured spare
+    // is 9 (the waiting sessions' cores are idle), U_C = 9, U_I = 17, U = 9
+    // (the fleet ran 20 at once at noon, so nothing is capped).
     const away = awayCapacityUnused(
-      [sample(DAY0 + 2 * HOUR, 12, 20, 5, 2), sample(DAY0 + 12 * HOUR, 12, 20, 10, 0)],
+      [sample(DAY0 + 2 * HOUR, 12, 20, 5, 2), sample(DAY0 + 12 * HOUR, 12, 20, 20, 0)],
       awayHours(week),
       3600,
       105,
     );
     expect(away.away_hours).toBe(1);
-    expect(away.unused).toEqual({ compute: 7, inference: 17, combined: 7 });
+    expect(away.peak_sessions).toBe(20);
+    expect(away.away_nights).toBe(1);
+    expect(away.unused).toEqual({ compute: 9, inference: 17, combined: 9 });
     expect(away.capacity).toEqual({ compute: 12, inference: 20, combined: 12 });
-    expect(away.share.compute).toBeCloseTo(7 / 12);
+    expect(away.share.compute).toBeCloseTo(9 / 12);
     // Acquisition open by default; no weekly quota, no shortfall to tell.
     expect(away.inference_acquisition).toEqual({ acquisition: 'open', reason: null });
     expect(away.inference_shortfall).toBeNull();
   });
 
   it('tells the shortfall the away work would leave in the present hours, and the cap', () => {
-    // One present hour (10 working) and one away hour (17 quota unused), over 2 h.
+    // One present hour (10 working, 10 waiting: 20 at once, the peak) and one
+    // away hour (17 quota unused), over 2 h.
     const samples = [
-      sample(DAY0 + 12 * HOUR, 12, 20, 10, 0),
+      sample(DAY0 + 12 * HOUR, 12, 20, 20, 10),
       sample(DAY0 + 2 * HOUR, 12, 20, 5, 2),
     ];
     const capped = { acquisition: 'capped', reason: 'policy' } as const;
@@ -106,18 +125,72 @@ describe('away-capacity-unused', () => {
     expect(short.inference_shortfall).toBe(7);
   });
 
-  it('holds with presence known and compute or inference mostly unused, and words the remedy', () => {
-    const nights = Array.from({ length: 63 }, (_, i) => sample(DAY0 + i * HOUR, 12, 20, 2, 1));
-    const away = new Set(nights.map(s => s.t));
-    const e = awayCapacityUnused(nights, away, 3600, 105);
-    expect(awayEvidenceHolds(e, WEEK)).toBe(true);
-    expect(awaySummary(e, WEEK)).toBe(
-      `Use the hours you're away by asking the manager to plan for them: ${Math.round(e.unused.combined)} session-hours unused last week`,
+  it('counts no more than the fleet ever ran at once', () => {
+    // The fleet's peak is 6: C 12 and I 20 count as 6 each; beside 3 working
+    // sessions the peak leaves 3, so U_C = min(9, 3) = 3 and U_I = 3.
+    const e = awayCapacityUnused(
+      [sample(DAY0 + 2 * HOUR, 12, 20, 5, 2), sample(DAY0 + 12 * HOUR, 12, 20, 6, 0)],
+      awayHours(week),
+      3600,
+      105,
     );
+    expect(e.capacity).toEqual({ compute: 6, inference: 6, combined: 6 });
+    expect(e.unused).toEqual({ compute: 3, inference: 3, combined: 3 });
+  });
+
+  it('holds with presence known and compute or inference mostly unused, and words the remedy per night', () => {
+    const away = awayHours(week);
+    // Seven nights of 9 away hours, 2 sessions running; at noon the fleet ran 20.
+    const samples = [
+      ...[...away].map(t => sample(t, 12, 20, 2, 1)),
+      sample(DAY0 + 12 * HOUR, 12, 20, 20, 0),
+    ];
+    const e = awayCapacityUnused(samples, away, 3600, 105);
+    expect(e.away_nights).toBe(8);
+    expect(awayEvidenceHolds(e, WEEK)).toBe(true);
+    // U = min(12 − 1, 20 − 1) = 11 an hour (the waiting session's cores are
+    // spare), 693 over 63 hours, over 8 away windows.
+    expect(e.unused.combined).toBe(693);
+    expect(awaySummary(e, WEEK)).toBe(
+      "Use the hours you're away by asking the manager to plan for them (about 85 session-hours a night)",
+    );
+    const nights = samples.filter(x => away.has(x.t));
     // Presence unknown: too few present hours.
     expect(awayEvidenceHolds({ ...e, present_hours: 4 }, WEEK)).toBe(false);
     // A policy that uses the nights: the shares fall and it no longer holds.
-    const used = nights.map(s => ({ ...s, running: 19, waiting_on_operator: 0 }));
+    const used = nights.map(s => ({ ...s, running: 19, waiting_on_operator: 0, spare_compute: 0 }));
     expect(awayEvidenceHolds(awayCapacityUnused(used, away, 3600, 105), WEEK)).toBe(false);
+  });
+
+  it('names as waste the resources whose unused share raised it, per night', () => {
+    const away = awayHours(week);
+    const noon = sample(DAY0 + 12 * HOUR, 12, 20, 20, 0);
+    // Both mostly unused: 693 compute and 1197 inference session-hours over 8 nights.
+    const both = awayCapacityUnused(
+      [...[...away].map(t => sample(t, 12, 20, 2, 1)), noon],
+      away,
+      3600,
+      105,
+    );
+    expect(awayWaste(both, WEEK)).toEqual({
+      away_nights: 8,
+      compute: 693 / 8,
+      inference: 1197 / 8,
+    });
+    // The machines full at night (8 working, no spare CPU): only inference
+    // raised it (12 of 20 unused an hour), and the remedy's
+    // combined figure is under the minimum, so its line carries none.
+    const busy = awayCapacityUnused(
+      [...[...away].map(t => sample(t, 8, 20, 8, 0, 0)), noon],
+      away,
+      3600,
+      105,
+    );
+    expect(awayWaste(busy, WEEK)).toEqual({ away_nights: 8, compute: null, inference: 756 / 8 });
+    expect(awaySummary(busy, WEEK)).toBe(
+      "Use the hours you're away by asking the manager to plan for them",
+    );
+    // Not holding: no waste.
+    expect(awayWaste({ ...both, present_hours: 4 }, WEEK)).toBeNull();
   });
 });

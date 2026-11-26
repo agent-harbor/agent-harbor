@@ -167,6 +167,16 @@ export const Width320: Story = {
   render: () => sidebar({ kind: 'session', id: 'sess-inbox' }, { width: 320 }),
 };
 
+/** 560 px: just under the card breakpoint, still rows (LSB-30). */
+export const Width560: Story = {
+  render: () => sidebar({ kind: 'session', id: 'sess-inbox' }, { width: 560 }),
+};
+
+/** 600 px: at the card breakpoint, the cards (LSB-30). */
+export const Width600: Story = {
+  render: () => sidebar({ kind: 'session', id: 'sess-inbox' }, { width: 600 }),
+};
+
 /** 640 px: the dashboard's session cards, two columns. */
 export const Width640: Story = {
   render: () => sidebar({ kind: 'session', id: 'sess-inbox' }, { width: 640 }),
@@ -204,6 +214,18 @@ export const PiePopupOpen: Story = {
     await userEvent.click(pie!);
     await expect(
       await within(canvasElement.ownerDocument.body).findByTestId('task-progress-viewer'),
+    ).toBeVisible();
+  },
+};
+
+/** `?` typed in the history filter: the keys it understands (LSB-5). */
+export const FilterKeyMenuOpen: Story = {
+  render: () => sidebar({ kind: 'session', id: 'sess-inbox' }, { historyOpen: true }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.type(await canvas.findByTestId('sidebar-session-search-input'), '?');
+    await expect(
+      await within(canvasElement.ownerDocument.body).findByTestId('history-completion-popup'),
     ).toBeVisible();
   },
 };

@@ -1,0 +1,88 @@
+{
+  "schema": "voice-poc.readback.r1-prereg.v1",
+  "milestone": "VUC-R1 (milestones/2026-11-21-Voice-Use-Cases.milestones.org), verification vuc_r1_readback_latency",
+  "spec": "specs/Voice-Read-Back.md § Measurements (read-back latency, with a per-stage breakdown)",
+  "registered": "2026-11-25, on m4, before any measured run; committed with the pipeline (r1_readback.py, r1_bench.py) and the checker (check_r1_results.py), whose commit the export names",
+  "threshold": {
+    "approved": "2026-11-25 by Zahary Karadjov (vuc-second-wave-proposal-2026-11-23.md; the 2026-11-25 section of vuc-first-wave-answers-2026-11-22.md)",
+    "text": "read-back shown: p50 <= 1.5 s and p90 <= 2.5 s after the true end of speech; first audio sample: p50 <= 2.5 s and p90 <= 4.0 s; the per-stage breakdown is reported, with no stage threshold",
+    "shown_p50_s": 1.5,
+    "shown_p90_s": 2.5,
+    "first_audio_p50_s": 2.5,
+    "first_audio_p90_s": 4.0
+  },
+  "corpus": {
+    "manifest": "PoC/voice-mode/latency/corpora/vuc-t1-manifest.json",
+    "manifest_sha256": "44c91a12c2017cf8d84b062d33f9c020509dcebe4f6721fa16bf20202a469db1",
+    "corpus_sha256": "d2957c6f4d433c9d1938c14ee9d09dc84211a37f240f5c8e2025a6b9a5453755",
+    "registered_in": "bfb014501bd (VUC-T1)",
+    "count": 120,
+    "subset": "none: all 120 utterances (3 contexts x 40), say -o WAVs, never played",
+    "stt_prompt": "each utterance's own context group's prompt from the manifest (T1's 'own' condition, the production setup)"
+  },
+  "host": "m1-mini under its everyday load, the conductor venv, a .noindex copy of this commit; the load guard (pause while the 1-minute load > 16, memory pressure critical, or warning with < 20 % free, or swap grown > 1 GB since the first check), checked before every run and at least every 120 s; voice-stt and voice-tts on gpu-server-002 as clients only, under ~/vuc-work.noindex/gpu2-lock",
+  "end_rules": {
+    "primary": "vad600",
+    "rules": {
+      "vad600": {
+        "stop_ms": 600,
+        "decides_the_verdict": true,
+        "why": "the conductor's turn end: its Silero VAD with a 0.6 s stop window (VMP-M4's choice, 0.62 s median on m1-mini), the 'turn end 0.62 s, measured' on which the approved threshold was proposed"
+      },
+      "silence1500": {
+        "stop_ms": 1500,
+        "decides_the_verdict": false,
+        "why": "Voice-Read-Back.md § When the Read-Back Comes: a call's or another short input's end by a silence of end_silence_ms (1500 ms, VUC-R2); reported against the same threshold, not deciding the verdict"
+      }
+    },
+    "detector": "../conductor/turns.py TurnDetector, mode 'off' (Smart Turn not loaded), vad_start_secs 0.2, fed 20 ms frames in real time after 0.5 s of lead silence, as VUC-R2 and VUC-R6 feed it; every pause event is a turn end and starts the pipeline on the audio so far; speech that resumes withdraws that read-back (counted as an early read-back); the read-back that counts is the one started at the last turn end"
+  },
+  "rounds": {
+    "per_rule": 2,
+    "order": ["vad600", "silence1500", "silence1500", "vad600"],
+    "statistic": "median, p10 and p90 (linear interpolation, turn_bench._q) over every counted record of a rule's counted runs (2 x 120 = 240 per rule)",
+    "min_counted_runs_per_rule": 2
+  },
+  "pipeline": {
+    "stt": "voice-stt on gpu-server-002 (http://gpu-server-002.home.arpa:8771/v1, deepdml/faster-whisper-large-v3-turbo-ct2) through the conductor's client stt.HttpSTT, with the context group's prompt",
+    "correction": "T4 only (correction/compound_terms.py), vocabulary from the context group's material, built per group before the run (as the surface builds it on reading its screen, so not timed); T2, T3 and T5 are not in the pipeline",
+    "compose": "r1_readback.compose: an answers.ReadBack (R3's record) from T4's CorrectionResult, with the context's fixed understood action and destination",
+    "render": "r1_readback.render_cli written to a pseudo-terminal (raw mode) and read back from its master side in full; then r1_readback.render_page filling fixtures/r1-readback.html, written to the work directory (temporary file, then rename). In-process: no browser is driven on m1-mini (the operator's desktop), so the browser's own layout and paint are not measured",
+    "tts": "voice-tts on gpu-server-002 (http://gpu-server-002.home.arpa:8772/v1/audio/speech, model kokoro, voice af_heart, response_format pcm, stream true: raw PCM16 24 kHz, so its first body byte is the first audio sample) speaking r1_readback.spoken_text (the action, then the corrected text, without content adaptation); requested after the read-back is shown; written to a WAV, never played",
+    "files": [
+      "PoC/voice-mode/readback/r1_bench.py",
+      "PoC/voice-mode/readback/r1_readback.py",
+      "PoC/voice-mode/readback/answers.py",
+      "PoC/voice-mode/readback/fixtures/r1-readback.html",
+      "PoC/voice-mode/correction/compound_terms.py",
+      "PoC/voice-mode/correction/common.py",
+      "PoC/voice-mode/conductor/turns.py",
+      "PoC/voice-mode/conductor/stt.py"
+    ]
+  },
+  "stages": {
+    "clock": "one monotonic clock (time.perf_counter) in the bench process, every time relative to the record's feed start",
+    "true_end": "the moment the frame holding the true end of speech is fed; the true end is the end of the last 20 ms window with RMS above 300 (end_silence_bench.quiet_gaps), as VUC-R2",
+    "turn_end": "true end -> the counted turn end (the detector's pause event received)",
+    "handoff": "turn end -> STT request sent (reported, part of 'other')",
+    "stt": "STT request sent -> transcript received",
+    "correction": "T4's correct() on the transcript",
+    "compose": "compose() of the ReadBack",
+    "render": "render start -> both renders done (CLI bytes read back from the terminal, page file in place)",
+    "tts_first_byte": "TTS request sent -> its first body byte received",
+    "shown": "true end -> both renders done (the threshold's 'read-back shown')",
+    "first_audio": "true end -> TTS first body byte (the threshold's 'first audio sample')",
+    "other": "shown minus (turn_end + stt + correction + compose + render): the event loop's own time between stages"
+  },
+  "validity": "a run counts when its m1-mini load and memory were recorded before and after, it did not fail, it covers the 120 utterances once, every record has a counted turn end, a transcript, a read-back shown and a first audio sample, and no STT or TTS request failed; a run that does not count is kept in the export with its reasons and is replaced by a new repeat",
+  "verdict": "PASS when, on the primary rule's counted records, all four parts of the threshold hold; FAIL otherwise. The secondary rule's comparison is reported beside it and decides nothing",
+  "diagnostics": [
+    "per context: medians of shown and first audio",
+    "early read-backs: turn ends before the true end (withdrawn when speech resumed), per rule",
+    "transcripts that differ between a rule's two rounds, and the share equal to T1's round-1 own-prompt transcript",
+    "T4 corrections applied",
+    "first audible TTS sample (20 ms window RMS > 300) after the first byte",
+    "gpu-server-002's load before and after each run"
+  ],
+  "checker": "check_r1_results.py: exit 0 valid and PASS, 2 valid and FAIL, 1 invalid; it recomputes every stage, statistic and the verdict from the stored timestamps, re-runs T4, compose and both renders on every stored transcript, verifies the corpus manifest and the pipeline files against this commit (git show), and needs the markdown beside the export"
+}

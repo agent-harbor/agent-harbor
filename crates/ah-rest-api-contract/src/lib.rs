@@ -30,6 +30,7 @@ pub mod error;
 pub mod execution_profiles;
 pub mod fleet;
 pub mod fleet_servers;
+pub mod inbox_events;
 pub mod link_map;
 pub mod llm_proxy;
 pub mod llm_traffic_chunks;
@@ -93,6 +94,7 @@ pub use link_map::{
     LinkResolution, LinkSpan, LinkTarget, ResolvePathRequest, ResolvePathResponse, SPAN_ACTIVITY,
     SPAN_TERMINAL, SessionLinkSpansEvent,
 };
+pub use inbox_events::*;
 pub use llm_proxy::*;
 pub use login_mailboxes::{
     ActivateLoginMailboxRequest, CreateLoginMailboxRequest, LoginMailboxAddressResponse,
@@ -390,6 +392,8 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             ContractLlmPolicy,
             ContractContraction,
             ContractPathFocus,
+            ContractionChoice,
+            LaunchNamedStartingPoint,
             ExecutionContract,
             ExecutionContractRecord,
             PutBindingBudgetRequest,

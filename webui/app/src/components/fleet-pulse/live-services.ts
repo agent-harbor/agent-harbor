@@ -121,6 +121,7 @@ export function acceptHistory(body: unknown): BalanceHistory | null {
     running: Number(s['running'] ?? NaN),
     ready: Number(s['ready'] ?? NaN),
     waiting_on_operator: Number(s['waiting_on_operator'] ?? NaN),
+    spare_compute: Number(s['spare_compute'] ?? NaN),
   }));
   const waste = Array.isArray(body['waste'])
     ? (body['waste'] as unknown[]).filter(isObject).map(w => ({
@@ -153,6 +154,14 @@ export function acceptExecutors(body: unknown): ExecutorCpuSeries[] | null {
       points: rows.map(r => ({
         t: ms(r['at']),
         v: typeof r['busy_cores'] === 'number' && cores > 0 ? r['busy_cores'] / cores : null,
+      })),
+      // The load: the busy share plus the pressure the cores could not serve.
+      load: rows.map(r => ({
+        t: ms(r['at']),
+        v:
+          typeof r['busy_cores'] === 'number' && cores > 0
+            ? r['busy_cores'] / cores + (typeof r['pressure'] === 'number' ? r['pressure'] : 0)
+            : null,
       })),
       sessions: rows.map(r => ({
         t: ms(r['at']),

@@ -11,7 +11,12 @@ import { createRoot } from 'solid-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createFleetPulseVM } from '../../components/fleet-pulse/fleet-pulse-vm';
-import { createFleetSim, createSimFleetPulseServices, type SimScenario } from '../fleet-sim';
+import {
+  createFleetSim,
+  createSimFleetPulseServices,
+  simFleetShape,
+  type SimScenario,
+} from '../fleet-sim';
 import { simBalance, simRemedies } from '../fleet-sim-balance';
 
 afterEach(() => vi.useRealTimers());
@@ -143,6 +148,9 @@ describe('near the practical limit', () => {
       'operator.away_work',
       'operator.delegate',
     ]);
+    // Its rented machine idles: a release remedy is offered beside them.
+    const r = await createSimFleetPulseServices({ scenario: 'remedies-left', seed: 11 }).remedies();
+    expect(r.state === 'ready' && r.value.map(x => x.action)).toContain('release.stop_rented');
   });
 });
 
@@ -167,18 +175,31 @@ describe('acquisition capped', () => {
 });
 
 describe('the away-hours remedy', () => {
-  it('is offered first where the operator binds and capacity idles while they are away', async () => {
+  it('is offered where the operator binds and capacity idles while they are away, after the remedies that need none of their time', async () => {
     for (const scenario of ['away', 'remedies-left'] as const) {
       const services = createSimFleetPulseServices({ scenario, seed: 11 });
       const r = await services.remedies();
       if (r.state !== 'ready') throw new Error('remedies not ready');
-      expect(r.value[0]?.action, scenario).toBe('operator.away_work');
-      expect(r.value[0]!.summary).toMatch(
-        /^Use the hours you're away by asking the manager to plan for them: \d+ session-hours (of compute )?unused last week$/,
+      const actions = r.value.map(x => x.action);
+      const at = actions.indexOf('operator.away_work');
+      expect(at, scenario).toBeGreaterThan(-1);
+      // Away-Hours.md § Ranking: after the remedies that need none of the
+      // operator's time, before those that do.
+      expect(actions.indexOf('operator.delegate'), scenario).toBeLessThan(at);
+      for (const needs of ['backlog.unblock', 'operator.interview'])
+        if (actions.includes(needs)) expect(actions.indexOf(needs), scenario).toBeGreaterThan(at);
+      const away = r.value[at]!;
+      // Per night, capped by the fleet's observed peak (the operator, 2026-11-25).
+      expect(away.summary).toMatch(
+        /^Use the hours you're away by asking the manager to plan for them \(about [\d.]+k? session-hours (of compute )?a night\)$/,
       );
-      expect(r.value[0]!.runs_inline).toBe(true);
+      const perNight = Number(/about ([\d.]+)/.exec(away.summary)![1]);
+      const shape = simFleetShape(scenario);
+      // A night (at most 24 h) never holds more than the cap's sessions all night.
+      expect(perNight, scenario).toBeLessThanOrEqual(shape.cap * 24);
+      expect(away.runs_inline).toBe(true);
       // Accepting it opens a Manager conversation.
-      const accepted = await services.acceptRemedy(r.value[0]!);
+      const accepted = await services.acceptRemedy(away);
       expect(accepted.state === 'ready' && accepted.value.href).toBe('/c/conv-away-hours');
     }
   });

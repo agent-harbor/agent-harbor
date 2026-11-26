@@ -141,6 +141,7 @@ pub fn render_search_table(response: &SessionSearchResponse) -> String {
     let mut out = String::new();
     if response.hits.is_empty() {
         let _ = writeln!(out, "No sessions match {:?}.", response.query);
+        write_coverage(&mut out, response);
         return out;
     }
     let _ = writeln!(
@@ -193,7 +194,24 @@ pub fn render_search_table(response: &SessionSearchResponse) -> String {
             "(more sessions matched than one search verifies; refine the query)"
         );
     }
+    write_coverage(&mut out, response);
     out
+}
+
+/// What the server's index could not serve, and its did-you-mean
+/// suggestions (`specs/Encrypted-Chat-History-Database.md`, "Index features
+/// are configurable").
+fn write_coverage(out: &mut String, response: &SessionSearchResponse) {
+    for part in &response.unserved {
+        let _ = writeln!(
+            out,
+            "(not fully searched: {}; needs {})",
+            part.reason, part.needs
+        );
+    }
+    if !response.suggestions.is_empty() {
+        let _ = writeln!(out, "Did you mean: {}?", response.suggestions.join(", "));
+    }
 }
 
 /// The provenance line of a hit whose session states one: `native:` followed

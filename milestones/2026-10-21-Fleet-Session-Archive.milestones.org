@@ -5825,6 +5825,29 @@ the archived resume).
   size per session, the fleet estimate, search latency and the queries each
   cannot answer recorded in Implementation Details; the default chosen on
   them, and the fleet estimate fits the hub.
+  — 2026-11-25 (gpu-server-002): built. =[history] index-features=
+  (=words=, =identifier-parts=, =vocabulary-trigrams=, =full-trigrams=) with
+  search reporting its features, unserved words and suggestions; identifier
+  splitting in our own code; on SQLite one set of segment tables
+  (=history_segments= with contentless FTS5 =history_words= (porter
+  unicode61, title, body, identifier parts) and =history_subs= (trigram),
+  and per-tenant vocabulary tables) for coding sessions, chat records and
+  adapter conversations, the token rows and the old FTS5 tables dropped by a
+  resumable rebuild; on PostgreSQL migration =20261125006000_history_index_features=
+  (Snowball =ah_history_stem=, =words_vector=, =parts_vector=,
+  =history_index_words= with =pg_trgm=); the measurement example
+  =index_features_measure=. Spec: Encrypted-Chat-History-Database.md "As
+  implemented (2026-11-25 …)". Tests: =ah-local-db= lib and seven suites
+  (=sds3_session_index_features= new, the three seams, =sds3_history_fts5=,
+  =sds3_migration=, =migration_policy=) 648/648; =ah-cli=
+  =session_search_server= 11/11 (after moving the server's route chain into
+  its own frame: =Server::build_app= plus the router's layering overflowed
+  the 2 MiB test thread once agents added a middleware); =ah-migrate= 7/7;
+  ah-domain-types and ah-config-types 797/798 (the recorded model-defaults
+  guard); =hosted_rls_boot= tests pass alone, and in a parallel run fail on
+  the recorded shared crypto executor drift
+  (=issues/2026-11-13-hosted-boot-pg-tests-fail-after-the-first-in-a-run-on-origin-agents.org=);
+  clippy =-D warnings= clean. Remaining: the measurement run.
 - [ ] Backfill: =ah session import --upload --all= on every host except
   home-pc (home-pc too, if the operator approves). For each host, the
   server's session counts reconcile with the host's store census, with

@@ -1,24 +1,6 @@
 {
   "items": [
     {
-      "id": "rem_away",
-      "kind": "operator",
-      "action": "operator.away_work",
-      "pool": "any",
-      "summary": "Use the hours you're away by asking the manager to plan for them: 1589 session-hours unused last week",
-      "runs_inline": true,
-      "href": "/"
-    },
-    {
-      "id": "rem_unblock",
-      "kind": "backlog",
-      "action": "backlog.unblock",
-      "pool": "any",
-      "summary": "Get 18 sessions moving again by answering them",
-      "runs_inline": true,
-      "href": "/"
-    },
-    {
       "id": "rem_delegate",
       "kind": "operator",
       "action": "operator.delegate",
@@ -26,6 +8,24 @@
       "summary": "Make Agent Harbor more autonomous by letting the manager answer routine permission prompts",
       "runs_inline": false,
       "href": "/settings"
+    },
+    {
+      "id": "rem_stop",
+      "kind": "release",
+      "action": "release.stop_rented",
+      "pool": "any",
+      "summary": "Stop paying for idle capacity by stopping rent-01, idle 1h24m",
+      "runs_inline": false,
+      "href": "/portal/executors"
+    },
+    {
+      "id": "rem_away",
+      "kind": "operator",
+      "action": "operator.away_work",
+      "pool": "any",
+      "summary": "Use the hours you're away by asking the manager to plan for them (about 135 session-hours a night)",
+      "runs_inline": true,
+      "href": "/"
     }
   ]
 }

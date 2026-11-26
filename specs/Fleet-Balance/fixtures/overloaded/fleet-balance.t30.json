@@ -6,13 +6,13 @@
     {
       "pool": "any",
       "label": "Any",
-      "compute": 13.5,
+      "compute": 11.8,
       "inference": 30,
       "backlog": 43,
       "operator": 37.5,
-      "throughput": 13.5,
+      "throughput": 11.8,
       "state": "compute",
-      "deficit_sessions": 16.5,
+      "deficit_sessions": 18.2,
       "waiting_on_operator": {
         "specs": 1,
         "plans": 2,
@@ -28,11 +28,11 @@
     }
   ],
   "total": {
-    "compute": 13.5,
+    "compute": 11.8,
     "inference": 30,
     "backlog": 43,
     "operator": 37.5,
-    "throughput": 13.5,
+    "throughput": 11.8,
     "waiting_on_operator": {
       "specs": 1,
       "plans": 2,
@@ -48,10 +48,10 @@
   "perishable": [
     {
       "kind": "quota_resetting_unused",
-      "account": "team-pool-b",
+      "account": "review-pool",
       "window": "weekly",
-      "session_hours": 58.5,
-      "resets_at": "2026-11-25T07:00:00.000Z"
+      "session_hours": 64.5,
+      "resets_at": "2026-11-25T09:00:00.000Z"
     }
   ],
   "inference": {
@@ -72,8 +72,8 @@
   "fleet": {
     "machines": {
       "room": 0,
-      "ok": 1,
-      "full": 4,
+      "ok": 4,
+      "full": 1,
       "unknown": 0,
       "offline": 0,
       "executors": [
@@ -83,11 +83,11 @@
         },
         {
           "name": "build-02",
-          "status": "full"
+          "status": "ok"
         },
         {
           "name": "build-03",
-          "status": "full"
+          "status": "ok"
         },
         {
           "name": "mac-01",
@@ -95,7 +95,7 @@
         },
         {
           "name": "gpu-01",
-          "status": "full"
+          "status": "ok"
         }
       ]
     },
@@ -110,5 +110,10 @@
       "ready": 15,
       "waiting_on_operator": 10
     }
+  },
+  "away_waste": {
+    "away_nights": 7,
+    "compute": 95.471,
+    "inference": 203.143
   }
 }

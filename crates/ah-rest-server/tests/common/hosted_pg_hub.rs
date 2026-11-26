@@ -429,6 +429,7 @@ pub async fn start(tenants: usize, manager: bool) -> (Hub, Vec<HostedTenant>) {
     let handle = tokio::spawn(async move {
         let _ = bound.serve().await;
     });
+    let feed_state = workspace.is_some().then(|| workdir.path().join("manager-feed"));
     let keep = Fixture {
         _fixture: fixture,
         _ca: ca,
@@ -436,8 +437,7 @@ pub async fn start(tenants: usize, manager: bool) -> (Hub, Vec<HostedTenant>) {
         _workspace: workspace,
         _server: handle,
     };
-    (
-        Hub::served_at(base, Auth::Hosted(auth), vec![Box::new(keep)]),
-        hosted,
-    )
+    let mut hub = Hub::served_at(base, Auth::Hosted(auth), vec![Box::new(keep)]);
+    hub.feed_state = feed_state;
+    (hub, hosted)
 }

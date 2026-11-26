@@ -7,20 +7,31 @@
  * and inference the fleet could have used but did not. The hub computes it;
  * the presentations and the stand-ins use this to render and simulate it.
  *
- * Per balance sample in an away hour: `U_C = max(0, C − R)` (compute no
- * session held: `R` counts working and waiting sessions), `U_I = max(0, I −
- * W)` (quota no working session burned: `W` counts working sessions only),
- * `U = min(U_C, U_I)`, each times the sample's step, summed in
- * session-hours. While the workspace's acquisition of inference is open
+ * Per balance sample in an away hour: `U_C = min(S, P − W)`, the sample's
+ * measured spare compute (`spare_compute`, Σ `spare_sessions` of
+ * Balance-Model.md § Compute supply: the executors' measured CPU, not
+ * session slots; the operator, 2026-11-26: "we measure CPU usage on
+ * executors, not session slots"), `U_I = max(0, I − W)` (quota no working
+ * session burned: `W` counts working sessions only), `U = min(U_C, U_I)`,
+ * each times the sample's step, summed in session-hours. While the workspace's acquisition of inference is open
  * (Inference-Remedies.md § Acquisition open or capped), nothing is reserved
  * and `I_away = I` (Away-Hours.md, amended 2026-11-25): a balance sample's
  * `I` is exact. While capped, the hub's `I_away` reserves the quota the
  * operator's own hours will need; `I` stands in for it here.
  *
+ * **Capped at the observed peak** (the operator, 2026-11-25: "Cap + per
+ * night"): `C` and `I_away` count at most the most sessions the fleet
+ * actually ran at once over the span (`peak_sessions`, the highest
+ * `running` of any sample), and the spare at most what that peak leaves
+ * beside the sessions working, so a supply the fleet has never used is not
+ * reported as unused. The remedy's line gives the figure **per night** (an away
+ * window): "about 60 session-hours a night".
+ *
  * Pure.
  */
 
-import type { BalanceSample, InferenceAcquisition, OperatorAttention } from './model.js';
+import type { AwayWaste, BalanceSample, InferenceAcquisition, OperatorAttention } from './model.js';
+import { fmtCount } from './operator-numbers.js';
 
 /** `fleet.balance.away.min-unused`: session-hours per 7 days, scaled to the span. */
 export const AWAY_MIN_UNUSED_PER_WEEK = 10;
@@ -45,6 +56,10 @@ type Triple = { compute: number; inference: number; combined: number };
 export interface AwayEvidence {
   away_hours: number;
   present_hours: number;
+  /** The most sessions the fleet ran at once over the span: the cap on `C` and `I_away`. */
+  peak_sessions: number;
+  /** The away windows (runs of away hours) in the span: the nights the line divides by. */
+  away_nights: number;
   capacity: Triple;
   unused: Triple;
   share: Triple;
@@ -86,6 +101,17 @@ export function awayCapacityUnused(
   let spanH = 0;
   // The work of the present hours, in session-hours of quota burned.
   let presentWork = 0;
+  // The fleet's observed peak concurrency caps what counts as capacity.
+  const peak = samples.reduce((m, s) => Math.max(m, s.running), 0);
+  // Each run of away hours is a night (an away window).
+  const nights = new Set<number>();
+  let lastAway: number | null = null;
+  for (const s of samples) {
+    const k = Math.floor(s.t / hour) * hour;
+    if (!away.has(k)) continue;
+    if (lastAway === null || k - lastAway > hour) nights.add(k);
+    lastAway = k;
+  }
   for (const s of samples) {
     spanH += h;
     if (!away.has(Math.floor(s.t / hour) * hour)) {
@@ -93,13 +119,14 @@ export function awayCapacityUnused(
       continue;
     }
     awayH += h;
-    const r = s.running;
     const w = Math.max(0, s.running - s.waiting_on_operator);
-    const uc = Math.max(0, s.compute - r);
-    const ui = Math.max(0, s.inference - w);
-    capacity.compute += s.compute * h;
-    capacity.inference += s.inference * h;
-    capacity.combined += Math.min(s.compute, s.inference) * h;
+    const c = Math.min(s.compute, peak);
+    const i = Math.min(s.inference, peak);
+    const uc = Math.min(Math.max(0, s.spare_compute), Math.max(0, peak - w));
+    const ui = Math.max(0, i - w);
+    capacity.compute += c * h;
+    capacity.inference += i * h;
+    capacity.combined += Math.min(c, i) * h;
     unused.compute += uc * h;
     unused.inference += ui * h;
     unused.combined += Math.min(uc, ui) * h;
@@ -113,6 +140,8 @@ export function awayCapacityUnused(
       quota === null ? null : Math.max(0, presentWork + unused.inference - quota),
     away_hours: awayH,
     present_hours: presentHours,
+    peak_sessions: peak,
+    away_nights: nights.size,
     capacity,
     unused,
     share: {
@@ -123,28 +152,61 @@ export function awayCapacityUnused(
   };
 }
 
+/** Whether a resource's unused share raises the evidence: enough unused, and mostly unused. */
+function raises(e: AwayEvidence, r: 'compute' | 'inference', weeks: number): boolean {
+  return e.unused[r] >= AWAY_MIN_UNUSED_PER_WEEK * weeks && e.share[r] >= AWAY_RAISE_SHARE;
+}
+
 /** Whether the evidence holds (Away-Hours.md § Raised and cleared): presence known, and compute or inference mostly unused. */
 export function awayEvidenceHolds(e: AwayEvidence, spanMs: number): boolean {
   const weeks = spanMs / (7 * 86_400_000);
   if (e.present_hours < AWAY_MIN_PRESENT_HOURS) return false;
   if (e.away_hours < AWAY_MIN_AWAY_HOURS_PER_WEEK * weeks) return false;
-  return (['compute', 'inference'] as const).some(
-    r => e.unused[r] >= AWAY_MIN_UNUSED_PER_WEEK * weeks && e.share[r] >= AWAY_RAISE_SHARE,
-  );
+  return raises(e, 'compute', weeks) || raises(e, 'inference', weeks);
 }
 
 /**
- * The remedy's summary line (Away-Hours.md § The remedy): the combined
- * unused session-hours, or the compute alone when the combined figure is
- * under the minimum.
+ * What the away hours waste (Away-Hours.md § Going to waste): while the
+ * evidence holds, each resource whose unused share raised it, per night; `null`
+ * while it does not hold. The operator, 2026-11-26: "what truly was wasted
+ * was the CPU capacity for example. The things that triggered the
+ * suggestion of the remedy in the first place."
+ */
+export function awayWaste(e: AwayEvidence, spanMs: number): AwayWaste | null {
+  if (!awayEvidenceHolds(e, spanMs)) return null;
+  const weeks = spanMs / (7 * 86_400_000);
+  const nights = Math.max(1, e.away_nights);
+  const perNight = (r: 'compute' | 'inference') =>
+    raises(e, r, weeks) ? e.unused[r] / nights : null;
+  return {
+    away_nights: e.away_nights,
+    compute: perNight('compute'),
+    inference: perNight('inference'),
+  };
+}
+
+/** A per-night figure, "about"-rounded: whole under 10, else to the nearest 5. */
+export function aboutSessionHours(n: number): string {
+  const r = n < 10 ? Math.max(1, Math.round(n)) : Math.round(n / 5) * 5;
+  return `about ${fmtCount(r)}`;
+}
+
+/**
+ * The remedy's summary line (Away-Hours.md § The remedy): "<outcome> by
+ * <action>", with the work it could add in parentheses, like the other
+ * remedies' "(about 6 more sessions)", so it keeps one line: the combined
+ * figure per night ("(about 60 session-hours a night)"): the span's figure
+ * over its away windows (the operator, 2026-11-25: "Cap + per night"). When
+ * the combined figure is under the minimum, no figure: what each resource
+ * lost is the Going to waste list's (amended 2026-11-26).
  */
 export function awaySummary(e: AwayEvidence, spanMs: number): string {
   const min = AWAY_MIN_UNUSED_PER_WEEK * (spanMs / (7 * 86_400_000));
-  const what =
-    e.unused.combined >= min
-      ? `${Math.round(e.unused.combined)} session-hours unused`
-      : `${Math.round(e.unused.compute)} session-hours of compute unused`;
-  return `Use the hours you're away by asking the manager to plan for them: ${what} last week`;
+  const nights = Math.max(1, e.away_nights);
+  const action = "Use the hours you're away by asking the manager to plan for them";
+  return e.unused.combined >= min
+    ? `${action} (${aboutSessionHours(e.unused.combined / nights)} session-hours a night)`
+    : action;
 }
 
 /**

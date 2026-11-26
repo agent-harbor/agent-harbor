@@ -36,6 +36,9 @@ let latestCaptureOptions: MockCaptureOptions | null = null;
 let stopCapture: ReturnType<typeof vi.fn>;
 
 vi.mock('~/lib/api', () => ({
+  // The Telemetry and Public Badge tabs' clients (live services); unused here.
+  telemetryHealthClient: {},
+  telemetryBadgeClient: {},
   apiClient: {
     getUserPreferences,
     updateUserPreferences,

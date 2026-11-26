@@ -39,6 +39,7 @@ pub mod executor_features;
 pub mod experimental_features;
 pub mod extra_capability;
 pub mod fs_snapshots;
+pub mod history_index_features;
 pub mod history_key_storage;
 pub mod launch_account;
 pub mod login_surface;

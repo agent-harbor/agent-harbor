@@ -1974,7 +1974,16 @@ waits also have deadlines. No inspection locks or manifests are
 created in the workspace. Obsolete `.ah/session-git` artifacts are removed without
 reading or locking them; they are never imported as trusted endpoints.
 
-Private Git refs retain the objects, but are not the source of truth. Before
+Private Git refs retain the objects, but are not the source of truth. Each
+repository's refs are named for the session and for the repository's path in
+the workspace. Linked worktrees of one repository share a ref store, and a
+workspace often holds several (sibling workspaces). A name shared by every
+repository made two worktrees pin the same ref: pinned at once, one failed on
+the other's ref lock; pinned in turn, the second replaced the first's
+targets (pin 25.1 trial). Refs recorded under the old shared name are still
+verified and removed. A repository that cannot be pinned is logged and
+skipped: the others are pinned, the end is still recorded, and that
+repository reads as unavailable. Before
 inspection, their targets must match the host-stored tree ids. Replacement refs
 are disabled. Missing or altered refs/objects produce an explicit inspection
 error, never a successful empty diff. Session deletion removes the host record
@@ -2374,6 +2383,23 @@ When branching or forking an `agent_native` session discovered via federated sea
 `ah session attach <SESSION_ID>` and `ah session run <SESSION_ID> <PROCESS>` are
 local-only ideas tied to a terminal multiplexer or namespace launcher. They do
 not currently have REST endpoints or implemented top-level CLI commands.
+
+### ah session contract
+
+```
+ah session contract <SESSION_ID> [--remote-server <URL>] [--json]
+```
+
+Prints the execution contract a session launched under, read from
+`GET /api/v1/sessions/{id}/execution-contract`: its identity and digest, then,
+for a session started from a named starting point, its **contraction record**
+([Named Starting Points](../Named-Starting-Points.md#eligibility-at-admission-nsp5)):
+the starting point and cache mode, each removed repository with the reason
+admission removed it (`removed <repo>: <reason>`), the remaining repositories,
+the removed or rebuilt cache artifacts and the summary reason, or
+`full selection: nothing removed`. The lines are
+`ContractContraction::display_lines`, the same text the TUI and WebUI session
+views show. `--json` prints the whole contract record.
 
 ### Planned Changes: Session Names, Descriptions, and Questions
 
