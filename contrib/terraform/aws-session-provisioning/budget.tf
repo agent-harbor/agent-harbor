@@ -46,12 +46,22 @@ resource "aws_budgets_budget" "sessions" {
   depends_on = [aws_sns_topic_policy.alarms]
 }
 
+# Capped at its own policy, like the reaper role (reaper.tf).
+resource "aws_iam_policy" "budget_action_boundary" {
+  name        = local.names.budget_action_boundary
+  path        = var.iam_path
+  description = "Agent Harbor: caps the budget-action role at its own policy (AWC-AREQ3)."
+  policy      = data.aws_iam_policy_document.budget_action.minified_json
+  tags        = local.module_tags
+}
+
 resource "aws_iam_role" "budget_action" {
-  name               = local.names.budget_action
-  path               = var.iam_path
-  description        = "Agent Harbor: lets the budget attach the deny-create policy to the provisioner (AWC-AREQ3)."
-  assume_role_policy = data.aws_iam_policy_document.budget_action_trust.minified_json
-  tags               = local.module_tags
+  name                 = local.names.budget_action
+  path                 = var.iam_path
+  description          = "Agent Harbor: lets the budget attach the deny-create policy to the provisioner (AWC-AREQ3)."
+  assume_role_policy   = data.aws_iam_policy_document.budget_action_trust.minified_json
+  permissions_boundary = aws_iam_policy.budget_action_boundary.arn
+  tags                 = local.module_tags
 }
 
 resource "aws_iam_role_policy" "budget_action" {

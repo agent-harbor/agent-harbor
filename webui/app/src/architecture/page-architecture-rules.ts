@@ -281,3 +281,127 @@ export function checkViewModel(source: string): Violation[] {
   }
   return found;
 }
+
+/** A ViewModel's type name: `FleetPulseVM`, `HomePageViewModel`. */
+const VM_TYPE = /(VM|ViewModel)$/;
+
+/** A production ViewModel factory: `createFleetPulseVM`, `buildVoiceCallStateVM`. */
+const VM_FACTORY = /^(create|build)\w*(VM|ViewModel)$/;
+
+/**
+ * A stand-in services module (`webui/app/src/stand-ins/`), or the story frame
+ * (`stories/app-page-frame`), the shell's View over the stand-in shell services.
+ */
+const STAND_IN_MODULE = /(^|\/)(stand-ins(\/|$)|app-page-frame$)/;
+
+/**
+ * Components whose props are their whole interface: design-system primitives
+ * and leaf marks that no ViewModel or service feeds (an icon, a tooltip, a
+ * toast, a dot). Their stories pass props by design; rule 6 (b) does not
+ * apply to them. A component that shows product data is not one.
+ */
+export const PRESENTATIONAL_COMPONENTS = new Set([
+  'FeedbackBadge',
+  'FileIcon',
+  'Footer',
+  'Icon',
+  'PriorityChip',
+  'ProgressDot',
+  'SaveStatus',
+  'ToastContainer',
+  'Tooltip',
+  'UpgradeCTA',
+  'WarmthChip',
+]);
+
+/** Solid's control flow and Storybook's wrappers: not the component a story shows. */
+const STORY_PLUMBING = new Set(['For', 'Show', 'Index', 'Switch', 'Match', 'Story']);
+
+function typeName(node: ts.TypeNode | undefined, file: ts.SourceFile): string | undefined {
+  if (!node || !ts.isTypeReferenceNode(node)) return undefined;
+  return node.typeName.getText(file);
+}
+
+function isObjectLiteral(node: ts.Node | undefined): boolean {
+  while (node && (ts.isParenthesizedExpression(node) || ts.isAsExpression(node)))
+    node = node.expression;
+  return !!node && ts.isObjectLiteralExpression(node);
+}
+
+function metaComponent(file: ts.SourceFile): string | undefined {
+  let component: string | undefined;
+  walk(file, node => {
+    if (
+      component === undefined &&
+      ts.isPropertyAssignment(node) &&
+      ts.isIdentifier(node.name) &&
+      node.name.text === 'component' &&
+      ts.isIdentifier(node.initializer) &&
+      ts.isObjectLiteralExpression(node.parent) &&
+      node.parent.properties.some(p => p.name?.getText(file) === 'title')
+    ) {
+      component = node.initializer.text;
+    }
+  });
+  return component;
+}
+
+/**
+ * Rule 6 (WTA-AREQ10): a component story builds the production ViewModel over
+ * the component's stand-in services. It hand-writes no ViewModel: (a) no
+ * object literal typed, cast or `satisfies` as a `*VM` / `*ViewModel`, and no
+ * `vm` argument or prop given an object literal; and (b), unless its
+ * component is presentational (`PRESENTATIONAL_COMPONENTS`), it takes its
+ * data from a stand-in module (`stand-ins/`) or a production ViewModel
+ * factory (`create…VM`, `build…VM`), not only from props it writes itself.
+ * Page stories are rule 3's.
+ */
+export function checkComponentStory(source: string): Violation[] {
+  const file = parse(source);
+  const found: Violation[] = [];
+  const literals = new Set<string>();
+  walk(file, node => {
+    if (ts.isVariableDeclaration(node) && isObjectLiteral(node.initializer)) {
+      const name = typeName(node.type, file);
+      if (name && VM_TYPE.test(name)) literals.add(name);
+    }
+    if (
+      (ts.isAsExpression(node) || ts.isSatisfiesExpression(node)) &&
+      isObjectLiteral(node.expression)
+    ) {
+      const name = typeName(node.type, file);
+      if (name && VM_TYPE.test(name)) literals.add(name);
+    }
+    if (
+      ts.isPropertyAssignment(node) &&
+      node.name.getText(file) === 'vm' &&
+      isObjectLiteral(node.initializer)
+    )
+      literals.add('vm');
+    if (
+      ts.isJsxAttribute(node) &&
+      node.name.getText(file) === 'vm' &&
+      node.initializer &&
+      ts.isJsxExpression(node.initializer) &&
+      isObjectLiteral(node.initializer.expression)
+    )
+      literals.add('vm');
+  });
+  if (literals.size > 0) found.push(`hand-writes a ViewModel: ${[...literals].sort().join(', ')}`);
+
+  // The component the story shows: the meta's, else every component it renders.
+  const component = metaComponent(file);
+  const shown = component
+    ? [component]
+    : [...jsxTagNames(file)].filter(tag => /^[A-Z]/.test(tag) && !STORY_PLUMBING.has(tag));
+  if (shown.length > 0 && shown.every(tag => PRESENTATIONAL_COMPONENTS.has(tag))) return found;
+  const standIn = valueImports(file).some(({ specifier }) => STAND_IN_MODULE.test(specifier));
+  let factory = false;
+  walk(file, node => {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression))
+      factory ||= VM_FACTORY.test(node.expression.text);
+  });
+  if (!standIn && !factory)
+    found.push('renders hand-written props: no stand-in services and no production ViewModel');
+  return found;
+}

@@ -1678,6 +1678,13 @@ test-group = 'host-interactive-e2e'
 filter = 'package(ah-cli) & binary(recorder_relay_e2e)'
 test-group = 'host-interactive-e2e'
 
+[[profile.default.overrides]]
+# The drive-join-from-a-link tests (M9c deliverable 4) run the real
+# `ah session join <link>` on a real pseudo-terminal (`native_pty_system`) and
+# answer its prompt there, so they share the PTY pool.
+filter = 'package(ah-cli) & binary(drive_join_from_link)'
+test-group = 'host-interactive-e2e'
+
 # ── Six more pseudo-terminal binaries that landed 2026-11-08..10 ────────────
 # Same maintenance as the three above (16647b7f95b): a test source that opens
 # a pseudo-terminal, drives tmux, or launches `--passthrough` shares the host's

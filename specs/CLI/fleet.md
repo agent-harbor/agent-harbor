@@ -56,11 +56,16 @@ macos-arm64          18        2        5         8           2  compute        
 
 Operator: ok · answers in 6m50s (median, present; target 15m) · oldest wait 21m
 Perishable: 31.5 session-hours of quota on acc_01H… reset unused at 2026-11-10 07:00
+Backlog low: since 11:20 (ready work 0.55 × room, after 61 h of plenty) · conversation c_01J…
 ```
 
 Sessions are shown rounded to whole numbers. The `OPERATOR` column and the
 `Operator:` line are proposed (2026-11-24,
-[Operator-Capacity.md](../Fleet-Balance/Operator-Capacity.md)).
+[Operator-Capacity.md](../Fleet-Balance/Operator-Capacity.md)). The
+`Backlog low:` line, printed only while the
+[`fleet.backlog_low`](../Fleet-Balance/Backlog-Remedies.md#the-low-backlog-condition-fleetbacklog_low)
+alert holds, is proposed (2026-11-26); its data is
+`GET /api/v1/fleet/backlog-low`.
 
 ## `ah fleet remedy`
 
@@ -136,14 +141,15 @@ ah fleet hunt list [OPTIONS]
 ah fleet hunt stop <CAMPAIGN-ID> [OPTIONS]
 
 DESCRIPTION: Issue-hunting campaigns, started by hand or listed with the
-             ones the backlog.hunt remedy started.
+             ones the fleet manager's hunting triggers started.
 
 OPTIONS (start):
   --workspace <WS>        Workspace to hunt in
   --kind <KIND>           spec-review, conformance-audit, review-sweep, test-gap,
                           qa-session, confirmation (default: chosen by yield)
-  --budget <HOURS>        Session-hours the campaign may spend (default: the hunt
-                          budget)
+  --budget <HOURS>        Session-hours the campaign may spend (default: the
+                          execution profile's budget, else
+                          fleet.balance.hunt.campaign-budget, 8)
   --scope <PATH>...       Restrict to these spec sections, modules or PRDs; for
                           a confirmation campaign, to these issues
   --confirm <WHEN>        inline: confirm each finding as soon as it is filed;

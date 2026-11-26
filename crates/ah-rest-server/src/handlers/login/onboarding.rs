@@ -367,8 +367,8 @@ fn browser_session() -> OnboardingMethod {
 }
 
 /// The single `api_key` method of a coding-plan family, from its recipe: the
-/// key, then each required companion, all pointing at the recipe's first
-/// dashboard. The recipe's primary credential is always `StaticKey`
+/// key, then each required companion, then each optional one, all pointing
+/// at the recipe's first dashboard. The recipe's primary credential is always `StaticKey`
 /// (enforced by a test in `ah-subscriptions`).
 fn coding_plan_methods(family: ProviderFamily) -> Vec<OnboardingMethod> {
     let Some(recipe) = recipe_for(family) else {
@@ -387,6 +387,17 @@ fn coding_plan_methods(family: ProviderFamily) -> Vec<OnboardingMethod> {
             help_url: dashboard.map(str::to_string),
         }),
     );
+    // Optional companions (MiniMax's region), each limited to its values.
+    fields.extend(
+        recipe.optional_companions.iter().map(|companion| OnboardingField {
+            name: companion.name.to_string(),
+            label: companion_label(companion.name),
+            required: false,
+            secret: false,
+            pattern: Some(format!("^({})$", companion.values.join("|"))),
+            help_url: dashboard.map(str::to_string),
+        }),
+    );
     vec![method(
         OnboardingMethodKind::ApiKey,
         CredentialKind::StaticKey,
@@ -401,6 +412,7 @@ fn coding_plan_methods(family: ProviderFamily) -> Vec<OnboardingMethod> {
 fn companion_label(name: &str) -> String {
     match name {
         "group_id" => "Group ID".to_string(),
+        "region" => "Region (global or cn)".to_string(),
         other => other.replace('_', " "),
     }
 }
@@ -601,6 +613,25 @@ mod tests {
         assert_eq!(sub.label, "minimax", "the provider key by default");
         assert_eq!(sub.api_key, "OB5MARKER-key");
         assert_eq!(sub.companions, fields(&[("group_id", "g-1")]));
+        let china = key_submission(
+            &caps,
+            None,
+            None,
+            fields(&[("api_key", "k"), ("group_id", "g-1"), ("region", "cn")]),
+            true,
+            false,
+        )
+        .expect("the region is a declared optional companion");
+        assert_eq!(
+            china.companions,
+            fields(&[("group_id", "g-1"), ("region", "cn")])
+        );
+        let region = caps
+            .onboarding_method(None)
+            .and_then(|method| method.fields.iter().find(|f| f.name == "region"))
+            .expect("MiniMax declares its region");
+        assert!(!region.required && !region.secret);
+        assert_eq!(region.pattern.as_deref(), Some("^(global|cn)$"));
         assert!(
             !format!("{sub:?}").contains("OB5MARKER"),
             "Debug redacts the key"

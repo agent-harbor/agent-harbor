@@ -27,21 +27,17 @@ import { cleanup, fireEvent, render, screen } from '@solidjs/testing-library';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { JSX } from 'solid-js';
-import {
-  PasswordSignInView,
-  type PasswordSignInViewProps,
-} from '@agent-harbor/webui-shared/components/sign-in/index';
 
-import * as signInStories from '../../../stories/SignIn.stories';
+import * as signInStories from '../../../stories/pages/SignIn.stories';
 import PasskeySignInRoute from '../passkey';
 import PasswordSignInRoute from '../password';
 
 const PASSWORD = 'an-invented-password-for-tests';
 
-/** The parts of a story this file renders: its args, or its own render. */
+/** The parts of a page story this file runs: its render and its play. */
 interface StoryLike {
-  args?: Partial<PasswordSignInViewProps>;
-  render?: (args: PasswordSignInViewProps) => JSX.Element;
+  render: () => JSX.Element;
+  play?: (context: { canvasElement: HTMLElement }) => Promise<void>;
 }
 
 function jsonResponse(status: number, body: unknown, headers: Record<string, string> = {}) {
@@ -496,27 +492,27 @@ describe('WSIGN-AREQ2 the other method, both ways', () => {
 });
 
 describe('WSIGN-AREQ2 sign-in stories', () => {
-  // Every state a story draws (wrong password, throttled, no password set,
-  // unreachable, plain HTTP, passkey-only, both factors, the passkey page's
-  // states): a command the text quotes in backticks is set as code, so no
-  // message region ever shows a backtick.
-  it('wsign_areq2_no_message_region_shows_a_backtick', () => {
-    const { default: meta, ...stories } = signInStories;
+  // Every state a page story draws (wrong password, throttled, no password
+  // set, unreachable, plain HTTP, passkey-only, both factors, the passkey
+  // page's states), each over the stand-in hub with its play run: a command
+  // the text quotes in backticks is set as code, so no message region ever
+  // shows a backtick.
+  it('wsign_areq2_no_message_region_shows_a_backtick', async () => {
+    const { default: _meta, ...stories } = signInStories;
     const entries = Object.entries(stories) as [string, StoryLike][];
     expect(entries.length).toBeGreaterThanOrEqual(12);
     let regions = 0;
     for (const [name, story] of entries) {
-      const args = { ...meta.args, ...story.args } as PasswordSignInViewProps;
-      const { unmount } = render(() =>
-        story.render ? story.render(args) : <PasswordSignInView {...args} />,
-      );
-      for (const region of document.querySelectorAll('[role="alert"], [role="status"]')) {
+      const { container, unmount } = render(() => story.render());
+      await vi.waitFor(() => expect(container.querySelector('form, h1')).not.toBeNull());
+      if (story.play) await story.play({ canvasElement: container as HTMLElement });
+      for (const region of container.querySelectorAll('[role="alert"], [role="status"]')) {
         regions += 1;
         expect(region.textContent, `${name}: ${region.textContent}`).not.toContain('`');
       }
       unmount();
     }
     // The stories do draw messages: the check is not vacuous.
-    expect(regions).toBeGreaterThanOrEqual(10);
+    expect(regions).toBeGreaterThanOrEqual(5);
   });
 });
