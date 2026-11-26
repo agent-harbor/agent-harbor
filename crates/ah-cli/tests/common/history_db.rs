@@ -10,7 +10,7 @@
 //! [`open_history_view`] opens `history.sqlite` under the key the store
 //! derives from the device's master key file, with `daemon.sqlite` attached
 //! as `daemon`, so one statement sees both: an unqualified table name finds
-//! `history.sqlite`'s first (`chat_sessions`, `chat_session_tokens`) and
+//! `history.sqlite`'s first (`chat_sessions`, `history_segments`) and
 //! `daemon.sqlite`'s otherwise (the sync state). [`history_sql`] rewrites the
 //! SDS8 store's sealed-column names to `history.sqlite`'s frames, so a test's
 //! statement keeps its meaning. A device whose store was never opened by the
