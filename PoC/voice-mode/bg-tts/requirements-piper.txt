@@ -1,0 +1,8 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Piper's own venv (/opt/piper in the Dockerfile). piper-tts is GPL-3.0-or-later
+# (https://github.com/OHF-Voice/piper1-gpl): the service runs its `piper` program as a
+# child process and never imports it (piper_proc.py).
+piper-tts==1.8.0
+onnxruntime==1.32.0

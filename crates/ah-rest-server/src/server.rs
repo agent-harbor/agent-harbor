@@ -1264,7 +1264,15 @@ impl Server {
         // layer (which treats it as public) never bounces an ingress liveness probe.
         if let Some(cell) = hosted_cell {
             app = app.route("/healthz", get(real_hosted_healthz));
-            app = app.merge(cell.router.clone());
+            // A token that carries the Manager claim is refused on the
+            // platform routes explicitly (FM23): they sit outside the tenant
+            // middleware and its Manager allowlist.
+            app = app.merge(
+                cell.router.clone().layer(axum::middleware::from_fn_with_state(
+                    AuthConfig::from_server_config(config),
+                    crate::manager_consent::refuse_manager_token_on_platform_router,
+                )),
+            );
 
             // The front-door layer enforces the normative Worker-Contract behaviors
             // on the DEPLOYABLE origin (audit finding M15-G1): alias hosts

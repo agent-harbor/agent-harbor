@@ -685,6 +685,17 @@ pub(crate) async fn session_team_scope_middleware(
             return gone;
         }
     }
+    // FES-AREQ9 (operator direction, 2026-11-27): on the workstation's daemon,
+    // reading a session its fleet index does not list yet (the index lags its
+    // servers) is let through to `get_session`, which asks each connected
+    // server and still answers `404` when none holds it
+    // (`fleet_sessions::unindexed_fleet_session`). Only that read: every other
+    // route keeps refusing a session it cannot place.
+    let authorized = authorized
+        || (req.method() == axum::http::Method::GET
+            && matched_path.as_str() == ORDINARY_SESSION_ROUTE
+            && session_row_exists(&state, &tenant_ctx, &session_id).await.ok() == Some(false)
+            && crate::handlers::fleet_sessions::upstream(&state).is_some());
     if !authorized {
         tracing::warn!(
             target: "ah_audit",
@@ -1536,6 +1547,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::LlmUsage(_) => "llm_usage",
         SessionEvent::AgentSessionReport(_) => "agent_session_report",
         SessionEvent::LlmUsageTiming(_) => "llm_usage_timing",
+        SessionEvent::PreventedHalts(_) => "prevented_halts",
     }
 }
 
@@ -1771,6 +1783,10 @@ fn event_label(event: &SessionEvent) -> String {
             "Usage timing: {}",
             String::from_utf8_lossy(&event.request_id)
         ),
+        // The derived prevented-halts level the hub publishes (PHM-AREQ1).
+        SessionEvent::PreventedHalts(event) => {
+            format!("Prevented halts: {}", event.count)
+        }
         SessionEvent::LlmUsage(event) => format!(
             "LLM usage: {} {} ({})",
             String::from_utf8_lossy(&event.model),
@@ -5379,6 +5395,9 @@ pub async fn list_sessions(
         .filter(|session_id| !local_fleet_ids.contains(*session_id))
         .cloned()
         .collect::<HashSet<_>>();
+    // FES-AREQ10: on the daemon, its own sessions name this machine as their
+    // host, as the fleet sessions appended next name theirs.
+    crate::handlers::fleet_sessions::stamp_local_host(&state, filtered_sessions.iter_mut());
     let appended_fleet = crate::handlers::fleet_sessions::append_fleet_sessions(
         &state,
         &filters,
@@ -6292,6 +6311,16 @@ pub async fn session_view(
                         .await;
                 return Ok(SessionView::new(session));
             }
+            if let Some(upstream) = crate::handlers::fleet_sessions::upstream(&state) {
+                if let Some(session) = crate::handlers::fleet_sessions::unindexed_fleet_session(
+                    upstream.as_ref(),
+                    &session_id,
+                )
+                .await
+                {
+                    return Ok(SessionView::new(session));
+                }
+            }
             return Err(ServerError::SessionNotFound(missing));
         }
         Err(error) => return Err(error),
@@ -6392,6 +6421,10 @@ pub async fn session_view(
     let persisted = terminal_status_is_persisted(
         &internal_session.session.status,
         stored.as_ref().map(|stored| &stored.session.status),
+    );
+    crate::handlers::fleet_sessions::stamp_local_host(
+        &state,
+        std::iter::once(&mut internal_session.session),
     );
     // Its `manager` block, the row's copy first: whoever registered the
     // session writes it to the row (`models::merge_cached_session_with_persisted`).
@@ -14400,13 +14433,32 @@ pub(crate) async fn build_session_event_sse(
     let replay_filter = live_receiver.as_ref().map(|_| history_replay_filter(&history));
     let history_is_terminal = history_has_terminal_status(&history);
 
+    // `specs/Prevented-Halts-Metric.md` PHM-AREQ1: the per-session
+    // prevented-halts count is computed **once**, here in the daemon, by
+    // `ah_analytics::SessionPreventedHalts` (which defers to
+    // `PreventedHaltsDerivation` for the selection and the per-episode dedup),
+    // and published on the session channel every surface already consumes.
+    //
+    // The session's stored history is folded first, so a surface that opens a
+    // running or an already-recorded session is told the count instead of
+    // starting at zero; each live event is then folded and a fresh publication
+    // follows it whenever the count changed. The publication frames carry no
+    // SSE id (as the `cache_warmth` frames do not): the count is derived
+    // state, it is never appended to the durable timeline, and a client's
+    // `Last-Event-ID` keeps naming the timeline cursor.
+    let mut prevented_halts = ah_analytics::SessionPreventedHalts::new(session_id.clone());
+    let prevented_halts_initial = prevented_halts.publish_history(&history);
+
     let history_stream = stream::iter(history.into_iter().enumerate().filter_map(
         move |(idx, event)| {
             let cursor = idx + 1;
             (cursor > after && keep.keeps(&event))
                 .then_some(session_event_to_sse_with_id(cursor, event, redact))
         },
-    ));
+    ))
+    .chain(stream::once(async move {
+        session_event_to_sse(prevented_halts_initial, redact)
+    }));
 
     let stream: SessionSseStream = if let Some(receiver) = live_receiver {
         let mut replay_filter = replay_filter.unwrap_or_default();
@@ -14417,25 +14469,39 @@ pub(crate) async fn build_session_event_sse(
         // The session's `cache_warmth` updates ride the same live stream as
         // their own SSE event type (module `crate::cache_warmth`).
         let warmth_stream = cache_warmth_sse_stream(state, &session_id);
-        let live_stream = BroadcastStream::new(receiver).filter_map(move |result| {
-            let item = match result {
+        let live_stream = BroadcastStream::new(receiver).flat_map(move |result| {
+            let frames = match result {
                 Ok(event) => {
+                    // The count is folded over every live event, including one
+                    // suppressed as a history replay below: the fold's dedup
+                    // (not the frame filter) is what keeps an episode counted
+                    // once, and a suppressed event was already folded into
+                    // `prevented_halts_initial`, so folding it again changes
+                    // nothing.
+                    let publication = prevented_halts.publish_after(&event);
+                    let mut frames = Vec::new();
                     if consume_history_replay(&mut replay_filter, &event) {
                         tracing::debug!(
                             "SSE: suppressing live replay already sent in history: {:?}",
                             event
                         );
-                        None
                     } else if keep_live.keeps(&event) {
                         tracing::debug!("SSE: broadcasting live event: {:?}", event);
-                        Some(session_event_to_sse(event, redact))
-                    } else {
-                        None
+                        frames.push(session_event_to_sse(event, redact));
                     }
+                    // The publication is not gated by `keep_live`: it is derived state of
+                    // the session, not one of the timeline events the subscription selects,
+                    // and the history publication bypasses `keep` the same way. A client
+                    // that filters the source events out still needs the count, or its
+                    // indicator would freeze at whatever it last saw.
+                    if let Some(publication) = publication {
+                        frames.push(session_event_to_sse(publication, redact));
+                    }
+                    frames
                 }
-                Err(_) => None,
+                Err(_) => Vec::new(),
             };
-            async move { item }
+            stream::iter(frames)
         });
         // The merged stream ends when the timeline stream does (the warmth
         // stream never ends on its own).
@@ -16415,7 +16481,7 @@ fn session_event_to_sse_inner(
     redact: RedactionPolicy,
 ) -> Result<Event, Infallible> {
     let payload = public_session_event_json_scoped(&event, redact).to_string();
-    let event = Event::default().event("session").data(payload);
+    let event = Event::default().event(ah_rest_api_contract::SESSION_SSE_EVENT).data(payload);
     Ok(match cursor {
         Some(cursor) => event.id(cursor.to_string()),
         None => event,

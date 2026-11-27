@@ -2,6 +2,7 @@
 
 * Document
 :PROPERTIES:
+:manager: @fsa-mgr
 :next_steps: FSA13 completed 2026-11-25 (local measurement: memory bounded at 476/670 MiB; the coding-session index under SDS3 is still token rows, about 275-300 GB for the fleet, operator decision needed before FSA8 enables more hosts); FSA12 completed 2026-11-24 (PostgreSQL content store landed at 81fd1dbc48d1; both specs approved by the operator 2026-11-24); FSA8 waits for the hub pin at or after 726b9e25d7 (agent-upgrades manager), FSA13 measures the FTS5 capacity and the importing server's memory on gpu-server-002 (operator decision 2026-11-24); FSA11 completed 2026-11-07, reviewed (hosted session search and excerpt masked, audited in the caller org's chain under a per-user pseudonym and budgeted per (org, user) in memory per process; the ledger bound evicts idle then least recently used instead of refusing, residual self-reset risk stated in SDS; the review kept a tenant caller's alerts off tenant zero's alert sink and recorded the three pre-existing ah-rest-server failures as issues); FSA10 completed 2026-11-07, reviewed (sessions.recording_generation replaces the imported marker as the property that gates uploads, the QUIC refusal and the projection; has_filesystem_snapshots derived from snapshot state; provenance descriptive; before promotion to dev a human decides the PostgreSQL backfill DO block, Fleet-Session-Archive.md §8); FSA8 in progress, then FSA13, FSA12, FSA9; FSA6 completed 2026-10-28 on gpu-server-002 (ah session import --upload: discovery as the audit, per-file state and resumable uploads, the §3 exclusions with the recorder's ledger and the FSA7b in-place exception, [import] limits, the import-token control request tested over a real hub and enrolled executor), reviewed 2026-10-28 (the review raised the append route's body bound to 64 MiB and bounded import frames at 32 MiB with a marked cut, so a multi-MiB tool output imports and is searchable; isolated the recorder tests from the real ledger and added a nextest guard; lowered every Linux thread's priority, not only the calling one; retried a conversion marker once; Windows priority type-checked for msvc and gnu; added the test of the 403 fallback to the enrollment's token; session_import_upload 10/10); next on gpu-server-002: FSA8; FSA7 completed 2026-10-26, Round 2 reviewed (the review added the sessions.resume capability, an atomic journal claim for concurrent deliveries, the ended-run download refusal and the hard-link refusal; Round 1: resume-ahr and ah session resume --agent on this executor; Round 2: --executor <enrolled executor> over the enrollment control channel (PullRpcRequest::ResumeAgent), the continuation's turns recorded as conversation events (ah agent record --follow-native-session), the continuation in its source's team; real claude and codex against the scenario mock LLM, a real hub and real enrolled executors); FSA2 completed 2026-10-22 (Linux fleet re-run clean on all eight hosts; round F review); FSA2m completed 2026-10-23 (m4, m1 and m3 after audits clean, M12 fixed in 06669fa41, m1-mini audited 2026-11-16 at the operator's instruction, M13–M17 fixed, its one remaining failure a corrupt fragment in AntiGravity's own file; the ah-agents Verification entry passes at 996aed25d after the 2 pre-existing test bugs were fixed in e11401e1a and 996aed25d); FSA2w completed 2026-10-23 (eli-pc closing audit clean at 0ac805a7c); FSA3 completed 2026-10-23 (every agent imported record by record as SessionEvent AHR, nothing dropped; the audit's AHR phase runs its pipeline, session_import::convert_native_read); FSA4 completed 2026-10-24, reviewed 2026-10-25 (POST /api/v1/sessions/import with the native-file check, link resolution in either order and the session_import token in both deployment modes; the review made the re-import truncation conditional on its claim and added the hosted request-role proof; session_import_api 11/11); FSA5 completed 2026-10-27 on gpu-server-002, reviewed; two spec amendments approved by the manager agent await operator confirmation (full-content session index of every recorded session under its tenant, migration 20261028000100 in both dialects, GET /api/v1/search/sessions with the FSS §5 hits and creator-first ranking, the excerpt route, ah search --sessions and ah session show --around; the review added the multi-tenant 501 proof of the personal chat-history routes; session_search_server 7/7); FSA7b completed 2026-10-26 on nixos-ci-bare-002, reviewed (ah session resume --native <agent>:<id> --executor <e>: POST /api/v1/native-sessions/resume, ResumeSource::Native, the executor's ownership check and resume in place under ah agent record; the review added the Codex in-place E2E and the hard-link, out-of-store and hidden-pid fixes; native_resume_on_executor 4/4 with the real claude and codex)
 :last_updated: 2026-11-25
 :current_milestone: FSA8
@@ -13,10 +14,11 @@ manager =fsa-mgr= = =m1-mini:claude:37dcc191=):
 
 | Host              | Queue                                   | Notes                                                                                     |
 |-------------------+-----------------------------------------+-------------------------------------------------------------------------------------------|
-| gpu-server-002    | FSA0 FSA3 FSA4 FSA5 FSA6 FSA10 FSA11 FSA13 FSA10b FSA12 FSA8 FSA9 | platform-neutral Rust; the OSS hub it targets runs on macbook-2012 (on high-mem-server until 2026-11-01) |
+| gpu-server-002    | FSA0 FSA3 FSA4 FSA5 FSA6 FSA10 FSA11 FSA13 (not its memory item) FSA10b FSA12 FSA8 FSA9 | platform-neutral Rust; the OSS hub it targets runs on macbook-2012 (on high-mem-server until 2026-11-01) |
 | nixos-ci-bare-002 | FSA1 FSA2 FSA7 FSA7b                    | import audit and converter fixes against the Linux stores; then resume                    |
 | m4                | FSA2m                                   | macOS-only stores: AntiGravity =.db= conversations, Cursor; launched when FSA1 is completed |
 | eli-pc            | FSA2w                                   | Windows paths and stores; launched by hand (psmux) when FSA1 is completed                  |
+| nixos-ci-bare-003 | FSA13 (memory item only)                | new driver 2026-11-27, nixos-ci-bare-003:fsa13-memory@fsa-mgr (operator rule: a driver per separable line); 125 GiB RAM; coordination partner session-archive@fsa-mgr on gpu-server-002 |
 
 * Introduction
 :PROPERTIES:
@@ -6513,7 +6515,7 @@ its own owners; a shared ledger for replicas (stated limits).
 
 ** FSA13: Hub: import writes never block request handling
 :PROPERTIES:
-:status: completed
+:status: in_progress
 :depends_on: FSA5 FSA6
 :complexity: medium
 :END:
@@ -6551,7 +6553,7 @@ and the hub on macbook-2012 runs the fix (a =NEEDS-OPERATOR= hub upgrade).
   batches or off the request path. Auth reads never wait behind them. If a
   server-side admission limit on imports is needed, Fleet-Session-Archive.md
   §3 "Bulk import" states it. Spec amended first.
-- [X] Memory: the hub's RSS under a backfill stays bounded, with the bound
+- [ ] Memory: the hub's RSS under a backfill stays bounded, with the bound
   stated, or the growth is explained. (Partly: one rebuild in memory at a
   time; the hub's 1.1 GiB growth is not reproduced locally, see below.)
   Measured 2026-11-25 on gpu-server-002 from this host's sessions in a
@@ -6570,7 +6572,10 @@ and the hub on macbook-2012 runs the fix (a =NEEDS-OPERATOR= hub upgrade).
   =M_ARENA_MAX=); the bound, about 500 MiB, is in Fleet-Session-Archive.md
   §4 "Memory while indexing". Not yet run with a release =ah= built from
   this tree (the build was paused for disk); the hub confirms the bound in
-  FSA8's first backfill.
+  FSA8's first backfill. — Reopened 2026-11-27 (fsa-mgr): the bound is not yet shown on a build
+  of this tree, and no test fails without it. Moved to a new driver on
+  nixos-ci-bare-003 (executor table): find what grew, bound it, with a
+  test that fails without the bound.
 - [X] Blind-index growth: rows and bytes per indexed session are measured
   and compared with the spec (Encrypted-Chat-History-Database.md). A
   capacity estimate for the fleet's history (about 65 GB of native stores)

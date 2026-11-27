@@ -580,7 +580,8 @@ impl ah_core::RestApiClient for MockRestClient {
                         ah_core::SessionEvent::PriorityChanged { ts, .. } => ts.timestamp() as u64,
                         ah_core::SessionEvent::LlmUsage { ts, .. } => ts.timestamp() as u64,
                         ah_core::SessionEvent::AgentSessionReport { ts, .. }
-                        | ah_core::SessionEvent::CostLineage { ts, .. } => ts.timestamp() as u64,
+                        | ah_core::SessionEvent::CostLineage { ts, .. }
+                        | ah_core::SessionEvent::PreventedHalts { ts, .. } => ts.timestamp() as u64,
                     };
 
                     let session_event = match task_event {
@@ -1041,6 +1042,13 @@ impl ah_core::RestApiClient for MockRestClient {
                                 None,
                                 timestamp,
                             )
+                        }
+                        // The published prevented-halts level (PHM-AREQ1) does
+                        // have a wire form: it IS a contract event, projected
+                        // back 1:1 so a mock host publishes what a real one
+                        // does.
+                        ah_core::SessionEvent::PreventedHalts { count, .. } => {
+                            ah_rest_api_contract::SessionEvent::prevented_halts(count, timestamp)
                         }
                     };
 

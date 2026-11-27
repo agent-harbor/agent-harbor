@@ -427,8 +427,14 @@ async fn vam_runs_no_git_network_command_of_its_own() {
         // Opening a reader reads the mirror's own `core.sshCommand`
         // (`config --get`, read-only), for the reader's lazy fetches.
         let reads_config = command == "config" && line.contains(" config --get ");
+        // The registry's self source (VAM-M3) reads the user's global
+        // `user.email` and `user.signingkey`, read-only, and no other key of
+        // their configuration.
+        let reads_self = command == "config"
+            && line.contains(" config --global --includes ")
+            && (line.ends_with(" --get user.email") || line.ends_with(" --get user.signingkey"));
         assert!(
-            allowed.contains(&command.as_str()) || reads_config,
+            allowed.contains(&command.as_str()) || reads_config || reads_self,
             "the pass ran a Git command outside the mirror reader's reads: {line}"
         );
     }

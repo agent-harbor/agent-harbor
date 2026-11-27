@@ -21200,7 +21200,10 @@ fn task_event_to_session_event(
                 ah_rest_api_contract::SessionAgentSessionReportEvent::from(report),
             ))
         } // Resolved in the viewing process; it has no wire form.
-        CoreSessionEvent::CostLineage { .. } => None,
+        CoreSessionEvent::CostLineage { .. }
+        // The published prevented-halts level (PHM-AREQ1) travels the other
+        // way: a host publishes it TO a view, which never re-emits it.
+        | CoreSessionEvent::PreventedHalts { .. } => None,
     }
 }
 
@@ -22042,6 +22045,7 @@ pub(crate) fn cli_launcher_branch_create(
 ) -> ah_core::branch_ops::BranchCreate {
     ah_core::branch_ops::BranchCreate {
         branch_id: None,
+        name: None,
         working_copy: (working_copy != WorkingCopyMode::Isolated)
             .then(|| working_copy.as_str().to_string()),
         fs_snapshots: (fs_snapshots != FsSnapshotsType::Auto)

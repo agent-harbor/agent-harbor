@@ -168,6 +168,41 @@ impl Forge {
         self.head()
     }
 
+    /// [`Self::commit`], then give the commit the signature header
+    /// `signature` (an armored OpenPGP or SSH signature, which nothing here
+    /// verifies): the commit object is rewritten with a `gpgsig` header, as
+    /// `git commit -S` writes one
+    /// (<https://git-scm.com/docs/signature-format#_commit_signatures>), and
+    /// the branch moved to it. No signing program runs.
+    pub fn commit_signed(
+        &self,
+        author: &Author,
+        at: u64,
+        message: &str,
+        files: &[(&str, Option<&[u8]>)],
+        signature: &str,
+    ) -> String {
+        self.commit(author, at, message, files);
+        let raw = git(&self.work, &["cat-file", "commit", "HEAD"]);
+        let (headers, body) = raw.split_once("\n\n").expect("a commit object");
+        let header = format!("gpgsig {}", signature.trim().replace('\n', "\n "));
+        let object = format!("{headers}\n{header}\n\n{body}\n");
+        let path = self.work.join(".git/signed-commit");
+        std::fs::write(&path, object).expect("write the commit object");
+        let signed = git(
+            &self.work,
+            &[
+                "hash-object",
+                "-t",
+                "commit",
+                "-w",
+                &path.display().to_string(),
+            ],
+        );
+        git(&self.work, &["update-ref", "HEAD", &signed]);
+        signed
+    }
+
     /// The working clone's `HEAD`.
     pub fn head(&self) -> String {
         git(&self.work, &["rev-parse", "HEAD"])
@@ -344,6 +379,22 @@ impl World {
             ),
             ah_repository_fetcher::RoundReport::Deferred(reason) => panic!("deferred: {reason}"),
         }
+    }
+
+    /// The global Git configuration the fetcher's Git reads (the daemon
+    /// user's own, in production).
+    pub fn global_config(&self) -> PathBuf {
+        self.root.join("home/gitconfig")
+    }
+
+    /// Append `text` to [`Self::global_config`].
+    pub fn add_global_config(&self, text: &str) {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(self.global_config())
+            .expect("open the global configuration");
+        file.write_all(text.as_bytes()).expect("append");
     }
 
     /// An engine with counting on (and `adjust` applied to its settings).

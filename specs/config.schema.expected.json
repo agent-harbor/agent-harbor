@@ -2960,6 +2960,67 @@
       "additionalProperties": false,
       "description": "Minimal VCS activity metrics section for schema generation (mirrors `ah_config_types::vcs_activity_metrics::VcsActivityMetricsConfig`, field for field and with the same descriptions). Every key is security-critical (`TrustedScopesOnly`).",
       "properties": {
+        "authors": {
+          "additionalProperties": {
+            "additionalProperties": false,
+            "description": "Mirrors `ah_config_types::vcs_activity_metrics::VcsActivityAuthorConfig`.",
+            "properties": {
+              "display-name": {
+                "description": "The author's name for display (`ah vcs-activity authors list`); never exported.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "emails": {
+                "description": "The author's commit email addresses (matched trimmed and without regard to case, after the repository's .mailmap).",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "forge-accounts": {
+                "description": "The author's forge accounts: \"github:<numeric id>\", \"gitlab:<numeric id>\" (gitlab.com) or \"gitlab:<host>:<numeric id>\".",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "openpgp-keys": {
+                "description": "The author's OpenPGP signing keys: a fingerprint (40 or 64 hex) or a 16-hex key id, with or without 0x and spaces.",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "ssh-keys": {
+                "description": "The author's SSH signing keys, as SHA256: fingerprints (what `ssh-keygen -l` prints).",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "description": "The authors of the registry's configuration source, by author key (`[vcs-activity-metrics.authors.<key>]`): each with its display name, emails, OpenPGP and SSH signing keys and forge accounts. Configuration wins every conflict with the other sources.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
         "enabled": {
           "description": "Count every author's commits and lines from the repository state fetcher's mirrors at all, the local `ah vcs-activity` report included (default false).",
           "type": [
