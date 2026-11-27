@@ -19,6 +19,7 @@ import 'solid-devtools';
 import { render } from 'solid-js/web';
 import { StartClient } from '@solidjs/start/client';
 
+import { registerServiceWorker } from './lib/pwa/register-service-worker';
 import { applyWindowControls } from './lib/window-controls';
 
 // The OS window controls' safe area (the desktop app on every OS: the
@@ -39,3 +40,8 @@ if (typeof globalThis._$HY === 'undefined') {
 
 // Use render() instead of mount() for pure CSR
 render(() => <StartClient />, document.getElementById('app')!);
+
+// The installable app's worker (specs/Phone-PWA.md § The Service Worker), after
+// the first render so it never delays the page. Skipped in Electron and outside
+// a secure context.
+void registerServiceWorker();

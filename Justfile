@@ -2774,6 +2774,25 @@ test-webui-term-e2e *args: webui-build-libs webui-build-csr
 phone-dev *args:
     "{{root-dir}}/scripts/phone-dev-loop.sh" "$@"
 
+# The phone PWA against a real hub (specs/Phone-PWA.md; plan
+# milestones/2026-11-27-Agent-Harbor-Phone.milestones.org): each spec starts an
+# `ah server start` hub of its own serving the CSR build, and drives it from an
+# emulated Pixel 7 (Chromium) and iPhone 13 (WebKit): the manifest and icons,
+# the service worker's registration, its offline shell and its never-cached
+# API, and the microphone policy. Builds the `ah` binary, the WebUI libraries
+# and the CSR WebUI first; runs under Xvfb like the other browser e2e targets.
+[positional-arguments]
+test-phone-pwa-e2e *args: webui-build-libs webui-build-csr
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build -p ah-cli --bin ah
+    target_dir="${CARGO_TARGET_DIR:-{{root-dir}}/target}"
+    cd "{{root-dir}}/webui/e2e-tests"
+    AH_BIN="$target_dir/debug/ah" \
+        AH_WEBUI_DIR="{{root-dir}}/webui/app/dist/client" \
+        "{{root-dir}}/scripts/xvfb-run-test.sh" \
+        node ../../node_modules/playwright/cli.js test --config=phone-pwa/playwright.config.ts "$@"
+
 # Tests of the phone dev loop script (its hub lifecycle and exact commands).
 test-phone-dev-loop:
     cd "{{root-dir}}" && python3 -m unittest tests/phone_dev_loop_test.py
