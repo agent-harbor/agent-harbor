@@ -281,7 +281,8 @@ def check(report) -> list[str]:
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--server", default="ws://127.0.0.1:8790/call-demo/ws")
-    ap.add_argument("--talker", choices=["minicpm", "cascade"], required=True)
+    ap.add_argument("--talker", required=True, help="a talker id the server offers (minicpm, cascade, or one of "
+                                                    "its --talkers file's, e.g. cascade-bg-piper)")
     ap.add_argument("--wav-dir", help="q1.wav, q2.wav, ... instead of say -o")
     ap.add_argument("--out", help="write the report (JSON) here")
     ap.add_argument("--answer-after", type=float, default=3.0, metavar="SECS",

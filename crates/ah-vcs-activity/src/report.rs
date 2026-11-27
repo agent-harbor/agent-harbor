@@ -22,9 +22,11 @@ use serde::{Deserialize, Serialize};
 use crate::count::Counts;
 
 /// The version of the counting rules, exported as
-/// `ah_vcs_activity_info{counting_rules="1"}` and recorded with every cached
-/// commit.
-pub const COUNTING_RULES_VERSION: i64 = 1;
+/// `ah_vcs_activity_info{counting_rules="2"}` and recorded with every cached
+/// commit. Version 2 (VAM-M3) attributes commits through the author registry
+/// and caches each commit's signing key; a row read under version 1 has no
+/// signing key and is read again.
+pub const COUNTING_RULES_VERSION: i64 = 2;
 
 /// A kind of changed line (the `change` label).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -125,6 +127,25 @@ pub struct DroppedPair {
     pub series: u64,
 }
 
+/// A counted commit whose features named two authors
+/// (`ah vcs-activity authors conflicts`; spec § "Resolution"). Local only:
+/// never exported.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityConflict {
+    /// The `repo` label it is counted under.
+    pub repo: String,
+    /// The commit id.
+    pub commit_id: String,
+    /// The author it is counted for, and the kind of feature that decided.
+    pub author: String,
+    /// That feature's kind (`ssh_key`, `openpgp_key`, `forge_account`, `email`).
+    pub decided_by: String,
+    /// The other author a later feature named.
+    pub other_author: String,
+    /// That feature's kind.
+    pub other_feature: String,
+}
+
 /// One pass's counts and state.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
@@ -152,6 +173,13 @@ pub struct Report {
     /// The pairs those series belong to, most active first.
     #[serde(default)]
     pub dropped_pairs: Vec<DroppedPair>,
+    /// Counted commits whose features named two authors
+    /// (`ah_vcs_activity_identity_conflicts`).
+    #[serde(default)]
+    pub identity_conflicts: u64,
+    /// Those commits (at most `count::MAX_LISTED_CONFLICTS`).
+    #[serde(default)]
+    pub conflicts: Vec<IdentityConflict>,
 }
 
 /// The `(repo, author)` pair a per-author series belongs to, if it is one.
@@ -234,6 +262,8 @@ impl Report {
             remotes: Vec::new(),
             series_dropped: 0,
             dropped_pairs: Vec::new(),
+            identity_conflicts: counts.identity_conflicts,
+            conflicts: counts.conflicts.clone(),
         }
     }
 
@@ -492,6 +522,7 @@ pub fn render_json(report: &Report, window: Option<BadgeWindow>) -> serde_json::
         "pending": report.pending,
         "skipped": report.skipped,
         "series_dropped": report.series_dropped,
+        "identity_conflicts": report.identity_conflicts,
     })
 }
 
@@ -548,7 +579,7 @@ pub fn render_prometheus(report: &Report, window: Option<BadgeWindow>) -> String
     families
         .entry("ah_vcs_activity_identity_conflicts")
         .or_default()
-        .push(sample(&none, 0));
+        .push(sample(&none, report.identity_conflicts));
     families
         .entry("ah_vcs_activity_series_dropped")
         .or_default()
@@ -624,7 +655,7 @@ mod tests {
         assert!(text.contains("change=\"edited\""), "{text}");
         assert!(!text.contains("window=\"30d\""), "{text}");
         assert!(
-            text.contains("ah_vcs_activity_info{counting_rules=\"1\",file_type_map=\"1\"} 1\n"),
+            text.contains("ah_vcs_activity_info{counting_rules=\"2\",file_type_map=\"1\"} 1\n"),
             "{text}"
         );
         assert!(text.contains("ah_vcs_activity_last_pass_timestamp_seconds 1700000000\n"));
