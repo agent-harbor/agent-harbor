@@ -100,6 +100,15 @@ pub struct ManagerFeedSpec {
     /// Send no warm call at all (a host that forks often enough, or a test).
     #[serde(default)]
     pub never_warm: bool,
+    /// The seed script the baseline plays before its forks are handed to the
+    /// upstream model (`FM-AREQ36`, "The seeded start";
+    /// [`crate::manager_seed`]). A baseline with a script answers its first
+    /// turns with the script's steps, then its hand-off turn, and every later
+    /// turn with [`FEED_REPLY_TEXT`], as a baseline without one does from the
+    /// start. Only role `baseline` may carry one; absent otherwise, so a spec
+    /// without it reads as it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<crate::manager_seed::SeedScript>,
 }
 
 fn default_fork_margin_blocks() -> u32 {
@@ -144,6 +153,10 @@ pub enum InvalidManagerFeedSpec {
     /// The state directory is not an absolute, normal path.
     #[error("the feed state directory {0:?} is not an absolute path without `.` or `..`")]
     StateDir(PathBuf),
+    /// A seed script on a spec whose role is not `baseline`, or one that is
+    /// invalid.
+    #[error("the seed script: {0}")]
+    Seed(String),
     /// The margin leaves no room under the lookback.
     #[error(
         "the fork margin {0} leaves no room under the {ANTHROPIC_CACHE_LOOKBACK_BLOCKS}-block lookback"
@@ -189,6 +202,24 @@ impl ManagerFeedSpec {
         }
         if self.fork_margin_blocks >= ANTHROPIC_CACHE_LOOKBACK_BLOCKS {
             return Err(InvalidManagerFeedSpec::Margin(self.fork_margin_blocks));
+        }
+        if let Some(seed) = &self.seed {
+            if self.role != ManagerFeedRole::Baseline {
+                return Err(InvalidManagerFeedSpec::Seed(
+                    "only a baseline plays a seed script".into(),
+                ));
+            }
+            let seed = seed
+                .clone()
+                .validated()
+                .map_err(|error| InvalidManagerFeedSpec::Seed(error.to_string()))?;
+            // Not played yet (FM20 v1): a fork's watches are the first-response
+            // monitor bootstrap's. Refused, so a list is never dropped silently.
+            if !seed.watches.is_empty() {
+                return Err(InvalidManagerFeedSpec::Seed(
+                    "watches are not played yet; arm them with the monitor bootstrap".into(),
+                ));
+            }
         }
         Ok(self)
     }
@@ -378,6 +409,7 @@ mod tests {
             state_dir: dir.into(),
             fork_margin_blocks: DEFAULT_FORK_MARGIN_BLOCKS,
             never_warm: false,
+            seed: None,
         }
     }
 
@@ -505,6 +537,40 @@ mod tests {
             ManagerFeedSpec::from_json(r#"{"role":"baseline","state_dir":"/tmp/feed"}"#).is_err()
         );
         assert!(ManagerFeedSpec::from_json(r#"{"role":"fork","state_dir":"/tmp/feed"}"#).is_err());
+    }
+
+    /// A seed script rides on a baseline's spec only, validated with it;
+    /// watches are refused until the stage plays them.
+    #[test]
+    fn a_seed_script_is_a_baselines_and_carries_no_watches_yet() {
+        let id = "6f9a1c2e-1111-4222-8333-944455556666";
+        let seed = r#"{"version":1,"agent":"claude","steps":[{"calls":[{"name":"Read","input":{"file_path":"/w/a.md"}}]}],"handoff":{"text":"Seeded."}}"#;
+        let with = |role: &str, seed: &str| {
+            ManagerFeedSpec::from_json(&format!(
+                r#"{{"role":"{role}","baseline_conversation":"{id}","state_dir":"/tmp/feed","seed":{seed}}}"#
+            ))
+        };
+        let seeded = with("baseline", seed).expect("a seeded baseline");
+        assert_eq!(seeded.seed.as_ref().map(|seed| seed.steps.len()), Some(1));
+        let again = ManagerFeedSpec::from_json(&serde_json::to_string(&seeded).unwrap()).unwrap();
+        assert_eq!(again, seeded);
+        assert!(with("fork", seed).is_err_and(|error| error.contains("seed")));
+        let watched = seed.replace(
+            r#""handoff""#,
+            r#""watches":[{"name":"Bash","input":{"command":"ah agent monitor"}}],"handoff""#,
+        );
+        assert!(with("baseline", &watched).is_err_and(|error| error.contains("watches")));
+        assert!(
+            with(
+                "baseline",
+                &seed.replace(r#""version":1"#, r#""version":2"#)
+            )
+            .is_err()
+        );
+        assert!(
+            !serde_json::to_string(&spec(id, "/tmp/feed")).unwrap().contains("seed"),
+            "absent, not null"
+        );
     }
 
     const FORK_ID: &str = "0e9d7c6b-5a49-4382-a170-ffeeddccbbaa";

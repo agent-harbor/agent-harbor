@@ -244,6 +244,10 @@ fn main() -> Result<()> {
     // Before anything is started and while this is the only thread: nothing this
     // process starts may inherit what the server handed it.
     ah_proc_contain::launch_secrets::take_at_process_start();
+    // The front-end this launch was started from (FES-AREQ10), taken out of
+    // the environment unless it is `manager`, so a session an agent starts
+    // does not inherit `ah-lite`. Still the only thread.
+    ah_cli::origin_front_end::take_at_process_start();
     // Name the `oq` this package ships beside `ah` in `AH_OQ_BIN` for every
     // process `ah` starts (the TypeScript plan readers run it), unless the
     // operator set the variable. Still the only thread, as `set_var` requires.
@@ -1236,6 +1240,8 @@ async fn run() -> Result<()> {
             if cli.non_interactive {
                 args.non_interactive = true;
             }
+            // And the global `--repo`, the repository `--attach-bundle` packs from.
+            args.repo = cli.repo.clone();
             args.run(&config_result.config).await
         }
         Some(Commands::Threads(args)) => args.run(&config_result).await,
@@ -1326,6 +1332,7 @@ async fn run() -> Result<()> {
         Some(Commands::Webui(args)) => args.run().await,
         Some(Commands::Audit(args)) => args.run(cli.json).await,
         Some(Commands::BreakageReports(args)) => args.run(&config_result, cli.json).await,
+        Some(Commands::VcsActivity(args)) => args.run(cli.json).await,
         // Handled via early return above; this arm is unreachable but required
         // for exhaustiveness.
         Some(Commands::ShellCompletion(_)) => {

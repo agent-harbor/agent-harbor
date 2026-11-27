@@ -719,7 +719,7 @@ impl<'a> TaskStore<'a> {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources
             FROM sessions WHERE task_id = ? AND CAST(org_id AS TEXT) = ?{team_clause}
             ORDER BY started_at ASC
             "#
@@ -815,7 +815,7 @@ impl<'a> TaskStore<'a> {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources
             FROM sessions
             WHERE CAST(org_id AS TEXT) = ? AND task_id IS NOT NULL{team_clause}
             ORDER BY task_id ASC, id ASC
@@ -963,6 +963,12 @@ pub struct SessionRecord {
     /// before the column existed read as `normal`.
     #[serde(default)]
     pub priority: ah_domain_types::SessionPriority,
+    /// The front-end the session was started from (`specs/Session-Lifecycle.md`
+    /// § Every Session on the Lifecycle Feed, FES-AREQ10), written with the
+    /// row and never changed: a lifecycle upsert keeps the stored one. Rows
+    /// written before the column existed read `unknown`.
+    #[serde(default)]
+    pub origin_front_end: ah_domain_types::OriginFrontEnd,
     /// SDS7: the data sources whose content is in the session's transcript,
     /// each with the LLM governance it imposed; only ever grows, and only
     /// through [`SessionStore::record_data_source_read`] and the affinity
@@ -1019,6 +1025,7 @@ impl SessionRecord {
             effective_allowed_accounts: None,
             history_exposed_repositories: Vec::new(),
             priority: ah_domain_types::SessionPriority::default(),
+            origin_front_end: ah_domain_types::OriginFrontEnd::default(),
             governing_data_sources: Vec::new(),
         }
     }
@@ -1906,7 +1913,7 @@ const SESSION_LIST_COLUMNS: &str = "id, task_id, role, project_id, repo_id, work
     head_snapshot_id, starting_point_selection_kind, starting_point_artifact_identity, \
     starting_point_fallback_reason, associated_account, associated_provider, account_lineage, \
     effective_allowed_providers, effective_allowed_accounts, history_exposed_repositories, \
-    priority, governing_data_sources";
+    priority, origin_front_end, governing_data_sources";
 
 fn push_session_list_scope(sql: &mut String, team: Option<&crate::tenant::TeamId>) {
     sql.push_str("CAST(org_id AS TEXT) = ?");
@@ -1971,7 +1978,7 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources
             FROM sessions
             LIMIT 0
             "#,
@@ -2297,9 +2304,9 @@ impl SessionStore {
                 starting_point_fallback_reason,
                 associated_account, associated_provider, account_lineage,
                 effective_allowed_providers, effective_allowed_accounts,
-                history_exposed_repositories, priority, governing_data_sources
+                history_exposed_repositories, priority, origin_front_end, governing_data_sources
             )
-            VALUES (?, {tenant_id_expression}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, {tenant_id_expression}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 org_id = excluded.org_id,
                 team_id = excluded.team_id,
@@ -2362,7 +2369,12 @@ impl SessionStore {
                 history_exposed_repositories = CASE WHEN excluded.associated_account IS NULL
                     OR sessions.governing_data_sources <> '[]'
                     THEN sessions.history_exposed_repositories ELSE excluded.history_exposed_repositories END,
-                priority = excluded.priority
+                priority = excluded.priority,
+                -- Set once, when the session is created (FES-AREQ10): a later
+                -- upsert, which may not know it, never changes a recorded
+                -- origin, and fills one in only for a row that had none.
+                origin_front_end = CASE WHEN sessions.origin_front_end = 'unknown'
+                    THEN excluded.origin_front_end ELSE sessions.origin_front_end END
             WHERE sessions.org_id = excluded.org_id
             "#
         );
@@ -2413,6 +2425,7 @@ impl SessionStore {
             )?)
             .bind(encode_json_list(&record.history_exposed_repositories)?)
             .bind(record.priority.as_str())
+            .bind(record.origin_front_end.as_str())
             .bind(encode_json_list(&record.governing_data_sources)?)
             .execute(&mut *conn)
             .await?;
@@ -2528,7 +2541,7 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources
             FROM sessions WHERE id = ? AND CAST(org_id AS TEXT) = ?
             "#,
         );
@@ -2559,7 +2572,7 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources
             FROM sessions WHERE task_id = ? AND CAST(org_id AS TEXT) = ?
             ORDER BY started_at ASC
             "#,
@@ -2633,6 +2646,12 @@ impl SessionStore {
                 "governing_data_sources",
             )?,
             priority: Self::priority_from_row(row)?,
+            // Unlike `priority` this column has no CHECK (an extension's
+            // front-end id is open-ended), so a value that does not parse
+            // reads `unknown`, which front-ends show no label for.
+            origin_front_end: ah_domain_types::OriginFrontEnd::from_stored(
+                &row.try_get::<String, _>("origin_front_end")?,
+            ),
         })
     }
 
@@ -3442,7 +3461,7 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources
             FROM sessions
             WHERE CAST(org_id AS TEXT) = ?{team_clause}
             ORDER BY started_at DESC
@@ -3489,7 +3508,7 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources
             FROM sessions
             WHERE CAST(org_id AS TEXT) = ?{team_clause} AND status = ?
             ORDER BY started_at DESC

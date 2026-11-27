@@ -14,7 +14,7 @@
 //! the shipped cache backends over stores on disk; WA3's baselines captured
 //! as ZFS snapshots through this checkout's snapshots daemon on the ZFS test
 //! dataset (`specs/Test-Filesystem.md` § "Real-ZFS tests stay on the test
-//! dataset"); session views cloned from them; and every command a session
+//! dataset"); session subsets cloned from them; and every command a session
 //! runs (Git, the compiler, the tests, the scan) run inside the Linux session
 //! sandbox with the view's hidden paths. Each package is compiled by the real
 //! `rustc`, and its unit test compiled with `rustc --test` and run. Every test
@@ -82,9 +82,9 @@ use ah_project_materializer::{
 };
 use ah_repo::test_helpers::multi_repo::WorkspaceFixture;
 use ah_rest_api_contract::ContractContraction;
-use ah_session_view::{
-    CowProvider, ExecutorPlacement, PublishedSessionView, SelectionIsolation, SessionViewError,
-    SessionViewRequest, ViewPathFocus, ZfsDaemonProvider,
+use ah_session_subset::{
+    CowProvider, ExecutorPlacement, PublishedSessionSubset, SelectionIsolation, SessionSubsetError,
+    SessionSubsetRequest, ViewPathFocus, ZfsDaemonProvider,
 };
 use serde_json::json;
 
@@ -417,8 +417,8 @@ fn preparer_over(
     let owner = std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "ah-local".into());
     let provider: Arc<dyn CowProvider> =
         Arc::new(ZfsDaemonProvider::new(ws.client.clone(), owner, 3600));
-    let views =
-        ah_session_view::SessionViewStore::new(state.views_dir(), Some(provider)).expect("views");
+    let views = ah_session_subset::SessionSubsetStore::new(state.subsets_dir(), Some(provider))
+        .expect("views");
     Preparer::new(
         state,
         materializer(&ws.dirs),
@@ -525,7 +525,7 @@ fn builds(ws: &Ws) -> Vec<String> {
 fn teardown(preparer: &Preparer, log: &mut TestLog) {
     let views = preparer.views();
     for record in views.instances().unwrap() {
-        if record.phase == ah_session_view::InstancePhase::Published {
+        if record.phase == ah_session_subset::InstancePhase::Published {
             views.end_session(&record.id).unwrap();
         }
     }
@@ -568,7 +568,7 @@ impl Drop for ReleaseOnPanic<'_> {
 
 /// Run `script` in the session's sandbox (the view's hidden paths hidden,
 /// `/` readable, the session root writable); its exit status and output.
-async fn run_in_session(view: &PublishedSessionView, script: &str) -> (bool, String) {
+async fn run_in_session(view: &PublishedSessionSubset, script: &str) -> (bool, String) {
     let path = std::env::var("PATH").unwrap_or_default();
     let command = sandbox_core::SessionCommand::new(["sh", "-c", script])
         .current_dir(view.session_root())
@@ -597,7 +597,7 @@ async fn run_in_session(view: &PublishedSessionView, script: &str) -> (bool, Str
 }
 
 /// Run `script` in the session's sandbox; it must succeed.
-async fn in_session(view: &PublishedSessionView, script: &str) -> String {
+async fn in_session(view: &PublishedSessionSubset, script: &str) -> String {
     let (success, output) = run_in_session(view, script).await;
     assert!(success, "the session command failed: {script}\n{output}");
     output
@@ -801,9 +801,9 @@ async fn e2e_nsp6_enforced_on_part_of_a_repository_is_refused() {
         records_before
     );
 
-    // The session-view store refuses it on its own as well, before it
+    // The session-subset store refuses it on its own as well, before it
     // records an instance.
-    let refused = preparer.views().prepare(&SessionViewRequest {
+    let refused = preparer.views().prepare(&SessionSubsetRequest {
         session_id: "nsp6-hosted-view".to_string(),
         baseline_id: publication.baseline_id.clone(),
         selection: vec![REPOSITORY.to_string()],
@@ -817,7 +817,10 @@ async fn e2e_nsp6_enforced_on_part_of_a_repository_is_refused() {
         }),
     });
     assert!(
-        matches!(refused, Err(SessionViewError::EnforcedPathIsolation { .. })),
+        matches!(
+            refused,
+            Err(SessionSubsetError::EnforcedPathIsolation { .. })
+        ),
         "{refused:?}"
     );
     assert!(preparer.views().instances().unwrap().is_empty());

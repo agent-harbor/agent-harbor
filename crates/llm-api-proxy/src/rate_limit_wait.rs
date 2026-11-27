@@ -241,9 +241,52 @@ impl SessionAccountBinding {
 /// database and its durable event log.
 #[derive(Debug, Clone)]
 pub struct SessionAccountLedger {
-    database: Database,
+    database: LedgerDatabase,
     tenant: TenantContext,
     session_id: String,
+    /// While a daemon runs it performs the writes (RA-M1b S3b); `None` for a
+    /// ledger over a database the caller opened.
+    route: Option<crate::session_ledger_wire::LedgerRoute>,
+}
+
+/// The database a ledger writes: one opened by the caller, or the file at a
+/// path, opened on the ledger's first use (RA-M1b S3). A session that never
+/// switches accounts or waits out a limit never opens the file, and one that
+/// does keeps no connection while idle.
+#[derive(Debug, Clone)]
+enum LedgerDatabase {
+    Open(Database),
+    OnFirstUse {
+        path: std::path::PathBuf,
+        cell: std::sync::Arc<tokio::sync::OnceCell<Database>>,
+    },
+}
+
+impl LedgerDatabase {
+    async fn get(&self) -> Result<&Database> {
+        match self {
+            Self::Open(database) => Ok(database),
+            Self::OnFirstUse { path, cell } => {
+                cell.get_or_try_init(|| async {
+                    // At most two connections, none kept while idle: the
+                    // proxy runs for hours and writes here a few times.
+                    let config = ah_local_db::PoolConfig {
+                        min_connections: 0,
+                        max_connections: 2,
+                        idle_timeout: Some(5),
+                        ..ah_local_db::PoolConfig::default()
+                    };
+                    Database::open_sqlite_path(path, &config).await.with_context(|| {
+                        format!(
+                            "open the session registry {} for the session's account",
+                            path.display()
+                        )
+                    })
+                })
+                .await
+            }
+        }
+    }
 }
 
 impl SessionAccountLedger {
@@ -255,14 +298,10 @@ impl SessionAccountLedger {
         let (Some(session_id), Some(path)) = (&binding.session_id, &binding.database) else {
             return Ok(None);
         };
-        let database = Database::open_sqlite_path(path, &ah_local_db::PoolConfig::default())
-            .await
-            .with_context(|| {
-                format!(
-                    "open the session registry {} for the session's account",
-                    path.display()
-                )
-            })?;
+        let database = LedgerDatabase::OnFirstUse {
+            path: path.clone(),
+            cell: std::sync::Arc::new(tokio::sync::OnceCell::new()),
+        };
         let tenant = match binding.org_id.as_deref() {
             Some(org) => TenantContext::new(
                 TenantId::new(org).with_context(|| format!("invalid organization id {org:?}"))?,
@@ -273,15 +312,17 @@ impl SessionAccountLedger {
             database,
             tenant,
             session_id: session_id.clone(),
+            route: Some(crate::session_ledger_wire::LedgerRoute::for_database(path)),
         }))
     }
 
     /// A ledger over an already open database (tests and in-process hosts).
     pub fn with_database(database: Database, tenant: TenantContext, session_id: String) -> Self {
         Self {
-            database,
+            database: LedgerDatabase::Open(database),
             tenant,
             session_id,
+            route: None,
         }
     }
 
@@ -290,18 +331,138 @@ impl SessionAccountLedger {
         &self.session_id
     }
 
-    fn store(&self) -> SessionStore {
-        SessionStore::for_database(&self.database, &self.tenant)
+    /// Send `op` to the daemon when one performs it: `None` means the caller
+    /// writes the file itself (no daemon, or one that declines).
+    async fn routed(
+        &self,
+        op: crate::session_ledger_wire::LedgerOp,
+    ) -> Option<crate::session_ledger_wire::LedgerReply> {
+        let route = self.route.as_ref()?;
+        match route.call(&self.session_id, Some(self.tenant.org_id().as_str()), op).await {
+            Ok(reply) => Some(reply),
+            Err(unavailable) => {
+                tracing::debug!(
+                    session_id = %self.session_id,
+                    "no daemon performs the ledger write ({}); writing the registry directly",
+                    unavailable.0
+                );
+                None
+            }
+        }
     }
 
-    fn events(&self) -> SessionEventStore<'_> {
-        SessionEventStore::for_database(&self.database, self.tenant.org_id().as_str())
+    /// Atomically re-bind the session to `to_account` (its row's
+    /// `associated_account` and lineage, under the row lock) and record
+    /// `SessionAccountSwitched`. Through the daemon while one runs.
+    pub async fn record_switch(
+        &self,
+        to_account: &str,
+        provider: Option<&str>,
+        reason: AccountLineageReason,
+        at_ms: u64,
+    ) -> Result<Option<String>> {
+        use crate::session_ledger_wire::{LedgerOp, LedgerReply};
+        let op = LedgerOp::RecordSwitch {
+            to_account: to_account.to_string(),
+            provider: provider.map(str::to_owned),
+            reason,
+            at_ms,
+        };
+        match self.routed(op).await {
+            Some(LedgerReply::Previous(previous)) => Ok(previous),
+            Some(LedgerReply::PolicyRefused(policy)) => Err(anyhow::Error::new(
+                ah_local_db::Error::DataSourcePolicy(policy),
+            )),
+            Some(LedgerReply::Failed { message }) => Err(anyhow::anyhow!(message)),
+            Some(other) => Err(anyhow::anyhow!("unexpected ledger reply {other:?}")),
+            None => self.record_switch_directly(to_account, provider, reason, at_ms).await,
+        }
+    }
+
+    /// SDS7: the session's data-source governing set as the session row holds
+    /// it now (a source the agent read after launch is in it).
+    pub async fn governing_data_sources(
+        &self,
+    ) -> Result<Vec<ah_domain_types::DataSourceGovernance>> {
+        use crate::session_ledger_wire::{LedgerOp, LedgerReply};
+        match self.routed(LedgerOp::GoverningDataSources).await {
+            Some(LedgerReply::Sources(sources)) => Ok(sources),
+            Some(LedgerReply::Failed { message }) => Err(anyhow::anyhow!(message)),
+            Some(other) => Err(anyhow::anyhow!("unexpected ledger reply {other:?}")),
+            None => self.governing_data_sources_directly().await,
+        }
+    }
+
+    /// Record `SessionWaitingForRateLimitReset` for an in-flight hold.
+    pub async fn record_waiting(&self, wait: &SessionAccountEvent, at_ms: u64) -> Result<()> {
+        use crate::session_ledger_wire::{LedgerOp, LedgerReply};
+        let op = LedgerOp::RecordWaiting {
+            wait: wait.clone(),
+            at_ms,
+        };
+        match self.routed(op).await {
+            Some(LedgerReply::Done) => Ok(()),
+            Some(LedgerReply::Failed { message }) => Err(anyhow::anyhow!(message)),
+            Some(other) => Err(anyhow::anyhow!("unexpected ledger reply {other:?}")),
+            None => self.record_waiting_directly(wait, at_ms).await,
+        }
+    }
+
+    /// Record `SessionRateLimitWaitCompleted`.
+    pub async fn record_wait_completed(
+        &self,
+        account: &str,
+        outcome: RateLimitWaitOutcome,
+        at_ms: u64,
+    ) -> Result<()> {
+        use crate::session_ledger_wire::{LedgerOp, LedgerReply};
+        let op = LedgerOp::RecordWaitCompleted {
+            account: account.to_string(),
+            outcome,
+            at_ms,
+        };
+        match self.routed(op).await {
+            Some(LedgerReply::Done) => Ok(()),
+            Some(LedgerReply::Failed { message }) => Err(anyhow::anyhow!(message)),
+            Some(other) => Err(anyhow::anyhow!("unexpected ledger reply {other:?}")),
+            None => self.record_wait_completed_directly(account, outcome, at_ms).await,
+        }
+    }
+
+    /// Park the session `Dormant` until the reset `wait` names; the daemon's
+    /// wake-up worker resumes it on the same account at that time.
+    pub async fn park(&self, wait: &SessionAccountEvent, at_ms: u64) -> Result<bool> {
+        use crate::session_ledger_wire::{LedgerOp, LedgerReply};
+        let op = LedgerOp::Park {
+            wait: wait.clone(),
+            at_ms,
+        };
+        match self.routed(op).await {
+            Some(LedgerReply::Parked(parked)) => Ok(parked),
+            Some(LedgerReply::Failed { message }) => Err(anyhow::anyhow!(message)),
+            Some(other) => Err(anyhow::anyhow!("unexpected ledger reply {other:?}")),
+            None => self.park_directly(wait, at_ms).await,
+        }
+    }
+
+    async fn store(&self) -> Result<SessionStore> {
+        Ok(SessionStore::for_database(
+            self.database.get().await?,
+            &self.tenant,
+        ))
+    }
+
+    async fn events(&self) -> Result<SessionEventStore<'_>> {
+        Ok(SessionEventStore::for_database(
+            self.database.get().await?,
+            self.tenant.org_id().as_str(),
+        ))
     }
 
     /// Atomically re-bind the session to `to_account` (its row's
     /// `associated_account` and lineage, under the row lock) and record
     /// `SessionAccountSwitched`.
-    pub async fn record_switch(
+    pub async fn record_switch_directly(
         &self,
         to_account: &str,
         provider: Option<&str>,
@@ -310,6 +471,7 @@ impl SessionAccountLedger {
     ) -> Result<Option<String>> {
         let previous = self
             .store()
+            .await?
             .record_account_switch(&self.session_id, to_account, provider, reason, at_ms)
             .await
             .context("record the session's new associated_account")?;
@@ -320,6 +482,7 @@ impl SessionAccountLedger {
             reason,
         };
         self.events()
+            .await?
             .append_account_event(DURABLE_ACCOUNT_EVENT_CODEC, &self.session_id, &event, at_ms)
             .await
             .context("record SessionAccountSwitched")?;
@@ -328,11 +491,12 @@ impl SessionAccountLedger {
 
     /// SDS7: the session's data-source governing set as the session row holds
     /// it now (a source the agent read after launch is in it).
-    pub async fn governing_data_sources(
+    pub async fn governing_data_sources_directly(
         &self,
     ) -> Result<Vec<ah_domain_types::DataSourceGovernance>> {
         Ok(self
             .store()
+            .await?
             .account_affinity(&self.session_id)
             .await
             .context("read the session's data-source governing set")?
@@ -341,8 +505,13 @@ impl SessionAccountLedger {
     }
 
     /// Record `SessionWaitingForRateLimitReset` for an in-flight hold.
-    pub async fn record_waiting(&self, wait: &SessionAccountEvent, at_ms: u64) -> Result<()> {
+    pub async fn record_waiting_directly(
+        &self,
+        wait: &SessionAccountEvent,
+        at_ms: u64,
+    ) -> Result<()> {
         self.events()
+            .await?
             .append_account_event(DURABLE_ACCOUNT_EVENT_CODEC, &self.session_id, wait, at_ms)
             .await
             .context("record SessionWaitingForRateLimitReset")?;
@@ -350,14 +519,14 @@ impl SessionAccountLedger {
     }
 
     /// Record `SessionRateLimitWaitCompleted`.
-    pub async fn record_wait_completed(
+    pub async fn record_wait_completed_directly(
         &self,
         account: &str,
         outcome: RateLimitWaitOutcome,
         at_ms: u64,
     ) -> Result<()> {
         ah_local_db::complete_rate_limit_wait(
-            &self.events(),
+            &self.events().await?,
             DURABLE_ACCOUNT_EVENT_CODEC,
             &self.session_id,
             account,
@@ -371,7 +540,7 @@ impl SessionAccountLedger {
 
     /// Park the session `Dormant` until the reset `wait` names; the daemon's
     /// wake-up worker resumes it on the same account at that time.
-    pub async fn park(&self, wait: &SessionAccountEvent, at_ms: u64) -> Result<bool> {
+    pub async fn park_directly(&self, wait: &SessionAccountEvent, at_ms: u64) -> Result<bool> {
         debug_assert!(matches!(
             wait,
             SessionAccountEvent::SessionWaitingForRateLimitReset {
@@ -380,8 +549,8 @@ impl SessionAccountLedger {
             }
         ));
         ah_local_db::park_session_for_rate_limit(
-            &self.store(),
-            &self.events(),
+            &self.store().await?,
+            &self.events().await?,
             DURABLE_ACCOUNT_EVENT_CODEC,
             &self.session_id,
             wait,
@@ -450,5 +619,28 @@ mod tests {
         assert_eq!(binding.preference_tier("corp-b"), 0);
         assert_eq!(binding.preference_tier("corp-a"), 1);
         assert!(SessionAccountBinding::default().permits("anything"));
+    }
+
+    /// RA-M1b S3: a ledger opened from a binding holds no connection and
+    /// creates no file until it writes; the first write opens the file.
+    #[tokio::test]
+    async fn a_ledger_opens_its_database_on_the_first_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon.sqlite");
+        let binding = SessionAccountBinding {
+            session_id: Some("session-ledger".into()),
+            database: Some(path.clone()),
+            ..SessionAccountBinding::default()
+        };
+        let ledger = SessionAccountLedger::open(&binding)
+            .await
+            .expect("a ledger opens")
+            .expect("a binding with a session and a database has one");
+        assert!(!path.exists(), "opening the ledger touched the file");
+        // The first use opens (and migrates) the file; there is no such session
+        // row, so the read finds an empty governing set.
+        let sources = ledger.governing_data_sources().await.expect("the read opens the file");
+        assert!(sources.is_empty());
+        assert!(path.exists(), "the first use opened the file");
     }
 }

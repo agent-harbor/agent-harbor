@@ -9,7 +9,7 @@
 //! member repositories with local bare remotes, built by `repro ws enable`),
 //! this crate's adapter executable driven through the production preparer,
 //! the shipped whole-workspace backend over a store on disk, the production
-//! baseline publication (WA3's `SessionViewStore`; macOS has no
+//! baseline publication (WA3's `SessionSubsetStore`; macOS has no
 //! copy-on-write provider, so the baseline is a copy, the fallback path the
 //! spec defines), and the recipe run in the prepared layout. No mocks.
 
@@ -30,7 +30,7 @@ use ah_project_materializer::{
     ProjectMaterializerPreparer, capability,
 };
 use ah_repo::test_helpers::reprobuild::ReprobuildWorkspace;
-use ah_session_view::SessionViewStore;
+use ah_session_subset::SessionSubsetStore;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -83,7 +83,7 @@ fn preparer(ws: &ReprobuildWorkspace, base: &Path, dirs: PreparerDirs) -> Prepar
     let state = PreparationState::open(base.join("state")).expect("state");
     let backend =
         shipped_backend(&state, ah_cache_algebra::CacheMode::WholeWorkspace).expect("backend");
-    let views = SessionViewStore::new(state.views_dir(), None).expect("views");
+    let views = SessionSubsetStore::new(state.subsets_dir(), None).expect("views");
     Preparer::new(
         state,
         materializer(ws, dirs),

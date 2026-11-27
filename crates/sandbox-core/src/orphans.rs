@@ -33,6 +33,18 @@ use std::time::Duration;
 /// (`process::setup_helper::HELPER_ARGV0`).
 pub const SETUP_HELPER_ARGV0: &str = "agent-harbor-sandbox-setup";
 
+/// The [`ProcessEntry::uid`] of a process whose uid [`read_process_table`]
+/// did not read: one that is neither a setup helper nor a helper's child.
+/// `(uid_t)-1` is never a real uid (POSIX reserves it: `setreuid(-1, ...)`
+/// means "unchanged"), so it matches no user.
+pub const UID_NOT_READ: u32 = u32::MAX;
+
+/// The buffer a `/proc` file is read into. `stat` and `status` fit, and so
+/// does nearly every `cmdline`: one read fills it and a second sees the end.
+/// `read_to_string`'s 32-byte first read, doubled until the end, took five
+/// to eight reads a file (RA-M9).
+const PROC_FILE_BUFFER: usize = 4096;
+
 /// One process as `/proc` described it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessEntry {
@@ -42,7 +54,8 @@ pub struct ProcessEntry {
     pub ppid: i32,
     /// Start time in clock ticks since boot (`stat` field 22).
     pub start_ticks: u64,
-    /// Real uid.
+    /// Real uid; [`UID_NOT_READ`] for a process that is neither a setup
+    /// helper nor a helper's child (no caller checks theirs).
     pub uid: u32,
     /// `comm`.
     pub comm: String,
@@ -149,16 +162,36 @@ fn parse_stat(stat: &str) -> Option<(i32, u64, u64, String)> {
     Some((ppid, start, utime + stime, comm))
 }
 
-fn read_entry(pid: i32) -> Option<ProcessEntry> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let (ppid, start_ticks, cpu_ticks, comm) = parse_stat(&stat)?;
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    let uid = status
+/// The bytes of a `/proc` file, read into one [`PROC_FILE_BUFFER`]: two
+/// reads for a file that fits.
+fn read_proc_file(path: &str) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut bytes = Vec::with_capacity(PROC_FILE_BUFFER);
+    std::fs::File::open(path)?.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// A `/proc` file as text; `None` when it cannot be read or is not UTF-8
+/// (as `read_to_string` refused it).
+fn read_proc_text(path: &str) -> Option<String> {
+    String::from_utf8(read_proc_file(path).ok()?).ok()
+}
+
+/// The real uid in `/proc/<pid>/status`; `None` once the process is gone.
+fn read_uid(pid: i32) -> Option<u32> {
+    read_proc_text(&format!("/proc/{pid}/status"))?
         .lines()
         .find_map(|line| line.strip_prefix("Uid:"))
         .and_then(|rest| rest.split_whitespace().next())
-        .and_then(|uid| uid.parse().ok())?;
-    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        .and_then(|uid| uid.parse().ok())
+}
+
+/// `pid` from its `stat` and `cmdline`, its uid not read yet
+/// ([`UID_NOT_READ`]); `None` when it is gone.
+fn read_without_uid(pid: i32) -> Option<ProcessEntry> {
+    let stat = read_proc_text(&format!("/proc/{pid}/stat"))?;
+    let (ppid, start_ticks, cpu_ticks, comm) = parse_stat(&stat)?;
+    let cmdline = read_proc_file(&format!("/proc/{pid}/cmdline")).unwrap_or_default();
     let argv0 = cmdline
         .split(|byte| *byte == 0)
         .next()
@@ -168,24 +201,62 @@ fn read_entry(pid: i32) -> Option<ProcessEntry> {
         pid,
         ppid,
         start_ticks,
-        uid,
+        uid: UID_NOT_READ,
         comm,
         argv0,
         cpu_ticks,
     })
 }
 
+/// `pid` as `/proc` describes it, its uid included; `None` when it is gone.
+fn read_entry(pid: i32) -> Option<ProcessEntry> {
+    let mut entry = read_without_uid(pid)?;
+    entry.uid = read_uid(pid)?;
+    Some(entry)
+}
+
+/// Read the uid of every entry whose uid is checked: the setup helpers
+/// ([`find_orphans`] keeps only the caller's) and the helpers' children
+/// ([`kill_if_same`] compares theirs before a signal). Every other entry
+/// keeps [`UID_NOT_READ`]: it only names a parent or a child. An entry that
+/// needs its uid and has exited since its `stat` was read is dropped, as an
+/// entry that could not be read always was.
+fn with_checked_uids(mut table: Vec<ProcessEntry>) -> Vec<ProcessEntry> {
+    let helpers: std::collections::HashSet<i32> = table
+        .iter()
+        .filter(|entry| entry.argv0 == SETUP_HELPER_ARGV0)
+        .map(|entry| entry.pid)
+        .collect();
+    table.retain_mut(|entry| {
+        if entry.argv0 != SETUP_HELPER_ARGV0 && !helpers.contains(&entry.ppid) {
+            return true;
+        }
+        match read_uid(entry.pid) {
+            Some(uid) => {
+                entry.uid = uid;
+                true
+            }
+            None => false,
+        }
+    });
+    table
+}
+
 /// Every process `/proc` will describe. Processes that exit mid-scan are
-/// simply absent.
+/// simply absent. Only setup helpers and their children carry their uid
+/// ([`UID_NOT_READ`] otherwise): reading `status` for the whole table was
+/// half of a scan's reads, and no other entry's uid is ever checked.
 pub fn read_process_table() -> Vec<ProcessEntry> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
     };
-    entries
-        .flatten()
-        .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
-        .filter_map(read_entry)
-        .collect()
+    with_checked_uids(
+        entries
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
+            .filter_map(read_without_uid)
+            .collect(),
+    )
 }
 
 /// System uptime in clock ticks and the tick rate.
@@ -195,8 +266,7 @@ pub fn uptime_ticks() -> (u64, u64) {
         .ok()
         .filter(|ticks| *ticks > 0)
         .unwrap_or(100);
-    let uptime_secs = std::fs::read_to_string("/proc/uptime")
-        .ok()
+    let uptime_secs = read_proc_text("/proc/uptime")
         .and_then(|uptime| uptime.split_whitespace().next()?.parse::<f64>().ok())
         .unwrap_or(0.0);
     ((uptime_secs * ticks_per_sec as f64) as u64, ticks_per_sec)
@@ -219,7 +289,7 @@ pub fn scan() -> Vec<OrphanedSandbox> {
 /// Whether `pid` still names the process that started at `start_ticks` and
 /// has not exited (a zombie has: it only waits for its parent to reap it).
 fn is_running(pid: i32, start_ticks: u64) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat")).ok().is_some_and(|stat| {
+    read_proc_text(&format!("/proc/{pid}/stat")).is_some_and(|stat| {
         let state = stat
             .rfind(')')
             .and_then(|close| stat.get(close + 1..))
@@ -411,6 +481,192 @@ mod tests {
             find_orphans(&table, 1000, &is_adopter, 10_100, 100).len(),
             1
         );
+    }
+
+    /// This thread's read and write syscalls so far
+    /// (`/proc/thread-self/io`, `syscr` + `syscw`), so a measurement counts
+    /// only what this test does.
+    fn thread_rw_syscalls() -> u64 {
+        std::fs::read_to_string("/proc/thread-self/io")
+            .unwrap()
+            .lines()
+            .filter_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                matches!(key, "syscr" | "syscw").then(|| value.trim().parse::<u64>().ok())?
+            })
+            .sum()
+    }
+
+    /// The daemon's leak sweep reads the whole process table every ten
+    /// minutes (RA-M9). Reading `stat`, `status` and `cmdline` of every
+    /// process with `read_to_string`'s 32-byte first read cost 16.5 read
+    /// syscalls per process on a 1,750-process host. One buffer per file and
+    /// `status` only where a uid is checked bound it to a few.
+    #[test]
+    fn the_process_table_costs_a_few_reads_per_process() {
+        let before = thread_rw_syscalls();
+        let started = std::time::Instant::now();
+        let table = read_process_table();
+        let took = started.elapsed();
+        let reads = thread_rw_syscalls() - before;
+        let per_process = reads as f64 / table.len() as f64;
+        tracing::info!(
+            processes = table.len(),
+            reads,
+            per_process,
+            ?took,
+            "read the process table"
+        );
+        assert!(table.len() > 1, "the table lists this host's processes");
+        assert!(
+            per_process <= 5.0,
+            "{per_process:.2} read syscalls per process ({reads} for {}, {took:?})",
+            table.len()
+        );
+    }
+
+    /// Start a stand-in named `argv0` (`exec -a` on bash, which waits on a
+    /// `sleep` child: coreutils is a multicall binary on some hosts and
+    /// would not run under another `argv[0]`) through a launcher that exits
+    /// at once, so the stand-in is orphaned onto this test process, which
+    /// must be a child subreaper. The launcher's `setsid` gives the stand-in
+    /// and its child a process group of their own, which [`end`] kills.
+    /// Returns the stand-in's pid.
+    fn orphan_onto_this_process(argv0: &str, marker: &std::path::Path) -> i32 {
+        use std::process::{Command, Stdio};
+        let pid_file = marker.join(format!("{argv0}.pid"));
+        let script = format!(
+            "(exec -a {argv0} bash -c 'sleep 300 & wait') & echo $! > {pid}.tmp && mv {pid}.tmp {pid}",
+            pid = pid_file.display()
+        );
+        let status = Command::new("setsid")
+            .args(["bash", "-c", &script])
+            .stdin(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let pid: i32 = loop {
+            if let Some(pid) = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|text| text.trim().parse().ok())
+            {
+                break pid;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the stand-in did not start"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        // Wait until it runs under its name (the exec has happened).
+        // Wait until it runs under its name (the exec has happened) and its
+        // child has started.
+        let ready = || {
+            read_without_uid(pid).is_some_and(|entry| entry.argv0 == argv0)
+                && std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+                    .is_ok_and(|children| !children.trim().is_empty())
+        };
+        while !ready() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the stand-in did not start"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        pid
+    }
+
+    fn become_subreaper() -> i32 {
+        // SAFETY: plain prctl on this (single-test) process.
+        let rc = unsafe { nix::libc::prctl(nix::libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
+        assert_eq!(rc, 0, "PR_SET_CHILD_SUBREAPER");
+        std::process::id() as i32
+    }
+
+    /// `SIGKILL` a stand-in's process group (it and its child) and reap
+    /// what this subreaper inherited.
+    fn end(pid: i32) {
+        // SAFETY: the group of a stand-in this test started in its own
+        // session; SIGKILL, then reap this process's exited children.
+        unsafe {
+            let group = nix::libc::getpgid(pid);
+            assert!(
+                group > 1 && group != nix::libc::getpgrp(),
+                "the stand-in's own group"
+            );
+            nix::libc::kill(-group, nix::libc::SIGKILL);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            // SAFETY: reaps this subreaper's exited children only.
+            while unsafe { nix::libc::waitpid(-1, std::ptr::null_mut(), nix::libc::WNOHANG) } > 0 {}
+            assert!(
+                std::time::Instant::now() < deadline,
+                "stand-in {pid} survived"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // SAFETY: as above.
+        while unsafe { nix::libc::waitpid(-1, std::ptr::null_mut(), nix::libc::WNOHANG) } > 0 {}
+    }
+
+    /// The cheaper table finds exactly the orphans the full one did, on real
+    /// processes: a stand-in helper (its `argv[0]` the helper's) orphaned
+    /// onto this process is found, with its uid; a process orphaned the
+    /// same way with another `argv[0]` is not, and its uid is never read.
+    #[test]
+    fn only_the_helper_among_real_orphans_is_found() {
+        let me = become_subreaper();
+        let marker = tempfile::tempdir().unwrap();
+        let helper = orphan_onto_this_process(SETUP_HELPER_ARGV0, marker.path());
+        let other = orphan_onto_this_process("not-a-sandbox-setup", marker.path());
+        // SAFETY: `getuid` is a thread-safe libc query.
+        let uid = unsafe { nix::libc::getuid() };
+        let (uptime, hz) = uptime_ticks();
+        let table = read_process_table();
+        let adopter = |parent: &ProcessEntry| parent.pid == me;
+        let found: Vec<i32> = find_orphans(&table, uid, &adopter, uptime, hz)
+            .iter()
+            .map(|orphan| orphan.helper.pid)
+            .collect();
+        let row = |pid: i32| table.iter().find(|entry| entry.pid == pid).cloned();
+        end(helper);
+        end(other);
+        assert_eq!(
+            found,
+            vec![helper],
+            "only the helper is an orphaned sandbox"
+        );
+        let helper_row = row(helper).expect("the helper is in the table");
+        assert_eq!(helper_row.uid, uid, "a helper's uid is read");
+        let child_row = table
+            .iter()
+            .find(|entry| entry.ppid == helper)
+            .cloned()
+            .expect("the helper's child is in the table");
+        assert_eq!(child_row.uid, uid, "a helper's child's uid is read");
+        let other_row = row(other).expect("the other orphan is in the table");
+        assert_eq!(other_row.ppid, me, "it was orphaned the same way");
+        assert_eq!(other_row.uid, UID_NOT_READ, "its uid is not read");
+        // The full read of one entry still carries its uid.
+        assert_eq!(read_entry(me).map(|entry| entry.uid), Some(uid));
+    }
+
+    /// A helper that exits after its `stat` and `cmdline` were read, before
+    /// its `status` is, is left out of the table without an error, and the
+    /// rest of the table is kept.
+    #[test]
+    fn a_helper_gone_before_its_uid_is_read_is_skipped() {
+        become_subreaper();
+        let marker = tempfile::tempdir().unwrap();
+        let helper = orphan_onto_this_process(SETUP_HELPER_ARGV0, marker.path());
+        let first_pass = read_without_uid(helper).expect("read while it runs");
+        assert_eq!(first_pass.argv0, SETUP_HELPER_ARGV0);
+        end(helper);
+        let me = read_without_uid(std::process::id() as i32).expect("this process");
+        let table = with_checked_uids(vec![first_pass, me.clone()]);
+        assert_eq!(table, vec![me], "the gone helper is dropped, the rest kept");
     }
 
     /// End to end on real processes: a stand-in helper (`argv[0]` set to the

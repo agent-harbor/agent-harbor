@@ -2955,6 +2955,60 @@
         "string",
         "null"
       ]
+    },
+    "vcs-activity-metrics": {
+      "additionalProperties": false,
+      "description": "Minimal VCS activity metrics section for schema generation (mirrors `ah_config_types::vcs_activity_metrics::VcsActivityMetricsConfig`, field for field and with the same descriptions). Every key is security-critical (`TrustedScopesOnly`).",
+      "properties": {
+        "enabled": {
+          "description": "Count every author's commits and lines from the repository state fetcher's mirrors at all, the local `ah vcs-activity` report included (default false).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "exclude-repos": {
+          "description": "Repositories never counted, as globs over their canonical form (default none).",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "include-repos": {
+          "description": "Repositories counted, as globs over their canonical form (github.com/org/*; `*` stays within one path component, `**` crosses them); default [\"**\"].",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "max-commits-per-pass": {
+          "description": "The most commits a pass reads (diffs), 1 to 100000 (default 2000); the rest wait for the next pass and are reported as backlog.",
+          "format": "uint32",
+          "maximum": 100000.0,
+          "minimum": 1.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "min-pass-interval": {
+          "description": "The least time between two passes, at least 10s (default 5m).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
     }
   },
   "title": "SchemaRoot",

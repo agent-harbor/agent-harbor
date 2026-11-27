@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -197,6 +198,16 @@ def plain_schema() -> dict:
     }, "required": ["situation", "why_it_matters", "options", "recommendation"]}
 
 
+def _plain_label(raw: str, labels: list[str]) -> str:
+    """The brief's label an option's plain words were written for: "A", "A.", "Option A" and
+    "Option A: its title" (gpu-server-001's model, window 3a) are all option A."""
+    head = raw.strip().removeprefix("Option").strip()
+    for label in labels:
+        if head == label or re.match(rf"{re.escape(label)}\b[\s.:)-]", head + " "):
+            return label
+    return raw.strip().rstrip(".").strip()
+
+
 def write_plain(client: Client, markdown: str, brief: tpl.Brief) -> pl.Plain:
     """The brief's plain-language layer (plain.py): what it is about, why it
     matters, what each option of the first question means for the user, and
@@ -212,7 +223,7 @@ def write_plain(client: Client, markdown: str, brief: tpl.Brief) -> pl.Plain:
             data = json.loads(reply.text)
             plain = pl.Plain(situation=str(data.get("situation", "")),
                              why_it_matters=str(data.get("why_it_matters", "")),
-                             options=[pl.PlainOption(str(o.get("label", "")).strip().rstrip(".").strip(),
+                             options=[pl.PlainOption(_plain_label(str(o.get("label", "")), labels),
                                                      str(o.get("meaning", ""))) for o in data.get("options", [])],
                              recommendation=str(data.get("recommendation", "")))
         except (json.JSONDecodeError, AttributeError, TypeError) as error:

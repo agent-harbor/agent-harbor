@@ -94,6 +94,7 @@ mod task_names {
     pub(super) const WORKSPACE_FEED_COMMIT_SWEEP: &str = "workspace feed commit sweep";
     pub(super) const REPOSITORY_FETCHER: &str = "repository state fetcher";
     pub(super) const BADGE_PERIODIC_MERGE_DETECTOR: &str = "badge periodic merge detector";
+    pub(super) const VCS_ACTIVITY_CONSUMER: &str = "VCS activity metrics consumer";
     pub(super) const OPERATION_PROGRESS_DRIVER: &str = "operation progress driver";
     pub(super) const SUGGESTION_AUTO_APPROVAL_REAPER: &str = "suggestion auto-approval reaper";
     pub(super) const LOGIN_SURFACE_IDLE_REAPER: &str = "login-surface idle reaper";
@@ -346,6 +347,14 @@ impl Server {
         // the configuration reached it (its TOML file refuses it on load).
         crate::repository_fetcher::check_repository_fetcher_deployment(
             &config.repository_fetcher,
+            config.deployment_mode,
+        )
+        .map_err(ServerError::Internal)?;
+        // VAM-M1: a multi-tenant server refuses to start with
+        // `[vcs-activity-metrics] enabled = true`, however the configuration
+        // reached it.
+        crate::vcs_activity_consumer::check_vcs_activity_deployment(
+            config.vcs_activity_metrics.as_ref(),
             config.deployment_mode,
         )
         .map_err(ServerError::Internal)?;
@@ -609,6 +618,14 @@ impl Server {
                     task_names::BADGE_PERIODIC_MERGE_DETECTOR,
                     detector.abort_handle(),
                 );
+            }
+            // VAM-M1: the VCS activity metrics consumer, beside the detector
+            // (`specs/VCS-Activity-Metrics.md` § "Computation and cost";
+            // `crate::vcs_activity_consumer`). Off unless counting is on.
+            if let Some(consumer) =
+                crate::vcs_activity_consumer::start_vcs_activity_consumer(&state, &service)
+            {
+                dependency_tasks.push(task_names::VCS_ACTIVITY_CONSUMER, consumer.abort_handle());
             }
         }
 
@@ -1511,7 +1528,7 @@ impl Server {
             // POST /tasks/{id}/feedback/{fid}/respond - submit response
             .route(
                 "/tasks/:id/feedback/:fid/respond",
-                post(handlers::feedback::respond_to_feedback),
+                post(crate::manager_consent::guarded::respond_to_feedback),
             )
             // DELETE /tasks/{id}/feedback/{fid} - withdraw request
             .route(
@@ -2203,7 +2220,7 @@ impl Server {
             )
             .route(
                 "/sessions/:id/sudo-approvals/:rid/decision",
-                post(handlers::sudo_approvals::resolve_sudo_approval),
+                post(crate::manager_consent::guarded::resolve_sudo_approval),
             )
             // Configurable Egress (Domain) Broker (EG1): list a session's pending
             // domain approvals and resolve one with a DomainDecision (no
@@ -2214,7 +2231,7 @@ impl Server {
             )
             .route(
                 "/sessions/:id/domain-approvals/:rid/decision",
-                post(handlers::domain_approvals::resolve_domain_approval),
+                post(crate::manager_consent::guarded::resolve_domain_approval),
             )
             // Session control
             .route("/sessions/:id/stop", post(handlers::sessions::stop_session))
@@ -2236,7 +2253,7 @@ impl Server {
             .merge(budget_approval_routes())
             .route(
                 "/sessions/:id/prompt",
-                post(handlers::sessions::prompt_session),
+                post(crate::manager_consent::guarded::prompt_session),
             )
             .route(
                 "/sessions/:id/delivery-operations/:operation_id",
@@ -2265,7 +2282,7 @@ impl Server {
             // SC32 RunningAgent — typed input, model selection, permission responses
             .route(
                 "/sessions/:id/input",
-                post(handlers::running_agent::post_input),
+                post(crate::manager_consent::guarded::post_input),
             )
             .route(
                 "/sessions/:id/model",
@@ -2273,13 +2290,13 @@ impl Server {
             )
             .route(
                 "/sessions/:id/permissions/:req_id",
-                post(handlers::running_agent::post_respond_permission),
+                post(crate::manager_consent::guarded::post_respond_permission),
             )
             // AQA-AREQ1: a person's answer to a question the session is held
             // on, a feedback request or a question its recorder parked.
             .route(
                 "/sessions/:id/feedback/:request/respond",
-                post(handlers::session_question_answer::respond_to_session_question),
+                post(crate::manager_consent::guarded::respond_to_session_question),
             )
             // Logs and events
             .route(
@@ -3040,6 +3057,10 @@ impl Server {
                 get(handlers::manager_channels::get_status),
             )
             .route(
+                "/manager/baseline",
+                post(handlers::manager_baseline::register_baseline),
+            )
+            .route(
                 "/manager/channels",
                 get(handlers::manager_channels::list_channels),
             )
@@ -3385,7 +3406,13 @@ impl Server {
             // settings endpoints (`telemetry_badge_routes`).
             .merge(telemetry_badge_routes())
             // Tray-icon metrics SSE feed (M8)
-            .route("/metrics/tokens", get(handlers::metrics::tokens_stream));
+            .route("/metrics/tokens", get(handlers::metrics::tokens_stream))
+            // Fleet Balance skeleton (Balance-Model.md, Interfaces): the
+            // snapshot and its `balance` events, served from the source in
+            // `AppState::fleet_balance` until FBAL-M1/M2 compute one. Paths
+            // are `ah_rest_api_contract::fleet_balance::FLEET_*_PATH`.
+            .route("/fleet/balance", get(handlers::fleet_balance::get_balance))
+            .route("/fleet/events", get(handlers::fleet_balance::fleet_events));
 
         // Blind vault-object relay (Credential-Automation M21): the open
         // server is the target of `ah credentials sync`. Opaque ciphertext
@@ -6056,13 +6083,19 @@ mod tests {
         };
         config.execution.project_materializer_dir = Some(materializer_dir.path().to_path_buf());
         let server = Server::new(config).await.expect("construct production dependencies");
-        // Dependency construction spawns three: the executor, the
-        // durable-delivery recovery and the wait-state backfill
+        // Dependency construction spawns seven: the executor, the
+        // durable-delivery recovery, the wait-state backfill
         // (`crate::wait_state::start_backfill`, which a single-user server
-        // over an in-memory database starts as well).
+        // over an in-memory database starts as well), the roster's journal
+        // writer and row checks (HHP-M3), and the session topics' eviction
+        // and warmth router (HHP-M4 F5, F7).
         assert_eq!(
             server.dependency_tasks.names(),
             expected_dependency_task_names(&[
+                task_names::DEPENDENCY_CONSTRUCTION,
+                task_names::DEPENDENCY_CONSTRUCTION,
+                task_names::DEPENDENCY_CONSTRUCTION,
+                task_names::DEPENDENCY_CONSTRUCTION,
                 task_names::DEPENDENCY_CONSTRUCTION,
                 task_names::DEPENDENCY_CONSTRUCTION,
                 task_names::DEPENDENCY_CONSTRUCTION,

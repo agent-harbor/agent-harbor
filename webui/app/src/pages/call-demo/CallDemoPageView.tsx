@@ -68,6 +68,20 @@ export function CallDemoPageView(vm: CallDemoPageVM) {
             <option value="30">30 s</option>
           </select>
         </label>
+        <Show when={vm.itemsAvailable() > 0}>
+          <label class="text-sm">
+            Inbox call ({vm.itemsAvailable()} items){' '}
+            <select
+              class={select}
+              value={vm.arm()}
+              onChange={e => vm.setArm(e.currentTarget.value as 'reset')}
+              data-testid="call-demo-arm"
+            >
+              <option value="reset">a fresh voice per item</option>
+              <option value="long">one long call</option>
+            </select>
+          </label>
+        </Show>
         <button
           type="button"
           class="rounded-md bg-primary px-3 py-2 text-sm font-semibold text-white disabled:opacity-50"
@@ -81,6 +95,17 @@ export function CallDemoPageView(vm: CallDemoPageVM) {
         </span>
       </section>
 
+      <Show when={vm.warming()}>
+        {w => (
+          <p class="text-sm text-secondary" data-testid="call-demo-warming">
+            {w().state === 'preparing'
+              ? 'Preparing the call: warming the voice…'
+              : w().state === 'ready'
+                ? `The call is ready (prepared in ${(w().secs ?? 0).toFixed(1)} s).`
+                : `Preparing the call failed: ${w().error ?? 'unknown error'}`}
+          </p>
+        )}
+      </Show>
       <Show when={vm.pagesOpen() > 1}>
         <p
           class="rounded-md border border-default p-2 text-sm text-secondary"
@@ -112,6 +137,13 @@ export function CallDemoPageView(vm: CallDemoPageVM) {
         )}
       </Show>
 
+      <Show when={inCall() && vm.item()}>
+        {current => (
+          <p class="text-sm font-semibold text-primary" data-testid="call-demo-item">
+            Item {current().n} of {current().of}: {current().title}
+          </p>
+        )}
+      </Show>
       <Show when={inCall()}>
         <CallPanel
           state={vm.callState()}

@@ -110,6 +110,7 @@ pub mod tenant;
 #[path = "../tests/support/test_log.rs"]
 mod test_log;
 pub mod vault_storage;
+pub mod vcs_activity;
 pub mod vm_lifecycle;
 pub mod webui_sessions;
 pub mod workflow_runs;
@@ -537,6 +538,9 @@ pub use task_operations::{
 /// conditional writes the database decides.
 pub use task_wait_events::{
     DeliverOutcome, TaskWaitEventStore, WaitEventMatch, WaitEventRow, wait_event_timestamp,
+};
+pub use vcs_activity::{
+    VcsActivityCommit, VcsActivityStore, VcsActivityStoreError, VcsActivityStoreResult,
 };
 /// Durable workflow-graph runs and their node instances (Graph-Workflows
 /// GW4): one row per (task, key), controller steps committed by
@@ -1186,6 +1190,7 @@ mod integration_tests {
             effective_allowed_accounts: None,
             history_exposed_repositories: Vec::new(),
             priority: Default::default(),
+            origin_front_end: Default::default(),
             governing_data_sources: Vec::new(),
         };
         session_store.insert(&session).await.unwrap();

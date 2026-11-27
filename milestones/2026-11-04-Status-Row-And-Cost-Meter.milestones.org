@@ -29,8 +29,9 @@
 
    | Host              | Queue, in order                                                   | Why                                                                                                                                                             |
    |-------------------+-------------------------------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------|
-   | nixos-ci-bare-003 | M1, M2, M3, M5, M14, M9, M10, M15a, M15, M2c, M2d, M15b, M2e, M9b, M9c, M9d | the status row, ledger, template and popup work, in dependency order; M2c, M2d and M15b are landed, M2e is reviewed and lands, M9b is landed, M9c is in progress, and M9d follows |
+   | nixos-ci-bare-003 | M1, M2, M3, M5, M14, M9, M10, M15a, M15, M2c, M2d, M15b, M2e, M9b, M9c      | the status row, ledger, template and popup work, in dependency order; M2c, M2d and M15b are landed, M2e is reviewed and lands, M9b and M9c are landed                             |
    | nixos-ci-bare-001 | M4, M11, M6, M7                                                   | breakdown, side-call catalogue, plan cost and runway; alongside M5                                                                                              |
+   | nixos-ci-bare-002 | M9d, M9e                                                          | M9d by status-bar-m9b (manager, 2026-11-26; locked steps on arch); M9e by status-bar-q2 after M9c (manager, 2026-11-25)                                         |
    | m1                | M8                                                                | the macOS terminal check, once m1's main workspace can cut a campaign again                                                                                     |
    | home-pc           | M12-spec, M13, M12d, M12a, M12e, M12b, M12c                       | WebUI parity and the shared picker, run by a third driver (operator, 2026-11-12); M12e (per-user preferences storage) after M12a, by the operator on 2026-11-14 |
    Moved 2026-11-14: M4, M11, M6 and M7 are on nixos-ci-bare-001, as the manager assigned them. They were queued on nixos-ci-bare-004 and moved after two OOM kills on that host.
@@ -71,6 +72,10 @@
    2026-11-25 (operator): Intents.md is approved: INT-AREQ1 to INT-AREQ7 as proposed, and D1, D2, D5 and D6 as proposed. D3: a session popup from an OS link opens with no confirmation by default, and the key =intents.from-links.session-popup= (user layer, security-critical on the ladder =open= < =ask=) turns one on; it is INT-AREQ4's one named exception. D4: a =shared/<id>?st=<token>= link whose grant resolves to =drive= asks first from the OS origin, naming the session and the grant; =view= and =suggest= are unchanged (Handling-AH-URL-Scheme.md and Session-Sharing.md amended). M9c builds the layer, on nixos-ci-bare-003 after M9b.
 
    2026-11-25 (operator): an Extension's intent grant is the effective grant in its installed Extension's =extensions.<name>.grants= record (approved at install, re-approved when an update widens it under EX18, revocable per grant), not its manifest's =capabilities.intents=. Each server-hosted plugin is linked to its installed Extension; until a plugin is linked, its intents are refused =not-granted=, with no fallback to the manifest. Recorded in Intents.md § Capabilities ("Whose grant", "Revocation"). Joining the server's two install paths is too big for M9c and is its own milestone, M9d; M9c's core answer refuses every intent of an unlinked plugin.
+
+   2026-11-25 (manager): delivering a decided session popup or account switch to the session viewer that shows the session needs a path that does not exist, so it is split out as M9e (intent delivery to session viewers: a viewer registry in the user's daemon like the primary-dashboard registry, and the app's task page at a panel when no viewer shows the session), owned by status-bar-q2 on nixos-ci-bare-002 after M9c. The parts of M9c's deliverables 2 and 5 that need delivery move there; M9c closes when its parts D, E and F land. The input-command form stays =unavailable= until input commands exist.
+
+   2026-11-26 (manager): M9c is landed (=404a80ea99a4=). M9d moves from nixos-ci-bare-003, still busy with M6b, to status-bar-m9b on nixos-ci-bare-002, which built M9c; its locked commits and pushes run on arch while nixos-ci-bare-002's heavy-build queue is long. The operator's decision of 2026-11-25 governs it: each hosted plugin is tied to its installed Extension's =extensions.<name>.grants= record, grants are approved at install and again when an update widens them (the EX18 update policies), each grant can be revoked on its own, and a plugin's intents stay refused until the link exists for it.
 
    2026-11-17: M15 is reviewed and landed. The operator decided the same day that the =.ahr= replay viewer has the leader and that the attach viewer gets the version popup (LRK-AREQ9, SVSB-AREQ12); M15b, which builds both, runs next on nixos-ci-bare-003.
 
@@ -861,7 +866,7 @@
 
 ** M9c: The intents layer: origins, intent capabilities and the first four forms, and the widget intent action (INT-AREQ1 to INT-AREQ7)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M9b M7b M15a
    :executor: nixos-ci-bare-003
    :END:
@@ -871,18 +876,32 @@
    Governing text: Intents.md (all of it); Handling-AH-URL-Scheme.md § the URL forms, their validation and delivery; Session-Sharing.md § CLI/TUI — =ah session join=; Extensions.md § Capability-bearing parts and grants and § Per-plugin update authorization (EX18); Session-Viewer-Status-Bar.md § Contributed widgets and § Popups; Plugin-Framework.md § Plugin Protocol; Configuration.md § Security-critical keys.
 
 *** Deliverables
-    - [ ] 1. The resolver. A Rust library parses an =agent-harbor://= URL into a typed intent (open a page, open a session popup, switch a session's account, prepare an input command, and =create?spec== as today), takes the origin (=surface=, =extension= with its identity, =os=) from its caller, never from the URL, and returns =run=, =ask= or =refuse= with the reason, by the decision table of Intents.md § Deciding (INT-AREQ1 to INT-AREQ4). The URL handler, =ah open= (origin =os=, D1), the TUI, the session viewer and the server use it; the Electron app mirrors the table and is tested against the same cases. Every decision is logged with its origin, form and reason, and no query value beyond the validated ids.
-    - [ ] 2. Asking from =os=. Agent Harbor's own confirmation in the TUI dashboard and the Electron app: it names the origin and states the action from validated parts only, Cancel is the default, the confirm button ignores input for 500 ms, it is cancelled after 60 s, a further =os= intent while one is open is refused and logged, and there is no "always allow" (D2). A refusal from =os= is a notification naming the form.
-    - [ ] 3. =intents.from-links.session-popup= (="open"= default, ="ask"=): a security-critical key on the ladder =open= < =ask= (=Monotonicity::Ladder=), set in the user's file and settable or pinnable in the system and managed files; a lower-trust layer may only tighten it to =ask=, and its =open= against a stricter value is ignored and reported by =ah config --explain-security=; =config.schema.expected.json= regenerated. The one named exception of INT-AREQ4 (D3).
+    - [X] 1. The resolver. A Rust library parses an =agent-harbor://= URL into a typed intent (open a page, open a session popup, switch a session's account, prepare an input command, and =create?spec== as today), takes the origin (=surface=, =extension= with its identity, =os=) from its caller, never from the URL, and returns =run=, =ask= or =refuse= with the reason, by the decision table of Intents.md § Deciding (INT-AREQ1 to INT-AREQ4). The URL handler, =ah open= (origin =os=, D1), the TUI, the session viewer and the server use it; the Electron app mirrors the table and is tested against the same cases. Every decision is logged with its origin, form and reason, and no query value beyond the validated ids.
+    - [X] 2. Asking from =os=. Agent Harbor's own confirmation in the TUI dashboard and the Electron app: it names the origin and states the action from validated parts only, Cancel is the default, the confirm button ignores input for 500 ms, it is cancelled after 60 s, a further =os= intent while one is open is refused and logged, and there is no "always allow" (D2). A refusal from =os= is a notification naming the form.
+    - [X] 3. =intents.from-links.session-popup= (="open"= default, ="ask"=): a security-critical key on the ladder =open= < =ask= (=Monotonicity::Ladder=), set in the user's file and settable or pinnable in the system and managed files; a lower-trust layer may only tighten it to =ask=, and its =open= against a stricter value is ignored and reported by =ah config --explain-security=; =config.schema.expected.json= regenerated. The one named exception of INT-AREQ4 (D3).
     - [X] 4. A =drive= join from =os= asks (D4). The layer starts =ah session join= with =--intent-origin os=; after resolving the descriptor and before it registers on the roster or enables the composer, a =drive= grant shows the confirmation naming the session (its description from the resolved descriptor, and its id), the grant, the server origin and the link's origin, with "Join read-only"; cancel or timeout joins nothing and emits no join announcement. =view= and =suggest= join as today; the =scope== hint never decides.
-    - [ ] 5. The first four forms dispatched: open a page (today's forms); =session/<id>/popup/<popup>= (=cost=, =context=, =account=, =version=) opens that popup in the viewer showing the session, else the session's task page in the app with the matching panel; =account/switch?session=<id>[&to=<account-id>]= opens Switch Account's confirmation from =surface= and =os= and switches at once for a granted Extension (a pinned session refuses it); =input-command/prepare?surface=launcher|palette&text=<text>= opens the box with the text and never submits, =unavailable= until input commands exist (INT-AREQ6).
-    - [ ] 6. Intent forms as Extension capabilities (INT-AREQ5). =ah-plugin.json= =capabilities.intents= entries (=form=, =scope=, =required=, =reason=) become =CapabilityRequest=s =intent.<form>= for the =(ui_plugin, <part-id>)= part; an unknown form or scope fails the install closed; install confirmation lists them; an update that widens them stays pending under =only-manual-update= and =auto-update-only-with-the-same-capabilities= and extends within the ceiling under =auto-update-always=; revoking a grant refuses the next intent of that form.
-    - [ ] 7. The plugin's request (INT-AREQ3, D5). =ctx.intents.run(url)= in the plugin host, an =intent/run= and =intent/result= pair on the wire (an additive Plugin Protocol minor, the v1 baseline re-frozen), answered by the core after it resolves the Extension's identity from its installed record and checks the grant; results =ok=, =not-granted=, =invalid=, =unavailable=, =refused=; the shared tier refused. HTML a plugin supplies reaches the layer with the plugin's origin, never =surface=.
-    - [ ] 8. The widget's =intent= action (INT-AREQ7). =slot/upsert='s =action= gains =kind: "intent"= with =url= (one of the first forms, at most 2048 bytes, else no action); a click sends the intent with the widget's Extension as origin; a refusal for a missing grant shows =<plugin-id>: not allowed to <action>= in the relay notice's place for 10 seconds and opens nothing. The =command= action stays as specified.
+    - [X] 5. The first four forms dispatched: open a page (today's forms); =session/<id>/popup/<popup>= (=cost=, =context=, =account=, =version=) opens that popup in the viewer showing the session, else the session's task page in the app with the matching panel; =account/switch?session=<id>[&to=<account-id>]= opens Switch Account's confirmation from =surface= and =os= and switches at once for a granted Extension (a pinned session refuses it); =input-command/prepare?surface=launcher|palette&text=<text>= opens the box with the text and never submits, =unavailable= until input commands exist (INT-AREQ6).
+    - [X] 6. Intent forms as Extension capabilities (INT-AREQ5). =ah-plugin.json= =capabilities.intents= entries (=form=, =scope=, =required=, =reason=) become =CapabilityRequest=s =intent.<form>= for the =(ui_plugin, <part-id>)= part; an unknown form or scope fails the install closed; install confirmation lists them; an update that widens them stays pending under =only-manual-update= and =auto-update-only-with-the-same-capabilities= and extends within the ceiling under =auto-update-always=; revoking a grant refuses the next intent of that form.
+    - [X] 7. The plugin's request (INT-AREQ3, D5). =ctx.intents.run(url)= in the plugin host, an =intent/run= and =intent/result= pair on the wire (an additive Plugin Protocol minor, the v1 baseline re-frozen), answered by the core after it resolves the Extension's identity from its installed record and checks the grant; results =ok=, =not-granted=, =invalid=, =unavailable=, =refused=; the shared tier refused. HTML a plugin supplies reaches the layer with the plugin's origin, never =surface=.
+    - [X] 8. The widget's =intent= action (INT-AREQ7). =slot/upsert='s =action= gains =kind: "intent"= with =url= (one of the first forms, at most 2048 bytes, else no action); a click sends the intent with the widget's Extension as origin; a refusal for a missing grant shows =<plugin-id>: not allowed to <action>= in the relay notice's place for 10 seconds and opens nothing. The =command= action stays as specified.
+
+    Moved to M9e (manager, 2026-11-25): the dispatch of a session popup and an account switch to the session viewer, the app's task page at a panel, and the OS-link confirmations of those two forms (the parts of deliverables 2 and 5 that need delivery).
 
     Split by the operator's decision of 2026-11-25 (see above): deliverable 6's install listing and per-grant revocation, and the effective-grant check of deliverables 7 and 8, need each server-hosted plugin linked to its installed Extension, which is M9d. In M9c the core answers every =intent/run= of an unlinked plugin =not-granted=.
 
+    Notes for the reviewer (part F, the core's answer and the widget's =intent= action):
+    - Landed (parts E and F): =4713cc8964= (merged with =origin/agents= as =ae5c0d0be5=, committed and pushed from arch while nixos-ci-bare-002's heavy-build queue was long) landed on =agents= through the landing queue as =ecd297c56ece= (2026-11-26 16:15 UTC). M9c closes with it (manager, 2026-11-25): what is left of deliverables 2 and 5 is M9e's, the effective-grant check of deliverables 6 to 8 is M9d's.
+    - =crates/ah-rest-server/src/plugin_intents.rs=: =decide= answers an =intent/run= line: no =requestId= is dropped; a shared-tier envelope or one naming no tenant is =not-granted=; a malformed request, a URL over 2048 bytes or one =ah_intents::parse_intent= refuses is =invalid=; =create= is =not-granted= (not offered); every other intent needs the plugin's link to its installed Extension (=IntentLinks=), and with none (=NoLinks=, until M9d) or without M9d's checked grant it is =not-granted=. The supervisor's =intent/run= arm writes the =intent/result= line.
+    - =POST /api/v1/plugin/intent= (=plugin_frames.rs=): a viewer's =intent= action, authorized and tenant-stamped like =/plugin/open=, decided by the same =decide= with the plugin of =contributionId= as the origin; =200= with the =intent/result= params.
+    - Viewer: =StatusWidgetAction::Intent= (=slot.rs=, an =agent-harbor://= URL of at most 2048 bytes with no control character); =StatusWidgetHost::activate= sends one that =ah_intents::parse_intent= accepts (=StatusWidgetFeed::post_intent=, the reply read by =http_post_reading=) and, on =not-granted=, keeps =<plugin-id>: not allowed to <what the form does>=, which the switchable session and the replay viewer announce in the relay notice's place for 10 seconds (=StatusTemplateState::announce_widget=).
+    - Fixture: =ci-status='s =intent-action= gives each open viewer's widget an =intent= action for its session's cost popup.
+
+    Notes for the reviewer (part E, the Electron mirror):
+    - =electron-app/src/main/intent-resolver.ts= mirrors =ah-intents= (=parseIntent=, =decideIntent=). Both read =crates/ah-intents/tests/fixtures/intent-links.json= (103 cases: every form from every origin under both popup settings, the malformed-URL list, today's forms): =tests/fixture_table.rs= and =src/main/__tests__/intent-resolver.test.ts=. Writing it found one difference: the Rust decoder took a signed escape (=%+5=); it now takes exactly two hex digits. The mirror is not yet wired into the app's link handling (dispatch is deliverable 5).
+    - Gates (2026-11-25, on nixos-ci-bare-002): =ah-intents= 17/17; the Electron test 104/104. Negative control: the mirror letting =os= switch an account unconfirmed fails 2 cases; restored, sha256 checked.
+
     Notes for the reviewer (part D, the plugin's intent request: protocol and host):
+    - Landed (part D): =56c68454c6= (merged with =origin/agents= as =0799d8f833=) landed on =agents= through the landing queue as =67cf1a5e4ceb= (2026-11-26 05:03 UTC).
     - Protocol 1.5 (=PROTOCOL_MINOR= 5 in Rust and TypeScript): =intent/run= (=IntentRunParams=: =requestId=, =plugin=, =url= of at most 2048 bytes, optional =viewer=) and =intent/result= (=IntentResultParams=: =ok=, or =error= with =not-granted=, =invalid=, =unavailable=, =refused=), and the =intent= kind of =SlotAction= with its =url=; goldens =intent_run=, =intent_result=, =intent_result_refused=, =slot_upsert_intent=; the 1.4 baseline recorded (=contract-v1.4.json=, =plugin-protocol-1.4.schema.json=), the 1.4 test reading it, and the baseline re-frozen (=BLESS_GOLDENS=1=); =test_minor_1_5_is_additive_over_every_recorded_minor=. A 1.1 to 1.4 host refuses the =intent= action kind (its enum does not list it), so the viewer of an older minor shows such a widget with no action.
     - Host: =ctx.intents.run(url, { viewer })= (=plugin-api.ts=, =worker.mjs=); =LiveServiceHost.answerIntent= refuses a shared-tier worker (=not-granted=), a URL that is not =agent-harbor://= or longer than 2048 bytes and a viewer that is not a viewer id (=invalid=), and with no source (=unavailable=), before anything reaches the core; =serve.ts= asks the core over =intent/run= / =intent/result=. The two Host→Core round-trips (=sessions/query= and =intent/run=) now share =src/core-round-trip.ts= (=CoreRoundTrip=).
     - Not in this part: the core's answer (the supervisor's =intent/run= arm, the grant check and dispatch); the viewer's =intent= action.
@@ -915,33 +934,21 @@
     - test_name: the resolver's table tests
       file: the resolver crate's tests; the Electron app's protocol-handler tests
       description: Every form from each origin, granted and not, against Intents.md § Deciding; the session popup from =os= under both values of =intents.from-links.session-popup=; =shared/= from =os= with each resolved grant; every malformed URL of Handling-AH-URL-Scheme.md's refusal list; a URL trying to name its origin. The Electron mirror passes the same cases.
-      status: pending (2026-11-25, implementation agent: the Rust resolver's =crates/ah-intents/tests/decision_table.rs= 11/11 on nixos-ci-bare-002; the Electron mirror is a later part)
+      status: passing (2026-11-26, implementation agent on nixos-ci-bare-002: =ah-intents= 17/17 with =decision_table.rs= and the shared-fixture =fixture_table.rs=; the Electron mirror's =src/main/__tests__/intent-resolver.test.ts= 104/104 over the same 103-case table; the negative controls rerun and failing as stated)
       vacuity_guard: Each case asserts the exact decision and reason, and the table covers every cell.
       negative_control: A URL parameter naming an origin is refused, and an Extension without the grant is refused for every form.
-    - test_name: end to end from =os=
-      file: tests for =ah-url-handler= and =ah open= against a running dashboard
-      description: The real URL handler given an action link shows the confirmation and changes nothing on cancel, on timeout, or while a second link arrives. A popup link opens the popup with no confirmation by default and asks with =session-popup = "ask"= in the user's file; ="open"= in a repository's =.agents/config.toml= does not turn that off and is reported by =ah config --explain-security=.
-      status: pending
-      vacuity_guard: The confirm path is also exercised and changes what the link names.
-      negative_control: Cancel and timeout leave the session's account and the UI unchanged.
     - test_name: a =drive= join from =os=
       file: =ah session join= tests against a server resolving test tokens
       description: A token resolving to =drive=, opened through the URL handler, asks and names the session and the grant; on cancel or timeout no join announcement is emitted and no roster entry appears; on confirm it joins and steers; "Join read-only" joins with =view=. A =view= and a =suggest= link join with no confirmation, a =scope=drive= hint on a =view= token does not make it ask, and =ah session join <link>= typed by the user does not ask.
       status: passing (2026-11-25, implementation agent: =crates/ah-cli/tests/drive_join_from_link.rs= 5/5 on nixos-ci-bare-002, with the negative control below failing as stated; "Join read-only" and the 500 ms and 60 s rules are covered by =drive_join_confirm='s unit tests with a scripted clock, and the confirmed join is checked on the roster, not by sending a prompt)
       vacuity_guard: The confirmed join appears on the server's live roster; the cancelled one does not.
       negative_control: A cancelled join leaves the roster as it was.
-    - test_name: end to end from an Extension
-      file: a fixture Extension under =js-libs/plugin-host= tests and an =ah-tui= test with the real host and server
-      description: A fixture Extension granted =intent.session.open-popup= opens the cost popup from a widget click and through =ctx.intents.run=, and is refused =intent.account.switch= (=not-granted=, the 10-second notice, nothing changes); an update widening its request stays pending under =only-manual-update= and =auto-update-only-with-the-same-capabilities= as Extensions.md says; the new protocol minor is additive over every recorded minor.
-      status: pending
-      vacuity_guard: The granted click asserts the popup that opened.
-      negative_control: Revoking the grant makes the next click refused.
 
 ** M9d: Server-hosted plugins linked to their installed Extensions and intent grants (INT-AREQ3, INT-AREQ5)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M9c
-   :executor: nixos-ci-bare-003
+   :executor: nixos-ci-bare-002 (status-bar-m9b@ah-status-row; locked steps on arch)
    :END:
 
    The operator's decision of 2026-11-25: the grant the core checks for a plugin's intent is the effective grant of its installed Extension (Intents.md § Capabilities, "Whose grant"). The server's plugin host runs plugins staged from marketplace extras (=crates/ah-rest-server/src/plugin_install.rs=, X8c), and nothing ties them to an installed Extension's =extensions.<name>.grants= record; this milestone joins the two install paths.
@@ -967,6 +974,49 @@
       status: pending
       vacuity_guard: The recorded grant names exactly the approved atoms.
       negative_control: An approval recorded for another part grants nothing.
+    - test_name: end to end from an Extension
+      file: a fixture Extension under =js-libs/plugin-host= tests and an =ah-tui= test with the real host and server
+      description: (Moved from M9c, 2026-11-26.) A fixture Extension granted =intent.session.open-popup= opens the cost popup from a widget click and through =ctx.intents.run=, and is refused =intent.account.switch= (=not-granted=, the 10-second notice, nothing changes); an update widening its request stays pending under =only-manual-update= and =auto-update-only-with-the-same-capabilities= as Extensions.md says; the new protocol minor is additive over every recorded minor.
+      status: pending
+      vacuity_guard: The granted click asserts the popup that opened.
+      negative_control: Revoking the grant makes the next click refused.
+
+** M9e: Intent delivery to session viewers (INT-AREQ4, INT-AREQ7)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M9c
+   :executor: nixos-ci-bare-002 (status-bar-q2@ah-status-row)
+   :END:
+
+   The intents layer decides a session popup or an account switch (Intents.md § Deciding); this milestone delivers a decided one to the session viewer that shows the session. Its design is proposed in Handling-AH-URL-Scheme.md § Intent delivery to session viewers (☐ proposed design, no new requirement), split out of M9c by the manager on 2026-11-25.
+
+   Governing text: Intents.md § Deciding, § The first intent forms (Open a session popup, Switch a session's account), § Where the layer runs ("Dispatch"); Handling-AH-URL-Scheme.md § The primary dashboard and § Intent delivery to session viewers; Session-Viewer-Status-Bar.md § Popups; the WebUI parity design (WPAR-AREQ1 to WPAR-AREQ4). WebUI work consults the TaskDetails Storybook stories first.
+
+*** Deliverables
+    - [ ] 1. The viewer registry. Each session viewer (the live recorder's view, =ah session view=, =ah session attach=, the =.ahr= replay viewer) registers with the user's daemon like a dashboard (daemon-chosen id, peer-credential pid and uid, its own =processStartTime=, bound to its connection, renewed every 3 s), naming the session it shows and updating it when that changes.
+    - [ ] 2. Delivery. A decided session popup or account switch is delivered to the live viewers of its session, the most recently focused first (=delivered= or =no-viewer=); the viewer opens the popup, or its account popup with Switch Account's confirmation and =to= preselected, and its window is brought forward as a dashboard's is.
+    - [ ] 3. The app's fallback. With =no-viewer=, the app opens the session's task page at the matching panel through a new task-page parameter (=/tasks/<id>?panel=cost|context|account|version=).
+    - [ ] 4. Confirmations from =os=. A popup (with =intents.from-links.session-popup = "ask"=) or an account switch from a link asks in the viewer that will run it, or in the app with none, before anything is delivered (the 500 ms arming, the 60 s timeout, one open at a time); the Electron app and =ah open= decide with =ah-intents= (and its Electron mirror) and hand the intent on.
+
+*** Verification
+    - test_name: delivery to a viewer
+      file: daemon and =ah-tui= tests with two real viewers of different sessions
+      description: A popup intent for one session opens that popup in the viewer of that session only; an account switch opens Switch Account's confirmation with =to= preselected; a viewer that exited is not delivered to.
+      status: pending
+      vacuity_guard: The other viewer's screen is asserted unchanged.
+      negative_control: A registration naming another uid is refused.
+    - test_name: the fallback and the confirmations
+      file: Electron and WebUI tests
+      description: With no viewer, the app opens the task page at the panel; a link with =session-popup = "ask"= asks first and delivers nothing on cancel or timeout.
+      status: pending
+      vacuity_guard: The confirmed link opens the panel.
+      negative_control: A cancelled confirmation leaves the screen unchanged.
+    - test_name: end to end from =os=
+      file: tests for =ah-url-handler= and =ah open= against a running dashboard
+      description: (Moved from M9c, 2026-11-26.) The real URL handler given an action link shows the confirmation and changes nothing on cancel, on timeout, or while a second link arrives. A popup link opens the popup with no confirmation by default and asks with =session-popup = "ask"= in the user's file; ="open"= in a repository's =.agents/config.toml= does not turn that off and is reported by =ah config --explain-security=.
+      status: pending
+      vacuity_guard: The confirm path is also exercised and changes what the link names.
+      negative_control: Cancel and timeout leave the session's account and the UI unchanged.
 
 ** M10: Leader key (LRK-AREQ2)
    :PROPERTIES:

@@ -172,13 +172,29 @@ impl ManagerAcpAgentStarter for AhAgentStartStarter {
     }
 }
 
+/// `env` with [`ah_domain_types::ORIGIN_FRONT_END_ENV`] set to `manager`
+/// (`specs/Session-Lifecycle.md` FES-AREQ10): the Manager's session records
+/// it, and so does every worker its agent starts with an `ah` launcher.
+fn manager_origin_env(env: &[(String, String)]) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = env
+        .iter()
+        .filter(|(key, _)| key != ah_domain_types::ORIGIN_FRONT_END_ENV)
+        .cloned()
+        .collect();
+    env.push((
+        ah_domain_types::ORIGIN_FRONT_END_ENV.to_string(),
+        ah_domain_types::OriginFrontEnd::Manager.to_string(),
+    ));
+    env
+}
+
 impl AhAgentStartStarter {
     /// How the process whose Manager session is `session` is started.
     fn host_config(&self, session: &str) -> AcpHostConfig {
         AcpHostConfig {
             program: self.ah.clone(),
             args: self.args(session),
-            env: self.env.clone(),
+            env: manager_origin_env(&self.env),
             env_remove: Vec::new(),
             working_dir: self.workdir.clone(),
             stderr_log: Some(self.log_dir.join(format!("{session}.stderr.log"))),

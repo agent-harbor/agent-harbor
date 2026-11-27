@@ -1129,6 +1129,7 @@ mod tests {
             agent: None,
             workers: &[],
             priority: SessionPriority::Low,
+            origin_front_end: ah_domain_types::OriginFrontEnd::Cli,
             description: None,
             name: None,
             manager: None,

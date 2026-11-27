@@ -1,0 +1,34 @@
+{
+  "items": [
+    {
+      "id": "rem_01JD0000000000000000000007",
+      "kind": "operator",
+      "action": "operator.delegate",
+      "pool": "any",
+      "status": "offered",
+      "summary": "Let the manager answer routine questions",
+      "runs_inline": false,
+      "href": "/fleet/remedies/rem_01JD0000000000000000000007"
+    },
+    {
+      "id": "rem_01JD0000000000000000000008",
+      "kind": "operator",
+      "action": "operator.interview",
+      "pool": "any",
+      "status": "offered",
+      "summary": "Answer 4 interview questions to save 30 minutes a day",
+      "runs_inline": false,
+      "href": "/fleet/remedies/rem_01JD0000000000000000000008"
+    },
+    {
+      "id": "rem_01JD0000000000000000000009",
+      "kind": "backlog",
+      "action": "backlog.unblock",
+      "pool": "any",
+      "status": "offered",
+      "summary": "Answer 12 questions waiting on you",
+      "runs_inline": true,
+      "href": "/inbox"
+    }
+  ]
+}

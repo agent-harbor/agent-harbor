@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (needs a spec decision: the instance-identity reconciliation of Cloud-VM-Bootstrap-Wire.md section 4 is not implemented for the appliance; approval pending, no approver named)
+  :status: resolved 2026-11-26 (decision L, option (b), approved 2026-11-26 by operator, relayed by fm-mgr: a retained volume with a different payload keeps its staged state and still installs the new launcher document's creator key; spec Runtime Selection section 5 and 8 amended; VM case in the retained machine)
   :recorded: 2026-11-25
   :observed_in: agent-harbor =cloud-launchers= at =78c14b6e55=, the real packaged x86_64 image (=nix build .#ah-oss-hub-image=) booted under QEMU/KVM with a NoCloud seed from the real renderer (milestones/2026-10-22-One-Click-Cloud-Launchers.milestones.org, M6 note REAL IMAGE BOOT, DECISION A (2026-11-25))
   :area: crates/ah-cli/src/server/bootstrap_from_carrier.rs (=matching_transient_handoff=, =run_bootstrap=), nix/ah-oss-hub-appliance.nix (=ah-bootstrap-from-carrier=), specs/Cloud-VM-Bootstrap-Wire.md section 4, specs/One-Click-Cloud-Launchers.md (Runtime Selection section 5, retained volume)

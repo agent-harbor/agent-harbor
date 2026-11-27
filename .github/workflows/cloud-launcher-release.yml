@@ -19,13 +19,17 @@
 # token. The workflow token stays `contents: read`, so nothing here can write
 # to the repository, a release or a package.
 #
+# `attach-release-checksums` attaches the launcher artifacts and the images'
+# SHA256SUMS to the GitHub release (spec decision H, 2026-11-26). It is the only
+# job with `contents: write` and holds no secret; the image job keeps the
+# read-only allow-list above.
+#
 # What this workflow does NOT do, on purpose:
 #   - publish an image or marketplace listing: that needs each cloud's
 #     credentials, which this workflow never holds; publishing is the external
 #     step, and a publisher fetches the image files from the attic cache;
-#   - attach anything to the GitHub release: publish-release.yml owns release
-#     uploads, and the SHA256SUMS are a workflow artifact of the tag run
-#     (spec question H, reading (a)).
+#   - attach the image files to the release: only the checksums are assets;
+#   - create the release: publish-release.yml does.
 # Each external step is listed in the milestone
 # milestones/2026-10-22-One-Click-Cloud-Launchers.milestones.org (M6).
 #
@@ -48,7 +52,7 @@ on:
         description: 'Release tag the artifacts are assembled for (e.g. v0.6.1)'
         required: true
 
-# Default-deny; no job writes to the repository, a release or a package.
+# Default-deny; only `attach-release-checksums` raises it (to contents: write).
 permissions:
   contents: read
 
@@ -217,3 +221,61 @@ jobs:
           name: oss-hub-images-sha256sums-${{ matrix.system }}
           path: oss-hub-images/SHA256SUMS
           if-no-files-found: error
+
+  # Attaches the checksums to the GitHub Release (specs/One-Click-Cloud-Launchers.md,
+  # "Release Pipeline & Documentation", amended 2026-11-26: decision H, approved
+  # 2026-11-26 by operator, relayed by fm-mgr). This is the ONLY job that can write
+  # to the repository's releases, and the only one with `contents: write`; it
+  # holds no secret of any kind (it uses the run's own `github.token`, which the
+  # job-level permissions narrow to this one permission), no checkout, no attic
+  # token and no provider credential. The image job above keeps the read-only
+  # allow-list: it can not write a release, and this job can not read the cache or
+  # run a build. The job downloads two sets of workflow artifacts and uploads
+  # them as release assets: the launcher artifacts (stack.zip, the templates,
+  # image-manifest.json and their SHA256SUMS) and the image SHA256SUMS of each
+  # architecture as `SHA256SUMS-images-<system>`. The release itself is created
+  # by publish-release.yml, so the job waits for it (bounded) and never creates one.
+  attach-release-checksums:
+    name: Attach checksums to the release
+    needs: [artifacts, oss-hub-images]
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: cloud-launcher-artifacts
+          path: assets/launcher
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: oss-hub-images-sha256sums-*
+          path: assets/images
+
+      - name: Upload the assets to the release
+        run: |
+          set -euo pipefail
+          mkdir -p assets/upload
+          cp assets/launcher/* assets/upload/
+          for dir in assets/images/oss-hub-images-sha256sums-*; do
+            system="${dir##*oss-hub-images-sha256sums-}"
+            cp "$dir/SHA256SUMS" "assets/upload/SHA256SUMS-images-$system"
+          done
+          ls -l assets/upload
+          # publish-release.yml creates the release from the same tag push.
+          for attempt in $(seq 1 20); do
+            if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+              gh release upload "$RELEASE_TAG" assets/upload/* --clobber
+              exit 0
+            fi
+            echo "release $RELEASE_TAG does not exist yet (attempt $attempt of 20)"
+            sleep 60
+          done
+          echo "release $RELEASE_TAG was not created within 20 minutes" >&2
+          exit 1

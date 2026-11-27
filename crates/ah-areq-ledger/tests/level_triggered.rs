@@ -74,6 +74,7 @@ fn areq_ledger_rebuild_equals_incremental() {
                     conversation: Some("conv_1".into()),
                     status: CardStatus::Proposed,
                     by: "manager".into(),
+                    policy: Some("judgement".into()),
                 },
                 at(2),
             )

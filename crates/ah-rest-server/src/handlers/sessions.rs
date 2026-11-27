@@ -3070,7 +3070,7 @@ impl RecorderProcesses {
     }
 
     /// The sessions whose recorders run.
-    fn session_ids(&self) -> HashSet<String> {
+    pub(crate) fn session_ids(&self) -> HashSet<String> {
         self.recorders
             .iter()
             .filter_map(|(_, cmdline)| agent_record_session_id_arg(cmdline))
@@ -3093,6 +3093,14 @@ static RECORDER_TABLE_REFRESH: std::sync::LazyLock<tokio::sync::Mutex<()>> =
 /// A background refresh is queued ([`recorder_processes_without_waiting`]).
 static RECORDER_TABLE_REFRESH_QUEUED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// The recorders of the table walked last, however old, without asking for
+/// a walk: for a reader that may be a moment late, such as a watch card
+/// (HHP-M4 F8.1), so it never waits for a walk nor adds one. The readers
+/// that need a current table ([`recorder_processes`]) keep it walked.
+pub(crate) fn last_recorder_processes() -> Arc<RecorderProcesses> {
+    latest_recorder_processes()
+}
 
 fn latest_recorder_processes() -> Arc<RecorderProcesses> {
     Arc::clone(&RECORDER_TABLE.read().unwrap_or_else(std::sync::PoisonError::into_inner))
@@ -3165,7 +3173,8 @@ thread_local! {
 /// Walks of the process table for recorders (tests only): all of them, and
 /// those made anywhere but the blocking pool.
 #[cfg(test)]
-static RECORDER_TABLE_WALKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static RECORDER_TABLE_WALKS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
 static RECORDER_TABLE_WALKS_OFF_BLOCKING_POOL: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
@@ -3663,6 +3672,7 @@ fn legacy_internal_session_from_summary_and_recorders(
                 logs: format!("/api/v1/sessions/{session_id}/logs"),
             },
             priority: Default::default(),
+            origin_front_end: Default::default(),
             allowed_tools: None,
         },
         logs: Vec::new(),
@@ -4818,6 +4828,15 @@ pub async fn create_session(
     let hosted = crate::hosted_placement::refuse_unavailable_execution(&state.config)?
         == crate::hosted_placement::SessionExecution::OrgExecutor;
 
+    // The front-end the session records as its origin (FES-AREQ10).
+    let origin_front_end = crate::models::origin_front_end_of(
+        state.session_store.as_ref(),
+        request.origin_front_end.as_ref(),
+        request.parent_session_id.as_deref(),
+    )
+    .await
+    .map_err(|error| ServerError::Internal(format!("{error:#}")))?;
+
     // Use workspace path from the request
     let output = request.output.unwrap_or_default();
     let workspace_path = request.workspace_path.clone();
@@ -5003,6 +5022,7 @@ pub async fn create_session(
         effective_allowed_accounts: None,
         history_exposed_repositories: Vec::new(),
         priority: Default::default(),
+        origin_front_end: origin_front_end.clone(),
         governing_data_sources: Vec::new(),
     };
 
@@ -5108,6 +5128,7 @@ pub async fn create_session(
                 logs: format!("/api/v1/sessions/{}/logs", session_id),
             },
             priority: Default::default(),
+            origin_front_end: origin_front_end.clone(),
             allowed_tools: None,
         },
         logs: Vec::new(),
@@ -6829,6 +6850,7 @@ async fn create_hosted_session_branch(
         // independent afterwards (`specs/Inbox-Prioritization.md`, Session
         // Priority).
         priority: parent.session.priority,
+        origin_front_end: parent.session.origin_front_end.clone(),
         // A branch or fork runs under its parent's tool allow-list, as it
         // runs under its sandbox.
         allowed_tools: parent.session.allowed_tools.clone(),
@@ -7372,6 +7394,7 @@ async fn create_session_branch_from_request(
         // A fork inherits its parent's priority at creation and is independent
         // afterwards (`specs/Inbox-Prioritization.md`, Session Priority).
         priority: parent.session.priority,
+        origin_front_end: parent.session.origin_front_end.clone(),
         // A branch or fork runs under its parent's tool allow-list, as it
         // runs under its sandbox.
         allowed_tools: parent.session.allowed_tools.clone(),
@@ -12640,6 +12663,7 @@ mod session_logs_tests {
             name: None,
             replace: false,
             manager: None,
+            origin_front_end: None,
         }
     }
 
@@ -14229,22 +14253,18 @@ pub(crate) async fn build_session_event_sse(
     // HHP-M4: a session with a topic is served from it (ids on every frame,
     // the ring for recent history, one history read for the rest); the
     // legacy stream below serves the rest.
-    if let Some(timeline) = Box::pin(super::topic_event_stream::topic_event_stream(
-        state,
-        session_id,
-        cursor.clone(),
-        redact,
-    ))
+    if let Some(super::topic_event_stream::TopicStreams { timeline, warmth }) = Box::pin(
+        super::topic_event_stream::topic_event_stream(state, session_id, cursor.clone(), redact),
+    )
     .await
     {
         let usage: SessionSseStream = match usage {
             Some(usage) => usage.frames,
             None => Box::pin(stream::pending()),
         };
-        let warmth_stream = cache_warmth_sse_stream(state, session_id);
         let timeline = timeline.map(Some).chain(stream::once(async { None }));
         let merged: SessionSseStream = Box::pin(
-            stream::select(timeline, stream::select(warmth_stream, usage).map(Some))
+            stream::select(timeline, stream::select(warmth, usage).map(Some))
                 .take_while(|item| futures::future::ready(item.is_some()))
                 .filter_map(|item| async move { item }),
         );
@@ -14341,6 +14361,13 @@ pub(crate) async fn build_session_event_sse(
                 ahr_event_count,
                 redact,
                 cursor.clone(),
+                // The session's topic tells the tail when the store recorded
+                // an event, so it need not wait for its poll (HHP-M4).
+                state
+                    .session_store
+                    .active_sessions()
+                    .and_then(|topics| topics.get(&session_id))
+                    .map(|topic| topic.watch_recorded()),
             );
             let timeline =
                 history_stream.chain(tail_stream).map(Some).chain(stream::once(async { None }));
@@ -16118,6 +16145,7 @@ fn legacy_ahr_tail_stream(
         next_cursor,
         redact,
         super::topic_event_stream::StreamCursor::default(),
+        None,
     )
 }
 
@@ -16129,6 +16157,7 @@ fn legacy_ahr_tail_stream_kept(
     next_cursor: usize,
     redact: RedactionPolicy,
     keep: super::topic_event_stream::StreamCursor,
+    wake: Option<tokio::sync::watch::Receiver<u64>>,
 ) -> SessionSseStream {
     legacy_ahr_tail_stream_filtered(
         ahr_events::SessionEventsTail::new(events_path),
@@ -16137,6 +16166,7 @@ fn legacy_ahr_tail_stream_kept(
         redact,
         LEGACY_AHR_TAIL_POLL,
         keep,
+        wake,
     )
 }
 
@@ -16161,6 +16191,7 @@ fn legacy_ahr_tail_stream_from(
         redact,
         poll,
         super::topic_event_stream::StreamCursor::default(),
+        None,
     )
 }
 
@@ -16172,13 +16203,28 @@ fn legacy_ahr_tail_stream_filtered(
     redact: RedactionPolicy,
     poll: Duration,
     keep: super::topic_event_stream::StreamCursor,
+    wake: Option<tokio::sync::watch::Receiver<u64>>,
 ) -> SessionSseStream {
-    let batches = stream::unfold(Some((tail, session_id, next_cursor)), move |state| {
+    let batches = stream::unfold(Some((tail, session_id, next_cursor, wake)), move |state| {
         let keep = keep.clone();
         async move {
-            let (mut tail, session_id, mut next_cursor) = state?;
+            let (mut tail, session_id, mut next_cursor, mut wake) = state?;
             loop {
-                tokio::time::sleep(poll).await;
+                // HHP-M4: read as soon as the store says an event reached the
+                // recording; the poll is the fallback (a writer outside the
+                // store, a session with no topic).
+                match wake.as_mut() {
+                    Some(recorded) => tokio::select! {
+                        changed = recorded.changed() => {
+                            if changed.is_err() {
+                                // The topic is gone (evicted): poll from now on.
+                                wake = None;
+                            }
+                        }
+                        () = tokio::time::sleep(poll) => {}
+                    },
+                    None => tokio::time::sleep(poll).await,
+                }
                 let read = match tokio::task::spawn_blocking(move || {
                     let read = tail.read_new();
                     (tail, read)
@@ -16222,7 +16268,8 @@ fn legacy_ahr_tail_stream_filtered(
                         // A terminal event ends the stream even when the filter
                         // kept none of the batch's events.
                         if !frames.is_empty() || terminal_seen {
-                            let next = (!terminal_seen).then_some((tail, session_id, next_cursor));
+                            let next =
+                                (!terminal_seen).then_some((tail, session_id, next_cursor, wake));
                             return Some((stream::iter(frames), next));
                         }
                     }
@@ -18020,6 +18067,7 @@ mod tests {
                 logs: format!("/api/v1/sessions/{id}/logs"),
             },
             priority: Default::default(),
+            origin_front_end: Default::default(),
             allowed_tools: None,
         }
     }
@@ -20384,6 +20432,59 @@ mod tests {
             item.is_some(),
             "recording-backed SSE tail should emit appended AHR events"
         );
+    }
+
+    /// HHP-M4: a follower on the legacy stream's recording tail gets an event
+    /// within 20 ms of the store recording it, not on its next poll: the
+    /// session's topic wakes the tail. The poll here is 10 s, so only the
+    /// wake can deliver in time.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_recording_tail_reads_an_event_within_20_ms_of_its_recording() {
+        let tmp = tempfile::tempdir().expect("temp recordings dir");
+        let session_id = "legacy-tail-wake";
+        let registry = crate::ahr_events::AhrEventWriterRegistry::new(
+            tmp.path().to_path_buf(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        let running = SessionEvent::status(SessionStatus::Running, 1_700_000_000);
+        registry.write_event(session_id, &running, 0).expect("seed the recording");
+
+        let topic = crate::active_session::ActiveSession::new(
+            crate::active_session::ActiveSessionMeta::new(crate::active_session::tests::session(
+                session_id,
+                SessionStatus::Running,
+            )),
+            1,
+            crate::active_session::ActiveSessionConfig::default(),
+        );
+        let events_path = crate::ahr_events::events_ahr_path(tmp.path(), session_id);
+        let mut tail = legacy_ahr_tail_stream_filtered(
+            ahr_events::SessionEventsTail::new(events_path),
+            session_id.to_string(),
+            1,
+            RedactionPolicy::None,
+            Duration::from_secs(10),
+            super::super::topic_event_stream::StreamCursor::default(),
+            Some(topic.watch_recorded()),
+        );
+        // Let the tail reach its wait, then record and wake it.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let appended = SessionEvent::log(
+            SessionLogLevel::Info,
+            "hpb:wake".into(),
+            None,
+            1_700_000_001,
+        );
+        let started = std::time::Instant::now();
+        registry.write_event(session_id, &appended, 1).expect("append to the recording");
+        topic.notify_recorded();
+        let item = tokio::time::timeout(Duration::from_secs(2), tail.next())
+            .await
+            .expect("the tail reads the event long before its poll");
+        assert!(item.is_some());
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_millis(20), "took {elapsed:?}");
     }
 
     /// The poll interval of the recording-backed tail in tests.
