@@ -6163,6 +6163,7 @@ updates. Interventions record consent-aware proposed actions; consented
 - `GET /api/v1/voice/notes/proposals`, `POST /api/v1/voice/notes/proposals/{proposalId}/accept`, `POST /api/v1/voice/notes/proposals/{proposalId}/drop`, `PATCH /api/v1/voice/notes/proposals/{proposalId}` — review the proposals; accept returns the committed id as [What OK Commits](../Voice-Dictation-Intents.md#what-ok-commits) says.
 
 _Approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr; the phone proposal, rough notes)._
+
 - `DELETE /api/v1/voice/calls/{callId}` — finalize a persistent call and return final events.
 - `POST /api/v1/manager/call-requests` — publish a call request with its brief and questions; returns a request id ([Voice-Channel.md → The Prepared Call](../Voice-Channel.md#the-prepared-call)).
 - `GET /api/v1/manager/call-requests/{requestId}/brief` — the call brief as a context resource.
@@ -6432,8 +6433,9 @@ request acts on, on `POST /api/v1/sessions/{id}/prompt`, `POST
 `POST /api/v1/tasks/{id}/feedback/{fid}/respond` and `POST
 /api/v1/sessions/{id}/permissions/{reqId}`, `POST
 /api/v1/sessions/{id}/sudo-approvals/{rid}/decision` and `POST
-/api/v1/sessions/{id}/domain-approvals/{rid}/decision` (the inbox answer and approve routes
-reuse the same check):
+/api/v1/sessions/{id}/domain-approvals/{rid}/decision` (`ah inbox answer` uses the session feedback respond route and
+`ah inbox approve` the same route with `confirm`: a request that is a held permission gate needs
+`permissions`, a question `questions`):
 
 - the claimed session must be a Manager session (its execution contract's launch
   caller kind is `manager`) of the caller's organization, else `403` (a worker, a
@@ -6481,8 +6483,10 @@ delete, branch, switch-os, model, continuations, shares and participants,
 dispatch and proposal decisions, inbox claim, endpoint-approval decisions, and every read
 that returns a secret or a credential (credentials, vault, LLM proxy tokens, enrollment
 and bootstrap tokens) or a session's content (files, diffs, logs, recording, LLM traffic,
-shares). The `ah inbox answer` and `ah inbox approve` routes (FM23 step 3) join the list
-with their consent check, not before. A token without the claim (the installer's own, an
+shares). `ah inbox answer` and `ah inbox approve` (FM-AREQ54, approved 2026-11-26) add no route: both use
+`POST /sessions/{id}/feedback/{request}/respond`, which is on the allowlist with its consent check
+(`permissions` when the request is a held permission gate, else `questions`). An approval request's decision routes stay
+refused to a Manager token (the operator decides them). A token without the claim (the installer's own, an
 API key, a session capability token, the WebUI) is unchanged. General scoped JWTs, for any
 credential, stay the later issue
 (`issues/2026-11-26-scoped-jwts-an-optional-scope-claim-enforced-deny-by-default.org`).

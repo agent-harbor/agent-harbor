@@ -436,8 +436,13 @@ const fn allow(method: &'static str, pattern: &'static str, why: &'static str) -
 ///   decision); the handler then enforces the target's consent
 ///   ([`enforce_manager_consent`]).
 ///
-/// FM23 step 3 adds `ah inbox answer` and `ah inbox approve` (B32) here, with
-/// their consent guard, when their routes exist: not before.
+/// FM23 step 3a's `ah inbox answer` and `ah inbox approve` (B32) add no entry:
+/// they post to `/sessions/:id/feedback/:request/respond` and
+/// `/sessions/:id/permissions/:req_id` below, which are guarded. The routes that
+/// decide an approval request (`/approval-requests/:id/decision`,
+/// `/areqs/:key/approve|reject`, `/proposals/:id/approve`,
+/// `/conversation-dispatches/:id/approve|reject`) are NOT here: the operator
+/// decides them.
 pub const MANAGER_TOKEN_ALLOWLIST: &[ManagerAllowed] = &[
     // Reads for `ah session list` and `ah agent status`.
     allow("GET", "/sessions", "ah session list"),
@@ -562,7 +567,7 @@ pub const MANAGER_TOKEN_ALLOWLIST: &[ManagerAllowed] = &[
     allow(
         "POST",
         "/sessions/:id/feedback/:request/respond",
-        "guarded: ActKind::AnswerQuestion",
+        "guarded: ActKind::AnswerQuestion (DecidePermission for a held permission gate)",
     ),
     allow(
         "POST",
@@ -866,7 +871,8 @@ pub mod guarded {
     }
 
     /// `POST /api/v1/sessions/{id}/feedback/{request}/respond`:
-    /// [`ActKind::AnswerQuestion`].
+    /// [`ActKind::AnswerQuestion`], or [`ActKind::DecidePermission`] when the
+    /// request is a held permission gate.
     pub async fn respond_to_session_question(
         Extension(tenant_ctx): Extension<TenantContext>,
         Extension(principal): Extension<RequestPrincipal>,
@@ -876,14 +882,19 @@ pub mod guarded {
         Path((session_id, request_id)): Path<(String, String)>,
         Json(request): Json<RespondToFeedbackRequest>,
     ) -> ServerResult<Json<Value>> {
-        enforce_manager_consent(
-            &state,
-            &tenant_ctx,
-            manager.as_ref().map(|Extension(caller)| caller),
-            &session_id,
-            ActKind::AnswerQuestion,
-        )
-        .await?;
+        let caller = manager.as_ref().map(|Extension(caller)| caller);
+        // A gate's answer decides a permission, not a question: it needs
+        // `permissions`, whichever route carries it (`answer_text` maps "Allow
+        // once", `confirm` and the like onto a gate's options).
+        let act = if caller.is_some_and(|caller| caller.0.is_some())
+            && session_question_answer::request_is_permission_gate(&state, &session_id, &request_id)
+                .await?
+        {
+            ActKind::DecidePermission
+        } else {
+            ActKind::AnswerQuestion
+        };
+        enforce_manager_consent(&state, &tenant_ctx, caller, &session_id, act).await?;
         session_question_answer::respond_to_session_question(
             Extension(tenant_ctx),
             Extension(principal),

@@ -1202,32 +1202,45 @@ _Serves: D2. Plan: FM23 in [Fleet-and-Campaign-Manager](../milestones/2026-10-28
 
 ### FM-AREQ53: A worker started from a conversation is linked to it
 
-☐ Proposed (2026-11-25), not approved. A worker started from a Manager conversation carries the
-label `ah.conversation=<id>` (FM-AREQ52). When that worker's turn ends, the end becomes a
-turn in that conversation (§ Manager Conversations: the registry's turn, with the worker's
-summary and a link to the session), so the Manager learns the result without polling and the
-operator sees it in the conversation. A label that names no conversation, or one the worker's
-owner cannot see, produces no turn.
+☒ **Withdrawn** (decided 2026-11-26 by operator, relayed by fm-mgr: B31). The number stays so that
+references to it still resolve; nothing is specified here. The deliverable it proposed, "a worker's
+ended turn becomes a turn in its conversation", is not needed: `ah agent monitor` already covers a
+worker's progress, its final report and stall detection
+([Agent-Notification-Channel.md](Agent-Notification-Channel.md), "spawned session finished or became
+blocked"; [Sub-Session-Reporting.md](Sub-Session-Reporting.md), how the result reaches the parent).
+The label `ah.conversation=<id>` stays as FM-AREQ52 specifies it.
 
 ### FM-AREQ54: The Manager answers and approves inbox items with `ah inbox`
 
-☐ Proposed (2026-11-25), not approved. `ah inbox` gains `answer`, `route` and `approve`
-([CLI/inbox.md](CLI/inbox.md) has `list` today; FM9 adds `watch|next|prev`). Each is a thin
-client of a route that exists, and adds no server behaviour:
+Approved for `answer` and `approve` (decided 2026-11-26 by operator, relayed by fm-mgr: B32).
+`ah inbox` gains `answer` and `approve` ([CLI/inbox.md](CLI/inbox.md) has `list` today; FM9 adds
+`watch|next|prev`). Each is a thin client of a route that exists, and adds no server route and
+no server behaviour of its own:
 
-- `ah inbox answer <ITEM> <TEXT>` answers a blocked question:
-  `POST /api/v1/sessions/{sessionId}/feedback/{requestId}/respond` (or
-  `POST /api/v1/tasks/{taskId}/feedback/{feedbackId}/respond` for an async feedback request);
-- `ah inbox approve <ITEM>` decides a permission gate:
-  `POST /api/v1/sessions/{id}/permissions/{reqId}`;
-- `ah inbox route <ITEM> <SESSION>` hands an item's text to another session as
-  `POST /api/v1/sessions/{id}/prompt`. ☐ Open: no inbox route re-assigns an item today, so what
-  "route" means (a prompt to another session, or a re-assignment that needs a new route) is the
-  operator's to say; the other two are not blocked by it.
+- `ah inbox answer <ITEM> <TEXT>` answers the question behind a `blocked_question` (or
+  `async_feedback`) item:
+  `POST /api/v1/sessions/{sessionId}/feedback/{requestId}/respond`;
+- `ah inbox approve <ITEM>` allows the permission gate behind a `permission_gate` item:
+  `POST /api/v1/sessions/{sessionId}/feedback/{requestId}/respond` with `{"response": {"confirm": true}}`
+  (the gate is a held question; `/permissions/{reqId}` only logs and releases nothing, see
+  [CLI/inbox.md](CLI/inbox.md)). An item that is an approval request (an AREQ,
+  `approval_request`, or `budget_approval_required`) is refused by the CLI, and the server refuses
+  the routes that decide those to a Manager's token: the operator decides them.
+
+**`ah inbox route` is dropped** (decided 2026-11-26 by operator, relayed by fm-mgr: B33). To hand an
+item to another session, the Manager briefs that session with the existing ad-hoc messaging
+(`ah session prompt`) and the session fetches and answers the question if it wishes.
 
 These are the same actions the operator has in the inbox, and the consent boundary
 (`--auto-answer`, [the consent boundary](#the-consent-boundary-and-the---auto-answer-knob))
-still decides what a Manager may answer without the operator.
+still decides what a Manager may answer without the operator: both routes are on the Manager
+token's allowlist and enforce the target session's consent on a Manager's token (`questions` for
+`answer`, `permissions` for `approve`; a session without auto-answer takes no Manager act at all). The
+question-answer route asks for `permissions` whenever the request is a held permission gate, so
+answering a gate "Allow once" needs it too.
+
+Standing line: the Manager's token is owner-wide in the tenant, narrowed to the allowlist; the
+configured sandbox profile (B39) is what keeps other processes from reading it.
 
 ## Manager Roles
 
@@ -3749,7 +3762,10 @@ was given, and so it does not schedule evaluations.
     and [FM-AREQ52](#fm-areq52-the-manager-uses-the-ordinary-cli-with-credentials-the-ordinary-cli-accepts)).
     The Manager session runs in the **workspace root**, the directory that holds
     the workspace's `.ah/`, and it is **read-mostly with respect to the repository**:
-    - it runs sandboxed, like any session Agent Harbor launches;
+    - it follows the configured sandbox profile like any session Agent Harbor launches (decided
+      2026-11-26 by operator, relayed by fm-mgr: B39): a Manager session is no different from a regular
+      session, and whether it is sandboxed is the operator's policy through the existing named
+      profiles, with no Manager-specific sandbox in code;
     - the only repository files it writes are its own, under `.ah/`: the Manager
       Journal, the Workspace Index and the Manager Behavior Files (§ The
       Manager's Three-Part Context);

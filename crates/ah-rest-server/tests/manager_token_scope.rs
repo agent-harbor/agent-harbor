@@ -337,8 +337,9 @@ fn a_route_added_to_the_router_is_denied_until_allowlisted() {
 }
 
 /// The allowlist is pinned: a change to it is deliberate and shows here.
-/// The next entries (FM23 step 3, `ah inbox answer` and `ah inbox approve`)
-/// are not on it yet.
+/// FM23 step 3a (`ah inbox answer` and `ah inbox approve`) added no entry: they
+/// use the session question-answer and permission routes listed here. No
+/// approval-request decision route is on it (the operator decides those).
 #[test]
 fn the_allowlist_is_exactly_the_documented_set() {
     let mut got: Vec<String> = MANAGER_TOKEN_ALLOWLIST
