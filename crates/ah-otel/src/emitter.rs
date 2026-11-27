@@ -27,6 +27,9 @@ pub struct TelemetryEmitter {
     shield: TelemetryShield,
     policy: ContentPolicy,
     common: Vec<Attribute>,
+    /// The series budget this emitter's metrics count against
+    /// ([`Self::with_series_budget`]; `None`: the pipeline's shared limit).
+    budget: Option<&'static str>,
 }
 
 impl TelemetryEmitter {
@@ -41,7 +44,19 @@ impl TelemetryEmitter {
             shield,
             policy,
             common: Vec::new(),
+            budget: None,
         }
+    }
+
+    /// Record this emitter's metrics under the pipeline's series budget
+    /// `budget`, set to `max_series` (see [`crate::metrics`]): a producer
+    /// with many series of its own then neither crowds out the pipeline's
+    /// other metrics nor is crowded out by them. Every emitter naming the
+    /// same budget shares it; the last limit set stands.
+    pub fn with_series_budget(mut self, budget: &'static str, max_series: usize) -> Self {
+        self.pipeline.set_series_budget(budget, max_series);
+        self.budget = Some(budget);
+        self
     }
 
     /// Stamp `key = value` on every span this emitter emits (unless the span
@@ -118,6 +133,16 @@ impl TelemetryEmitter {
     ) -> RecordOutcome {
         let redactions = scrub_metric_attributes(&mut attributes, &self.shield);
         self.pipeline.record_redactions(redactions);
-        self.pipeline.record_metric(instrument, value, attributes, context)
+        self.pipeline.record_metric(self.budget, instrument, value, attributes, context)
+    }
+
+    /// Retire the series of `instrument` with `attributes` (scrubbed as
+    /// [`Self::record_metric`] scrubs them, so they name the same series):
+    /// it is exported once more with its current value, then removed from
+    /// the pipeline. Returns whether the series was held. Never blocks on
+    /// I/O.
+    pub fn retire_metric(&self, instrument: &Instrument, mut attributes: Vec<Attribute>) -> bool {
+        scrub_metric_attributes(&mut attributes, &self.shield);
+        self.pipeline.retire_metric(instrument, &attributes)
     }
 }

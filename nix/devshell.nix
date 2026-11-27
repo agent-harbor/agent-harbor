@@ -934,7 +934,36 @@
         # such as sccache in RUSTC_WRAPPER, which Cargo nests outside this one.
         export RUSTC_WORKSPACE_WRAPPER="$_ah_repo_root/scripts/rustc-workspace-wrapper.sh"
 
-        export PATH="$_ah_repo_root/dev-bin:$PATH:$CARGO_TARGET_DIR/debug"
+        # The cargo shim (reprobuild `repro-cargo-shim`, installed as
+        # libexec/repro-cargo-shim/cargo beside the `repro` that ships it)
+        # records which units of the target directory a build keeps live, so
+        # `repro cargo gc` (the daily timer) can free the rest. Without a
+        # recorded live set gc never touches a target directory. See
+        # reprobuild docs/cargo-gc.md.
+        #
+        # It goes AFTER dev-bin, not before: dev-bin/cargo finds the real cargo
+        # by taking the first `cargo` on PATH that is not itself, so with the
+        # shim first it would pick the shim, and the shim would pick dev-bin/cargo
+        # again. dev-bin/cargo -> shim -> the toolchain's cargo is the only order
+        # that terminates.
+        #
+        # Only where the shim exists (a `repro` older than the one that ships
+        # it leaves the shell unchanged), and only on Linux until the shim is
+        # verified byte-identical on macOS (the same condition as dotfiles
+        # scripts/cargo-shim-path.sh). REPRO_CARGO_SHIM_DIR names the directory
+        # explicitly and opts in on any host; REPRO_CARGO_RECORD=0 switches
+        # recording off at run time.
+        _ah_cargo_shim_dir="''${REPRO_CARGO_SHIM_DIR:-}"
+        if [[ -z "$_ah_cargo_shim_dir" && "$(uname -s)" == Linux ]]; then
+          if _ah_repro_bin="$(command -v repro 2>/dev/null)" \
+             && _ah_repro_bin="$(readlink -f "$_ah_repro_bin" 2>/dev/null)"; then
+            _ah_cargo_shim_dir="$(dirname "$(dirname "$_ah_repro_bin")")/libexec/repro-cargo-shim"
+          fi
+        fi
+        [[ -x "$_ah_cargo_shim_dir/cargo" ]] || _ah_cargo_shim_dir=""
+
+        export PATH="$_ah_repo_root/dev-bin''${_ah_cargo_shim_dir:+:$_ah_cargo_shim_dir}:$PATH:$CARGO_TARGET_DIR/debug"
+        unset _ah_cargo_shim_dir _ah_repro_bin
 
         # Put NixOS's setuid wrappers ahead of everything. On NixOS `sudo`,
         # `mount`, `umount` and `fusermount3` exist twice — the plain store

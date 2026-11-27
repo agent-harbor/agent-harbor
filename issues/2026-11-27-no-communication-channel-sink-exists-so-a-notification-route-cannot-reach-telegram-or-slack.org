@@ -1,0 +1,40 @@
+#+TITLE: No CommunicationChannel sink exists, so a notification route cannot reach Telegram or Slack
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: agent-harbor agents 2e926a3cec, by reading the code
+  :area: crates/ah-notification-routing/src/sinks, crates/ah-rest-server/src/dependencies.rs
+  :related: [[file:../specs/Notification-Routing.md][Notification-Routing.md]] § Relationship to Existing Systems (=CommunicationChannel= row), § Built-in Sinks (=CommunicationChannel(*)= row); [[file:../specs/Voice-Channel.md][Voice-Channel.md]] § Urgent Calls → How the call reaches the user
+  :END:
+
+* Observed
+
+  =SinkKind::CommunicationChannel(String)= exists (=model.rs:713=) and parses from
+  =communication_channel:<id>=, but no sink implements it: =sinks/mod.rs= has
+  =webui_inbox=, =chat_session=, =email=, =agent_session=, =webhook= and =sms= only.
+  The rest server registers =WebUiInbox=, =ChatSession= and =Email= (both with stub
+  production dispatches that never send), =Webhook= and, when Twilio is configured,
+  =Sms= (=crates/ah-rest-server/src/dependencies.rs:5189-5244=).
+
+  The Telegram and Slack =CommunicationChannel= implementations exist
+  (=crates/ah-core/src/telegram_channel.rs=, =slack_channel.rs=; Telegram also
+  implements =retract=), and the bot supervisor constructs them, but a route whose sink
+  is =communication_channel:telegram:…= resolves to an unregistered sink and falls back
+  to =webui_inbox= (=BasicNotificationRouter::select_sinks=).
+
+* Expected
+
+  Notification-Routing.md § Relationship to Existing Systems: the =CommunicationChannel=
+  trait is "Wrapped by =CommunicationChannelSink= so every channel is a valid sink without
+  modification", and § Built-in Sinks: "One Sink per registered =CommunicationChannel=;
+  the adapter calls =channel.send()= and translates =Notification= ↔ =Message=."
+  Voice-Channel.md's escalation to "a Telegram or Slack voice call" and the
+  =PresenceAware= fallback to the last-seen channel both need it.
+
+* Suggested direction
+
+  Build =CommunicationChannelSink= and register one per channel the bot supervisor runs,
+  with retraction where the channel supports it. Proposed as part of Notification-Routing
+  A.10 (notif-routing@voice-mgr, notif-routing-question-1).

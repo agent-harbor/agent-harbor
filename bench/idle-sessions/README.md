@@ -18,6 +18,15 @@ session, all in one tmux server named after the run. They run in an isolated
 home (`HOME` and the XDG directories under a temporary directory), so they
 start a daemon of their own and touch nothing of the user's.
 
+Every process of a run is the binary under test. The driver sets `AH_BIN` and
+`AH_RUNTIME_ROOT` on each session's command line, because a login shell can
+export the installed pin's values (a Home Manager `~/.zshenv` does), and `ah`
+hands the daemon, the inner launcher and the proxy to `AH_BIN`. Before each
+sample it checks every process of the run. It ends the run (exit 3) if any
+Agent Harbor process executes from another store path. At the end it kills the
+tmux server and then every process still carrying the run's marker, the
+detached daemon included.
+
 The agent is `stand-in-agent`, selected with `AH_CLAUDE_BINARY`. It answers
 version probes and otherwise waits on its input, so every session is idle, as
 an agent waiting for the user is.

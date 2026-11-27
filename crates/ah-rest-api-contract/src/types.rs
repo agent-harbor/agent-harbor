@@ -2869,6 +2869,19 @@ pub struct CreateTaskRequest {
     /// default-priority`. An unknown level is rejected when the body is parsed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<ah_domain_types::SessionPriority>,
+    /// The front-end that creates the task (`cli`, `webui`, `tui`,
+    /// `manager`, an extension's front-end id), which each of its sessions
+    /// records as its origin (`specs/Session-Lifecycle.md` § Every Session on
+    /// the Lifecycle Feed, FES-AREQ10). Absent: a session started by another
+    /// (`parentSessionId`) records its parent's origin, any other `unknown`.
+    /// A malformed value is rejected when the body is parsed.
+    #[serde(
+        rename = "originFrontEnd",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>, example = "webui"))]
+    pub origin_front_end: Option<ah_domain_types::OriginFrontEnd>,
 }
 
 impl CreateTaskRequest {
@@ -3168,6 +3181,15 @@ pub struct Session {
         skip_serializing_if = "Option::is_none"
     )]
     pub allowed_tools: Option<Vec<String>>,
+    /// The session's `manager` block (its consent to the Manager and its
+    /// timing mode), as its own server stores it: present on a single
+    /// session (`GET /api/v1/sessions/{id}`) whose task stored one, absent
+    /// on a list item and on every other answer. Another server's evaluation
+    /// scheduler reads it from here when it evaluates the session's item
+    /// (`specs/Manager-Agent.md` § The evaluation scheduler, "Sessions on
+    /// other servers").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager: Option<ManagerRequest>,
     /// The compact cost figure of a list item (`GET /api/v1/sessions`,
     /// `specs/REST-Service/API.md` § list sessions). Absent on a single
     /// session, and absent on a list item when the caller may not read its
@@ -3273,6 +3295,15 @@ pub struct Session {
     /// that omits it reads as `normal`.
     #[serde(default)]
     pub priority: ah_domain_types::SessionPriority,
+    /// The front-end the session was started from (`cli`, `ah-lite`,
+    /// `webui`, `tui`, `manager`, an extension's front-end id), set when the
+    /// session is created and never changed (`specs/Session-Lifecycle.md`
+    /// § Every Session on the Lifecycle Feed, FES-AREQ10). Always serialized;
+    /// a session recorded before the field, and a payload from an older
+    /// server that omits it, read `unknown`.
+    #[serde(rename = "originFrontEnd", default)]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String, example = "cli"))]
+    pub origin_front_end: ah_domain_types::OriginFrontEnd,
     /// The one-line label the operator gave the launch (`--description`,
     /// `specs/CLI/session.md`), shown by `ah session list` and `show`. For a
     /// session another machine registered it is what identifies the session
@@ -3462,6 +3493,15 @@ pub struct SessionActivity {
     // runner's frames"), § Display.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_upgrade_failed: Option<String>,
+    /// The session is `running`, and these servers (catalog names, sorted)
+    /// have not yet accepted its registration from this host's daemon: a
+    /// reference to the session there answers `404` until they do. The
+    /// daemon keeps registering it. Clients show it as
+    /// `unregistered (<servers>)`. Set only by the daemon of the session's
+    /// own host; empty otherwise and from servers that predate it.
+    // specs/Auto-Daemonization.md AD-AREQ2.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unregistered_with: Vec<String>,
 }
 
 /// The state of a session's prompt-cache warmth estimate.
@@ -3798,6 +3838,20 @@ pub struct InboxItem {
     /// the daemon's own items. The pair (`server`, `id`) identifies an item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
+    /// The request the agent parked under, when it named one: the feedback
+    /// request an answer to the item resolves (not an LLM request id). A
+    /// Manager's scheduler on another server reads it, and so this and the
+    /// two fields below (`specs/Inbox-Prioritization.md` § "A fleet's inbox
+    /// through the local daemon").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// The session's `manager` block (`--auto-answer`,
+    /// `--auto-answer-timing`), when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager: Option<ManagerRequest>,
+    /// The `ah.manager.role` label of a Manager's own session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager_role: Option<String>,
 }
 
 /// `GET /api/v1/inbox`: every item waiting for the operator, in order.
@@ -3876,6 +3930,16 @@ pub struct InboxClaim {
     /// When the claim lapses on its own (10 minutes after it was taken or
     /// last renewed).
     pub expires_at: DateTime<Utc>,
+}
+
+/// What `POST /api/v1/inbox/items/{itemId}/claim` answered: the claim taken
+/// or renewed (`200`), or the live claim another Manager holds (`409`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InboxClaimOutcome {
+    /// The caller holds the claim now.
+    Claimed(InboxClaim),
+    /// Another claimant holds the item; the caller holds nothing.
+    Held(InboxClaim),
 }
 
 /// A connected server missing from a merged inbox, and why.
@@ -6902,6 +6966,55 @@ pub struct SessionAntiHaltingResumeConfirmedEvent {
     pub timestamp: u64,
 }
 
+/// **Publication** of the session's prevented-halts count
+/// (`specs/Prevented-Halts-Metric.md` PHM-AREQ1): the number
+/// `ah_analytics::SessionPreventedHalts` has folded out of the session's
+/// qualifying objective events so far, as the daemon (or the process hosting
+/// the session) computed it.
+///
+/// This is **not** a source event and not a counted one. The counted events
+/// are the five objective records of the Counted-Events table
+/// (`ProxyCredentialRotated`, `ProxyRateLimitAbsorbed`, `DispatcherRestarted`,
+/// `AntiHaltingResumeConfirmed`, `SessionResumed{deliverer=Manager}`); this
+/// carries the *derived level* over them, so a display layer can show the
+/// number without owning a second copy of the selection and dedup rule.
+///
+/// It is a `SessionEvent` variant rather than a separate SSE event type (the
+/// [`SessionCacheWarmthEvent`] shape) because it must reach **both** surfaces
+/// live, and the TUI's session channel is typed as this enum
+/// (`ah_core::RestApiClient::stream_session_events`): a separate frame type
+/// would be invisible to it. Like the warmth estimate it is derived server
+/// state: it is published into a session's stream, never appended to the
+/// durable timeline and never recorded, so it carries no SSE id and a reader
+/// that does not know the variant drops it.
+///
+/// Being a level and not an increment, it is idempotent: a stream that
+/// republishes it (a reconnect, a second subscriber) is consistent, and the
+/// display layer simply holds the last one it was given.
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPreventedHaltsEvent {
+    /// Deduplicated prevented-halt episodes attributed to the session so far.
+    pub count: u64,
+    /// Unix timestamp of the event whose fold produced this count.
+    pub timestamp: u64,
+}
+
+/// The SSE event type of the frames that carry a session's timeline events,
+/// including the derived [`SessionPreventedHaltsEvent`] publication.
+pub const SESSION_SSE_EVENT: &str = "session";
+
 /// Session-leadership-migration event: the session's authoritative ("leader")
 /// execution was handed off from one executor to another (typically a different
 /// OS) via `ah agent command switch-os`.
@@ -8127,6 +8240,12 @@ pub enum SessionEvent {
     /// that does not know it drops it and decides the request's merge by the
     /// default branch.
     SessionPullRequestBaseBranch(SessionPullRequestBaseBranchEvent),
+    /// The session host's **publication** of the session's prevented-halts
+    /// count (`specs/Prevented-Halts-Metric.md` PHM-AREQ1): derived state the
+    /// display layers hold and render, never a source event and never stored.
+    /// Appended last so every earlier SSZ union index is unchanged; a reader
+    /// that does not know it drops it and shows no count.
+    PreventedHalts(SessionPreventedHaltsEvent),
 }
 
 /// See [`SessionEvent::LlmUsageTiming`].
@@ -8348,6 +8467,7 @@ impl SessionEvent {
             SessionEvent::SessionGitCommitMessageDigest(event) => event.timestamp,
             SessionEvent::SessionPullRequestMergeObserved(event) => event.timestamp,
             SessionEvent::SessionPullRequestBaseBranch(event) => event.timestamp,
+            SessionEvent::PreventedHalts(event) => event.timestamp,
         }
     }
 
@@ -9152,6 +9272,13 @@ impl SessionEvent {
             cumulative_wait_ms,
             timestamp,
         })
+    }
+
+    /// The publication of a session's prevented-halts count
+    /// ([`SessionPreventedHaltsEvent`]). Built only by the session's host, out
+    /// of `ah_analytics::SessionPreventedHalts`; never by a display layer.
+    pub fn prevented_halts(count: u64, timestamp: u64) -> Self {
+        Self::PreventedHalts(SessionPreventedHaltsEvent { count, timestamp })
     }
 
     /// Create a `DispatcherRestarted` objective event (the loop driver respawned
@@ -10148,6 +10275,12 @@ pub struct FilterQuery {
     /// moved between its requests.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offset: Option<u32>,
+    /// A keyset page: the sessions after the one this cursor names, in
+    /// place of `page` and `offset`. The cursor is opaque; a list's
+    /// `nextPage` carries it. A page costs the same wherever it is in the
+    /// list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
     /// Only the sessions shown with this handle: a full handle
     /// `<qualifier>:<name>` in its scope, or a name (`@<name>` or bare) in
     /// every scope. A child session holds no handle of its own and matches
@@ -11834,6 +11967,17 @@ pub struct CreateSessionRequest {
     /// permission requests mid-session. Omitted, the Manager drafts only.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub manager: Option<ManagerRequest>,
+    /// The front-end that creates the session (`cli`, `webui`, `tui`,
+    /// `manager`, an extension's front-end id), recorded as its origin
+    /// (`specs/Session-Lifecycle.md` FES-AREQ10). Absent: the origin of the
+    /// session `parentSessionId` names, else `unknown`.
+    #[serde(
+        rename = "originFrontEnd",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>, example = "webui"))]
+    pub origin_front_end: Option<ah_domain_types::OriginFrontEnd>,
 }
 
 /// Response body for session creation.

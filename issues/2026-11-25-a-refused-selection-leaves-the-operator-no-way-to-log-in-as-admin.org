@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (needs a spec decision: two sections of one spec contradict each other; approval pending, no approver named)
+  :status: resolved 2026-11-26 (decision G, option 1, approved 2026-11-26 by operator, relayed by fm-mgr: the creator-key step runs whatever the selection did; =ah-hub-creator-key.service=, =ah server bootstrap-from-carrier --creator-key-only=; spec Runtime Selection sections 4 item 3, 6 and 8 amended; refused-selection boot test asserts ssh admin works and the hub stays down)
   :recorded: 2026-11-25
   :observed_in: agent-harbor =cloud-launchers= at =78c14b6e55=, the real packaged x86_64 image booted under QEMU/KVM with a NoCloud seed from the real renderer (M6 note REAL IMAGE BOOT, DECISION A (2026-11-25))
   :area: specs/One-Click-Cloud-Launchers.md (Runtime Selection sections 4 and 6), nix/ah-oss-hub-appliance.nix (=ah-bootstrap-from-carrier=), crates/ah-cli/src/server/bootstrap_from_carrier.rs (=write_authorized_key=)

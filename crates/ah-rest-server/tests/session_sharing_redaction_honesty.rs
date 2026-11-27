@@ -284,12 +284,14 @@ fn create_owned_session_at(
         description: None,
         handle: None,
         withheld: Vec::new(),
+        manager: None,
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{}", session_id),
             events: format!("/api/v1/sessions/{}/events", session_id),
             logs: format!("/api/v1/sessions/{}/logs", session_id),
         },
         priority: Default::default(),
+        origin_front_end: Default::default(),
         allowed_tools: None,
     };
 

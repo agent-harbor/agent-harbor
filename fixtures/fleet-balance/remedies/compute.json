@@ -1,0 +1,14 @@
+{
+  "items": [
+    {
+      "id": "rem_01JD0000000000000000000004",
+      "kind": "compute",
+      "action": "compute.rent_managed",
+      "pool": "any",
+      "status": "offered",
+      "summary": "Rent 2 managed executors for 10 sessions",
+      "runs_inline": false,
+      "href": "/fleet/remedies/rem_01JD0000000000000000000004"
+    }
+  ]
+}

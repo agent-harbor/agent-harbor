@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: VAM-M0 completed 2026-11-26: the spec (landed on agents 2026-11-24 via c16923cb2d) was approved 2026-11-26 by operator, relayed by fm-mgr, every recommendation of Q1 to Q12 accepted. Next VAM-M1 (counting engine, deduplication reuse, file types, ah vcs-activity) once RSF-M1 completes, then VAM-M2 (OTLP export and Grafana recipes), VAM-M3 (author registry from local features), VAM-M4 (forge import), VAM-M5 (Prometheus scrape, after FOBS-M8).
-  :last_updated: 2026-11-26
-  :current_milestone: VAM-M1
-  :executive_summary: Approved 2026-11-26, not started. The daemon counts, from the repository state fetcher's mirrors, every author's commits and lines added, removed and edited per file type per repository, over 7d/30d/90d windows of authored dates, deduplicated across branches, rebases and forks with the badges' patch-id and message-digest rules. The counts are gauges built for one max and one sum in Grafana, exported over the daemon's OTLP exporter (and later the FOBS-M8 Prometheus surface), off by default, never public.
+  :next_steps: VAM-M3 completed 2026-11-27 (author registry from local features: configuration, self and CLI sources, signatures parsed not verified, conflicts counted; spec amendments pending operator review). VAM-M2 completed 2026-11-27 (OTLP export, series bound, author label keys, Grafana dashboard and recording rules; spec amendments pending operator review). VAM-M1 completed 2026-11-26 (local counting, ah vcs-activity; spec amendments pending operator review). VAM-M0 completed 2026-11-26: the spec (landed on agents 2026-11-24 via c16923cb2d) was approved 2026-11-26 by operator, relayed by fm-mgr, every recommendation of Q1 to Q12 accepted. Next VAM-M4 (forge import), VAM-M5 (Prometheus scrape, after FOBS-M8).
+  :last_updated: 2026-11-27
+  :current_milestone: VAM-M4
+  :executive_summary: Approved 2026-11-26; VAM-M1 (local counting), VAM-M2 (OTLP export, Grafana recipes) and VAM-M3 (author registry from local features) completed. The daemon counts, from the repository state fetcher's mirrors, every author's commits and lines added, removed and edited per file type per repository, over 7d/30d/90d windows of authored dates, deduplicated across branches, rebases and forks with the badges' patch-id and message-digest rules. The counts are gauges built for one max and one sum in Grafana, exported over the daemon's OTLP exporter (and later the FOBS-M8 Prometheus surface), off by default, never public.
   :END:
 
 * Introduction
@@ -108,110 +108,228 @@
 
 ** VAM-M1: Counting engine, deduplication and file types, local only
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: VAM-M0
    :external_prereqs: RSF-M1
    :complexity: large
    :END:
 
+   Completed 2026-11-26 under the operator's A4 rule (targeted runs, revert
+   probes and clippy on the touched crates; the full suite runs at the
+   =agents= to =dev= promotion). Every run was a memory-capped
+   =systemd-run --user= unit under =env -u LD_PRELOAD=, =CARGO_BUILD_JOBS=8=,
+   =CARGO_INCREMENTAL=0=, =NEXTEST_TEST_THREADS=8=. Counting and export stay
+   off by default (Q10); nothing is exported (VAM-M2).
+
 *** Deliverables
-    - [ ] Crate =crates/ah-vcs-activity=: the walk over the counted remotes' branch tips (=rev-list --since=, author-date filter), families by shared root commits, changes and representatives, the zero-context hunk parser, the file-type map (version 1) with the vendored, generated and lockfile classes (=check-attr --source=), =.mailmap= from the default-branch tip, windows via =BadgeWindow=.
-    - [ ] =fold_message_duplicates= generalized over a trait in =ah-domain-types=; the badge rollup unchanged and its tests unchanged.
-    - [ ] =MirrorReader= lists =check-attr= as a read-only command.
-    - [ ] Commit cache tables in =ah-local-db= (SQLite and PostgreSQL migrations, hosted posture like the fetcher's tables).
-    - [ ] The consumer in =ah-rest-server=, started beside the badge detector on a single-tenant daemon or server; refused on a multi-tenant server.
-    - [ ] =[vcs-activity-metrics]= keys in =ah-config-types= and Configuration.md (=enabled=, include/exclude globs, =max-commits-per-pass=, =min-pass-interval=), read from host files only.
-    - [ ] =ah vcs-activity show [--window] [--by] [--format text|json|prometheus]= and =ah vcs-activity status= (backlog, skips, blob disk per mirror).
+    - [X] Crate =crates/ah-vcs-activity=: the walk over the counted remotes' branch tips (=rev-list --max-age=, author-date filter), families by shared root commits, changes and representatives, the zero-context hunk parser, the file-type map (version 1) with the vendored, generated and lockfile classes (=check-attr --source=), =.mailmap= from the default-branch tip, windows via =BadgeWindow=. The engine (=Engine::pass=) caches each commit once and stores the pass's report.
+    - [X] =fold_message_duplicates= generalized over a trait in =ah-domain-types= (=MessageFoldRow=, =message_duplicate_groups=); the badge rollup unchanged and its tests unchanged (=ah-analytics= =user_badge_rollup=, =ah-local-db= =telemetry_badges=, both passing). The patch-id =git log= options are one shared list (=ah_badge_attribution::MIRROR_PATCH_LOG_OPTIONS=) used by the periodic merge detector and this consumer.
+    - [X] =MirrorReader= lists =check-attr= as a read-only command; it also gains =MirrorReader::diff= (the bounded diff read =patch_ids= uses) and =GitFailureKind::OutputTooLarge=.
+    - [X] Commit cache tables in =ah-local-db= (=vcs_activity_commits=, =vcs_activity_reports=; migration =20261126001300_vcs_activity_metrics=, SQLite and PostgreSQL, checksums pinned; =VcsActivityStore=). Hosted posture: the unserved class (=UNSERVED_TENANT_TABLES= in =ah-migrate=, =REAL_HOSTED_UNSERVED_TENANT_TABLES= in the boot check, registry rows in Hosted-Tenant-Isolation.md), not the fetcher tables' background-login class, since no hosted path runs the consumer (spec amendment below).
+    - [X] The consumer in =ah-rest-server= (=vcs_activity_consumer=), started beside the badge detector on a single-tenant daemon or server when counting is on; refused on a multi-tenant server (its TOML file and the boot check).
+    - [X] =[vcs-activity-metrics]= keys in =ah-config-types= and Configuration.md (=enabled=, =include-repos=, =exclude-repos=, =max-commits-per-pass=, =min-pass-interval=), read from host files only (=host_section=; =TrustedScopesOnly= in the policy floor; schema and =config.schema.expected.json=; configuration-keys-inventory.md §6i); the daemon reads them in =ah-cli= =vcs_activity_config=.
+    - [X] =ah vcs-activity show [--window] [--by] [--format text|json|prometheus]= and =ah vcs-activity status= (backlog, skips, mirror object-store size per daemon-owned mirror), reading the daemon's database read-only.
 
 *** Verification
     - test_name: vam_counts_commits_and_lines_per_author_repo_and_file_type
       file: crates/ah-vcs-activity/tests/counting.rs
       description: Two authors, two local bare remotes, Rust, Markdown and binary files; values equal the fixture's git diff -U0; binary, rename and submodule rules.
-      status: pending
+      status: passing 2026-11-26 (d7255ce733; =just test-rust-package-focused ah-vcs-activity=)
     - test_name: vam_edited_lines_follow_zero_context_hunks
       file: crates/ah-vcs-activity/tests/counting.rs
       description: A 3-for-5 replacement is 3 edited and 2 added; added + edited equals --numstat.
-      status: pending
+      status: passing 2026-11-26 (d7255ce733; =just test-rust-package-focused ah-vcs-activity=)
     - test_name: vam_rebased_and_cherry_picked_changes_count_once
       file: crates/ah-vcs-activity/tests/dedup.rs
       description: Rebase, cherry-pick and fork copies count once, under the upstream; an empty commit re-created within 14 days counts once.
-      status: pending
+      status: passing 2026-11-26 (d7255ce733; =just test-rust-package-focused ah-vcs-activity=)
     - test_name: vam_amended_predecessor_is_not_counted
       file: crates/ah-vcs-activity/tests/dedup.rs
       description: After a force-push of an amended commit only the new commit counts.
-      status: pending
+      status: passing 2026-11-26 (d7255ce733; =just test-rust-package-focused ah-vcs-activity=)
     - test_name: vam_windows_slide_with_the_clock
       file: crates/ah-vcs-activity/tests/windows.rs
       description: The test clock moves a commit out of 7d and keeps it in 30d; a future author date is skipped and reported.
-      status: pending
+      status: passing 2026-11-26 (d7255ce733; =just test-rust-package-focused ah-vcs-activity=)
     - test_name: vam_generated_vendored_and_lock_files_are_classified
       file: crates/ah-vcs-activity/tests/file_types.rs
       description: linguist-generated read at the commit, vendor/ paths and Cargo.lock take their classes.
-      status: pending
+      status: passing 2026-11-26 (d7255ce733; =just test-rust-package-focused ah-vcs-activity=)
     - test_name: vam_runs_no_git_network_command_of_its_own
       file: crates/ah-rest-server/tests/vcs_activity_consumer.rs
       description: A Git wrapper recording argv shows every network command is the fetcher's or a MirrorReader lazy blob read.
-      status: pending
+      status: passing 2026-11-26 (d7255ce733; =just test-rust-package-focused ah-rest-server --test vcs_activity_consumer=)
     - test_name: vam_reads_a_blobless_mirror_and_a_reprobuild_pool_without_writing_it
       file: crates/ah-rest-server/tests/vcs_activity_consumer.rs
       description: Correct counts from a blob-less daemon mirror and a fixture pool; the pool's configuration and refs byte-identical after the pass.
-      status: pending
+      status: passing 2026-11-26 (d7255ce733; =just test-rust-package-focused ah-rest-server --test vcs_activity_consumer=)
+    - test_name: vam_multi_tenant_server_refuses_counting
+      file: crates/ah-rest-server/tests/vcs_activity_consumer.rs
+      description: Added in VAM-M1. A multi-tenant server refuses enabled = true at the deployment check and in its TOML file; off, or on a single-tenant server, it loads.
+      status: passing 2026-11-26 (d7255ce733; =just test-rust-package-focused ah-rest-server --test vcs_activity_consumer=)
+    - test_name: vam_config_is_read_from_host_files_only
+      file: crates/ah-config-types/tests/vcs_activity_metrics.rs
+      description: Added in VAM-M1. The keys are TrustedScopesOnly; a repository, workspace file, database layer, environment or command line can neither turn counting on nor empty the user's exclusions.
+      status: passing 2026-11-26 (d7255ce733; =just test-rust-package-focused ah-config-types --test vcs_activity_metrics=)
+    - test_name: vam_commit_cache_and_report_on_both_backends
+      file: crates/ah-local-db/tests/vcs_activity.rs
+      description: Added in VAM-M1. The cache's upsert, reach marks, pruning and the report on SQLite and PostgreSQL.
+      status: passing 2026-11-26 (d7255ce733; =just test-rust-package-focused ah-local-db --test vcs_activity=)
+    - test_name: revert probes and lint
+      description: Each guard broken, a test seen red, restored exactly (git diff hash and file hash equal before and after). Patch-id merge (key the groups by commit id) -> vam_rebased_and_cherry_picked_changes_count_once; message-digest fold (no absorption) -> vam_rebased_and_cherry_picked_changes_count_once; edited = min per hunk (edited 0) -> vam_edited_lines_follow_zero_context_hunks, vam_counts_commits_and_lines_per_author_repo_and_file_type and two hunk unit tests; window boundary (exclusive lower end) -> vam_windows_slide_with_the_clock; file-type classes (no vendored components) -> vam_generated_vendored_and_lock_files_are_classified; no network (fetch admitted to the reader and run by the walk) -> vam_runs_no_git_network_command_of_its_own (and the pool test, whose refs the fetch wrote); pool not written (no filter declared on the pool's lazy fetch) -> vam_reads_a_blobless_mirror_and_a_reprobuild_pool_without_writing_it (Git recorded remote.origin.partialclonefilter in the pool); host-only scope (repo added to DAEMON_SCOPE_TAGS) -> vam_config_is_read_from_host_files_only; multi-tenant refusal (check disabled) -> vam_multi_tenant_server_refuses_counting. Lint: =cargo fmt --check= and =cargo clippy --all-targets -- -D warnings= on ah-vcs-activity, ah-config-types, ah-domain-types, ah-badge-attribution, ah-repository-fetcher, ah-local-db, ah-migrate, ah-rest-server, ah-cli and config-core clean. Also passing: the touched crates' existing tests that guard the refactors (=ah-config-types= policy floor and =[badges]= tests, =ah-domain-types= telemetry badge tests, =ah-repository-fetcher= unit tests, =ah-rest-server= =badge_periodic_merge_detection=, =repository_fetcher_config= and =badges_server_config=, =ah-local-db= =migration_policy=, =telemetry_badges= and =repository_fetcher=, =ah-analytics= =user_badge_rollup=, =ah-migrate=). The tests were written with the code in one pass, so each was seen red by its revert probe rather than before the implementation existed.
+      status: passing 2026-11-26 (d7255ce733; =see description=)
 
 *** Spec Changes
-    - spec: specs/Configuration.md
-      sections: new "[vcs-activity-metrics] Section"
-      summary: The section's keys, as the spec's § Configuration lists them, host scope.
-      commits: none yet
-      approval: pending
+    - spec: specs/Configuration.md, specs/configuration-keys-inventory.md
+      sections: new "[vcs-activity-metrics] Section"; §6i
+      summary: The section's VAM-M1 keys (enabled, include-repos, exclude-repos, max-commits-per-pass, min-pass-interval), host scope read as [repository-fetcher] and [badges] are, TrustedScopesOnly, the readers and the refusal rules; a multi-tenant server refuses enabled = true.
+      commits: d7255ce733 (feat(vcs-activity): count per-author commits and lines locally (VAM-M1))
+      approval: pending; awaits the operator's review
+    - spec: specs/VCS-Activity-Metrics.md
+      sections: Status; Implementation Status; Which commits items 1 and 7; Deduplication (the representative); Lines (the read's options, diff_too_large); Generated, vendored and lock files (check-attr); File types; Computation and cost (Incremental, Blobs); Configuration; Implementation
+      summary: As implemented in VAM-M1. (1) A remote counts when a checkout maps to it or no live consumer interest names it, since the model does not record which source brought a remote in. (2) An author date at most a day after now counts as now. (3) "Reach it" is "reach any commit of the change"; a merge's remote takes the same rule alone; the patch-id merge runs before the message fold, which takes each patch-id group as one row. (4) The line read adds --no-show-signature; the patch-id options are one shared list (MIRROR_PATCH_LOG_OPTIONS). (5) diff_too_large is told by GitFailureKind::OutputTooLarge from MirrorReader::diff; a failing batch is halved. (6) check-attr also reads the user's global core.attributesFile (Git's behaviour, not pinnable through the reader); set or true counts as set. (7) Exact file names match without regard to ASCII case (Justfile); vendored components are directory components. (8) The cache keeps the author name (for name-qualified .mailmap entries, never exported); a vcs_activity_reports table keeps the last report, which ah vcs-activity reads read-only; both tables take the unserved hosted posture, not the fetcher tables'. (9) status reports a daemon-owned mirror's object-store size as the blob cost, none for a pool. (10) VAM-M1 reads only its five keys; later keys are refused as unknown until their milestones; a malformed glob is refused.
+      commits: d7255ce733 (feat(vcs-activity): count per-author commits and lines locally (VAM-M1))
+      approval: pending; awaits the operator's review
+    - spec: specs/Repository-State-Fetcher.md
+      sections: Reading and subscribing; Consumers "Later consumers"
+      summary: check-attr joins MirrorReader's reading commands; MirrorReader::diff exposes the bounded diff read; a read ended at the bound fails with GitFailureKind::OutputTooLarge. The VCS activity metrics line now says the consumer is implemented (local only).
+      commits: d7255ce733 (feat(vcs-activity): count per-author commits and lines locally (VAM-M1))
+      approval: pending; awaits the operator's review
+    - spec: specs/Hosted-Tenant-Isolation.md
+      sections: the table registry
+      summary: Rows for vcs_activity_commits and vcs_activity_reports, class U (unserved).
+      commits: d7255ce733 (feat(vcs-activity): count per-author commits and lines locally (VAM-M1))
+      approval: pending; awaits the operator's review
 
 ** VAM-M2: OTLP export and Grafana recipes
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: VAM-M1
    :complexity: medium
    :END:
 
+   Completed 2026-11-27 under the operator's A4 rule (targeted runs, revert
+   probes and clippy on the touched crates; the full suite runs at the
+   =agents= to =dev= promotion). Every run was a memory-capped
+   =systemd-run --user= unit under =env -u LD_PRELOAD=, =CARGO_BUILD_JOBS=8=,
+   =CARGO_INCREMENTAL=0=, =NEXTEST_TEST_THREADS=8=. Counting and export stay
+   off by default (Q10). =promtool= is the dev shell's (=prometheus.cli=,
+   already in =metricsValidators=); no dev-shell change was needed.
+
 *** Deliverables
-    - [ ] The instruments of the spec's § Series recorded through the daemon's =DaemonTelemetry= emitter (never a session's table), re-recorded every =refresh-interval=; zeros and retirement as specified.
-    - [ ] =ah-otel=: =service.instance.id= on the resource (a stable per-daemon id), and a per-producer series budget so =max-series= does not share =max_queue_size=.
-    - [ ] =max-series= with deterministic whole-pair drops and =ah_vcs_activity_series_dropped=; =unresolved-authors=, =include-authors= and =exclude-authors=; =export = ["otlp"]=.
-    - [ ] A Grafana dashboard JSON and the recording rules of the spec's § Grafana recipes, in =docs/= (public documentation, no private spec link).
+    - [X] The instruments of the spec's § Series recorded through the daemon's =DaemonTelemetry= emitter (never a session's table), re-recorded every =refresh-interval=; zeros and retirement as specified. Done: =ah_vcs_activity::export= (=OtlpRecorder=, the nine =const= instruments), driven by =ah-rest-server= =vcs_activity_consumer= (each pass, then a =refresh-interval= timer); the daemon hands its host emitter (=DaemonTelemetry::emitter=) through =ServerConfig::vcs_activity_telemetry=.
+    - [X] =ah-otel=: =service.instance.id= on the resource (a stable per-daemon id), and a per-producer series budget so =max-series= does not share =max_queue_size=. Done: =ExportPipeline::start_with_instance_id= (the daemon passes the host's device id), =TelemetryEmitter::with_series_budget= over =MetricStore::set_budget=, and series retirement (=TelemetryEmitter::retire_metric=).
+    - [X] =max-series= with deterministic whole-pair drops and =ah_vcs_activity_series_dropped=; =unresolved-authors=, =include-authors= and =exclude-authors=; =export = ["otlp"]=. Done: =Report::apply_series_bound=, =count::AuthorPolicy=, the six keys in =ah-config-types= (host scope, =TrustedScopesOnly=, schema regenerated), =ah vcs-activity status= naming the dropped pairs.
+    - [X] A Grafana dashboard JSON and the recording rules of the spec's § Grafana recipes, in =docs/= (public documentation, no private spec link). Done: =docs/guides/vcs-activity-metrics.md=, =docs/guides/vcs-activity/recording-rules.yaml=, =docs/guides/vcs-activity/grafana-dashboard.json=.
 
 *** Verification
     - test_name: vam_exports_nothing_by_default_and_never_feeds_the_badge_ledger
       file: crates/ah-rest-server/tests/vcs_activity_export.rs
       description: Default configuration records no instrument; with export on the badge tables are unchanged.
-      status: pending
+      status: passing 2026-11-27 (ca3d956d12; =just test-rust-package-focused ah-rest-server -E 'binary(vcs_activity_export)'=)
     - test_name: vam_otlp_series_match_the_local_report
       file: crates/ah-rest-server/tests/vcs_activity_export.rs
       description: The in-process OTLP collector receives the series of ah vcs-activity show --format json, re-sent every refresh-interval, with service.instance.id set.
-      status: pending
+      status: passing 2026-11-27 (ca3d956d12; =just test-rust-package-focused ah-rest-server -E 'binary(vcs_activity_export)'=)
     - test_name: vam_series_bound_drops_the_least_active_pairs_and_counts_them
       file: crates/ah-vcs-activity/tests/bound.rs
       description: With a small max-series, whole pairs are dropped in rank order and series_dropped equals the missing series.
-      status: pending
+      status: passing 2026-11-27 (ca3d956d12; =just test-rust-package-focused ah-vcs-activity=)
     - test_name: vam_recording_rules_dedupe_two_machines
       file: tests/vcs-activity/recording_rules_test.yaml
       description: promtool test rules over two instances' expositions of one repository.
-      status: pending
+      status: passing 2026-11-27 (ca3d956d12; =just test-rust-package-focused ah-vcs-activity (crates/ah-vcs-activity/tests/recording_rules.rs runs promtool check rules and promtool test rules)=)
+    - test_name: vam_a_label_the_scrubber_would_change_drops_its_pair
+      file: crates/ah-rest-server/tests/vcs_activity_export.rs
+      description: Added in VAM-M2. A pair whose author label the daemon emitter's shield would redact is not exported (no secret and no placeholder in any request) and its series are counted in ah.vcs.activity.series_dropped.
+      status: passing 2026-11-27 (ca3d956d12; =just test-rust-package-focused ah-rest-server -E 'binary(vcs_activity_export)'=)
+    - test_name: VAM-M2 revert probes and lint
+      description: Each guard broken, a test seen red, restored exactly (git diff hash and file hashes equal before and after; restored files given a fresh mtime so cargo rebuilt them). Export off by default (the recorder built whatever export says) -> vam_exports_nothing_by_default_and_never_feeds_the_badge_ledger; refresh (the timer records nothing) -> vam_otlp_series_match_the_local_report ("the series were not re-sent"); scrubber drop (the check never drops) -> vam_a_label_the_scrubber_would_change_drops_its_pair (the redacted label was exported); series bound (a no-op) -> vam_series_bound_drops_the_least_active_pairs_and_counts_them; first non-fitting pair stops the bound (keep packing) -> the same test (the seed pair kept); exclude-authors ignored -> count::tests::the_author_policy_labels_drops_and_filters; series budget ignored -> ah-otel a_budget_holds_its_own_series_apart_from_the_shared_limit and otlp_instance_id_series_budgets_and_retirement; retired series never removed -> ah-otel a_retired_series_is_exported_once_more_then_removed; no service.instance.id on the resource -> otlp_instance_id_series_budgets_and_retirement; export = ["prometheus"] accepted -> the_vam_m2_keys_parse_and_are_checked and vam_values_are_checked_where_the_user_writes_them; export key not TrustedScopesOnly -> vam_keys_are_trusted_scopes_only_and_the_section_declares_exactly_them; recording rules (sum instead of max across instances) -> promtool test rules FAILED. Lint: =cargo fmt --check= and =cargo clippy --all-targets -- -D warnings= on ah-otel, ah-vcs-activity, ah-config-types, config-core, ah-rest-server and ah-cli clean; the pre-commit hooks of the commit passed. Also passing: ah-otel (38), ah-config-types policy floor and =[vcs-activity-metrics]= tests (40), ah-vcs-activity (23, every VAM-M1 test), ah-rest-server =vcs_activity_consumer=, =repository_fetcher_config= and =badges_server_config= (15 with the export tests), ah-local-db =vcs_activity=. In the VAM-M2 worktree, ah-local-db =migration_policy= =new_migrations_are_not_back_dated_against_the_agents_history= failed because =origin/agents= held =20261126001200_history_index_recency= under the VAM-M1 migration's id. On badges-launchers, where VAM-M1's migration is =20261126001300=, it passes. The tests were written with the code in one pass, so each was seen red by its revert probe rather than before the implementation existed.
+      status: passing 2026-11-27 (ca3d956d12; =see description=)
+
+*** Spec Changes
+    - spec: specs/VCS-Activity-Metrics.md
+      sections: Status; Implementation Status; Series (the info gauge's unit; Zeros; Freshness); Cardinality; Grafana recipes; Where the series are exported item 1; Configuration; Implementation; Key Integration Tests
+      summary: As implemented in VAM-M2. (1) ah.vcs.activity.info has the unit {info}, not 1, since a Prometheus backend receiving OTLP appends _ratio to a unit-1 gauge. (2) Every per-author series the export recorded before and the report no longer holds is retired (0 once, then forgotten), whatever the reason. (3) The consumer records each pass's report at once and again on a refresh-interval timer, only while it exports. (4) "While their series fit" stops at the first pair that does not fit; the ranking uses the window="90d" lines and commits; max-series counts the per-author series, not the 8 fixed ones; the bound and the author keys apply in the pass, so the local report holds exactly the exported series. (5) The pipeline budget is max-series plus the 8 fixed series; a retiring series counts against no limit. (6) service.instance.id is the host's device id (ah_device_id); without one the daemon exports with none. (7) The rules, dashboard and guide live in docs/guides/vcs-activity/ and docs/guides/vcs-activity-metrics.md; the rules test in tests/vcs-activity/. (8) The instruments are in ah-vcs-activity (export); the scrubber check runs on the bounded report and its drops are added to the exported series_dropped only; the daemon hands its host emitter through the server configuration; export without a [telemetry.otel] exporter exports nothing. (9) The VAM-M2 keys and their bounds: refresh-interval at least 5s and below 5m, max-series at least 1, export = ["prometheus"] refused until VAM-M5, a repeated surface counted once, author globs matching any character over the label after unresolved-authors; forge-import and the authors tables still refused.
+      commits: ca3d956d12 (feat(vcs-activity): export per-author series over OTLP (VAM-M2))
+      approval: pending; awaits the operator's review
+    - spec: specs/Configuration.md, specs/configuration-keys-inventory.md
+      sections: "[vcs-activity-metrics] Section"; §6i
+      summary: The VAM-M2 keys (export, refresh-interval, max-series, unresolved-authors, include-authors, exclude-authors), TrustedScopesOnly and host scope like the VAM-M1 keys, their bounds, the author glob syntax and the export rule (the daemon's [telemetry.otel] exporter, nothing without one).
+      commits: ca3d956d12 (feat(vcs-activity): export per-author series over OTLP (VAM-M2))
+      approval: pending; awaits the operator's review
+    - spec: specs/OpenTelemetry-Observability-Export.md
+      sections: Exporter Lifecycle (Daemon); Exporter Pipeline
+      summary: The daemon's resource carries service.instance.id (the host's device id) and its producers record through DaemonTelemetry::emitter; named series budgets apart from max_queue_size; retired gauge series exported once more and then removed.
+      commits: ca3d956d12 (feat(vcs-activity): export per-author series over OTLP (VAM-M2))
+      approval: pending; awaits the operator's review
 
 ** VAM-M3: Author registry from local features
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: VAM-M1
    :complexity: medium
    :END:
 
+   Completed 2026-11-27 under the operator's A4 rule (targeted runs, revert
+   probes and clippy on the touched crates; the full suite runs at the
+   =agents= to =dev= promotion). Every run was a memory-capped
+   =systemd-run --user= unit under =env -u LD_PRELOAD=, =CARGO_BUILD_JOBS=8=,
+   =CARGO_INCREMENTAL=0=, =NEXTEST_TEST_THREADS=8=. Nothing runs =gpg= or
+   =ssh-keygen= and nothing calls a forge (VAM-M4); every test's Git reads an
+   isolated home and global configuration.
+
 *** Deliverables
-    - [ ] Registry tables (=vcs_authors=, =vcs_author_features=) and resolution in the spec's order (SSH key, OpenPGP key, forge account, email), conflicts counted and listed.
-    - [ ] Features: email after =.mailmap=, GitHub and GitLab no-reply addresses, OpenPGP issuer fingerprint or key id and SSH signing-key fingerprint parsed from the commit (no gpg or ssh-keygen run).
-    - [ ] Sources: =[vcs-activity-metrics.authors.<key>]= in host files, the user's own global =user.email= and =user.signingkey=, =ah vcs-activity authors add|link|unlink|list|conflicts=.
+    - [X] Registry tables (=vcs_authors=, =vcs_author_features=) and resolution in the spec's order (SSH key, OpenPGP key, forge account, email), conflicts counted and listed. Done: migration =20261127000100_vcs_activity_authors= (SQLite and PostgreSQL, checksums pinned; the cache gains =signing_key_kind= and =signing_key=; unserved hosted posture in =ah-migrate=, the boot check and Hosted-Tenant-Isolation.md), =ah_local_db::VcsAuthorStore=, =ah_vcs_activity::registry= (=Registry::build=, =Registry::resolve=; OpenPGP keys matched by key id), =ah_vcs_activity_identity_conflicts= recorded and the conflicting commits listed in the local report (at most 1,000).
+    - [X] Features: email after =.mailmap=, GitHub and GitLab no-reply addresses, OpenPGP issuer fingerprint or key id and SSH signing-key fingerprint parsed from the commit (no gpg or ssh-keygen run). Done: =ah_vcs_activity::identity= over each commit's =gpgsig= header (=git log --pretty=raw --no-show-signature= through =MirrorReader=); the shared patch-id options (=MIRROR_PATCH_LOG_OPTIONS=) gain =--no-show-signature=, since a user's =log.showSignature= made that read run =gpg=; counting rules version 2.
+    - [X] Sources: =[vcs-activity-metrics.authors.<key>]= in host files, the user's own global =user.email= and =user.signingkey=, =ah vcs-activity authors add|link|unlink|list|conflicts=. Done: =VcsActivityAuthorConfig= and =ConfiguredAuthor= in =ah-config-types= (one templated =TrustedScopesOnly= key =vcs-activity-metrics.authors.*=, layers merged author by author, schema regenerated), =registry::read_self_identity= (=git config --global --includes --get= of the two keys only, with the fetcher's Git and environment), =ah_vcs_activity::authors= and the =ah-cli= subcommands.
 
 *** Verification
     - test_name: vam_registry_merges_an_authors_features
       file: crates/ah-vcs-activity/tests/registry.rs
-      description: Three emails, SSH- and OpenPGP-signed commits and a no-reply address resolve to one configured author; a conflicting feature is counted; .mailmap applies.
-      status: pending
+      description: Three emails, SSH- and OpenPGP-signed commits and a no-reply address resolve to one configured author; a conflicting feature is counted; .mailmap applies. Also the self source (the user's global user.email as self, their key left to the configured author), a CLI-stored author, a CLI link the configuration shadows, the signing keys in the cache, and no signature program run with log.showSignature = true.
+      status: passing 2026-11-27 (121ffbb136; =just test-rust-package-focused ah-vcs-activity=)
+    - test_name: vam_cli_source_adds_links_and_unlinks_below_the_higher_sources
+      file: crates/ah-vcs-activity/tests/authors.rs
+      description: Added in VAM-M3. The CLI source's add (a derived key), link, move and unlink on a real SQLite database, and every request the configuration or the self source would override refused.
+      status: passing 2026-11-27 (121ffbb136; =just test-rust-package-focused ah-vcs-activity=)
+    - test_name: vam_authors_cli_manages_the_registry_below_the_host_configuration
+      file: crates/ah-cli/tests/vcs_activity_authors.rs
+      description: Added in VAM-M3. The ah binary over a private Agent Harbor home and global Git configuration runs authors list, add, link, unlink and conflicts, and refuses changes to the higher sources.
+      status: passing 2026-11-27 (121ffbb136; =just test-rust-package-focused ah-cli -E 'binary(vcs_activity_authors)'=)
+    - test_name: vam_authors_are_read_from_host_files_only
+      file: crates/ah-config-types/tests/vcs_activity_metrics.rs
+      description: Added in VAM-M3. No repository, workspace, database, environment or command-line layer adds an author or claims a feature; the user's tables replace the system file's author by author; the templated key classifies every path under the table as TrustedScopesOnly.
+      status: passing 2026-11-27 (121ffbb136; =just test-rust-package-focused ah-config-types -E 'binary(vcs_activity_metrics) | binary(ah_config_types)'=)
+    - test_name: vam_author_registry_on_both_backends
+      file: crates/ah-local-db/tests/vcs_activity.rs
+      description: Added in VAM-M3. The registry store's upsert, link, move and unlink on SQLite and PostgreSQL; a kind or source outside the spec's refused by the schema; the cache's signing-key columns round-trip.
+      status: passing 2026-11-27 (121ffbb136; =just test-rust-package-focused ah-local-db -E 'binary(vcs_activity) | binary(migration_policy)'=)
+    - test_name: VAM-M3 revert probes and lint
+      description: Each guard broken, a test seen red, restored exactly (git diff hash equal before and after, each file's hash checked, restored files given a fresh mtime so cargo rebuilt them). Resolution order (email before keys) -> vam_registry_merges_an_authors_features and a_key_decides_before_an_email_and_a_disagreement_is_a_conflict; signature not read -> vam_registry_merges_an_authors_features; the signature read without --no-show-signature -> the same test ("a signature program ran"); the patch-id options without --no-show-signature -> the same test ("a signature program ran", the defect the change fixes); .mailmap ignored for features -> the same test; no-reply accounts ignored -> the same test; conflicts not counted -> the same test; self source not read -> the same test; a lower source's assignment not shadowed -> the same test and sources_rank_config_self_cli_and_the_lower_is_shadowed; OpenPGP keys matched by full value, not key id -> vam_registry_merges_an_authors_features; the CLI overriding a higher source -> vam_cli_source_adds_links_and_unlinks_below_the_higher_sources; the templated key not classified -> vam_keys_are_trusted_scopes_only_and_the_section_declares_exactly_them; repository files read for the section -> vam_authors_are_read_from_host_files_only; a feature two configured authors name accepted -> the_authors_tables_are_validated_and_normalized; a higher layer replacing every author -> a_higher_layer_replaces_an_author_whole_and_keeps_the_others and vam_authors_are_read_from_host_files_only. Lint: =cargo fmt= and =cargo clippy --all-targets -- -D warnings= on ah-vcs-activity, ah-config-types, config-core, ah-local-db, ah-migrate, ah-badge-attribution, ah-rest-server and ah-cli clean. Also passing: ah-vcs-activity (34, every VAM-M1 and VAM-M2 test), ah-config-types policy floor and =[vcs-activity-metrics]= tests, ah-local-db =vcs_activity= and =migration_policy= (8), ah-migrate (7), ah-rest-server =vcs_activity_consumer=, =vcs_activity_export= and =badge_periodic_merge_detection= (15; the consumer's Git-command allowlist now admits the self source's two global reads and nothing else of the user's configuration). The tests were written with the code in one pass, so each was seen red by its revert probe rather than before the implementation existed.
+      status: passing 2026-11-27 (121ffbb136; =see description=)
+
+*** Spec Changes
+    - spec: specs/VCS-Activity-Metrics.md
+      sections: Status; Implementation Status; Features; The registry (tables, sources, resolution, label value); Computation and cost (Incremental); Configuration; Implementation; Key Integration Tests
+      summary: As implemented in VAM-M3. (1) The signature is the gpgsig (or gpgsig-sha256) header, read in batches with git log --pretty=raw --no-show-signature through MirrorReader, not cat-file per commit; a mergetag's signature is not read; X.509 yields nothing; the shared patch-id options gain --no-show-signature. (2) OpenPGP values are uppercase hex; v6 fingerprints (64 hex) and v3 key ids are read; keys match by key id (last 16 of v4, first 16 of v6); an 8-hex short id is not a feature. (3) GitLab no-reply accounts are gitlab:<id> on gitlab.com and gitlab:<host>:<id> elsewhere; GitHub's id-less no-reply form names no account; accounts are read from the email before and after .mailmap; the login is not kept (the display column is for VAM-M4). (4) The tables lead with org_id (the default tenant), take the unserved hosted posture, add a display column, have no foreign key, and hold only the stored sources (CLI, later forge); configuration and self are read where they live at every pass and every authors command. (5) Configuration layers merge author by author; a feature two configured authors name is refused. (6) Self reads git config --global --includes --get with the fetcher's Git and environment; a self feature a configured author names stays that author's; user.signingkey forms accepted (key:: literal, public key line, absolute public key path, private key path with .pub beside it, OpenPGP hex) and not (a user id, a relative path). (7) CLI: add derives a key from the first --email when none is given and refuses a configured key; link refuses a feature a higher source assigns and moves a CLI feature between authors; unlink refuses a higher source's feature; writes open the daemon database directly, the daemon reads them next pass; list and conflicts are read-only. (8) Conflicts cover every counted commit whatever its export; the local report lists at most 1,000; authors conflicts also lists shadowed features. (9) A derived key replaces characters outside the set with -, is cut to 64, takes -2, -3 suffixes; include-authors and exclude-authors match author keys like any label. (10) The cache's signing_key_kind and signing_key (migration 20261127000100) and counting rules version 2, so rows of version 1 are read again. (11) The configuration table's authors row, misplaced below a paragraph, is restored as a table.
+      commits: 121ffbb136 (feat(vcs-activity): resolve authors through a registry (VAM-M3))
+      approval: pending; awaits the operator's review
+    - spec: specs/Configuration.md, specs/configuration-keys-inventory.md
+      sections: "[vcs-activity-metrics] Section"; §6i
+      summary: The authors tables: the fields, their accepted forms and normalization, the refusals (malformed value, unknown field, invalid key, a feature two authors name), one templated TrustedScopesOnly key vcs-activity-metrics.authors.*, host files only, layers merged author by author.
+      commits: 121ffbb136 (feat(vcs-activity): resolve authors through a registry (VAM-M3))
+      approval: pending; awaits the operator's review
+    - spec: specs/Repository-State-Fetcher.md
+      sections: Badge merge detection, item 5
+      summary: The patch read also takes --no-show-signature, so a user's log.showSignature = true runs no gpg or ssh-keygen on the signed commits the detector and the VCS activity consumer read.
+      commits: 121ffbb136 (feat(vcs-activity): resolve authors through a registry (VAM-M3))
+      approval: pending; awaits the operator's review
+    - spec: specs/Hosted-Tenant-Isolation.md
+      sections: the table registry
+      summary: Rows for vcs_authors and vcs_author_features, class U (unserved).
+      commits: 121ffbb136 (feat(vcs-activity): resolve authors through a registry (VAM-M3))
+      approval: pending; awaits the operator's review
 
 ** VAM-M4: Forge import of author features
    :PROPERTIES:

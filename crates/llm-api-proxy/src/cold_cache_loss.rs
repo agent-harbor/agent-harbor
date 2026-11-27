@@ -138,7 +138,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::account_cache::{
     AccountCacheLedger, AccountCacheLedgerEntry, ObservedExchange, parse_ledger_text,
@@ -276,7 +276,7 @@ impl Default for CacheLifetimeTable {
 // ---------------------------------------------------------------------------
 
 /// Why a cold turn was cold.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ColdCause {
     /// The gap since the previous turn exceeded the configured lifetime.
@@ -368,7 +368,7 @@ impl TurnClass {
 }
 
 /// Cache writes of one turn, by tier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 struct TierTokens {
     write_5m: u64,
     write_1h: u64,
@@ -426,7 +426,8 @@ impl TierTokens {
 }
 
 /// What the classifier remembers of a session's previous served turn.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PriorTurn {
     /// When the turn's request started (completion minus latency): the cache
     /// lifetime runs from the start of the request that wrote or read the
@@ -571,7 +572,7 @@ fn cold_cause(
 
 /// The labels of a series. Only `agent`, `account` and (added by the key)
 /// `cause`: never a model, session, prompt or path (LOSS-INV3).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ColdCacheLabels {
     pub agent: String,
     pub account: String,
@@ -619,7 +620,7 @@ pub const OTHER: &str = "other";
 // family.
 const _: () = assert!((MAX_NAMED_ACCOUNTS + 1) * CAUSES * FAMILIES <= MAX_SERIES);
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct SeriesTotals {
     turns: u64,
     write_tokens: u64,
@@ -672,6 +673,38 @@ pub struct ColdCacheLossTracker {
     totals: BTreeMap<(ColdCacheLabels, ColdCause), SeriesTotals>,
     /// Classified turns per class, in [`TURN_CLASSES`] order.
     classified: [u64; TURN_CLASSES.len()],
+    /// When each session's latest turn completed (Unix ms), for the
+    /// retention of [`ColdCacheFeed`] (LOSS-AREQ4).
+    last_seen_ms: HashMap<String, i64>,
+}
+
+/// The state of a [`ColdCacheLossTracker`] a checkpoint keeps (its counters
+/// and what the next turn of each session is classified against). Sorted, so
+/// equal trackers give equal states.
+///
+/// Format rule (checkpoint version 1): a field added later carries
+/// `#[serde(default)]`, so a checkpoint an older proxy wrote keeps loading;
+/// the class counts are keyed by class name, so a class added later starts at
+/// 0 and an unknown one is ignored. Only a change an older checkpoint cannot
+/// be read under bumps the version.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct TrackerState {
+    last_seq: Option<u64>,
+    priors: Vec<(String, PriorTurn)>,
+    last_seen_ms: Vec<(String, i64)>,
+    named: Vec<ColdCacheLabels>,
+    totals: Vec<(ColdCacheLabels, ColdCause, SeriesTotals)>,
+    classified: BTreeMap<String, u64>,
+}
+
+impl TrackerState {
+    /// Drop every session in `sessions`.
+    fn without(mut self, sessions: &BTreeSet<String>) -> Self {
+        self.priors.retain(|(session, _)| !sessions.contains(session));
+        self.last_seen_ms.retain(|(session, _)| !sessions.contains(session));
+        self
+    }
 }
 
 impl ColdCacheLossTracker {
@@ -700,6 +733,7 @@ impl ColdCacheLossTracker {
             named: BTreeSet::new(),
             totals: BTreeMap::new(),
             classified: [0; TURN_CLASSES.len()],
+            last_seen_ms: HashMap::new(),
         }
     }
 
@@ -758,12 +792,94 @@ impl ColdCacheLossTracker {
             totals.loss_milli_equivalents =
                 totals.loss_milli_equivalents.saturating_add(cold.loss_milli_equivalents);
         }
+        if let Ok(completed) = DateTime::parse_from_rfc3339(&entry.recorded_at) {
+            let at = completed.timestamp_millis();
+            let seen = self.last_seen_ms.entry(entry.session_id.clone()).or_insert(at);
+            *seen = (*seen).max(at);
+        }
         // Only a served turn moves the session's reference point; a refused
         // turn left the cache as it was.
         if is_served(entry) {
             self.prior_by_session.insert(entry.session_id.clone(), PriorTurn::of(entry));
         }
         Ok(class)
+    }
+
+    /// The tracker's state, for a checkpoint.
+    fn state(&self) -> TrackerState {
+        let mut priors: Vec<(String, PriorTurn)> = self
+            .prior_by_session
+            .iter()
+            .map(|(session, prior)| (session.clone(), prior.clone()))
+            .collect();
+        priors.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut last_seen_ms: Vec<(String, i64)> =
+            self.last_seen_ms.iter().map(|(session, at)| (session.clone(), *at)).collect();
+        last_seen_ms.sort();
+        TrackerState {
+            last_seq: self.last_seq,
+            priors,
+            last_seen_ms,
+            named: self.named.iter().cloned().collect(),
+            totals: self
+                .totals
+                .iter()
+                .map(|((labels, cause), totals)| (labels.clone(), *cause, *totals))
+                .collect(),
+            classified: TURN_CLASSES
+                .iter()
+                .zip(self.classified)
+                .map(|(class, count)| ((*class).to_string(), count))
+                .collect(),
+        }
+    }
+
+    /// A tracker holding `state` (the inverse of [`Self::state`]), with the
+    /// spec ratios and the default labels.
+    fn from_state(state: TrackerState, lifetimes: CacheLifetimeTable) -> Self {
+        Self {
+            lifetimes,
+            ratios: PriceRatios::SPEC,
+            labels: default_labels,
+            last_seq: state.last_seq,
+            prior_by_session: state.priors.into_iter().collect(),
+            named: state.named.into_iter().collect(),
+            totals: state
+                .totals
+                .into_iter()
+                .map(|(labels, cause, totals)| ((labels, cause), totals))
+                .collect(),
+            classified: TURN_CLASSES
+                .map(|class| state.classified.get(class).copied().unwrap_or_default()),
+            last_seen_ms: state.last_seen_ms.into_iter().collect(),
+        }
+    }
+
+    /// The sessions whose latest turn completed before `cutoff_ms`. A later
+    /// turn of a forgotten session is its `first_turn`, never a loss
+    /// (LOSS-INV1); the counters keep everything it was counted under.
+    fn sessions_idle_since(&self, cutoff_ms: i64) -> BTreeSet<String> {
+        let mut idle: BTreeSet<String> = self
+            .last_seen_ms
+            .iter()
+            .filter(|(_, at)| **at < cutoff_ms)
+            .map(|(session, _)| session.clone())
+            .collect();
+        // A session with no recorded activity (its entries' times did not
+        // parse) has nothing to keep it.
+        idle.extend(
+            self.prior_by_session
+                .keys()
+                .filter(|session| !self.last_seen_ms.contains_key(*session))
+                .cloned(),
+        );
+        idle
+    }
+
+    /// Forget `sessions` (from [`Self::sessions_idle_since`]).
+    fn forget_sessions(&mut self, sessions: &BTreeSet<String>) {
+        self.last_seen_ms.retain(|session, _| !sessions.contains(session));
+        self.prior_by_session.retain(|session, _| !sessions.contains(session));
     }
 
     /// The counters now, sorted by (agent, account, cause).
@@ -800,6 +916,70 @@ impl Default for ColdCacheLossTracker {
 /// ledger (`serve-remote` keeps it in its CA state directory).
 pub const COLD_CACHE_LEDGER_FILE: &str = "cold-cache-ledger.jsonl";
 
+/// The older segment a rotation keeps next to [`COLD_CACHE_LEDGER_FILE`]
+/// (LOSS-AREQ4): the one before it is deleted by the move.
+pub const COLD_CACHE_OLDER_SEGMENT_FILE: &str = "cold-cache-ledger.1.jsonl";
+
+/// The checkpoint of the classifier's state a rotation writes (LOSS-AREQ4).
+pub const COLD_CACHE_CHECKPOINT_FILE: &str = "cold-cache-checkpoint.json";
+
+/// The size at which the segment being written is closed (LOSS-AREQ4).
+pub const COLD_CACHE_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// How many days a session may stay idle before a checkpoint forgets it
+/// (LOSS-AREQ4): its next turn is then a `first_turn`.
+pub const COLD_CACHE_SESSION_RETENTION_DAYS: i64 = 7;
+
+/// The checkpoint file's content: the classifier's state and the ledger's
+/// resume point after the same entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FeedCheckpoint {
+    /// The format version (1).
+    version: u32,
+    tracker: TrackerState,
+    ledger: crate::account_cache::ResumePoint,
+}
+
+/// An older segment exists only after a rotation, which writes the checkpoint
+/// first; one without a checkpoint means the checkpoint was lost, and counting
+/// only the current segment would start the counters low without a word
+/// (LOSS-INV2).
+fn refuse_older_without_checkpoint(
+    checkpoint: Option<&FeedCheckpoint>,
+    older: &Path,
+) -> Result<()> {
+    if checkpoint.is_none() && older.exists() {
+        bail!(
+            "{} exists but the cold-cache checkpoint beside it does not: the counters it carried \
+             are lost; move the older segment away to start the counters from the current segment",
+            older.display()
+        );
+    }
+    Ok(())
+}
+
+/// The checkpoint at `path`, if there is one.
+fn read_checkpoint(path: &Path) -> Result<Option<FeedCheckpoint>> {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let checkpoint: FeedCheckpoint = serde_json::from_slice(&bytes)
+                .with_context(|| format!("read the cold-cache checkpoint {}", path.display()))?;
+            if checkpoint.version != 1 {
+                bail!(
+                    "the cold-cache checkpoint {} has format version {}, not 1",
+                    path.display(),
+                    checkpoint.version
+                );
+            }
+            Ok(Some(checkpoint))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => {
+            Err(error).with_context(|| format!("read the cold-cache checkpoint {}", path.display()))
+        }
+    }
+}
+
 /// How many of a session's most recent served turns the report looks back
 /// over for a `new_prefix` turn (the rule the open point of
 /// `specs/Loss-Metrics.md` proposes).
@@ -823,14 +1003,18 @@ fn class_counts(counts: &[u64; TURN_CLASSES.len()]) -> ClassCounts {
 /// What [`report_ledger`] found in a ledger.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct LedgerReport {
-    /// Entries read.
+    /// Entries on disk that the diagnosis replayed.
     pub entries: u64,
     /// Distinct AH sessions among them.
     pub sessions: u64,
     /// Turns per class, as the exporter counts them.
     pub classified: ClassCounts,
-    /// Cold turns by `cause` label.
+    /// Cold turns by `cause` label, as the exporter counts them.
     pub cold_by_cause: BTreeMap<&'static str, CauseTotals>,
+    /// The last entry the state directory's checkpoint covers, when it has
+    /// one ([`report_state_dir`]); the counts above include everything up to
+    /// it, the diagnosis below only the entries still on disk.
+    pub checkpoint_last_seq: Option<u64>,
     /// `new_prefix` turns whose request extends one of the session's
     /// [`REPORT_LOOKBACK_TURNS`]` - 1` served turns before the immediately
     /// preceding one (that turn's full-prefix fingerprint is in this turn's
@@ -857,68 +1041,221 @@ fn extends(prior: &PriorTurn, entry: &AccountCacheLedgerEntry) -> bool {
         .is_some_and(|tip| entry.prefix_chain_tail.iter().any(|fingerprint| fingerprint == tip))
 }
 
-/// Classify every entry of a ledger read from `reader`, line by line, as the
-/// exporter would, and report the classes, the cold turns by cause, and what
-/// the proposed predecessor rule would make of the `new_prefix` turns
-/// (`specs/Loss-Metrics.md` LOSS-AREQ4). Read only; the ledger is never held in
-/// memory whole. Fails, naming the line, on a line that is not an entry or an
-/// entry out of order, except an unterminated last line (a write that never
-/// finished, or one still being written).
-pub fn report_ledger(
+/// Call `on_entry` with every entry of a ledger read from `reader`, line by
+/// line, and its line number. Fails, naming the line, on a line that is not an
+/// entry, except an unterminated last line (a write that never finished, or
+/// one still being written), which ends the read.
+fn for_each_entry(
     mut reader: impl std::io::BufRead,
-    lifetimes: CacheLifetimeTable,
-) -> Result<LedgerReport> {
-    let mut tracker =
-        ColdCacheLossTracker::with_config(lifetimes.clone(), PriceRatios::SPEC, default_labels);
-    let mut recent: HashMap<String, std::collections::VecDeque<PriorTurn>> = HashMap::new();
-    let mut reclassified = [0_u64; TURN_CLASSES.len()];
-    let mut report = LedgerReport::default();
+    mut on_entry: impl FnMut(AccountCacheLedgerEntry, u64) -> Result<()>,
+) -> Result<()> {
     let mut line = Vec::new();
     let mut number = 0_u64;
     loop {
         line.clear();
         if reader.read_until(b'\n', &mut line).context("read the ledger")? == 0 {
-            break;
+            return Ok(());
         }
         number += 1;
-        let terminated = line.ends_with(b"\n");
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let entry = match serde_json::from_slice::<AccountCacheLedgerEntry>(&line) {
-            Ok(entry) => entry,
-            Err(_) if !terminated => break,
+        match serde_json::from_slice::<AccountCacheLedgerEntry>(&line) {
+            Ok(entry) => on_entry(entry, number)?,
+            Err(_) if !line.ends_with(b"\n") => return Ok(()),
             Err(error) => bail!("ledger line {number} is not an entry: {error}"),
-        };
-        report.entries += 1;
-        let class = tracker.observe(&entry).with_context(|| format!("ledger line {number}"))?;
-        let earlier = recent.entry(entry.session_id.clone()).or_default();
+        }
+    }
+}
+
+/// The report's diagnosis of the entries on disk: today's rule replayed over
+/// them, and what the proposed predecessor rule would make of each
+/// `new_prefix` turn.
+struct Diagnosis {
+    tracker: ColdCacheLossTracker,
+    lifetimes: CacheLifetimeTable,
+    recent: HashMap<String, std::collections::VecDeque<PriorTurn>>,
+    entries: u64,
+    with_an_earlier_match: u64,
+    reclassified: [u64; TURN_CLASSES.len()],
+}
+
+impl Diagnosis {
+    fn new(lifetimes: CacheLifetimeTable) -> Self {
+        Self {
+            tracker: ColdCacheLossTracker::with_config(
+                lifetimes.clone(),
+                PriceRatios::SPEC,
+                default_labels,
+            ),
+            lifetimes,
+            recent: HashMap::new(),
+            entries: 0,
+            with_an_earlier_match: 0,
+            reclassified: [0; TURN_CLASSES.len()],
+        }
+    }
+
+    /// Take the next entry on disk. An entry at or before the last one taken
+    /// (a segment and a ledger a rotation did not finish moving) is skipped.
+    fn take(&mut self, entry: &AccountCacheLedgerEntry) -> Result<()> {
+        if self.tracker.last_seq.is_some_and(|last| entry.seq <= last) {
+            return Ok(());
+        }
+        self.entries += 1;
+        let class = self.tracker.observe(entry)?;
+        let earlier = self.recent.entry(entry.session_id.clone()).or_default();
         if class == TurnClass::NotLoss(NotLossReason::NewPrefix) {
             // The most recent earlier match, as the proposed rule picks it;
             // the immediately preceding turn is the one that did not match.
-            if let Some(matched) = earlier.iter().rev().skip(1).find(|prior| extends(prior, &entry))
+            if let Some(matched) = earlier.iter().rev().skip(1).find(|prior| extends(prior, entry))
             {
-                report.new_prefix_with_an_earlier_match += 1;
-                let moved = classify_turn(Some(matched), &entry, &lifetimes, &PriceRatios::SPEC);
-                reclassified[moved.class_index()] += 1;
+                self.with_an_earlier_match += 1;
+                let moved =
+                    classify_turn(Some(matched), entry, &self.lifetimes, &PriceRatios::SPEC);
+                self.reclassified[moved.class_index()] += 1;
             }
         }
-        if let TurnClass::Cold(cold) = class {
-            let totals = report.cold_by_cause.entry(cold.cause.as_str()).or_default();
-            totals.turns = totals.turns.saturating_add(1);
-            totals.write_tokens = totals.write_tokens.saturating_add(cold.write_tokens);
-        }
-        if is_served(&entry) {
-            earlier.push_back(PriorTurn::of(&entry));
+        if is_served(entry) {
+            earlier.push_back(PriorTurn::of(entry));
             if earlier.len() > REPORT_LOOKBACK_TURNS {
                 earlier.pop_front();
             }
         }
+        Ok(())
     }
-    report.sessions = recent.len() as u64;
-    report.classified = class_counts(&tracker.classified);
-    report.new_prefix_reclassified = class_counts(&reclassified);
-    Ok(report)
+}
+
+/// Cold turns by cause, from a tracker's counters.
+fn cold_by_cause(tracker: &ColdCacheLossTracker) -> BTreeMap<&'static str, CauseTotals> {
+    let mut by_cause: BTreeMap<&'static str, CauseTotals> = BTreeMap::new();
+    for ((_, cause), totals) in &tracker.totals {
+        let sum = by_cause.entry(cause.as_str()).or_default();
+        sum.turns = sum.turns.saturating_add(totals.turns);
+        sum.write_tokens = sum.write_tokens.saturating_add(totals.write_tokens);
+    }
+    by_cause
+}
+
+/// Classify every entry of one ledger read from `reader`, line by line, as the
+/// exporter would, and report the classes, the cold turns by cause, and what
+/// the proposed predecessor rule would make of the `new_prefix` turns
+/// (`specs/Loss-Metrics.md` LOSS-AREQ4). Read only; the ledger is never held in
+/// memory whole. Fails, naming the line, on a line that is not an entry or an
+/// entry out of order, except an unterminated last line.
+pub fn report_ledger(
+    reader: impl std::io::BufRead,
+    lifetimes: CacheLifetimeTable,
+) -> Result<LedgerReport> {
+    let mut diagnosis = Diagnosis::new(lifetimes);
+    for_each_entry(reader, |entry, number| {
+        if diagnosis.tracker.last_seq.is_some_and(|last| entry.seq <= last) {
+            bail!(
+                "ledger line {number}: seq {} is not after the last one",
+                entry.seq
+            );
+        }
+        diagnosis.take(&entry).with_context(|| format!("ledger line {number}"))
+    })?;
+    Ok(LedgerReport {
+        entries: diagnosis.entries,
+        sessions: diagnosis.recent.len() as u64,
+        classified: class_counts(&diagnosis.tracker.classified),
+        cold_by_cause: cold_by_cause(&diagnosis.tracker),
+        new_prefix_with_an_earlier_match: diagnosis.with_an_earlier_match,
+        new_prefix_reclassified: class_counts(&diagnosis.reclassified),
+        checkpoint_last_seq: None,
+    })
+}
+
+/// The report of a proxy's state directory: the ledger as `serve-remote`
+/// keeps it there (a checkpoint, an older segment and the segment being
+/// written, [`ColdCacheFeed`]). The class counts and the cold turns by cause
+/// are the exporter's (the checkpoint's counters plus the entries after it);
+/// the `new_prefix` diagnosis covers the entries still on disk (the older
+/// segment and the current one), the only ones the report can replay. Read
+/// only: it never writes, locks or creates a file there.
+pub fn report_state_dir(dir: &Path, lifetimes: CacheLifetimeTable) -> Result<LedgerReport> {
+    // A rotation by the running proxy between reading the checkpoint and the
+    // segments would pair an old checkpoint with a new segment; read again
+    // when the checkpoint moved meanwhile.
+    for _ in 0..3 {
+        let (report, read_at) = report_state_dir_once(dir, lifetimes.clone())?;
+        let now = read_checkpoint(&dir.join(COLD_CACHE_CHECKPOINT_FILE))?
+            .map(|checkpoint| checkpoint.ledger.last_seq);
+        if now == read_at {
+            return Ok(report);
+        }
+    }
+    bail!(
+        "the cold-cache ledger in {} kept rotating while it was read; try again",
+        dir.display()
+    )
+}
+
+/// One read of [`report_state_dir`], with the checkpoint's `last_seq` it read.
+fn report_state_dir_once(
+    dir: &Path,
+    lifetimes: CacheLifetimeTable,
+) -> Result<(LedgerReport, Option<u64>)> {
+    let ledger = dir.join(COLD_CACHE_LEDGER_FILE);
+    let older = dir.join(COLD_CACHE_OLDER_SEGMENT_FILE);
+    let checkpoint = read_checkpoint(&dir.join(COLD_CACHE_CHECKPOINT_FILE))?;
+    refuse_older_without_checkpoint(checkpoint.as_ref(), &older)?;
+    let covered = checkpoint.as_ref().map_or(0, |checkpoint| checkpoint.ledger.last_seq);
+    let mut exporter = match &checkpoint {
+        Some(checkpoint) => {
+            ColdCacheLossTracker::from_state(checkpoint.tracker.clone(), lifetimes.clone())
+        }
+        None => {
+            ColdCacheLossTracker::with_config(lifetimes.clone(), PriceRatios::SPEC, default_labels)
+        }
+    };
+    let mut diagnosis = Diagnosis::new(lifetimes);
+    let open = |path: &Path| -> Result<Option<std::io::BufReader<std::fs::File>>> {
+        match std::fs::File::open(path) {
+            Ok(file) => Ok(Some(std::io::BufReader::new(file))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).with_context(|| format!("open {}", path.display())),
+        }
+    };
+    if let Some(reader) = open(&older)? {
+        for_each_entry(reader, |entry, number| {
+            diagnosis
+                .take(&entry)
+                .with_context(|| format!("{} line {number}", older.display()))
+        })?;
+    }
+    match open(&ledger)? {
+        Some(reader) => for_each_entry(reader, |entry, number| {
+            diagnosis
+                .take(&entry)
+                .with_context(|| format!("{} line {number}", ledger.display()))?;
+            if entry.seq > covered {
+                exporter
+                    .observe(&entry)
+                    .with_context(|| format!("{} line {number}", ledger.display()))?;
+            }
+            Ok(())
+        })?,
+        // Between a rotation's move and its new segment there is none; with
+        // a checkpoint that is an empty segment.
+        None if checkpoint.is_some() => {}
+        None => bail!("no cold-cache ledger at {}", ledger.display()),
+    }
+    let read_at = checkpoint.as_ref().map(|checkpoint| checkpoint.ledger.last_seq);
+    Ok((
+        LedgerReport {
+            entries: diagnosis.entries,
+            sessions: diagnosis.recent.len() as u64,
+            classified: class_counts(&exporter.classified),
+            cold_by_cause: cold_by_cause(&exporter),
+            new_prefix_with_an_earlier_match: diagnosis.with_an_earlier_match,
+            new_prefix_reclassified: class_counts(&diagnosis.reclassified),
+            checkpoint_last_seq: read_at,
+        },
+        read_at,
+    ))
 }
 
 /// Read a persisted ledger (`AccountCacheLedger::create`'s JSONL) back.
@@ -938,21 +1275,59 @@ pub fn read_ledger_file(path: &Path) -> Result<Vec<AccountCacheLedgerEntry>> {
 // ---------------------------------------------------------------------------
 
 /// The cold-cache loss of a long-lived process: a persisted account cache
-/// ledger and the counters folded from it (milestone LSM4, production wiring).
+/// ledger and the counters folded from it (milestone LSM4, production wiring;
+/// LOSS-AREQ4 for its retention).
 ///
 /// Every completed inference exchange is recorded in the ledger
 /// ([`AccountCacheLedger::record`]) and the resulting entry is classified at
 /// once, under one lock so the entries reach the tracker in `seq` order. The
-/// ledger file is the persistent state: [`Self::open`] replays it into a new
-/// tracker, so a restart reports at least what the process reported before
-/// (LOSS-INV2) and never starts the counters from zero.
+/// persistent state is a checkpoint of the classifier and the ledger after
+/// some entry ([`COLD_CACHE_CHECKPOINT_FILE`]) plus the entries recorded since
+/// ([`COLD_CACHE_LEDGER_FILE`]): [`Self::open`] loads the one and replays the
+/// other, so a restart reports at least what the process reported before
+/// (LOSS-INV2) and never starts the counters from zero. When the segment being
+/// written passes [`Retention::segment_bytes`], the feed forgets the sessions
+/// idle longer than [`Retention::idle_session`], writes a new checkpoint
+/// (atomically: a temporary file renamed over the old one), moves the segment
+/// to [`COLD_CACHE_OLDER_SEGMENT_FILE`] (replacing the older one) and starts a
+/// new one; so the directory holds at most one checkpoint and two segments.
 pub struct ColdCacheFeed {
     state: Mutex<FeedState>,
+}
+
+/// When a [`ColdCacheFeed`] closes a segment, and how long it remembers an
+/// idle session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Retention {
+    pub segment_bytes: u64,
+    pub idle_session: chrono::Duration,
+}
+
+impl Default for Retention {
+    /// [`COLD_CACHE_SEGMENT_BYTES`] and [`COLD_CACHE_SESSION_RETENTION_DAYS`].
+    fn default() -> Self {
+        Self {
+            segment_bytes: COLD_CACHE_SEGMENT_BYTES,
+            idle_session: chrono::Duration::days(COLD_CACHE_SESSION_RETENTION_DAYS),
+        }
+    }
 }
 
 struct FeedState {
     ledger: AccountCacheLedger,
     tracker: ColdCacheLossTracker,
+    /// Where a file-backed feed keeps its checkpoint and its older segment;
+    /// `None` in memory.
+    files: Option<FeedFiles>,
+    retention: Retention,
+    /// After a failed rotation, the segment length at which to try again (0:
+    /// at the bound).
+    retry_at_len: u64,
+}
+
+struct FeedFiles {
+    checkpoint: std::path::PathBuf,
+    older: std::path::PathBuf,
 }
 
 impl std::fmt::Debug for ColdCacheFeed {
@@ -975,20 +1350,70 @@ impl ColdCacheFeed {
             state: Mutex::new(FeedState {
                 ledger: AccountCacheLedger::in_memory(),
                 tracker: ColdCacheLossTracker::new(),
+                files: None,
+                retention: Retention::default(),
+                retry_at_len: 0,
             }),
         }
     }
 
-    /// A feed over the ledger at `path`, created if absent. Entries already
-    /// in it are folded into the counters, so they are what a restarted
-    /// process reports. Fails, and changes nothing, if the file cannot be
-    /// read as a ledger.
+    /// A feed over the ledger at `path` (created if absent) with the default
+    /// [`Retention`]. See [`Self::open_with`].
     pub fn open(path: &Path, lifetimes: CacheLifetimeTable) -> Result<Self> {
-        let (ledger, entries) = AccountCacheLedger::resume(path)?;
-        let tracker = ColdCacheLossTracker::from_entries(&entries, lifetimes)?;
-        Ok(Self {
-            state: Mutex::new(FeedState { ledger, tracker }),
-        })
+        Self::open_with(path, lifetimes, Retention::default())
+    }
+
+    /// A feed over the ledger at `path`, created if absent, with its
+    /// checkpoint and older segment beside it. The checkpoint, when there is
+    /// one, is loaded and the entries recorded after it are folded into the
+    /// counters, so they are what a restarted process reports; the ledger is
+    /// read line by line, never whole. A ledger written before checkpoints
+    /// existed is read once in full, as the first segment, and rotated at once
+    /// when it is past the bound. Fails, and changes nothing, if the
+    /// checkpoint or the ledger cannot be read.
+    pub fn open_with(
+        path: &Path,
+        lifetimes: CacheLifetimeTable,
+        retention: Retention,
+    ) -> Result<Self> {
+        let files = FeedFiles {
+            checkpoint: path.with_file_name(COLD_CACHE_CHECKPOINT_FILE),
+            older: path.with_file_name(COLD_CACHE_OLDER_SEGMENT_FILE),
+        };
+        let checkpoint = read_checkpoint(&files.checkpoint)?;
+        refuse_older_without_checkpoint(checkpoint.as_ref(), &files.older)?;
+        let (mut tracker, resume) = match checkpoint {
+            Some(checkpoint) => (
+                ColdCacheLossTracker::from_state(checkpoint.tracker, lifetimes),
+                Some(checkpoint.ledger),
+            ),
+            None => (
+                ColdCacheLossTracker::with_config(lifetimes, PriceRatios::SPEC, default_labels),
+                None,
+            ),
+        };
+        let ledger = AccountCacheLedger::resume_from(path, resume, |entry| {
+            tracker.observe(&entry).map(|_| ())
+        })?;
+        let feed = Self {
+            state: Mutex::new(FeedState {
+                ledger,
+                tracker,
+                files: Some(files),
+                retention,
+                retry_at_len: 0,
+            }),
+        };
+        {
+            let mut state = feed.lock();
+            if let Err(error) = state.rotate_if_due(Utc::now()) {
+                tracing::warn!(
+                    error = format!("{error:#}"),
+                    "cannot open the cold-cache ledger segment"
+                );
+            }
+        }
+        Ok(feed)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, FeedState> {
@@ -1003,7 +1428,8 @@ impl ColdCacheFeed {
     }
 
     /// [`Self::record`] with the completion time given (see
-    /// [`AccountCacheLedger::record_at`]).
+    /// [`AccountCacheLedger::record_at`]). A rotation that fails is logged and
+    /// does not fail the record: the segment grows until a later one succeeds.
     pub fn record_at(
         &self,
         exchange: ObservedExchange<'_>,
@@ -1011,11 +1437,134 @@ impl ColdCacheFeed {
     ) -> Result<TurnClass> {
         let mut state = self.lock();
         let entry = state.ledger.record_at(exchange, completed_at)?;
-        state.tracker.observe(&entry)
+        let class = state.tracker.observe(&entry)?;
+        if let Err(error) = state.rotate_if_due(completed_at) {
+            tracing::warn!(
+                error = format!("{error:#}"),
+                "cannot open the cold-cache ledger segment"
+            );
+        }
+        Ok(class)
     }
 
     /// The counters now.
     pub fn snapshot(&self) -> ColdCacheLossSnapshot {
         self.lock().tracker.snapshot()
     }
+}
+
+impl FeedState {
+    /// Close the segment being written when it has passed the bound: forget
+    /// the sessions idle since before `now - idle_session`, write the
+    /// checkpoint of the state after the last entry, and move the segment to
+    /// the older one's place. The checkpoint is written first, so a crash
+    /// between the two steps leaves entries the checkpoint covers in the
+    /// segment, which the next start skips.
+    fn rotate_if_due(&mut self, now: DateTime<Utc>) -> Result<()> {
+        let Some(files) = &self.files else {
+            return Ok(());
+        };
+        // A rotation whose new segment could not be opened left none: open
+        // it now, before anything else is recorded.
+        if !self.ledger.has_file() {
+            return self.ledger.rotate(&files.older);
+        }
+        let length = self.ledger.segment_len()?;
+        if length < self.retention.segment_bytes.max(self.retry_at_len) {
+            return Ok(());
+        }
+        let result = self.rotate(now);
+        if let Err(error) = &result {
+            // Retry once the segment has grown a little more, not on every
+            // record: a rotation that keeps failing (a full disk) must not
+            // write and sync a checkpoint, and log, on each request.
+            let step = (self.retention.segment_bytes / 8).max(1024 * 1024);
+            self.retry_at_len = length.saturating_add(step);
+            tracing::warn!(
+                error = format!("{error:#}"),
+                retry_at_bytes = self.retry_at_len,
+                "cannot rotate the cold-cache ledger; it keeps growing until a later rotation \
+                 succeeds"
+            );
+        } else {
+            self.retry_at_len = 0;
+        }
+        Ok(())
+    }
+
+    /// One rotation: the checkpoint of the state after the last entry, without
+    /// the sessions idle since before `now - idle_session`, written first; then
+    /// the segment moved to the older one's place; then the idle sessions
+    /// forgotten in memory too. Nothing in memory changes unless the
+    /// checkpoint is on disk, so a failed rotation leaves memory and disk
+    /// agreeing (LOSS-INV2).
+    fn rotate(&mut self, now: DateTime<Utc>) -> Result<()> {
+        let Some(files) = &self.files else {
+            return Ok(());
+        };
+        let cutoff = (now - self.retention.idle_session).timestamp_millis();
+        let idle = self.tracker.sessions_idle_since(cutoff);
+        let (mut cache, next_seq) = self.ledger.resume_state();
+        cache.warm.retain(|(key, _)| !idle.contains(&key.session_id));
+        cache.current.retain(|(session, _, _)| !idle.contains(session));
+        let checkpoint = FeedCheckpoint {
+            version: 1,
+            tracker: self.tracker.state().without(&idle),
+            ledger: crate::account_cache::ResumePoint {
+                tracker: cache,
+                next_seq,
+                last_seq: self.tracker.last_seq.unwrap_or(0),
+            },
+        };
+        write_atomically(&files.checkpoint, &serde_json::to_vec(&checkpoint)?)?;
+        self.tracker.forget_sessions(&idle);
+        self.ledger.retain_sessions(|session| !idle.contains(session));
+        self.ledger.rotate(&files.older)?;
+        tracing::info!(
+            forgotten_sessions = idle.len(),
+            last_seq = checkpoint.ledger.last_seq,
+            "rotated the cold-cache ledger"
+        );
+        Ok(())
+    }
+}
+
+/// Write `bytes` to `path` so that a reader sees the old content or the new,
+/// never a part: a temporary file beside it (owner-only), synced, then renamed
+/// over it.
+fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    let temporary = path.with_extension("json.tmp");
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&temporary)
+        .with_context(|| format!("create {}", temporary.display()))?;
+    #[cfg(unix)]
+    {
+        // A temporary file left by an earlier attempt keeps its mode when
+        // reopened; the checkpoint names sessions and accounts.
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("restrict {}", temporary.display()))?;
+    }
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .with_context(|| format!("write {}", temporary.display()))?;
+    std::fs::rename(&temporary, path)
+        .with_context(|| format!("move {} to {}", temporary.display(), path.display()))?;
+    // The rename is durable once the directory is synced (the segment's move
+    // that follows must not reach the disk before it).
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        std::fs::File::open(dir)
+            .and_then(|dir| dir.sync_all())
+            .with_context(|| format!("sync {}", dir.display()))?;
+    }
+    Ok(())
 }

@@ -112,6 +112,55 @@ other readers, and no human sink receives it
 `anc_areq3_show_reads_and_ack_retracts`,
 `anc_areq3_digest_never_falls_through_to_a_person`).
 
+### ANC-AREQ4: The system prompt explains the session's own notification channel, and only it `[status:approved]`
+
+Every session Agent Harbor launches, with or without `--role`, receives an
+`ah-lib` system prompt with a short section on how this session receives Agent
+Harbor's messages, assembled for the delivery tier the launch resolved
+(§ "Per-agent support"). It describes that tier only, and a session whose tier is
+`none` gets no section. It says once that the messages come from Agent Harbor,
+report facts rather than give instructions, mark quoted outside text as
+untrusted, and are seen by the operator too.
+
+Rationale: each message otherwise has to explain itself, and every word of the
+prompt is sent with every request.
+
+Observed when it holds: a launch without `--role` is delivered a prompt whose
+notification section matches its tier, for every tier, with no other tier's
+text; a `none` launch has no section; a test bounds the section's length.
+
+### ANC-AREQ5: A harness message is one tagged line per event `[status:approved]`
+
+Each event Agent Harbor adds to the conversation (the Active Proxy's note, TUI
+injection) is one element named after its severity, holding its kind and
+summary, with no header, footer, note id or prose around it:
+
+```text
+<harness-warning>thinking.stall: no workspace change for 10m</harness-warning>
+```
+
+A replacement or a withdrawal is one such element too. Text from a model, a
+tool, a file or an event still cannot become a message Agent Harbor treats as
+its own, and an event quoting an outside source stays marked untrusted.
+
+Rationale: ANC-AREQ4's prompt explains the messages once, so each carries only
+its event.
+
+Observed when it holds: a `thinking.stall` warning reaches a `proxy-inject`
+session as one `<harness-warning>` line and its withdrawal as one
+`<harness-info>` line; an external event's element marks it untrusted; a model
+turn echoing a harness element is not folded as Agent Harbor's.
+
+### ANC-AREQ6: The monitor bootstrap says it enables the notifications `[status:approved]`
+
+The assistant text of the synthetic monitor-launch turn (§ "Proxy first-response
+monitor bootstrap") is `I'll enable all agent-harbor notifications.`
+
+Rationale: the line reads as the agent's own short statement of intent.
+
+Observed when it holds: the synthetic turn carries exactly that text on every
+wire the bootstrap supports.
+
 ## Summary
 
 `ah agent monitor` is a long-running command that streams Agent Harbor
@@ -1623,12 +1672,22 @@ allowlist, because a viewer's claim that an event is admitted is not evidence.
 
 - _Performed_: done. The viewer never opened a write transaction.
 - _Unavailable_ (no running daemon, a daemon that predates the request and closes
-  the connection on it, a sandboxed caller, an unreadable answer) or _declined as
+  the connection on it, an unreadable answer) or _declined as
   version skew_ (`wrong_database`, `unsupported_version`, `unsupported`,
   `not_admitted`): the viewer writes the file itself, exactly as before. A write
   is never lost to a version mismatch in either direction. A viewer older than
   this rule never forwards and writes directly; the daemon tolerates it, because
   its own writes are ordinary writers of one WAL file under SQLite's busy handler.
+- _Denied_ (RA-M1b S4: the control socket's gate refused a peer the kernel does
+  not attest unsandboxed): the daemon answers `refused` with kind `failed` and the
+  message `denied by the control socket's gate: ...`, a reply that is not "write it
+  yourself". Before S4 the gate answered an error string, which a viewer read as an
+  absent daemon and answered by writing the file itself; the refusal then held only
+  as far as the sandbox hid the file. `SessionWrite` (the wrapper's registry writes
+  and the proxy ledger's) answers the same way with its own `failed` reply. The
+  Linux sandbox cannot hide a file that does not exist when it starts; that
+  boundary is the sandbox's, recorded in
+  `issues/2026-11-26-a-sandboxed-peer-the-control-socket-gate-refuses-writes-the-queue-and-session-registry-itself.org`.
 - _Failed_ (the daemon tried and its database was locked) or _no answer within
   `LAUNCH_DATABASE_LOCK_WAIT`_: the viewer does **not** write the file itself,
   because it would wait on the same lock. The run goes on without the
@@ -1636,6 +1695,15 @@ allowlist, because a viewer's claim that an event is admitted is not evidence.
 - _Unavailable_ (the daemon could not open its own store for the write, for
   instance for lack of descriptors): nothing was attempted, so the viewer writes
   directly, as for an absent daemon.
+
+**Direct writes that remain while a daemon is up.** After RA-M1b only these cases
+write the file from a viewer while the daemon answers: _version skew_
+(`wrong_database`, `unsupported_version`, `unsupported`, `not_admitted`: an older
+daemon declining a newer viewer, or a request for another database) and
+_unavailable_ (the daemon could not open its own store). None can be pushed to a
+waiting reader by the daemon, because the daemon did not perform the write: a
+reader that waits on the daemon's push covers them with its timed poll
+(RA-M7). Denying them instead would lose the write, so they stay.
 
 **The daemon gives up before its viewer does.** The daemon works on one write
 for at most `DAEMON_WRITE_BUDGET` (4 s) and then rolls its transaction back and

@@ -107,6 +107,7 @@ async fn spawn_export_server(
         server_port: None,
         ahr_event_writers: None,
         tray_metrics: None,
+        fleet_balance: None,
         multi_server_tray: None,
         servers_catalog_observer: None,
         task_context_files: Arc::new(TaskContextFileRegistry::new()),
@@ -378,6 +379,7 @@ fn sample_task_request() -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     }
 }

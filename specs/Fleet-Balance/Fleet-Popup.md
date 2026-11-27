@@ -305,6 +305,9 @@ never disagree.
   perishable surplus, no remedies, a stale snapshot and the daemon asleep, in
   both themes. Captures are added to the visual gallery for review with
   [Visual-Design-Iteration.md](../../ah-lib/guides/Visual-Design-Iteration.md).
+  _Amended 2026-11-25 (proposed):_ the fixtures are
+  `fixtures/fleet-balance/` (`scenarios.json` names each case, its snapshot,
+  its remedies and its render time), shared with the daemon's contract test.
 - **Opening.** On Linux, a test StatusNotifierItem host sends `Activate` and
   `ContextMenu` and asserts popup and menu respectively. The menu's **Fleet
   overview…** item opens the popup. macOS and Windows activation are checked by

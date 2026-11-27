@@ -99,6 +99,7 @@ pub mod inbox_cmd;
 pub mod layered_setting;
 /// The leak GC: periodic daemon pass and the read-only view `ah health` shows.
 pub mod leak_sweeper;
+pub mod limit_write;
 /// The serving half shared by the capability endpoints handed into sandboxes.
 pub mod line_endpoint;
 pub mod lint;
@@ -120,6 +121,7 @@ pub(crate) mod mount_info;
 pub mod notification_drain;
 pub mod onboard;
 pub mod open;
+pub mod origin_front_end;
 pub(crate) mod parallel_query;
 pub mod plan;
 pub mod policy;
@@ -206,6 +208,8 @@ pub(crate) mod unit_test_log;
 pub mod upgrade_cmd;
 pub(crate) mod upgrade_eager;
 pub mod use_cmd;
+pub mod vcs_activity_cmd;
+pub mod vcs_activity_config;
 pub mod viewer_respawn;
 pub mod viewer_upgrade;
 pub mod viewing_heartbeat;
@@ -591,6 +595,10 @@ pub enum Commands {
     /// maintainers
     #[command(name = "breakage-reports")]
     BreakageReports(breakage_reports_cmd::BreakageReportsArgs),
+    /// Per-author commits and lines per repository and file type, counted
+    /// from the repository state fetcher's mirrors (off by default)
+    #[command(name = "vcs-activity")]
+    VcsActivity(vcs_activity_cmd::VcsActivityArgs),
     /// Install or print shell completions for the ah CLI
     #[command(name = "shell-completion")]
     ShellCompletion(completions::ShellCompletionArgs),
@@ -1156,6 +1164,7 @@ impl Cli {
             Some(Commands::Webui(_)) => {}
             Some(Commands::Audit(_)) => {}
             Some(Commands::BreakageReports(_)) => {}
+            Some(Commands::VcsActivity(_)) => {}
             Some(Commands::ShellCompletion(_)) => {}
             Some(Commands::Autocomplete(_)) => {}
             Some(Commands::Repo(_)) => {}

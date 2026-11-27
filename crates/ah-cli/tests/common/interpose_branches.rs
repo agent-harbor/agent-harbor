@@ -177,7 +177,11 @@ pub const CLEARED_ENV: &[&str] = &[
 /// than one installed on the host (`AGENTHARBORFS_INTERPOSE_SHIM_PATH` wins
 /// over every other location `ah` searches).
 pub fn shim_env() -> (&'static str, PathBuf) {
-    let shim = sibling_binary("libagentharborfs_interpose_shim.so");
+    let shim = sibling_binary(if cfg!(target_os = "macos") {
+        "libagentharborfs_interpose_shim.dylib"
+    } else {
+        "libagentharborfs_interpose_shim.so"
+    });
     assert!(shim.exists(), "{} is not built", shim.display());
     ("AGENTHARBORFS_INTERPOSE_SHIM_PATH", shim)
 }

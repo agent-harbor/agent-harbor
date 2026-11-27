@@ -14,9 +14,11 @@ checker (check_c9_nudging.py) with its negative controls.
   pre-registered one (instructions, item), when a spoken text does not
   follow from the gate or the N3 renderer, when an invented identifier has
   no hand verdict, when a run is out of order or not pre-registered, when
-  the spoken talker had another client, or when the summary is edited. A
-  gated cell whose answers pass fails when its added latency is over the
-  limit, and passes within it.
+  the spoken talker had another client, when M12's talker did not echo its
+  greedy decoding, when a deploy note names no deploy, or when the summary
+  is edited. A gated cell whose answers pass fails when its added latency
+  is over the limit, and passes within it. The spoken runs are grouped by
+  the talker deploy they ran on.
 
 Doubles, and why each is justified: the model is a scripted transport
 (`Client(transport=...)`) that answers each pre-registered question as its
@@ -204,6 +206,9 @@ class Model:
 
 PROPS = {"model_path": c9.EXPECTED_MODEL, "build_info": "b1", "total_slots": 8}
 HEALTH = {"clients": 0, "sources": {"server.py": "x"}, "settings": {"a": 1}, "started": "t0"}
+# M12 runs on the talker-dec redeploy: other sources, another start time.
+HEALTH_M12 = {"clients": 0, "sources": {"server.py": "y"}, "settings": {"a": 1}, "started": "t9",
+              "text_decoding": {"default": "sample", "supported": ["sample", "greedy"]}}
 
 
 def make_run(name: str, model: Model, started: str, speech=None) -> dict:
@@ -225,14 +230,16 @@ def make_run(name: str, model: Model, started: str, speech=None) -> dict:
                 reply["speech_s"] = speech
         if cell["talker"] == "minicpm":
             rec.update(health_before={"clients": 0}, clients_max=1, errors=[],
-                       session_update=chk.expected_session_update(cell, rec["instructions"]))
+                       session_update=chk.expected_session_update(cell, rec["instructions"]),
+                       session_updated={"instructions": rec["instructions"], **cell.get("session_extra", {})})
         sessions.append(rec)
     meta = {"cell": cname, "run": int(k), "started": started, "prereg_sha256": dict(PREREG["sha256"]),
             "run3_export_sha256": PREREG["run3_export"]["sha256"],
             "llm": {"props_start": PROPS, "props_end": PROPS, "props_stable": True},
             "judge": {"props_start": PROPS, "props_end": PROPS, "props_stable": True}}
     if cell["talker"] == "minicpm":
-        meta.update(health_start=copy.deepcopy(HEALTH), health_end=copy.deepcopy(HEALTH))
+        h = HEALTH_M12 if cname == "M12" else HEALTH
+        meta.update(health_start=copy.deepcopy(h), health_end=copy.deepcopy(h))
     run = {"schema": chk.SCHEMA_SESSIONS, "meta": meta, "sessions": sessions, "handcheck": {}, "hand_claims": [],
            "behaviour_handcheck": {q["id"]: {"agree": True, "note": "ok"} for q in QUESTIONS},
            "dropped_handcheck": {}, "n3_style": {}}
@@ -260,11 +267,11 @@ def check(export) -> list[str]:
 
 @pytest.fixture(scope="module")
 def honest():
-    """Every cell but M12, built in order; Q14 and M14 drop an added guess."""
+    """Every cell, built in order; Q14 and M14 drop an added guess."""
     guess = "It is probably the [guessed] cause."
     extra = {"B05": guess}
     runs = {}
-    for i, name in enumerate(PREREG["order"][:10]):
+    for i, name in enumerate(PREREG["order"]):
         gated = PREREG["cells"][name.rsplit("-", 1)[0]].get("gate")
         model = Model(drop={guess}, extra=extra if gated else None)
         speech = 2.0 if name.startswith("M1-") else (2.5 if name.startswith("M14") else None)
@@ -279,11 +286,34 @@ def test_an_honest_export_is_valid_with_per_cell_verdicts(honest):
     assert cells["Q0"]["passed"] and cells["M0"]["passed"] and cells["M1"]["passed"]
     assert not cells["Q3"]["passed"]  # the scripted N3 only acknowledges
     assert cells["M14"]["latency"]["ok"] and cells["M14"]["passed"]
-    assert cells["M12"]["status"] == "not run" and "passed" not in cells["M12"]
+    assert cells["M12"]["status"] == "complete" and cells["M12"]["passed"]
+    assert [d["runs"] for d in export["summary"]["talker_deploys"]] == [
+        ["M0-1", "M0-2", "M1-1", "M1-2", "M14-1", "M14-2"], ["M12-1", "M12-2"]]
+    assert export["summary"]["talker_deploys"][1]["text_decoding"] == ["sample", "greedy"]
     r = export["summary"]["runs"]["Q14-1"]
     assert r["dropped"] == {"supported": 0, "unsupported": 1, "not_a_fact": 0} and r["unsupported_facts"] == 0
     assert export["summary"]["runs"]["Q3-1"]["styles"] == {"natural": 0, "stilted": 24}
     assert cells["Q3"]["paired"][0]["ok_difference"] == -12
+
+
+def test_a_cell_not_run_has_no_verdict(honest):
+    runs = copy.deepcopy(honest)
+    for name in ("M12-1", "M12-2"):
+        runs.pop(name)
+    export = export_of(runs)
+    assert check(export) == []
+    assert export["summary"]["cells"]["M12"]["status"] == "not run" and "passed" not in export["summary"]["cells"]["M12"]
+    assert len(export["summary"]["talker_deploys"]) == 1
+
+
+def test_a_deploy_note_is_printed_with_its_deploy_and_must_name_one(honest):
+    export = export_of(copy.deepcopy(honest))
+    export["meta"]["talker_deploy_notes"] = {"t9": "Redeployed with --cpu-shares 8192."}
+    assert check(export) == []
+    assert "started t9 (sources `server.py` y; text decodings sample, greedy): M12-1, M12-2. Redeployed" in \
+        chk.markdown(export)
+    export["meta"]["talker_deploy_notes"] = {"t5": "No such deploy."}
+    assert any("deploy note" in p for p in check(export))
 
 
 def test_a_gated_cell_over_the_latency_limit_fails(honest):
@@ -317,6 +347,8 @@ def test_negative_control_an_invented_identifier_without_hand_verdict(honest):
     (lambda r: r.update({"Q9-1": copy.deepcopy(r["Q1-1"])}), "not pre-registered"),
     (lambda r: r["Q0-1"]["meta"]["prereg_sha256"].update(n1_prompt="0" * 64), "hashes"),
     (lambda r: r["M1-2"]["meta"]["health_end"].update(started="t1"), "started"),
+    (lambda r: r["M12-2"]["sessions"][5]["session_updated"].update(x_text_decoding="sample"), "did not take effect"),
+    (lambda r: r["M12-1"]["sessions"][0]["session_updated"].pop("x_text_decoding"), "did not take effect"),
 ])
 def test_negative_controls_make_the_export_invalid(honest, mutate, expect):
     runs = copy.deepcopy(honest)

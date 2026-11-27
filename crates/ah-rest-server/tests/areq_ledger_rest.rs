@@ -89,6 +89,20 @@ fn roles(workspace: &Path) -> Vec<RepoRoles> {
     }]
 }
 
+/// Every `.org` file under `dir`.
+fn walk_org(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            out.extend(walk_org(&path));
+        } else if path.extension().is_some_and(|e| e == "org") {
+            out.push(path);
+        }
+    }
+    out
+}
+
 /// Propose a card as `ah agent areq propose` does, returning its key.
 fn propose(workspace: &Path, title: &str, conversation: &str) -> String {
     let input = WorkspaceReader::new(workspace, RolesSource::Fixed(roles(workspace))).read();
@@ -105,6 +119,7 @@ fn propose(workspace: &Path, title: &str, conversation: &str) -> String {
             conversation: Some(conversation.into()),
             status: CardStatus::Proposed,
             by: "manager".into(),
+            policy: Some("judgement".into()),
         },
         chrono::Utc::now(),
     )
@@ -251,6 +266,17 @@ async fn ledger_lists_filters_and_approves_over_rest() {
     assert_eq!(
         approved["approval"]["landing"]["branch"],
         "areq/approve-p-areq2"
+    );
+    // The approval left a journal entry for the Manager's next fork
+    // (Manager-Agent.md § Approving: "Each action appends a journal entry").
+    let journal: Vec<String> = walk_org(&ws.path().join(".ah/manager-journal"))
+        .into_iter()
+        .map(|p| std::fs::read_to_string(p).unwrap())
+        .collect();
+    assert!(
+        journal.iter().any(|e| e.starts_with("* AREQ approve: product:P-AREQ2")
+            && e.contains("branch:areq/approve-p-areq2")),
+        "{journal:?}"
     );
     let again = client.post(format!("{base}/areqs/{key}/approve")).send().await.unwrap();
     assert_eq!(again.status(), StatusCode::CONFLICT);

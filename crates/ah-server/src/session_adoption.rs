@@ -192,10 +192,12 @@ pub fn recording_awaits_its_recorder(recordings_dir: &Path, session_id: &str) ->
 /// session that ended long ago.
 ///
 /// A direct session (another machine registered it here and uploads its
-/// recording; [`ah_local_db::DirectSessions`]) is never spared: it has no
-/// recorder on this machine, the aggregator never decides it, and a spared
-/// row would stay `running` however long its origin is gone. It is
-/// interrupted as it was stopped before adoption existed; a live origin registers it again.
+/// recording; [`ah_local_db::DirectSessions`]) is never interrupted, with or
+/// without `recordings_dir`: its recorder runs on its origin, which decides
+/// how it stands and registers it again on its new connection, with the
+/// status it has there. A restart of this server stops none of them
+/// (operator decision of 2026-11-26, `specs/Auto-Daemonization.md`
+/// § Foreground reconnection, "Adoption", step 1).
 pub async fn interrupt_persisted_running_sessions(
     pool: &ah_local_db::AnyPool,
     tenant: &ah_local_db::TenantContext,
@@ -205,11 +207,10 @@ pub async fn interrupt_persisted_running_sessions(
 ) -> ah_local_db::Result<Vec<String>> {
     let sessions = ah_local_db::SessionStore::new(pool, tenant);
     let mut spared = live_runner_sessions.clone();
+    spared.extend(ah_local_db::DirectSessions::all_session_ids(pool).await?);
     if let Some(recordings_dir) = recordings_dir {
-        let direct: HashSet<String> =
-            ah_local_db::DirectSessions::all_session_ids(pool).await?.into_iter().collect();
         for row in sessions.list_by_status("running").await? {
-            if !direct.contains(&row.id) && recording_awaits_its_recorder(recordings_dir, &row.id) {
+            if !spared.contains(&row.id) && recording_awaits_its_recorder(recordings_dir, &row.id) {
                 spared.insert(row.id);
             }
         }

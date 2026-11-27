@@ -915,7 +915,10 @@ impl LocalTaskHarness {
             // A usage record (LRC-AREQ1) is not a scenario event.
             SessionEvent::LlmUsage { .. }
             | SessionEvent::AgentSessionReport { .. }
-            | SessionEvent::CostLineage { .. } => None,
+            | SessionEvent::CostLineage { .. }
+            // The published prevented-halts level (PHM-AREQ1) is derived
+            // state a surface displays, not a scenario event.
+            | SessionEvent::PreventedHalts { .. } => None,
         }
     }
 

@@ -126,9 +126,39 @@ pub struct ManagerTenantSlots {
     /// Held while a tenant's Manager is installed, so two requests of a
     /// tenant that has none yet install one Manager, not two.
     installing: Arc<tokio::sync::Mutex<()>>,
+    /// The user who first talked to each tenant's Manager, by tenant (the
+    /// default tenant included): the Manager's installer, whose identity its
+    /// credential carries as `sub` (FM23, [`crate::manager_consent::ManagerCredentials`]).
+    /// Recorded by [`ManagerTenantSlots::record_installer`] before the first
+    /// Manager session of the tenant is launched; first writer wins. Kept in
+    /// memory like the slots themselves: a restarted server has none until a
+    /// user talks to the Manager again, and a multi-tenant server mints no
+    /// Manager credential without one.
+    installers: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
 }
 
 impl ManagerTenantSlots {
+    /// Record `user` as `tenant`'s installer unless one is recorded.
+    pub fn record_installer(&self, tenant: &str, user: &str) {
+        if user.trim().is_empty() {
+            return;
+        }
+        self.installers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(tenant.to_string())
+            .or_insert_with(|| user.to_string());
+    }
+
+    /// The installer recorded for `tenant`.
+    pub fn installer_of(&self, tenant: &str) -> Option<String> {
+        self.installers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(tenant)
+            .cloned()
+    }
+
     fn slot(&self, tenant: &str) -> ManagerEvaluationSlot {
         self.slots
             .lock()
@@ -522,6 +552,9 @@ pub fn manager_task_request(
         "output": { "format": "text", "flavor": "native" },
         "agents": [agent],
         "labels": labels,
+        // Every session the Manager host launches is the Manager's
+        // (`specs/Session-Lifecycle.md` FES-AREQ10).
+        "originFrontEnd": ah_domain_types::OriginFrontEnd::Manager.as_str(),
     });
     if let Some(workdir) = workdir {
         request["workspace_path"] = workdir.into();
@@ -740,6 +773,13 @@ async fn install_for(state: &AppState, tenant: &str) -> anyhow::Result<()> {
                     spawn.feed_state.clone(),
                     config.manager_account.clone(),
                 )?;
+                // The default organization's Manager forks a baseline seeded
+                // by `ah manager tui` once one is registered (FM21).
+                let baseline = if tenant == ah_local_db::DEFAULT_TENANT_ID {
+                    baseline.with_adopted(config.manager_adopted.clone())
+                } else {
+                    baseline
+                };
                 mechanisms =
                     mechanisms.with(agent, Mechanism::ProxyFedBaseline, Arc::new(baseline));
             }
