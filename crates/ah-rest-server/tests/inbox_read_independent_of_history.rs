@@ -33,7 +33,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ah_rest_api_contract::{FilterQuery, SessionAgentQuestionKind, SessionEvent, SessionStatus};
+use ah_rest_api_contract::{
+    FilterQuery, ManagerRequest, SessionAgentQuestionKind, SessionEvent, SessionStatus,
+};
 use ah_rest_server::ServerConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
 use ah_rest_server::wait_state::{Stream, WaitStateRow};
@@ -44,6 +46,8 @@ use tracing_subscriber::layer::SubscriberExt as _;
 
 const HISTORY: usize = 10_000;
 const WAITING: usize = 5;
+/// The waiting session whose task stored Manager settings.
+const MANAGED: &str = "waiting-0";
 
 /// Per-test log file (AGENTS.md "Test writing guidelines").
 struct TestLog {
@@ -208,13 +212,20 @@ async fn inbox_read_is_independent_of_history() {
         let ended = (0..HISTORY).map(|n| (format!("history-{n:05}"), SessionStatus::Completed));
         let waiting = waiting_ids.iter().map(|id| (id.clone(), SessionStatus::Running));
         for (id, status) in ended.chain(waiting) {
+            // The first waiting session's task stored Manager settings, as
+            // the store writes them (`runtime_config`'s `manager_request`).
+            let runtime_config = (id == MANAGED).then(|| {
+                serde_json::json!({ "manager_request": { "autoAnswer": ["questions"] } })
+                    .to_string()
+            });
             sqlx::query(
-                "INSERT INTO sessions (id, org_id, status, started_at) \
-                 VALUES (?, ?, ?, '2026-11-18T00:00:00.000Z')",
+                "INSERT INTO sessions (id, org_id, status, started_at, runtime_config) \
+                 VALUES (?, ?, ?, '2026-11-18T00:00:00.000Z', ?)",
             )
             .bind(&id)
             .bind(org)
             .bind(status.to_string())
+            .bind(runtime_config)
             .execute(&mut *tx)
             .await
             .expect("insert a session");
@@ -340,6 +351,20 @@ async fn inbox_read_is_independent_of_history() {
         (None, 0),
         "every row is complete"
     );
+    // Each item carries its session's Manager settings, from the roster,
+    // with no read of the session (FM25; the evaluation scheduler needs no
+    // GET per item).
+    for item in &inbox.items {
+        let expected = (item.session.id == MANAGED).then(|| ManagerRequest {
+            auto_answer: vec![ah_domain_types::AutoAnswerCategory::Questions],
+            ..ManagerRequest::default()
+        });
+        assert_eq!(
+            item.manager, expected,
+            "{}'s manager block",
+            item.session.id
+        );
+    }
 
     // A claim's check reads the one item.
     let item = inbox.items[0].id.clone();
