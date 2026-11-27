@@ -1079,7 +1079,7 @@
     - spec: specs/Department-SaaS-Connectors.md
       sections: Approval Proposals ("Who may decide", new paragraph "Which person a signed-in principal is"); Key Integration Tests
       summary: A signed-in principal deciding a proposal is mapped to an org person by the identity chain of Organizational-Context.md § Identity-resolution chain, through the same function the grantee resolver uses: the `ah_user_ids` account match first, then the person whose `[[people]].chat` equals one of the principal's active chat bindings in the caller's tenant; the account match wins when both match, a revoked or other-tenant binding matches nobody, and the Telegram-handle caveat applies. Stated as not reachable today (multi-tenant servers answer 404 to proposals; single-user decisions carry no JWT principal).
-      commits: (uncommitted 2026-11-27; the reviewer fills in the SHA on commit)
+      commits: ea0d860be1
       approval: pending
 
 *** Verification
