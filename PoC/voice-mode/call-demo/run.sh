@@ -31,6 +31,7 @@ if [[ "${1:-}" == serve ]]; then
     --stt http://gpu-server-002.home.arpa:8771 --stt-model deepdml/faster-whisper-large-v3-turbo-ct2 \
     --llm http://gpu-server-001.home.arpa:8080/v1 \
     --tts http://gpu-server-002.home.arpa:8772/v1 \
+    --tts-bg http://gpu-server-002.home.arpa:8773/v1 \
     --static "$HOME/call-demo.noindex/webui-labs" \
     "$@"
 fi

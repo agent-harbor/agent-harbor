@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 #
 # Stage a call from a shell: every page open on the call server rings.
-#   ./ring.sh [--kind urgent|call_request] [--in SECS] [--talker minicpm|cascade] [--server URL]
+#   ./ring.sh [--kind urgent|call_request] [--in SECS]
+#             [--talker minicpm|cascade|cascade-bg-piper|cascade-bg-bgtts] [--server URL]
 # The server defaults to http://127.0.0.1:8790 (run this on the host that runs it,
 # or through an ssh tunnel to it). Standard tools only: curl.
 set -euo pipefail
@@ -40,9 +41,12 @@ done
   echo "--kind is urgent or call_request" >&2
   exit 2
 }
-[[ "$TALKER" == minicpm || "$TALKER" == cascade ]] || {
-  echo "--talker is minicpm or cascade" >&2
+case "$TALKER" in
+minicpm | cascade | cascade-bg-piper | cascade-bg-bgtts) ;;
+*)
+  echo "--talker is minicpm, cascade, cascade-bg-piper or cascade-bg-bgtts" >&2
   exit 2
-}
+  ;;
+esac
 exec curl -fsS -X POST -H 'Content-Type: application/json' \
   --data "{\"kind\":\"$KIND\",\"delay_s\":$DELAY,\"talker\":\"$TALKER\"}" "$SERVER/call-demo/ring"

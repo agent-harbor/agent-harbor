@@ -1,0 +1,261 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+"""The Bulgarian cascades as call talker choices (cascade-bg-piper,
+cascade-bg-bgtts): the choice reaches the parts factory, the call runs in
+Bulgarian (call_mode.BULGARIAN), the talker's STT request carries
+language=bg, large-v3 and the Bulgarian test's identifier prompt, and the
+TTS request names the Bulgarian service's model and voice.
+
+Doubles, and why each is justified:
+- test_cascade.Stubs: local aiohttp services in the OpenAI shapes the real
+  STT, chat model and TTS speak; the real ones run on the GPU servers, which
+  no automated test may use. They record every request, which is what is
+  under test here.
+- fake_talker.py (test_realtime.Server) stands in for the talker in the call
+  server tests, over a real WebSocket, and records the items it was sent
+  (the Bulgarian brief and opening).
+- PromptSTT, ScriptedDetector: recognition and turn detection are not under
+  test; PromptSTT records the prompt the conductor passes.
+Nothing is played and no microphone is opened.
+"""
+
+import argparse
+import asyncio
+import io
+import re
+import sys
+from pathlib import Path
+
+import pytest
+
+import call_server
+from call_mode import BULGARIAN, ENGLISH
+from call_server import BG_TALKERS, TALKER_CHOICES, TALKERS, Brief, CallServer, Parts, summary_for
+from cascade import CascadedTalker
+from conductor import parse_args
+from talker_prompts import brief_item
+from talkers import RealtimeTalker
+from talker_prompts_bg import BG_STT_HINT
+from test_call_server import next_json
+from test_cascade import Stubs, collect
+from test_conductor import ScriptedDetector
+from test_realtime import Server
+from timeline import Timeline
+
+POC = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(POC / "latency" / "tests"))
+from testlog import testlog  # noqa: E402,F401 - autouse: every test here writes its own log file
+IDS = ["infra#2492", "gpu-server-002", "x_text_decoding"]
+
+
+class PromptSTT:
+    """Recognition stand-in that records the prompt it was given."""
+
+    def __init__(self, texts):
+        self.texts, self.prompts = list(texts), []
+
+    async def transcribe(self, pcm, prompt=None):
+        self.prompts.append(prompt)
+        await asyncio.sleep(0.01)
+        return self.texts.pop(0) if self.texts else ""
+
+    async def close(self):
+        pass
+
+
+def brief(kind, identifiers=(), summary_bg="Резюме на брифа."):
+    return Brief(kind=kind, title="Fixture title", situation="Fixture situation.",
+                 questions=[{"question": "A or B?", "options": ["A", "B"], "recommendation": "B"}],
+                 markdown="# Call brief: Fixture title\n", summary="Fixture summary.",
+                 why_now="Fixture why now." if kind == "urgent" else None, identifiers=list(identifiers),
+                 summary_bg=summary_bg)
+
+
+# -- the language profile -----------------------------------------------------------
+
+
+def test_the_bulgarian_hint_is_the_bulgarian_tests_own():
+    fixture = (POC / "bulgarian" / "fixture.py").read_text()
+    hint = re.search(r'^BG_HINT = "(.*)"$', fixture, re.M).group(1)
+    assert BG_STT_HINT == hint
+    # The prompt is the test's "ids+bg": the identifier list, ". ", the hint.
+    assert BULGARIAN.stt_prompt(IDS) == f"{', '.join(IDS)}. {hint}"
+    assert BULGARIAN.stt_prompt([]) == hint
+    assert ENGLISH.stt_prompt(IDS) == ", ".join(IDS) and ENGLISH.stt_prompt([]) is None
+
+
+@pytest.mark.parametrize("text, ends", [
+    ("Добре, довиждане.", True), ("Чао!", True), ("Това е всичко, благодаря.", True),
+    ("Край на разговора.", True), ("Затварям.", True), ("Okay, goodbye.", True),
+    ("Да кажем довиждане на стария клон?", False), ("Затварям ли задачата сега или после?", False),
+    ("Кой ще затвори задачата?", False), ("Изберете вариант А.", False),
+])
+def test_bulgarian_end_phrases(text, ends):
+    assert BULGARIAN.end(text) is ends
+    if not re.search("[A-Za-z]", text):
+        assert ENGLISH.end(text) is False  # an English call does not end on Bulgarian words
+
+
+@pytest.mark.parametrize("text, moves", [
+    ("Следващата точка.", True), ("Добре, нататък.", True), ("Пропусни това.", True),
+    ("Да минем на следващата.", True), ("Next.", True),
+    ("Какво е следващото?", False), ("Следващата стъпка е тестът.", False),
+])
+def test_bulgarian_next_phrases(text, moves):
+    assert BULGARIAN.next(text) is moves
+
+
+def test_bulgarian_promises_and_texts():
+    assert BULGARIAN.promised("Мисля, че е опашката, но нека проверя.")
+    assert BULGARIAN.promised("Let me check.") and not BULGARIAN.promised("Вариант А е препоръката.")
+    for text in (*BULGARIAN.openings.values(), BULGARIAN.note_template, BULGARIAN.follow_up,
+                 BULGARIAN.next_item(2, 3), BULGARIAN.so_far([{"title": "T", "decisions": ["A"]}], 2, 3),
+                 BULGARIAN.instructions("Harbor")):
+        assert re.search("[а-яА-Я]{4}", text), text[:60]
+    # The machine markers stay as the English ones are, for the talker and the tests that match them.
+    assert BULGARIAN.openings["urgent"].startswith("[call opens]")
+    assert BULGARIAN.note_template.startswith("[from the agent] {note}")
+    assert BULGARIAN.next_item(2, 3).startswith("[next item]") and "2 от 3" in BULGARIAN.next_item(2, 3)
+    instructions = BULGARIAN.instructions("Harbor")
+    assert "Ти си Harbor" in instructions and '"[call brief]"' in instructions and '"[from the agent]"' in instructions
+    assert "Нека проверя." in instructions and "{" not in instructions  # every placeholder filled
+    with pytest.raises(ValueError):
+        BULGARIAN.opening("other")
+
+
+# -- the talker choices -----------------------------------------------------------
+
+
+def test_the_choices_and_their_labels():
+    assert TALKERS == ("minicpm", "cascade", "cascade-bg-piper", "cascade-bg-bgtts")
+    assert BG_TALKERS == ("cascade-bg-piper", "cascade-bg-bgtts")
+    assert TALKER_CHOICES["cascade-bg-piper"]["label"] == "Cascade (bg, Piper)"
+    assert TALKER_CHOICES["cascade-bg-bgtts"]["label"] == "Cascade (bg, BgTTS)"
+    assert [TALKER_CHOICES[t]["tts_model"] for t in BG_TALKERS] == ["piper-bg", "bgtts"]
+    b = brief("urgent")
+    assert summary_for(b, "cascade-bg-bgtts") == "Резюме на брифа." and summary_for(b, "cascade") == "Fixture summary."
+    assert summary_for(brief("urgent", summary_bg=None), "cascade-bg-piper") == "Fixture summary."
+    with pytest.raises(ValueError):
+        CallServer(None, brief, talkers=("minicpm", "cascade-xx"))
+
+
+def opts(**kw):
+    base = dict(stt="http://stt:8771", llm="http://llm:8080/v1", llm_model="local-default", name="Harbor",
+                tts="http://tts:8772/v1", tts_bg="http://bg:8773/v1", stt_bg_model="Systran/faster-whisper-large-v3")
+    return argparse.Namespace(**{**base, **kw})
+
+
+@pytest.mark.parametrize("choice, model", [("cascade-bg-piper", "piper-bg"), ("cascade-bg-bgtts", "bgtts")])
+def test_the_factory_builds_each_bulgarian_cascade(choice, model):
+    t = call_server.bg_cascade_talker(opts(), choice, brief("urgent", IDS))
+    assert isinstance(t, CascadedTalker)
+    assert (t.tts_url, t.tts_model, t.voice) == ("http://bg:8773/v1", model, "dimitar")
+    assert (t.stt_model, t.stt_language) == ("Systran/faster-whisper-large-v3", "bg")
+    assert t.stt_prompt == BULGARIAN.stt_prompt(IDS) and t.instructions == BULGARIAN.instructions("Harbor")
+    assert t.warm_text == "Здравей."
+    with pytest.raises(RuntimeError, match="--tts-bg"):
+        call_server.bg_cascade_talker(opts(tts_bg=None), choice, brief("urgent"))
+
+
+async def test_the_talkers_stt_and_tts_requests_carry_the_bulgarian_settings():
+    async with Stubs(heard="Има ли провален тест?", reply="Не, нищо не се е провалило. Чака на опашката.") as s:
+        await s.talker.close()
+        base = s.talker.stt_url
+        t = CascadedTalker(stt_url=base, llm_url=f"{base}/v1", tts_url=f"{base}/v1",
+                           instructions=BULGARIAN.instructions("Harbor"), stt_model="Systran/faster-whisper-large-v3",
+                           tts_model="bgtts", voice="dimitar", stt_language="bg", stt_prompt=BULGARIAN.stt_prompt(IDS))
+        s.talker = t
+        await t.connect()
+        await t.begin_user_audio()
+        await t.append(b"\0\0" * 16000)
+        await t.commit_and_respond()
+        seen = await collect(t)
+        sent = s.stt_bodies[0]
+        assert sent["language"] == "bg" and sent["model"] == "Systran/faster-whisper-large-v3"
+        assert sent["prompt"] == f"{', '.join(IDS)}. {BG_STT_HINT}"
+        assert s.chat_bodies[0]["messages"][0]["content"] == BULGARIAN.instructions("Harbor")
+        assert s.chat_bodies[0]["messages"][-1] == {"role": "user", "content": "Има ли провален тест?"}
+        assert s.tts_texts == ["Не, нищо не се е провалило.", "Чака на опашката."]
+        assert seen[-1].status == "completed" and any(e.kind == "audio" for e in seen)
+
+
+async def test_the_english_cascade_is_unchanged():
+    async with Stubs() as s:  # the default talker: no language other than en, no prompt
+        await s.talker.begin_user_audio()
+        await s.talker.append(b"\0\0" * 1600)
+        await s.talker.commit_and_respond()
+        await collect(s.talker)
+        assert s.stt_bodies[0]["language"] == "en" and "prompt" not in s.stt_bodies[0]
+
+
+# -- a Bulgarian call end to end, on the fake talker ----------------------------------
+
+
+class Harness:
+    """test_call_server.Harness with the factory recording its brief, and PromptSTT."""
+
+    def __init__(self, talker_server, stt_texts=(), script=None, **server_kw):
+        self.talker_server, self.stt_texts, self.script = talker_server, list(stt_texts), script or {}
+        self.asked, self.stts = [], []
+        self.call_server = CallServer(self.parts, lambda kind: brief(kind, IDS), log=lambda *_: None, **server_kw)
+
+    async def parts(self, kind, b, choice):
+        self.asked.append((choice, b.title))
+        talker = RealtimeTalker(self.talker_server.url, instructions="x")
+        await talker.connect()
+        stt = PromptSTT(self.stt_texts)
+        self.stts.append(stt)
+        return Parts(args=parse_args(["--note-grace", "0.3"]), talker=talker, stt=stt, brain=None,
+                     detector=ScriptedDetector(self.script), timeline=Timeline(out=io.StringIO()))
+
+    async def __aenter__(self):
+        from aiohttp import ClientSession
+        from aiohttp.test_utils import TestServer
+
+        self.server = TestServer(self.call_server.app())
+        await self.server.start_server()
+        self.http = ClientSession()
+        return self
+
+    async def __aexit__(self, *exc):
+        await self.http.close()
+        await self.server.close()
+
+    async def page(self):
+        ws = await self.http.ws_connect(self.server.make_url("/call-demo/ws"))
+        return ws, await ws.receive_json(timeout=5)
+
+
+async def test_a_bulgarian_call_runs_in_bulgarian():
+    async with Server("subset", canned="Здравей.") as talker:
+        talker.args.speed = 20.0
+        async with Harness(talker, stt_texts=["Добре, довиждане."], script={5: "start", 30: "end"}) as h:
+            page, hello = await h.page()
+            assert [t["id"] for t in hello["talkers"]] == list(TALKERS)
+            assert {t["id"]: t["label"] for t in hello["talkers"]}["cascade-bg-piper"] == "Cascade (bg, Piper)"
+            await page.send_json({"type": "stage", "kind": "urgent", "delay_s": 0, "talker": "cascade-bg-piper"})
+            ring = await next_json(page, "ring")
+            assert ring["talker"] == "cascade-bg-piper"
+            await page.send_json({"type": "answer", "call_id": ring["call_id"]})
+            await next_json(page, "transcript")  # the opening
+            for _ in range(60):
+                await page.send_bytes(bytes(640))
+                await asyncio.sleep(0.01)
+            ended = await next_json(page, "ended", timeout=20)
+            assert ended["reason"] == "user_requested"  # the Bulgarian end phrase ended it
+            items = talker.sessions[0].items
+            assert items[0] == ("text", "system", brief_item("Резюме на брифа."))  # the Bulgarian summary
+            assert items[1] == ("text", "system", BULGARIAN.openings["urgent"])
+            assert h.asked == [("cascade-bg-piper", "Fixture title")]
+            assert h.stts[0].prompts == [BULGARIAN.stt_prompt(IDS)]  # the assistant's copy: ids + hint
+            await page.close()
+
+
+async def test_bulgarian_choices_are_offered_only_with_a_bulgarian_tts():
+    english_only = tuple(t for t in TALKERS if t not in BG_TALKERS)
+    async with Server("subset") as talker, Harness(talker, talkers=english_only) as h:
+        page, hello = await h.page()
+        assert [t["id"] for t in hello["talkers"]] == ["minicpm", "cascade"]
+        problem = await h.call_server.stage("urgent", 0, "cascade-bg-bgtts")
+        assert problem == "talker must be one of minicpm, cascade" and h.asked == []
+        await page.close()

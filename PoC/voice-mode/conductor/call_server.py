@@ -17,7 +17,8 @@ captured (specs/Voice-Channel.md, "WebUI And Desktop Voice Surfaces").
 Page protocol. Text messages are JSON; binary messages are audio.
 
     page -> server
-      {"type": "stage", "kind": "urgent"|"call_request", "delay_s": 0..300, "talker": "minicpm"|"cascade"}
+      {"type": "stage", "kind": "urgent"|"call_request", "delay_s": 0..300,
+       "talker": "minicpm"|"cascade"|"cascade-bg-piper"|"cascade-bg-bgtts"}   (one of hello's talkers)
       {"type": "answer", "call_id": ...}
       {"type": "decline"|"later"|"text_me", "call_id": ...}
       {"type": "hangup"}
@@ -32,7 +33,9 @@ Page protocol. Text messages are JSON; binary messages are audio.
               accepted only during the call this page answered
       (ping and player_stats are heard only from the page in the call; others are ignored)
     server -> page
-      {"type": "hello", "kinds": [...], "pages": n}     n: the pages connected, this one included
+      {"type": "hello", "kinds": [...], "pages": n, "talkers": [{"id", "label", "language"}]}
+                                                  n: the pages connected, this one included; talkers: the
+                                                  choices this server offers (TALKER_CHOICES), in order
       {"type": "pages", "count": n}               when a page connects or goes (window 2: two tabs rang)
       {"type": "warming", "state": "preparing"|"ready"|"failed", "talker", "secs"?, "error"?}
                                                   the staged call's parts being prepared (the cold-start guard)
@@ -83,13 +86,42 @@ from typing import Awaitable, Callable
 from aiohttp import WSMsgType, web
 
 from audio_io import FRAME_BYTES
-from call_mode import KINDS, CallConductor, WsOutput, next_item_text, so_far_text, talker_is_shared
+from call_mode import LANGUAGES, KINDS, CallConductor, WsOutput, talker_is_shared
 from talker_prompts import brief_item
 from call_record import CallRecord
 
 # The live responders the page can choose per call (answers of 2026-11-25,
-# Q2 (c)): the speech-to-speech talker, or STT -> chat model -> TTS (cascade.py).
-TALKERS = ("minicpm", "cascade")
+# Q2 (c)): the speech-to-speech talker, or STT -> chat model -> TTS (cascade.py);
+# and the two Bulgarian cascades (the operator, 2026-11-26): voice-stt's
+# Whisper large-v3 pinned to Bulgarian with the Bulgarian test's identifier
+# prompt -> Qwen -> a Bulgarian voice from ../bg-tts (its server.py), replying
+# in Bulgarian (call_mode.BULGARIAN). `label` is what the page shows; `cascade`
+# marks a talker that serves several clients (an inbox item's next talker is
+# prepared ahead); `tts_model`/`voice` are the Bulgarian service's.
+TALKER_CHOICES = {
+    "minicpm": {"label": "MiniCPM-o (speech to speech)", "language": "en", "cascade": False},
+    "cascade": {"label": "Cascade (Kokoro)", "language": "en", "cascade": True},
+    "cascade-bg-piper": {"label": "Cascade (bg, Piper)", "language": "bg", "cascade": True,
+                         "tts_model": "piper-bg", "voice": "dimitar"},
+    "cascade-bg-bgtts": {"label": "Cascade (bg, BgTTS)", "language": "bg", "cascade": True,
+                         "tts_model": "bgtts", "voice": "dimitar"},
+}
+TALKERS = tuple(TALKER_CHOICES)
+BG_TALKERS = tuple(t for t, c in TALKER_CHOICES.items() if c["language"] == "bg")
+
+
+def language_of(talker: str):
+    """The call language (call_mode.CallLanguage) of a talker choice."""
+    return LANGUAGES[TALKER_CHOICES[talker]["language"]]
+
+
+def summary_for(brief, talker: str) -> str:
+    """The brief summary the talker gets: the Bulgarian one for a Bulgarian talker when
+    the brief has it (the demo brief does), else the brief's own (the talker replies
+    in Bulgarian from an English brief)."""
+    if language_of(talker).code == "bg" and getattr(brief, "summary_bg", None):
+        return brief.summary_bg
+    return brief.summary
 
 MAX_RING_DELAY_S = 300
 RING_TIMEOUT_S = 45  # Voice-Channel.md [voice.call] ring_timeout_s
@@ -138,6 +170,7 @@ class Brief:
     summary: str
     why_now: str | None = None
     identifiers: list = field(default_factory=list)  # the STT prompt for the call
+    summary_bg: str | None = None  # the summary in Bulgarian, for a Bulgarian talker (summary_for)
 
 
 @dataclass
@@ -180,8 +213,14 @@ class CallServer:
     def __init__(self, parts_factory: PartsFactory, brief_provider: BriefProvider, *,
                  max_duration: float = 600.0, ring_timeout: float = RING_TIMEOUT_S, records=None, static_dir=None,
                  log=print, warm: bool = True, host_sampler=None, keep_warm=None, keep_warm_every: float = 240.0,
-                 items_provider=None):
+                 items_provider=None, talkers=TALKERS):
         self.parts_factory = parts_factory
+        # The talker choices this server offers (a subset of TALKERS): the Bulgarian
+        # cascades only when a Bulgarian TTS service is configured (main's --tts-bg).
+        unknown = [t for t in talkers if t not in TALKER_CHOICES]
+        if unknown:
+            raise ValueError(f"unknown talker choices: {unknown}")
+        self.talkers = tuple(talkers)
         # An inbox call's briefs (kind -> [Brief]), or None: every call has one brief.
         self.items_provider = items_provider
         self.warm = warm
@@ -263,8 +302,8 @@ class CallServer:
         indexes (default: a random one, recorded in the call record)."""
         if kind not in KINDS:
             return f"kind must be one of {', '.join(KINDS)}"
-        if talker not in TALKERS:
-            return f"talker must be one of {', '.join(TALKERS)}"
+        if talker not in self.talkers:
+            return f"talker must be one of {', '.join(self.talkers)}"
         if self.items_provider is not None:
             arm = arm or "reset"
             if arm not in ARMS:
@@ -350,7 +389,8 @@ class CallServer:
                 # (a second conversation would swap its KV cache); Answer refuses the call.
                 warm["error"] = "the talker is in use by another client"
                 return parts
-            await parts.talker.inject_text(brief_item(brief.summary), role="system", respond=False)
+            await parts.talker.inject_text(brief_item(summary_for(brief, ring.talker)), role="system",
+                                           respond=False)
             if hasattr(parts.talker, "warm"):
                 warm.update(await parts.talker.warm())
             warm["ok"] = "error" not in warm
@@ -415,7 +455,9 @@ class CallServer:
         self.pages.add(ws)
         if self.keep_warm is not None and (self._keeping_warm is None or self._keeping_warm.done()):
             self._keeping_warm = asyncio.create_task(self._keep_warm_loop())
-        hello = {"type": "hello", "kinds": list(KINDS), "pages": len(self.pages)}
+        hello = {"type": "hello", "kinds": list(KINDS), "pages": len(self.pages),
+                 "talkers": [{"id": t, "label": TALKER_CHOICES[t]["label"], "language": TALKER_CHOICES[t]["language"]}
+                             for t in self.talkers]}
         if self.items_provider is not None:
             hello.update(items=len(self.items_provider("call_request")), arms=list(ARMS))
         await ws.send_json(hello)
@@ -554,9 +596,10 @@ class CallServer:
         if max_duration and ring.answered_at:
             max_duration = max(1.0, max_duration - (time.time() - ring.answered_at))  # the call's, not the item's
         conductor = CallConductor(parts.args, parts.talker, parts.stt, parts.brain, parts.timeline, parts.detector,
-                                  kind=ring.kind, summary=brief.summary, emit=ring.emit, max_duration=max_duration,
-                                  stt_ids=brief.identifiers, record=ring.record, primed=primed,
-                                  multi=bool(ring.items), opening=opening, stitch=stitch)
+                                  kind=ring.kind, summary=summary_for(brief, ring.talker), emit=ring.emit,
+                                  max_duration=max_duration, stt_ids=brief.identifiers, record=ring.record,
+                                  primed=primed, multi=bool(ring.items), opening=opening, stitch=stitch,
+                                  language=language_of(ring.talker))
         ring.parts = parts
         ring.conductor = conductor
         ws = ring.answered_by
@@ -629,7 +672,7 @@ class CallServer:
                     self.log(f"{ring.call_id}: no assistant session prepared ahead: {e}")
 
             ring.tasks.append(asyncio.create_task(session()))
-        if ring.talker == "cascade":
+        if TALKER_CHOICES[ring.talker]["cascade"]:
             ring.next_prepared = asyncio.create_task(self._prepare(ring, brief=ring.items[ring.item_idx + 1]))
 
     async def _prepare_after_close(self, ring, brief, tries=3, wait=1.0):
@@ -662,7 +705,7 @@ class CallServer:
         brief = ring.items[idx]
         if ring.arm == "long":
             await self._open_item(ring, idx, ring.parts)
-            await ring.conductor.next_item(brief.summary, idx + 1, len(ring.items))
+            await ring.conductor.next_item(summary_for(brief, ring.talker), idx + 1, len(ring.items))
             return
         # The reset arm: a fresh talker and assistant session, with the "so far" stitch.
         old_conductor, old_parts, old_output = ring.conductor, ring.parts, ring.output
@@ -684,11 +727,12 @@ class CallServer:
                                       {"type": "error", "message": f"the next item could not start: {e}"})
             await old_conductor.end("transport_lost")  # its tasks are stopped; ending it ends the call
             return
-        stitch = so_far_text([{"title": i["title"], "decisions": i["decisions"], "open": i["open"]}
-                              for i in ring.item_info], next_n=idx + 1, of=len(ring.items))
+        language = language_of(ring.talker)
+        stitch = language.so_far([{"title": i["title"], "decisions": i["decisions"], "open": i["open"]}
+                                  for i in ring.item_info], idx + 1, len(ring.items))
         await self._open_item(ring, idx, parts)
         await self._start_conductor(ring, parts, primed=True, at=time.time(),
-                                    opening=next_item_text(idx + 1, len(ring.items)), stitch=stitch)
+                                    opening=language.next_item(idx + 1, len(ring.items)), stitch=stitch)
         self._prepare_next_item(ring)
 
     async def _finish(self, reason):
@@ -836,7 +880,8 @@ def demo_brief_provider(call_demo_dir):
         why_now = f"{b.why_now.text} {b.why_now.cost_of_waiting}" if b.why_now else None
         return Brief(kind=kind, title=b.title, situation=b.situation.replace("`", ""), questions=questions,
                      markdown=demo_brief.markdown(kind), summary=demo_brief.talker_summary(kind),
-                     why_now=why_now, identifiers=list(demo_brief.IDENTIFIERS))
+                     why_now=why_now, identifiers=list(demo_brief.IDENTIFIERS),
+                     summary_bg=demo_brief.talker_summary_bg(kind))
 
     return provide
 
@@ -882,6 +927,24 @@ def dirs_items_provider(brief_dirs):
     return lambda kind: [p(kind) for p in providers]
 
 
+def bg_cascade_talker(opts, choice, brief):
+    """A Bulgarian cascade (TALKER_CHOICES): voice-stt's large-v3 pinned to Bulgarian with
+    the Bulgarian test's identifier prompt, Qwen with the Bulgarian call instructions,
+    and the Bulgarian TTS service's model for `choice`."""
+    from call_mode import BULGARIAN
+    from cascade import CascadedTalker
+
+    if not opts.tts_bg:
+        raise RuntimeError(f"{choice} needs the Bulgarian TTS service (--tts-bg)")
+    c = TALKER_CHOICES[choice]
+    return CascadedTalker(stt_url=opts.stt, llm_url=opts.llm, tts_url=opts.tts_bg, stt_model=opts.stt_bg_model,
+                          llm_model=opts.llm_model, tts_model=c["tts_model"], voice=c["voice"],
+                          instructions=BULGARIAN.instructions(opts.name), name=f"{choice}:{opts.llm_model}",
+                          stt_language=BULGARIAN.stt_language,
+                          stt_prompt=BULGARIAN.stt_prompt(getattr(brief, "identifiers", None) or []),
+                          warm_text="Здравей.")
+
+
 def real_parts_factory(opts):
     """The call's real parts: the talker, STT and brain at opts' URLs, Silero VAD + Smart Turn."""
     from brain_client import BrainClient
@@ -892,22 +955,29 @@ def real_parts_factory(opts):
     from timeline import Timeline
     from turns import TurnDetector
 
-    async def make(kind, _brief, choice):
+    async def make(kind, brief, choice):
         args = parse_args(["--note-grace", str(opts.note_grace), "--vad-stop-secs", str(opts.vad_stop_secs),
                            "--smart-turn", opts.smart_turn, "--rebuffer-secs", str(opts.rebuffer_secs), "--quiet"])
+        stt_model, stt_language = opts.stt_model, "en"
         if choice == "cascade":
             from cascade import CascadedTalker
 
             talker = CascadedTalker(stt_url=opts.stt, llm_url=opts.llm, tts_url=opts.tts, stt_model=opts.stt_model,
                                     llm_model=opts.llm_model, voice=opts.tts_voice,
                                     instructions=call_talker_instructions(opts.name))
+        elif choice in BG_TALKERS:
+            talker = bg_cascade_talker(opts, choice, brief)
+            stt_model, stt_language = opts.stt_bg_model, "bg"
         else:
             talker = make_talker(opts.talker, instructions=call_talker_instructions(opts.name),
                                  prefill="incremental")
         stt = brain = None
         try:
             await talker.connect()
-            stt = make_stt(opts.stt, opts.stt_model)
+            # The thinking assistant's copy of the user's words: in a Bulgarian call,
+            # the same model and language as the talker's own STT (call_mode.CallConductor
+            # adds the identifier prompt and the Bulgarian hint).
+            stt = make_stt(opts.stt, stt_model, language=stt_language)
             if stt is not None:
                 await stt.warm()
             if opts.brain != "none":
@@ -939,6 +1009,10 @@ def main(argv=None):
     ap.add_argument("--llm-model", default="local-default")
     ap.add_argument("--tts", help="the cascaded talker's TTS, OpenAI-compatible base URL (.../v1)")
     ap.add_argument("--tts-voice", default="af_heart")
+    ap.add_argument("--tts-bg", help="the Bulgarian TTS service, OpenAI-compatible base URL (.../v1; ../bg-tts): "
+                                     "offers the Bulgarian cascades, cascade-bg-piper and cascade-bg-bgtts")
+    ap.add_argument("--stt-bg-model", default="Systran/faster-whisper-large-v3",
+                    help="the STT model of a Bulgarian call (the Bulgarian test's best condition)")
     ap.add_argument("--records", default=str(Path.home() / "call-demo.noindex" / "records"),
                     help="where call records are kept (0700); 'none' keeps none")
     ap.add_argument("--static", help="the WebUI's prebuilt bundle to serve (built elsewhere with VITE_AH_LABS=1)")
@@ -1007,6 +1081,7 @@ def main(argv=None):
                         static_dir=opts.static, warm=not opts.no_warm,
                         keep_warm=keep_warm if opts.llm and opts.keep_warm_every > 0 else None,
                         keep_warm_every=opts.keep_warm_every, items_provider=items,
+                        talkers=TALKERS if opts.tts_bg else tuple(t for t in TALKERS if t not in BG_TALKERS),
                         host_sampler=lambda sink: HostSampler(
                             [h for h in opts.sample_hosts.split(",") if h], every=opts.sample_every, sink=sink,
                             http=dict(p.split("=", 1) for p in opts.sample_http.split(",") if "=" in p)))
