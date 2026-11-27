@@ -1161,6 +1161,8 @@ struct LiveCommands {
     ladder: Option<LadderEventForwarder>,
     /// Background-launch reports no monitored command matched yet.
     pending_launches: VecDeque<(Instant, BackgroundLaunch)>,
+    /// How many periodic checks ran: the idle floor's test counts them.
+    checks_run: Arc<std::sync::atomic::AtomicU64>,
     /// The taken-over commands of an `auto_background` delivery: Agent Harbor
     /// owns their trees, so [`Self::finish`] terminates and reaps them at
     /// session end ([`BackgroundProcessManager::terminate_all`]). Configured
@@ -1326,6 +1328,7 @@ impl LiveCommands {
             clock,
             ladder,
             pending_launches: VecDeque::new(),
+            checks_run: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             background,
             takeover,
             behaviour,
@@ -1340,7 +1343,13 @@ impl LiveCommands {
     async fn run(mut self, mut inputs: mpsc::UnboundedReceiver<LiveInput>) {
         let mut tick = tokio::time::interval(self.config.sampling_interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Whether an input arrived since the last check. A session with no
+        // command running, nothing taken over and nothing standing has
+        // nothing for a tick to decide, so it sleeps until its next input
+        // instead of waking every sampling interval.
+        let mut unchecked = true;
         loop {
+            let ticking = unchecked || self.needs_ticks();
             tokio::select! {
                 input = inputs.recv() => match input {
                     Some(LiveInput::Shutdown(done)) => {
@@ -1350,15 +1359,30 @@ impl LiveCommands {
                         }
                         return;
                     }
-                    Some(input) => self.handle(input),
+                    Some(input) => {
+                        self.handle(input);
+                        unchecked = true;
+                    }
                     None => {
                         self.finish().await;
                         return;
                     }
                 },
-                _ = tick.tick() => self.check(),
+                _ = tick.tick(), if ticking => {
+                    self.check();
+                    unchecked = false;
+                }
             }
         }
+    }
+
+    /// Whether a check has anything to find that only time can bring: a
+    /// command to watch, a taken-over tree's deadline, or a behavioural
+    /// conclusion that stands or may stand.
+    fn needs_ticks(&self) -> bool {
+        !self.commands.is_empty()
+            || !self.background.is_empty()
+            || self.behaviour.checks_need_time()
     }
 
     fn handle(&mut self, input: LiveInput) {
@@ -1895,6 +1919,7 @@ impl LiveCommands {
 
     /// One tick: notice commands whose process is gone, and check the rest.
     fn check(&mut self) {
+        self.checks_run.fetch_add(1, Ordering::Relaxed);
         let mut gone = Vec::new();
         let mut exited = Vec::new();
         for (key, command) in &mut self.commands {
@@ -5729,6 +5754,49 @@ mod tests {
     ///    something else, or it writes a file;
     ///  * its summary names the closed-vocabulary pattern and the count, and
     ///    carries none of the text the agent assembled.
+    /// RA-M4: a session with no command running, nothing taken over and
+    /// nothing standing does not tick; an input, or a command, wakes it.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn an_idle_session_runs_no_periodic_checks() {
+        let evidence = tempfile::tempdir().expect("evidence dir");
+        let config = AntiHaltingConfig::default()
+            .with_sampling_interval(Duration::from_millis(20))
+            .with_evidence_dir(evidence.path());
+        let setup = LiveAntiHaltingSetup::new(config, "ses_idle_floor");
+        let live = LiveCommands::new(setup, Arc::new(AtomicUsize::new(0)));
+        let checks = Arc::clone(&live.checks_run);
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let task = tokio::spawn(live.run(receiver));
+
+        // The start-up check, then silence: 1 s is fifty sampling intervals.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let idle = checks.load(Ordering::Relaxed);
+        assert!(idle <= 2, "an idle session ran {idle} checks in 1 s");
+
+        // An input is checked promptly, once.
+        sender
+            .send(LiveInput::FileWrite {
+                command_id: UNATTRIBUTED_COMMAND_ID,
+                path: "a.txt".into(),
+                bytes_written: 1,
+            })
+            .expect("send");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let after_input = checks.load(Ordering::Relaxed);
+        assert!(after_input > idle, "an input must be checked");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            checks.load(Ordering::Relaxed) <= after_input + 1,
+            "the session kept ticking after its input was checked"
+        );
+
+        let (done, finished) = tokio::sync::oneshot::channel();
+        sender.send(LiveInput::Shutdown(Some(done))).expect("send");
+        let _ = finished.await;
+        task.await.expect("task");
+    }
+
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn test_loop_and_stall_detectors_publish_interventions_in_live_session() {
