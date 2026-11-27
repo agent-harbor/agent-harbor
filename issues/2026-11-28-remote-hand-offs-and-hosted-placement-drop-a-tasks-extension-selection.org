@@ -1,0 +1,91 @@
+#+TITLE: Remote REST hand-offs, `ah agent start --executor` and hosted placement drop a task's Extension selection
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-28
+  :observed_in: agent-harbor @ 2f629bfe4b (`saas-m8`, which merges `origin/agents` at c630817662), code reading while reviewing the M8 spec proposal (nothing was run)
+  :area: crates/ah-rest-server/src/executor.rs (remote_rest_create_task_request_for_session, dispatch_remote_rest_task); crates/ah-cli/src/agent/start.rs (build_direct_remote_task_request, dispatch_direct_remote); crates/ah-rest-server/src/hosted_placement.rs (placement_prompt_snapshot); crates/ah-rest-server/src/handlers/tasks.rs
+  :owner: Extensions (task delivery of the selection); Department SaaS Connectors (connectors are the Extensions it hurts most)
+  :END:
+
+* What the spec says
+
+  specs/REST-Service/API.md § Per-task tool allow-list (under
+  Create Task / Session), "A task's Extensions are delivered
+  or the task is refused": "A task whose =extras= name an Extension that
+  cannot be resolved, loaded or materialized is not started: the session
+  fails with that reason (=failure_reason=, and an =error= event), and its
+  agent never runs. The server no longer starts such a task without the
+  Extension."
+
+  specs/Department-SaaS-Connectors.md § =--with= Selection: =--with
+  <CONNECTOR>= is the per-launch =--with <EXTENSION>= "on every surface that
+  takes it: ... =ah agent start --with=, =ah task create --with=, the REST
+  =extras.with= of a task", and item 2, "Fail closed": a selection that
+  cannot be honoured is refused "before anything is materialized or any
+  credential is injected". There is no "ignore" mode.
+
+* Observed
+
+  Three hand-offs start the session somewhere else and send that place no
+  selection, and none of them refuses the task for it:
+
+  - *Remote REST hand-off.* When the provisioned workspace sits behind a
+    target REST access point (a =RemoteRestAccessPoint= from the local VM or
+    devcontainer image launchers), =dispatch_remote_rest_task=
+    (executor.rs:7585) builds the target's task request with
+    =remote_rest_create_task_request_for_session= (executor.rs:744), which
+    sets =extras: None= (executor.rs:815). The session's stored
+    =extras_request= is not consulted.
+  - *=ah agent start --executor=.* =dispatch_direct_remote= (start.rs:8994)
+    posts the request =build_direct_remote_task_request= builds
+    (start.rs:8737), which sets =extras: None= (start.rs:8891). =--with= and
+    =--without= (=with_extras=, =without_extras=) are accepted and not sent.
+    Only the =vm= and =devcontainer= routes deliver a selection
+    (=remote_extras_bundle_env=, installed by =install_remote_extras_bundle=
+    in the executor daemon).
+  - *Hosted and bring-your-own placement.* =POST /api/v1/tasks= routed to a
+    hosted executor passes =extras_request: request.extras.clone()=
+    (handlers/tasks.rs:490) into the placement, whose only use of it is the
+    assembled prompt (=placement_prompt_snapshot=, hosted_placement.rs:1450,
+    "The task request's Extension selection shapes the session's assembled
+    prompt"). The =ExecuteAgentRequest= the executor receives carries no
+    Extension bundle, so the executor daemon's =execute_agent= materializes
+    no skill, MCP server or connector.
+
+  So such a task runs, with a prompt that may describe Extensions the agent
+  does not have, instead of being refused as API.md states. For a
+  department SaaS connector this means its tools are silently absent.
+
+  By contrast the cloud VM image launch refuses a task that requests Extras
+  before anything is booted (crates/ah-cli/src/agent/cloud_image_task_backend.rs:146),
+  which is the behaviour API.md asks for.
+
+* Expected
+
+  Each of these hand-offs either delivers the selection to the place that
+  starts the agent (for the remote REST hand-off, the target's =extras=; for
+  a hosted placement, an Extension bundle the executor daemon installs as it
+  does on the =vm= route) or refuses the task before it starts, naming the
+  selection it cannot deliver, as API.md § Per-task tool allow-list and
+  Department-SaaS-Connectors.md § =--with= Selection item 2 require.
+  Which of the two each hand-off does is not specified.
+
+  A regression test per hand-off: a task (or =ah agent start --executor=)
+  with a non-empty =extras.with= is either started with the Extension
+  materialized on the target, or refused with a reason naming it; it is
+  never started without it.
+
+* Related
+
+  - platform specs/Third-Party-Web-Integration.md § Department SaaS
+    connector hosts through the out-of-uid broker (proposed), rule 11, which
+    found this while checking the launch paths for M8 and proposes, pending
+    the operator's ruling, that delivering the selection is this issue's fix
+    and not M8's.
+  - milestones/2026-10-22-Department-SaaS-Connectors.milestones.org, M8.
+  - issues/2026-10-02-rest-task-creation-silently-ignores-extensions-and-idempotency-key.org
+    (the =extensions= / =extras= spelling of the same request field; a
+    different defect).
+  - issues/2026-10-29-a-branch-or-fork-of-a-session-does-not-inherit-its-parents-extensions.org
