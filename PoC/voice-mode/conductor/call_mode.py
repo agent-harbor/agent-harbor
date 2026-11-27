@@ -196,7 +196,8 @@ def item_context(n: int, of: int) -> str:
 # The talker's own read-back (the decision contract: "So: [the option]. OK?") and a
 # plain yes to it are a confirmed decision, so a call records it even with no brain
 # (window 4a ran without one, and no read-back's OK was ever recorded).
-_READ_BACK = re.compile(r"^\s*so:\s*(?P<what>.+?)[\s.,;]*\bok(?:ay)?\?\s*$", re.IGNORECASE | re.DOTALL)
+# "So: ... OK?", or MiniCPM-o's "So, ... OK" (the 4a rerun), the question mark optional.
+_READ_BACK = re.compile(r"^\s*so[:,]\s*(?P<what>.+?)[\s.,;]*\bok(?:ay)?\??\s*$", re.IGNORECASE | re.DOTALL)
 _YES = re.compile(r"^\s*(?:yes|yeah|yep|ok(?:ay)?|sure|correct|right|exactly|agreed|that'?s (?:right|correct)|"
                   r"go ahead)\b[\s\w',.!]{0,30}$", re.IGNORECASE)
 _NO = re.compile(r"\b(?:no|not|don'?t|wait|actually|instead|but)\b", re.IGNORECASE)

@@ -262,7 +262,8 @@ def situation(session: Session, question: SessionQuestion, snap: Snapshot, *, ki
         # "Withdrawal" finds "withdrawn"), case-insensitively, as the last resort.
         words = [w.lower()[:7] for w in re.findall(r"[A-Za-z]{5,}", question.header)]
         excerpts = spec_context(snap.root, words, max_chars=max_chars, ignore_case=True, prefix=True)
-    owner = f"{session.window} {session.name}" + (f"@{session.manager}" if session.manager else "")
+    # By name: a window id ("arch:ai:5.0") is read out as noise (window 4a: "archai50").
+    owner = session.name + (f", run by {session.manager}," if session.manager else "")
     record = {
         "id": f"{session.name}-{qid}",
         "title": f"{session.name}: {question.header}",
@@ -283,8 +284,10 @@ def situation(session: Session, question: SessionQuestion, snap: Snapshot, *, ki
             "recommendation": {"option": recommended,
                                "reason": "the session recommends it; its reasons are in the option's description"}
             if recommended else None,
-            "unknowns": [f"The session also waits on {q.id or q.header}: {q.text} It is not this call's "
-                         f"decision." for q in others]
+            # The session's other questions stay out: in window 4a MiniCPM-o took one of them
+            # ("Premain plan") for the next item. Only that there are others is said.
+            "unknowns": ([f"The session has {len(others)} other questions waiting; they are not this call's "
+                          "decisions and are not discussed on it."] if others else [])
             + [f"Anything in the workspace after the snapshot ({snap.taken_at})."],
         },
     }

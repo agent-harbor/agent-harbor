@@ -170,9 +170,17 @@ _WORD = re.compile(r"[A-Za-z][A-Za-z'-]{4,}")
 
 
 def _item_terms(brief: str) -> set[str]:
-    """The facts (numbers, identifiers) and distinctive words (6+ letters, not brief vocabulary) of a brief."""
-    words = {w.lower() for w in _WORD.findall(brief or "") if len(w) >= 6} - _BRIEF_WORDS
-    return set(_FACT.findall(brief or "")) | words
+    """The facts (numbers, identifiers) and distinctive words of a brief: 6+ letters, not brief
+    vocabulary, and either in its title or used at least twice (a word that appears once,
+    such as "choose", is not evidence of a leak: the 4a rerun flagged ordinary words)."""
+    text = brief or ""
+    title = text.splitlines()[0].lower() if text else ""
+    counts: dict[str, int] = {}
+    for w in _WORD.findall(text):
+        if len(w) >= 6:
+            counts[w.lower()] = counts.get(w.lower(), 0) + 1
+    words = {w for w, c in counts.items() if c >= 2 or w in title} - _BRIEF_WORDS
+    return set(_FACT.findall(text)) | words
 
 
 def items_report(rec) -> list[dict]:

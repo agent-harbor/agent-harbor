@@ -272,6 +272,9 @@ def test_the_talker_knows_which_item_it_is_on_and_says_goodbye_only_after_the_la
     ("So: require the operator grant. OK?", "Yes, that's right.", "require the operator grant"),
     ("So: Option A, the cached registration. OK?", "Yes, okay.", "Option A, the cached registration"),
     ("So: Option A. OK?", "No, B.", None),
+    # MiniCPM-o's form in the 4a rerun: "So," and a closing "OK" without a question mark.
+    ("So, we're going with option A. Only operators can withdraw terms. OK", "Yes, that's right.",
+     "we're going with option A. Only operators can withdraw terms"),
     ("It is about withdrawals.", "Yes.", None),
 ])
 def test_a_yes_to_the_talkers_read_back_is_a_decision(reply, ok, decided):

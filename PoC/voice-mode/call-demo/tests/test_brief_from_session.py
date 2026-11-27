@@ -138,7 +138,9 @@ def test_the_situation_record_is_the_sessions_question_with_its_context(tmp_path
     record = bfs.situation(session, session.questions[0], snap, kind="call_request")
     assert record["kind"] == "call_request" and record["urgency_reason"] is None
     inp = record["input"]
-    assert "host-a:ai:23.0" in inp["trigger"] and "mgr-y" in inp["trigger"] and "waiting" in inp["trigger"]
+    # The session by its name, not its window id (window 4a: MiniCPM-o read "arch:ai:5.0" out as "archai50").
+    assert "fallback" in inp["trigger"] and "mgr-y" in inp["trigger"] and "waiting" in inp["trigger"]
+    assert "host-a:ai:23.0" not in inp["trigger"] and "host-a:ai:23.0" not in inp["what_happened"]
     assert [o["id"] for o in inp["options"]] == ["A", "B", "C"]
     assert inp["options"][0]["description"].startswith("Second login per account: The standby holds")
     assert inp["recommendation"]["option"] == "A"
@@ -147,8 +149,11 @@ def test_the_situation_record_is_the_sessions_question_with_its_context(tmp_path
     assert inp["repos"] == [{"name": "agent-harbor", "branch": "llm-ha", "head": "1541b88988d0",
                              "note": "read-only snapshot of /home/u/ws, taken 2026-11-26T10:30:21Z"}]
     assert any(log["source"] == "specs/Proxy.md, FX-Q1: standby logins" for log in inp["logs"])
-    # The other question the session waits on is context, not this call's decision.
-    assert any("FX-Q2" in u for u in inp["unknowns"]) or any("FX-Q2" in str(v) for v in inp.values())
+    # The session's other questions stay out of the brief: in window 4a MiniCPM-o took one of
+    # them ("Premain plan") for the next item. Only that there are others is said.
+    written = json.dumps({k: inp[k] for k in ("trigger", "what_happened", "unknowns", "options")})
+    assert "FX-Q2" not in written and "Hub-down" not in written  # the specs' own text may still name it
+    assert any("other questions" in u for u in inp["unknowns"])
     # It is a writer input: the writer sees exactly these fields.
     import writer
     assert writer.writer_input(record) == {k: record[k] for k in ("id", "kind", "urgency_reason", "input")}

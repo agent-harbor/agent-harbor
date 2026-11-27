@@ -165,7 +165,8 @@ def inbox_record():
     rec["items"] = [
         {"n": 1, "title": "Who may withdraw terms", "started_rel": 0.0, "ended_rel": 10.0, "end_reason": "decided",
          "decisions": ["Require the partner role."], "open": [],
-         "brief": "# Call brief: Who may withdraw terms\n\nWithdrawal needs the partner role; 1117 grants exist.\n"},
+         "brief": "# Call brief: Who may withdraw terms\n\nWithdrawal needs the partner role; 1117 grants exist. "
+                  "Today any partner may withdraw, and nobody chooses.\n"},
         {"n": 2, "title": "Compiler ticks", "started_rel": 10.0, "ended_rel": 20.0, "end_reason": "user_next",
          "decisions": [], "open": [],
          "brief": "# Call brief: Compiler ticks\n\nThe recorder counts 2021 branches.\n"},
@@ -174,7 +175,8 @@ def inbox_record():
         mark("talker_audible_playback", 12.3, 0, response_id="o2", kind="opening", item=2)]
     rec["transcript"] = [dict(e, item=1) for e in rec["transcript"]] + [
         {"type": "transcript", "role": "assistant", "turn": 0, "kind": "opening", "item": 2,
-         "text": "Now the recorder: it counts 2021 branches, and like the partner role, 1117 grants."},
+         "text": "Now the recorder: it counts 2021 branches, and like the partner role, 1117 grants. "
+                 "Nobody chooses yet."},
     ]
     return rec
 
@@ -187,6 +189,9 @@ def test_each_item_reports_its_seam_and_the_facts_that_leaked_from_another_item(
     leaks = {(leak["fact"], leak["from_item"]) for leak in rows[1]["leaks"]}
     assert ("1117", 1) in leaks and ("partner", 1) in leaks
     assert not any(leak["fact"] in ("2021", "recorder", "branches") for leak in rows[1]["leaks"])
+    # A word that appears once in another brief is not evidence (the 4a rerun flagged
+    # "choose", "require", "deciding"): it must be in that item's title or repeat there.
+    assert not any(leak["fact"] in ("chooses", "nobody") for leak in rows[1]["leaks"])
     assert rows[0]["leaks"] == []
 
 
