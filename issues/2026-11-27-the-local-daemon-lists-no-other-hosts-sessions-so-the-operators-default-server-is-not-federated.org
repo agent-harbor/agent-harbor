@@ -82,3 +82,35 @@
   5. *The local host is never named.* A session launched on m1-mini is
      stored with no =workspace.host=, so its own daemon's list cannot say
      where it runs either.
+  6. *Fleet sessions carry no display fields.* Observed by ctf-live on
+     home-pc's daemon, 2026-11-27, and relayed by the ctf-proto manager
+     (Note 437).
+     - Of the newest 200 sessions in =GET /api/v1/sessions=, 181 carry only
+       =workspace.host= among the display fields. They have no prompt,
+       description, handle, repository or branch, and no =withheld= marker,
+       so a front-end cannot tell "withheld" from "unknown".
+     - These are the fleet sessions merged in from the daemon's index. Only
+       19 sessions, the daemon's own, carry the full set.
+     - A front-end can show those 181 only as a host and an id.
+     - Cause: the index holds only what a lifecycle frame carries (status,
+       agent, repository, times, executor, origin, and since FES-M2 the
+       host). =session_from_fleet= leaves the rest empty and marks nothing
+       withheld.
+
+* Fix (planned by the FES-M2 driver, 2026-11-27)
+
+  - *Host:* lifecycle frames, the index and fleet sessions carry the host,
+    and a session lists its real host rather than the server's catalog name
+    (FES-M2, 230c9f3cf8, landed as 6aee95d270).
+  - *The daemon's own sessions* name this machine (same commit).
+  - *Unindexed ids:* =GET /api/v1/sessions/{id}= for an id the index does
+    not list yet asks the connected servers (same commit).
+  - *Display fields (item 6):* a lifecycle frame also carries
+    - the session's short title (the first prompt's title, bounded);
+    - =description=, =handle= and =branch=;
+    - its =withheld= list.
+
+    The index keeps them, and =session_from_fleet= lists them, so a fleet
+    session shows what its server shows and says what is withheld.
+  - *A stale index (hypothesis 1):* waits for the operator's approval of a
+    resync that reads only active and recently changed sessions.
