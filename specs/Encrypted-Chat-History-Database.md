@@ -3146,13 +3146,61 @@ remove it; a path-preserving view (`ah branch exec`/`enter`) is not a sandbox
 and does not get it. `container=agent-harbor-sandbox`, which the same helper
 has always set, is also read as the marker. The marker only spares a
 sandboxed process a futile keystore call; the protection is that the key's
-storage is out of reach. The macOS and Windows launchers do not set it yet
-(Outstanding Tasks of SDS3).
+storage is out of reach. The macOS launcher does not set it yet (Outstanding
+Tasks of SDS3); Windows is below.
 
 **The key file was not hidden (found by the measurement, fixed).**
 `daemon-db.key` was not in the sensitive-state set, so a sandboxed agent
 could read it whenever the key is kept in a file. It is now in
 `SENSITIVE_STATE_FILE_NAMES`, and beside an `AH_DAEMON_DB_PATH` database.
+
+**Built on Windows (2026-11-27, SDS3 Windows driver, eli-pc).** The Windows
+launcher never set the marker: `ah-sandbox-windows`'s two production launch
+paths (`ah_sandbox_windows::run_in_job_object_with_dlls`, used by `ah agent
+start`'s sandboxed launch, and `run_in_job_object_with_dlls_and_winfsp_overlay`
+/ `_and_safety_net`, used by `ah sandbox`) build the child's environment from
+a plain `Vec<(String, String)>` the caller assembles, with no allowlisting
+step comparable to Linux's setup helper. Both call sites now push
+`AH_AGENT_SANDBOX=1` last, after every other variable the surrounding code
+sets, so neither an inherited value nor an earlier push in the same function
+can remove it (`crates/ah-cli/src/agent/start.rs`, `crates/ah-cli/src/sandbox.rs`).
+`ah-sandbox-windows`'s own `SandboxSession::env_vars()` (a separate,
+currently-unused-by-production helper exercised only by
+`ah-sandbox-windows-e2e-tests`) does not set it; a caller of that path must
+push it itself the same way, since nothing below it does.
+
+**The Windows Credential Manager's reach was measured (found by the
+measurement, not fixed; recorded as an issue).** Unlike the Linux sandbox,
+which denies a sandboxed process's filesystem reads of files outside the
+pre-approved set, the Windows sandbox is a Job Object plus (optionally) DLL
+interpose hooking: the sandboxed child runs under the SAME Windows user
+token as the launcher (no AppContainer SID, no integrity-level drop, no
+restricted token). `ah-sandbox-windows` does implement an AppContainer
+profile path (`appcontainer.rs`, `launch_process_appcontainer`), which would
+carry a distinct, lower-privilege token, but nothing in `ah-cli` or
+`ah-server` calls it: both production launch paths above go through the
+plain Job Object path. The DLL interpose shim hooks only the filesystem,
+network and process-creation APIs it needs for policy enforcement
+(`crates/ah-sandbox-interpose-shim/src/hooks_fs.rs`, `hooks_net.rs`,
+`hooks_proc.rs`); it hooks nothing in `advapi32.dll`'s credential API
+(`CredReadW`, `CredWriteW`, `CredEnumerateW`). A process with the launcher's
+own token can therefore call `CredReadW` directly, with no interception
+possible through either boundary, and read back any credential the user's
+logon session holds — including a daemon key kept in the Windows Credential
+Manager by `[history] key-storage`, regardless of `AH_AGENT_SANDBOX`, which
+only this crate's own code consults. Unlike `daemon-db.key` on Linux, a
+Credential Manager entry is not a path the Windows sandbox's drive
+substitution or WinFsp overlay can hide, because it is reached through an rpc
+to a system service, not through the file system at all: the fix Linux used
+(`SENSITIVE_STATE_FILE_NAMES`) has no Windows equivalent today. This was
+measured by static review of the launch paths and the shim's hook set, not by
+writing or reading a real Credential Manager entry (this host's standing
+rule against touching the real Credential Manager). No code change follows
+from this measurement alone, since it is a platform capability gap, not a
+local bug: recorded as
+`issues/2026-11-27-the-windows-sandbox-does-not-restrict-credential-manager-reach.org`
+for the operator's decision on switching keying on in release builds for
+Windows (the plan step 9 openers list, read-side).
 
 **Openers moved onto the keyed helpers.** Raw `sqlx` openers of the file now
 key through `daemon_db_key::keyed_sqlite_connect_options`: `ah agent
