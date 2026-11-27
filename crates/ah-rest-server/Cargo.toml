@@ -187,7 +187,10 @@ ah-rest-api-contract = { workspace = true }
 # NSP3: named starting-point maintenance publishes WA3 baselines through the
 # session-view store and the snapshots daemon's ZFS provider
 # (`named_starting_point_maintenance`).
-ah-session-view = { workspace = true }
+ah-session-subset = { workspace = true }
+# VAM-M1: the VCS activity metrics consumer of the repository state fetcher
+# (`vcs_activity_consumer`).
+ah-vcs-activity = { workspace = true }
 
 # HTTP client for internal calls
 ah-composer-complete = { workspace = true }

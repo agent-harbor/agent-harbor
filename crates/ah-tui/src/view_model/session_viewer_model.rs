@@ -529,8 +529,18 @@ pub struct SessionViewerViewModel {
     /// Current snapshot index for task entry navigation (in live mode)
     pub current_snapshot_index: Option<usize>,
 
-    /// Prevented-halts count for this session, fed from the analytics store
-    /// (Session-Analytics M1). Surfaced by the "N halts prevented" indicator.
+    /// Prevented-halts count for this session, as the session's host published
+    /// it (`specs/Prevented-Halts-Metric.md` PHM-AREQ1): the daemon on the
+    /// session event stream, or the live recorder to the viewer it hosts.
+    /// Surfaced by the "N halts prevented" indicator.
+    ///
+    /// Set only from that publication — `SwitchableSession::feed_session_event`
+    /// forwards `ah_core::SessionEvent::PreventedHalts` here. This view model
+    /// never counts events, so there is exactly one implementation of the
+    /// counting rule (`ah_analytics::PreventedHaltsDerivation`). Zero until a
+    /// publication arrives; the host publishes the fold over a session's
+    /// stored history as soon as the stream opens, so a session with episodes
+    /// is not shown as zero for longer than that first frame takes.
     pub halts_prevented: usize,
 
     /// Aggregated snapshot disk footprint for the session (Session-Analytics
@@ -1890,6 +1900,11 @@ impl SessionViewerViewModel {
     }
 
     /// Set the prevented-halts count surfaced by the status-bar indicator.
+    ///
+    /// The only production caller is
+    /// `SwitchableSession::feed_session_event`, forwarding the count the
+    /// session's host published (`specs/Prevented-Halts-Metric.md`
+    /// PHM-AREQ1). Nothing in this crate derives the number.
     pub fn set_halts_prevented(&mut self, count: usize) {
         self.halts_prevented = count;
     }

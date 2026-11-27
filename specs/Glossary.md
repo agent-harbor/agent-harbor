@@ -407,6 +407,11 @@ refer to the canonical term and include the legacy name in parentheses.
 - **Definition**: An async voice recording submitted by the user, which is transcribed, domain-corrected, parsed for intent, and routed to the Manager Agent. Enables hands-free task submission.
 - **Notes**: Flow: record → transcribe → correct → parse intent → read back → OK → route. See [Communication-Channels.md](Communication-Channels.md#voice-channel).
 
+**Rough Note**
+
+- **Definition**: A voice memo recorded on the go that expects no answer; kept as a note draft and later distilled, with other notes, into proposals the user reviews.
+- **Notes**: See [Communication-Channels.md](Communication-Channels.md#rough-notes). _Approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr; the phone proposal, rough notes)._
+
 **Transcription**
 
 - **Definition**: The process of converting audio speech to text via an ASR (Automatic Speech Recognition) engine. The raw transcript then undergoes domain error correction.
@@ -487,6 +492,12 @@ agentic` sits inside.
 - **Definition**: A single agent execution that contributes to task progress. Bounded by context window and execution time. Belongs to exactly one task.
 - **Code**: Stored in SQLite: `id`, `task_id`, agent config, status, timestamps, log paths.
 - **Notes**: Multiple sessions per task. Each session is stateless; state is reconstructed from external sources.
+
+**Session Subset**
+
+- **Definition**: The narrowed workspace a session runs in: a copy-on-write instance of a full workspace baseline holding only the repositories (and, for a repository, the path prefixes) the session selected, prepared and published as a record rather than a path ([Workspace-Repositories.md § Full workspace starting points and session subsets](Workspace-Repositories.md#full-workspace-starting-points-and-session-subsets)).
+- **Code**: `crates/ah-session-subset` (`SessionSubsetStore`, `PublishedSessionSubset`, `SessionSubsetRequest`); a preparer keeps its state in `subsets/`.
+- **Notes**: Formerly "session view". Not the session viewer (`ah session view`, the TUI and WebUI session views) nor the REST `SessionView`, which show a session's activity.
 
 **Execution Strategy**
 

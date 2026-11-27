@@ -90,9 +90,7 @@ use ah_rest_server::Server;
 use ah_rest_server::config::{ExecutionConfig, NamedStartingPointsConfig, ServerConfig};
 use ah_rest_server::dependencies::DefaultServerDependencies;
 use ah_rest_server::state::AppState;
-use ah_session_view::{
-    CowProvider, InstancePhase, InstanceRecord, SessionViewStore, ZfsDaemonProvider,
-};
+use ah_session_subset::{InstancePhase, InstanceRecord, SessionSubsetStore, SubsetOperations};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
@@ -280,7 +278,6 @@ struct Env {
     zfs: tempfile::TempDir,
     fixture: WorkspaceFixture,
     ah: PathBuf,
-    client: DaemonClient,
     token: String,
 }
 
@@ -294,7 +291,7 @@ impl Env {
             .with_writer(std::io::stderr)
             .try_init();
         assert!(ah_repo::test_helpers::git_available(), "git is required");
-        let (mountpoint, client) = zfs_test_environment(&mut log);
+        let (mountpoint, _client) = zfs_test_environment(&mut log);
         let temp = tempfile::tempdir().expect("temp dir");
         let mut builder = WorkspaceFixture::builder();
         for member in MEMBERS {
@@ -368,7 +365,6 @@ impl Env {
             zfs,
             fixture,
             ah,
-            client,
             token,
         }
     }
@@ -574,10 +570,10 @@ impl Env {
     fn preparer(&self) -> Preparer {
         let state = PreparationState::open(self.org_root()).expect("state");
         let backend = shipped_backend(&state, CacheMode::Composable).expect("backend");
-        let owner = std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "ah-local".into());
-        let provider: Arc<dyn CowProvider> =
-            Arc::new(ZfsDaemonProvider::new(self.client.clone(), owner, 3600));
-        let views = SessionViewStore::new(state.views_dir(), Some(provider)).expect("views");
+        let ops: Arc<dyn SubsetOperations> = Arc::new(
+            ah_rest_server::subset_operations::AhSubsetOperations::new(&self.ah),
+        );
+        let views = SessionSubsetStore::new(state.subsets_dir(), Some(ops)).expect("views");
         Preparer::new(
             state,
             ProjectMaterializerPreparer::new(
@@ -630,7 +626,7 @@ impl Env {
     /// The instance record of `session`'s view, when it has one.
     fn instance_of(&self, session: &str) -> Option<InstanceRecord> {
         let state = PreparationState::open(self.org_root()).expect("state");
-        SessionViewStore::new(state.views_dir(), None)
+        SessionSubsetStore::new(state.subsets_dir(), None)
             .expect("views")
             .instances()
             .expect("instances")
@@ -936,7 +932,7 @@ async fn scan(
     publication: &Publication,
 ) -> BTreeMap<String, BTreeSet<String>> {
     let state = PreparationState::open(env.org_root()).expect("state");
-    let views = SessionViewStore::new(state.views_dir(), None).expect("views");
+    let views = SessionSubsetStore::new(state.subsets_dir(), None).expect("views");
     let full = views.baseline(&publication.baseline_id).expect("the full baseline").root;
     let dirs = env.dirs();
     let locations: Vec<(&str, PathBuf)> = vec![
@@ -1150,7 +1146,7 @@ fn e2e_nsp5_cut_dependency_is_refused_naming_the_edge() {
         );
         // No silent partial view: nothing was prepared for any session.
         let state = PreparationState::open(env.org_root()).expect("state");
-        let instances = SessionViewStore::new(state.views_dir(), None)
+        let instances = SessionSubsetStore::new(state.subsets_dir(), None)
             .expect("views")
             .instances()
             .unwrap();
@@ -1377,7 +1373,7 @@ fn refused_with<'a>(status: StatusCode, body: &'a Value, code: &str) -> &'a Valu
 /// No session view was prepared for any session.
 fn assert_nothing_prepared(env: &Env) {
     let state = PreparationState::open(env.org_root()).expect("state");
-    let instances = SessionViewStore::new(state.views_dir(), None)
+    let instances = SessionSubsetStore::new(state.subsets_dir(), None)
         .expect("views")
         .instances()
         .unwrap();
@@ -2200,8 +2196,8 @@ fn e2e_nsp5_sub_session_under_named_session_is_refused() {
             BTreeSet::from([named.clone()]),
             "the named task holds only its own session"
         );
-        let instances = SessionViewStore::new(
-            PreparationState::open(env.org_root()).expect("state").views_dir(),
+        let instances = SessionSubsetStore::new(
+            PreparationState::open(env.org_root()).expect("state").subsets_dir(),
             None,
         )
         .expect("views")

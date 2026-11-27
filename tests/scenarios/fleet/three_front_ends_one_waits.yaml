@@ -1,0 +1,52 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# A fleet scenario (specs/Scenario-Format.md § Fleet scenarios; FES-M1 of
+# milestones/2026-11-03-Front-End-Surfaces.milestones.org): sessions started
+# from four front-ends, one of them a direct `ai --ah-lite` session that a
+# machine registers mid-scenario and later deletes, one started elsewhere by a
+# Manager. The WebUI session ends idle; the TUI session needs input.
+name: three_front_ends_one_waits
+description: >-
+  A WebUI session that finishes, a direct ah-lite session registered at 1.5 s
+  and deleted at 9 s, a TUI session whose agent asks a question at 5 s, and a
+  Manager's worker started elsewhere at 6 s.
+sessions:
+  - id: s-webui
+    originFrontEnd: webui
+    startAtMs: 0
+    agent: claude
+    timeline:
+      - llmResponse:
+          - think:
+              - relativeTime: 200
+                content: 'Reading the failing test before changing anything.'
+      - agentEdits:
+          path: src/lib.rs
+          linesAdded: 4
+          linesRemoved: 1
+      - complete: true
+  - id: s-lite
+    originFrontEnd: ah-lite
+    direct: true
+    startAtMs: 1500
+    agent: claude
+    timeline: []
+  - id: s-tui
+    originFrontEnd: tui
+    startAtMs: 3000
+    agent: codex
+    timeline:
+      - llmResponse:
+          - think:
+              - relativeTime: 300
+                content: 'Two API versions are in use; asking which to target.'
+  - id: s-manager
+    originFrontEnd: manager
+    agent: claude
+    timeline: []
+fleet:
+  - [4000, { statusChanged: { session: s-webui, status: completed } }]
+  - [5000, { inboxItem: { session: s-tui, kind: agent_question, text: 'Use the v2 API?' } }]
+  - [6000, { sessionStarted: { session: s-manager } }]
+  - [9000, { sessionRemoved: { session: s-lite } }]

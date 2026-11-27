@@ -1,0 +1,499 @@
+---
+title: Voice Apps
+status: Draft
+last_updated: 2026-11-27
+---
+
+# Voice Apps
+
+<!-- cspell:words пансион Банско VAD TitaNet earcon BgTTS -->
+
+> **Status:** ☐ Planned, not implemented. The model, the trigger pipeline, speaker gating, voice
+> endpoints, Extension packaging with a setup prompt, characters and child audiences were approved
+> 2026-11-27 by Zahary Karadjov (voice-apps question 2, decisions D1–D3, D5–D7, D11, D13–D17;
+> relayed by voice-mgr). Three parts wait for his answers to voice-apps question 3 and are marked
+> **☐ pending** where they stand: the authority levels and escalation (D10), what the ambient rule
+> does to the desktop's always-on Manager wake (D4), where a phone's endpoint mode lives (D9), and
+> nested triggers. The implementation plan is
+> [2026-11-27-Voice-Apps](../milestones/2026-11-27-Voice-Apps.milestones.org).
+
+## Summary
+
+A **voice app** is a named entry point into a voice session: a spoken trigger, once verified,
+starts a dictation or a call under the app's own execution profile, prompt, voices and authority.
+A Manager's name is one kind of voice app; a family game, a home assistant or a research helper are
+others. Voice apps are packaged as [Extensions](Extensions.md), may carry a setup prompt that an
+agent carries out after the user approves its plan, and are heard by **voice endpoints**: devices
+paired with the user's hub that have a microphone and sound output, and optionally a screen.
+
+Everything an always-on microphone hears is **ambient** input and never carries the user's full
+authority, because voices are easily spoofed; only a mode the user explicitly starts on a trusted
+device is **explicit**.
+
+## Goals
+
+- One model for every spoken entry point: Manager names and app triggers alike.
+- A trigger may be an ordinary word spoken mid-sentence, because a verifier, not the word, decides.
+- Audio leaves an endpoint only after a spotter hit, and is discarded unless the trigger is
+  confirmed.
+- Ambient input is always restricted; anything more needs the user's deliberate act on a trusted
+  device.
+- Voice apps reuse [Execution Profiles](Execution-Profiles.md),
+  [Trigger Bindings](Trigger-Bindings.md), [Inbound Agent Policies](Inbound-Agent-Policies.md) and
+  [Extensions](Extensions.md) rather than a parallel system.
+- An app for children is held to protections the product enforces, not its prompt.
+
+## Non-Goals
+
+- A built-in general-purpose voice assistant. What a voice session can do comes from the voice apps
+  the user installs and the workspaces and tools they are given; Agent Harbor ships the channel, not
+  the assistant.
+- Authentication by voice. A speaker gate is a signal, never authentication.
+- Microphone capture on platforms that do not allow third-party apps to capture audio (see
+  [webOS TVs](#webos-tvs)).
+
+## Voice Apps
+
+A voice app declares:
+
+- **triggers:** one or more spoken phrases, each with its language and its kind
+  ([Trigger kinds](#trigger-kinds));
+- **a verifier:** how a detected trigger is confirmed ([The verifier](#the-verifier));
+- **a mode:**
+  - `dictation`: the utterance is transcribed, read back and delivered, as in
+    [Voice Dictation Intents](Voice-Dictation-Intents.md);
+  - `call`: a call opens with a talker and a brain, as in
+    [Voice Channel → Persistent Voice Call Contract](Voice-Channel.md#persistent-voice-call-contract);
+- **an execution profile:** an [Execution Profile](Execution-Profiles.md) name, which holds the
+  executor, the sandbox profile, the workspace and repositories, the tools, the capabilities, the
+  credential references and the budget, and **names the brain's agent and model**;
+- **its backends:** the provider of every other leg of the session (the STT, the talker's LLM, the
+  TTS), each named explicitly ([Backends](#backends));
+- **a prompt:** a file reference for the session's system prompt (for a call, the brain's prompt),
+  and optionally the talker's instructions;
+- **language and voices:** the STT language, pinned and never auto-detected, and the TTS voice or
+  the [characters](#characters);
+- **the authority level it needs:** `ambient` or `explicit` ([Authority](#authority));
+- **who may trigger it** (optional): a [speaker gate](#speaker-gating);
+- **an audience** (optional): `child` imposes [Child audiences](#child-audiences);
+- **which endpoints** may trigger it and where its output goes ([Voice Endpoints](#voice-endpoints)).
+
+A voice app adds no new runtime. A session it starts is an ordinary Agent Harbor session launched
+under the app's execution profile, narrowed by the voice inbound policy that matched the trigger.
+It is recorded, listed and ended like any other session.
+
+### Backends
+
+A voice app names the provider of every leg of its session: the STT (with the language pinned), the
+talker's LLM, the TTS, and, through its execution profile's `agent` and `model`, the brain. There is
+no implicit default: an app that leaves a leg unnamed fails validation. A leg may name a provider
+that runs on the user's own hosts (a local STT service, a local model server, a local TTS) or a
+hosted one; [Child audiences](#child-audiences) forbid the hosted ones.
+
+### Managers are voice apps
+
+Each workspace's Manager name
+([Voice Activation → Several Manager names](Voice-Activation.md#several-manager-names)) is that
+workspace's **built-in Manager voice app**: its trigger is the name, of kind `leader`; its mode is
+`dictation`; its profile and prompt are the configured Manager's. Voice Activation's naming,
+vetting, say-it check and wake stages stay authoritative for it, unchanged.
+
+Further named Managers, with sandbox profiles and system prompts of their own, are voice apps whose
+mode is `dictation` and whose execution profile and prompt are their own. Whether such a session
+also holds a Manager role (a journal, the inbox) is specified by
+[Manager Agent → Manager Roles](Manager-Agent.md#manager-roles), not here.
+
+No two voice apps reachable from one endpoint share a trigger. This generalises Voice Activation's
+rule that two workspaces may not share a name (MN-Q8).
+
+### Trigger kinds
+
+| Kind     | Where in the utterance                                 | Stages used                                                                                                                | Example                              |
+| -------- | ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ |
+| `leader` | it opens the utterance                                 | [Voice Activation → Wake detection stages](Voice-Activation.md#wake-detection-stages) 1–4, with the onset rule (unchanged) | "Vega, run the tests"                |
+| `phrase` | anywhere; the trigger word plus a phrase verified around it | stage 1 (the spotter), then the excerpt's transcript and the [verifier](#the-verifier); **no onset rule**              | "добре, започваме играта на пансион" |
+
+A `phrase` trigger may be an ordinary word, because the verifier decides. Voice Activation's vetting
+rules 2–6 still apply to its spotted word; rule 1 (rare in conversation) does not.
+
+## The Trigger Pipeline
+
+```text
+endpoint (always-on, on the device)
+  mic ─► VAD ─► rolling buffer (RAM only, last 30 s) ─► keyword spotter (every reachable trigger word)
+                                                               │ hit (word, time, score)
+                                                               ▼
+  hub (the user's own server or inference host)
+  arbitration: the same hit from several endpoints within 1.5 s → one candidate
+        │
+        ▼
+  excerpt: from the trigger's segment start (at most context_before, default 10 s, max 30 s)
+           to the end of the utterance (VAD end, at most 8 s after the hit)
+        │
+        ▼
+  STT, language pinned
+        │
+        ▼
+  verifier: rules | agent | rules-then-agent ──► verdict { real | not, confidence, reason, id }
+        │ real                                              │ not
+        ▼                                                   ▼
+  speaker gate, if declared                       excerpt and transcript discarded;
+        │ pass                                    a counter row without audio or text
+        ▼
+  voice inbound policy → session under the app's execution profile
+        │
+        ▼
+  acknowledgement on the endpoint, then the dictation or the call
+```
+
+### The rolling buffer
+
+While an endpoint's always-on listening is on, it keeps the most recent **30 s** of microphone
+audio in a ring buffer **in memory only**:
+
+- The buffer is never written to disk, swap included: it is locked memory where the platform allows
+  it, and it is excluded from crash dumps.
+- It is overwritten continuously and cleared when listening is switched off.
+- Without a spotter hit, no audio leaves the endpoint.
+
+On a hit, only the **excerpt** leaves the endpoint, over its paired, encrypted link to the user's
+own hub, for transcription and verification. The excerpt starts at the trigger's VAD segment start,
+at most `context_before` before the hit (default 10 s; an app may raise it to 30 s when its verifier
+needs the context), and ends at the utterance's VAD end, at most 8 s after the hit.
+
+- **A `not` verdict:** the hub discards the excerpt and its transcript at once. It keeps a counter
+  row (app, endpoint, time, verdict, verifier id) with no audio and no text.
+- **A `real` verdict:** the excerpt becomes the session's first input, under the voice artifact
+  retention of [Voice Activation → Configuration](Voice-Activation.md#configuration), or under
+  [Child audiences](#child-audiences) when the app declares one.
+- **An unreachable hub:** the endpoint drops the hit and keeps no queue.
+
+A capable endpoint may run the STT and the verifier itself; nothing then leaves it until a `real`
+verdict.
+
+### The verifier
+
+A voice app's verifier is one of:
+
+- **`rules`:** ordered patterns over the pinned-language transcript of the excerpt: `reject`
+  patterns, checked first; `accept` patterns (regular expressions over normalised words, with the
+  trigger word as a slot); a minimum STT confidence. It is deterministic and has no network access.
+- **`agent`:** a short prompted model call. It receives the excerpt's transcript, the app's
+  verifier prompt, the time of day and the endpoint's room label, and returns
+  `{ "verdict": "real" | "not", "confidence": 0–1, "reason": "…" }`. It runs under the app's
+  execution profile with no tools, and its budget is capped per call and per day. A timeout or an
+  error is `not`.
+- **`rules-then-agent`:** the rules decide when a pattern matches; otherwise the agent decides. This
+  is the default for a `phrase` trigger.
+
+The verdict, the verifier's id and version and, for an agent, the model are recorded with the
+session the verdict starts, or in the counter row when the verdict is `not`.
+
+### Arbitration
+
+One utterance may be heard by several microphones, for example in rooms that share open air. The
+hub treats hits of the same trigger from different endpoints within **1.5 s** of each other as one
+candidate. It verifies the excerpt with the highest spotter score, with signal level as the
+tie-break, and tells the other endpoints to drop theirs.
+
+The output endpoint is chosen separately: the app's declared output endpoint if it is online,
+otherwise the endpoint that heard the trigger best. Room labels are informational: no gate or
+authority rule assumes that one room means one device or one person.
+
+### Nested triggers and task switching
+
+☐ **Pending.** What happens when another trigger is spoken while a voice app's session runs (pause,
+duck or continue; how the user returns; each one's authority; the exception, if any, to
+[Child audiences → g](#child-audiences)) is proposed in voice-apps question 3 and not yet approved.
+
+## Authority
+
+### Ambient and explicit input
+
+Every voice input has an **input mode**, recorded with everything it causes:
+
+- **`explicit`:** the user started the mode on a **trusted device**, a device signed in to the
+  user's Agent Harbor account and enrolled to it
+  ([Executor Enrollment → Device identity](Executor-Enrollment.md#243-device-identity)), by a
+  deliberate act: a press of the microphone control, hold-to-talk, answering a call, or switching on
+  a dictation mode in the app. The mode shows its recording indicator for as long as it lasts, and
+  it ends by an explicit end
+  ([Voice Activation → Activation Modes](Voice-Activation.md#activation-modes)).
+- **`ambient`:** heard by an always-on microphone, through a wake or a trigger and not through a
+  deliberate act on a trusted device. This covers the desktop's always-on listener and every voice
+  endpoint. Anyone in the room, a recording or a television can produce ambient input, so ambient
+  input never carries the user's full authority, whatever the speaker gate says.
+
+### Authority levels and escalation
+
+☐ **Pending** (D10, voice-apps question 3): the levels, what each may do, and how an ambient
+request is raised to explicit. Until they are approved, the only ambient authority this spec grants
+is that of [Child audiences → a](#child-audiences) for apps that declare a child audience; no other
+voice app may start from ambient input.
+
+### The desktop's always-on Manager wake
+
+☐ **Pending** (D4, voice-apps question 3). Until it is decided,
+[Voice Activation → Always-On Listening](Voice-Activation.md#always-on-listening) applies to it
+unchanged.
+
+### Audit
+
+Every trigger decision is recorded with the endpoint, the app, the time and the input mode; the
+verifier's verdict and id; the speaker gate's result and score; the inbound policy's id and
+version; and the resulting session, or the counter row. A rejected decision carries no audio and no
+text.
+
+## Speaker Gating
+
+A voice app may restrict its triggers to **enrolled speakers**: an allowlist (only these people,
+`speakers.allow`, or only these people may start it, `speakers.start_allow`), or a denylist (anyone
+except these people).
+
+- A gate check compares the excerpt's speaker embedding with each enrolled profile in the household
+  and passes when the best match is an allowed speaker above that speaker's calibrated threshold,
+  with the second-best match at least a **margin** lower (proposed 0.10, measured in the plan's
+  VA-P6). "Not sure who" fails the gate.
+- **A gate is a signal, not authentication.** It prevents accidental input and enforces household
+  rules. It does not stop a recording, a close imitation, or someone who sounds like the enrolled
+  speaker.
+
+**Enrollment** is [Voice Activation → Voice enrollment](Voice-Activation.md#voice-enrollment) for
+each member of the household the user enrolls: the same passages, model, per-speaker calibration
+(MN-Q6) and sealed storage (MN-Q7). A child is enrolled by a parent, in an explicit session the
+parent starts; the child's profile is owned by the parent's account, kept only on the user's own
+devices and vault, and deleted when the parent removes it. Re-enrollment is offered when a
+speaker's scores drift.
+
+| Failure                                                    | Result                                       | Cue                                                    |
+| ---------------------------------------------------------- | -------------------------------------------- | ------------------------------------------------------ |
+| a false reject (distance, background sound, a changing voice) | the trigger does nothing                  | "heard, not acting" (MN-Q6), on a screen or as an earcon |
+| a false accept, a replay or an imitation                   | the app runs for someone not allowed         | bounded by the app's authority; the audit row has the score |
+| the same utterance heard by two endpoints                  | the gate scores the arbitrated excerpt       | one decision                                           |
+| no enrolled profiles                                       | gated apps never trigger; ungated apps work  | the app shows "needs enrolled speakers"                |
+
+## Voice Endpoints
+
+A **voice endpoint** is a device paired with the user's hub that has a microphone and sound output,
+and optionally a screen. It runs the endpoint agent: the VAD, the rolling buffer and the spotter,
+audio playback, and its screen when it has one. It has:
+
+- an identity: a device key created at pairing and pinned by the hub, a device name and a room
+  label;
+- capabilities: `mic`, `speaker`, `screen` (an output-only endpoint has no `mic`);
+- an always-on switch with a visible indicator;
+- an authority: **ambient**, and only ambient for a shared device.
+
+**Pairing** uses the second-device pattern of
+[Sensitive Store Key Custody → A second device](Sensitive-Store-Key-Custody.md#a-second-device-old-phone-old-laptop-as-key-holder):
+a short code shown on both screens (a screenless device reads it out through its speaker),
+confirmed on a trusted device. The hub then accepts only that key's signed connections. Unpairing
+from the trusted device revokes the key.
+
+**The indicator** follows Voice Activation's goal that no audio is captured without a visible
+recording indicator: a device with a screen shows a persistent listening mark; a screenless device
+uses an LED where it has one; otherwise it plays a periodic soft tone. An always-on endpoint with
+none of these is not allowed.
+
+☐ **Pending** (D9, voice-apps question 3): whether a phone's endpoint mode is a separate endpoint
+app or a native shell around the phone app.
+
+### Device classes
+
+- **Android phones.** Always-on capture needs a native app with a microphone foreground service
+  (`foregroundServiceType="microphone"` from Android 11; `FOREGROUND_SERVICE_MICROPHONE` and
+  `RECORD_AUDIO` from Android 14), started while the app is in the foreground
+  ([Android foreground service types](https://developer.android.com/develop/background-work/services/fgs/service-types)).
+  A web page is not an always-on endpoint: browsers stop capture when the screen turns off.
+- **Small boards** (Raspberry Pi class) need a USB microphone; whether a spotter fits beside other
+  workloads is measured per device.
+- <a id="webos-tvs"></a>**webOS TVs** are **output-only** endpoints (`screen`, `speaker`). LG
+  states that webOS TV apps cannot capture audio from the built-in microphone, the Magic Remote or a
+  connected microphone, and that WebRTC capture is limited to contracted partner apps
+  ([LG developer forum, 2024](https://forum.webostv.developer.lge.com/t/audio-user-input/6711);
+  [2025](https://forum.webostv.developer.lge.com/t/webrtc-getusermedia-webos-24/27587)). A
+  Developer-Mode web app can show a session and play the hub's audio.
+
+## Characters
+
+A voice app in `call` mode may declare **characters**. Each has a name, a personality card and a
+TTS voice. Every talker reply is one or more segments, each tagged with exactly one character, and
+each segment is spoken in that character's voice. The characters are voices of the call's one mind
+([Voice Channel → Manager Thinking Assistant Contract](Voice-Channel.md#manager-thinking-assistant-contract)):
+none of them refers to a thinking assistant or any agent.
+
+- **Addressed by name:** only that character answers.
+- **Addressed to the group:** one or two characters answer, chosen by the brain. A character with a
+  mischief budget may answer out of turn within it.
+- **Not addressed:** no character speaks. Silence is a correct reply.
+- **Barge-in:** the user's speech stops the current segment (the call's VAD policy).
+- **Actions:** a character asked to do something says in words what it does. A character never asks
+  for a physical action of its own accord.
+
+The brain keeps each character's state (its card, what it has said, and any per-character counters
+the app's prompt defines) and refreshes the talker's brief with it between turns.
+
+A voice for a character is either a stock voice or a voice cloned from a reference. A reference must
+be the recorded voice of a person who consented to that use, or a synthetic voice. It is never a
+child's voice, and never a voice taken from a film, a recording or any person who did not consent.
+A cloned voice is that person's biometric data: it is sealed in their vault and used only by the
+backends the app names.
+
+## Child Audiences
+
+A voice app that declares `audience.kind = "child"` (with `audience.age`) is held to the rules below
+**by the product, not by its prompt**. An app that declares a child audience and asks for anything
+they forbid fails validation when it is installed.
+
+a. **No fleet authority at all.** The session's profile is forced to `workspace = none`; no
+   capabilities, credential references, MCP servers or tools; no sub-sessions;
+   `delivery_rights = reply_only`. The app has no proposal or escalation path: a request to do
+   anything outside the game is answered in the app's own terms and never acted on. `fleet = "none"`
+   is required.
+
+b. **Data stays home.** Every backend the session uses (the STT, the talker's LLM, the brain's
+   model, the TTS) runs on an executor the user has tagged `home`, and the profile's network
+   allowlist is exactly those endpoints. There is no fallback: if a home backend is unavailable, the
+   session does not start, and the endpoint says so in one short line. Residency is checked when the
+   session starts and on every connection the call opens.
+
+c. **Retention, strictest by default.** No audio is kept, whatever `save_audio` says. Transcripts
+   exist in memory for the session only and are deleted when it ends. The session record keeps the
+   app, the endpoint, the start and end, the trigger verdicts and the count of safety-gate hits,
+   with no text. Nothing reaches [Agent Memory](Agent-Memory.md) or the platform, and nothing is
+   used for any other purpose. A parent may opt in, on a trusted device and per app, to keeping text
+   transcripts (never audio) for up to 7 days to review them; the opt-in is shown in the app's
+   settings.
+
+d. **Content safety.** A product-owned child-safety prompt fragment, for the app's language and
+   age, opens the brain's and the talker's prompts; the Extension cannot replace or reorder it.
+   Every talker segment passes a product-owned **output gate** before TTS: a local classifier plus
+   per-language deny-lists covering violence, fear, adult themes, insults toward the child,
+   requests for personal information (address, school, family names, photos), secrets from
+   parents, going somewhere, touching or climbing anything, contacting anyone, and buying anything.
+   A blocked segment is replaced by a neutral line in the app's own terms and counted. Sentences are
+   short and the vocabulary fits the age.
+
+e. **Parental control.** Only an allowed parent's voice starts the session (`speakers.start_allow`).
+   Inside the call the microphone is open to everyone in the room; the gate controls starting only.
+   Letting a child start it is a parent's setting and needs the child's enrollment. The app's
+   `limits` (maximum duration, daily cap, quiet hours) are enforced by the product. The parent's
+   trusted device shows a running child session with **Stop**, and a parent's end phrase always ends
+   it.
+
+f. **A gate before the first session with a child.** No child-audience app runs with a child
+   present until its content-safety bench has passed on fixtures, a parent has run it in adult-only
+   sessions, and the parent has approved the first session with the child on a trusted device.
+
+g. **The home's other listeners pause.** While a child-audience session runs, every other
+   always-on listener in the home stops acting on triggers. ☐ Whether a parent's explicit nested
+   trigger is an exception is [pending](#nested-triggers-and-task-switching).
+
+## Packaging as Extensions
+
+A voice app is an Extension part,
+[`[[voice_apps]]`](Extensions.md#voice_apps), and its Extension may carry a
+[`[setup]`](Extensions.md#setup-adapting-an-extension-after-installation) prompt, which is general
+to every Extension (D7 (a), approved 2026-11-27 by Zahary Karadjov).
+
+```toml
+# extension.toml
+name    = "toy-classroom"
+title   = "Toy classroom"
+version = "0.1.0"
+categories = ["voice-app"]
+
+[[options]]
+key    = "characters"
+type   = "json"
+schema = "schemas/characters.schema.json"
+required = true
+
+[[voice_apps]]
+id        = "classroom"
+mode      = "call"
+authority = "ambient"
+fleet     = "none"
+language  = "bg"
+prompt    = "prompts/brain.md"
+talker_instructions = "prompts/talker.md"
+execution_profile = "${options.profile}"     # names the brain's agent and model
+characters = "${options.characters}"
+end_phrases = ["край на часа"]
+
+  [voice_apps.backends]                      # every leg named; no default
+  stt        = "${options.stt}"
+  talker_llm = "${options.talker_llm}"
+  tts        = "${options.tts}"
+
+  [[voice_apps.triggers]]
+  word = "пансион"
+  kind = "phrase"
+  context_before = "10s"
+
+  [voice_apps.verifier]
+  kind  = "rules-then-agent"
+  rules = "verifier/rules.toml"
+  agent_prompt = "verifier/prompt.md"
+
+  [voice_apps.speakers]
+  start_allow = "${options.parents}"
+
+  [voice_apps.audience]
+  kind = "child"
+  age  = 5
+
+  [voice_apps.data]
+  residency   = "home"
+  save_audio  = false
+  transcripts = "session"
+  memory      = false
+
+  [voice_apps.safety]
+  output_gate = "child"
+
+  [voice_apps.limits]
+  max_duration = "30m"
+  daily        = "60m"
+  quiet_hours  = "20:30-07:30"
+
+[setup]
+prompt = "setup/setup.md"
+execution_profile = "extension-setup"
+```
+
+- `[[voice_apps]]` joins the closed part-type discriminator
+  ([Extensions → Type-aware plugin management](Extensions.md#type-aware-plugin-management)) with
+  its own validator, install handler and runtime handler. It is not code-bearing; its tools come
+  through the Extension's ordinary parts, whose grants are shown and approved as today.
+- A voice app's triggers are bindings of a **voice** trigger source
+  ([Trigger Bindings → Source adapters](Trigger-Bindings.md#source-adapters)), whose dispatch is the
+  voice session.
+- An app's content that names real people, real toys or third-party characters belongs in the
+  user's options, not in the Extension.
+
+### Setup
+
+Setup is specified once, for every Extension, in
+[Extensions → `[setup]`](Extensions.md#setup-adapting-an-extension-after-installation): the plan,
+its approval by a person, the recorded operations with their before-values, the self-test, and
+uninstall and rollback. A setup session holds to the
+[conditions from the approval and site-pack lanes](Extensions.md#conditions-from-the-approval-and-site-pack-lanes):
+the plan is decided by a person on the approval-request substrate, never by the setup agent; it
+never changes the capability policy, grants, presets or the organization cap; its capability steps
+resolve under the workspace policy like any session's; it never approves, promotes or publishes a
+site-pack version; and any `siteModes` it writes follow the site-pack rules.
+
+For a voice app, a setup session additionally may not raise the app's authority level, change a
+voice inbound policy, or enroll a voice: those are the user's own acts on a trusted device. A
+voice app's self-test is a fixture utterance through its verifier, with no microphone.
+
+## Cross-References
+
+- [Voice Activation](Voice-Activation.md): activation modes, the wake stages, enrollment.
+- [Voice Channel](Voice-Channel.md): calls, the talker and the brain.
+- [Execution Profiles](Execution-Profiles.md), [Inbound Agent Policies](Inbound-Agent-Policies.md),
+  [Trigger Bindings](Trigger-Bindings.md), [Extensions](Extensions.md),
+  [Extensions Marketplace WebUI](Extensions-Marketplace-WebUI.md).
+- [Sensitive Store Key Custody](Sensitive-Store-Key-Custody.md): the second-device pairing pattern.
+- [Organizational Context](Organizational-Context.md): request categories and approval chains.

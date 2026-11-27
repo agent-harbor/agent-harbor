@@ -194,6 +194,9 @@ jobs:
       - name: Verify the staged nFPM packages are readable by a container user
         run: just test-verify-electron-linux-staging
 
+      - name: Verify the Linux release CLI recipes build only the shipped binaries
+        run: just test-release-cli-build-bins
+
       - name: Verify the nFPM package's app links its CLI to the payload instead of copying it
         run: just test-stage-nfpm-electron-tree
 

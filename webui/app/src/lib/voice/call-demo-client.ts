@@ -43,7 +43,14 @@ import {
 } from './pcm-stream';
 
 export type CallDemoKind = 'urgent' | 'call_request';
-export type CallDemoTalker = 'minicpm' | 'cascade';
+/** A talker id: 'minicpm', 'cascade', or one the server is configured with (its hello lists them). */
+export type CallDemoTalker = string;
+
+/** A talker choice as the server offers it (call_server.py, talker_choices.py). */
+export interface CallDemoTalkerChoice {
+  id: string;
+  label: string;
+}
 /** An inbox call's arm (the server's --brief-dirs): a reset per item, or one long call. */
 export type CallDemoArm = 'reset' | 'long';
 export type CallDemoPhase = 'connecting' | 'idle' | 'ringing' | 'answering' | 'in-call' | 'ended';
@@ -60,6 +67,7 @@ export interface CallDemoRing {
   call_id: string;
   kind: CallDemoKind;
   talker: CallDemoTalker;
+  talker_label?: string;
   title: string;
   situation: string;
   why_now?: string;
@@ -94,7 +102,14 @@ export interface CallDemoWarming {
 }
 
 export type CallDemoEvent =
-  | { type: 'hello'; kinds: CallDemoKind[]; pages?: number; items?: number; arms?: CallDemoArm[] }
+  | {
+      type: 'hello';
+      kinds: CallDemoKind[];
+      pages?: number;
+      items?: number;
+      arms?: CallDemoArm[];
+      talkers?: CallDemoTalkerChoice[];
+    }
   | { type: 'pages'; count: number }
   | ({ type: 'item' } & CallDemoItem)
   | ({ type: 'warming' } & CallDemoWarming)

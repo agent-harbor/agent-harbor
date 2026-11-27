@@ -91,3 +91,14 @@ def test_option_labels_written_as_option_a_with_its_title_are_the_briefs_labels(
     script = Script(json.dumps(reply))
     plain = writer.write_plain(Client(transport=script), MD, BRIEF)
     assert [o.label for o in plain.options] == ["A", "B"] and len(script.requests) == 1
+
+
+def test_options_labelled_by_their_title_are_taken_in_order():
+    # gpu-server-001's model, 2026-11-27 ("Withdrawal"): labels "Require operator role" and
+    # "Leave ungated" for options A and B. With one meaning per option, the order decides.
+    reply = json.loads(plain_json())
+    reply["options"] = [{"label": "Keep the work first", "meaning": reply["options"][0]["meaning"]},
+                        {"label": "Stop it now", "meaning": reply["options"][1]["meaning"]}]
+    script = Script(json.dumps(reply))
+    plain = writer.write_plain(Client(transport=script), MD, BRIEF)
+    assert [o.label for o in plain.options] == ["A", "B"] and len(script.requests) == 1
