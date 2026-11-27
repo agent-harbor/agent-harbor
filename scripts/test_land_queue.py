@@ -85,6 +85,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -221,6 +222,14 @@ def holds():
 import os
 with open(CONTROL / "holds.log", "a") as log:
     log.write(f"start {{time.time():.1f}} {{os.environ.get('AH_LANDING_HOLD_INSTANCE', '-')}} {{holds()}}\n")
+# Whether this gate runs inside a RunQuota jobserver (GateLeaseTests), and a
+# gate that ignores SIGTERM (a lint that does not stop when asked).
+if (CONTROL / "ignore-term").exists():
+    import signal
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    (CONTROL / "gate.pid").write_text(str(os.getpid()))
+with open(CONTROL / "jobserver.log", "a") as log:
+    log.write(f"{{time.time():.3f}} {{'fifo' if os.environ.get('RUNQUOTA_JOBSERVER_FIFO') else '-'}}\n")
 delay = CONTROL / "sleep"
 if delay.exists():
     until = time.time() + float(delay.read_text())
@@ -1359,15 +1368,17 @@ class QueueTests(Harness, unittest.TestCase):
         """One ``run --once`` round through ``main``, as the unit starts the queue; returns its metrics.
 
         Only the options a test fixture needs are passed (no lease, no lock
-        records, no notices, its own state and metrics paths); the hold is
-        left to the command line's defaults and ``flags``.
+        records, no notices, no RunQuota lease for the gate (it would ask the
+        host's own daemon; GateLeaseTests use a private one), its own state
+        and metrics paths); the hold is left to the command line's defaults
+        and ``flags``.
         """
 
         checkout, store = self.gated_checkout("cli")
         metrics = self.tmp / "cli.prom"
         argv = [
             "run", "--checkout", str(checkout), "--store", str(store), "--once",
-            "--no-lease", "--no-lock-records", "--ah", "", "--notify", "", "--remote-notify", "",
+            "--no-lease", "--no-lock-records", "--no-gate-lease", "--ah", "", "--notify", "", "--remote-notify", "",
             "--state-dir", str(self.tmp / "cli-state"), "--metrics", str(metrics), *flags,
         ]
         with contextlib.redirect_stderr(io.StringIO()):
@@ -2404,6 +2415,189 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertEqual(unrelated.read_text(encoding="utf-8"), "draft\n")
 
 
+def _runquota_tools() -> tuple[str, str] | None:
+    """The ``runquota`` client and ``runquotad`` daemon on PATH, if both are there."""
+
+    client, daemon = shutil.which("runquota"), shutil.which("runquotad")
+    return (client, daemon) if client and daemon else None
+
+
+@unittest.skipUnless(_runquota_tools(), "needs runquota and runquotad on PATH (the gate's lease is tested against the real ones)")
+class GateLeaseTests(Harness, unittest.TestCase):
+    """The gate's push under a RunQuota lease (§3.3, "The gate's lease").
+
+    Real ``runquota`` and ``runquotad``: a private daemon with a 4 GiB memory
+    budget stands in for the gate host's. It is private (its own socket,
+    ``RUNQUOTA_ENDPOINT_SCOPE=private``) so the test never touches the host's
+    daemon or its budget. The gate itself is QueueTests' recording stand-in,
+    for the reason the module docstring gives; it also records whether it ran
+    inside the bridge's jobserver.
+    """
+
+    setUp = QueueTests.setUp
+    gated_checkout = QueueTests.gated_checkout
+    make_queue = QueueTests.make_queue
+    gate_log = QueueTests.gate_log
+
+    def start_daemon(self, memory_gib: int = 4) -> dict[str, str]:
+        """A private runquotad; the environment that points the queue's push at it."""
+
+        client, daemon = _runquota_tools()
+        # A Unix socket path has a 108-byte limit, so not under self.tmp.
+        rundir = Path(tempfile.mkdtemp(prefix="rqlq-", dir="/tmp"))
+        rundir.chmod(0o700)
+        self.addCleanup(shutil.rmtree, rundir, ignore_errors=True)
+        env = {**os.environ, "RUNQUOTA_SOCKET": str(rundir / "rq.sock"), "RUNQUOTA_ENDPOINT_SCOPE": "private"}
+        proc = subprocess.Popen(
+            [daemon, "--socket", env["RUNQUOTA_SOCKET"], "--cpu-milli", "8000",
+             "--memory-bytes", str(memory_gib * 1024**3), "--estimate-db", str(rundir / "est.db"),
+             "--observation-db", str(rundir / "obs.db"), "--no-write-stats", "--log-file", str(rundir / "d.log")],
+            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(lambda: (proc.terminate(), proc.wait(timeout=30)))
+        deadline = time.monotonic() + 30
+        while subprocess.run([client, "status"], env=env, capture_output=True).returncode != 0:
+            self.assertIsNone(proc.poll(), f"runquotad exited: {(rundir / 'd.log').read_text() if (rundir / 'd.log').exists() else ''}")
+            self.assertLess(time.monotonic(), deadline, "runquotad did not answer within 30 s")
+            time.sleep(0.2)
+        return env
+
+    def hold_memory(self, env: dict[str, str], gib: int, seconds: float) -> float:
+        """Holds ``gib`` of the budget for ``seconds`` from now; returns when it ends (wall clock)."""
+
+        client, _ = _runquota_tools()
+        started = self.tmp / "holder-started"
+        holder = subprocess.Popen(
+            [client, "acquire", "--cpu", "1000", "--mem", f"{gib}GiB", "--",
+             "sh", "-c", f'touch "$0"; sleep {seconds}', str(started)],
+            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(lambda: holder.poll() is None and (holder.kill(), holder.wait()))
+        deadline = time.monotonic() + 30
+        while not started.exists():
+            self.assertIsNone(holder.poll(), "the holder's lease was not granted")
+            self.assertLess(time.monotonic(), deadline, "the holder's lease was not granted within 30 s")
+            time.sleep(0.05)
+        return time.time() + seconds
+
+    def lease(self, memory: str = "2GiB") -> list[str]:
+        client, _ = _runquota_tools()
+        prefix = lq.gate_lease_prefix(client, memory=memory, width="1:2")
+        self.assertIsNotNone(prefix, "the runquota on PATH has no jobserver verb")
+        return prefix
+
+    def jobserver_log(self) -> list[tuple[float, str]]:
+        path = self.control / "jobserver.log"
+        return [(float(t), s) for t, s in (line.split() for line in path.read_text().splitlines())] if path.exists() else []
+
+    def test_a_gate_waits_for_room_and_its_timeout_starts_at_the_grant(self) -> None:
+        env = self.start_daemon(memory_gib=4)
+        sha = self.push(self.session("feat"), ("f.rs", "x\n"))
+        # 3 of the 4 GiB are taken for 6 s, so a gate asking for 2 GiB must
+        # wait. Its timeout (3 s) is shorter than the wait: counted from the
+        # launch, the gate would time out before it started.
+        freed = self.hold_memory(env, 3, 6)
+        (self.control / "sleep").write_text("1")
+        q = self.make_queue(gate_lease=self.lease("2GiB"), env=env, gate_timeout=3)
+        held_at: list[float] = []
+        take_hold = q.take_hold
+        q.take_hold = lambda base: (held_at.append(time.time()), take_hold(base))[1]  # a spy: the real hold is taken
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [sha], "the batch landed after its gate waited")
+        [(gate_started, inside)] = self.jobserver_log()
+        self.assertEqual(inside, "fifo", "the gate ran inside the bridge's jobserver")
+        self.assertGreaterEqual(gate_started, freed - 0.5, "the gate started only once the memory was free")
+        self.assertGreaterEqual(q.metrics["landing_gate_lease_wait_seconds"], 3)
+        self.assertEqual(q.metrics["landing_gate_unleased_total"], 0)
+        holds = (self.control / "holds.log").read_text().splitlines()
+        self.assertTrue(holds[0].split()[3:], "the hold was in place when the gate ran")
+        self.assertEqual(len(held_at), 1)
+        self.assertGreaterEqual(held_at[0], freed - 0.5, "no hold while the gate waited for its lease")
+        self.assertLessEqual(held_at[0], gate_started, "the hold came before the gate's hooks")
+
+    def test_a_gate_whose_bridge_dies_leaves_nothing_running(self) -> None:
+        # The bridge gives the push a process group of its own and ends it
+        # when it exits normally. A bridge killed outright cannot: its push
+        # would go on unleased and unheld, and could land the batch behind
+        # the queue's back. The queue ends that group itself.
+        env = self.start_daemon(memory_gib=4)
+        sha = self.push(self.session("feat"), ("f.rs", "x\n"))
+        (self.control / "sleep").write_text("120")
+        (self.control / "ignore-term").write_text("")
+        pid_file = self.control / "gate.pid"
+
+        def kill_the_bridge() -> None:
+            deadline = time.monotonic() + 60
+            while not pid_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            pid = int(pid_file.read_text())
+            while pid > 1:  # up from the hook: git, then the bridge
+                pid = int(re.search(r"^PPid:\s+(\d+)", Path(f"/proc/{pid}/status").read_text(), re.M).group(1))
+                if b"jobserver" in Path(f"/proc/{pid}/cmdline").read_bytes():
+                    os.kill(pid, signal.SIGKILL)
+                    return
+
+        killer = threading.Thread(target=kill_the_bridge)
+        killer.start()
+        q = self.make_queue(gate_lease=self.lease("2GiB"), env=env)
+        q.step()
+        killer.join()
+        gate = Path(f"/proc/{int(pid_file.read_text())}/status")
+        self.assertFalse(gate.exists() and "zombie" not in gate.read_text(), "the push's hook survived its bridge")
+        self.assertNotEqual(self.landed_snapshots(self.base), [sha], "nothing landed behind the queue's back")
+
+    def test_a_bridge_failure_of_its_own_is_the_queue_s_error_not_a_red(self) -> None:
+        # The lease is granted, but the bridge cannot make its jobserver's
+        # directory (TMPDIR names none), so it exits 1 without starting the
+        # push, and without the daemon's "no lease" answer.
+        env = {**self.start_daemon(memory_gib=4), "TMPDIR": str(self.tmp / "no-such-dir")}
+        sha = self.push(self.session("feat"), ("f.rs", "x\n"))
+        q = self.make_queue(gate_lease=self.lease(), env=env)
+        q.step()
+        self.assertEqual(self.agents(), self.base, "nothing lands")
+        self.assertIsNone(self.bounce("feat", sha), "the batch is not blamed")
+        self.assertEqual(self.jobserver_log(), [], "the push never ran, not even unleased")
+        self.assertEqual(q.metrics["landing_gate_unleased_total"], 0)
+        self.assertIn("RunQuota bridge failed", q.state["queue_error"]["detail"])
+
+    def test_flags_the_bridge_rejects_fail_at_startup(self) -> None:
+        client, _ = _runquota_tools()
+        with self.assertRaises(lq.LandQueueError):
+            lq.gate_lease_prefix(client, memory="14GB")
+        with self.assertRaises(lq.LandQueueError):
+            lq.gate_lease_prefix(client, width="8:1")
+
+    def test_a_request_the_host_cannot_grant_is_gated_without_a_lease(self) -> None:
+        env = self.start_daemon(memory_gib=4)
+        sha = self.push(self.session("feat"), ("f.rs", "x\n"))
+        q = self.make_queue(gate_lease=self.lease("6GiB"), env=env)
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [sha], "a refused lease does not bounce the batch")
+        self.assertIsNone(self.bounce("feat", sha))
+        self.assertEqual(self.jobserver_log()[0][1], "-", "the second run is the push alone")
+        self.assertEqual(q.metrics["landing_gate_lease_refused_total"], 1)
+        self.assertEqual(q.metrics["landing_gate_unleased_total"], 1)
+
+    def test_with_no_daemon_the_gate_runs_and_is_counted_unleased(self) -> None:
+        rundir = Path(tempfile.mkdtemp(prefix="rqlq-", dir="/tmp"))
+        self.addCleanup(shutil.rmtree, rundir, ignore_errors=True)
+        env = {**os.environ, "RUNQUOTA_SOCKET": str(rundir / "absent.sock"), "RUNQUOTA_ENDPOINT_SCOPE": "private"}
+        sha = self.push(self.session("feat"), ("f.rs", "x\n"))
+        q = self.make_queue(gate_lease=self.lease(), env=env)
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [sha])
+        self.assertEqual(self.jobserver_log()[0][1], "-")
+        self.assertEqual(q.metrics["landing_gate_unleased_total"], 1)
+        self.assertEqual(q.metrics["landing_gate_lease_refused_total"], 0)
+
+    def test_the_probe_refuses_a_runquota_without_the_verb(self) -> None:
+        old = self.tmp / "runquota-old"
+        old.write_text("#!/bin/sh\necho 'usage: runquota COMMAND'\nexit 0\n")
+        old.chmod(0o755)
+        self.assertIsNone(lq.gate_lease_prefix(str(old)))
+        self.assertIsNone(lq.gate_lease_prefix(str(self.tmp / "missing")))
+
+
 class DiagnosticsTests(unittest.TestCase):
     """What a bounce names from a gate log (§3.5), in prek's indented output."""
 
@@ -2742,6 +2936,9 @@ class UnitFileTests(unittest.TestCase):
             "no_lock_records": False,
             "no_lease": False,
             "no_hold": False,
+            "no_gate_lease": False,
+            "gate_lease_memory": "14GiB",
+            "gate_lease_width": "4:8",
             "app_key": None,
         })
 
