@@ -1064,6 +1064,13 @@
       vacuity_guard: The confirm path is also exercised and changes what the link names.
       negative_control: Cancel and timeout leave the session's account and the UI unchanged.
 
+    - test_name: end to end from an Extension (M9d's verification, moved here)
+      file: an =ah-tui= test with the real plugin host and server, and a fixture Extension
+      description: A granted Extension's widget click opens the cost popup of the session's viewer, and a refused intent changes nothing. Written once M9d and M9f have landed, with no stub and no skip.
+      status: waiting on M9d (its deliverables 1 and 5, and M9f part A, the install record it links through)
+      vacuity_guard: The granted click asserts the popup that opened.
+      negative_control: Revoking the grant makes the next click refused.
+
 ** M10: Leader key (LRK-AREQ2)
    :PROPERTIES:
    :status: completed
