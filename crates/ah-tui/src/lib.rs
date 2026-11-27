@@ -21,6 +21,7 @@ pub mod external_focus;
 pub mod follower_updates;
 pub mod frame_pacer;
 pub mod golden;
+pub mod injection_wake;
 pub mod inline_prompt;
 pub mod lineage;
 pub mod live_keys;

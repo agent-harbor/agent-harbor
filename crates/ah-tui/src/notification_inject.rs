@@ -595,6 +595,9 @@ pub enum InjectorEvent {
     Deliver(Delivery),
     /// The offer is finished: there is nothing (more) to type for it.
     Finished,
+    /// The daemon says the session's queue may have changed (or its wait was
+    /// lost): look at it at the next chance ([`crate::injection_wake`]).
+    QueueMayHaveChanged,
 }
 
 /// The injector's side of one session: its claimers and how notices are
@@ -613,6 +616,10 @@ pub struct Injector {
     /// offered a chance every [`OFFER_INTERVAL`] while the gate is open, so a
     /// lasting failure is logged once and then at `debug`.
     warned: std::sync::atomic::AtomicBool,
+    /// Whether the last offer found the queue empty, so the recorder may stop
+    /// offering until the daemon says the queue changed
+    /// ([`crate::injection_wake`]).
+    idle: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Injector {
@@ -638,7 +645,14 @@ impl Injector {
             database,
             endpoint,
             warned: std::sync::atomic::AtomicBool::new(false),
+            idle: std::sync::Arc::default(),
         }
+    }
+
+    /// The flag [`Self::offer`] sets when it found nothing queued.
+    #[must_use]
+    pub fn idle_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::clone(&self.idle)
     }
 
     /// Answer one offer: peek, render, claim, ask the loop to type, and give
@@ -650,6 +664,7 @@ impl Injector {
     }
 
     async fn offer_once(&self, events: &mpsc::UnboundedSender<InjectorEvent>) {
+        self.idle.store(false, std::sync::atomic::Ordering::Release);
         let database = &self.database;
         let claimer = self.endpoint.as_ref().unwrap_or(database);
         let (claimer, peeked) = match claimer.peek().await {
@@ -681,6 +696,7 @@ impl Injector {
             }
         };
         let Some(batch) = peeked else {
+            self.idle.store(true, std::sync::atomic::Ordering::Release);
             return;
         };
         let injection_id = format!("{INJECTION_ID_PREFIX}{}", uuid::Uuid::new_v4().simple());
@@ -848,6 +864,15 @@ struct Armed {
     in_flight: Option<InFlight>,
     /// Why the gate was last found closed, so a change is logged once.
     last_hold: Option<Hold>,
+    /// The queue may hold something not yet offered: at the start, after the
+    /// daemon says it changed, and after an offer that did not find it empty.
+    /// Cleared when an offer is dispatched, so a change that lands during
+    /// the offer is not lost.
+    pending: bool,
+    /// Whether the last offer found the queue empty ([`Injector::idle_flag`]).
+    idle: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The daemon's wait for the queue, when this session has a route to it.
+    wake: Option<crate::injection_wake::WakeWaiter>,
 }
 
 impl TuiInjectionHost {
@@ -916,7 +941,9 @@ impl TuiInjectionHost {
             endpoint = scope.endpoint.as_ref().map(|path| path.display().to_string()).unwrap_or_default(),
             "TUI injection armed: queued events are typed into the agent at its boundary"
         );
-        let (offers, events) = spawn_injector(Injector::new(scope, boundary, &decision.agent));
+        let injector = Injector::new(scope, boundary, &decision.agent);
+        let idle = injector.idle_flag();
+        let (offers, events) = spawn_injector(injector);
         self.state = HostState::Armed(Box::new(Armed {
             gate: PromptGate::new(boundary),
             offers,
@@ -924,6 +951,9 @@ impl TuiInjectionHost {
             offer_outstanding: false,
             in_flight: None,
             last_hold: None,
+            pending: true,
+            idle,
+            wake: crate::injection_wake::WakeWaiter::from_env(),
         }));
         Ok(true)
     }
@@ -987,13 +1017,32 @@ impl TuiInjectionHost {
         }
         if hold.is_none() && armed.offers.try_send(()).is_ok() {
             armed.offer_outstanding = true;
+            armed.pending = false;
+        }
+    }
+
+    /// Whether the recorder must keep offering on its timer: the queue may
+    /// hold something not yet offered, or the daemon does not hold a wait
+    /// that would say when it changes (the fallback poll).
+    pub fn needs_offer_ticks(&self) -> bool {
+        match &self.state {
+            HostState::Armed(armed) => {
+                armed.pending || !armed.wake.as_ref().is_some_and(|wake| wake.holding())
+            }
+            _ => false,
         }
     }
 
     /// The next event from the injector; pending forever when not armed.
     pub async fn next_event(&mut self) -> Option<InjectorEvent> {
         match &mut self.state {
-            HostState::Armed(armed) => armed.events.recv().await,
+            HostState::Armed(armed) => match armed.wake.as_mut() {
+                Some(wake) => tokio::select! {
+                    event = armed.events.recv() => event,
+                    () = wake.changed() => Some(InjectorEvent::QueueMayHaveChanged),
+                },
+                None => armed.events.recv().await,
+            },
             _ => std::future::pending().await,
         }
     }
@@ -1012,8 +1061,19 @@ impl TuiInjectionHost {
             return None;
         };
         match event {
+            InjectorEvent::QueueMayHaveChanged => {
+                armed.pending = true;
+                self.maybe_offer(now, screen);
+                None
+            }
             InjectorEvent::Finished => {
                 armed.offer_outstanding = false;
+                // An offer that did not find the queue empty may have left
+                // events (a batch beyond the bound, a claim lost, a failed
+                // read): look again on the timer until one does.
+                if !armed.idle.load(std::sync::atomic::Ordering::Acquire) {
+                    armed.pending = true;
+                }
                 None
             }
             InjectorEvent::Deliver(delivery) => match armed.gate.check(now, screen()) {
@@ -1438,6 +1498,90 @@ mod tests {
         assert!(armed.is_armed());
     }
 
+    /// RA-M4: the offer timer runs while the daemon holds no wait (the
+    /// fallback) or the queue may hold something unoffered, and is idle
+    /// otherwise; the daemon's change brings the next look.
+    #[tokio::test]
+    async fn the_offer_timer_runs_only_while_something_may_be_waiting() {
+        use ah_notification_routing::drain_endpoint::DrainResponse;
+        let scope = |session: &str| {
+            Some(InjectionScope {
+                session_id: session.to_string(),
+                org_id: "org".to_string(),
+                database: PathBuf::from("/nonexistent/daemon.sqlite"),
+                endpoint: None,
+            })
+        };
+        let mut host = TuiInjectionHost::default();
+        assert!(!host.needs_offer_ticks(), "not armed: nothing to offer");
+        host.accept(
+            &decision("ses-1", Some(InjectionBoundary::NextTurn)),
+            Some("ses-1"),
+            scope,
+        )
+        .expect("armed");
+        assert!(host.needs_offer_ticks(), "armed, nothing known yet: look");
+
+        // The daemon holds a wait: first it times out, then the queue changes.
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counted = std::sync::Arc::clone(&calls);
+        let waiter = crate::injection_wake::WakeWaiter::spawn_with(move |_| {
+            let call = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                match call {
+                    0 => Ok(DrainResponse::Waited {
+                        changed: false,
+                        version: 1,
+                    }),
+                    1 => {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        Ok(DrainResponse::Waited {
+                            changed: true,
+                            version: 2,
+                        })
+                    }
+                    _ => std::future::pending().await,
+                }
+            }
+        });
+        let HostState::Armed(armed) = &mut host.state else {
+            panic!("armed")
+        };
+        armed.wake = Some(waiter);
+        armed.pending = false;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !host.needs_offer_ticks(),
+            "the daemon holds a wait and nothing is pending"
+        );
+
+        let event = tokio::time::timeout(Duration::from_secs(2), host.next_event())
+            .await
+            .expect("the change is reported");
+        assert!(matches!(event, Some(InjectorEvent::QueueMayHaveChanged)));
+        host.handle_event(InjectorEvent::QueueMayHaveChanged, Instant::now(), || FREE);
+        assert!(
+            host.needs_offer_ticks(),
+            "a change makes the next tick look"
+        );
+
+        // An offer that found the queue empty settles; one that did not keeps
+        // looking.
+        let HostState::Armed(armed) = &mut host.state else {
+            panic!("armed")
+        };
+        armed.pending = false;
+        armed.idle.store(true, std::sync::atomic::Ordering::Release);
+        host.handle_event(InjectorEvent::Finished, Instant::now(), || FREE);
+        assert!(!host.needs_offer_ticks());
+        let HostState::Armed(armed) = &mut host.state else {
+            panic!("armed")
+        };
+        armed.idle.store(false, std::sync::atomic::Ordering::Release);
+        host.handle_event(InjectorEvent::Finished, Instant::now(), || FREE);
+        assert!(host.needs_offer_ticks(), "events may remain");
+    }
+
     #[tokio::test]
     async fn operator_input_during_a_pending_submit_is_held_until_after_it() {
         let scope = |session: &str| {
@@ -1587,6 +1731,7 @@ mod tests {
                         let _ = delivery.reply.send(typed);
                     }
                     InjectorEvent::Finished => break,
+                    InjectorEvent::QueueMayHaveChanged => {}
                 }
             }
             text

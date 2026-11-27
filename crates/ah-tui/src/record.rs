@@ -14272,9 +14272,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         }
                     }
                     // TUI injection (Agent Notification Channel M6): while the gate is
-                    // open, offer the injector a chance to deliver (the queue has no
-                    // wake-up, so it is polled).
-                    _ = tui_offer_tick.tick(), if tui_injection.is_armed() => {
+                    // open, offer the injector a chance to deliver. Polled while the
+                    // queue may hold something unoffered or the daemon holds no wait
+                    // for it (RA-M4).
+                    _ = tui_offer_tick.tick(), if tui_injection.needs_offer_ticks() => {
                         let screen = || tui_injection_screen_facts(&session, question_pipe.as_ref());
                         tui_injection.maybe_offer(std::time::Instant::now(), screen);
                     }
