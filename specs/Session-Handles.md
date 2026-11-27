@@ -82,7 +82,7 @@ last character. `webui-term-links@agent-upgrades` and `review-2` are
 names. `@x`, `Foo`, `a b`, `a:b` and `a/b` are not. `ah` refuses an
 invalid `--name` before the launch starts and names the rule it broke. It
 never rewrites the name. Callers that derive a name from other text, such as
-`ai` from a tmux window name, normalize the text themselves.
+a launcher naming the session after its tmux window, normalize the text themselves.
 
 _Why:_ `:` separates the qualifier, `/` and `~` would collide with paths in
 terminal output (TLINK-AREQ1), and a leading `@` is the short spelling. The
@@ -199,7 +199,7 @@ _Observed by:_ `sh_areq7_cli_resolves_full_and_short_handles`,
 
 `ah session rename <SESSION_ID> <NAME>` and `PATCH /api/v1/sessions/{id}`
 with `name` change a live session's name under the rules of SH-AREQ2 and
-SH-AREQ5. The old name is kept in the record's history. `ai` renames its
+SH-AREQ5. The old name is kept in the record's history. The fleet's launcher renames its
 session when its tmux window is renamed.
 
 _Observed by:_ `sh_areq8_rename_moves_the_handle`.
@@ -314,14 +314,14 @@ ah session responsibility list                     Bindings and their live holde
 ```
 
 For the home fleet the operator binds `main-manager` to the main manager's
-handle (`m4:main-manager` today), and the main manager's window is launched
-with `ai --ah-lite --ah-name main-manager --ah-replace`, so each relaunch
+handle (`m4:main-manager` today), and the main manager's window runs
+`ah <agent> --name main-manager --replace`, so each relaunch
 takes the handle and with it the responsibility.
 
-`ai --ah-lite` passes the tmux window name, normalized to SH-AREQ2, as
-`--name`. It no longer fills `--description` from `--as` or `-w`.
-`fleet-campaign launch` passes `--ah-name=<window>@<manager>` in place of
-`--ah-description`. The manager guide in `~/dotfiles/docs/main-manager.md`
+The fleet's launcher passes the tmux window name, normalized to SH-AREQ2, as
+`--name`, and no longer derives `--description` from the session's alias or
+tmux window name. A campaign launch passes
+`--name=<window>@<manager>` in place of `--description`. The manager guide in `~/dotfiles/docs/main-manager.md`
 names the handle as the identifier to quote.
 
 ### Changes to other specs

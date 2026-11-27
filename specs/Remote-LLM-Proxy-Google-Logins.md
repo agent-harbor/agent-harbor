@@ -212,7 +212,7 @@ placeholder `StoredToken`:
 - **Which app data directories** (decision Q58). The default one, and the
   one each `--app_data_dir` among agy's arguments names — the operator's
   arguments after `--` (`ah agy … -- --app_data_dir=antigravity`, as
-  `ai --ah-lite` passes them) — read as agy reads them: `--app_data_dir=X`,
+  the fleet's launches pass them) — read as agy reads them: `--app_data_dir=X`,
   `-app_data_dir=X`, `--app_data_dir X` and `-app_data_dir X`; the value of
   another option that takes one (`--add-dir --app_data_dir=x`) and anything
   after `--` are not occurrences. agy uses the last occurrence; the launch
@@ -608,7 +608,7 @@ Resolved open questions of this part. The index of every decision
 
 - **agy's login under another app data directory** (FC8). The placeholder
   login was written only to `.gemini/antigravity-cli/`, so an agy launched
-  with any other `--app_data_dir` (`ai --ah-lite` passes
+  with any other `--app_data_dir` (the fleet's launches pass
   `--app_data_dir=antigravity` to share its data with the Antigravity app)
   found no login there — the session home linked the managed home's
   directory of that name — and started its browser sign-in, or would have

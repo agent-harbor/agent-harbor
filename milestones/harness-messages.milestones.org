@@ -23,7 +23,7 @@ Specs follow =ah-lib/guides/Spec-Driven-Development.md= and agent-harbor =specs/
 | HMSG4 One withdrawal per entry | nixos-ci-bare-002 | harness-messages@harness-mgr | harness-messages | 4 |
 | HMSG5 Commands count as progress | nixos-ci-bare-002 | harness-messages@harness-mgr | harness-messages | 5 |
 | HMSG6 Claude Code 2.1.322 Monitor | nixos-ci-bare-002 | harness-messages@harness-mgr | harness-messages | 6 |
-| HMSG7 Personal launcher out of the specs | nixos-ci-bare-002 | harness-messages@harness-mgr | harness-messages | 7 |
+| HMSG7 Personal launcher out of the specs | nixos-ci-bare-001 | harness-specs@harness-mgr | harness-specs | 7 |
 | HMSG8 Release upkeep plan (review point) | nixos-ci-bare-002 | harness-messages@harness-mgr | harness-messages | 8 |
 
 * Milestones
@@ -114,8 +114,8 @@ Specs follow =ah-lib/guides/Spec-Driven-Development.md= and agent-harbor =specs/
 
 ** HMSG7: The operator's personal launcher leaves the specs
 :PROPERTIES:
-:status: pending
-:executor: harness-messages
+:status: partially_completed
+:executor: harness-specs
 :END:
 *** Deliverables
 - [ ] Every mention of the dotfiles launcher in agent-harbor =specs/= (=ai --ah-lite=, =ai= on =PATH=, =ai-restore-sessions=, =ai --record-event=, "the dotfiles =ai="; 73 lines in 29 files on 2026-11-27, including LU-AREQ5's title) restated as the Agent Harbor behaviour it relies on (for example =ah <agent>= in a tmux pane), with no change of meaning; an approved areq's wording changes only that way. =issues/= stay as recorded. False positives (the =ai= top-level domain) untouched.
@@ -126,6 +126,20 @@ Specs follow =ah-lib/guides/Spec-Driven-Development.md= and agent-harbor =specs/
   description: =git grep -n -E 'ai --ah-lite|`ai`|ai-restore-sessions|dotfiles .?ai' -- specs= finds only false positives, each listed
   evidence: the grep output and the landing sha
 :END:
+*** Evidence (2026-11-27, nixos-ci-bare-001:harness-specs@harness-mgr)
+- Restated in 25 files of =specs/= (the plan's grep matched 73 lines in 28 files, not 29), plus mentions the grep does not match: the launcher's =--no-tmux=, =--ah-name=, =--ah-replace= and =--ah-description= options, its =--sudo-session= prototype and =AI_REAL_SUDO=. An independent reviewer read every hunk against its original; its rejections were reworked.
+- LU-AREQ5 (approved): the heading and the body now name =ah <agent>= in a tmux pane; the operator's quotation in the rationale keeps its words, with the launcher replaced in brackets: "architecturally nothing prevents [the pane's launcher] and the =ah <agent>= under it from upgrading smoothly". FES-AREQ9 (approved): its example and observation name =ah <agent>= in a tmux pane.
+- Kept as they are: the tmux option names =@ai_live_pid= and =@ai_ah_lite= (the interface TMUX-AREQ1 reads), the evidence tmux name =ai:ahlite-default@agent-upgrades=, and =ah-lite= (Agent Harbor's own =originFrontEnd= value).
+- Not restated, so HMSG7 is not completed: the default of =cloud.events.coordinator-command=. Agent Harbor's code runs the program =ai= (=DEFAULT_COORDINATOR_PROGRAM= in =crates/ah-cli/src/cloud/watch.rs=), and restating the specs would change the default they document. Recorded as =issues/2026-11-27-the-cloud-watchers-default-coordinator-sink-runs-the-operators-personal-launcher.org=, which awaits the operator's decision.
+- Found during review: =issues/2026-11-27-a-crashed-viewer-under-a-launcher-that-stays-its-parent-is-not-reopened-in-place.org=.
+- Verification grep after the change:
+#+begin_example
+specs/3rd-Party-Agents/Claude-Code-Web.md:342  (coordinator-command default: the residual above)
+specs/3rd-Party-Agents/Claude-Code-Web.md:343  (coordinator-command default: the residual above)
+specs/Breakage-Ingestion-API.md:659             (false positive: the ai top-level domain)
+specs/Configuration.md:1796                     (coordinator-command default: the residual above)
+specs/configuration-keys-inventory.md:488       (coordinator-command default: the residual above)
+#+end_example
 
 ** HMSG8: Plan for the release upkeep process (review point)
 :PROPERTIES:
@@ -139,3 +153,4 @@ Specs follow =ah-lib/guides/Spec-Driven-Development.md= and agent-harbor =specs/
 * Manager log
 - 2026-11-27: plan written by the session on m1-mini that received the notes.
 - 2026-11-27: manager =harness-mgr= launched in m4's tmux session =management=; it cuts the workspace on nixos-ci-bare-002, writes the driver prompt and launches the executor.
+- 2026-11-27: HMSG7 moved to a second executor, nixos-ci-bare-001:harness-specs@harness-mgr, in parallel with HMSG1-6 (it has no dependencies).

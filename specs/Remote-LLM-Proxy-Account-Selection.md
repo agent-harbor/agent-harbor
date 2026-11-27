@@ -1368,8 +1368,8 @@ The index of every decision is in
   first request is made again on the next account
   ([Credentials-Management.md § A limit met at start](Credentials-Management.md#a-limit-met-at-start));
   remote mode keeps Q94's roll-over, which already serves the request on a
-  free account before the agent sees the `429`. Rationale: `ai --ah-lite -p
-hi claude` started on an account `ah credentials status` showed at 100 %
+  free account before the agent sees the `429`. Rationale: a host-home `ah claude
+-- -p hi` started on an account `ah credentials status` showed at 100 %
   of its week while 19 others had no data, and failed; the scored policy
   read a spent quota as "no telemetry" and the tie fell to the most recently
   used account, which is the one that just spent its quota. Full rules:

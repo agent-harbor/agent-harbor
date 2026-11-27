@@ -125,13 +125,13 @@ _Observed by:_ `ah upgrade <agent>…` (§ CLI) upgrades the sessions of the
 named agents whatever their policy: with `--asap` (the default) at each
 session's next safe checkpoint, with `--now` at once ([OD-13](#od-13-what-upgrade-now-waits-for)).
 
-### LU-AREQ5: `ai --ah-lite` sessions upgrade smoothly
+### LU-AREQ5: Sessions of `ah <agent>` in a tmux pane upgrade smoothly
 
-Sessions launched by `ai --ah-lite <agent>` (`ah <agent>` in a tmux pane)
+Sessions launched as `ah <agent>` in a tmux pane
 upgrade through every layer of the table above. The fleet runs no other
 launch shape, so this is the shape every test in § Tests uses first.
 _Rationale:_ operator direction, 2026-11-03: "architecturally nothing
-prevents `ai --ah-lite` and the `ah <agent>` under it from upgrading
+prevents [the pane's launcher] and the `ah <agent>` under it from upgrading
 smoothly".
 _Observed by:_ the fleet test plan (§ Fleet Test Plan) on a real pin rollout.
 
@@ -373,7 +373,7 @@ Measured with the fleet pin (agent-harbor `7521d7f30`, ah 0.6.16) and the
 isolated `AH_HOME`, and matched against the fleet session
 `ai:ahlite-default@agent-upgrades` on nixos-ci-bare-001 (pid 980269).
 
-### `ah <agent>` in the foreground (what `ai --ah-lite` runs)
+### `ah <agent>` in the foreground (in a tmux pane)
 
 ```text
 tmux pane (pts/A)
@@ -529,7 +529,7 @@ The runner's start, agreed with LU-M3 on 2026-11-04:
    to its agent (`advertise_recorder`).
 5. **The unit is recorded.** The runner's unit name (or, for the fallback,
    its pid and start time) is written into the session's runner manifest, so
-   the daemon, `ah session stop` and `ai-restore-sessions` can find and stop
+   the daemon, `ah session stop` and a session-restoring script can find and stop
    it without walking a pane's process tree.
 
 The bootstrap is the one case the daemon cannot cover: the first `ah` on a
@@ -577,7 +577,7 @@ implemented in LU-M2 (`crates/ah-server/src/daemon_spawn_route.rs`):
 
 Serves: LU-AREQ2, LU-AREQ5.
 
-`ai --ah-lite` and its callers read `ah <agent>`'s exit status, and a
+The launcher that runs `ah <agent>` in a pane, and its callers, read `ah <agent>`'s exit status, and a
 person expects the pane to behave as if the agent ran in it:
 
 - **Exit status.** The viewer of a launch (`--launched`) exits when the
@@ -598,7 +598,7 @@ person expects the pane to behave as if the agent ran in it:
   (`@ah_attach_session=<id>` on tmux, the pane name on zellij,
   [CLI/session.md § PLACEMENT](CLI/session.md#ah-session-attach)) and adds
   `@ah_agent_pid`, so crash respawn (§ Viewer Upgrades) and
-  `ai-restore-sessions`, which today walks `pane_pid`'s process tree to find
+  a session-restoring script, which today walks `pane_pid`'s process tree to find
   the agent, can find the session without the agent being the pane's
   descendant. _Amended in LU-M3:_ `@ah_agent_pid` holds the pid of the
   runner's main process, whose descendant the agent is, not the agent's
@@ -796,7 +796,7 @@ _Amended in LU-M4:_ how a crashed viewer is found and reopened.
 
 - Only a viewer that is its pane's own process is reopened in place (on
   tmux, `#{pane_pid}` is the viewer's pid, as for the viewer of an
-  `ah <agent>` started by `ai --ah-lite` or a placement): respawning the
+  `ah <agent>` started by the pane's launcher or by a placement): respawning the
   pane of a viewer started from an interactive shell would end the shell.
   Such a viewer reopens with `ah session attach --running`, as on a backend
   without a respawn.
@@ -1732,7 +1732,7 @@ from, to }`. From this frame on, viewers draw the placeholder
    is a later step, [OD-15](#od-15-whether-a-policy-may-wait-for-watchers-and-background-work) (c)). That is why the capture lists them as "now gone". The agent's exit
    after `RunnerReplacing` is **not** the session's exit: a `--launched`
    viewer reports an exit status only on an exit with no `RunnerReplacing`
-   since the last `RunnerReplaced`, so the pane and `ai --ah-lite` stay up.
+   since the last `RunnerReplaced`, so the pane and its launcher stay up.
    When a rollback fails and the session ends `interrupted`, the viewer exits
    with status 75 (`EX_TEMPFAIL`) and prints the native resume command.
    _Amendment (LU-M6 viewer gap, approved by the operator (Zahary) on 2026-11-15, via the manager agent-upgrades):_ no `RunnerReplaced` frame exists (step 6), so the viewer reads
@@ -2813,9 +2813,12 @@ upgraded in place at all; they upgrade when they end.
 To move a legacy session to the new build without losing its conversation,
 by hand: when its agent is idle (turn finished, no tool running, no menu
 open), quit the agent from its own prompt (`/exit` in Claude Code), note the
-resume id it prints (`claude --resume <id>`), and in the same pane run
-`ai --ah-lite claude --resume <id>` (or the agent's `resume` from § Per-agent
-declarations). This is the manual form of § Stop and resume, and it starts a
+resume id it prints (`claude --resume <id>`), and in the same pane relaunch
+it the way the pane's launcher started it, with `--resume <id>` as the
+agent's arguments (for a host-home launch, `ah claude --no-sandbox
+--working-copy in-place --fs-snapshots disable --home-isolation host --
+--resume <id>`), or with the agent's `resume` from § Per-agent
+declarations. This is the manual form of § Stop and resume, and it starts a
 new Agent Harbor session id.
 
 ## Canary Rollout
@@ -3175,7 +3178,7 @@ cannot be ordered. "Current" is a separate fact, implemented in LU-M2
   test, an isolated `AH_HOME`) is not governed by it. That is a statement
   about these replacement rules, not about which daemons the upgrade policy
   covers. Isolated daemons are for explicit dev-build tests only, and an
-  operator's session never runs on one: `ai --ah-lite` sessions always use
+  operator's session never runs on one: `ah <agent>` sessions the fleet launches always use
   the user's primary daemon, which rollouts upgrade, and an installed
   (`release`-channel) `ah` ignores a dev shell's worktree suffix. An
   isolated daemon that nonetheless holds live sessions falls under this
@@ -3522,7 +3525,7 @@ test-server`), and every agent, runner, viewer and daemon is the real binary.
 | `removed_recorded_executable_falls_forward`                                                        | a `new-sessions` restart whose recorded executable was deleted moves to the current one and records why (OD-12)                                                                                                                                                                                                                                                                                                                 | LU-M6     |
 | `new_sessions_policy_leaves_running_sessions`                                                      | an install, then a safe checkpoint with the upgrade pending: no restart (agent PID and executable unchanged) and `ah session list` shows `pending agent`                                                                                                                                                                                                                                                                        | LU-M6     |
 | `upgrade_rollback_to_previous_executable`                                                          | a failing new executable leaves the session on the old one, `running`, with its native session files restored (OD-11)                                                                                                                                                                                                                                                                                                           | LU-M6     |
-| `agent_upgrade_keeps_the_pane_and_exit_status`                                                     | an eager upgrade of an `ai --ah-lite`-shaped session: the pane, `ai` and the viewer process survive; a later final exit reports the agent's status                                                                                                                                                                                                                                                                              | LU-M6     |
+| `agent_upgrade_keeps_the_pane_and_exit_status`                                                     | an eager upgrade of an `ah <agent>`-in-a-tmux-pane session: the pane, its launcher and the viewer process survive; a later final exit reports the agent's status                                                                                                                                                                                                                                                                | LU-M6     |
 | `old_runner_events_decode_in_the_successor`                                                        | an event stream recorded from the fleet's previous pin (golden bytes of every `SessionEvent` variant it sends inside `SessionEventSeq`) decodes in the current daemon with nothing dropped (LU-AREQ7)                                                                                                                                                                                                                           | LU-M5     |
 | `events_continue_across_runner_generations`                                                        | sequence numbers continue across a runner replacement with no gap or duplicate (LU-AREQ7)                                                                                                                                                                                                                                                                                                                                       | LU-M6     |
 | `input_before_the_fence_aborts_the_transition`                                                     | a keystroke between the checkpoint and the fence reaches the agent and postpones the upgrade                                                                                                                                                                                                                                                                                                                                    | LU-M6     |
@@ -3538,7 +3541,7 @@ test-server`), and every agent, runner, viewer and daemon is the real binary.
 | `foreground_launch_survives_console_close_windows`                                                 | Windows: closing the console leaves the session running; the launch's viewer exits with the agent's status (with `foreground_launch_exit_status_is_the_agents_windows`)                                                                                                                                                                                                                                                         | LU-W1     |
 | `viewer_upgrade_in_place_windows` / `viewer_upgrade_falls_back_to_previous_build_windows`          | Windows: the viewer host replaces its child behind the placeholder; a broken build leaves the previous viewer                                                                                                                                                                                                                                                                                                                   | LU-W2     |
 | `eager_upgrade_resumes_conversation_<agent>_windows` / `checkpoint_not_blocked_by_watcher_windows` | Windows: the agent upgrade and checkpoint rules hold under a Job object                                                                                                                                                                                                                                                                                                                                                         | LU-W3     |
-| `upgrade_apply_end_to_end`                                                                         | fleet pin N → N+1 with three `ai --ah-lite`-shaped sessions, `ah upgrade apply`: the daemon and every viewer upgraded, an agent restarted only where its own version changed, the other runners `runner behind`                                                                                                                                                                                                                 | LU-M7     |
+| `upgrade_apply_end_to_end`                                                                         | fleet pin N → N+1 with three `ah <agent>`-in-a-tmux-pane sessions, `ah upgrade apply`: the daemon and every viewer upgraded, an agent restarted only where its own version changed, the other runners `runner behind`                                                                                                                                                                                                           | LU-M7     |
 
 _Amendment (LU-M6 slice 3c, approved by the operator (Zahary) on 2026-11-15, via the manager agent-upgrades):_
 `eager_upgrade_resumes_conversation_claude` is built end to end against the
@@ -3562,7 +3565,7 @@ advanced twice and the profile change in its rollback form.
 Serves: LU-AREQ5, LU-AREQ6.
 
 1. **Canary host, test sessions only.** On one host, in an isolated
-   `AH_HOME` with its own daemon, start three `ai --ah-lite`-shaped sessions
+   `AH_HOME` with its own daemon, start three `ah <agent>`-in-a-tmux-pane sessions
    (claude, codex, opencode) against the scenario mock, on build N. Install
    N+1 the way `home-switch` does (a new store path; the profile link moves),
    together with a newer version of one agent (claude). Run the procedure.
