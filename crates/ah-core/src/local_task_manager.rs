@@ -2720,6 +2720,9 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::LlmUsageTiming(_) => {
                             "LlmUsageTiming".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::PreventedHalts(_) => {
+                            "PreventedHalts".to_string()
+                        }
                     };
                     tracing::trace!(
                         "Received session event from recorder for session {}: {}",
@@ -4368,6 +4371,14 @@ fn convert_api_session_event(
         | ApiSessionEvent::SessionPullRequestBaseBranch(_)
         | ApiSessionEvent::SessionDeepResearchCompleted(_)
         | ApiSessionEvent::AgentCacheReport(_) => None,
+        // The published prevented-halts count (PHM-AREQ1) is bridged 1:1, as
+        // `rest_task_manager::session_event_from_contract` does: the views
+        // hold the number the session's host computed. Not a timeline item,
+        // and never recomputed here.
+        ApiSessionEvent::PreventedHalts(event) => Some(SessionEvent::PreventedHalts {
+            count: event.count,
+            ts: datetime_ts,
+        }),
         // A usage record (LRC-AREQ1) is bridged 1:1, as
         // `rest_task_manager::session_event_from_contract` does: the views
         // feed their usage ledger from it; it is not a timeline item.
