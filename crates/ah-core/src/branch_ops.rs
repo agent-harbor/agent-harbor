@@ -16,10 +16,17 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use ah_domain_types::WorkspacePrepareOutput;
+use serde::Deserialize;
 
 /// The variable that hands cleanup of an allocated branch to the ledger
 /// obligation of the caller, not to the `ah` that allocated it.
 pub const ENV_BRANCH_EPHEMERAL_OWNER: &str = "AH_BRANCH_EPHEMERAL_OWNER";
+
+/// Why AgentHarborFS interpose cannot branch on Windows until WA3d (A6): the
+/// approved text `ah branch create` refuses with, and the reason a session
+/// subset falls back with there (Q6).
+pub const WINDOWS_INTERPOSE_UNAVAILABLE: &str = "AgentHarborFS interpose branches on Windows need \
+     a long-lived interpose daemon, which is not available yet";
 
 /// Why an operation's answer was refused.
 #[derive(Debug, thiserror::Error)]
@@ -44,6 +51,10 @@ pub enum BranchOpsError {
 pub struct BranchCreate {
     /// `--branch-id`: the id the caller's obligation already names.
     pub branch_id: Option<String>,
+    /// `--name`: a handle `exec`, `show` and `delete` accept in place of the
+    /// id, unique among live branches and refused on a clash before
+    /// anything is allocated (`specs/CLI/snapshot.md`, "Name").
+    pub name: Option<String>,
     /// `--working-copy` (omitted: the command's default, `isolated`).
     pub working_copy: Option<String>,
     /// `--fs-snapshots` (omitted: `auto`).
@@ -71,6 +82,7 @@ impl BranchCreate {
             }
         };
         push("--branch-id", self.branch_id.clone().map(Into::into));
+        push("--name", self.name.clone().map(Into::into));
         push("--working-copy", self.working_copy.clone().map(Into::into));
         push("--fs-snapshots", self.fs_snapshots.clone().map(Into::into));
         push("--cwd", self.cwd.clone().map(Into::into));
@@ -112,6 +124,190 @@ impl BranchCreate {
     }
 }
 
+/// `ah snapshot create --json` of a directory, with no REST target: the
+/// local form (`specs/CLI/snapshot.md` § `ah snapshot`), which captures with
+/// the provider the shared selection picks for the path.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SnapshotCreate {
+    /// `--workspace-path`: the directory to capture.
+    pub workspace_path: PathBuf,
+    /// `--fs-snapshots` (omitted: the `fs-snapshots` key, else `auto`).
+    pub fs_snapshots: Option<String>,
+    /// `--name`.
+    pub name: Option<String>,
+}
+
+/// What `ah snapshot create --json` reports (the fields callers use).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct SnapshotCreated {
+    /// The snapshot id `ah branch create --from-snapshot` and
+    /// `ah snapshot delete` take.
+    pub id: String,
+    /// The provider that captured it (`zfs`, `btrfs`, `agentharborfs`,
+    /// `git`).
+    pub provider: Option<String>,
+    /// The provider's own name for it (a ZFS `<dataset>@<snapshot>`).
+    #[serde(default)]
+    pub snapshot_id: Option<String>,
+}
+
+impl SnapshotCreate {
+    /// The arguments after the `ah` executable.
+    pub fn args(&self) -> Vec<OsString> {
+        let mut args: Vec<OsString> = vec![
+            "snapshot".into(),
+            "create".into(),
+            "--json".into(),
+            "--workspace-path".into(),
+            self.workspace_path.clone().into(),
+        ];
+        if let Some(kind) = &self.fs_snapshots {
+            args.extend(["--fs-snapshots".into(), kind.into()]);
+        }
+        if let Some(name) = &self.name {
+            args.extend(["--name".into(), name.into()]);
+        }
+        args
+    }
+
+    /// Parse the command's `--json` answer.
+    pub fn parse_output(&self, stdout: &[u8]) -> Result<SnapshotCreated, BranchOpsError> {
+        parse_json("snapshot create", stdout)
+    }
+}
+
+/// `ah snapshot delete <ID> --json`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotDelete {
+    /// The snapshot id.
+    pub id: String,
+}
+
+impl SnapshotDelete {
+    /// The arguments after the `ah` executable.
+    pub fn args(&self) -> Vec<OsString> {
+        vec![
+            "snapshot".into(),
+            "delete".into(),
+            self.id.clone().into(),
+            "--json".into(),
+        ]
+    }
+}
+
+/// `ah snapshot list --json`: the local snapshots this host records.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SnapshotList;
+
+/// One entry of [`SnapshotList`]'s answer.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct ListedSnapshot {
+    /// The snapshot id.
+    pub id: String,
+}
+
+impl SnapshotList {
+    /// The arguments after the `ah` executable.
+    pub fn args(&self) -> Vec<OsString> {
+        vec!["snapshot".into(), "list".into(), "--json".into()]
+    }
+
+    /// Parse the command's `--json` answer.
+    pub fn parse_output(&self, stdout: &[u8]) -> Result<Vec<ListedSnapshot>, BranchOpsError> {
+        #[derive(Deserialize)]
+        struct Answer {
+            snapshots: Vec<ListedSnapshot>,
+        }
+        parse_json::<Answer>("snapshot list", stdout).map(|answer| answer.snapshots)
+    }
+}
+
+/// `ah branch exec <BRANCH> -- <CMD>...`: `CMD` runs inside the branch,
+/// bound to it under interpose, with the branch context exported
+/// (`AH_BRANCH_PATH` names where the branch is for `CMD`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchExec {
+    /// The branch id or live `--name`.
+    pub branch: String,
+    /// The command and its arguments.
+    pub command: Vec<OsString>,
+}
+
+impl BranchExec {
+    /// The arguments after the `ah` executable.
+    pub fn args(&self) -> Vec<OsString> {
+        let mut args: Vec<OsString> = vec![
+            "branch".into(),
+            "exec".into(),
+            self.branch.clone().into(),
+            "--".into(),
+        ];
+        args.extend(self.command.iter().cloned());
+        args
+    }
+}
+
+/// `ah branch delete <BRANCH> --json`: deletes that branch only and
+/// discharges its cleanup obligation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchDelete {
+    /// The branch id or live `--name`.
+    pub branch: String,
+}
+
+impl BranchDelete {
+    /// The arguments after the `ah` executable.
+    pub fn args(&self) -> Vec<OsString> {
+        vec![
+            "branch".into(),
+            "delete".into(),
+            self.branch.clone().into(),
+            "--json".into(),
+        ]
+    }
+}
+
+/// `ah branch list --json`: the live branches this host owns.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BranchList;
+
+/// One entry of [`BranchList`]'s answer.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct ListedBranch {
+    /// The branch id.
+    pub branch_id: String,
+    /// Its `--name`, if it has one.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+impl BranchList {
+    /// The arguments after the `ah` executable.
+    pub fn args(&self) -> Vec<OsString> {
+        vec!["branch".into(), "list".into(), "--json".into()]
+    }
+
+    /// Parse the command's `--json` answer.
+    pub fn parse_output(&self, stdout: &[u8]) -> Result<Vec<ListedBranch>, BranchOpsError> {
+        #[derive(Deserialize)]
+        struct Answer {
+            #[serde(default)]
+            branches: Vec<ListedBranch>,
+        }
+        parse_json::<Answer>("branch list", stdout).map(|answer| answer.branches)
+    }
+}
+
+fn parse_json<T: serde::de::DeserializeOwned>(
+    operation: &'static str,
+    stdout: &[u8],
+) -> Result<T, BranchOpsError> {
+    serde_json::from_slice(stdout).map_err(|error| BranchOpsError::Malformed {
+        operation,
+        reason: error.to_string(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,6 +322,7 @@ mod tests {
     fn wa3b_one_builder_composes_branch_create_for_every_caller() {
         let create = BranchCreate {
             branch_id: Some("b-1".into()),
+            name: Some("subset-1".into()),
             working_copy: Some("cow-overlay".into()),
             fs_snapshots: Some("zfs".into()),
             cwd: Some(PathBuf::from("/src")),
@@ -144,6 +341,8 @@ mod tests {
                 "--json",
                 "--branch-id",
                 "b-1",
+                "--name",
+                "subset-1",
                 "--working-copy",
                 "cow-overlay",
                 "--fs-snapshots",
@@ -185,5 +384,111 @@ mod tests {
             create.parse_output(b"not json"),
             Err(BranchOpsError::Malformed { .. })
         ));
+    }
+
+    fn strings(args: Vec<OsString>) -> Vec<String> {
+        args.into_iter().map(|a| a.into_string().unwrap()).collect()
+    }
+
+    /// WA3b G1-3: the snapshot, exec, delete and list operations the subset
+    /// store composes are spelled once, and their answers parsed once.
+    #[test]
+    fn wa3b_one_builder_composes_the_other_branch_operations() {
+        let create = SnapshotCreate {
+            workspace_path: PathBuf::from("/baseline"),
+            fs_snapshots: Some("btrfs".into()),
+            name: Some("baseline-1".into()),
+        };
+        assert_eq!(
+            strings(create.args()),
+            [
+                "snapshot",
+                "create",
+                "--json",
+                "--workspace-path",
+                "/baseline",
+                "--fs-snapshots",
+                "btrfs",
+                "--name",
+                "baseline-1"
+            ]
+        );
+        assert_eq!(
+            strings(
+                SnapshotCreate {
+                    workspace_path: PathBuf::from("/b"),
+                    ..SnapshotCreate::default()
+                }
+                .args()
+            ),
+            ["snapshot", "create", "--json", "--workspace-path", "/b"]
+        );
+        let created = create
+            .parse_output(
+                br#"{"id":"sp-1","snapshot_id":"s","provider":"zfs","workspace_path":"/baseline"}"#,
+            )
+            .unwrap();
+        assert_eq!(
+            created,
+            SnapshotCreated {
+                id: "sp-1".into(),
+                provider: Some("zfs".into()),
+                snapshot_id: Some("s".into()),
+            }
+        );
+        assert!(matches!(
+            create.parse_output(b"{}"),
+            Err(BranchOpsError::Malformed { .. })
+        ));
+
+        assert_eq!(
+            strings(SnapshotDelete { id: "sp-1".into() }.args()),
+            ["snapshot", "delete", "sp-1", "--json"]
+        );
+        assert_eq!(strings(SnapshotList.args()), ["snapshot", "list", "--json"]);
+        assert_eq!(
+            SnapshotList
+                .parse_output(br#"{"snapshots":[{"id":"sp-1","provider":"zfs"}]}"#)
+                .unwrap(),
+            vec![ListedSnapshot { id: "sp-1".into() }]
+        );
+
+        let exec = BranchExec {
+            branch: "subset-1".into(),
+            command: vec!["/bin/ah".into(), "agent".into(), "--x".into()],
+        };
+        assert_eq!(
+            strings(exec.args()),
+            [
+                "branch", "exec", "subset-1", "--", "/bin/ah", "agent", "--x"
+            ]
+        );
+        assert_eq!(
+            strings(
+                BranchDelete {
+                    branch: "subset-1".into()
+                }
+                .args()
+            ),
+            ["branch", "delete", "subset-1", "--json"]
+        );
+        assert_eq!(strings(BranchList.args()), ["branch", "list", "--json"]);
+        assert_eq!(
+            BranchList
+                .parse_output(
+                    br#"{"branches":[{"branch_id":"branch-1","name":"subset-1","x":1},{"branch_id":"branch-2"}],"count":2}"#
+                )
+                .unwrap(),
+            vec![
+                ListedBranch {
+                    branch_id: "branch-1".into(),
+                    name: Some("subset-1".into())
+                },
+                ListedBranch {
+                    branch_id: "branch-2".into(),
+                    name: None
+                }
+            ]
+        );
     }
 }

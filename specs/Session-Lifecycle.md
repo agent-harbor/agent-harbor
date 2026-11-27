@@ -5,6 +5,7 @@ last_updated: 2026-09-23
 ---
 
 <!-- cspell:words ICRNL -->
+<!-- cspell:ignore federeted -->
 
 # Session Lifecycle and the Session Abstraction
 
@@ -301,6 +302,13 @@ Unix milliseconds so question and resume events within one second retain their o
 > OPERATOR DIRECTION (2026-11-26, Note 349): FES-AREQ9 and FES-AREQ10
 > approved; `session_removed` is emitted at server deletion; `manager` is its
 > own `originFrontEnd` value.
+>
+> OPERATOR DIRECTION (2026-11-27, Note 373, relayed by the manager): the
+> local ah daemon is the default AH server of a front-end, and it must be
+> "properly federeted. If it isn't, I would consider this a bug". Fleet
+> sessions, direct sessions, `originFrontEnd` and `session_removed` reach a
+> front-end through the daemon's federated fleet index, not only through the
+> hub.
 
 ### FES-AREQ9: Every session appears live to every front-end, direct sessions included
 
@@ -381,6 +389,21 @@ task`, `ah exec`) records the value of `AH_ORIGIN_FRONT_END`, else `cli`,
   `ah-background`, in the extension-id form, rather than a new built-in value.
   This is a provisional manager decision (Note 368, 2026-11-26, under
   ACI-AREQ4), awaiting the operator's approval.
+
+**Through the local daemon.** A front-end usually follows the daemon on its
+own machine, which follows its connected servers' sessions in its federated
+index and lists them in its `GET /api/v1/sessions` beside its own. Its
+`GET /api/v1/session-lifecycle/events` carries them too: the daemon records
+each change of its index in its own journal (`session_created` when a session
+first appears, a status change or `session_completed` after, `session_removed`
+when the index drops it and no other catalog name still lists it, the
+difference after a server's sessions are rebuilt from its list), each frame
+with the session's `originFrontEnd` as its server reported it. A session the
+daemon holds itself is announced once, by its own store, even when it comes
+back through a server (a direct session the daemon registered with a hub).
+Relayed sessions are org-level, as the merged list shows them. Serves:
+FES-AREQ9, FES-AREQ10, and the operator direction of 2026-11-27.
+_Proposed by the FES-M2 driver 2026-11-27, awaiting the operator's approval._
 
 **Decisions (operator, 2026-11-26).**
 

@@ -66,7 +66,7 @@ use ah_rest_server::dependencies::DefaultServerDependencies;
 use ah_rest_server::named_starting_point_maintenance::{KeyOutcome, KeyStatus, MaintenanceStatus};
 use ah_rest_server::server::Server;
 use ah_session_subset::{
-    CowProvider, ExecutorPlacement, SessionSubsetRequest, SessionSubsetStore, ZfsDaemonProvider,
+    ExecutorPlacement, SessionSubsetRequest, SessionSubsetStore, SubsetOperations,
 };
 use failure_log::FailureLog;
 
@@ -152,13 +152,18 @@ fn zfs_names_containing(needle: &str) -> Vec<String> {
 }
 
 /// The session-subset store the worker publishes baselines in, opened as a
-/// session launch opens it (same state directory, same daemon and owner).
+/// session launch opens it (same state directory, the same operations
+/// through this checkout's `ah`, WA3b). `client` is the test daemon the
+/// environment check validated; `ah` reaches it through the runner's
+/// selection.
 fn views(org_state: &std::path::Path, client: &DaemonClient) -> SessionSubsetStore {
-    let owner = std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "ah-local".into());
-    let provider: Arc<dyn CowProvider> =
-        Arc::new(ZfsDaemonProvider::new(client.clone(), owner, 3600));
+    let _ = client;
+    let ops: Arc<dyn SubsetOperations> =
+        Arc::new(ah_rest_server::subset_operations::AhSubsetOperations::new(
+            ah_test_paths::require_workspace_binary("ah"),
+        ));
     let state = PreparationState::open(org_state).expect("preparation state");
-    SessionSubsetStore::new(state.subsets_dir(), Some(provider)).expect("views")
+    SessionSubsetStore::new(state.subsets_dir(), Some(ops)).expect("views")
 }
 
 /// On a failing test, end every instance and release every baseline the
@@ -511,6 +516,7 @@ async fn e2e_nsp3_tracked_ref_move_refreshes_without_operator_steps() {
             host_os: "linux".to_string(),
             fallback: None,
             focus: None,
+            cache: None,
         })
         .expect("a session view of the published starting point");
     let command = sandbox_core::SessionCommand::new([
@@ -549,6 +555,13 @@ async fn e2e_nsp3_tracked_ref_move_refreshes_without_operator_steps() {
     let _ = serving.await;
     views.end_session(&instance).expect("end the session");
     let baselines: Vec<String> = views.baselines().unwrap().into_iter().map(|b| b.id).collect();
+    let mut objects: Vec<String> = views
+        .instances()
+        .unwrap()
+        .into_iter()
+        .filter_map(|record| record.branch_id.map(|id| format!("ah_branch_{id}")))
+        .collect();
+    objects.extend(views.baselines().unwrap().into_iter().filter_map(|b| b.snapshot_native));
     let report = views.cleanup(&baselines).expect("release the baselines");
     log.record(format_args!("teardown: {report:?}"));
     assert_eq!(
@@ -556,8 +569,8 @@ async fn e2e_nsp3_tracked_ref_move_refreshes_without_operator_steps() {
         baselines.len(),
         "{report:?}"
     );
-    for id in &baselines {
-        let leftovers = zfs_names_containing(&format!("ah_wa3_{id}"));
+    for object in &objects {
+        let leftovers = zfs_names_containing(object);
         assert!(leftovers.is_empty(), "left behind: {leftovers:?}");
     }
 }

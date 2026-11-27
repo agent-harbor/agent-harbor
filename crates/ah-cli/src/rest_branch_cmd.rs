@@ -1107,10 +1107,8 @@ pub(crate) fn windows_interpose_refusal(
     fs_snapshots: Option<FsSnapshotsType>,
     windows: bool,
 ) -> Option<&'static str> {
-    (windows && fs_snapshots == Some(FsSnapshotsType::AgentHarborFsInterpose)).then_some(
-        "AgentHarborFS interpose branches on Windows need a long-lived interpose daemon, which \
-         is not available yet",
-    )
+    (windows && fs_snapshots == Some(FsSnapshotsType::AgentHarborFsInterpose))
+        .then_some(ah_core::branch_ops::WINDOWS_INTERPOSE_UNAVAILABLE)
 }
 
 /// `branch.delete` (no force) of the interpose branch `daemon_branch` that
