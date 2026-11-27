@@ -2620,8 +2620,16 @@ mod tests {
                 "{session_id}'s wait state is untouched by the fill"
             );
             assert_eq!(
-                (after.status.as_deref(), after.status_at.as_deref(), after.folded_offset),
-                (summary.status.as_deref(), summary.status_at.as_deref(), summary.folded_offset),
+                (
+                    after.status.as_deref(),
+                    after.status_at.as_deref(),
+                    after.folded_offset
+                ),
+                (
+                    summary.status.as_deref(),
+                    summary.status_at.as_deref(),
+                    summary.folded_offset
+                ),
                 "{session_id}'s listed status"
             );
         }
