@@ -2879,7 +2879,19 @@
       high-mem-server (load 100 to 200), where it also took 598.3 s on the clean base; timed on nixos-ci-bare-001 with both tests of =binary(expiry_backtest)= (X14 and X15, =just test-rust-package-focused=, rc=0 each side): 70.2 s on the clean base (=ews9-s8=, the same =ah-credentials=) and 72.7 s with the change, so the timeout was the host's load, and no threshold or timeout was changed;
       =cargo clippy -p ah-credentials -p llm-api-proxy -p ah-cli --all-targets -- -D warnings= rc=101 (a
       negated float comparison, fixed) then rc=0; =prek run --files= rc=1 (rustfmt and this file's lint,
-      both fixed) then PREK_RC.
+      both fixed), on nixos-ci-bare-001 rc=143 once (the run's 16 GB scope killed by the kernel at 4 jobs), rc=1 at 2 jobs (prettier's table rewrap and the milestone status vocabulary, both fixed), and the commit's own hooks passed (rc=0, clippy over the touched packages and their dependents included). On the tree merged with =origin/agents= (=52bd6faa4a=, its =agents= parent =48a135010a=, 402
+      commits newer; high-mem-server at load about 200, nixos-ci-bare-001's memory guard having stopped every
+      build there): =binary(remote_selection_counters)= 15/15 (rc=0, bare-001, before the guard fired);
+      =ah-credentials= =weekly_admission=, =account_admissions= and X15 passing, X14 at its 600 s timeout
+      under that load (rc=100); the =ah-cli= status tests 56 run, 53 passed, 3 failed (rc=100), SEL-T-139
+      among the passed: =e2e_credentials_status_table_shows_al4b_badges_and_no_data_yet= (its allow-list
+      lacks the served =runway= key, red on the clean base, the issue above),
+      =e2e_credentials_status_output_contains_no_secret_bytes= and
+      =e2e_credentials_status_watch_emits_ndjson_on_updates= (both time out waiting for the watch's next
+      line, red again in two focused reruns there; green in the run of the change on =6d739bc40c=, before
+      the merge; S7's status change only reads =account-admissions.json= beside =account-bindings.json=).
+      The manager judged the three not S7's (2026-11-27); the watch pair needs a rerun on an idle host,
+      with and without the change, since the clean-base run there did not finish.
     - 2026-11-26, the operator's decision on =MAS-AREQ7= measure (a) ("measure live first", through the
       manager) and what it means here. The 0.9 target of =MAS-AREQ7= (a) stays as written; the boost and the
       thresholds are not changed. The 0.198 of the EWS6 rerun above is a recorded fact of the replay. =MAS-AREQ9=
