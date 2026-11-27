@@ -2588,10 +2588,10 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
     // runs, nothing of this process's goes to stderr (its log is a file; the
     // refused-tunnel summary below waits for the agent's exit as before).
     // The supervisor this process runs under is not the agent's: it reads
-    // the name, the agent does not inherit it (see
-    // `ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV`).
+    // the record's name, the agent does not inherit it (see
+    // `ah_proc_contain::tree_stops::TREE_STOP_RECORD_ENV`).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    child.env_remove(ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV);
+    child.env_remove(ah_proc_contain::tree_stops::TREE_STOP_RECORD_ENV);
     let stderr_reservation = inherit_child_stdio.then(ah_logging::reserve_stderr);
     // The relay's caller waits for it in the agent's place, as for the local
     // launch, so a stop addressed to the relay must reach the agent, and the
