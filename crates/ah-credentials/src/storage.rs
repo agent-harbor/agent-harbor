@@ -532,6 +532,10 @@ pub async fn read_scoped_credential(
     encrypted: bool,
 ) -> Result<Vec<u8>> {
     let path = scoped_credential_file_path(config, account_name, agent, kind, executor, encrypted)?;
+    if encrypted {
+        // See `read_account_credentials`.
+        crate::passphrase_change::recover_interrupted_change(config)?;
+    }
     match async_fs::read(&path).await {
         Ok(bytes) => Ok(bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Error::AccountNotFound(format!(
@@ -682,6 +686,11 @@ pub async fn read_account_credentials(
         return Err(Error::FileCorruption(path));
     }
 
+    if account.encrypted {
+        // A vault passphrase change interrupted by a process is finished or
+        // rolled back before an encrypted file is read (CRED-AREQ12).
+        crate::passphrase_change::recover_interrupted_change(config)?;
+    }
     let bytes = async_fs::read(&path).await?;
 
     if account.encrypted {

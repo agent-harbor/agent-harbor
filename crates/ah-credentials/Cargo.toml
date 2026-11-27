@@ -45,6 +45,9 @@ ah-rest-api-contract = { workspace = true }
 # Account onboarding (specs/Account-Onboarding.md OB3): the coding-plan recipes
 # (companion fields, dashboard URLs) are the single source of what a key needs.
 ah-subscriptions = { workspace = true }
+# Finishing or rolling back an interrupted vault passphrase change before a
+# passphrase-encrypted file is read (`passphrase_change`, CRED-AREQ12).
+ah-vault = { workspace = true }
 ah-vault-crypto = { workspace = true }
 
 # Error handling
