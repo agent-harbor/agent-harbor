@@ -1573,8 +1573,8 @@ sessions. Then I can interact with the top bar to switch the currently displayed
   purple `MG` glyph joined to the asking session's glyph in one bordered pair, with the
   tooltip "Manager, asking for <session>". Clicking either glyph switches the central column's
   transcript (feed, terminal or LLM view) to that session, and the Instructions Card follows
-  it. The asking agent's terminal is that session's TUI view (TDP-AREQ11). Which transcript is
-  shown first is the plan's open question Q9.
+  it. The asking agent's terminal is that session's TUI view (TDP-AREQ11). Under the form the
+  asking agent's transcript is shown first (operator, 2026-11-27).
 - **Composing.** While the Manager composes a reframed question, the original item's row shows
   "Manager composing" with a stop button, and the operator can answer the original meanwhile.
 - **What the Manager did.** The item shows "Answered by the Manager", "Reframed by the
