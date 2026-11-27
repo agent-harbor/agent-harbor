@@ -1553,6 +1553,46 @@ that every feed uses.
   the tooltip and the accessible name
   ([activity-feed.md FEED-51](Design-System/WebUI/activity-feed.md)).
 
+### TDP-AREQ26: Next shows the question's form first, and the top bar pairs the Manager with the agent it asks for
+
+☐ Approved by the operator (Zahary Karadjov, 2026-11-27); not built. Review: ux-home.
+The operator: "what I see on my screen immediately after clicking the next in inbox button is
+the special HTML form prepared for the particular question (the one that shows when I expand
+the feedback-request or question item)", and "draw in a special way the attached manager next
+to the session that originally asked the question in the top bar where we display the active
+sessions. Then I can interact with the top bar to switch the currently displayed transcript."
+
+- **The form first.** When **Next** lands on an item with a question, that question's row
+  (TDP-AREQ22) is already open as its form, with focus on its first control. For a Manager's
+  reframed question
+  ([Manager-Agent.md → FM-AREQ55](Manager-Agent.md#fm-areq55-the-manager-answers-reframes-or-passes-on-a-sub-agents-question-as-the-answering-modes-allow))
+  the form also shows the original agent's question in its header, collapsed to its text and
+  options, so both are on screen, with **Ask the agent's question instead**.
+- **The Manager beside the asker.** For a reframed question, the live-agents pill
+  ([WebUI-PRD.md → Session Breadcrumbs](WebUI-PRD.md)) draws the Manager's event fork as a
+  purple `MG` glyph joined to the asking session's glyph in one bordered pair, with the
+  tooltip "Manager, asking for <session>". Clicking either glyph switches the central column's
+  transcript (feed, terminal or LLM view) to that session, and the Instructions Card follows
+  it. The asking agent's terminal is that session's TUI view (TDP-AREQ11). Which transcript is
+  shown first is the plan's open question Q9.
+- **Composing.** While the Manager composes a reframed question, the original item's row shows
+  "Manager composing" with a stop button, and the operator can answer the original meanwhile.
+- **What the Manager did.** The item shows "Answered by the Manager", "Reframed by the
+  Manager", "Passed on by the Manager" or "Proposal by the Manager", and "Answered in the
+  agent's terminal" when the operator answered an owned original in its session. A passed-on
+  item shows the Manager's note as one line above the agent's question, and **Send draft**
+  when it has a proposal.
+- **Async feedback requests.** For an `async_feedback` item the form is shown without the
+  asking session's transcript: its agent has likely moved on (operator, 2026-11-27). Under the
+  form the central column shows the Manager's transcript when a Manager reframed the request,
+  and the request's own question and attachments otherwise.
+- **Related options** ([Agent-Feedback.md → Related options](Agent-Feedback.md#related-options))
+  are drawn in the form: unmet options disabled with their reason, follow-up questions
+  revealed one level deep, and a matrix where two questions are chosen together.
+- _Observed by:_ component tests that Next opens the form with focus in it and that the
+  paired glyphs switch the transcript; stories of a reframed blocking question, a reframed
+  async request, a passed-on item with a proposal, and the composing state.
+
 ## The contraction record
 
 A session started from a named starting point shows its **contraction record** in a **Contraction** card right after the STARTED event at the top of the activity timeline. The page reads it once per focused session from the admitted contract (`GET /api/v1/sessions/{id}/execution-contract`, `contract.contraction`; [Named Starting Points](Named-Starting-Points.md) § "A contracted session (NSP4)"), never polls it, and does not wait on it. The card names the starting point, its cache mode and the remaining repositories, and lists each removed repository with why it was removed, in the canonical words of the record (`removed <repository>: <reason>`, the reason being admission's `removalReasons[repository]`, else the record's `reason`); a session over the full selection reads "full selection: nothing removed". The removed and rebuilt artifacts are behind the card's expand control. A session without a contract (`404`), or without a contraction, shows no card. Covered by `webui/e2e-tests/tests/nsp5-task-details-contraction.spec.ts`.
