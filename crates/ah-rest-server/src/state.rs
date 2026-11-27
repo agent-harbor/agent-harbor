@@ -2239,6 +2239,11 @@ impl MarketplaceCatalogState {
     }
 }
 
+/// The installed sandbox-job manager, if any ([`AppState::sandbox_jobs`]).
+pub type SandboxJobsSlot = crate::deferred_capability::Deferred<
+    Option<std::sync::Arc<crate::sandbox_jobs::SandboxJobManager>>,
+>;
+
 /// Shared server state
 #[derive(Clone)]
 pub struct AppState {
@@ -2386,6 +2391,17 @@ pub struct AppState {
     /// aggregator with its recording aggregator.
     pub tray_metrics: Option<Arc<TokenRateAggregator>>,
 
+    /// The Fleet Balance snapshot source (`specs/Fleet-Balance/Balance-Model.md`,
+    /// Interfaces; skeleton ahead of FBAL-M1/M2).
+    ///
+    /// When `Some`, `GET /api/v1/fleet/balance` serves its current snapshot
+    /// and `GET /api/v1/fleet/events` streams each published one. When
+    /// `None`, no balance is computed on this server and both answer `501`,
+    /// the gap the WebUI and the tray are designed for. Nothing installs a
+    /// source in production yet; tests publish scripted snapshots through
+    /// [`crate::fleet_balance::fleet_balance_channel`].
+    pub fleet_balance: Option<crate::fleet_balance::FleetBalanceSource>,
+
     /// Multi-server tray aggregator (Remote-Mode M4).
     ///
     /// When `Some`, the resident daemon subscribes to every `[servers.<name>]`
@@ -2514,6 +2530,12 @@ pub struct AppState {
     /// and detail responses. The daemon's recording aggregator opens and
     /// closes it; elsewhere it stays empty.
     pub reconnect_window: crate::reconnect_window::ReconnectWindow,
+    /// When each session's runner last repeated its unchanged safe-checkpoint
+    /// report (`crate::checkpoint_liveness`): laid over the recording's
+    /// `checkpoint_reported_at` on session list and detail responses. The
+    /// daemon's recording aggregator notes the repetitions it does not
+    /// persist; elsewhere it stays empty.
+    pub checkpoint_liveness: crate::checkpoint_liveness::CheckpointLiveness,
     /// The running sessions whose runner is on an older build than the one
     /// installed, and those with an agent upgrade pending
     /// (`specs/Live-Upgrades.md` § Display): `runner_behind` and
@@ -3267,8 +3289,10 @@ pub struct AppState {
     /// has not installed a manager (the endpoints then answer
     /// `501 substrate-unavailable`); the per-user daemon installs one with
     /// the `local-sandbox` substrate. See
-    /// `specs/REST-Service/Direct-Sandbox-Launch.md`.
-    pub sandbox_jobs: Option<std::sync::Arc<crate::sandbox_jobs::SandboxJobManager>>,
+    /// `specs/REST-Service/Direct-Sandbox-Launch.md`. Pending while an image
+    /// started by an in-place hand-over opens it in the background
+    /// ([`crate::deferred_capability`]); a request that needs it waits for it.
+    pub sandbox_jobs: SandboxJobsSlot,
 
     /// The provider fan-out behind `POST /api/v1/ask`.
     ///
@@ -3376,6 +3400,12 @@ pub struct AppState {
     /// (reads NO headers); a test that needs a specific authority injects a
     /// [`crate::grantee_resolver::StubGranteeResolver`].
     pub grantee_resolver: Arc<dyn crate::grantee_resolver::GranteeResolver>,
+
+    /// The closed registry of capabilities the capability policy resolves
+    /// (`specs/Interactive-Login-Requests.md` APR-AREQ7): the step
+    /// capabilities of APR-AREQ4, and the connector capabilities Department
+    /// SaaS Connectors registers.
+    pub capability_registry: Arc<ah_rest_api_contract::CapabilityRegistry>,
 
     /// The reverse streams of the local daemons connected to this server, and
     /// the attach and diff requests sent down them

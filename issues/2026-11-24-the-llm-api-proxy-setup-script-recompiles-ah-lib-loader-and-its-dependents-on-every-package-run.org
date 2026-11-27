@@ -1,0 +1,66 @@
+#+TITLE: The llm-api-proxy setup script recompiles ah-lib-loader and its dependents on every package run
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-24
+  :observed_in: agent-harbor =ews9-s2c= at =c984e90aef= (=origin/agents= =4bfae60bc2= merged with the EWS9 tip), =just test-rust-package ah-cli= on high-mem-server (load 150-370) and nixos-ci-bare-003 (load 60-80), cargo 1.94.1, cargo-nextest 0.9.143
+  :area: =.config/nextest.toml= (=scripts.setup.build-loop-driver=, =scripts.setup.build-workspace-bin-llm-api-proxy=), =scripts/build-workspace-binaries-for-tests.sh=, =crates/ah-lib-loader/build.rs=, =Justfile= =build-loop-driver=
+  :related: [[file:2026-10-12-the-embedded-ah-lib-includes-local-test-caches-and-invalidates-rust-builds-after-vitest.org][2026-10-12-the-embedded-ah-lib-includes-local-test-caches-and-invalidates-rust-builds-after-vitest]]
+  :END:
+
+* Observed
+
+  - high-mem-server: the =build-workspace-bin-llm-api-proxy= setup script of =just
+    test-rust-package ah-cli= hit its 1200 s limit twice, and the run started no test (rc 105, 0 of
+    7182 run). The second run came right after a pre-build that had run the same script
+    (=scripts/build-workspace-binaries-for-tests.sh llm-api-proxy=, 2650 s, rc 0). The setup
+    script's cargo log of that second run compiled 9 workspace crates again: =ah-lib-loader=,
+    =ah-extensions=, =ah-file-ref=, =ah-manager-agent=, =ah-agents=, =ah-workspace-template=,
+    =ah-prompt-assembly=, =ah-agent-activity=, =ah-rest-server= (=ah-lib-loader= first, then crates
+    that depend on it).
+  - nixos-ci-bare-003, same command on a warm target: the setup script took 781 s (S2c tree) and
+    724 s (base worktree), while the three other =build-workspace-bin-*= setup scripts of the same
+    runs took 1.4 s to 2.5 s each.
+  - Setup script 3/9 of the same run, =build-loop-driver= (=just build-loop-driver=), runs ahead of it
+    and recompiles =ah-lib/= with =tsc=, which is not incremental there: after a run, all 43 files of
+    =ah-lib/dist/= (ignored build output) carry the run's time as their mtime, though no source under
+    =ah-lib/= changed.
+
+  Logs (nixos-ci-bare-001): =~/ews9c-s2c/logs/hm/pkgcli-try1-setup-timeout.log=,
+  =pkgcli-try2-after-prebuild-setup-timeout.log=, =prebuild-tree.log=,
+  =setup-llm-api-proxy-cargo-try2.log=; =~/ews9c-s2c/logs/b003/pkgcli.log=, =pkgcli-base.log=
+  (=SETUP PASS= lines).
+
+* Expected
+
+  =.config/nextest.toml= says of these scripts: "The script builds with =just
+  build-rust-test-binaries=' package selection, so it reuses that build's artifacts (about 2s when
+  nothing changed)". =scripts/build-workspace-binaries-for-tests.sh= says the same ("a no-op when that
+  build is current"). With no source change since the previous build, the setup script should relink
+  nothing and finish in seconds; on a loaded host it must at least stay well inside its 1200 s limit.
+
+* Cause (inferred)
+
+  =crates/ah-lib-loader= embeds all of =../../ah-lib/= with =rust-embed= (=#[folder =
+  "../../ah-lib/"]=, =debug-embed=), =ah-lib/dist/= included, and its =build.rs= prints
+  =cargo:rerun-if-changed=../../ah-lib=, so cargo rebuilds it when any file beneath has a newer mtime.
+  The =build-loop-driver= setup script rewrites every file of =ah-lib/dist/= on each run, so every
+  package run that selects both scripts makes =ah-lib-loader= and every crate above it stale before
+  =build-workspace-bin-llm-api-proxy= builds. The proxy's binary depends on that graph
+  (=ah-rest-server=, =ah-agents=), and its script is the first =build-workspace-bin-*= script after
+  =build-loop-driver= (6/9), so it pays for the rebuild; the scripts after it reuse what it rebuilt
+  (=ah-mcp-connector= depends on =ah-rest-server= and =ah-cli= too, and took 1.4 s). The 2026-10-12 issue is the same mechanism with a different writer (Vitest's cache under
+  =ah-lib/node_modules=); excluding test caches from the embed would not fix this one, because
+  =ah-lib/dist/= is part of what is embedded.
+
+  The mtime reading and the dependency explanation were checked from the files and the logs above; the
+  recompilation was not reproduced in isolation (=just build-loop-driver= followed by the setup script
+  alone).
+
+* Suggested direction
+
+  Make =build-loop-driver= leave unchanged outputs untouched (=tsc= with =incremental=, or a step that
+  writes =dist/= only when a source is newer), or have =ah-lib-loader= depend on content rather than
+  mtimes; then a test that runs =just build-loop-driver= twice and checks that the second
+  =cargo build= of =llm-api-proxy= with the test selection compiles nothing.

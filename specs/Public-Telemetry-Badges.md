@@ -343,14 +343,20 @@ When an Agent Harbor session executes on an enrolled executor, local daemon, or 
        round confirmed) instead of a checkout's remote-tracking refs. The checks run in the
        fetcher's mirror, with the session's checkout as a transient alternate when the head is only
        there. Such an observation belongs to no session; §2 item 2, "Session-less merge
-       observations", says where it is recorded. As implemented (amended in M6, pending operator
-       review): the checkout is one this machine's fetcher maps to the request's remote (the fold
+       observations", says where it is recorded. As implemented (amended in M6, approved 2026-11-24 by operator,
+       relayed by fm-mgr): the checkout is one this machine's fetcher maps to the request's remote (the fold
        does not say which session saw the head), used as the alternate whenever one exists so a
        blob-less mirror's missing blobs are read from it first; the candidates are those of
        requests opened within the badge's longest window (90 days); a candidate is judged when its
        deciding commit moved since it was last judged, which the detector remembers in its process
        alone; and the detector runs only where the fetcher runs (the daemon and a single-tenant
-       server), never on a multi-tenant or real-hosted server.
+       server), never on a multi-tenant or real-hosted server. Configurable (operator decision
+       2026-11-24, D7, relayed by fm-mgr; keys, bounds and readers: approved 2026-11-26 by operator, relayed by fm-mgr): the cadence
+       of the full pass (default one minute, at least 10 seconds) and the lookback (default and
+       at most 90 days) are the daemon-wide keys `badges.merge-detector-interval` and
+       `badges.merge-detector-lookback`
+       ([Configuration.md § `[badges]`](Configuration.md#badges-section)), read only from the
+       system, managed and user files; a refused value turns the detector off, not the daemon.
 
 6. **Deep research briefs** (`ah ask --deep-research`, which `ah research` delegates to): when
    the run is inside a recorded Agent Harbor session — the recorder's IPC endpoint is in its
@@ -486,13 +492,40 @@ or `/finalize`:
      the user's own credential, and that server applies the same rule to the caller's own rows
      only. A delivery that fails is retried later; the rule is idempotent, so a repeat changes
      nothing. It carries no repository, branch or remote name, no URL and no patch id. As
-     implemented (amended in M6, pending operator review): the server delivered to is the one the
-     daemon's AHR uploader streams its sessions' recordings to (`--remote-server`, under the
-     user's `ah login` credential); a daemon without one applies its observations to its own
-     ledger only. A failed delivery is retried at the detector's next pass (each minute), at most
-     4,096 observations waiting; nothing is stored for it, because the observation is in no
-     session's events: after a restart the detector finds the request open in the fold again,
-     observes it again and delivers it again, which the rule makes harmless.
+     amended in M6 (D6, operator decision 2026-11-24 "deliver to the servers the daemon streams
+     sessions to", relayed by fm-mgr; the routing, access and queue rules below: approved
+     2026-11-26 by operator, relayed by fm-mgr), the daemon delivers an observation to **each server that holds one of the
+     request's own sessions, and to no other**:
+     - _The request's own sessions_ are the sessions of the candidate's owner whose recorded
+       events opened or updated the request or named its base branch (the sessions the fold
+       read it from).
+     - _Holds_ means the daemon streamed the session there and the server acknowledged at least
+       one of its records: for a `[servers.<name>]` catalog server (Self-Hosted-Fleet M20,
+       `direct_upstream`), the session's outbox for that server
+       (`<recordings>/<session>/upstream/<name>.json`) counts one acknowledged record or more and
+       was not given up (a server that refused the session, or answered that it deleted it,
+       does not hold it); for the `--remote-server` uploader (M10), the session's upload marker
+       (`<recordings>/<session>/events.ahr.uploaded`, written when the server first acknowledges
+       a batch) exists.
+       The daemon knows this per session from those files, which it already keeps to resume
+       uploads; a server that holds none of the request's sessions is sent nothing, so no
+       server learns of a request another server holds.
+     - _Access_: a catalog server is reached over its pooled connection
+       (`ServerConnectionPool::client`), under the same access the sessions are streamed with:
+       the user's `ah login` session for that URL, else the catalog entry's API key, else none
+       on an unauthenticated single-user hub, where the route takes the local owner (§ "HTTP
+       Endpoints & Caching Contract" item 4). A server offline at the time is retried. The
+       `--remote-server` delivery is installed as before only when the uploader uses the user's
+       `ah login` credential (not an `AH_REST_TOKEN` or `AH_REST_BEARER` token, not none).
+     - _Queues_: one per server, at most 4,096 observations each (past it the oldest are
+       dropped, logged); each attempt bounded to one minute; every queue is attempted at each
+       pass, concurrently, so a failing or silent server delays no other; the queue of a
+       server removed from the catalog is dropped. Nothing is stored on disk.
+       A daemon with no such server applies its observations to its own ledger only. A failed
+       delivery is retried at the detector's next pass (`badges.merge-detector-interval`, one
+       minute by default); nothing is stored for it, because the observation is in no session's
+       events: after a restart the detector finds the request open in the fold again, observes it
+       again and delivers it again, which the rule makes harmless.
    - **Organization of a row**: each commit and request row records the organization it is
      counted under (`org_id`): that of the session that first observed it. A row whose
      organization no longer feeds the user's badge (§ "Badge Scope Across Organizations"), or
@@ -934,7 +967,7 @@ ledger on this server.
 - **Body**: `{"observations": [ … ]}`, each observation an object with exactly
   `repo_fingerprint`, `forge_kind`, `pr_number`, `head_sha`, `evidence` and `timestamp`: at
   most 256 observations and 64 KiB; `repo_fingerprint` 64 lowercase hex characters, `head_sha` 40 or 64, `forge_kind` and `evidence` from their
-  enumerations (§1 item 4), `pr_number` at least 1 (amended in M6, pending operator review: a
+  enumerations (§1 item 4), `pr_number` at least 1 (amended in M6, approved 2026-11-24 by operator, relayed by fm-mgr: a
   request number is never 0, §1 item 4), `timestamp` in Unix seconds. Unknown fields, and a
   malformed body or field, are refused with `400` and nothing is written.
 - **Effect**: each observation goes through the update-only merge-observation rule of §2 item 2

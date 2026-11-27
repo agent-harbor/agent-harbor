@@ -127,6 +127,14 @@ export const PiePopup: Story = {
   render: () => page(defaultTaskDetailsFixture(), { progressOpen: true }),
 };
 
+/** The pie's popup switched to its Sessions view (TOP-15): the session tree. */
+export const PiePopupSessions: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { progressOpen: true }),
+  play: async () => {
+    await userEvent.click(await screen.findByRole('button', { name: 'Sessions' }));
+  },
+};
+
 /**
  * The model dialog open from the instructions card's centre group: the
  * models of the session's agent software, and the other agent programs.
@@ -349,6 +357,121 @@ export const StreamingFeed: Story = {
 };
 
 /**
+ * Hovers a feed's branch insertion point (`at`: its index, negative from the
+ * end) and clicks its Fork here: the Instructions Card moves to the point.
+ */
+const forkAt = async (canvasElement: HTMLElement, at: number) => {
+  const canvas = within(canvasElement);
+  const points = await waitFor(
+    () => {
+      const found = canvasElement.querySelectorAll<HTMLElement>(
+        '[data-testid="branch-insertion-point"]',
+      );
+      expect(found.length).toBeGreaterThan(4);
+      return [...found];
+    },
+    { timeout: 10_000 },
+  );
+  const point = points.at(at)!;
+  point.scrollIntoView({ block: 'center' });
+  await userEvent.hover(point);
+  await userEvent.click(await within(point).findByTestId('branch-insertion-button'));
+  const slot = await canvas.findByTestId('fork-composer-slot');
+  await waitFor(() =>
+    expect(slot.querySelector('[data-testid="instructions-card"]')).not.toBeNull(),
+  );
+  return { canvas, slot };
+};
+
+/**
+ * Scrolls the feed away from the fork point (to its far end) until the card
+ * sticks to `edge`: the top edge when the point is above (scrolled to the
+ * bottom), the bottom edge when it is below (scrolled to the top).
+ */
+const stickTo = async (canvasElement: HTMLElement, edge: 'top' | 'bottom') => {
+  const scroller = within(canvasElement).getByTestId('activity-timeline-scroll-container');
+  scroller.dispatchEvent(
+    new WheelEvent('wheel', { deltaY: edge === 'bottom' ? -400 : 400, bubbles: true }),
+  );
+  scroller.scrollTop = edge === 'bottom' ? 0 : scroller.scrollHeight;
+  await waitFor(() =>
+    expect(within(canvasElement).getByTestId('fork-composer-slot').getAttribute('data-edge')).toBe(
+      edge,
+    ),
+  );
+};
+
+/**
+ * A pending fork, inline (TDP-AREQ7; the operator, 2026-11-25: "clicking fork
+ * here was supposed to move the insturction card to the position where the
+ * fork starts"): after Fork here the Instructions Card itself stands in the
+ * feed at the fork point, the rows past it dimmed, the bottom slot empty.
+ * Inline the place says it: no label, only the × at the card's top right.
+ * Sending starts the fork; the × or Esc cancels.
+ */
+export const CardForkMode: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const { canvas, slot } = await forkAt(canvasElement, -4);
+    slot.scrollIntoView({ block: 'center' });
+    await waitFor(() => expect(slot.getAttribute('data-edge')).toBe('inline'));
+    await expect(canvas.queryByTestId('fork-indicator')).toBeNull();
+    await expect(canvas.getByTestId('fork-inline-dismiss')).toHaveAccessibleName('Cancel the fork');
+  },
+};
+
+/**
+ * The same fork scrolled past (the fork point above the viewport): the card
+ * sticks to the feed's top edge, and its header strip reads "Fork
+ * Instructions · from HH:MM ↑" (a click scrolls back to the point) with its ×.
+ */
+export const CardForkStuckTop: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const { canvas } = await forkAt(canvasElement, 1);
+    await stickTo(canvasElement, 'top');
+    await expect(canvas.getByTestId('fork-direction')).toHaveTextContent('↑');
+  },
+};
+
+/**
+ * The fork point below the viewport: the card sticks to the feed's bottom
+ * edge, its strip pointing down ("↓").
+ */
+export const CardForkStuckBottom: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const { canvas } = await forkAt(canvasElement, -2);
+    await stickTo(canvasElement, 'bottom');
+    await expect(canvas.getByTestId('fork-direction')).toHaveTextContent('↓');
+  },
+};
+
+/**
+ * The stuck fork cancelled with its strip's ×: the card is back at the
+ * bottom with its normal placeholder and send, nothing dimmed.
+ */
+export const CardForkDismissed: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const { canvas } = await forkAt(canvasElement, 1);
+    await stickTo(canvasElement, 'top');
+    await userEvent.click(
+      within(canvas.getByTestId('fork-indicator')).getByRole('button', {
+        name: 'Cancel the fork',
+      }),
+    );
+    await waitFor(() => expect(canvas.queryByTestId('fork-composer-slot')).toBeNull());
+    await expect(canvasElement.querySelectorAll('[data-dimmed]')).toHaveLength(0);
+    await expect(
+      canvas
+        .getByTestId('instructions-card-host')
+        .querySelector('[data-testid="instructions-card"]'),
+    ).not.toBeNull();
+  },
+};
+
+/**
  * The Terminal view of a live session, watched only: the instructions card
  * collapses to its bottom row (the view switch, the Watch only switch, the
  * spend and the context indicators; the operator, 2026-11-19). With Watch only
@@ -414,6 +537,54 @@ export const Narrow: Story = {
   render: () => page(manyAgentsFixture()),
   parameters: { viewport: { defaultViewport: 'mobile1' } },
   globals: { viewport: { value: 'mobile1' } },
+};
+
+/** A custom Storybook viewport `w<width>` (the canvas's size in the manager). */
+const viewportAt = (width: number) => ({
+  parameters: {
+    viewport: {
+      options: {
+        [`w${width}`]: { name: `${width} px`, styles: { width: `${width}px`, height: '900px' } },
+      },
+    },
+  },
+  globals: { viewport: { value: `w${width}` } },
+});
+
+/**
+ * A play function that shows a sidebar with its top-bar toggle, unless it is
+ * already shown (a capture at a desktop width keeps the page as it is).
+ */
+const showSidebar =
+  (side: 'left' | 'right') =>
+  async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    const toggle = await canvas.findByTestId(`task-details-${side}-sidebar-toggle`);
+    if (toggle.getAttribute('aria-pressed') !== 'true') await userEvent.click(toggle);
+    const panel = side === 'left' ? 'task-details-task-list-panel' : 'task-details-files-panel';
+    await waitFor(() => expect(canvas.getByTestId(panel)).toBeVisible());
+  };
+
+/**
+ * 700 px (WUI-SH-12: below 808 px one sidebar at a time): the page opens
+ * alone, and the right toggle shows the changes beside the centre; opening the
+ * left sidebar then would hide them.
+ */
+export const MediumOneSidebar: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  ...viewportAt(700),
+  play: showSidebar('right'),
+};
+
+/**
+ * 480 px (WUI-SH-12: below 584 px no sidebar fits beside the centre): the
+ * right toggle opens the changes as a full-screen overlay with its own close
+ * button; Escape closes it.
+ */
+export const NarrowChangesOverlay: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  ...viewportAt(480),
+  play: showSidebar('right'),
 };
 
 // -----------------------------------------------------------------------------
@@ -531,7 +702,54 @@ export const CodeWideDiffOnly: Story = {
  */
 export const ReviewAreqs: Story = {
   render: () => page(defaultTaskDetailsFixture(), { reviewTab: 'areqs' }),
+  // `yarn test:storybook --includeTags header-alignment` runs this check alone.
+  tags: ['header-alignment'],
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    await expectFilterBoxesAligned(canvasElement);
+  },
 };
+
+/** The widths the header alignment is checked at: both sidebars beside the centre at each. */
+const HEADER_ALIGNMENT_WIDTHS = [1600, 1280, 1000, 900];
+
+/**
+ * The header invariant (RSB-1, LSB-52, LSB-53): the left sidebar's filter box
+ * and the right sidebar's start at the same y, within 0.5 px, at every width
+ * where both sidebars sit beside the centre. The page is narrowed by its
+ * root's width (the shell follows it), so one run checks every width; the
+ * Storybook test runner runs it (`yarn test:storybook`; alone with
+ * `--includeTags header-alignment`).
+ */
+async function expectFilterBoxesAligned(canvasElement: HTMLElement): Promise<void> {
+  const leftFilter = () =>
+    canvasElement.querySelector<HTMLElement>(
+      '[data-testid="left-sidebar"] [data-testid="history-search"]',
+    );
+  const rightFilter = () =>
+    canvasElement.querySelector<HTMLElement>('[data-testid="changes-filter"]');
+  await waitFor(() => {
+    expect(leftFilter()).not.toBeNull();
+    expect(rightFilter()).not.toBeNull();
+  });
+  const frame = () => new Promise(resolve => requestAnimationFrame(() => resolve(undefined)));
+  const width = canvasElement.style.width;
+  try {
+    for (const w of HEADER_ALIGNMENT_WIDTHS) {
+      canvasElement.style.width = `${w}px`;
+      // The shell's resize observer re-fits the columns before the next paint.
+      await frame();
+      await frame();
+      const left = leftFilter()!.getBoundingClientRect().top;
+      const right = rightFilter()!.getBoundingClientRect().top;
+      expect(
+        Math.abs(left - right),
+        `filter boxes at ${w} px: left ${left}, right ${right}`,
+      ).toBeLessThanOrEqual(0.5);
+    }
+  } finally {
+    canvasElement.style.width = width;
+  }
+}
 
 /** Spec Changes: each spec file's summary and AREQs, the wide-blast-radius file, the diffs. */
 export const ReviewSpecChanges: Story = {

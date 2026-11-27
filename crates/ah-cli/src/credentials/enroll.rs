@@ -377,8 +377,11 @@ pub async fn run_enroll(
         inputs.passphrase = Zeroizing::new(passphrase);
     }
     if wants(EnrollFactor::Totp) && args.totp_key_stdin {
-        let mut line = Zeroizing::new(String::new());
-        std::io::stdin().read_line(&mut line).context("read the setup key from stdin")?;
+        // The shared secret prompt (CRED-AREQ11): without echo when stdin is
+        // a terminal, one line from a pipe.
+        let line =
+            ah_secret_prompt::read_secret("TOTP setup key: ", ah_secret_prompt::PipedPrompt::Hide)
+                .context("read the setup key from stdin")?;
         inputs.totp_seed_base32 = Some(normalize_setup_key(&line)?);
     }
     if wants(EnrollFactor::EmailChannel) {

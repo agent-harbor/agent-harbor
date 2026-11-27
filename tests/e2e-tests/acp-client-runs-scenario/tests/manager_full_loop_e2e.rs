@@ -36,9 +36,9 @@
 //!   Manager answer permissions, and the Manager's approval is mapped onto
 //!   the gate's allow-once option.
 //!
-//! Cases 2 and 3 are ignored until the headless passthrough recorder, which
-//! records a session the server launches, runs the question pipe
-//! (`issues/2026-11-24-a-headless-passthrough-recording-runs-no-native-tui-question-pipe.org`).
+//! The leaf is a session the server launches, so the headless passthrough
+//! recorder records it; its control bridge runs the question pipe
+//! (`crates/ah-tui/src/passthrough_control_bridge.rs`).
 //!
 //! One scenario per case scripts both sides
 //! (`scenarios/manager/manager-full-loop-native-*.yaml`): the leaf's turns and
@@ -408,27 +408,6 @@ enum ManagerUi {
     Acp,
 }
 
-/// Run `body` on a thread with the entrypoint stack, in a runtime whose
-/// workers have it too.
-///
-/// The in-process server is built on this thread, and in an unoptimized
-/// build its router's layer stack (`Server::build_app`) moves the whole
-/// service by value through each layer: it overflows a test thread's default
-/// 2 MiB stack
-/// (`issues/2026-11-21-rest-task-harness-tests-overflow-their-stack-in-the-servers-router-layering.org`).
-fn on_entrypoint_stack(case: Case, ui: ManagerUi) -> Result<()> {
-    ah_core::async_entrypoint::run_on_entrypoint_stack("manager-full-loop", move || {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
-            .thread_stack_size(ah_core::async_entrypoint::ENTRYPOINT_STACK_BYTES)
-            .enable_all()
-            .build()
-            .context("build the test's runtime")?
-            .block_on(Box::pin(full_loop(case, ui)))
-    })
-    .context("start the test's thread")?
-}
-
 /// Case 1: the leaf ends its first turn, the native Manager continues it,
 /// and the leaf runs its second turn with the Manager's instruction. The
 /// Manager's sessions are the baseline's start, with its evaluation fork
@@ -436,9 +415,9 @@ fn on_entrypoint_stack(case: Case, ui: ManagerUi) -> Result<()> {
 ///
 /// @tag inbox-prioritization
 /// @spec specs/Manager-Agent.md#mechanism-selection-follows-the-session-ui-style
-#[test]
-fn an_ended_turn_is_continued_by_the_native_manager() -> Result<()> {
-    on_entrypoint_stack(Case::EndedTurn, ManagerUi::Native)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ended_turn_is_continued_by_the_native_manager() -> Result<()> {
+    full_loop(Case::EndedTurn, ManagerUi::Native).await
 }
 
 /// Case 2: the leaf, an interactive session whose consent lets the Manager
@@ -450,11 +429,9 @@ fn an_ended_turn_is_continued_by_the_native_manager() -> Result<()> {
 ///
 /// @tag inbox-prioritization
 /// @spec specs/Agent-Question-Automation.md#delivering-to-a-held-question
-#[test]
-#[ignore = "a headless passthrough recording runs no question pipe: \
-            issues/2026-11-24-a-headless-passthrough-recording-runs-no-native-tui-question-pipe.org"]
-fn a_held_question_is_answered_by_the_native_manager() -> Result<()> {
-    on_entrypoint_stack(Case::Question, ManagerUi::Native)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_question_is_answered_by_the_native_manager() -> Result<()> {
+    full_loop(Case::Question, ManagerUi::Native).await
 }
 
 /// Case 3: the leaf's workspace asks before every `Bash` call
@@ -467,11 +444,9 @@ fn a_held_question_is_answered_by_the_native_manager() -> Result<()> {
 ///
 /// @tag inbox-prioritization
 /// @spec specs/Agent-Question-Automation.md#answering-a-permission-gate
-#[test]
-#[ignore = "a headless passthrough recording runs no question pipe: \
-            issues/2026-11-24-a-headless-passthrough-recording-runs-no-native-tui-question-pipe.org"]
-fn a_permission_request_is_approved_by_the_native_manager() -> Result<()> {
-    on_entrypoint_stack(Case::Permission, ManagerUi::Native)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_permission_request_is_approved_by_the_native_manager() -> Result<()> {
+    full_loop(Case::Permission, ManagerUi::Native).await
 }
 
 /// Case 1 in the ACP mode: the same leaf, but the server's UI style is `ah`,
@@ -482,11 +457,9 @@ fn a_permission_request_is_approved_by_the_native_manager() -> Result<()> {
 ///
 /// @tag inbox-prioritization
 /// @spec specs/Manager-Agent.md#the-long-lived-acp-agent-host
-#[test]
-#[ignore = "claude-code-acp refuses its capture proxy's CA: \
-            issues/2026-11-21-the-acp-mode-managers-claude-code-acp-refuses-its-capture-proxys-ca.org"]
-fn an_ended_turn_is_continued_by_the_acp_manager() -> Result<()> {
-    on_entrypoint_stack(Case::EndedTurn, ManagerUi::Acp)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ended_turn_is_continued_by_the_acp_manager() -> Result<()> {
+    full_loop(Case::EndedTurn, ManagerUi::Acp).await
 }
 
 /// The body of every case.

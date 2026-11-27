@@ -28,7 +28,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{ServerError, ServerResult};
 use crate::handlers::sessions::{
-    history_has_terminal_status, load_session_events_with_ahr, require_tenant_session,
+    history_has_terminal_status, load_session_events_with_ahr, tenant_session_row_view,
 };
 use crate::handlers::usage_summary::{authorize, follow_sources, price_table, start_state};
 use crate::handlers::user::read_preferences;
@@ -36,7 +36,8 @@ use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::state::AppState;
 use crate::usage_summary::UsageSummaryState;
 use crate::watch::{
-    CardFacts, FactsReader, LimitExceeded, RETRY_AFTER_SECS, WatchFrame, WatchPermit, WatchStreamer,
+    CardChanges, CardFacts, CardReader, CardStreamer, FactsReader, LimitExceeded, RETRY_AFTER_SECS,
+    WatchFrame, WatchPermit, WatchStreamer,
 };
 
 /// The Show real cost default when the viewer has not stored a choice
@@ -107,8 +108,10 @@ fn credential_digest(
 }
 
 /// The reader of a card's facts: the session's status and awaits-input state
-/// as the store holds them when it is read. A session this hub holds no row
-/// for has none, so its facts are never read.
+/// as the store holds them when it is read (its row and its persisted wait
+/// state), without its history: the streamer reads them every
+/// `SUMMARY_INTERVAL` while it ticks. A session this hub holds no row for has
+/// none, so its facts are never read.
 fn facts_reader(
     state: &AppState,
     tenant_ctx: &TenantContext,
@@ -126,15 +129,151 @@ fn facts_reader(
             if !has_row {
                 return None;
             }
-            match require_tenant_session(&state, &tenant_ctx, &session_id).await {
-                Ok(internal) => Some(CardFacts {
-                    status: Some(internal.session.status.clone()),
-                    awaits_input: internal.session.activity.awaiting_input,
+            match tenant_session_row_view(&state, &tenant_ctx, &session_id).await {
+                Ok(Some(session)) => Some(CardFacts {
+                    awaits_input: session.activity.awaiting_input,
+                    status: Some(session.status),
                 }),
-                Err(_) => None,
+                Ok(None) | Err(_) => None,
             }
         })
     })
+}
+
+/// A `level=card` stream read from what the hub keeps current, with no
+/// history read (HHP-M4 F8), or `None` when the session needs the folding
+/// stream ([`WatchStreamer`]).
+///
+/// - An active session's topic gives the status (its roster projection,
+///   with the live-recorder revival the session list applies, so the card
+///   agrees with the sidebar), and its metadata watch says when to read
+///   again: every publish and every roster feed moves it, including the
+///   recording-summary maintainer's fold, which advances the session's usage
+///   fold and its wait row.
+/// - The cost is the usage fold the recording-summary maintainer keeps
+///   (HHP-M2 L1, [`crate::recording_summaries::usage_fold_of`]; the list's
+///   `cost` is the same figure), read again, never folded here.
+/// - Awaits-input is the session's persisted wait row, read by id on open
+///   and when a roster feed moved the topic (its generation), not on every
+///   publish. TODO(HHP-M3 L9): read it from a wait-facts field of the topic
+///   once the roster feeds the wait-state writes into it.
+/// - An ended session whose topic still lingers is read once from it: its
+///   figures are final. No topic is entered for a card: a session with none
+///   (ended and evicted, or not entered yet) keeps the folding stream.
+///   TODO(HHP-M4 F8): read an evicted ended session's card once from its row
+///   reconciled with its recording summary, as the list does, instead.
+///
+/// A session whose usage a remote proxy holds, one with no row, and a hub
+/// without the maintainer or the topics keep the folding stream.
+async fn topic_card(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    access: &crate::handlers::usage_summary::UsageAccess,
+    show_real_cost: bool,
+) -> Option<CardStreamer> {
+    if !access.has_row
+        || state.proxy_usage.owner_of(tenant_ctx.org_id().as_str(), session_id).is_some()
+    {
+        return None;
+    }
+    state.ahr_event_writers.as_ref()?.recording_summaries()?;
+    let topic = state.session_store.active_sessions()?.get(session_id)?;
+    if topic.meta().ended.is_some() {
+        let card = read_topic_card(state, &topic, session_id, None).await;
+        let reader: CardReader = Box::new(move |_| {
+            let card = card.clone();
+            Box::pin(async move { card })
+        });
+        return Some(CardStreamer::new(session_id, show_real_cost, reader, None));
+    }
+    let mut generation = topic.meta().roster.generation;
+    let changes: CardChanges =
+        tokio_stream::wrappers::WatchStream::from_changes(topic.watch_meta())
+            .map(move |meta| {
+                let fed = meta.roster.generation != generation;
+                generation = meta.roster.generation;
+                fed
+            })
+            .boxed();
+    let awaits_input = std::sync::Arc::new(std::sync::Mutex::new(false));
+    let state = state.clone();
+    let session_id = session_id.to_string();
+    let id = session_id.clone();
+    let reader: CardReader = Box::new(move |wait| {
+        let state = state.clone();
+        let topic = std::sync::Arc::clone(&topic);
+        let awaits_input = std::sync::Arc::clone(&awaits_input);
+        let session_id = id.clone();
+        Box::pin(async move {
+            let known = (!wait).then(|| *awaits_input.lock().unwrap_or_else(|p| p.into_inner()));
+            let card = read_topic_card(&state, &topic, &session_id, known).await;
+            *awaits_input.lock().unwrap_or_else(|p| p.into_inner()) = card.awaits_input;
+            card
+        })
+    });
+    Some(CardStreamer::new(
+        session_id,
+        show_real_cost,
+        reader,
+        Some(changes),
+    ))
+}
+
+/// The card of `topic`'s session now: its status from the topic (with the
+/// list's live-recorder revival, over the recorder table walked last), its cost from the usage fold, and its
+/// awaits-input from its wait row, or `awaits_input` when given (the last
+/// one read).
+async fn read_topic_card(
+    state: &AppState,
+    topic: &crate::active_session::ActiveSession,
+    session_id: &str,
+    awaits_input: Option<bool>,
+) -> ah_rest_api_contract::SessionWatchCard {
+    let meta = topic.meta();
+    let mut session = ah_rest_api_contract::Session::clone(&meta.session);
+    // The last table walked: a card never waits for a walk nor adds one, so
+    // the session and history reads that need a current table don't wait
+    // behind walks the cards would cause (HHP-M4 F8.1).
+    let live = crate::handlers::sessions::last_recorder_processes().session_ids();
+    crate::handlers::sessions::reconcile_with_live_recorder(
+        &mut session,
+        &live,
+        meta.roster.recording.as_ref().map(|recording| &recording.summary),
+    );
+    let awaits_input = match awaits_input {
+        Some(known) => known,
+        None => {
+            crate::wait_state::copy_rows_into(state, std::iter::once(&mut session)).await;
+            session.activity.awaiting_input
+        }
+    };
+    ah_rest_api_contract::SessionWatchCard {
+        status: Some(session.status),
+        awaits_input,
+        cost: crate::recording_summaries::usage_fold_of(state, session_id)
+            .await
+            .list_cost(false),
+    }
+}
+
+/// The SSE response of a watch stream's `frames`; `permit` is held as long
+/// as the stream.
+fn watch_response(
+    state: &AppState,
+    permit: WatchPermit,
+    frames: BoxStream<'static, WatchFrame>,
+) -> Response {
+    let frames = frames.map(move |frame| {
+        let _held = &permit;
+        frame
+    });
+    let frames =
+        frames.filter_map(|frame| async move { sse_event(&frame).map(Ok::<Event, Infallible>) });
+    let frames: crate::handlers::sessions::SessionSseStream = Box::pin(frames);
+    Sse::new(frames)
+        .keep_alive(KeepAlive::new().interval(state.config.watch_keep_alive()).text("keep-alive"))
+        .into_response()
 }
 
 /// `GET /api/v1/sessions/{id}/watch?level=card|detail`
@@ -185,6 +324,20 @@ pub async fn watch_session(
     };
     let table = price_table()?;
 
+    if level == WATCH_LEVEL_CARD {
+        let show_real_cost = show_real_cost_of(&state, &tenant_ctx, &extensions);
+        if let Some(streamer) =
+            topic_card(&state, &tenant_ctx, &session_id, &access, show_real_cost).await
+        {
+            let frames = stream::unfold(streamer, |mut streamer| async move {
+                let frame = streamer.next_frame().await;
+                Some((frame, streamer))
+            })
+            .boxed();
+            return Ok(watch_response(&state, permit, frames));
+        }
+    }
+
     // Subscribe before reading the history, as the usage-summary stream does, so
     // nothing published in between is lost.
     let live = if access.has_row {
@@ -231,4 +384,174 @@ pub async fn watch_session(
     Ok(Sse::new(frames)
         .keep_alive(KeepAlive::new().interval(state.config.watch_keep_alive()).text("keep-alive"))
         .into_response())
+}
+
+/// HHP-M2 F8 (`milestones/2026-11-24-Hub-Hot-Path-Performance.milestones.org`).
+#[cfg(test)]
+mod facts_tests {
+    use std::sync::Arc;
+
+    /// HHP-M4 F8.1: a card read never walks the process table, even when the
+    /// table is too old for a reader that needs a current one (none was
+    /// walked yet here), so no session or history read waits behind a walk a
+    /// card caused.
+    ///
+    /// @tag ah-rest-server
+    /// @tag performance
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_card_read_walks_no_process_table() {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies");
+        let state = deps.into_state();
+        let topics = crate::active_session::ActiveSessions::new(Default::default());
+        let session_id = "hhp-m4-f81-card";
+        let mut session = crate::active_session::tests::session(
+            session_id,
+            ah_rest_api_contract::SessionStatus::Running,
+        );
+        session.activity.awaiting_input = true;
+        let topic = topics.get_or_enter(session_id, || {
+            (crate::active_session::ActiveSessionMeta::new(session), 0)
+        });
+        let walks = || {
+            crate::handlers::sessions::RECORDER_TABLE_WALKS
+                .load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let before = walks();
+        for _ in 0..5 {
+            let card = read_topic_card(&state, &topic, session_id, Some(true)).await;
+            assert_eq!(
+                card.status,
+                Some(ah_rest_api_contract::SessionStatus::Running)
+            );
+            assert!(card.awaits_input, "the awaits-input the card was given");
+        }
+        // The session's recorder exits: its terminal publication reaches the
+        // topic (as the store's write feeds the roster), and the card shows
+        // the end without a walk.
+        topic.set_session(crate::active_session::tests::session(
+            session_id,
+            ah_rest_api_contract::SessionStatus::Completed,
+        ));
+        let card = read_topic_card(&state, &topic, session_id, Some(false)).await;
+        assert_eq!(
+            card.status,
+            Some(ah_rest_api_contract::SessionStatus::Completed),
+            "the recorder's exit reaches the card through the topic"
+        );
+        assert_eq!(walks(), before, "a card read walks no process table");
+        // Negative control: a reader that needs a current table walks it.
+        drop(crate::handlers::sessions::recorder_processes().await);
+        assert!(walks() > before, "the counter sees a walk");
+    }
+
+    use ah_rest_api_contract::{SessionAgentQuestionKind, SessionStatus};
+
+    use super::*;
+    use crate::handlers::sessions::history_loads_of;
+
+    /// A card's facts are read every summary interval while its stream ticks.
+    /// Ten reads follow the row's status and the persisted wait state, and
+    /// read none of the session's history.
+    ///
+    /// @tag ah-rest-server
+    /// @tag performance
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn watch_card_tick_loads_no_history() {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies");
+        let mut state = deps.into_state();
+        state.session_store = Arc::new(crate::models::DatabaseSessionStore::new(Arc::clone(
+            &state.db,
+        )));
+        let tenant = TenantContext::default();
+        let session_id = "hhp-m2-f8-watched-session";
+        ah_local_db::test_insert_minimal_session_row(
+            state.db.pool(),
+            session_id,
+            ah_local_db::DEFAULT_TENANT_ID,
+        )
+        .await
+        .expect("a session row");
+        for at in 1..=3 {
+            state
+                .session_store
+                .add_session_event(session_id, SessionEvent::status(SessionStatus::Running, at))
+                .await
+                .expect("an event");
+        }
+
+        let before = history_loads_of(session_id);
+        let mut reader = facts_reader(&state, &tenant, session_id, true);
+        for _ in 0..10 {
+            let facts = reader().await.expect("the facts");
+            assert_eq!(
+                facts,
+                CardFacts {
+                    status: Some(SessionStatus::Running),
+                    awaits_input: false,
+                }
+            );
+        }
+
+        // The session parks on a question (its wait-state row), then its row
+        // ends: the facts follow both.
+        let parked = crate::wait_state::advance(
+            Some(crate::wait_state::WaitStateRow::empty(
+                session_id,
+                Some(ah_local_db::DEFAULT_TENANT_ID.to_string()),
+                None,
+                Some(SessionStatus::Running),
+                ah_local_db::WaitStateOrigin::Live,
+            )),
+            session_id,
+            crate::wait_state::Stream::Store,
+            1,
+            &SessionEvent::agent_question(
+                "q-1",
+                SessionAgentQuestionKind::FreeForm,
+                "Which branch?",
+                &[],
+                4,
+            ),
+            None,
+        )
+        .expect("the question parks");
+        let mut tx = state.db.pool().begin().await.expect("a transaction");
+        ah_local_db::SessionWaitStateStore::upsert_in_tx(
+            &mut tx,
+            &parked.to_record().expect("a record"),
+        )
+        .await
+        .expect("the wait-state row");
+        tx.commit().await.expect("commit");
+        let facts = reader().await.expect("the facts");
+        assert!(facts.awaits_input, "the persisted wait state: {facts:?}");
+
+        sqlx::query("UPDATE sessions SET status = 'completed' WHERE id = ?")
+            .bind(session_id)
+            .execute(state.db.pool())
+            .await
+            .expect("end the row");
+        let facts = reader().await.expect("the facts");
+        assert_eq!(
+            facts.status,
+            Some(SessionStatus::Completed),
+            "the row's status"
+        );
+
+        assert_eq!(
+            history_loads_of(session_id),
+            before,
+            "the card's facts read no history of the session"
+        );
+    }
 }

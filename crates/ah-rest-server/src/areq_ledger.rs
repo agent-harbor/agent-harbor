@@ -21,8 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ah_areq_ledger::ops::{self, OpError};
-use ah_areq_ledger::record::AreqRecord;
+use ah_areq_ledger::ops::OpError;
 use ah_areq_ledger::{
     LedgerInput, LedgerPolicy, RolesSource, StageClock, WorkspaceReader, compute,
 };
@@ -36,7 +35,7 @@ use tokio::sync::RwLock;
 use crate::error::{ServerError, ServerResult};
 
 /// `AH_AREQ_LEDGER_WORKSPACE_ROOT`: the workspace whose repositories and
-/// `.ah/areqs` records the ledger reads.
+/// Manager Journal the ledger reads.
 pub const WORKSPACE_ROOT_ENV: &str = "AH_AREQ_LEDGER_WORKSPACE_ROOT";
 /// `areq-ledger.stuck-after` (`specs/Configuration.md` § `[areq-ledger]`).
 pub const STUCK_AFTER_ENV: &str = "AH_AREQ_LEDGER_STUCK_AFTER";
@@ -174,7 +173,16 @@ pub struct AreqLedgerService {
     /// Held across a write's read-decide-write, so two approvals never
     /// assign the same number.
     writes: tokio::sync::Mutex<()>,
+    /// Where the branches of the server's live sessions come from
+    /// (`FM-AREQ43`: a branch a live session works on is active), when the
+    /// server has set one.
+    session_branches: std::sync::RwLock<Option<SessionBranchSource>>,
 }
+
+/// The branches the server's live sessions work on, read at each
+/// recomputation.
+pub type SessionBranchSource =
+    Arc<dyn Fn() -> futures::future::BoxFuture<'static, Vec<String>> + Send + Sync>;
 
 impl std::fmt::Debug for AreqLedgerService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -216,7 +224,16 @@ impl AreqLedgerService {
             engine: Arc::new(Mutex::new(engine)),
             latest: RwLock::new(None),
             writes: tokio::sync::Mutex::new(()),
+            session_branches: std::sync::RwLock::new(None),
         })
+    }
+
+    /// Read the branches of the server's live sessions from `source` at each
+    /// recomputation, so a branch a live session works on is active
+    /// (`FM-AREQ43`).
+    pub fn set_session_branch_source(&self, source: SessionBranchSource) {
+        *self.session_branches.write().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(source);
     }
 
     pub fn settings(&self) -> &AreqLedgerSettings {
@@ -238,9 +255,21 @@ impl AreqLedgerService {
     }
 
     async fn refresh_with_input(&self) -> ServerResult<(Arc<AreqListResponse>, LedgerInput)> {
+        let source = self
+            .session_branches
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let session_branches = match source {
+            Some(source) => Some(source().await),
+            None => None,
+        };
         let engine = self.engine.clone();
         let (generation, ledger, input) = tokio::task::spawn_blocking(move || {
             let mut engine = engine.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let (Some(branches), Some(reader)) = (session_branches, engine.reader.as_mut()) {
+                reader.set_session_branches(branches);
+            }
             engine.generation += 1;
             let (ledger, input) = engine.compute();
             (engine.generation, ledger, input)
@@ -295,24 +324,23 @@ impl AreqLedgerService {
         ))
     }
 
-    /// Run a record write on a blocking thread, then recompute so readers
-    /// see it at once. The write gets the freshly read workspace (approval
-    /// numbers from it).
-    pub async fn write<F>(&self, write: F) -> ServerResult<(AreqRecord, Arc<AreqListResponse>)>
+    /// Run a write on a blocking thread, then recompute so readers see it at
+    /// once. The write gets the freshly read workspace (numbers and the
+    /// card's newest write come from it).
+    pub async fn write<T, F>(&self, write: F) -> ServerResult<(T, Arc<AreqListResponse>)>
     where
-        F: FnOnce(&Path, &LedgerInput) -> Result<AreqRecord, OpError> + Send + 'static,
+        T: Send + 'static,
+        F: FnOnce(&Path, &LedgerInput) -> Result<T, OpError> + Send + 'static,
     {
         let root = self.workspace_root()?.to_path_buf();
         let _serialized = self.writes.lock().await;
         let (_, input) = self.refresh_with_input().await?;
-        let record = tokio::task::spawn_blocking(move || write(&root, &input))
+        let written = tokio::task::spawn_blocking(move || write(&root, &input))
             .await
-            .map_err(|error| {
-                ServerError::Internal(format!("the AREQ record write failed: {error}"))
-            })?
+            .map_err(|error| ServerError::Internal(format!("the AREQ write failed: {error}")))?
             .map_err(op_error)?;
         let ledger = self.refresh().await?;
-        Ok((record, ledger))
+        Ok((written, ledger))
     }
 
     /// Recompute every `refresh-interval`, for as long as the service lives.
@@ -344,7 +372,3 @@ pub fn op_error(error: OpError) -> ServerError {
         OpError::Io(message) => ServerError::Internal(message),
     }
 }
-
-/// Every operation of `ops` takes the workspace root first; re-exported for
-/// the handlers.
-pub use ops::record_key;

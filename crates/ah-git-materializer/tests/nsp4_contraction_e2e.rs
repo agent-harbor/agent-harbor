@@ -11,7 +11,7 @@
 //! production preparer, the shipped cache backends over stores on disk,
 //! WA3's baselines captured as ZFS snapshots through this checkout's
 //! snapshots daemon on the ZFS test dataset (`specs/Test-Filesystem.md`
-//! § "Real-ZFS tests stay on the test dataset"), session views cloned from
+//! § "Real-ZFS tests stay on the test dataset"), session subsets cloned from
 //! them, every probe run inside the Linux session sandbox with the view's
 //! hidden paths, contracts sealed by `ah_execution_profiles::admission::seal`
 //! and stored in a real (in-memory SQLite) database, and images written as
@@ -72,8 +72,8 @@ use ah_project_materializer::{
 };
 use ah_repo::test_helpers::multi_repo::WorkspaceFixture;
 use ah_rest_api_contract::ContractContraction;
-use ah_session_view::{
-    CowProvider, ExecutorPlacement, PublishedSessionView, SelectionIsolation, ZfsDaemonProvider,
+use ah_session_subset::{
+    CowProvider, ExecutorPlacement, PublishedSessionSubset, SelectionIsolation, ZfsDaemonProvider,
 };
 use ah_starting_point::local_image_adapter::{OciLayerSource, OciLayoutImageBuilder};
 use serde_json::json;
@@ -366,8 +366,8 @@ fn preparer(ws: &Ws, mode: CacheMode) -> Preparer {
     let owner = std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "ah-local".into());
     let provider: Arc<dyn CowProvider> =
         Arc::new(ZfsDaemonProvider::new(ws.client.clone(), owner, 3600));
-    let views =
-        ah_session_view::SessionViewStore::new(state.views_dir(), Some(provider)).expect("views");
+    let views = ah_session_subset::SessionSubsetStore::new(state.subsets_dir(), Some(provider))
+        .expect("views");
     Preparer::new(
         state,
         materializer(&ws.dirs),
@@ -461,7 +461,7 @@ fn builds(ws: &Ws) -> Vec<(String, String)> {
 fn teardown(preparer: &Preparer, log: &mut TestLog) {
     let views = preparer.views();
     for record in views.instances().unwrap() {
-        if record.phase == ah_session_view::InstancePhase::Published {
+        if record.phase == ah_session_subset::InstancePhase::Published {
             views.end_session(&record.id).unwrap();
         }
     }
@@ -638,7 +638,7 @@ probe_dir() { if [ -n "$(ls -A "$2" 2>/dev/null)" ]; then echo "READABLE:$1:$(ls
 
 /// Run `script` as a command in the session's sandbox (the view's hidden
 /// paths hidden, `/` readable, the session root writable); its stdout.
-async fn run_in_session(view: &PublishedSessionView, script: &str) -> String {
+async fn run_in_session(view: &PublishedSessionSubset, script: &str) -> String {
     let path = std::env::var("PATH").unwrap_or_default();
     let command = sandbox_core::SessionCommand::new(["sh", "-c", script])
         .current_dir(view.session_root())
@@ -1241,7 +1241,7 @@ async fn admit(
     let sealed = seal(
         &resolve_contract(&LaunchSettings::default()),
         &SealInputs {
-            contraction: Some(record.clone()),
+            contraction: Some(Box::new(record.clone())),
             policy_revision: policy_revision([]),
             ..SealInputs::default()
         },

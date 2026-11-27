@@ -472,6 +472,140 @@ impl WatchStreamer {
     }
 }
 
+/// What wakes a card stream ([`CardStreamer`]): something that may have
+/// moved its figures. `true`: the session's wait state may have moved too,
+/// so the reader reads it again.
+pub type CardChanges = BoxStream<'static, bool>;
+
+/// Reads a card's figures now; `true` reads the session's wait state again
+/// (else the last one read is kept).
+pub type CardReader = Box<dyn FnMut(bool) -> BoxFuture<'static, SessionWatchCard> + Send>;
+
+/// The frames of one `level=card` stream whose figures are read, not folded
+/// (HHP-M4 F8): a [`CardReader`] reads them from what the hub keeps current
+/// (the session's topic, its usage fold, its wait row), and [`CardChanges`]
+/// says when to read them again. The frames follow [`WatchStreamer`]'s card
+/// rules: a `snapshot` at once; a `change` carrying the complete card when a
+/// displayed figure changes; at most one `change` per [`SUMMARY_INTERVAL`],
+/// with the figures of its end.
+///
+/// A change signal may come before its figures settle (a topic's metadata
+/// moves when an event is published, its usage fold a moment later), so
+/// each read after a change is followed by one more a [`SUMMARY_INTERVAL`]
+/// later, which sends nothing unless a figure moved.
+pub struct CardStreamer {
+    session_id: String,
+    show_real_cost: bool,
+    reader: CardReader,
+    changes: Option<CardChanges>,
+    first: bool,
+    last_card: Option<SessionWatchCard>,
+    last_sent_at: Instant,
+    /// A change arrived since the last read: whether it may have moved the
+    /// wait state.
+    pending: Option<bool>,
+    /// The follow-up read after a change was read: when, and whether it
+    /// reads the wait state.
+    settle: Option<(Instant, bool)>,
+}
+
+impl CardStreamer {
+    /// A card stream of `session_id`, reading its figures with `reader`
+    /// when `changes` says (`None`: the figures are final, as an ended
+    /// session's are, and only the snapshot is sent).
+    pub fn new(
+        session_id: impl Into<String>,
+        show_real_cost: bool,
+        reader: CardReader,
+        changes: Option<CardChanges>,
+    ) -> Self {
+        Self {
+            session_id: session_id.into(),
+            show_real_cost,
+            reader,
+            changes,
+            first: true,
+            last_card: None,
+            last_sent_at: Instant::now(),
+            pending: None,
+            settle: None,
+        }
+    }
+
+    fn frame_data(&self, card: &SessionWatchCard) -> Value {
+        let mut data = Map::new();
+        data.insert(
+            "sessionId".to_string(),
+            Value::String(self.session_id.clone()),
+        );
+        data.insert("level".to_string(), Value::String("card".to_string()));
+        merge_card(&mut data, card);
+        Value::Object(data)
+    }
+
+    /// The next frame of the stream. It waits for the next frame and never
+    /// returns `None`: a stream with nothing to follow stays open until the
+    /// client closes it.
+    pub async fn next_frame(&mut self) -> WatchFrame {
+        if self.first {
+            self.first = false;
+            let card = (self.reader)(true).await;
+            let frame = WatchFrame::Snapshot(self.frame_data(&card));
+            self.last_card = Some(card);
+            self.last_sent_at = Instant::now();
+            return frame;
+        }
+        loop {
+            let not_before = self.last_sent_at + SUMMARY_INTERVAL;
+            let due = match (self.pending, self.settle) {
+                (Some(_), _) => Some(not_before),
+                (None, Some((at, _))) => Some(at.max(not_before)),
+                (None, None) => None,
+            };
+            let following = self.changes.is_some();
+            if !following && due.is_none() {
+                futures::future::pending::<()>().await;
+            }
+            tokio::select! {
+                change = async {
+                    match self.changes.as_mut() {
+                        Some(changes) => changes.next().await,
+                        None => futures::future::pending().await,
+                    }
+                }, if following => match change {
+                    Some(wait) => self.pending = Some(self.pending.unwrap_or(false) || wait),
+                    None => self.changes = None,
+                },
+                () = async {
+                    match due {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => futures::future::pending().await,
+                    }
+                }, if due.is_some() => {
+                    let wait = match self.pending.take() {
+                        Some(wait) => {
+                            self.settle = Some((Instant::now() + SUMMARY_INTERVAL, wait));
+                            wait
+                        }
+                        None => self.settle.take().is_some_and(|(_, wait)| wait),
+                    };
+                    let card = (self.reader)(wait).await;
+                    let changed = self.last_card.as_ref().is_none_or(|prev| {
+                        displayed_card(prev, self.show_real_cost)
+                            != displayed_card(&card, self.show_real_cost)
+                    });
+                    if changed {
+                        let frame = WatchFrame::Change(self.frame_data(&card));
+                        self.last_card = Some(card);
+                        self.last_sent_at = Instant::now();
+                        return frame;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The card fields of `card` in `data`: `status` when known, `awaitsInput`,
 /// and `cost` when there is one.
 fn merge_card(data: &mut Map<String, Value>, card: &SessionWatchCard) {
@@ -521,6 +655,66 @@ mod tests {
     //! records and the stores are covered by the integration tests.
 
     use super::*;
+
+    /// HHP-M4 F8: a card read right at its change signal may not see the
+    /// figure yet (the usage fold moves a moment after the topic); the
+    /// follow-up read one interval later sends it. A signal that moved no
+    /// displayed figure sends nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_card_change_that_settles_after_its_signal_is_sent_by_the_follow_up_read() {
+        let reads = Arc::new(Mutex::new(vec![
+            // The snapshot, the read at the signal (not settled yet), the
+            // follow-up read (settled).
+            (None, 1),
+            (None, 1),
+            (None, 2),
+        ]));
+        let waits = Arc::new(Mutex::new(Vec::new()));
+        let reader: CardReader = {
+            let (reads, waits) = (Arc::clone(&reads), Arc::clone(&waits));
+            Box::new(move |wait| {
+                waits.lock().unwrap().push(wait);
+                let (status, api) = {
+                    let mut reads = reads.lock().unwrap();
+                    if reads.len() > 1 {
+                        reads.remove(0)
+                    } else {
+                        reads[0].clone()
+                    }
+                };
+                Box::pin(async move {
+                    SessionWatchCard {
+                        status,
+                        awaits_input: false,
+                        cost: Some(cost(api, api, false)),
+                    }
+                })
+            })
+        };
+        let (signal, signals) = tokio::sync::mpsc::unbounded_channel();
+        let changes: CardChanges =
+            tokio_stream::wrappers::UnboundedReceiverStream::new(signals).boxed();
+        let mut card = CardStreamer::new("ses-settle", true, reader, Some(changes));
+        let started = Instant::now();
+        assert!(matches!(card.next_frame().await, WatchFrame::Snapshot(_)));
+        signal.send(true).unwrap();
+        let WatchFrame::Change(data) = card.next_frame().await else {
+            panic!("a change");
+        };
+        assert_eq!(data["cost"]["apiEquivalentMicroUsd"], 2);
+        // Coalesced: the read at the signal waited for the interval, and the
+        // follow-up one interval more.
+        assert_eq!(started.elapsed(), 2 * SUMMARY_INTERVAL);
+        // The snapshot and the signal read the wait state; the follow-up read
+        // keeps the signal's choice.
+        assert_eq!(*waits.lock().unwrap(), vec![true, true, true]);
+        // A signal that moves nothing sends no frame.
+        signal.send(false).unwrap();
+        assert!(
+            tokio::time::timeout(5 * SUMMARY_INTERVAL, card.next_frame()).await.is_err(),
+            "no displayed figure moved"
+        );
+    }
 
     #[test]
     fn a_count_is_refused_past_the_credential_limit() {

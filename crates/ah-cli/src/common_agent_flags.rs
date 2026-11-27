@@ -211,6 +211,11 @@ pub struct CommonAgentFlags {
     #[arg(long = "zcode-model")]
     pub zcode_model: Option<String>,
 
+    /// Model to use specifically for MiniMax Code agent, as `provider/model`
+    /// or a bare MiniMax model id (overrides --model)
+    #[arg(long = "minimax-code-model")]
+    pub minimax_code_model: Option<String>,
+
     /// Launch the cloud-hosted variant of the agent (via browser automation).
     ///
     /// Supported by: Codex (cloud-codex), Copilot (cloud-copilot),
@@ -272,6 +277,20 @@ pub struct CommonAgentFlags {
     /// launched agent)
     #[arg(long, value_name = "NAME")]
     pub account: Option<String>,
+
+    /// A preferred credential account, taken only if it can take this
+    /// session when the launch binds: below its concurrency cap and not
+    /// refused by the admission gate; otherwise the launch selects another
+    /// account as without it. Unlike `--account` it is no override. Internal
+    /// surface of the sub-session launch envelope: `ah review codebase` hands
+    /// each reviewer the account it planned for it this way.
+    #[arg(
+        long = "account-hint",
+        value_name = "NAME",
+        conflicts_with = "account",
+        hide = true
+    )]
+    pub account_hint: Option<String>,
 
     /// Strategy for selecting an account when multiple are available and
     /// `--account` is not given. Overrides `accounts.toml` for this
@@ -1023,7 +1042,7 @@ impl CommonAgentFlags {
         let (effective_agent, acp_agent_cmd) = if self.acp {
             if !agent_after_cloud.supports_acp() {
                 anyhow::bail!(
-                    "--acp is not supported for {}. Agents with ACP support: Codex, Claude, Opencode, Goose, Grok",
+                    "--acp is not supported for {}. Agents with ACP support: Codex, Claude, Opencode, Goose, Grok, MiniMax Code",
                     agent_after_cloud.display_name()
                 );
             }
@@ -1060,6 +1079,7 @@ impl CommonAgentFlags {
             session_state_dir: None,
             agent: effective_agent,
             account: self.account,
+            account_hint: self.account_hint,
             accounts_strategy: self.accounts_strategy,
             output_format: self.output_format,
             non_interactive: self.non_interactive,
@@ -1109,6 +1129,7 @@ impl CommonAgentFlags {
             grok_model: self.grok_model,
             muse_model: self.muse_model,
             zcode_model: self.zcode_model,
+            minimax_code_model: self.minimax_code_model,
             mount_rw: self.mount_rw,
             overlay: Vec::new(),
             prompt: None, // Set by the caller (launcher macro or code.rs)
@@ -2520,6 +2541,7 @@ mod tests {
             grok_model: None,
             muse_model: None,
             zcode_model: None,
+            minimax_code_model: None,
             executor: None,
             requires: Vec::new(),
             server: None,
@@ -2533,6 +2555,7 @@ mod tests {
             allow_kvm: None,
             mcp_config: None,
             account: None,
+            account_hint: None,
             accounts_strategy: None,
             llm_api: None,
             llm_api_key: None,
@@ -2856,6 +2879,36 @@ mod tests {
             error.contains("--acp is not supported for Muse Code"),
             "unexpected refusal: {error}"
         );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn minimax_code_model_flag_overrides_generic_model() {
+        let mut flags = default_flags();
+        flags.model = Some("generic-model".to_string());
+        flags.minimax_code_model = Some("minimax/MiniMax-M3.1".to_string());
+        let args = flags.into_agent_start_args(AgentSoftware::MinimaxCode).unwrap();
+        assert_eq!(args.agent, AgentSoftware::MinimaxCode);
+        assert_eq!(
+            args.minimax_code_model.as_deref(),
+            Some("minimax/MiniMax-M3.1")
+        );
+        assert_eq!(args.model.as_deref(), Some("generic-model"));
+        assert!(args.sandbox, "ah minimax-code: sandbox on by default");
+    }
+
+    /// MiniMax Code serves ACP (`mcode acp`), so `ah minimax-code --acp`
+    /// wraps it in the ACP client instead of refusing.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn acp_mode_minimax_code_wraps_mcode_acp() {
+        let mut flags = default_flags();
+        flags.acp = true;
+        let args = flags
+            .into_agent_start_args(AgentSoftware::MinimaxCode)
+            .expect("ah minimax-code --acp is supported");
+        assert_eq!(args.agent, AgentSoftware::Acp);
+        assert_eq!(args.acp_agent_cmd.as_deref(), Some("mcode acp"));
     }
 
     #[test]
@@ -3536,7 +3589,7 @@ mod tests {
             format!(
                 "\n[connector_policy]\ndepartment = \"finance\"\n\
                  allowed_egress_hosts = [\"api.{name}.example.com\"]\n\
-                 read_only_tools = [\"{name}.records.list\"]\n"
+                 read_only_tools = [{{ tool = \"{name}.records.list\", capability = \"ledger.read\" }}]\n"
             )
         } else {
             String::new()

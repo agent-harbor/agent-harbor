@@ -5,7 +5,7 @@
 
 /**
  * Status-Row-And-Cost-Meter M12a, the dashboard half: the compact cost chip on
- * each task card (WUI-AREQ1's exception; WPAR-AREQ1 of specs/WebUI-PRD.md, and
+ * each task card (its cost in subscription-equivalent dollars, WUI-AREQ1; WPAR-AREQ1 of specs/WebUI-PRD.md, and
  * the card chip's data source of specs/REST-Service/API.md § list sessions and
  * § Session watch streams).
  *
@@ -41,6 +41,7 @@
 import { expect, test } from '@playwright/test';
 
 import { TestContext, getMockApiBaseUrl } from '../test-helpers/mock-server';
+import { moneyForms } from '../../app/src/test/money-forms';
 
 const MINUTE = 60_000;
 
@@ -220,7 +221,7 @@ test.describe('Task card compact cost chip on the dashboard (WPAR-AREQ1, WUI-ARE
     expect(summaryRequests).toEqual([]);
   });
 
-  test('the card shows no dollar value and no rate outside its chip, and a click on the chip selects the card as a click on the card does', async ({
+  test('the card shows money only in its subscription-equivalent chip, and a click on the chip selects the card as a click on the card does', async ({
     page,
   }) => {
     await context.gotoWithMockData(page, '/');
@@ -231,14 +232,14 @@ test.describe('Task card compact cost chip on the dashboard (WPAR-AREQ1, WUI-ARE
     const chip = card.getByTestId('session-cost-chip');
     await expect(chip).toHaveText('$0.61', { timeout: 20_000 });
 
-    // The card's text, without the chip's own text, holds no other dollar value and no rate.
-    const outside = await card.evaluate(element => {
-      const clone = element.cloneNode(true) as HTMLElement;
-      clone.querySelector('[data-testid="session-cost-chip"]')?.remove();
-      return clone.textContent ?? '';
+    // WUI-AREQ1: the card's one money form is its chip, the subscription-equivalent
+    // figure (the fixture's requests are on an API key, so it equals the API-rate one).
+    // No other amount, no rate, and no API-rate figure: a card has no details popup.
+    expect(await card.evaluate(moneyForms)).toEqual({
+      unlabelled: [],
+      apiRateOutsidePopup: [],
+      chips: ['$0.61'],
     });
-    expect(outside).not.toMatch(/\$\d/);
-    expect(outside).not.toMatch(/\/h\b/);
 
     // A click on the chip selects the card, as a click on the card does (the chip's
     // click bubbles to the card's selection handler), and does not navigate away.

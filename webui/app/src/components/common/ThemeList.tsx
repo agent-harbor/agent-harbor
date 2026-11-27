@@ -6,7 +6,8 @@
  * THM-5), shown by the hamburger menu's Theme submenu (top-bar.md TOP-64) and
  * by the Settings page's General tab (settings.md SET-51). "System
  * (dark/light)" first, then every theme of `THEMES`; each item is the theme's
- * name, the editor scheme it is modelled on as muted meta text, a leading
+ * name, the editor scheme it is modelled on as muted meta text (for System,
+ * the theme it shows now: "→ Graphite"), a leading
  * brand check on the chosen one, and a live `ThemePreview` of the UI in that
  * theme.
  *
@@ -34,7 +35,9 @@ import {
   resolveTheme,
   SYSTEM_THEME_LABEL,
   THEMES,
+  themeInfo,
   themeLabel,
+  type ThemeId,
   type ThemeSetting,
 } from '@agent-harbor/webui-shared/lib/themes';
 import { ThemePreview, THEME_PREVIEW_WIDTH_PX } from './ThemePreview';
@@ -83,7 +86,9 @@ export function ThemeList(props: ThemeListProps) {
     'onKeyDown',
     'class',
   ]);
-  const { selection, setSetting } = useTheme();
+  const { selection, setSetting, setting, theme } = useTheme();
+  /** What `system` shows now (the theme on screen while it is the setting, so an OS change follows). */
+  const systemTheme = (): ThemeId => (setting() === 'system' ? theme() : resolveTheme('system'));
   const isMenu = () => local.layout === 'menu';
   let list: HTMLDivElement | undefined;
 
@@ -164,6 +169,9 @@ export function ThemeList(props: ThemeListProps) {
       <For each={THEME_CHOICES}>
         {choice => {
           const checked = () => selection() === choice.value;
+          /** The meta text: the editor scheme, or for `system` the theme it shows now ("→ Graphite"). */
+          const meta = () =>
+            choice.value === 'system' ? `→ ${themeInfo(systemTheme()).name}` : choice.inspiredBy;
           return (
             <button
               type="button"
@@ -208,12 +216,12 @@ export function ThemeList(props: ThemeListProps) {
                   </Show>
                 </span>
                 <span class="truncate">{choice.name}</span>
-                <Show when={choice.inspiredBy}>
-                  <span class="popup-item-meta ml-auto truncate">{choice.inspiredBy}</span>
+                <Show when={meta()}>
+                  <span class="popup-item-meta ml-auto truncate">{meta()}</span>
                 </Show>
               </span>
               <ThemePreview
-                theme={choice.value === 'system' ? resolveTheme('system') : choice.value}
+                theme={choice.value === 'system' ? systemTheme() : choice.value}
                 {...(isMenu() ? { class: 'rounded-md' } : {})}
               />
             </button>

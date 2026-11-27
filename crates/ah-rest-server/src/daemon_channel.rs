@@ -40,7 +40,7 @@ use ah_connectivity::control_messages::{
 };
 use ah_rest_api_contract::{
     DaemonDiffAnswer, ListSessionFilesQuery, ListSessionFsSnapshotsQuery, LogQuery,
-    SessionFileDiffQuery, SessionFileQuery, SessionPromptRequest,
+    ManagerDecisionDelivery, SessionFileDiffQuery, SessionFileQuery, SessionPromptRequest,
 };
 use axum::body::Bytes;
 use futures::{Stream, StreamExt};
@@ -60,6 +60,14 @@ pub const DAEMON_ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 /// milliseconds; a slow first capture is the case this bounds.
 pub const DAEMON_PANEL_ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long the server waits for a daemon to answer a relayed claim or
+/// release (`claimItem`, `releaseClaim`). The origin answers one from memory
+/// in milliseconds; this is shorter than the 5 s a scheduler gives a claim
+/// on another server (`crate::inbox::FLEET_INBOX_TIMEOUT`), so a scheduler
+/// whose claim the hub relays is answered `503 origin_no_answer` rather
+/// than running out of its own time first.
+pub const DAEMON_CLAIM_ANSWER_TIMEOUT: Duration = Duration::from_secs(4);
+
 /// The answer timeout for one request. Panel reads get the short
 /// [`DAEMON_PANEL_ANSWER_TIMEOUT`]; logs and file content, whose bodies can be
 /// large, keep the full [`DAEMON_ANSWER_TIMEOUT`].
@@ -71,6 +79,9 @@ fn answer_timeout(request: &DaemonChannelRequest) -> Duration {
         | DaemonChannelRequest::Files { .. }
         | DaemonChannelRequest::FileMetadata { .. }
         | DaemonChannelRequest::FileDiff { .. } => DAEMON_PANEL_ANSWER_TIMEOUT,
+        DaemonChannelRequest::ClaimItem { .. } | DaemonChannelRequest::ReleaseClaim { .. } => {
+            DAEMON_CLAIM_ANSWER_TIMEOUT
+        }
         _ => DAEMON_ANSWER_TIMEOUT,
     }
 }
@@ -167,6 +178,42 @@ pub enum DaemonChannelRequest {
         session_id: String,
         request: SessionPromptRequest,
     },
+    /// A Manager decision for the session, answered by its origin as its own
+    /// `POST /api/v1/sessions/{id}/manager-decision` answers `request` for a
+    /// local caller without a credential (specs/REST-Service/API.md
+    /// § Deliver a Manager decision, "A direct session"): the origin makes
+    /// the claim, wait and consent checks itself and never relays it
+    /// further. The server always sets `request.operation_id`, so a retry
+    /// after no answer is delivered at most once. It gets the full
+    /// [`DAEMON_ANSWER_TIMEOUT`], as a prompt does.
+    ManagerDecision {
+        id: String,
+        session_id: String,
+        request: ManagerDecisionDelivery,
+    },
+    /// Claim, or renew, the item `item_id` of the session for `claimant`,
+    /// answered by its origin as its own `POST
+    /// /api/v1/inbox/items/{itemId}/claim` answers it for a local caller
+    /// without a credential (specs/REST-Service/API.md § Claim an inbox
+    /// item, the relay to a direct session's origin): the claim is the
+    /// origin's ordinary lease, and the origin never relays it further. It
+    /// gets the short [`DAEMON_CLAIM_ANSWER_TIMEOUT`].
+    ClaimItem {
+        id: String,
+        session_id: String,
+        item_id: String,
+        claimant: String,
+    },
+    /// Release `claimant`'s claim on the item `item_id` of the session,
+    /// answered by its origin as its own `DELETE
+    /// /api/v1/inbox/items/{itemId}/claim?claimant=` answers it (`204`,
+    /// another claimant's claim left alone).
+    ReleaseClaim {
+        id: String,
+        session_id: String,
+        item_id: String,
+        claimant: String,
+    },
 }
 
 impl DaemonChannelRequest {
@@ -184,7 +231,10 @@ impl DaemonChannelRequest {
             | Self::FileContent { session_id, .. }
             | Self::FileDiff { session_id, .. }
             | Self::SessionDeleted { session_id, .. }
-            | Self::Prompt { session_id, .. } => Some(session_id),
+            | Self::Prompt { session_id, .. }
+            | Self::ManagerDecision { session_id, .. }
+            | Self::ClaimItem { session_id, .. }
+            | Self::ReleaseClaim { session_id, .. } => Some(session_id),
             Self::AttachInput { .. } | Self::AttachClose { .. } => None,
         }
     }
@@ -270,8 +320,14 @@ impl Pending {
 
 struct Slot {
     generation: u64,
-    tx: mpsc::UnboundedSender<DaemonChannelRequest>,
+    tx: mpsc::Sender<DaemonChannelRequest>,
 }
+
+/// The most requests a reverse stream queues for its daemon (HHP-M4 D1).
+/// A daemon that stops reading its stream fills it; the hub then drops that
+/// stream (its SSE body ends and the daemon reconnects) instead of buffering
+/// without bound, and the request is answered as unreachable.
+pub const DAEMON_CHANNEL_QUEUE: usize = 256;
 
 #[derive(Default)]
 struct Inner {
@@ -304,7 +360,7 @@ impl std::fmt::Debug for DaemonChannels {
 /// The live half of a reverse stream: the requests to send, and the guard
 /// that removes the stream from the registry when the SSE response is dropped.
 pub struct OpenedChannel {
-    pub requests: mpsc::UnboundedReceiver<DaemonChannelRequest>,
+    pub requests: mpsc::Receiver<DaemonChannelRequest>,
     pub guard: ChannelGuard,
 }
 
@@ -404,8 +460,29 @@ impl DaemonChannels {
     }
 
     fn send_to(&self, origin: &OriginKey, request: DaemonChannelRequest) -> bool {
-        let inner = self.lock();
-        inner.streams.get(origin).is_some_and(|slot| slot.tx.send(request).is_ok())
+        let mut inner = self.lock();
+        let Some(slot) = inner.streams.get(origin) else {
+            return false;
+        };
+        match slot.tx.try_send(request) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                // The daemon is not reading its stream: drop it, which ends
+                // its SSE body; the daemon reconnects and is sent afresh.
+                let generation = slot.generation;
+                inner.streams.remove(origin);
+                warn!(
+                    component = "daemon-channel",
+                    event = "daemon_channel_full",
+                    origin_device_id = %origin.1,
+                    generation,
+                    queue = DAEMON_CHANNEL_QUEUE,
+                    "a daemon's reverse stream stopped reading; dropped it"
+                );
+                false
+            }
+        }
     }
 
     /// The generation of `device_id`'s live reverse stream, if it has one: a
@@ -424,7 +501,7 @@ impl DaemonChannels {
 
     /// Open the reverse stream of `device_id`, replacing an older one.
     pub fn open(self: &std::sync::Arc<Self>, org_id: &str, device_id: &str) -> OpenedChannel {
-        let (tx, requests) = mpsc::unbounded_channel();
+        let (tx, requests) = mpsc::channel(DAEMON_CHANNEL_QUEUE);
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed) + 1;
         let origin = (org_id.to_string(), device_id.to_string());
         // The replaced stream's sender drops here, which ends its SSE body.
@@ -511,6 +588,66 @@ impl DaemonChannels {
             id,
             session_id: session_id.to_string(),
             request,
+        })
+        .await
+    }
+
+    /// Ask `device_id` to deliver the Manager decision `request` to
+    /// `session_id`, as its own `POST /api/v1/sessions/{id}/manager-decision`
+    /// would. The caller sets `request.operation_id`.
+    pub async fn request_manager_decision(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        request: ManagerDecisionDelivery,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json(org_id, device_id, |id| {
+            DaemonChannelRequest::ManagerDecision {
+                id,
+                session_id: session_id.to_string(),
+                request,
+            }
+        })
+        .await
+    }
+
+    /// Ask `device_id` to claim, or renew, the item `item_id` of its session
+    /// `session_id` for `claimant`, as its own `POST
+    /// /api/v1/inbox/items/{itemId}/claim` would.
+    pub async fn request_claim_item(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        item_id: &str,
+        claimant: &str,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json(org_id, device_id, |id| DaemonChannelRequest::ClaimItem {
+            id,
+            session_id: session_id.to_string(),
+            item_id: item_id.to_string(),
+            claimant: claimant.to_string(),
+        })
+        .await
+    }
+
+    /// Ask `device_id` to release `claimant`'s claim on the item `item_id`
+    /// of its session `session_id`, as its own `DELETE
+    /// /api/v1/inbox/items/{itemId}/claim` would.
+    pub async fn request_release_claim(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        item_id: &str,
+        claimant: &str,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json(org_id, device_id, |id| DaemonChannelRequest::ReleaseClaim {
+            id,
+            session_id: session_id.to_string(),
+            item_id: item_id.to_string(),
+            claimant: claimant.to_string(),
         })
         .await
     }
@@ -845,6 +982,63 @@ mod tests {
         }
     }
 
+    /// HHP-M4 D1: a daemon that does not read its reverse stream fills a
+    /// bounded queue; the next request is refused and the stream dropped,
+    /// instead of the hub buffering without bound.
+    #[tokio::test]
+    async fn a_daemon_that_stops_reading_is_dropped_at_the_queue_bound() {
+        let channels = Arc::new(DaemonChannels::default());
+        let opened = channels.open("org", "dev");
+        let origin = ("org".to_string(), "dev".to_string());
+        let request = |n: usize| DaemonChannelRequest::Diff {
+            id: format!("r{n}"),
+            session_id: "s".into(),
+        };
+        for n in 0..DAEMON_CHANNEL_QUEUE {
+            assert!(
+                channels.send_to(&origin, request(n)),
+                "request {n} is queued"
+            );
+        }
+        assert!(
+            !channels.send_to(&origin, request(DAEMON_CHANNEL_QUEUE)),
+            "the full queue refuses"
+        );
+        assert!(
+            !channels.is_connected("org", "dev"),
+            "the stalled stream is dropped"
+        );
+        drop(opened);
+    }
+
+    /// HHP-M4 2c (D1): a daemon that reads, but slower than requests
+    /// arrive, cannot grow its queue past the bound: it is dropped there.
+    #[tokio::test]
+    async fn a_slow_daemon_cannot_grow_its_queue_beyond_the_bound() {
+        let channels = Arc::new(DaemonChannels::default());
+        let mut opened = channels.open("org", "dev");
+        let origin = ("org".to_string(), "dev".to_string());
+        let request = |n: usize| DaemonChannelRequest::Diff {
+            id: format!("r{n}"),
+            session_id: "s".into(),
+        };
+        let mut sent = 0;
+        while channels.send_to(&origin, request(sent)) {
+            sent += 1;
+            assert!(opened.requests.len() <= DAEMON_CHANNEL_QUEUE);
+            // One read for every two requests.
+            if sent % 2 == 0 {
+                assert!(opened.requests.recv().await.is_some());
+            }
+            assert!(sent < 4 * DAEMON_CHANNEL_QUEUE, "the queue never fills");
+        }
+        assert_eq!(opened.requests.len(), DAEMON_CHANNEL_QUEUE);
+        assert!(
+            !channels.is_connected("org", "dev"),
+            "the slow stream is dropped"
+        );
+    }
+
     #[test]
     fn requests_round_trip_with_the_spec_field_names() {
         let request = DaemonChannelRequest::Diff {
@@ -936,6 +1130,88 @@ mod tests {
         }
         let back: DaemonChannelRequest = serde_json::from_value(json).unwrap();
         assert_eq!(back, request);
+    }
+
+    /// FM25 S3: the `managerDecision` request kind carries the delivery body
+    /// of `POST /api/v1/sessions/{id}/manager-decision` unchanged, under the
+    /// spec's field names (specs/REST-Service/API.md, daemon-channel kind
+    /// `managerDecision`).
+    #[test]
+    fn a_manager_decision_request_round_trips_with_the_spec_field_names() {
+        let request = DaemonChannelRequest::ManagerDecision {
+            id: "r".into(),
+            session_id: "s".into(),
+            request: ah_rest_api_contract::ManagerDecisionDelivery {
+                item_id: "s@1793826000000".into(),
+                request_id: Some("toolu_1".into()),
+                kind: ah_rest_api_contract::InboxItemKind::BlockedQuestion,
+                action: ah_rest_api_contract::ManagerDecisionAction {
+                    action: ah_rest_api_contract::ManagerDecisionActionKind::AnswerBlockingQuestion,
+                    message: None,
+                    feedback_question: None,
+                    answer: Some("JWT (Recommended)".into()),
+                    decision: None,
+                    rationale: None,
+                },
+                claimant: "evaluation-scheduler:abc".into(),
+                operation_id: Some("sdo-1".into()),
+            },
+        };
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"kind": "managerDecision", "id": "r", "sessionId": "s",
+                "request": {"itemId": "s@1793826000000", "requestId": "toolu_1",
+                    "kind": "blocked_question",
+                    "action": {"action": "answer_blocking_question", "answer": "JWT (Recommended)"},
+                    "claimant": "evaluation-scheduler:abc", "operationId": "sdo-1"}})
+        );
+        assert_eq!(request.session_id(), Some("s"));
+        assert_eq!(
+            serde_json::from_value::<DaemonChannelRequest>(json).unwrap(),
+            request
+        );
+    }
+
+    /// FM25 S3b: the `claimItem` and `releaseClaim` request kinds carry the
+    /// session, the item and the relayed claimant under the spec's field
+    /// names (specs/REST-Service/API.md, daemon-channel kinds `claimItem`
+    /// and `releaseClaim`), and get the short claim answer timeout.
+    #[test]
+    fn the_claim_requests_round_trip_with_the_spec_field_names() {
+        for (request, kind) in [
+            (
+                DaemonChannelRequest::ClaimItem {
+                    id: "r".into(),
+                    session_id: "s".into(),
+                    item_id: "s@1793826000000".into(),
+                    claimant: "evaluation-scheduler:abc".into(),
+                },
+                "claimItem",
+            ),
+            (
+                DaemonChannelRequest::ReleaseClaim {
+                    id: "r".into(),
+                    session_id: "s".into(),
+                    item_id: "s@1793826000000".into(),
+                    claimant: "evaluation-scheduler:abc".into(),
+                },
+                "releaseClaim",
+            ),
+        ] {
+            let json = serde_json::to_value(&request).unwrap();
+            assert_eq!(
+                json,
+                serde_json::json!({"kind": kind, "id": "r", "sessionId": "s",
+                    "itemId": "s@1793826000000", "claimant": "evaluation-scheduler:abc"})
+            );
+            assert_eq!(request.session_id(), Some("s"));
+            assert_eq!(answer_timeout(&request), DAEMON_CLAIM_ANSWER_TIMEOUT);
+            assert_eq!(
+                serde_json::from_value::<DaemonChannelRequest>(json).unwrap(),
+                request
+            );
+        }
     }
 
     #[tokio::test]

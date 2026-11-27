@@ -96,7 +96,7 @@ export function AgentAvatar(props: AgentAvatarProps): JSX.Element {
       type="button"
       onClick={() => props.onClick?.()}
       class={`
-        ${AVATAR_DISC_CLASS} cursor-pointer transition-shadow duration-150
+        ${AVATAR_DISC_CLASS} cursor-pointer transition-shadow duration-fast
         focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand
         ${props.isSelected ? 'ring-2 ring-brand' : 'ring-2 ring-surface-page'}
       `}
@@ -113,7 +113,7 @@ export function AgentAvatar(props: AgentAvatarProps): JSX.Element {
         <span
           class={`
             absolute -right-0.5 -bottom-0.5 rounded-full ring-2 ring-surface-page
-            ${isRunning() ? 'animate-pulse motion-running [animation-duration:3s]' : ''}
+            ${isRunning() ? 'animate-pulse motion-running [animation-duration:calc(var(--motion-duration-cycle)*3)]' : ''}
           `}
           style={{
             width: `${dotPx()}px`,

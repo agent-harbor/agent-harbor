@@ -157,7 +157,7 @@ pub struct ProgressChannel {
     /// channel's session kinds also reach the recipient's workspace log
     /// (EP17, `specs/Coordinator-Agent.md` § "What it is fed"). `None` when
     /// it could not be opened: the channel still works without the mirror.
-    feed: Option<Arc<ah_local_db::Database>>,
+    feed: Option<FeedHandle>,
     /// The daemon-side writer the channel hands its queue writes and its feed
     /// mirror to; `None` for a channel built over a queue directly
     /// ([`Self::with_queue`]).
@@ -171,7 +171,81 @@ pub struct ProgressChannel {
 /// database: a session is waiting when its durable event log (or that of a
 /// session it spawned) ends in an active `SessionWaitingForRateLimitReset`.
 struct DurableRateLimitWaitGate {
-    database: Arc<ah_local_db::Database>,
+    database: FeedHandle,
+}
+
+/// The daemon database as the workspace feed's store, opened **on first use**
+/// (RA-M1b): a channel whose writes the daemon performs holds no descriptor on
+/// `daemon.sqlite`. It is needed only for a direct mirror (the daemon could
+/// not perform it) and for the wait gate's read of a session's durable event
+/// log, which runs where a notification is about to be published.
+#[derive(Clone)]
+enum FeedHandle {
+    /// Already open (a channel built with [`ProgressChannel::with_feed`]).
+    Ready(Arc<ah_local_db::Database>),
+    /// Opened by the first caller that needs it.
+    Lazy(Arc<LazyFeed>),
+}
+
+struct LazyFeed {
+    path: PathBuf,
+    /// `Some` once opened. A failed open is not cached: the next use tries
+    /// again, as a channel that never had the file open would.
+    opened: tokio::sync::Mutex<Option<Arc<ah_local_db::Database>>>,
+}
+
+impl FeedHandle {
+    fn lazy(path: &Path) -> Self {
+        Self::Lazy(Arc::new(LazyFeed {
+            path: path.to_path_buf(),
+            opened: tokio::sync::Mutex::new(None),
+        }))
+    }
+
+    /// The database, opening it if this is the first use; `None` (and a
+    /// `warn`) when it cannot be opened.
+    async fn database(&self) -> Option<Arc<ah_local_db::Database>> {
+        match self {
+            Self::Ready(database) => Some(database.clone()),
+            Self::Lazy(lazy) => {
+                let mut opened = lazy.opened.lock().await;
+                if let Some(database) = opened.as_ref() {
+                    return Some(database.clone());
+                }
+                match ah_local_db::Database::open_sqlite_path_with_migration_lock_wait(
+                    &lazy.path,
+                    // RA-M7b: opened for a mirrored line or a wait-gate read,
+                    // and let go when idle.
+                    &ah_local_db::PoolConfig {
+                        min_connections: 0,
+                        idle_timeout: Some(5),
+                        ..ah_local_db::PoolConfig::default()
+                    },
+                    ah_local_db::MigrationLockWait::AtMost(
+                        crate::run_sessions::launch_database_lock_wait(),
+                    ),
+                )
+                .await
+                {
+                    Ok(database) => {
+                        let database = Arc::new(database);
+                        *opened = Some(database.clone());
+                        Some(database)
+                    }
+                    Err(error) => {
+                        warn!(
+                            component = "ah-cli",
+                            operation = "session_progress",
+                            database = %lazy.path.display(),
+                            "could not open the workspace feed; session notifications are not \
+                             mirrored into it: {error:#}"
+                        );
+                        None
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -181,8 +255,11 @@ impl ah_notification_routing::RateLimitWaitGate for DurableRateLimitWaitGate {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
             .unwrap_or(0);
+        // The database is opened here, on first use: a read of the session's
+        // durable event log, which has no daemon route yet (RA-M7).
+        let database = self.database.database().await?;
         match ah_local_db::active_rate_limit_wait_in_tree(
-            &self.database,
+            &database,
             org_id,
             ah_rest_api_contract::DURABLE_ACCOUNT_EVENT_CODEC,
             session_id,
@@ -269,15 +346,25 @@ impl ProgressChannel {
     /// Mirror the session kinds this channel publishes into the workspace
     /// feed of `database` (normally the same file the queue lives in).
     #[must_use]
-    pub fn with_feed(mut self, database: Arc<ah_local_db::Database>) -> Self {
+    pub fn with_feed(self, database: Arc<ah_local_db::Database>) -> Self {
         // RAR5: the same database holds the sessions' durable event logs, so
         // the channel's watchdogs pause while a subject session (or a worker
         // it spawned) waits out its account's rate/usage limit.
+        self.with_feed_handle(FeedHandle::Ready(database))
+    }
+
+    /// [`Self::with_feed`] over the file at `database`, opened on first use.
+    #[must_use]
+    fn with_lazy_feed(self, database: &Path) -> Self {
+        self.with_feed_handle(FeedHandle::lazy(database))
+    }
+
+    fn with_feed_handle(mut self, feed: FeedHandle) -> Self {
         self.progress =
             self.progress.with_rate_limit_wait_gate(Arc::new(DurableRateLimitWaitGate {
-                database: database.clone(),
+                database: feed.clone(),
             }));
-        self.feed = Some(database);
+        self.feed = Some(feed);
         self
     }
 
@@ -320,6 +407,9 @@ impl ProgressChannel {
                 Ok(_) | Err(_) => {}
             }
         }
+        let Some(feed) = feed.database().await else {
+            return;
+        };
         let notification = ah_local_db::SessionNotification {
             org_id: &self.org_id,
             recipient_session: &self.recipient_session,
@@ -419,6 +509,31 @@ impl ProgressChannel {
     /// not a schema owner, and conjuring an empty database would make a
     /// misconfigured path look like a quiet channel.
     pub async fn open(database: &Path, org_id: &str, recipient_session: &str) -> Option<Self> {
+        let forwarder: Arc<dyn QueueWriteForwarder> = Arc::new(
+            crate::queue_forwarder::DaemonQueueForwarder::for_database(database),
+        );
+        Self::open_with_forwarder(database, org_id, recipient_session, forwarder).await
+    }
+
+    /// [`Self::open`] with the daemon's forwarder given, so a test can stand in
+    /// for the daemon.
+    ///
+    /// **Nothing is opened here** (RA-M1b, `specs/Auto-Daemonization.md` §
+    /// "Work that runs once per host"). The daemon owns the file and its
+    /// schema and performs the channel's writes; a process whose writes the
+    /// daemon performs holds no descriptor on `daemon.sqlite`. The store is
+    /// created lazily and prepares the file itself the first time something
+    /// uses it directly ([`NotificationStore::lazy_at_url`]): a write the
+    /// daemon declined, or a read the queue makes through its own pool (the
+    /// retraction lookup of `publish_finished`; reads have no daemon route
+    /// until RA-M7). The workspace feed is opened on its first use
+    /// ([`FeedHandle`]).
+    pub(crate) async fn open_with_forwarder(
+        database: &Path,
+        org_id: &str,
+        recipient_session: &str,
+        daemon: Arc<dyn QueueWriteForwarder>,
+    ) -> Option<Self> {
         if !database.exists() {
             debug!(
                 component = "ah-cli",
@@ -429,52 +544,16 @@ impl ProgressChannel {
             );
             return None;
         }
-        // The notification tables may not have been migrated in this file yet —
-        // the rest-server owns that in a served deployment, and a purely local
-        // run may never have started one. `open_at_url` migrates idempotently,
-        // and the alternative (refusing) would mean the channel only ever works
-        // on a machine that happens to have run a server.
-        //
-        // The channel is optional for the run, so the open is bounded: a store
-        // that must wait on the daemon's write lock gives up after
-        // `LAUNCH_DATABASE_LOCK_WAIT` and the run starts without it, with the
-        // cause named (`specs/Agent-Notification-Channel.md` § "Opening the
-        // queue does not take the daemon's write lock").
         let url = format!("sqlite:{}", database.display());
-        let store = match tokio::time::timeout(
-            crate::run_sessions::launch_database_lock_wait(),
-            NotificationStore::open_at_url(&url),
-        )
-        .await
-        {
-            Ok(Ok(store)) => store,
-            Ok(Err(error)) => {
+        let store = match NotificationStore::lazy_at_url(&url) {
+            Ok(store) => store,
+            Err(error) => {
                 warn!(
                     component = "ah-cli",
                     operation = "session_progress",
                     database = %database.display(),
-                    "could not open the notification store; publishing no notifications: \
+                    "could not describe the notification store; publishing no notifications: \
                      {error:#}"
-                );
-                return None;
-            }
-            Err(_elapsed) => {
-                let message = format!(
-                    "the notification channel is unavailable for this run: opening the daemon \
-                     database at {} did not finish within {:?}, because another writer holds \
-                     its lock or it is still being migrated; the run publishes no notifications",
-                    database.display(),
-                    crate::run_sessions::launch_database_lock_wait()
-                );
-                warn!(
-                    component = "ah-cli",
-                    operation = "session_progress",
-                    database = %database.display(),
-                    "{message}"
-                );
-                let _ = std::io::Write::write_fmt(
-                    &mut std::io::stderr(),
-                    format_args!("ah: {message}\n"),
                 );
                 return None;
             }
@@ -486,37 +565,16 @@ impl ProgressChannel {
         // The daemon owns the file: this process asks it to perform the queue's
         // writes, and writes them itself only when it cannot be reached
         // (`specs/Agent-Notification-Channel.md` § "The daemon is the single
-        // writer").
-        let forwarder: Arc<dyn QueueWriteForwarder> = Arc::new(
-            crate::queue_forwarder::DaemonQueueForwarder::for_database(database),
-        );
+        // writer"). The store connects, and prepares the file, only when
+        // something uses it directly (`NotificationStore::lazy_at_url`).
+        let forwarder = daemon;
         let queue =
             AgentEventQueue::new(store.pool().clone(), allowlist).with_forwarder(forwarder.clone());
         let mut channel = Self::with_queue(queue, org_id, recipient_session);
         channel.forwarder = Some(forwarder);
-        // The workspace feed lives in the same file. Opening it is best-effort:
-        // a channel without the mirror still delivers to its recipient, so it
-        // does not wait long on another process's migration of the file
-        // (`crate::run_sessions::LAUNCH_DATABASE_LOCK_WAIT`).
-        match ah_local_db::Database::open_sqlite_path_with_migration_lock_wait(
-            database,
-            &ah_local_db::PoolConfig::default(),
-            ah_local_db::MigrationLockWait::AtMost(crate::run_sessions::launch_database_lock_wait()),
-        )
-        .await
-        {
-            Ok(feed) => Some(channel.with_feed(Arc::new(feed))),
-            Err(error) => {
-                warn!(
-                    component = "ah-cli",
-                    operation = "session_progress",
-                    database = %database.display(),
-                    "could not open the workspace feed; session notifications are not \
-                     mirrored into it: {error:#}"
-                );
-                Some(channel)
-            }
-        }
+        // The workspace feed lives in the same file; it is opened when first
+        // needed, best-effort (`crate::run_sessions::LAUNCH_DATABASE_LOCK_WAIT`).
+        Some(channel.with_lazy_feed(database))
     }
 
     /// A publish that failed, logged at `warn` as it always was, and — once per
@@ -1928,5 +1986,158 @@ mod tests {
             "{}",
             event.summary
         );
+    }
+}
+
+/// RA-M1b slice 1: a channel whose daemon answers holds no descriptor on the
+/// daemon's database, and one whose daemon is gone writes the file itself,
+/// after bringing it to the current schema.
+///
+/// @tag notifications
+/// @tag integration
+/// @spec specs/Auto-Daemonization.md
+#[cfg(all(test, target_os = "linux"))]
+mod lazy_open_tests {
+    use super::*;
+    use ah_notification_routing::{ForwardUnavailable, RefusalKind, TerminalOutcome};
+
+    /// The descriptors this process holds on `database` or its `-wal` / `-shm`
+    /// companions.
+    fn descriptors_on(database: &Path) -> Vec<String> {
+        let prefix = database.to_string_lossy().into_owned();
+        std::fs::read_dir("/proc/self/fd")
+            .expect("read /proc/self/fd")
+            .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+            .map(|target| target.to_string_lossy().into_owned())
+            .filter(|target| target.starts_with(&prefix))
+            .collect()
+    }
+
+    /// A daemon that answers every write with a refusal that is not "write it
+    /// yourself": the channel must go on without touching the file.
+    #[derive(Debug)]
+    struct AnsweringDaemon;
+
+    #[async_trait::async_trait]
+    impl QueueWriteForwarder for AnsweringDaemon {
+        async fn forward(&self, _write: QueueWrite) -> Result<QueueWriteReply, ForwardUnavailable> {
+            Ok(QueueWriteReply::Refused {
+                kind: RefusalKind::Failed,
+                message: "the scripted daemon performs nothing".to_string(),
+            })
+        }
+    }
+
+    /// No daemon at all.
+    #[derive(Debug)]
+    struct AbsentDaemon;
+
+    #[async_trait::async_trait]
+    impl QueueWriteForwarder for AbsentDaemon {
+        async fn forward(&self, _write: QueueWrite) -> Result<QueueWriteReply, ForwardUnavailable> {
+            Err(ForwardUnavailable("no daemon is running".to_string()))
+        }
+    }
+
+    fn finished() -> FinishedRun {
+        FinishedRun::session(
+            "ses_lazy",
+            "claude",
+            TerminalOutcome::Succeeded,
+            Duration::from_secs(1),
+        )
+    }
+
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn opening_a_channel_holds_no_descriptor_on_the_database_and_a_refused_publish_writes_nothing()
+     {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let database = dir.path().join("daemon.sqlite");
+        let fixture = ah_local_db::Database::open(
+            &format!("sqlite:{}", database.display()),
+            &Default::default(),
+        )
+        .await
+        .expect("migrate a fixture database");
+        fixture.pool().close().await;
+        drop(fixture);
+        assert!(
+            descriptors_on(&database).is_empty(),
+            "the fixture is closed"
+        );
+
+        let channel = ProgressChannel::open_with_forwarder(
+            &database,
+            "org-1",
+            "ses_lazy",
+            Arc::new(AnsweringDaemon),
+        )
+        .await
+        .expect("a channel opens over an existing database");
+        assert_eq!(
+            descriptors_on(&database),
+            Vec::<String>::new(),
+            "opening the channel must not open the daemon's database"
+        );
+
+        // The daemon refuses the append, so this process must write nothing.
+        channel.publish_finished(&finished()).await;
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite:{}", database.display()))
+            .await
+            .expect("reopen the file");
+        // The refused append returns before the retraction read, so the file
+        // may still have no notification schema: then nothing was written.
+        let has_table: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'agent_session_events'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read the schema");
+        if has_table == 1 {
+            let events: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_session_events")
+                .fetch_one(&pool)
+                .await
+                .expect("count the events");
+            assert_eq!(
+                events, 0,
+                "this process wrote nothing while the daemon answered"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_channel_with_no_daemon_migrates_and_writes_the_file_itself() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let database = dir.path().join("daemon.sqlite");
+        // An existing file with no schema: what the eager open used to migrate.
+        std::fs::write(&database, b"").expect("create an empty database file");
+
+        let channel = ProgressChannel::open_with_forwarder(
+            &database,
+            "org-1",
+            "ses_lazy",
+            Arc::new(AbsentDaemon),
+        )
+        .await
+        .expect("a channel opens over an existing file");
+        assert!(
+            descriptors_on(&database).is_empty(),
+            "nothing is opened before a write"
+        );
+
+        channel.publish_finished(&finished()).await;
+
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite:{}", database.display()))
+            .await
+            .expect("reopen the file");
+        let events: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM agent_session_events WHERE session_id = 'ses_lazy'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("the fallback migrated the schema and wrote the event");
+        assert_eq!(events, 1, "the session.finished event was written directly");
     }
 }

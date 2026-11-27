@@ -27,6 +27,8 @@
 //!   treat both-modes-off as something to nag about.
 
 pub mod autostart;
+pub mod launcher_control;
+pub mod start_at_startup;
 
 use serde::{Deserialize, Serialize};
 
@@ -38,7 +40,8 @@ pub use autostart::{
     RealHostGuard, STARTUP_SERVICE_MANAGER_ENV, SYSTEM_COMMAND_RUNNER, ServiceRun, StartScope,
     SystemCommandRunner, WINDOWS_RUN_KEY_PATH, daemon_identity_environment,
     daemon_identity_environment_from, daemon_profile_environment, elevation_reason,
-    render_linux_systemd_unit, render_macos_launchd_plist, render_windows_run_value,
+    launchd_route_applies, launchd_route_applies_here, render_linux_systemd_unit,
+    render_macos_launchd_plist, render_windows_run_value,
 };
 
 /// The four user-facing resident modes.

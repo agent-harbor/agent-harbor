@@ -1,0 +1,43 @@
+#+TITLE: The adoption-window test reads the outbox before the daemon writes it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-26
+  :observed_in: agent-harbor @ 82b166ac34 (=agents=) merged into =ra-daemon-writer=, nixos-ci-bare-002 at load 73
+  :area: crates/ah-server/tests/direct_upstream_m20.rs (=a_session_whose_recorder_never_returns_is_finalized_after_the_adoption_window=)
+  :END:
+
+* Observed
+
+  In one run of 97 tests under heavy host load, the test failed at its
+  second assertion:
+
+  #+begin_example
+  FAIL ah-server::direct_upstream_m20 a_session_whose_recorder_never_returns_is_finalized_after_the_adoption_window
+  panicked at crates/ah-server/tests/direct_upstream_m20.rs:2226:5:
+  nothing more is owed
+  #+end_example
+
+  The first assertion had passed: the fake hub had counted the finalize.
+  Five later runs of the whole binary (165 tests) on the same build passed.
+
+* Expected
+
+  The test asserts that the recording is finalized on the hub and that the
+  daemon's outbox records it (=outbox.finalized=), so nothing more is owed.
+  Both hold once the daemon's finalize pass completes.
+
+* Cause
+
+  The fake hub's =finalizes= counter rises when the server handles the
+  request. The daemon writes =outbox.finalized= only after the client has the
+  response (=crates/ah-server/src/direct_upstream.rs=, Step 3 of the upload
+  pass: =Ok(_) => { ...; outbox.finalized = true; write_outbox(...) }=). The
+  test waits for the counter and then reads the outbox once, so under load it
+  can read it between the two.
+
+* Fix
+
+  Wait for the outbox with the same =wait_until= the counter uses, instead of
+  reading it once.

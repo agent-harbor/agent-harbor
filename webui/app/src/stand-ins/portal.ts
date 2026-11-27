@@ -69,8 +69,15 @@ export const STAND_IN_PORTAL_API_KEYS: PortalApiKeyListResponse = {
 
 const NOW = '2026-01-26T10:00:00Z';
 
-export function createStandInPortalApi(): PortalApi {
-  let keys: PortalApiKey[] = structuredClone(STAND_IN_PORTAL_API_KEYS.keys);
+export interface StandInPortalOptions {
+  /** The tenant's API keys (default: {@link STAND_IN_PORTAL_API_KEYS}). */
+  apiKeys?: PortalApiKey[];
+  /** The key list read: `pending` never answers, `fails` rejects. */
+  listApiKeys?: 'pending' | 'fails';
+}
+
+export function createStandInPortalApi(options: StandInPortalOptions = {}): PortalApi {
+  let keys: PortalApiKey[] = structuredClone(options.apiKeys ?? STAND_IN_PORTAL_API_KEYS.keys);
   return {
     getDashboardSummary: async () => ({
       ...STAND_IN_PORTAL_DASHBOARD,
@@ -78,7 +85,11 @@ export function createStandInPortalApi(): PortalApi {
     }),
     getUsageStats: async () => STAND_IN_PORTAL_DASHBOARD.usage,
     getQuotas: async () => STAND_IN_PORTAL_DASHBOARD.quotas,
-    listApiKeys: async () => ({ keys, total: keys.length }),
+    listApiKeys: async () => {
+      if (options.listApiKeys === 'pending') return new Promise<never>(() => undefined);
+      if (options.listApiKeys === 'fails') throw new Error('The portal API is unavailable.');
+      return { keys, total: keys.length };
+    },
     createApiKey: async data => {
       const id = `key-${String(keys.length + 1).padStart(3, '0')}`;
       keys = [

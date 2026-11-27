@@ -12,7 +12,13 @@
 import { createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 import type { InboxItem, SessionPriority } from '@agent-harbor/rest-client';
 
-import { InboxContext, listenForInboxKeys, type InboxContextValue } from '../contexts/InboxContext';
+import {
+  InboxContext,
+  listenForInboxKeys,
+  type InboxContextValue,
+  type InboxReadStatus,
+} from '../contexts/InboxContext';
+import type { InboxDegradedServer } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
 
 const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
 
@@ -76,7 +82,62 @@ export function storyInboxItems(count: number): InboxItem[] {
   });
 }
 
-export function createFakeInbox(initial: InboxItem[] = STORY_INBOX_ITEMS): InboxContextValue {
+/** A budget pause waiting for its top-up (a campaign over its USD limit, two sessions paused). */
+export function storyBudgetPauseItem(): InboxItem {
+  return {
+    id: 'sess-budget@1',
+    kind: 'budget_approval_required',
+    priority: 'high',
+    effectivePriority: 'high',
+    session: {
+      id: 'sess-budget',
+      title: 'Migrate billing to usage metering',
+      status: 'paused_by_budget',
+    },
+    position: 1,
+    explanation: 'Paused: the campaign reached its $10.00 budget',
+    enteredAt: minutesAgo(3),
+    budget: {
+      pause: {
+        trippedAtMs: Date.now() - 180_000,
+        scope: 'campaign',
+        window: 'per_campaign',
+        unit: 'usd',
+        limitValue: 10_000_000,
+        spentValue: 10_040_000,
+        suggestedTopUp: 2_540_000,
+      },
+      campaignId: 'task-billing',
+      pausedSessions: ['sess-budget', 'sess-budget-2'],
+      cacheExpiresInSecs: 220,
+      spend: {
+        tokens: { uncachedInput: 1_010, cacheRead: 5_000, cacheWrite: 500, output: 1_040 },
+        costMicrodollars: 10_290_000,
+        unpricedTurns: 0,
+        topSessions: [
+          { id: 'sess-budget', tokens: 2_000, costMicrodollars: 10_040_000 },
+          { id: 'sess-budget-2', tokens: 5_550, costMicrodollars: 250_000 },
+        ],
+        topModels: [{ id: 'claude-sonnet-4-5', tokens: 7_550, costMicrodollars: 10_290_000 }],
+      },
+    },
+  } as InboxItem;
+}
+
+/** How the stand-in inbox's read goes, beside its items. */
+export interface StandInInboxOptions {
+  /** The read's state (default: current). */
+  readStatus?: InboxReadStatus;
+  /** Connected servers whose items are missing (default: none). */
+  degraded?: InboxDegradedServer[];
+  /** Whether a first read has answered (default: true). */
+  loaded?: boolean;
+}
+
+export function createFakeInbox(
+  initial: InboxItem[] = STORY_INBOX_ITEMS,
+  options: StandInInboxOptions = {},
+): InboxContextValue {
   const [items, setItems] = createSignal<InboxItem[]>(initial);
   // The index of the item on screen, and the ones visited before it (Prev walks back).
   const [current, setCurrent] = createSignal<number | null>(null);
@@ -99,7 +160,7 @@ export function createFakeInbox(initial: InboxItem[] = STORY_INBOX_ITEMS): Inbox
       const at = current();
       return at === null ? null : (items()[at] ?? null);
     },
-    degraded: () => [],
+    degraded: () => options.degraded ?? [],
     // Every session's wait is known: no indexing line.
     completeness: () => ({ backfill: null, unknown: 0 }),
     itemFor,
@@ -140,17 +201,26 @@ export function createFakeInbox(initial: InboxItem[] = STORY_INBOX_ITEMS): Inbox
       return priority;
     },
     refresh: () => undefined,
-    budgetItemFor: () => null,
+    budgetItemFor: sessionId =>
+      items().find(
+        item =>
+          item.kind === 'budget_approval_required' &&
+          (item.session.id === sessionId || item.budget?.pausedSessions.includes(sessionId)),
+      ) ?? null,
     approveBudget: () => Promise.reject(new Error('No budget approvals in the stories')),
-    readStatus: () => ({ state: 'current' }),
-    loaded: () => true,
+    readStatus: () => options.readStatus ?? { state: 'current' },
+    loaded: () => options.loaded ?? true,
     localNow: () => Date.now(),
   };
 }
 
 /** Provides {@link createFakeInbox} to the story's page. */
-export function FakeInboxProvider(props: { items?: InboxItem[]; children: JSX.Element }) {
-  const inbox = createFakeInbox(props.items);
+export function FakeInboxProvider(props: {
+  items?: InboxItem[];
+  options?: StandInInboxOptions;
+  children: JSX.Element;
+}) {
+  const inbox = createFakeInbox(props.items, props.options);
   // Alt+[ and Alt+] walk it as they walk the app's inbox.
   onMount(() =>
     onCleanup(listenForInboxKeys(step => (step === 'next' ? inbox.next() : inbox.prev()))),

@@ -1,0 +1,465 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The hub's metric set. The names and labels are a contract with the fleet's
+//! observability (metacraft-pm `infrastructure/fleet-observability.md` §4.7,
+//! infra `docs/Hub-Profiling-Agent-Harbor-Handoff.md`): its scrape job,
+//! recording rules and dashboards use them as they are, so a rename here is a
+//! change there first.
+
+use crate::registry::{Collectors, Counter, Family, Gauge, Histogram, Render, SecondsCounter};
+
+/// `ah_hub_http_request_duration_seconds`: 5 ms .. 60 s, with 1 and 2.5 ms
+/// below so that the append target (p50 2 ms) is visible.
+pub const HTTP_DURATION_BOUNDS: &[f64] = &[
+    0.001, 0.0025, 0.005, 0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
+];
+/// `ah_hub_runtime_watchdog_lateness_seconds`: 1 ms .. 30 s.
+pub const LATENESS_BOUNDS: &[f64] = &[
+    0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
+];
+/// Pool acquisition: 0.5 ms .. 30 s (the main pool's acquire timeout).
+pub const ACQUIRE_BOUNDS: &[f64] = &[
+    0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
+];
+/// Commits and checkpoints: 0.5 ms .. 10 s.
+pub const DB_WRITE_BOUNDS: &[f64] = &[
+    0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+];
+/// Rows per fold-writer transaction (its cap is 64).
+pub const ROWS_BOUNDS: &[f64] = &[1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0];
+/// Background jobs: 10 ms .. 30 min.
+pub const JOB_BOUNDS: &[f64] = &[
+    0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 10.0, 30.0, 60.0, 300.0, 900.0, 1800.0,
+];
+/// Process-table walks: 0.1 ms .. 1 s.
+pub const WALK_BOUNDS: &[f64] = &[0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0];
+
+/// Every metric the hub exports.
+pub struct HubMetrics {
+    // HTTP (the handoff's names).
+    pub http_requests_total: Family<Counter>,
+    pub http_request_duration_seconds: Family<Histogram>,
+    pub http_requests_in_flight: Family<Gauge>,
+    // SQLite pools and the connection budget (the handoff's names).
+    pub db_pool_connections: Family<Gauge>,
+    pub db_pool_max_connections: Family<Gauge>,
+    pub db_pool_acquire_duration_seconds: Family<Histogram>,
+    pub db_pool_acquire_timeouts_total: Family<Counter>,
+    pub db_budget_in_flight: Family<Gauge>,
+    pub db_budget_limit: Family<Gauge>,
+    pub db_admission_shed_total: Family<Counter>,
+    pub db_commit_duration_seconds: Family<Histogram>,
+    pub db_checkpoint_duration_seconds: Family<Histogram>,
+    // Recording appends (HHP-M5).
+    pub append_step_duration_seconds: Family<Histogram>,
+    // The recording-summary fold writer, SQLite's other writer beside the
+    // appends' group commits (HHP-M5).
+    pub fold_commit_duration_seconds: Family<Histogram>,
+    pub fold_commit_hold_seconds: Family<Histogram>,
+    pub fold_commit_rows: Family<Histogram>,
+    // The appends' high-water-mark group committer, totals since start,
+    // read at scrape time.
+    pub group_commits_total: Family<Counter>,
+    pub group_commit_bumps_total: Family<Counter>,
+    pub group_commit_seconds_total: Family<SecondsCounter>,
+    // The runtime.
+    pub runtime_watchdog_lateness_seconds: Family<Histogram>,
+    pub runtime_stalls_total: Family<Counter>,
+    pub runtime_workers: Family<Gauge>,
+    pub runtime_alive_tasks: Family<Gauge>,
+    pub runtime_global_queue_depth: Family<Gauge>,
+    pub runtime_worker_busy_seconds_total: Family<Gauge>,
+    // Jobs.
+    pub job_duration_seconds: Family<Histogram>,
+    // The hot paths' known costs (HHP audit X1, X2).
+    pub history_loads_total: Family<Counter>,
+    pub history_load_events_total: Family<Counter>,
+    pub process_walks_total: Family<Counter>,
+    pub process_walk_duration_seconds: Family<Histogram>,
+    // Active-session topics (HHP-M4).
+    pub topic_history_only_total: Family<Counter>,
+    pub topic_renumbers_total: Family<Counter>,
+    pub topic_lagged_subscriptions_total: Family<Counter>,
+    /// Sampling callbacks run before each render.
+    pub collectors: Collectors,
+}
+
+impl HubMetrics {
+    fn new() -> Self {
+        Self {
+            http_requests_total: Family::new(
+                "ah_hub_http_requests_total",
+                "HTTP requests answered, by matched route template; a stream counts when it ends.",
+                &["method", "route", "status_class"],
+                Counter::default,
+            ),
+            http_request_duration_seconds: Family::new(
+                "ah_hub_http_request_duration_seconds",
+                "Time from a request's arrival to its response head, by matched route template.",
+                &["method", "route"],
+                || Histogram::new(HTTP_DURATION_BOUNDS),
+            ),
+            http_requests_in_flight: Family::new(
+                "ah_hub_http_requests_in_flight",
+                "Requests whose response has not finished, open streams included.",
+                &["route"],
+                Gauge::default,
+            ),
+            db_pool_connections: Family::new(
+                "ah_hub_db_pool_connections",
+                "Connections of each database pool, by state (in_use, idle).",
+                &["pool", "state"],
+                Gauge::default,
+            ),
+            db_pool_max_connections: Family::new(
+                "ah_hub_db_pool_max_connections",
+                "The configured maximum size of each database pool.",
+                &["pool"],
+                Gauge::default,
+            ),
+            db_pool_acquire_duration_seconds: Family::new(
+                "ah_hub_db_pool_acquire_duration_seconds",
+                "Time to acquire a pooled database connection.",
+                &["pool", "workload"],
+                || Histogram::new(ACQUIRE_BOUNDS),
+            ),
+            db_pool_acquire_timeouts_total: Family::new(
+                "ah_hub_db_pool_acquire_timeouts_total",
+                "Connection acquisitions that hit the pool's acquire timeout.",
+                &["pool", "workload"],
+                Counter::default,
+            ),
+            db_budget_in_flight: Family::new(
+                "ah_hub_db_budget_in_flight",
+                "Connection-budget permits held, by workload.",
+                &["workload"],
+                Gauge::default,
+            ),
+            db_budget_limit: Family::new(
+                "ah_hub_db_budget_limit",
+                "Connection-budget share, by workload.",
+                &["workload"],
+                Gauge::default,
+            ),
+            db_admission_shed_total: Family::new(
+                "ah_hub_db_admission_shed_total",
+                "Operations the database admission gate shed, by operation class.",
+                &["class"],
+                Counter::default,
+            ),
+            db_commit_duration_seconds: Family::new(
+                "ah_hub_db_commit_duration_seconds",
+                "Time to commit a write transaction.",
+                &["pool"],
+                || Histogram::new(DB_WRITE_BOUNDS),
+            ),
+            append_step_duration_seconds: Family::new(
+                "ah_hub_append_step_duration_seconds",
+                "Time of one step of a recording append (POST /recording/append), by step.",
+                &["step"],
+                || Histogram::new(HTTP_DURATION_BOUNDS),
+            ),
+            fold_commit_duration_seconds: Family::new(
+                "ah_hub_fold_commit_duration_seconds",
+                "Time of one recording-summary fold-writer transaction, from its begin to its commit.",
+                &[],
+                || Histogram::new(DB_WRITE_BOUNDS),
+            ),
+            fold_commit_hold_seconds: Family::new(
+                "ah_hub_fold_commit_hold_seconds",
+                "How long the fold writer held its row-write lock for one batch (its checks, the transaction, its follow-up).",
+                &[],
+                || Histogram::new(DB_WRITE_BOUNDS),
+            ),
+            fold_commit_rows: Family::new(
+                "ah_hub_fold_commit_rows",
+                "Rows in one recording-summary fold-writer transaction.",
+                &[],
+                || Histogram::new(ROWS_BOUNDS),
+            ),
+            group_commits_total: Family::new(
+                "ah_hub_group_commits_total",
+                "High-water-mark group commits (the appends' commits).",
+                &[],
+                Counter::default,
+            ),
+            group_commit_bumps_total: Family::new(
+                "ah_hub_group_commit_bumps_total",
+                "Appends' high-water-mark bumps the group commits carried.",
+                &[],
+                Counter::default,
+            ),
+            group_commit_seconds_total: Family::new(
+                "ah_hub_group_commit_seconds_total",
+                "Seconds the group commits spent, by phase: acquire (a connection), statements (waiting for and holding SQLite's write lock), commit (the fsync).",
+                &["phase"],
+                SecondsCounter::default,
+            ),
+            db_checkpoint_duration_seconds: Family::new(
+                "ah_hub_db_checkpoint_duration_seconds",
+                "Time of a WAL checkpoint, by mode.",
+                &["pool", "mode"],
+                || Histogram::new(DB_WRITE_BOUNDS),
+            ),
+            runtime_watchdog_lateness_seconds: Family::new(
+                "ah_hub_runtime_watchdog_lateness_seconds",
+                "How late the 100 ms watchdog tick ran: the time a worker was blocked.",
+                &[],
+                || Histogram::new(LATENESS_BOUNDS),
+            ),
+            runtime_stalls_total: Family::new(
+                "ah_hub_runtime_stalls_total",
+                "Async workers blocked for at least the threshold (100ms, 1s), by detector: \
+                 tick (the watchdog tick ran late) or poll (one poll of a request, stream or \
+                 job held its worker).",
+                &["threshold", "detector"],
+                Counter::default,
+            ),
+            runtime_workers: Family::new(
+                "ah_hub_runtime_workers",
+                "Async worker threads of the runtime.",
+                &[],
+                Gauge::default,
+            ),
+            runtime_alive_tasks: Family::new(
+                "ah_hub_runtime_alive_tasks",
+                "Tasks alive in the runtime.",
+                &[],
+                Gauge::default,
+            ),
+            runtime_global_queue_depth: Family::new(
+                "ah_hub_runtime_global_queue_depth",
+                "Tasks waiting in the runtime's global queue.",
+                &[],
+                Gauge::default,
+            ),
+            // A gauge carrying a monotonic total: it is sampled, not added to.
+            runtime_worker_busy_seconds_total: Family::new(
+                "ah_hub_runtime_worker_busy_seconds_total",
+                "Time each async worker spent busy; its rate is the worker's busy ratio.",
+                &["worker"],
+                Gauge::default,
+            ),
+            job_duration_seconds: Family::new(
+                "ah_hub_job_duration_seconds",
+                "Duration of periodic and background jobs, by job and outcome.",
+                &["job", "outcome"],
+                || Histogram::new(JOB_BOUNDS),
+            ),
+            history_loads_total: Family::new(
+                "ah_hub_history_loads_total",
+                "Whole-history reads of a session, by source (the recording, the database).",
+                &["source"],
+                Counter::default,
+            ),
+            topic_history_only_total: Family::new(
+                "ah_hub_topic_history_only_total",
+                "Active-session topics whose followers are served from history only, by reason \
+                 (gap, source_changed, producer_restarted).",
+                &["reason"],
+                Counter::default,
+            ),
+            topic_renumbers_total: Family::new(
+                "ah_hub_topic_renumbers_total",
+                "Active-session topics renumbered because the store's sequence disagreed.",
+                &[],
+                Counter::default,
+            ),
+            topic_lagged_subscriptions_total: Family::new(
+                "ah_hub_topic_lagged_subscriptions_total",
+                "Topic subscribers told they lagged (slow consumers or a renumbered topic).",
+                &[],
+                Counter::default,
+            ),
+            history_load_events_total: Family::new(
+                "ah_hub_history_load_events_total",
+                "Events decoded by whole-history reads.",
+                &[],
+                Counter::default,
+            ),
+            process_walks_total: Family::new(
+                "ah_hub_process_walks_total",
+                "Walks of the process table.",
+                &[],
+                Counter::default,
+            ),
+            process_walk_duration_seconds: Family::new(
+                "ah_hub_process_walk_duration_seconds",
+                "Duration of a walk of the process table.",
+                &[],
+                || Histogram::new(WALK_BOUNDS),
+            ),
+            collectors: Collectors::default(),
+        }
+    }
+
+    fn families(&self) -> Vec<&dyn Render> {
+        vec![
+            &self.http_requests_total,
+            &self.http_request_duration_seconds,
+            &self.http_requests_in_flight,
+            &self.db_pool_connections,
+            &self.db_pool_max_connections,
+            &self.db_pool_acquire_duration_seconds,
+            &self.db_pool_acquire_timeouts_total,
+            &self.db_budget_in_flight,
+            &self.db_budget_limit,
+            &self.db_admission_shed_total,
+            &self.db_commit_duration_seconds,
+            &self.db_checkpoint_duration_seconds,
+            &self.append_step_duration_seconds,
+            &self.fold_commit_duration_seconds,
+            &self.fold_commit_hold_seconds,
+            &self.fold_commit_rows,
+            &self.group_commits_total,
+            &self.group_commit_bumps_total,
+            &self.group_commit_seconds_total,
+            &self.runtime_watchdog_lateness_seconds,
+            &self.runtime_stalls_total,
+            &self.runtime_workers,
+            &self.runtime_alive_tasks,
+            &self.runtime_global_queue_depth,
+            &self.runtime_worker_busy_seconds_total,
+            &self.job_duration_seconds,
+            &self.history_loads_total,
+            &self.history_load_events_total,
+            &self.process_walks_total,
+            &self.process_walk_duration_seconds,
+            &self.topic_history_only_total,
+            &self.topic_renumbers_total,
+            &self.topic_lagged_subscriptions_total,
+            &BuildInfo,
+        ]
+    }
+
+    /// Run the collectors and render every family in the text format.
+    pub fn render(&self) -> String {
+        self.collectors.run();
+        let mut out = String::with_capacity(16 * 1024);
+        for family in self.families() {
+            family.render(&mut out);
+        }
+        out
+    }
+}
+
+/// `ah_hub_build_info{version}`: always 1, so a dashboard can show which build
+/// a scrape came from.
+struct BuildInfo;
+
+impl Render for BuildInfo {
+    fn render(&self, out: &mut String) {
+        out.push_str("# HELP ah_hub_build_info The running build.\n");
+        out.push_str("# TYPE ah_hub_build_info gauge\n");
+        out.push_str(&format!(
+            "ah_hub_build_info{{version=\"{}\"}} 1\n",
+            env!("CARGO_PKG_VERSION")
+        ));
+    }
+}
+
+static HUB: std::sync::LazyLock<HubMetrics> = std::sync::LazyLock::new(HubMetrics::new);
+
+/// The process's metrics.
+pub fn hub() -> &'static HubMetrics {
+    &HUB
+}
+
+/// The `status_class` label of an HTTP status code.
+pub fn status_class(status: u16) -> &'static str {
+    match status {
+        100..=199 => "1xx",
+        200..=299 => "2xx",
+        300..=399 => "3xx",
+        400..=499 => "4xx",
+        _ => "5xx",
+    }
+}
+
+/// The background jobs whose durations are exported (`job` label). A fixed
+/// enum: a job is added here, never named at the call site.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Job {
+    SummaryFold,
+    SessionIndex,
+    CacheWarmth,
+    EvaluationScheduler,
+    Gc,
+    Migration,
+    Checkpoint,
+    ScheduledTasks,
+    Reconciler,
+    /// The sweep of ended active-session topics (HHP-M4 F5).
+    TopicEviction,
+}
+
+impl Job {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Job::SummaryFold => "summary_fold",
+            Job::SessionIndex => "session_index",
+            Job::CacheWarmth => "cache_warmth",
+            Job::EvaluationScheduler => "evaluation_scheduler",
+            Job::Gc => "gc",
+            Job::Migration => "migration",
+            Job::Checkpoint => "checkpoint",
+            Job::ScheduledTasks => "scheduled_tasks",
+            Job::Reconciler => "reconciler",
+            Job::TopicEviction => "topic_eviction",
+        }
+    }
+}
+
+/// How a job ended (`outcome` label).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Ok,
+    Error,
+}
+
+impl Outcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Outcome::Ok => "ok",
+            Outcome::Error => "error",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The `job` label values are a contract with the dashboards: renaming
+    /// one breaks them, so the set is pinned here.
+    #[test]
+    fn job_labels_are_the_fixed_set() {
+        let all = [
+            Job::SummaryFold,
+            Job::SessionIndex,
+            Job::CacheWarmth,
+            Job::EvaluationScheduler,
+            Job::Gc,
+            Job::Migration,
+            Job::Checkpoint,
+            Job::ScheduledTasks,
+            Job::Reconciler,
+        ];
+        let labels: Vec<&str> = all.iter().map(|job| job.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "summary_fold",
+                "session_index",
+                "cache_warmth",
+                "evaluation_scheduler",
+                "gc",
+                "migration",
+                "checkpoint",
+                "scheduled_tasks",
+                "reconciler",
+            ]
+        );
+    }
+}

@@ -1113,6 +1113,65 @@ fn check_gcp_deployment_manager_replaced() {
     );
 }
 
+/// Every flag the Infrastructure Manager quickstart may use, each seen in the
+/// local `gcloud ... --help` of gcloud 565.0.0 (2026-11-24) for the command it
+/// is written next to. A flag outside this list is unverified and must not
+/// appear in the quickstart. Nothing was run against a real project.
+const INFRA_MANAGER_VERIFIED_FLAGS: &[&str] = &[
+    "--location",
+    "--git-source-repo",
+    "--git-source-directory",
+    "--git-source-ref",
+    "--local-source",
+    "--gcs-source",
+    "--inputs-file",
+    "--input-values",
+    "--service-account",
+    "--delete-policy",
+    "--async",
+    "--project",
+];
+
+#[test]
+fn test_gcp_infrastructure_manager_quickstart_uses_only_verified_flags() {
+    let doc =
+        std::fs::read_to_string(repo_root().join("docs/guides/self-hosted-cloud-launchers.md"))
+            .unwrap();
+    let start = doc
+        .find("### Google Cloud with Infrastructure Manager")
+        .expect("the guide has the Infrastructure Manager quickstart");
+    let section = &doc[start..];
+    let end = section[4..].find("\n## ").map_or(section.len(), |i| i + 4);
+    let section = &section[..end];
+    assert!(section.contains("gcloud infra-manager deployments apply"));
+    assert!(section.contains("gcloud infra-manager deployments describe"));
+    assert!(section.contains("gcloud infra-manager deployments delete"));
+    assert!(
+        section.contains("not verified"),
+        "unverified items are stated"
+    );
+    for part in section.split(|c: char| c.is_whitespace() || matches!(c, '=' | '"' | '`')) {
+        if let Some(flag) = part.strip_prefix("--").filter(|f| !f.is_empty()) {
+            let flag = format!("--{}", flag.trim_end_matches(['\\', ',', '.', ')']));
+            if flag.chars().all(|c| c == '-' || c.is_ascii_lowercase()) {
+                assert!(
+                    INFRA_MANAGER_VERIFIED_FLAGS.contains(&flag.as_str()),
+                    "unverified gcloud flag {flag} in the quickstart"
+                );
+            }
+        }
+    }
+    for rel in [
+        "docs/guides/self-hosted-cloud-launchers.md",
+        "README.md",
+        "packaging/cloud-launchers/terraform/gcp/tutorial.md",
+        "specs/One-Click-Cloud-Launchers.md",
+    ] {
+        let t = std::fs::read_to_string(repo_root().join(rel)).unwrap();
+        assert!(!t.contains("gcloud deployment-manager"), "{rel}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Azure: Bicep source, compiled ARM template and Terraform
 // ---------------------------------------------------------------------------
@@ -4024,6 +4083,15 @@ fn check_publish_plans() {
 /// The release workflow parses, triggers on tags, publishes nothing, and runs
 /// only scripts that exist.
 #[cfg(unix)]
+/// The `needs:` of a workflow job as a list (GitHub accepts a string or a list).
+fn job_needs(job: &Value) -> Vec<String> {
+    match job.get("needs") {
+        None => Vec::new(),
+        Some(Value::String(one)) => vec![one.clone()],
+        Some(many) => many.as_sequence().unwrap().iter().map(str_of).collect(),
+    }
+}
+
 fn check_release_workflow() {
     let path = repo_root().join(".github/workflows/cloud-launcher-release.yml");
     let text = std::fs::read_to_string(&path).unwrap();
@@ -4046,7 +4114,15 @@ fn check_release_workflow() {
         "read-only token"
     );
     // The live (non-comment) text: comments name some of the banned words.
-    let live: Vec<&str> = text.lines().filter(|l| !l.trim_start().starts_with('#')).collect();
+    // The attach job (decision H, approved 2026-11-26 by operator, relayed by
+    // fm-mgr) is the one job allowed to write a release; everything before it is
+    // held to "nothing writes anything" and the job itself is pinned below.
+    let (before_attach, attach_text) = text
+        .split_once("\n  attach-release-checksums:")
+        .expect("the attach job is the last job of the workflow");
+    let live_all: Vec<&str> = text.lines().filter(|l| !l.trim_start().starts_with('#')).collect();
+    let live: Vec<&str> =
+        before_attach.lines().filter(|l| !l.trim_start().starts_with('#')).collect();
     for banned in [
         "id-token",
         "gh release",
@@ -4057,8 +4133,7 @@ fn check_release_workflow() {
         "az ",
         "hcloud ",
         "packer build",
-        // Nothing may write a GitHub Release: the SHA256SUMS are a workflow
-        // artifact of the tag run (spec question H, reading (a)).
+        // Nothing but the attach job may write a GitHub Release.
         "softprops",
         "create-release",
         "upload-release-asset",
@@ -4126,9 +4201,9 @@ fn check_release_workflow() {
         found
     }
     assert_eq!(
-        secrets_in(&live.join("\n")),
+        secrets_in(&live_all.join("\n")),
         allowed_secrets,
-        "the workflow's secrets are exactly the allow-list"
+        "the workflow's secrets are exactly the allow-list (the attach job holds none)"
     );
     assert!(
         !live.iter().any(|l| l.contains("secrets[")
@@ -4147,13 +4222,15 @@ fn check_release_workflow() {
         BTreeSet::from([
             "artifacts".to_string(),
             "image-plan".to_string(),
-            "oss-hub-images".to_string()
+            "attach-release-checksums".to_string(),
+            "oss-hub-images".to_string(),
+            "release-ref-check".to_string()
         ])
     );
     for (name, job) in jobs {
         let name = str_of(name);
         let job_text = serde_yaml::to_string(job).unwrap();
-        if name != "oss-hub-images" {
+        if name != "oss-hub-images" && name != "attach-release-checksums" {
             assert!(
                 secrets_in(&job_text).is_empty(),
                 "{name} references a secret"
@@ -4167,6 +4244,95 @@ fn check_release_workflow() {
             );
             assert!(job["timeout-minutes"].as_u64().unwrap() <= 10);
             assert!(job.get("permissions").is_none());
+        }
+    }
+    // THE ATTACH JOB (decision H): the only writer of a release. It holds
+    // `contents: write` and nothing else: no secret (so no attic token and no
+    // provider credential), no checkout, no build; it runs on release-tag
+    // pushes only, after the two jobs whose artifacts it uploads, and it only
+    // ever uploads (never creates, edits or deletes a release or an asset).
+    let attach = &jobs["attach-release-checksums"];
+    let perms = attach["permissions"]
+        .as_mapping()
+        .expect("the attach job sets its own permissions");
+    assert_eq!(
+        perms.len(),
+        1,
+        "the attach job has exactly one permission: {perms:?}"
+    );
+    assert_eq!(str_of(&attach["permissions"]["contents"]), "write");
+    assert!(
+        secrets_in(&serde_yaml::to_string(attach).unwrap()).is_empty()
+            && !attach_text.contains("secrets."),
+        "the attach job references no secret"
+    );
+    let attach_live: Vec<&str> =
+        attach_text.lines().filter(|l| !l.trim_start().starts_with('#')).collect();
+    for banned in [
+        "ATTIC",
+        "CI_TOKEN_PROVIDER",
+        "actions/checkout",
+        "create-github-app-token",
+        "nix ",
+        "AWS_",
+        "AZURE_",
+        "GOOGLE_",
+        "HCLOUD",
+        "HETZNER_",
+        "DIGITALOCEAN_",
+        "OCI_",
+        "MARKETPLACE",
+        "gh release create",
+        "gh release edit",
+        "gh release delete",
+        "gh release delete-asset",
+        "gh api",
+        "git push",
+        "softprops",
+        "action-gh-release",
+        "id-token",
+        "write-all",
+    ] {
+        assert!(
+            !attach_live.iter().any(|l| l.contains(banned)),
+            "the attach job contains {banned:?}"
+        );
+    }
+    assert!(
+        attach_live.iter().any(|l| l.contains("gh release upload")),
+        "the attach job uploads with `gh release upload`"
+    );
+    assert_eq!(
+        str_of(&attach["env"]["GH_TOKEN"]),
+        "${{ github.token }}",
+        "the upload authenticates with the run's own token, narrowed by the job's permissions"
+    );
+    let attach_cond = str_of(&attach["if"]);
+    assert!(
+        attach_cond.contains("github.event_name == 'push'")
+            && attach_cond.contains("startsWith(github.ref, 'refs/tags/v')")
+            && !attach_cond.contains("||"),
+        "the attach job runs on release-tag pushes only: {attach_cond}"
+    );
+    let needs: BTreeSet<String> =
+        attach["needs"].as_sequence().unwrap().iter().map(str_of).collect();
+    assert_eq!(
+        needs,
+        BTreeSet::from(["artifacts".to_string(), "oss-hub-images".to_string()])
+    );
+    let attach_runs_on: Vec<String> =
+        attach["runs-on"].as_sequence().unwrap().iter().map(str_of).collect();
+    assert_eq!(attach_runs_on, ["self-hosted", "linux", "x64"]);
+    assert!(attach["timeout-minutes"].as_u64().unwrap() <= 30);
+    // The image job stays on the read-only allow-list (checked below), and no
+    // other job may carry a write permission.
+    for (name, job) in jobs {
+        if str_of(name) != "attach-release-checksums" {
+            assert!(
+                !serde_yaml::to_string(job).unwrap().contains("write"),
+                "{} names a write permission",
+                str_of(name)
+            );
         }
     }
     // THE IMAGE JOB (spec: Release Pipeline & Documentation, amended
@@ -4193,6 +4359,53 @@ fn check_release_workflow() {
     assert!(
         !cond.contains("workflow_dispatch") && !cond.contains("||"),
         "{cond}"
+    );
+    // RELEASE-REF ANCESTRY (same guard as release.yml's `release-ref-check`,
+    // pinned for both by tests/release_channel_ancestry_contract.py): the image
+    // job builds with AH_BUILD_CHANNEL=release, so it may only run once a
+    // secret-free job has proven, with full history, that the tagged commit is
+    // an ancestor of a release ref and that the checkout is clean.
+    assert_eq!(
+        job_needs(img),
+        ["release-ref-check"],
+        "the image job waits for the ancestry check, and only for it"
+    );
+    let guard = &jobs["release-ref-check"];
+    assert!(
+        job_needs(guard).is_empty(),
+        "the ancestry check waits for no other job"
+    );
+    assert_eq!(
+        str_of(&guard["if"]),
+        cond,
+        "the ancestry check runs under the image job's own condition"
+    );
+    let guard_steps = guard["steps"].as_sequence().unwrap();
+    let guard_checkout = guard_steps
+        .iter()
+        .find(|s| s.get("uses").map(str_of).is_some_and(|u| u.starts_with("actions/checkout@")))
+        .expect("the ancestry check has a checkout");
+    assert_eq!(
+        str_of(&guard_checkout["with"]["fetch-depth"]),
+        "0",
+        "ancestry needs full history"
+    );
+    assert_eq!(
+        str_of(&guard_checkout["with"]["persist-credentials"]),
+        "false"
+    );
+    assert!(
+        guard_checkout["with"].get("submodules").is_none()
+            && guard_checkout["with"].get("token").is_none(),
+        "the ancestry check needs neither submodules nor a token"
+    );
+    assert!(
+        guard_steps
+            .iter()
+            .any(|s| s.get("run").map(str_of).is_some_and(
+                |r| r.contains("scripts/check-release-ref-ancestry.sh --require-clean")
+            )),
+        "the ancestry check runs the ancestry script with --require-clean"
     );
     let timeout = img["timeout-minutes"].as_u64().unwrap();
     assert!((30..=360).contains(&timeout), "timeout {timeout}");
@@ -5169,4 +5382,56 @@ fn test_cloud_launcher_image_ids_fill_manifest_and_template_defaults() {
 #[test]
 fn test_cloud_launcher_image_ids_round_trip_to_committed_files() {
     check_image_ids_round_trip();
+}
+
+/// One-Click-Cloud-Launchers § Runtime Selection, section 7 (decision A,
+/// stage 7): one image per architecture serves every launch, so the separate
+/// PostgreSQL image variant must not exist anywhere a launcher, the release
+/// job or the flake could reach it. The test reads the real committed files
+/// (no mock): the launcher templates and scripts, the release workflow and
+/// the flake module that defines the images.
+#[test]
+fn test_no_postgresql_image_variant_exists() {
+    fn files_under(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files_under(&path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut files = Vec::new();
+    files_under(&repo.join("packaging/cloud-launchers"), &mut files);
+    files.push(repo.join(".github/workflows/cloud-launcher-release.yml"));
+    files.push(repo.join("nix/ah-oss-hub-images.nix"));
+    let mut offenders = Vec::new();
+    for path in files {
+        // Generated or binary files cannot name the variant in a way that
+        // matters; skip what is not UTF-8 text.
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for (n, line) in text.lines().enumerate() {
+            if line.contains("ah-oss-hub-postgresql")
+                || line.contains("ah-oss-hub-image-postgresql")
+            {
+                offenders.push(format!("{}:{}: {line}", path.display(), n + 1));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "the PostgreSQL image variant is retired (one image selects the database at boot):\n{}",
+        offenders.join("\n")
+    );
+    // The release manifest has one row per provider and architecture.
+    let manifest = json("image-manifest.json");
+    let text = manifest.to_string();
+    assert!(
+        !text.contains("postgres"),
+        "image-manifest.json names a PostgreSQL image"
+    );
 }

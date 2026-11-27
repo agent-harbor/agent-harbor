@@ -49,11 +49,13 @@ pub(crate) mod postgres_inbox;
 pub mod postgres_routes;
 pub mod publish_await;
 pub mod queue_forward;
+pub mod queue_signal;
 pub mod reaper;
 pub mod request_attention;
 pub mod resolver;
 pub mod router;
 pub mod session_handoff;
+pub mod session_reader;
 pub mod sink;
 pub mod sinks;
 pub mod state_machine;
@@ -73,7 +75,7 @@ pub use agent_event_queue::{
 };
 pub use agent_injection::{
     InjectionClaim, InjectionClaimer, InjectionReader, InjectionRoute, PeekFailure, PeekedBatch,
-    SessionQueueError, SessionQueueLookup, open_session_queue,
+    SessionQueueError, SessionQueueLookup, open_session_queue, resolve_session_queue_in,
 };
 pub use agent_session_anti_halting::{
     AntiHaltingChannel, BehaviourOutcome, EVIDENCE_SHOW_COMMAND, InvestigationVerdict,
@@ -97,7 +99,7 @@ pub use agent_session_inbound::{
 };
 pub use agent_session_presence::{
     MONITOR_DELIVERED_READER, MONITOR_PRESENCE_HEARTBEAT, MONITOR_PRESENCE_TTL, MONITOR_READER,
-    MonitorPresence,
+    MonitorPresence, open_read_only_pool,
 };
 pub use agent_session_producers::{
     AgentSessionProgress, ArtifactName, ArtifactNameError, ConfirmationClaim, ConfirmationRefusal,

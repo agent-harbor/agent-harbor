@@ -25,6 +25,7 @@ default = [
   "amp",
   "muse",
   "zcode",
+  "minimax-code",
 ]
 # Feature gates for each agent backend
 claude = []
@@ -42,6 +43,7 @@ amp = []
 grok-build = []
 muse = []
 zcode = []
+minimax-code = []
 windsurf = []
 # Feature for Rust proxy tests
 rust-proxy-tests = []
@@ -225,13 +227,10 @@ path = "../ah-static-inject"
 [dependencies.exec-image-compat]
 workspace = true
 
-# Native-session discovery elsewhere (`session_watchers::discovery_wake`):
-# FSEvents on macOS (named explicitly, since another crate enables
-# `macos_kqueue`), ReadDirectoryChangesW on Windows. https://docs.rs/notify/8
-[target.'cfg(not(target_os = "linux"))'.dependencies]
-notify = { version = "8", default-features = false, features = [
-  "macos_fsevent",
-] }
+# Native-session discovery on Windows (`session_watchers::discovery_wake`):
+# ReadDirectoryChangesW. https://docs.rs/notify/8
+[target.'cfg(not(any(target_os = "linux", target_os = "macos")))'.dependencies]
+notify = { version = "8", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Native-session discovery waits for file-system changes under the agent's
@@ -249,11 +248,19 @@ sandbox-devices = { workspace = true }
 
 # Platform-specific credential management
 [target.'cfg(target_os = "macos")'.dependencies]
+# Native-session discovery's own FSEvents stream (`session_watchers::
+# discovery_wake`): the `notify` crate's has no latency and always sets
+# `NoDefer`. https://developer.apple.com/documentation/coreservices/file_system_events
+fsevent-sys = "4.1"
 security-framework = "2.9"
 
 [target.'cfg(unix)'.dependencies]
 # The `auto_background` takeover transport (`command_trace_bridge::relay_takeover`).
 ah-command-relay = { workspace = true }
+# One process's liveness and environment, without a process-table walk
+# (`agy_session::source`, RA-M6).
+ah-proc-contain = { workspace = true }
+ah-proc-inspect = { workspace = true }
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]

@@ -73,6 +73,9 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::PtyExitSignal(_) => "PtyExitSignal",
         TaskManagerMessage::SessionControlAckRequest(_) => "SessionControlAckRequest",
         TaskManagerMessage::SessionControlAck(_) => "SessionControlAck",
+        TaskManagerMessage::RegisterNativeWatchSubscriber(_) => "RegisterNativeWatchSubscriber",
+        TaskManagerMessage::NativeWatchVerdict(_) => "NativeWatchVerdict",
+        TaskManagerMessage::NativeFilesChanged(_) => "NativeFilesChanged",
     }
 }
 
@@ -1479,6 +1482,44 @@ fn zfs_owned_agent_argv(
     Ok(owned_argv)
 }
 
+/// The multiplexer's `ah branch create` (WA3b G1-3,
+/// [`crate::branch_ops::BranchCreate`]): its real choices are the working
+/// copy, the source, the provider (`disable` and an empty value mean
+/// `auto`), the task and base branches, and a filesystem-snapshot starting
+/// point, which it forwards as `--from-snapshot`. The branch is the
+/// launched session's, so cleanup goes with its obligation.
+pub(crate) fn multiplexer_branch_create(
+    params: &TaskLaunchParams,
+    starting_dir: &std::path::Path,
+) -> crate::branch_ops::BranchCreate {
+    let working_copy = match params.working_copy_mode() {
+        crate::WorkingCopyMode::Isolated => "isolated",
+        crate::WorkingCopyMode::CowOverlay => "cow-overlay",
+        crate::WorkingCopyMode::Worktree => "worktree",
+        crate::WorkingCopyMode::InPlace => "in-place",
+    };
+    let non_empty = |value: &str| (!value.is_empty()).then(|| value.to_string());
+    crate::branch_ops::BranchCreate {
+        branch_id: None,
+        working_copy: Some(working_copy.to_string()),
+        fs_snapshots: params
+            .fs_snapshots()
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && *value != "disable")
+            .map(str::to_string),
+        cwd: Some(starting_dir.to_path_buf()),
+        from_snapshot: match params.starting_point() {
+            crate::task_manager::StartingPoint::FilesystemSnapshot { snapshot_id } => {
+                Some(snapshot_id.clone())
+            }
+            _ => None,
+        },
+        task_id: non_empty(params.task_id()),
+        base_branch: non_empty(params.branch()),
+        ephemeral_owner: true,
+    }
+}
+
 impl GenericLocalTaskManager {
     /// Whether an interactive launcher has registered a structured consumer for
     /// `session_id`. Recorder and PTY connections never satisfy this check.
@@ -1812,66 +1853,15 @@ impl GenericLocalTaskManager {
         let ah_path = crate::agent_executor::ah_full_path()
             .map_err(|e| format!("Failed to get ah path: {}", e))?;
 
-        let working_copy_arg = match params.working_copy_mode() {
-            crate::WorkingCopyMode::Isolated => "isolated",
-            crate::WorkingCopyMode::CowOverlay => "cow-overlay",
-            crate::WorkingCopyMode::Worktree => "worktree",
-            crate::WorkingCopyMode::InPlace => "in-place",
-        };
+        let create = multiplexer_branch_create(params, starting_dir);
+        tracing::debug!(?create, "Executing `ah branch create`");
 
-        let mut cmd_args = vec![
-            ah_path.clone(),
-            "branch".to_string(),
-            "create".to_string(),
-            "--json".to_string(),
-            "--working-copy".to_string(),
-            working_copy_arg.to_string(),
-            "--cwd".to_string(),
-            starting_dir.to_string_lossy().to_string(),
-        ];
-
-        if let Some(fs_snapshots) = params.fs_snapshots() {
-            let trimmed = fs_snapshots.trim();
-            if !trimmed.is_empty() && trimmed != "disable" {
-                tracing::debug!("Adding --fs-snapshots flag with value: {}", trimmed);
-                cmd_args.push("--fs-snapshots".to_string());
-                cmd_args.push(trimmed.to_string());
-            } else {
-                tracing::debug!(
-                    "Skipping --fs-snapshots flag (value is '{}', which means auto-detect)",
-                    fs_snapshots
-                );
-            }
-        }
-
-        let task_id = params.task_id();
-        if !task_id.is_empty() {
-            cmd_args.push("--task-id".to_string());
-            cmd_args.push(task_id.to_string());
-            tracing::debug!(
-                task_id = %task_id,
-                "Passing task ID for branch creation in prepared workspace"
-            );
-        }
-
-        let branch = params.branch();
-        if !branch.is_empty() {
-            cmd_args.push("--base-branch".to_string());
-            cmd_args.push(branch.to_string());
-            tracing::debug!(
-                base_branch = %branch,
-                "Passing base branch for task branch creation"
-            );
-        }
-
-        tracing::debug!("Executing `ah branch create` command: {:?}", cmd_args);
-
-        let output = std::process::Command::new(&cmd_args[0])
-            .args(&cmd_args[1..])
+        let output = std::process::Command::new(&ah_path)
+            .args(create.args())
+            .envs(create.env())
             // The branch-create parent is this long-lived daemon, not the
             // eventual agent. Registration starts an exact PID-bound worker.
             .env("AH_BRANCH_DISABLE_AUTO_HEARTBEAT", "1")
-            .env("AH_BRANCH_EPHEMERAL_OWNER", "1")
             .reliable_output()
             .map_err(|e| format!("Failed to execute `ah branch create` command: {}", e))?;
 
@@ -1880,15 +1870,11 @@ impl GenericLocalTaskManager {
             return Err(format!("Workspace preparation failed: {}", stderr));
         }
 
-        let stdout = String::from_utf8(output.stdout.clone())
-            .map_err(|e| format!("Failed to parse workspace prepare output as UTF-8: {}", e))?;
-
         let workspace_output: WorkspacePrepareOutput =
-            serde_json::from_str(&stdout).map_err(|e| {
+            create.parse_output(&output.stdout).map_err(|e| {
                 format!(
-                    "Failed to parse workspace prepare JSON output: {}. Output was: {}",
-                    e,
-                    stdout.trim()
+                    "{e}. Output was: {}",
+                    String::from_utf8_lossy(&output.stdout).trim()
                 )
             })?;
 
@@ -1911,7 +1897,7 @@ impl GenericLocalTaskManager {
     /// Build the curated environment vector to pass to a multiplexer pane
     /// (or to a `PreparedSession`). Mirrors the env-collection code that
     /// used to live inline in `launch_task` so both code paths share it.
-    fn build_pane_env_vars() -> Vec<(String, String)> {
+    fn build_pane_env_vars() -> Result<Vec<(String, String)>, String> {
         let mut env_vars: Vec<(String, String)> = Vec::new();
         let mut env_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut push_env = |key: &str, value: String| {
@@ -1974,10 +1960,11 @@ impl GenericLocalTaskManager {
             push_env("COLORTERM", colorterm);
         }
 
-        if let Some(real_home) = crate::user_home::resolve_real_user_home() {
-            push_env("HOME", real_home.to_string_lossy().to_string());
-        } else if let Ok(env_home) = std::env::var("HOME") {
-            push_env("HOME", env_home);
+        if let Some(home) = pane_home_with(
+            |name| std::env::var_os(name),
+            crate::user_home::resolve_real_user_home,
+        )? {
+            push_env("HOME", home);
         }
 
         for key in [
@@ -2035,7 +2022,7 @@ impl GenericLocalTaskManager {
             push_env("AH_DAEMON_DB_PATH", path.to_string_lossy().into_owned());
         }
 
-        env_vars
+        Ok(env_vars)
     }
 
     /// Allocate broadcast + watch channels for a session id and ensure the
@@ -2733,6 +2720,9 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::LlmUsageTiming(_) => {
                             "LlmUsageTiming".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::PreventedHalts(_) => {
+                            "PreventedHalts".to_string()
+                        }
                     };
                     tracing::trace!(
                         "Received session event from recorder for session {}: {}",
@@ -3061,7 +3051,10 @@ impl GenericLocalTaskManager {
                 }
                 Ok(
                     TaskManagerMessage::SessionControlAckRequest(_)
-                    | TaskManagerMessage::SessionControlAck(_),
+                    | TaskManagerMessage::SessionControlAck(_)
+                    | TaskManagerMessage::RegisterNativeWatchSubscriber(_)
+                    | TaskManagerMessage::NativeWatchVerdict(_)
+                    | TaskManagerMessage::NativeFilesChanged(_),
                 ) => {
                     // Acknowledgements of session-socket commands travel
                     // between a recorder and its followers only.
@@ -3424,6 +3417,12 @@ impl TaskManager for GenericLocalTaskManager {
             ));
         }
 
+        // The window's environment is fixed before anything is set up, so a
+        // refusal (see `pane_home_with`) leaves no channels or workspace to
+        // roll back, and it is read while this process is still in its own
+        // cwd (see `build_pane_env_vars` on `AH_DAEMON_DB_PATH`).
+        let env = Self::build_pane_env_vars()?;
+
         let model = params
             .models()
             .first()
@@ -3529,8 +3528,6 @@ impl TaskManager for GenericLocalTaskManager {
                 }
             };
         }
-
-        let env = Self::build_pane_env_vars();
 
         let workspace_path = workspace_prepare_output.as_ref().map(|w| w.exec_path.clone());
 
@@ -4374,6 +4371,14 @@ fn convert_api_session_event(
         | ApiSessionEvent::SessionPullRequestBaseBranch(_)
         | ApiSessionEvent::SessionDeepResearchCompleted(_)
         | ApiSessionEvent::AgentCacheReport(_) => None,
+        // The published prevented-halts count (PHM-AREQ1) is bridged 1:1, as
+        // `rest_task_manager::session_event_from_contract` does: the views
+        // hold the number the session's host computed. Not a timeline item,
+        // and never recomputed here.
+        ApiSessionEvent::PreventedHalts(event) => Some(SessionEvent::PreventedHalts {
+            count: event.count,
+            ts: datetime_ts,
+        }),
         // A usage record (LRC-AREQ1) is bridged 1:1, as
         // `rest_task_manager::session_event_from_contract` does: the views
         // feed their usage ledger from it; it is not a timeline item.
@@ -4422,6 +4427,45 @@ impl Drop for GenericLocalTaskManager {
         let socket_path = self.task_manager_socket_path.clone();
         let _ = std::fs::remove_file(&socket_path);
     }
+}
+
+/// The `HOME` a task window is given, from an injected environment lookup
+/// and real-home resolver (`Ok(None)` leaves `HOME` out of the window's
+/// environment).
+///
+/// Outside the test harness it is the real user's home (`real_home`: the
+/// passwd entry, or `_AH_TEST_HOME`), so an agent CLI launched from a
+/// sandboxed dashboard still finds the user's credentials, with `$HOME` as
+/// the fallback.
+///
+/// Under the test harness
+/// ([`ah_domain_types::test_harness::under_test_run_with`], the predicate a
+/// daemon's primary-state guard asks) it is this process's own `HOME`. The
+/// window runs `ah agent start`, which drops `AH_HOME` and `AH_DAEMON_*`, so a
+/// daemon started from it resolves its state from the window's `HOME`; with
+/// the real one it ran in the developer's state root with the developer's
+/// configuration (`specs/Auto-Daemonization.md` § "Test-run binding"). With no
+/// `HOME` the window is refused rather than opened without one: it would
+/// inherit the multiplexer server's `HOME`, which may be the real user's.
+fn pane_home_with(
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    real_home: impl FnOnce() -> Option<PathBuf>,
+) -> Result<Option<String>, String> {
+    if ah_domain_types::test_harness::under_test_run_with(&env) {
+        return env("HOME")
+            .filter(|home| !home.to_string_lossy().trim().is_empty())
+            .map(|home| Some(home.to_string_lossy().into_owned()))
+            .ok_or_else(|| {
+                "refusing to open a task window under the test harness: HOME is unset or \
+                 empty, and the window must not fall back to the real user's home \
+                 (specs/Auto-Daemonization.md § Test-run binding)"
+                    .to_string()
+            });
+    }
+    if let Some(real_home) = real_home() {
+        return Ok(Some(real_home.to_string_lossy().into_owned()));
+    }
+    Ok(env("HOME").map(|home| home.to_string_lossy().into_owned()))
 }
 
 /// Type alias retained for callers that imported `LocalTaskManager` before
@@ -4507,6 +4551,7 @@ mod tests {
             cleanup_token: Some("zfs:cow-v2:4:snapclone".to_string()),
             task_branch: None,
             branch_id: Some("branch-owner".to_string()),
+            interpose: None,
         };
         let original = vec!["agent-bin".into(), "--model".into(), "test-model".into()];
         let wrapped =
@@ -4547,7 +4592,8 @@ mod tests {
             .expect("resolve daemon ledger from server cwd")
             .to_string_lossy()
             .into_owned();
-        let env = super::GenericLocalTaskManager::build_pane_env_vars();
+        let env = super::GenericLocalTaskManager::build_pane_env_vars()
+            .expect("build the prepared child environment");
         let actual = env
             .iter()
             .find_map(|(key, value)| (key == "AH_DAEMON_DB_PATH").then_some(value))
@@ -4558,6 +4604,91 @@ mod tests {
             actual,
             &expected,
             "child must not rediscover the ledger after entering a clone; log={}",
+            log.path.display()
+        );
+    }
+
+    /// A task window opened under the test harness gets the task manager's
+    /// own `HOME`, never the real user's: the window runs `ah agent start`,
+    /// which drops `AH_HOME`, so with the real `HOME` the daemon it starts
+    /// lands in the developer's state root and reads their configuration
+    /// (issue of 2026-11-20, resolved). Outside the harness the real home
+    /// still comes first, so agents launched from a sandboxed dashboard find
+    /// the user's credentials.
+    ///
+    /// The environment and the real-home resolver are injected closures, not
+    /// mocks: they are the inputs `pane_home_with` reads, and injecting them
+    /// avoids mutating this process's environment (shared by every test the
+    /// binary runs in parallel) and the passwd lookup, whose answer is the
+    /// developer's real home.
+    #[test]
+    fn task_window_home_is_the_harness_home_under_test_and_the_real_home_otherwise() {
+        use std::collections::HashMap;
+        use std::ffi::OsString;
+        let mut log = TestLog::new(
+            "task_window_home_is_the_harness_home_under_test_and_the_real_home_otherwise",
+        );
+        let env = |pairs: &[(&str, &str)]| {
+            let map: HashMap<String, OsString> =
+                pairs.iter().map(|(k, v)| (k.to_string(), OsString::from(v))).collect();
+            move |name: &str| map.get(name).cloned()
+        };
+        let real_home = || Some(PathBuf::from("/real/home"));
+
+        for marker in [
+            ("NEXTEST", "1"),
+            ("AH_TEST_HARNESS", "1"),
+            ("AH_TEST_SUITE_RUN_ID", "run-1"),
+        ] {
+            let home = super::pane_home_with(env(&[marker, ("HOME", "/scratch/home")]), real_home);
+            writeln!(log.file, "marker={marker:?} home={home:?}").expect("write log");
+            assert_eq!(
+                home,
+                Ok(Some("/scratch/home".to_string())),
+                "under {marker:?} the window must get the harness HOME; log={}",
+                log.path.display()
+            );
+        }
+
+        // Under the harness with no usable HOME the window is refused rather
+        // than handed the real home.
+        for home_value in [None, Some("")] {
+            let mut pairs = vec![("NEXTEST", "1")];
+            if let Some(value) = home_value {
+                pairs.push(("HOME", value));
+            }
+            let home = super::pane_home_with(env(&pairs), real_home);
+            writeln!(log.file, "harness HOME={home_value:?} result={home:?}").expect("write log");
+            let error = home.expect_err("no harness HOME must refuse the window");
+            assert!(
+                error.contains("HOME") && !error.contains("/real/home"),
+                "{error}; log={}",
+                log.path.display()
+            );
+        }
+
+        // Outside the harness: the real home first, `$HOME` as the fallback.
+        // An empty run id or a `0` marker is not the harness.
+        for pairs in [
+            vec![("HOME", "/scratch/home")],
+            vec![("HOME", "/scratch/home"), ("AH_TEST_SUITE_RUN_ID", "")],
+            vec![("HOME", "/scratch/home"), ("AH_TEST_HARNESS", "0")],
+        ] {
+            let home = super::pane_home_with(env(&pairs), real_home);
+            writeln!(log.file, "env={pairs:?} home={home:?}").expect("write log");
+            assert_eq!(
+                home,
+                Ok(Some("/real/home".to_string())),
+                "log={}",
+                log.path.display()
+            );
+        }
+        let home = super::pane_home_with(env(&[("HOME", "/scratch/home")]), || None);
+        writeln!(log.file, "no real home: home={home:?}").expect("write log");
+        assert_eq!(
+            home,
+            Ok(Some("/scratch/home".to_string())),
+            "log={}",
             log.path.display()
         );
     }
@@ -4780,6 +4911,7 @@ mod tests {
             cleanup_token: Some("zfs:cow-v2:4:snapclone".to_string()),
             task_branch: None,
             branch_id: Some("branch-rollback".to_string()),
+            interpose: None,
         };
 
         cleanup_workspace_with_ah(&fake_ah, &workspace)
@@ -8975,5 +9107,60 @@ esac
         };
         assert_eq!(ts_of(warning(1_800_000_000_999)), 1_800_000_000_999);
         assert_eq!(ts_of(warning(1_800_000_000)), 1_800_000_000_000);
+    }
+}
+
+#[cfg(test)]
+mod wa3b_branch_create_tests {
+    use super::*;
+    use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+
+    /// WA3b G1-3: the multiplexer's `ah branch create` is the shared
+    /// builder's, with its real choices as parameters, and it forwards a
+    /// filesystem-snapshot starting point as `--from-snapshot` (it did not
+    /// before). `disable` and an empty provider mean `auto` (no flag).
+    #[test]
+    fn the_multiplexer_composes_branch_create_through_the_builder() {
+        let params = TaskLaunchParams::builder()
+            .starting_point(crate::task_manager::StartingPoint::FilesystemSnapshot {
+                snapshot_id: "snap-7".into(),
+            })
+            .working_copy_mode(crate::WorkingCopyMode::CowOverlay)
+            .description("multiplexer branch create".to_string())
+            .agents(vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                model: "gpt-test".to_string(),
+                count: 1,
+                settings: std::collections::HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+                tier: None,
+            }])
+            .agent_type(AgentSoftware::Codex)
+            .split_mode(ah_domain_types::SplitMode::None)
+            .focus(false)
+            .record(false)
+            .task_id("task-1".to_string())
+            .fs_snapshots("disable".to_string())
+            .build()
+            .expect("build params");
+        let create = multiplexer_branch_create(&params, std::path::Path::new("/src"));
+        assert_eq!(
+            create,
+            crate::branch_ops::BranchCreate {
+                branch_id: None,
+                working_copy: Some("cow-overlay".into()),
+                fs_snapshots: None,
+                cwd: Some("/src".into()),
+                from_snapshot: Some("snap-7".into()),
+                task_id: Some("task-1".into()),
+                // A snapshot starting point names no base branch.
+                base_branch: None,
+                ephemeral_owner: true,
+            }
+        );
     }
 }

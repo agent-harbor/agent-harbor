@@ -1158,6 +1158,17 @@ test-rust-package pkg *args: clean-ci-skipped-tests build-rust-test-binaries bui
 test-packer-session-image:
     ./tests/packer-session-image/run.sh
 
+# AWP4: the reference AWS account module's local checks
+# (contrib/terraform/aws-session-provisioning/tests/run.sh): the reaper's
+# decisions and its code against Moto's EC2, the rendered IAM policies through
+# a local policy evaluator, validate and plans with a secret scan, and the
+# credential minting script. Runs in a network namespace with only loopback,
+# so nothing reaches AWS. Pass check names (unit reaper policies plans mint)
+# to run a subset. Builds Terraform and its providers through Nix on first use.
+[positional-arguments]
+test-aws-session-provisioning-module *checks:
+    ./contrib/terraform/aws-session-provisioning/tests/run.sh "$@"
+
 # The AWS session image's agent CLI step (infra/packer/scripts/install-agents.sh)
 # run for real against local release archives: the pinned agent installs only
 # after its SHA-256 and version match (specs/Cloud-VM-Base-Images.md §3.0,
@@ -1287,10 +1298,19 @@ test-incremental-migration-embedding *args:
 # (`.config/nextest.toml`, e.g. `scripts/build-workspace-binaries-for-tests.sh`)
 # gets them built fresh here too: nextest runs the setup for the selected
 # tests, whichever recipe started it.
+#
+# A `-E` filter alone does not narrow the BUILD: nextest builds every test
+# target of the package first (for ah-cli about 470 binaries, 54 GiB) and
+# filters only when it runs them. When the filter names its binaries exactly
+# (`binary_id(=<pkg>::<test>)`, `binary(=<test>)`, ...), the recipe adds the
+# matching `--test`/`--lib`/`--bin` options, so only those are built
+# (scripts/focused_test_targets.py says which filters it can bound, and
+# prints what it did). They precede the caller's arguments, inside the
+# `bash -c` string, so run-test-suite.sh's `--no-run` pre-build is bounded too.
 [doc("Run one package's tests, building only that package (the fastest single-test loop)")]
 [positional-arguments]
 test-rust-package-focused pkg *args: clean-ci-skipped-tests
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single'"$(shift; {{quote-args}})"
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single'"$(python3 "{{root-dir}}/scripts/focused_test_targets.py" "$@")$(shift; {{quote-args}})"
 
 [doc("Run the LU-M3 and LU-M6 attached-viewer tests (they need the attach-tui-seam feature)")]
 [positional-arguments]
@@ -1422,6 +1442,18 @@ test-ah-cli-integration-linux *args: clean-ci-skipped-tests
 test-sandboxed-session-suites-linux *args:
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/in-delegated-cgroup.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --no-tests=fail --test sub_session_reporting --test connector_broker_launch --test connector_approved_call --test sandbox_repository_boundary -E "(binary(sub_session_reporting) & test(/sandbox/)) | binary(connector_broker_launch) | binary(connector_approved_call) | (binary(sandbox_repository_boundary) & not test(/^({{SANDBOX_REPOSITORY_BOUNDARY_ZFS_TESTS}})$/))"'"$({{quote-args}})"
 
+# The `branch_tree` cells that need a host filesystem (a ZFS pool and this
+# checkout's ah-fs-snapshots daemon, the Btrfs loop device, FUSE): the WA3b
+# branch-tree shape on each provider. They fail, never skip, without their
+# prerequisites (`just create-test-filesystems`,
+# `just start-ah-fs-snapshots-daemon`), so only this recipe runs them, on a
+# host that has them; the Git cells of the same file run anywhere.
+BRANCH_TREE_HOST_FS_TESTS := "tree_deleting_a_parent_keeps_its_children_zfs|tree_deleting_a_parent_keeps_its_children_btrfs|tree_deleting_a_parent_keeps_its_children_agentharborfs_fuse|tree_deleting_a_parent_charges_its_moved_retained_snapshots_zfs|wa3b_snapshot_create_without_rest_target_captures_locally_zfs|wa3b_snapshot_create_without_rest_target_captures_locally_btrfs|wa3b_snapshot_create_without_rest_target_captures_locally_agentharborfs_fuse"
+
+[positional-arguments]
+test-branch-tree-host-fs *args: clean-ci-skipped-tests
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --no-tests=fail --test branch_tree -E "test(/^({{BRANCH_TREE_HOST_FS_TESTS}})$/)"'"$({{quote-args}})"
+
 # The ZFS-only `sandbox_repository_boundary` tests, for a host with a ZFS pool
 # and the ah-fs-snapshots daemon (`just create-test-filesystems`,
 # `just start-ah-fs-snapshots-daemon`). CI lists these instead of running them.
@@ -1510,9 +1542,14 @@ active-proxy-m0-baseline output:
 #
 # The walk needs `unshare`, the setuid `newuidmap`/`newgidmap` helpers, and an
 # `/etc/subuid` range for the invoking user. It does NOT need root.
+#
+# Its filter selects `test(/credential_storage::/)`-style unit tests across
+# four packages, which no `--test` list bounds, so it builds every test target
+# of ah-cli on purpose (`AH_ALLOW_FULL_PACKAGE_BUILD=1`, see dev-bin/cargo's
+# nextest guard); `build-rust-test-binaries` builds them anyway.
 [positional-arguments]
 test-tpwi-m18-credential-isolation *args: clean-ci-skipped-tests build-rust-test-binaries
-    AH_REQUIRE_UID_ISOLATION_FIXTURE=1 "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-credential-broker -p ah-cli -p ah-config-types -p config-core --profile single -E "package(ah-credential-broker) | binary(tpwi_m18_credential_isolation) | test(/credential_storage::/) | test(/paths::tests::/) | test(/policy_floor::tests::/)"'"$({{quote-args}})"
+    AH_ALLOW_FULL_PACKAGE_BUILD=1 AH_REQUIRE_UID_ISOLATION_FIXTURE=1 "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-credential-broker -p ah-cli -p ah-config-types -p config-core --profile single -E "package(ah-credential-broker) | binary(tpwi_m18_credential_isolation) | test(/credential_storage::/) | test(/paths::tests::/) | test(/policy_floor::tests::/)"'"$({{quote-args}})"
 
 # M68 live dependency-first OCI cache regression. This is deliberately an
 # explicit daemon-backed suite: it never skips or degrades when Docker,
@@ -1559,6 +1596,8 @@ test-just-variadic-args:
     #!/usr/bin/env bash
     set -euo pipefail
     AH_TEST_JUST="{{just_executable()}}" python3 -m unittest "{{root-dir}}/scripts/test_just_variadic_args.py"
+    # The filter reasoning the focused recipe's build bound rests on.
+    python3 -m unittest "{{root-dir}}/scripts/test_focused_test_targets.py"
 
 # Shared implementation. `profile` picks the nextest profile from
 # .config/nextest-platform.toml; remaining args go to nextest.
@@ -2724,6 +2763,18 @@ test-webui-term-e2e *args: webui-build-libs webui-build-csr
         AH_WEBUI_DIR="{{root-dir}}/webui/app/dist/client" \
         "{{root-dir}}/scripts/xvfb-run-test.sh" \
         node ../../node_modules/playwright/cli.js test --config=webui-term/playwright.config.ts "$@"
+
+# M12c (WPAR-AREQ3, WPAR-AREQ4) against a real hub: the WebUI's account switch
+# in a real browser, with the in-process hub, the real remote LLM proxy with two
+# enrolled accounts, the replay provider and the WebUI sidecar that the Rust
+# launcher starts (crates/ah-cli/tests/remote_llm_proxy_e2e.rs,
+# webui_account_switch_real_hub). The launcher runs the browser child
+# (webui/e2e-tests/tests/status-row-parity-account-switch.real-hub.spec.ts) and
+# asserts on the credentials the replay provider saw; it stops every process it
+# started. Builds the proxy and its probe agent first.
+webui-account-switch-real-hub:
+    cargo build --locked -p llm-api-proxy --bins
+    "{{ root-dir }}/scripts/run-test-suite.sh" cargo nextest run --locked --profile single -p ah-cli --test remote_llm_proxy_e2e webui_account_switch_real_hub --run-ignored only
 
 # Run mock chat interface tests (M0.2 - standalone, no Electron required)
 # Uses headless Chromium via Playwright to test the /chat endpoint
@@ -4941,6 +4992,15 @@ test-install-script-windows-served *ARGS:
 test-windows-release-publishing:
     @"{{root-dir}}/tests/windows-release-publishing-test"
 
+# Windows binaries are signed inside electron-builder (MSI4 (a)): the hook and
+# its wiring in electron-builder.yml and release.yml, its argument handling,
+# and the check that the update metadata hashes the signed installers. No
+# Windows host: signing itself is proved by the release job's checks.
+test-windows-signing:
+    @python3 "{{root-dir}}/tests/windows_signing_contract_test.py"
+    @python3 "{{root-dir}}/tests/check_windows_update_metadata_test.py"
+    @node --test "{{root-dir}}/tests/custom_sign_hook_test.cjs"
+
 # Validate that the install script refuses an Intel Mac and requests the arm64 DMG on Apple Silicon.
 test-install-script-intel-macos:
     @"{{root-dir}}/tests/install-script-intel-macos-test"
@@ -4957,6 +5017,11 @@ test-install-script-one-dispatcher:
 # CI and the recipes run the served installer; scripts/install.sh is retired.
 test-install-script-ci-contract:
     @"{{root-dir}}/tests/install-script-ci-contract-test"
+
+# The distribution test runs nightly and on release dry runs, not on every PR
+# (operator decision H2 (a), 2026-11-25).
+test-install-script-distro-schedule-contract:
+    @python3 "{{root-dir}}/tests/install_script_distro_schedule_contract.py"
 
 # The native route: derivative distributions, prerequisites, repository lines,
 # refusals, --dry-run and per-variant verification, on faked hosts.
@@ -5091,6 +5156,18 @@ test-nfpm-package-relations:
 test-nfpm-desktop-integration:
     @python3 "{{root-dir}}/tests/nfpm_desktop_integration_test.py"
 
+# scripts/stage-nfpm-electron-tree.sh, which makes the app's copies of the CLI
+# links to the nFPM payload's bin/ (BPP-M2p size follow-up). No packaging tools.
+test-stage-nfpm-electron-tree:
+    @python3 "{{root-dir}}/tests/stage_nfpm_electron_tree_test.py"
+
+# The nFPM agent-harbor app starts under its AppArmor profile in an Ubuntu
+# 24.04 Incus VM with kernel.apparmor_restrict_unprivileged_userns=1, and does
+# not without it (BPP-M2p). Needs Incus with KVM and the three .deb files of a
+# build that carries the real Electron app in `dir`; creates and deletes its VM.
+test-nfpm-apparmor-userns-incus dir:
+    @AH_NFPM_APPARMOR_INCUS_TEST=1 AH_NFPM_APPARMOR_INCUS_PACKAGES="{{dir}}" python3 "{{root-dir}}/tests/nfpm_apparmor_userns_incus_test.py"
+
 # Install agent-harbor without recommended packages in debian:12 and
 # fedora:41 and check that ah works without the desktop stack and names what
 # browser automation is missing: sway, then a deleted Electron library
@@ -5127,6 +5204,19 @@ check-tarball-ah-channel channel +tarballs:
 # each defect it exists for put into the directory (IS-M9).
 test-check-nfpm-packages:
     @python3 "{{root-dir}}/tests/check_nfpm_packages_test.py"
+
+# The packages scripts/verify-electron-linux.sh mounts into its containers are
+# readable by a container user that is not the file owner, and the guests of
+# it and verify-{deb,rpm,arch,alpine}-install.sh refuse a package they cannot
+# read instead of passing an unexpanded glob on (dry runs 45320467851 and
+# 45414257822).
+test-verify-electron-linux-staging:
+    @python3 -I "{{root-dir}}/tests/verify_electron_linux_staging_test.py"
+
+# The Linux release CLI recipes build exactly the binaries the release ships
+# (release dry run 45768959783: an unshipped binary failed to link on arm64).
+test-release-cli-build-bins:
+    @python3 -I "{{root-dir}}/tests/release_cli_build_bins_test.py"
 
 # Validate that the Nix-bundler agent-harbor-fs .deb and .rpm link the same
 # executables beside the bundler's own link, and that the whole agent-harbor
@@ -5359,6 +5449,11 @@ test-private-submodule-checkout-contract:
 test-workflow-reprobuild-paths-contract:
     @bash "{{root-dir}}/tests/workflow-reprobuild-paths-contract-test"
 
+# Validate that every workflow runs metacraft-github-actions at a full commit
+# SHA, and that setup-dev-env's pin names the ref it was taken from.
+test-workflow-action-pins-contract:
+    @python3 "{{root-dir}}/tests/workflow_action_pins_contract.py"
+
 # Validate that the manual release publisher keeps least-privilege tokens,
 # env-only inputs and a fail-closed expected artifact set.
 test-publish-release-workflow-contract:
@@ -5477,6 +5572,13 @@ test-electron-linux-release-channels:
 [positional-arguments]
 test-electron-build-outputs *args:
     @python3 "{{root-dir}}/tests/electron_build_outputs_test.py" "$@"
+
+# The release jobs' read-back of the packaged app's version and revision stamp
+# (scripts/check-electron-app-stamp.py; specs/Packaging.md § "Version and
+# revision stamp"). The asar cases need the JS dependencies; AH_REQUIRE_ASAR=1
+# makes their absence a failure.
+test-electron-app-stamp-check:
+    @python3 "{{root-dir}}/tests/electron_app_stamp_check_test.py"
 
 # Release outputs stay GC-rooted until copied. Uses the real Nix store with a
 # handful of tiny fixture paths.
@@ -6168,8 +6270,8 @@ notarize-local *args:
     fi
     ./scripts/notarize-local.sh {{ args }}
 
-# Run the local Windows signing pipeline: build → sign → verify
-# Requires WIN_CSC_LINK (local dev) or AZURE_KEY_VAULT_URI (production).
+# Run the local Windows signing pipeline: build (signing inside electron-builder) → verify
+# Requires WIN_CSC_LINK (local dev) or AZURE_CODE_SIGNING_ENDPOINT (production).
 # Run `just user-setup` first to generate a self-signed certificate.
 sign-windows-local *args:
     #!/usr/bin/env bash
@@ -6657,6 +6759,10 @@ test-mitm-grok mode="ah":
 # Manual AntiGravity MITM smoke test.
 test-mitm-agy mode="ah":
     just test-mitm-agent agy "{{mode}}"
+
+# Manual MiniMax Code MITM smoke test (needs a MiniMax login or Token Plan key).
+test-mitm-minimax-code mode="ah":
+    just test-mitm-agent minimax-code "{{mode}}"
 
 
 
@@ -8790,7 +8896,7 @@ build-electron-linux-x64: electron-build-webui stage-ah-lib-runtime build-appima
     # build:dev is the complete build every release target runs: the shared
     # libraries first (the main process bundles @agent-harbor/webui-shared), then
     # the main process, both preloads and the onboarding and Health renderers.
-    cd electron-app && yarn generate-build-info && yarn build:dev
+    cd electron-app && yarn build:dev
     # Explicit formats keep CLI architecture selection authoritative; a bare
     # --linux lets the YAML target list re-add every configured architecture.
     cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux AppImage --x64
@@ -8808,7 +8914,7 @@ stage-electron-linux-portable-cli-x64 *args:
 #
 # Record the release CLI derivations the app will carry. Run on a clean tree,
 # before `build-electron-linux-x64`: the release outputs refuse a dirty tree at
-# evaluation, and the Electron build rewrites a tracked file.
+# evaluation, so they are recorded before the build writes anything.
 record-electron-linux-x64-derivations output:
     python3 "{{root-dir}}/scripts/electron-linux-app-artifact.py" derivations --output "{{output}}"
 
@@ -8843,7 +8949,7 @@ build-electron-linux-arm64: electron-build-webui stage-ah-lib-runtime build-cli-
     # build:dev is the complete build every release target runs: the shared
     # libraries first (the main process bundles @agent-harbor/webui-shared), then
     # the main process, both preloads and the onboarding and Health renderers.
-    cd electron-app && yarn generate-build-info && yarn build:dev
+    cd electron-app && yarn build:dev
     cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux AppImage --arm64
     just verify-electron-linux-appimage-runtime arm64
     @echo "Linux arm64 packages built in electron-app/release/"
@@ -9031,13 +9137,27 @@ build-cli-linux: build-cli-linux-x64 build-cli-linux-arm64
 
 # Build CLI binaries for Linux x64 only
 build-cli-linux-x64:
-    cargo build --release --target x86_64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy --package ah-mcp-connector
+    # Only the binaries stage-linux-cli-binaries.sh ships (oq is built by its own
+    # script below). `--package` alone also builds every other binary of those
+    # packages: ah-cli's probes, ah-fs-snapshots-daemonctl and llm-api-proxy's
+    # capture-agent-request-fixtures and probes. Nothing ships them, and linking
+    # them on a Linux arm64 guest failed with `Argument list too long` (release
+    # dry run 45768959783). tests/release_cli_build_bins_test.py keeps this list
+    # equal to the staged one.
+    cargo build --release --target x86_64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy --package ah-mcp-connector --bin ah --bin ah-fs-snapshots-daemon --bin llm-api-proxy --bin ah-mcp-connector
     python3 "{{root-dir}}/scripts/build-oq-from-cargo-lock.py" --target x86_64-unknown-linux-gnu
     bash "{{root-dir}}/scripts/stage-linux-cli-binaries.sh" x64
 
 # Build CLI binaries for Linux arm64 only
 build-cli-linux-arm64:
-    cargo build --release --target aarch64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy --package ah-mcp-connector
+    # Only the binaries stage-linux-cli-binaries.sh ships (oq is built by its own
+    # script below). `--package` alone also builds every other binary of those
+    # packages: ah-cli's probes, ah-fs-snapshots-daemonctl and llm-api-proxy's
+    # capture-agent-request-fixtures and probes. Nothing ships them, and linking
+    # them on a Linux arm64 guest failed with `Argument list too long` (release
+    # dry run 45768959783). tests/release_cli_build_bins_test.py keeps this list
+    # equal to the staged one.
+    cargo build --release --target aarch64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy --package ah-mcp-connector --bin ah --bin ah-fs-snapshots-daemon --bin llm-api-proxy --bin ah-mcp-connector
     python3 "{{root-dir}}/scripts/build-oq-from-cargo-lock.py" --target aarch64-unknown-linux-gnu
     bash "{{root-dir}}/scripts/stage-linux-cli-binaries.sh" arm64
 
@@ -9104,7 +9224,8 @@ build-cli-windows-arm64:
 # Electron Windows Desktop Application
 # ============================================================================
 # Build Electron-based desktop application for Windows.
-# Produces NSIS (.exe) and MSI installers.
+# Produces the MSI installer, the only Windows installer (MSI1 (b), Zahary
+# Karadjov, 2026-11-25; specs/Packaging.md § Windows Packaging).
 #
 # The Electron app bundles:
 #   - ah.exe (for spawning `ah webui` subprocess; voice features compiled in)
@@ -9124,37 +9245,23 @@ provision-voice-models-windows:
     @echo "Provisioning bundled voice models for the Windows package..."
     python3 "{{root-dir}}/scripts/provision-voice-local-models.py" --profile windows-package
 
-# electron-builder 26 takes the NSIS toolset and signtool from variables that
+# electron-builder 26 takes signtool from a variable that
 # scripts/electron-builder-windows-toolsets.sh sets from the realized
-# electron-builder-* packages of repro.nim (see the script for the mapping).
+# electron-builder-win-code-sign package of repro.nim (see the script).
 
-# Build Electron app for Windows x64 (NSIS + MSI)
+# Build Electron app for Windows x64 (the MSI)
 build-electron-windows-x64: electron-build-webui stage-ah-lib-runtime build-cli-windows-x64 provision-voice-models-windows
     @echo "Building Electron app for Windows x64..."
     cd electron-app && yarn build:dev
     cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win --x64
     @echo "Windows packages built in electron-app/release/"
 
-# Build Electron app for Windows arm64 (NSIS + MSI)
+# Build Electron app for Windows arm64 (the MSI)
 build-electron-windows-arm64: electron-build-webui stage-ah-lib-runtime build-cli-windows-arm64 provision-voice-models-windows
     @echo "Building Electron app for Windows arm64..."
     cd electron-app && yarn build:dev
     cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win --arm64
     @echo "Windows arm64 packages built in electron-app/release/"
-
-# Build Electron NSIS installer only for Windows x64
-build-electron-windows-nsis: electron-build-webui stage-ah-lib-runtime build-cli-windows-x64 provision-voice-models-windows
-    @echo "Building Electron NSIS installer for Windows x64..."
-    cd electron-app && yarn build:dev
-    cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win nsis --x64
-    @echo "NSIS installer built in electron-app/release/"
-
-# Build Electron NSIS installer only for Windows arm64
-build-electron-windows-nsis-arm64: electron-build-webui stage-ah-lib-runtime build-cli-windows-arm64 provision-voice-models-windows
-    @echo "Building Electron NSIS installer for Windows arm64..."
-    cd electron-app && yarn build:dev
-    cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win nsis --arm64
-    @echo "NSIS installer built in electron-app/release/"
 
 # Build Electron MSI installer only for Windows x64
 build-electron-windows-msi: electron-build-webui stage-ah-lib-runtime build-cli-windows-x64 provision-voice-models-windows
@@ -9713,6 +9820,19 @@ bench-ah-ci *args:
 ci-benchmark-build:
     cargo build --release -p ah-cli
     cargo build --release -p llm-api-proxy
+
+# The hub hot-path harness in CI (HHP-M1, HPA-AREQ3): release binaries, the
+# gate's tests, and the gated scaled-down run (bench/hub-hot-paths/ci.sh).
+hub-hot-paths-build:
+    # Two builds: `--bin ah` would filter ah-hub-loadgen's binary out too.
+    cargo build --release -p ah-cli --bin ah
+    cargo build --release -p ah-hub-loadgen
+
+test-hub-hot-paths-gate:
+    cd "{{root-dir}}" && python3 -I bench/hub-hot-paths/test_ci_gate.py
+
+hub-hot-paths-ci *args:
+    "{{root-dir}}/bench/hub-hot-paths/ci.sh" {{args}}
 
 # Preserve the release-mode throughput contract while entering through the shared
 # test resource guard used by every canonical test target.

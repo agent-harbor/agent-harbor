@@ -108,6 +108,14 @@ pub enum ManagerCommands {
         #[command(flatten)]
         rest: RestTargetArgs,
     },
+    /// Launch the Manager as an interactive TUI in the current directory,
+    /// seeded from its workspace (`specs/Manager-Agent.md` § "The seed
+    /// script"). The current directory supplies the tools and environment;
+    /// `--workspace` supplies the Manager's state.
+    Tui(ManagerTuiArgs),
+    /// Print the Manager Journal's current window, with its cut stated: the
+    /// seeded start's journal step, and a way to re-read it.
+    Journal(ManagerJournalArgs),
     /// Trigger an on-demand heartbeat check.
     ///
     /// When `--remote-server` is provided the heartbeat reviews the active
@@ -117,6 +125,115 @@ pub enum ManagerCommands {
     /// `ah feedback respond`. Without `--remote-server`, a basic system-health
     /// check is reported to the configured communication channels.
     Heartbeat(ManagerHeartbeatArgs),
+}
+
+/// `ah manager tui`.
+#[derive(Args, Debug)]
+pub struct ManagerTuiArgs {
+    /// The workspace root whose journal, Workspace Index and Behavior Files
+    /// the Manager is seeded from (configured in its `.agents/config.toml`).
+    #[arg(long)]
+    pub workspace: PathBuf,
+    /// Print the assembled seed (script, system prompt, allowed tools,
+    /// watches and the names of the inherited variables) as JSON, and launch
+    /// nothing.
+    #[arg(long)]
+    pub print_seed: bool,
+}
+
+/// `ah manager journal`.
+#[derive(Args, Debug)]
+pub struct ManagerJournalArgs {
+    /// The workspace root.
+    #[arg(long)]
+    pub workspace: PathBuf,
+    /// The window in estimated tokens (default: the workspace's
+    /// `manager-journal-window-tokens`).
+    #[arg(long)]
+    pub window_tokens: Option<usize>,
+}
+
+fn absolute_workspace(workspace: &Path) -> anyhow::Result<PathBuf> {
+    dunce::canonicalize(workspace)
+        .map_err(|error| anyhow::anyhow!("workspace {}: {error}", workspace.display()))
+}
+
+impl ManagerTuiArgs {
+    async fn run(&self, ah_lib: &AhLib) -> anyhow::Result<()> {
+        use crate::manager_seed_assembly as assembly;
+        let workspace = absolute_workspace(&self.workspace)?;
+        let config = assembly::read_workspace_config(&workspace)?;
+        let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("no home directory"))?;
+        let role_prompt = ah_lib.agent_prompt("Manager-Agent")?;
+        let env = |name: &str| std::env::var(name).ok();
+        let ctx = assembly::LaunchContext {
+            workspace: &workspace,
+            home: &home,
+            role_prompt: &role_prompt,
+            env: &env,
+        };
+        let seed = assembly::assemble(&config, &ctx)?;
+        if self.print_seed {
+            // Variable names only: their values may be private.
+            print_json_value(serde_json::json!({
+                "script": seed.script,
+                "systemPrompt": seed.system_prompt,
+                "allowedTools": seed.allowed_tools,
+                "watches": seed.watches,
+                "inheritedEnv": seed.env.keys().collect::<Vec<_>>(),
+                "operatorEnv": seed.operator_env.keys().collect::<Vec<_>>(),
+            }))?;
+            return Ok(());
+        }
+        use anyhow::Context as _;
+        let cwd = std::env::current_dir().context("the current directory")?;
+        let state_root = ah_domain_types::workspace::ah_state_base_dir()
+            .ok_or_else(|| anyhow::anyhow!("no Agent Harbor state directory (HOME unset?)"))?;
+        let conversation = uuid::Uuid::new_v4().hyphenated().to_string();
+        let fork_conversation = uuid::Uuid::new_v4().hyphenated().to_string();
+        let resume = |conversation: &str| -> anyhow::Result<Vec<String>> {
+            ah_recovery_capability::registry()
+                .native_resume(ah_domain_types::AgentSoftware::Claude)
+                .context("Claude Code's native resume recipe")?
+                .passthrough_args(conversation)
+                .context("Claude Code's resume of the Manager's baseline")
+        };
+        let launch = crate::manager_seeded_launch::plan(
+            &seed,
+            &cwd,
+            &state_root,
+            &conversation,
+            &fork_conversation,
+            &resume,
+        )?;
+        crate::manager_seeded_launch::seed_baseline(&seed, &launch)?;
+        // Events fork S only through a daemon that adopted it. Without one,
+        // the operator's conversation still works; say what is missing.
+        let registered = crate::manager_seeded_launch::register_with_local_daemon(
+            &crate::manager_seeded_launch::registration(&launch, &workspace),
+        )
+        .await;
+        if let Err(error) = registered {
+            eprintln!(
+                "ah manager tui: events will not fork this Manager: registering it with the \
+                 local daemon failed: {error:#}"
+            );
+        }
+        crate::manager_seeded_launch::exec_operator_fork(&launch)
+    }
+}
+
+impl ManagerJournalArgs {
+    fn run(&self) -> anyhow::Result<()> {
+        use crate::manager_seed_assembly as assembly;
+        let workspace = absolute_workspace(&self.workspace)?;
+        let config = assembly::read_workspace_config(&workspace)?;
+        let window = self.window_tokens.unwrap_or(
+            usize::try_from(config.campaign.manager_journal_window_tokens).unwrap_or(usize::MAX),
+        );
+        print!("{}", assembly::journal_window(&workspace, &config, window)?);
+        Ok(())
+    }
 }
 
 /// The `evaluation` line of `ah manager status`: whether the evaluation
@@ -495,7 +612,11 @@ impl ManagerRunArgs {
     /// How the Manager launches under the workspace's repository LLM policy
     /// (`RAR-AREQ5`): on the workspace, or in manifest-only triage.
     async fn resolve_launch(&self, work_dir: &Path) -> anyhow::Result<ManagerLaunch> {
-        let credentials_config = crate::agent::repo_llm_policy::process_credentials_config()?;
+        let mut credentials_config = crate::agent::repo_llm_policy::process_credentials_config()?;
+        // A manifest-only triage binds the Manager's account here, through the
+        // launcher's selection, so it reads the operator's
+        // `[credentials.selection]` as a launch does (`MAS-INV7`).
+        credentials_config.selection = crate::agent::credential_selection::configured_selection();
         crate::agent::repo_llm_policy::resolve_manager_launch(
             work_dir,
             &credentials_config,
@@ -509,7 +630,9 @@ impl ManagerRunArgs {
     ///
     /// In manifest-only triage the Manager runs in place in a fresh directory
     /// holding only the workspace manifest — no member working tree — on the
-    /// account `[manager_agent.llm-policy]` permits.
+    /// account `[manager_agent.llm-policy]` permits that
+    /// [`crate::agent::repo_llm_policy::resolve_manager_launch`] chose under
+    /// the concurrency bound and the admission gate.
     pub(crate) fn manager_agent_command(
         &self,
         prompt: &str,
@@ -518,6 +641,12 @@ impl ManagerRunArgs {
     ) -> anyhow::Result<(std::process::Command, Option<tempfile::TempDir>)> {
         let mut cmd = ah_invocation()?;
         cmd.arg("agent").arg("start");
+        // The Manager's session, and every worker its agent starts with an
+        // `ah` launcher, record `manager` (FES-AREQ10).
+        cmd.env(
+            ah_domain_types::ORIGIN_FRONT_END_ENV,
+            ah_domain_types::OriginFrontEnd::Manager.as_str(),
+        );
         cmd.arg("--agent").arg(&self.agent);
         if let Some(ref model) = self.model {
             cmd.arg("--model").arg(model);
@@ -752,6 +881,8 @@ pub async fn run(
 ) -> anyhow::Result<()> {
     match &args.command {
         ManagerCommands::Run(run_args) => run_args.run(workspace_root, ah_lib).await?,
+        ManagerCommands::Tui(tui_args) => tui_args.run(ah_lib).await?,
+        ManagerCommands::Journal(journal_args) => journal_args.run()?,
         ManagerCommands::Status(status_args) => {
             let target = status_args.rest.client(config)?;
             let response: serde_json::Value = target.get_json("/api/v1/manager/status").await?;

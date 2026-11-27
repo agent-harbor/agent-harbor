@@ -183,7 +183,7 @@ export default defineConfig({
         // context chips and popups of the task details page, over the mock's real usage-summary
         // routes with usage records pushed into a seeded session.
         '**/status-row-parity-cost-context.spec.ts',
-        // Status-Row-And-Cost-Meter M12a (WPAR-AREQ1, WUI-AREQ1 exception): the compact cost chip on
+        // Status-Row-And-Cost-Meter M12a (WPAR-AREQ1, WUI-AREQ1): the compact cost chip on
         // a dashboard task card, with usage pushed into one of two seeded sessions and the card's
         // watch-stream requests counted.
         '**/status-row-parity-card-chip.spec.ts',
@@ -194,6 +194,9 @@ export default defineConfig({
         // popup, Switch Account and the account picker with its confirm step, with the account
         // routes served by the mock control API and the switch bodies read from the mock's log.
         '**/status-row-parity-account-switch.spec.ts',
+        // M12c against a real hub: run only by the Rust launcher, which sets
+        // REAL_HUB_LOGIN_CODE (the spec skips otherwise).
+        '**/status-row-parity-account-switch.real-hub.spec.ts',
         // New Task form: no validation messages until an edit or a launch attempt.
         '**/draft-validation-after-interaction.spec.ts',
         '**/complete-rest-m1-task-details.spec.ts',
@@ -270,6 +273,9 @@ export default defineConfig({
         '**/complete-rest-m13-open-ide-modes.spec.ts',
         '**/complete-rest-m66-task-details-starting-points.spec.ts',
         '**/complete-rest-m66-task-details-ah-browser.spec.ts',
+        // NSP5: the task page's contraction record (removed repositories and
+        // why), on the M66 task-details fixture.
+        '**/nsp5-task-details-contraction.spec.ts',
         '**/complete-rest-m17-custom-form-feedback.spec.ts',
         '**/share-task.spec.ts',
         '**/spec-suggestions.spec.ts',
@@ -358,6 +364,19 @@ export default defineConfig({
         '**/toast-visual.spec.ts',
         '**/tom-select-components.spec.ts',
       ],
+    },
+    {
+      // VUC-D1.6: the staged agent-call labs page against its own servers (the call
+      // server and the fake talker, started by the spec); needs the labs bundle
+      // (VITE_AH_LABS=1 just webui-build-csr), not the mock REST servers.
+      name: 'call-demo-labs',
+      fullyParallel: false,
+      use: {
+        browserName: desktopBrowserName,
+        ...desktopDevice,
+        ...nixBrowserLaunchOptions,
+      },
+      testMatch: ['**/call-demo-labs.spec.ts'],
     },
     {
       name: 'admin-tests',

@@ -2627,6 +2627,7 @@ async fn approved_compute_order_expecting(
         decision: None,
         covered_by: None,
         pending_grant: None,
+        pending_policy: None,
         also_requires: Vec::new(),
         also_covered_by: Vec::new(),
         order: Some(Box::new(order)),
@@ -2651,6 +2652,9 @@ async fn approved_compute_order_expecting(
         approved_text: None,
         edited: false,
         reason: None,
+        kind: Some(ah_rest_api_contract::DecisionKind::Person),
+        subject: None,
+        policy: None,
     };
     store
         .update_approval(raised.id, |_current, stored| {

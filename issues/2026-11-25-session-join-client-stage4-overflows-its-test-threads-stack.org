@@ -1,0 +1,44 @@
+#+TITLE: session_join_client_stage4's two tests overflow their test thread's stack
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor @ da1011f2fb16 (`status-bar-m9b`, which contains origin/agents 4bd1ecc1e2ca)
+  :area: crates/ah-rest-server/tests/session_join_client_stage4.rs (tests drive_joiner_registers_and_delivers_attributed, suggest_joiner_enqueues_pending_not_delivered)
+  :END:
+
+* Observed
+
+  Linux x86_64 (nixos-ci-bare-002), debug build (=CARGO_PROFILE_DEV_DEBUG=0=),
+  the unmodified tree at da1011f2fb16, run with
+  =just test-rust-package-focused ah-rest-server --test session_join_client_stage4=:
+
+  #+begin_example
+  thread 'drive_joiner_registers_and_delivers_attributed' has overflowed its stack
+  fatal runtime error: stack overflow, aborting
+  SIGABRT [   7.310s] (1/2) ah-rest-server::session_join_client_stage4 drive_joiner_registers_and_delivers_attributed
+  SIGABRT [   6.608s] (2/2) ah-rest-server::session_join_client_stage4 suggest_joiner_enqueues_pending_not_delivered
+  Summary [  13.955s] 2 tests run: 0 passed, 2 failed, 0 skipped
+  #+end_example
+
+  Both are =#[tokio::test]=s on the default 2 MiB test thread that start the
+  in-process server (=Server::with_state=, =run=) and drive it through
+  =RestClient=. The same happens with M9c part B's change to =resolve_shared=
+  applied, so that change neither causes nor fixes it.
+
+* Expected
+
+  The tests pass. Their stack use is the class of
+  =issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org=:
+  the server's start-up and request futures in a debug build leave a 2 MiB
+  test thread no margin. =crates/ah-cli/tests/complete_rest_m18_cli.rs= and
+  M9c's =crates/ah-cli/tests/drive_join_from_link.rs= run such bodies on
+  =ah_core::async_entrypoint::ENTRYPOINT_STACK_BYTES= threads; boxing the
+  server start-up futures (=2d0402799=) is the other remedy.
+
+* Not done here
+
+  Found while verifying M9c part B (=milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org=).
+  M9c's own coverage of the joiner is =drive_join_from_link.rs=; this test
+  was left as it is.

@@ -64,7 +64,7 @@ export const DraftTaskCardView = (
       // draws the one strong frame (DASH-81, Design-System.md "Borders").
       class={`
         group relative rounded-lg border text-xs leading-relaxed
-        transition-colors duration-200
+        transition-colors duration-base
         ${
           props.isSelected
             ? sessionCardSurface({ selected: true })
@@ -153,7 +153,7 @@ export const DraftTaskCardView = (
             self-center flex items-center gap-1
             rounded-md border px-1.5 py-1 h-7
             text-xs font-bold
-            transition-colors duration-150 cursor-pointer
+            transition-colors duration-fast cursor-pointer
             focus-visible:ring-2 focus-visible:ring-brand
           `}
           classList={{
@@ -253,7 +253,7 @@ export const DraftTaskCardView = (
               text-xs flex items-center justify-center
               h-7 w-7
               border rounded-md ${DRAFT_GHOST_BUTTON}
-              transition-colors duration-150 cursor-pointer
+              transition-colors duration-fast cursor-pointer
               focus-visible:ring-2 focus-visible:ring-brand
             `}
             aria-label="Launch options"

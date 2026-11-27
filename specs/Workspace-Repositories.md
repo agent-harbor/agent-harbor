@@ -343,7 +343,7 @@ path-prefix selections of a monorepo:
 - The plan's `path_selection` also reports the prefixes' **build inputs**
   (`inputs`, added by NSP6; absent when there are none): the other directories
   of the repository the selected paths need to build, sorted and unique, none
-  equal to or below a prefix. A sparse session view of the subset holds the
+  equal to or below a prefix. A sparse session subset of the subset holds the
   prefixes and these, and Git's cone rule adds the files directly in the
   repository's root and in each directory leading to one (manifests, lock
   files), which therefore need no declaration. The plain Git adapter reads
@@ -681,8 +681,8 @@ record-store-at = … }`. `resolve` then runs `repro ws restore` into a scratch
   reprobuild-pm issue `2026-11-17-mainline-false-is-accepted-and-reported-as-the-branch-false`).
 - **Reprobuild version.** The adapter needs Reprobuild 0.2.13 or newer (the first
   release with `ws projects resolve --at` and `ws restore`); the dev shell pins
-  the `repro` its tests use (the `repro-pin` flake input) and the tests refuse an
-  older one.
+  the `repro` its tests use (the organisation's pin, metacraft-github-actions
+  `pins/reprobuild.json`) and the tests refuse an older one.
 - **Remaining upstream gap.** Reprobuild cannot list the projects of a metadata
   revision without a working tree
   (reprobuild-pm issue `2026-11-17-projects-list-cannot-read-the-projects-of-a-metadata-revision`),
@@ -705,7 +705,7 @@ with the same key after a preparer restart is idempotent, a killed
 `materialize` publishes nothing, and path-prefix selections behave as
 "Path-prefix selections" above states (`path-prefix-plan`).
 
-### Full workspace starting points and session views
+### Full workspace starting points and session subsets
 
 Extend starting-point descriptors from one repository/commit to a workspace source
 revision, resolved repository commit map, dependency closure, materializer/version,
@@ -729,45 +729,97 @@ integration is still partial (M7, M8, M15, M23 and M52 in
 [the Session Starting Points plan](../milestones/Session-Starting-Points.plan.org)).
 WA3 depends on that integration rather than redefining it.
 
-**Preparing a session view.** The goal is speed: a session must not pay for copying
+**Preparing a session subset.** The goal is speed: a session must not pay for copying
 or scanning the repositories it does not use.
 
 1. Prepare a full workspace baseline under its own preparation principal, and
    keep it immutable.
-2. Create the session instance as a copy-on-write clone or snapshot of the
-   baseline, so warm build artifacts of every repository are present at
-   their original relative paths. The instance comes from the provider that
-   captured the baseline, and only from that provider. The provider is
-   selected for the host and the baseline's root by the same selection
-   every other workspace preparation uses
+2. Create the session instance as a **branch** of the baseline, so warm build
+   artifacts of every repository are present at their original relative paths.
+   The baseline is captured with
+   [`ah snapshot create`](CLI/snapshot.md#ah-snapshot). It uses the provider
+   that the shared selection picks for the host and the baseline's root
    ([CLI FS Snapshot Provider Selection](CLI-FS-Snapshot-Provider-Selection.md),
    `ah_fs_snapshots::provider_for_kind`), honouring the deployment's
-   `fs-snapshots` setting. Session views do not have a selection of their
-   own. The provider is one of:
+   `fs-snapshots` setting. The instance is made by the branch-creation
+   operation every launch path composes,
+   [`ah branch create --from-snapshot`](CLI/snapshot.md#ah-branch)
+   ([Composable Branch + Agent Workflow](Composable-Branch-Agent-Workflow.md)).
+   That operation branches with the provider that captured the snapshot, and
+   only that provider. The instance is a root branch: the baseline snapshot
+   is of a directory, not of a branch. It is removed with `ah branch delete`.
+   Every later step that reads or writes the instance runs **inside the
+   branch**, through [`ah branch exec`](CLI/snapshot.md#ah-branch-exec):
+   parking (step 3), verification (step 5) and the cache delivery a named
+   starting point adds. Each step therefore sees the branch where every
+   command launched in it does. Session subsets have no provider selection,
+   provider code or launcher of their own. The provider is one of:
 
-   | Platform | Copy-on-write providers for session views                                                                              |
+   | Platform | Copy-on-write providers for session subsets                                                                            |
    | -------- | ---------------------------------------------------------------------------------------------------------------------- |
    | Linux    | ZFS clone (through the snapshots daemon), Btrfs snapshot, AgentHarborFS branch (FUSE)                                  |
    | macOS    | AgentHarborFS branch (FSKit, FUSE-T fallback); ZFS clone is experimental and hidden: used only when explicitly enabled |
    | Windows  | AgentHarborFS branch (WinFsp)                                                                                          |
 
-   AgentHarborFS's interpose mode is experimental on all three platforms.
-   It is used only when the deployment names it
-   (`fs-snapshots = agentharborfs-interpose`); `auto` never selects it for
-   a session view.
-   [FS Snapshots Overview](FS-Snapshots/FS-Snapshots-Overview.md#providers-by-platform)
-   gives the full matrix.
+   AgentHarborFS's interpose mode is experimental on all three platforms. It
+   is used when the deployment names it
+   (`fs-snapshots = agentharborfs-interpose`), and on macOS as the transport
+   when FSKit is unavailable
+   ([FS Snapshots Overview](FS-Snapshots/FS-Snapshots-Overview.md#providers-by-platform)).
+   An interpose branch is visible only to the processes bound to it.
+   `ah branch exec` binds the processes it starts, and their descendants
+   inherit the binding
+   ([snapshot.md § Branches isolated by process interposition](CLI/snapshot.md#branches-isolated-by-process-interposition)).
+   An interpose branch therefore serves a session subset as any other branch
+   does. On Windows an interpose branch needs the long-lived interpose daemon
+   other platforms have. Until Windows has one, naming interpose there is a
+   reason to fall back (see the fallback paragraph below), not a WinFsp
+   branch.
+
+   The instance is the root of the session's own branch tree. A process in
+   the session may create branches. Each one is a child of the branch it was
+   created in, with a lifetime of its own: deleting the instance does not
+   delete it
+   ([snapshot.md § Branches inside branches](CLI/snapshot.md#branches-inside-branches)).
+   Such a branch records the session that created it and its parent, and
+   after the instance is gone `ah branch list` shows it as a root marked
+   `parent <id> (deleted)`. It is a cleanup obligation of its own
+   ([Task-Resource-Management.md § 1](Task-Resource-Management.md#1-model-tasks-branches-resources-providers)),
+   not reclaimed with the session: like any branch it is closed by the user
+   or a managing agent acting on the level-triggered cleanup candidates
+   ([§ 6](Task-Resource-Management.md#6-branch-lifetime-and-user-facing-management), "Cleanup candidates as
+   level-triggered inbox notifications";
+   [Agent-Session-Supervision.md § Relationship to resource and session lifetime](Agent-Session-Supervision.md#relationship-to-resource-and-session-lifetime)).
+   A session that runs in such a branch is supervised like any other: its
+   obligation stays open until an authorized terminal action, whatever became
+   of the branch's parent or of the session that created the branch
+   ([SS-2](Agent-Session-Supervision.md#ss-2-remain-open-until-proven-terminal),
+   [SS-6](Agent-Session-Supervision.md#ss-6-a-lost-or-stopped-execution-does-not-close-the-obligation)),
+   and after a crash or restart the supervisor reconciles it with every other
+   open obligation ([§ 4](Agent-Session-Supervision.md#4-reconciliation-and-exclusive-recovery)).
+   Approved by Zahary Karadjov, 2026-11-25 (HC1).
+   It sees what its parent saw at the same paths, including the parking
+   directory. The session's sandbox, and so its hidden paths, cover every
+   process in the tree. Under hosted placement the session reaches only its
+   own subtree: no branch or snapshot operation reaches the baseline, a
+   sibling instance or anything above the instance
+   ([AgentHarborFS Control Messages § Bound control channels](AgentHarborFS/AgentHarborFS-Control-Messages.md#bound-control-channels)).
 
 3. Rename each repository outside the selection and its dependency closure into
    the instance's **parking directory**, `<session-root>/.ah-parked/<repo-id>`.
    The parking directory is on the same filesystem, so each move is one `rename(2)`
    regardless of repository size.
+   On ZFS and Btrfs a move is one `rename(2)` of metadata. On AgentHarborFS a
+   renamed directory takes its lower-layer contents with it, copied up into the
+   branch first: a clone where the backstore can make one, bytes otherwise
+   ([AgentHarborFS.md](AgentHarborFS/AgentHarborFS.md) § "Copy-up Triggers & Whiteouts", Renames).
+   The session reports the parking time it took.
 4. Add the parking directory to the session sandbox's `hidden_paths`
    ([Sandbox Spec](Sandboxing/Sandbox-Spec.md) `FilesystemPolicy`), which covers it
    with an empty mount on Linux and denies it on macOS and Windows. On Linux the
    parked directory's hiding is met through the session sandbox the executor
    launches the session in (`e2e_wa3_hosted_selection_hides_every_copy` and the
-   other session-sandbox tests in `crates/ah-session-view/tests/`). The
+   other session-sandbox tests in `crates/ah-session-subset/tests/`). The
    standalone `ah sandbox` path-class cell for Linux is a measured gap (measured
    2026-11-16): `ah sandbox` without `--static` does not enforce the path classes
    there, so `test_parked_directory_is_hidden_on_every_platform` in
@@ -784,7 +836,7 @@ or scanning the repositories it does not use.
    writable workspace. Parking renames only children of the session root, so the
    root's device/inode pin does not detect a late rename.
 
-**Path subsets of a repository (NSP6).** A session view may hold only a path
+**Path subsets of a repository (NSP6).** A session subset may hold only a path
 subset of one selected repository: the request names the repository and its
 **sparse directories** (the prefixes and the build inputs `plan` reports for
 them; [Named Starting Points](Named-Starting-Points.md#monorepo-path-subsets-nsp6)).
@@ -803,17 +855,17 @@ sparse directory is present and that no directory outside the cone remains. The
 instance record keeps the focus. A path subset is focus-only (Named Starting
 Points, NSP-AREQ11): the repository's object store holds every path, so a
 request whose placement needs `enforced` isolation is refused before an instance
-is recorded (`SessionViewError::EnforcedPathIsolation`), and the session records
+is recorded (`SessionSubsetError::EnforcedPathIsolation`), and the session records
 `selection_isolation = "focus"`.
 
 No move journal is kept. The instance is private and disposable: a crash before
-publication discards the instance and re-clones it from the baseline, which is
-cheap by construction. Cleanup respects active references. Never move files in a
+publication deletes the instance's branch (`ah branch delete`) and branches the
+baseline again, which is cheap by construction. Cleanup respects active references. Never move files in a
 developer's live checkout or mutate a shared baseline.
 
-Publication is a record, not a path (`crates/ah-session-view`). Each instance is
-recorded as `preparing`, with the handle its clone will have, before the clone
-exists; it is rewritten as `published` (atomically) only after parking and
+Publication is a record, not a path (`crates/ah-session-subset`). Each instance is
+recorded as `preparing`, with the id of the branch it will be, whose cleanup
+obligation is committed before the branch is created; it is rewritten as `published` (atomically) only after parking and
 verification, and as `ended` at teardown. A preparation holds an exclusive lock on
 its instance while it runs, so cleanup discards exactly the ended instances and the
 `preparing` ones whose lock is free (a crashed preparation). A baseline is released
@@ -822,7 +874,7 @@ preparation at three abort points (after the clone, after parking, after
 verification); a build without debug assertions contains no abort point and ignores
 the control variable.
 
-Publishing a baseline has two halves (`SessionViewStore::build_baseline`, which
+Publishing a baseline has two halves (`SessionSubsetStore::build_baseline`, which
 checks every repository's layout and commit and runs the recipe, and
 `publish_built_baseline`, which captures the built root and writes the baseline
 record last); only the first half's result reaches the second, so a baseline is
@@ -947,8 +999,19 @@ hidden, so the parking directory is not the only place excluded code exists:
   own branch directory included
   ([Branch Directory Architecture](AgentHarborFS/Branch-Directory-Architecture.md),
   "Control Plane"), and the clones-cache directory of every excluded
-  repository. A reachable AgentHarborFS control plane could branch the
-  baseline, so it is hidden like the baseline itself. The executor's clones cache is per tenant, so even a readable cache
+  repository. A reachable unscoped AgentHarborFS control plane could branch the
+  baseline, so it is hidden like the baseline itself. Under interpose the
+  session must reach its daemon, because every file operation goes there. It
+  reaches only the scoped endpoint its launcher was given for the instance's
+  branch. The daemon's unbound endpoint, every other scoped endpoint and the
+  daemon's backstore root are hidden. On the scoped endpoint the daemon
+  confines the session to its own branch subtree
+  ([AgentHarborFS Control Messages § Bound control channels](AgentHarborFS/AgentHarborFS-Control-Messages.md#bound-control-channels)).
+  The session may create branches inside its instance. No branch or snapshot
+  operation reaches the baseline, a sibling instance or anything above its
+  own branch. (Amends the F2 text for interpose only; approved by Zahary
+  Karadjov, 2026-11-25, WA3b v5 D2. Hosted sessions on the kernel transports,
+  ZFS and Btrfs create branches once WA3n lands; until then they cannot.) The executor's clones cache is per tenant, so even a readable cache
   never spans tenants. Full baseline preparation does not authorize a narrower
   session to read every repository. This needs a sandbox backend whose path-class
   cell in the [Sandbox Spec](Sandboxing/Sandbox-Spec.md) capability matrix is
@@ -967,7 +1030,7 @@ hidden, so the parking directory is not the only place excluded code exists:
   replaces with a private mount, so this is defense in depth that keeps the
   guarantee independent of where a provider mounts its clones. An executor whose
   preparation keeps other state beside the baselines registers it with the
-  store (`SessionViewStore::with_private_paths`), and hosted sessions hide it
+  store (`SessionSubsetStore::with_private_paths`), and hosted sessions hide it
   too: the named starting-point preparer registers its whole state directory
   and its materializer's cache and state ([Named Starting
   Points](Named-Starting-Points.md#a-contracted-session-nsp4)).
@@ -989,13 +1052,13 @@ symlink that leaves `.repo/projects/`, and on a hosted executor an alternates en
 outside the tenant's clones cache — are refused rather than repaired, before the
 recipe runs or anything is written.
 
-Use logical workspace identity plus an explicit session view/commit map in task,
+Use logical workspace identity plus an explicit session subset/commit map in task,
 search, notification, and Coordinator routing. Local discovery and indexing use
 only the visible view. An agent cannot restore a parked repository; expanding the
 selection is a new preparation with a new recorded contract. Placement refuses
 dependencies/capabilities unavailable on the chosen executor.
 
-**Per-repository LLM provider and account restrictions over the reduced session view ✓**
+**Per-repository LLM provider and account restrictions over the reduced session subset ✓**
 (`RAR3`: `ah_execution_profiles::session_policy` reads `.ah-parked/`, parks members with
 `park_repositories` and refuses in-place restoration)
 (_Serves: `RAR-AREQ1`, `RAR-AREQ2`, `RAR-AREQ3`, `RAR-AREQ5`_).

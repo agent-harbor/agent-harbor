@@ -59,7 +59,7 @@ impl Daemon {
     async fn start_over(dir: tempfile::TempDir, db: Database, socket_name: &str) -> Self {
         let aggregator = RecordingAggregator::with_recordings_index_and_graces_for_tests(
             dir.path().to_path_buf(),
-            Some(db.pool().clone()),
+            Some(db.clone()),
             Duration::from_secs(3600),
             Duration::from_secs(3600),
         );

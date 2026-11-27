@@ -60,6 +60,7 @@ use sqlx::Row;
 
 use super::*;
 use crate::dialect::portable_conn;
+use crate::history::segments::ClassMask;
 
 /// The `profile_name` of every session-index entry, as the coding sessions
 /// [`EncryptedChatHistoryStore::index_coding_session`] writes have.
@@ -81,9 +82,10 @@ pub const SESSION_INDEX_MAX_DISTINCT_TRIGRAMS: usize = 262_144;
 /// The most URLs the URL turn of one entry lists.
 pub const SESSION_INDEX_MAX_URLS: usize = 4_096;
 
-/// The most candidate sessions one search decrypts and verifies; a search
-/// with more candidates verifies the most recently updated ones and says it
-/// was truncated.
+/// The most candidate sessions one search ranks (the SDS8 store decrypts and
+/// verifies them; the index stores read their classes from the index); a
+/// search with more candidates ranks the most recently updated ones and
+/// says it was truncated.
 pub const SESSION_SEARCH_MAX_CANDIDATES: usize = 2_000;
 
 /// The sessions a query without a single indexable word (only stop words or
@@ -655,10 +657,24 @@ pub struct SessionIndexHit {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SessionIndexSearch {
     pub hits: Vec<SessionIndexHit>,
-    /// How many candidate entries were decrypted and verified.
+    /// How many candidate entries the search considered: the SDS8 store
+    /// counts those it decrypted and verified; the index stores read the
+    /// candidates in recency order and stop at the cap, so they count at
+    /// most [`SESSION_SEARCH_MAX_CANDIDATES`] + 1 (more than the cap means
+    /// [`Self::truncated`]).
     pub candidates: usize,
     /// More entries were candidates than [`SESSION_SEARCH_MAX_CANDIDATES`].
     pub truncated: bool,
+    /// The index features the store searched with
+    /// (`specs/Encrypted-Chat-History-Database.md`, "Index features are
+    /// configurable"); empty from a store that predates them.
+    pub features: Vec<crate::history::HistoryIndexFeature>,
+    /// The parts of the query the store could not serve fully
+    /// ([`crate::history::segments::unserved_parts`]).
+    pub unserved: Vec<crate::history::UnservedQueryPart>,
+    /// Did-you-mean suggestions for query words no entry holds, from the
+    /// vocabulary (`vocabulary-trigrams` only).
+    pub suggestions: Vec<String>,
 }
 
 /// One turn of an excerpt.
@@ -799,7 +815,14 @@ pub(crate) struct QueryPlan {
     /// The whole query, normalized.
     pub(crate) phrase: String,
     /// Its words, as the blind index tokenizes them.
-    words: Vec<String>,
+    pub(crate) words: Vec<String>,
+    /// For each word, its identifier parts joined by spaces when it has
+    /// several and the store indexes identifier parts
+    /// (`crate::history::identifiers`); a word then also matches text whose
+    /// identifiers spell the same parts in another case style
+    /// (`SessionArchive` for `session_archive`). Empty when the store does
+    /// not index identifier parts, which leaves the matching as it was.
+    part_phrases: Vec<Option<String>>,
 }
 
 impl QueryPlan {
@@ -810,7 +833,45 @@ impl QueryPlan {
         Self {
             phrase: normalize_for_match(query),
             words,
+            part_phrases: Vec::new(),
         }
+    }
+
+    /// The plan of `query` for a store with `features`: with identifier
+    /// parts, each word also matches its parts in another case style.
+    pub(crate) fn for_features(
+        query: &str,
+        features: crate::history::HistoryIndexFeatures,
+    ) -> Self {
+        let mut plan = Self::new(query);
+        if features.identifier_parts {
+            plan.part_phrases = crate::history::segments::word_probes(query, &plan.words, features)
+                .into_iter()
+                .map(|probe| probe.part_phrase)
+                .collect();
+            if plan.part_phrases.iter().all(Option::is_none) {
+                plan.part_phrases.clear();
+            }
+        }
+        plan
+    }
+
+    /// Whether some word has an identifier phrase.
+    fn has_part_phrases(&self) -> bool {
+        !self.part_phrases.is_empty()
+    }
+
+    /// Whether every word occurs in `normalized`, or (identifier parts) its
+    /// parts in `parts`, the text's [`crate::history::identifiers::parts_normalized`].
+    fn every_word_in(&self, normalized: &str, parts: Option<&str>) -> bool {
+        !self.words.is_empty()
+            && self.words.iter().enumerate().all(|(i, w)| {
+                normalized.contains(w.as_str())
+                    || match (self.part_phrases.get(i).and_then(Option::as_deref), parts) {
+                        (Some(phrase), Some(parts)) => parts.contains(phrase),
+                        _ => false,
+                    }
+            })
     }
 
     /// `Some(true)` for a phrase match in `normalized`, `Some(false)` when
@@ -819,10 +880,23 @@ impl QueryPlan {
         if !self.phrase.is_empty() && normalized.contains(&self.phrase) {
             return Some(true);
         }
-        if !self.words.is_empty() && self.words.iter().all(|w| normalized.contains(w.as_str())) {
+        if self.every_word_in(normalized, None) {
             return Some(false);
         }
         None
+    }
+
+    /// [`Self::match_text`] of `original` (normalized as `normalized`),
+    /// with the words' identifier phrases.
+    fn match_text_in(&self, normalized: &str, original: &str) -> Option<bool> {
+        if !self.has_part_phrases() {
+            return self.match_text(normalized);
+        }
+        if !self.phrase.is_empty() && normalized.contains(&self.phrase) {
+            return Some(true);
+        }
+        let parts = crate::history::identifiers::parts_normalized(original);
+        self.every_word_in(normalized, Some(&parts)).then_some(false)
     }
 
     /// The text a snippet is centred on.
@@ -856,14 +930,19 @@ struct SessionMatch {
 
 /// The kind of every turn of a decrypted entry.
 fn turn_kinds(session: &DecryptedChatSession) -> Vec<IndexedTurnKind> {
-    let codes: Vec<char> = session
-        .payload
+    payload_turn_kinds(&session.payload)
+}
+
+/// The kind of every turn of `payload`: the kinds an entry records
+/// ([`keys::TURN_KINDS`]), else the kind of the turn's role (a chat record's
+/// turns, an entry from before kinds were recorded).
+pub(crate) fn payload_turn_kinds(payload: &ChatConversationPayload) -> Vec<IndexedTurnKind> {
+    let codes: Vec<char> = payload
         .extra_metadata
         .get(keys::TURN_KINDS)
         .map(|codes| codes.chars().collect())
         .unwrap_or_default();
-    session
-        .payload
+    payload
         .turns
         .iter()
         .enumerate()
@@ -906,7 +985,7 @@ fn best_match(session: &DecryptedChatSession, plan: &QueryPlan) -> Option<Sessio
     };
 
     let title = normalize_for_match(&session.payload.title);
-    if let Some(phrase) = plan.match_text(&title) {
+    if let Some(phrase) = plan.match_text_in(&title, &session.payload.title) {
         consider(SessionMatch {
             tier: MatchTier::Authored,
             phrase,
@@ -920,9 +999,10 @@ fn best_match(session: &DecryptedChatSession, plan: &QueryPlan) -> Option<Sessio
     // working on what the query names outranks one that mentions it once.
     let mut per_tier: BTreeMap<MatchTier, usize> = BTreeMap::new();
     let mut session_text = String::new();
+    let mut session_parts = String::new();
     for (turn, kind) in session.payload.turns.iter().zip(kinds.iter().copied()) {
         let normalized = normalize_for_match(&turn.content);
-        if let Some(phrase) = plan.match_text(&normalized) {
+        if let Some(phrase) = plan.match_text_in(&normalized, &turn.content) {
             let occurrences = plan.occurrences(&normalized);
             *per_tier.entry(kind.tier()).or_default() += occurrences;
             consider(SessionMatch {
@@ -937,6 +1017,12 @@ fn best_match(session: &DecryptedChatSession, plan: &QueryPlan) -> Option<Sessio
         if !plan.words.is_empty() {
             session_text.push_str(&normalized);
             session_text.push(' ');
+            if plan.has_part_phrases() {
+                session_parts.push_str(&crate::history::identifiers::parts_normalized(
+                    &turn.content,
+                ));
+                session_parts.push(' ');
+            }
         }
     }
     if let Some(found) = best.as_mut() {
@@ -944,7 +1030,15 @@ fn best_match(session: &DecryptedChatSession, plan: &QueryPlan) -> Option<Sessio
         return best;
     }
     session_text.push_str(&title);
-    if !plan.words.is_empty() && plan.words.iter().all(|w| session_text.contains(w.as_str())) {
+    let scattered = if plan.has_part_phrases() {
+        session_parts.push_str(&crate::history::identifiers::parts_normalized(
+            &session.payload.title,
+        ));
+        plan.every_word_in(&session_text, Some(&session_parts))
+    } else {
+        plan.every_word_in(&session_text, None)
+    };
+    if scattered {
         let first = plan.words.first().map(String::as_str).unwrap_or_default();
         let source = session
             .payload
@@ -1568,7 +1662,10 @@ impl EncryptedChatHistoryStore {
     ) -> ChatHistoryResult<SessionIndexSearch> {
         let plan = QueryPlan::new(query.query.trim());
         if plan.phrase.is_empty() {
-            return Ok(SessionIndexSearch::default());
+            return Ok(SessionIndexSearch {
+                features: crate::history::HistoryIndexFeatures::default().features(),
+                ..SessionIndexSearch::default()
+            });
         }
         let (rows, truncated): (Vec<sqlx::any::AnyRow>, bool) =
             match query_tokens(self.keys.blind_index_key(), &plan) {
@@ -1590,6 +1687,11 @@ impl EncryptedChatHistoryStore {
             hits: rank_session_hits(sessions, &plan, query),
             candidates,
             truncated,
+            // The blind index keys every word and every 3-gram of one: words
+            // and substrings, the default features.
+            features: crate::history::HistoryIndexFeatures::default().features(),
+            unserved: Vec::new(),
+            suggestions: Vec::new(),
         })
     }
 
@@ -1833,6 +1935,331 @@ pub(crate) fn rank_session_hits(
     hits
 }
 
+/// What a store's index says about one candidate of a search, read without
+/// decompressing its payload (`specs/Encrypted-Chat-History-Database.md`,
+/// "Search ranks from the index").
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct IndexEvidence {
+    /// For each word of the query, the text classes whose word index holds
+    /// it ([`crate::history::segments::TextClass`]).
+    pub(crate) words: Vec<ClassMask>,
+    /// The classes whose word index holds the whole query as a phrase.
+    pub(crate) phrase: ClassMask,
+}
+
+/// A candidate of a search ranked from the index: the columns its row
+/// carries in the clear and its rank ([`index_rank`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IndexCandidate {
+    pub(crate) session_id: String,
+    pub(crate) updated_at: String,
+    /// The entry's agent (its row's `provider`), for the agent filter.
+    pub(crate) agent: String,
+    pub(crate) rank: IndexRank,
+}
+
+/// Where a candidate ranks ([`index_rank`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IndexRank {
+    pub(crate) tier: MatchTier,
+    pub(crate) phrase: bool,
+    /// The match needs no text of the URL list.
+    pub(crate) event: bool,
+    /// The classes the tier is decided on: where the hit's turn is looked
+    /// for.
+    pub(crate) classes: ClassMask,
+}
+
+impl IndexRank {
+    /// In `[0, 1)`: `(2 × tier + phrase + ½ × event) / 8`, so the tier
+    /// decides first, a phrase beats words within it, and the session's own
+    /// events beat the URL list.
+    pub(crate) fn score(self) -> f32 {
+        (2.0 * f32::from(self.tier as u8)
+            + f32::from(u8::from(self.phrase))
+            + 0.5 * f32::from(u8::from(self.event)))
+            / 8.0
+    }
+}
+
+/// The rank of a candidate with `evidence` (the ranking both index stores
+/// share; `specs/Encrypted-Chat-History-Database.md`, "Search ranks from the
+/// index"): the highest tier whose classes hold every query word as a word
+/// (created text; then created and authored; then every class but the URL
+/// list; then the URL list too), whether those classes hold the whole query
+/// as a phrase, and whether the URL list was needed. A candidate whose words
+/// no class holds as words (the lookup rule found it only as substrings) is
+/// [`MatchTier::Scattered`].
+pub(crate) fn index_rank(evidence: &IndexEvidence) -> IndexRank {
+    if !evidence.words.is_empty() {
+        for (step, classes) in RANK_STEPS.into_iter().enumerate() {
+            if evidence.words.iter().all(|mask| mask & classes != 0) {
+                return index_rank_at(Some(step), evidence.phrase & classes != 0);
+            }
+        }
+    }
+    index_rank_at(None, false)
+}
+
+/// The cumulative class sets [`index_rank`] tries, strongest first: created
+/// text; created and authored; every class but the URL list; every class.
+pub(crate) const RANK_STEPS: [ClassMask; 4] = {
+    use crate::history::segments::TextClass::{Authored, Created, Observed, Urls};
+    [
+        Created.bit(),
+        Created.bit() | Authored.bit(),
+        Created.bit() | Authored.bit() | Observed.bit(),
+        Created.bit() | Authored.bit() | Observed.bit() | Urls.bit(),
+    ]
+};
+
+/// The rank of a candidate whose words the classes of `RANK_STEPS[step]`
+/// hold first (`None`: none does), with `phrase` there: what a backend that
+/// evaluates the steps itself (PostgreSQL) ranks with.
+pub(crate) fn index_rank_at(step: Option<usize>, phrase: bool) -> IndexRank {
+    match step {
+        Some(step @ 0..=3) => IndexRank {
+            tier: [
+                MatchTier::Created,
+                MatchTier::Authored,
+                MatchTier::Observed,
+                MatchTier::Observed,
+            ][step],
+            phrase,
+            event: step < 3,
+            classes: RANK_STEPS[step],
+        },
+        _ => IndexRank {
+            tier: MatchTier::Scattered,
+            phrase: false,
+            event: false,
+            classes: RANK_STEPS[3],
+        },
+    }
+}
+
+/// The candidates a search ranks (`specs/Encrypted-Chat-History-Database.md`,
+/// "Search ranks from the index"): those of `query`'s agent, the most
+/// recently updated first, at most [`SESSION_SEARCH_MAX_CANDIDATES`]; with
+/// how many there were and whether there were more than the cap. The index
+/// stores hand it at most the cap and one, the most recent, so the count is
+/// at most that (`history::fts_lookup`, "The latency target").
+pub(crate) fn capped_candidates(
+    mut candidates: Vec<IndexCandidate>,
+    query: &SessionIndexQuery,
+) -> (Vec<IndexCandidate>, usize, bool) {
+    candidates
+        .retain(|candidate| query.agent.as_ref().is_none_or(|agent| &candidate.agent == agent));
+    let found = candidates.len();
+    candidates.sort_by(|a, b| {
+        parse_chat_timestamp(&b.updated_at)
+            .cmp(&parse_chat_timestamp(&a.updated_at))
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+    candidates.truncate(SESSION_SEARCH_MAX_CANDIDATES);
+    (candidates, found, found > SESSION_SEARCH_MAX_CANDIDATES)
+}
+
+/// The candidates of `query` ranked from the index, best first: agent
+/// filter, [`index_rank`], then the most recently updated, then the id; at
+/// most `query.limit`.
+pub(crate) fn rank_index_candidates(
+    candidates: Vec<IndexCandidate>,
+    query: &SessionIndexQuery,
+) -> Vec<(IndexCandidate, IndexRank)> {
+    let mut ranked: Vec<(IndexCandidate, IndexRank)> = candidates
+        .into_iter()
+        .filter(|candidate| query.agent.as_ref().is_none_or(|agent| &candidate.agent == agent))
+        .map(|candidate| {
+            let rank = candidate.rank;
+            (candidate, rank)
+        })
+        .collect();
+    ranked.sort_by(|(a, ra), (b, rb)| {
+        rb.score()
+            .partial_cmp(&ra.score())
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                parse_chat_timestamp(&b.updated_at).cmp(&parse_chat_timestamp(&a.updated_at))
+            })
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+    ranked.truncate(query.limit.max(1));
+    ranked
+}
+
+/// Whether `text` holds `needle` (ASCII, lowercase) ignoring ASCII case: a
+/// cheap test that rules a turn out before it is normalized.
+fn contains_ascii_ci(text: &str, needle: &str) -> bool {
+    let (hay, needle) = (text.as_bytes(), needle.as_bytes());
+    let Some(&first) = needle.first() else {
+        return true;
+    };
+    if hay.len() < needle.len() {
+        return false;
+    }
+    let upper = first.to_ascii_uppercase();
+    (0..=hay.len() - needle.len()).any(|at| {
+        let b = hay[at];
+        (b == first || b == upper) && hay[at..at + needle.len()].eq_ignore_ascii_case(needle)
+    })
+}
+
+/// A ranked hit without its details ([`SessionIndexStore::rank_session_index`]):
+/// what the ranking decided, nothing read from the entry.
+///
+/// [`SessionIndexStore::rank_session_index`]: crate::history::SessionIndexStore::rank_session_index
+pub(crate) fn ranked_hit(session_id: &str, rank: IndexRank) -> SessionIndexHit {
+    SessionIndexHit {
+        session_id: session_id.to_string(),
+        score: rank.score(),
+        tier: rank.tier,
+        phrase: rank.phrase,
+        matched_turn_index: None,
+        matched_kind: None,
+        snippet: String::new(),
+        metadata: SessionIndexMetadata::default(),
+    }
+}
+
+/// Whether `hit` carries its details already (every entry has an update
+/// time; a [`ranked_hit`] has none).
+pub(crate) fn has_details(hit: &SessionIndexHit) -> bool {
+    !hit.metadata.updated_at.is_empty()
+}
+
+/// The rank a ranked hit was given, read back from its tier, phrase flag and
+/// score (the score's event half tells whether the URL list was needed).
+pub(crate) fn rank_of_hit(hit: &SessionIndexHit) -> IndexRank {
+    let base = 2.0 * f32::from(hit.tier as u8) + f32::from(u8::from(hit.phrase));
+    let event = hit.score * 8.0 - base > 0.25;
+    let step = match (hit.tier, event) {
+        (MatchTier::Created, _) => Some(0),
+        (MatchTier::Authored, _) => Some(1),
+        (MatchTier::Observed, true) => Some(2),
+        (MatchTier::Observed, false) => Some(3),
+        (MatchTier::Scattered, _) => None,
+    };
+    index_rank_at(step, hit.phrase)
+}
+
+/// The most threads a search decodes the entries of its page on.
+const PAGE_DECODE_THREADS: usize = 8;
+
+/// `f` applied to each of `items`, in order, on up to
+/// [`PAGE_DECODE_THREADS`] scoped threads: decompressing and parsing the
+/// entries of a search's page is the one per-hit cost left once ranking
+/// reads only the index, and the entries are independent.
+pub(crate) fn map_in_parallel<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> U + Sync) -> Vec<U> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(PAGE_DECODE_THREADS)
+        .min(items.len());
+    if threads <= 1 {
+        return items.iter().map(&f).collect();
+    }
+    let chunk = items.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = items
+            .chunks(chunk)
+            .map(|part| scope.spawn(|| part.iter().map(&f).collect::<Vec<U>>()))
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| match worker.join() {
+                Ok(done) => done,
+                Err(panic) => std::panic::resume_unwind(panic),
+            })
+            .collect()
+    })
+}
+
+/// The hit of a candidate ranked `rank`, from its decoded entry: the
+/// metadata, and the turn and snippet of the match, the first turn of the
+/// rank's classes that holds the query (as a phrase first, when the rank is
+/// one), else the first that holds its first word, else the title. Only the
+/// hits of the page a search returns are decoded.
+pub(crate) fn index_hit(
+    session: &DecryptedChatSession,
+    plan: &QueryPlan,
+    rank: IndexRank,
+) -> SessionIndexHit {
+    let kinds = turn_kinds(session);
+    let in_classes = |kind: IndexedTurnKind| {
+        rank.classes & crate::history::segments::TextClass::of_kind(kind).bit() != 0
+    };
+    let title_counts = in_classes(IndexedTurnKind::Metadata);
+    let mut found: Option<(Option<u32>, IndexedTurnKind, &str)> = None;
+    // Phrase matches first when the rank is a phrase match, then any match
+    // of every word.
+    let passes: &[bool] = if rank.phrase {
+        &[true, false]
+    } else {
+        &[false]
+    };
+    'passes: for &want_phrase in passes {
+        if title_counts {
+            let title = normalize_for_match(&session.payload.title);
+            if let Some(phrase) = plan.match_text_in(&title, &session.payload.title) {
+                if phrase || !want_phrase {
+                    found = Some((None, IndexedTurnKind::Metadata, &session.payload.title));
+                    break 'passes;
+                }
+            }
+        }
+        for (turn, kind) in session.payload.turns.iter().zip(kinds.iter().copied()) {
+            if !in_classes(kind) {
+                continue;
+            }
+            // A turn without the first word cannot match (unless an
+            // identifier phrase can stand for it): skip it before paying for
+            // its normalized copy.
+            if !plan.has_part_phrases()
+                && plan
+                    .words
+                    .first()
+                    .is_some_and(|word| word.is_ascii() && !contains_ascii_ci(&turn.content, word))
+            {
+                continue;
+            }
+            let normalized = normalize_for_match(&turn.content);
+            if let Some(phrase) = plan.match_text_in(&normalized, &turn.content) {
+                if phrase || !want_phrase {
+                    found = Some((Some(turn.turn_index), kind, &turn.content));
+                    break 'passes;
+                }
+            }
+        }
+    }
+    let (turn_index, kind, source) = found.unwrap_or_else(|| {
+        let first = plan.words.first().map(String::as_str).unwrap_or_default();
+        session
+            .payload
+            .turns
+            .iter()
+            .zip(kinds.iter().copied())
+            .find(|(turn, _)| !first.is_empty() && turn.content.to_lowercase().contains(first))
+            .map_or(
+                (
+                    None,
+                    IndexedTurnKind::Metadata,
+                    session.payload.title.as_str(),
+                ),
+                |(turn, kind)| (Some(turn.turn_index), kind, turn.content.as_str()),
+            )
+    });
+    SessionIndexHit {
+        session_id: session.session_id.clone(),
+        score: rank.score(),
+        tier: rank.tier,
+        phrase: rank.phrase,
+        matched_turn_index: turn_index,
+        matched_kind: Some(kind),
+        snippet: snippet_around(source, plan.needle(), SNIPPET_CHARS),
+        metadata: SessionIndexMetadata::read_back(session),
+    }
+}
+
 /// The excerpt of `session` around `query` (see
 /// [`EncryptedChatHistoryStore::session_index_excerpt`]).
 pub(crate) fn excerpt_of(
@@ -1841,7 +2268,32 @@ pub(crate) fn excerpt_of(
     context: usize,
     max_windows: usize,
 ) -> SessionIndexExcerpt {
-    let plan = QueryPlan::new(query.trim());
+    excerpt_with(session, &QueryPlan::new(query.trim()), context, max_windows)
+}
+
+/// [`excerpt_of`] for a store with `features` (identifier parts match as
+/// a search with them does).
+pub(crate) fn excerpt_for_features(
+    session: &DecryptedChatSession,
+    query: &str,
+    context: usize,
+    max_windows: usize,
+    features: crate::history::HistoryIndexFeatures,
+) -> SessionIndexExcerpt {
+    excerpt_with(
+        session,
+        &QueryPlan::for_features(query.trim(), features),
+        context,
+        max_windows,
+    )
+}
+
+fn excerpt_with(
+    session: &DecryptedChatSession,
+    plan: &QueryPlan,
+    context: usize,
+    max_windows: usize,
+) -> SessionIndexExcerpt {
     let kinds = turn_kinds(session);
     let turns = &session.payload.turns;
     let mut matches = Vec::new();
@@ -1849,7 +2301,8 @@ pub(crate) fn excerpt_of(
         if plan.phrase.is_empty() {
             break;
         }
-        if let Some(phrase) = plan.match_text(&normalize_for_match(&turn.content)) {
+        if let Some(phrase) = plan.match_text_in(&normalize_for_match(&turn.content), &turn.content)
+        {
             matches.push((i, phrase));
         }
     }
@@ -2501,6 +2954,124 @@ async fn recent_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_index_rank_takes_the_strongest_classes_holding_every_word() {
+        use crate::history::segments::TextClass::{Authored, Created, Observed, Urls};
+        let rank = |words: &[ClassMask], phrase: ClassMask| {
+            index_rank(&IndexEvidence {
+                words: words.to_vec(),
+                phrase,
+            })
+        };
+        let created = rank(&[Created.bit()], Created.bit());
+        assert_eq!(
+            (created.tier, created.phrase, created.event),
+            (MatchTier::Created, true, true)
+        );
+        // One word created, the other authored: authored, as both are in
+        // created or authored text.
+        let authored = rank(&[Created.bit(), Authored.bit()], 0);
+        assert_eq!(authored.tier, MatchTier::Authored);
+        assert!(!authored.phrase);
+        // The phrase counts only inside the tier's classes.
+        let observed = rank(&[Observed.bit() | Urls.bit()], Urls.bit());
+        assert_eq!(
+            (observed.tier, observed.phrase, observed.event),
+            (MatchTier::Observed, false, true)
+        );
+        let url = rank(&[Urls.bit()], Urls.bit());
+        assert_eq!(
+            (url.tier, url.phrase, url.event),
+            (MatchTier::Observed, true, false)
+        );
+        let substring_only = rank(&[0], 0);
+        assert_eq!(substring_only.tier, MatchTier::Scattered);
+        assert_eq!(rank(&[], 0).tier, MatchTier::Scattered);
+        // The score orders tier, then phrase, then event: the URL list's
+        // phrase outranks an observed match of the words alone.
+        let mut scores = [observed, url, authored, created].map(IndexRank::score).to_vec();
+        let sorted = {
+            let mut copy = scores.clone();
+            copy.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            copy
+        };
+        assert_eq!(scores, sorted);
+        scores.push(substring_only.score());
+        assert!(scores.iter().all(|score| (0.0..1.0).contains(score)));
+        assert!(
+            index_rank_at(Some(1), true).score() > index_rank_at(Some(1), false).score(),
+            "a phrase beats words within a tier"
+        );
+    }
+
+    #[test]
+    fn a_ranked_hit_gives_its_rank_back() {
+        for step in [Some(0), Some(1), Some(2), Some(3), None] {
+            for phrase in [false, true] {
+                let rank = index_rank_at(step, phrase);
+                let hit = ranked_hit("s", rank);
+                assert_eq!(rank_of_hit(&hit), rank, "{step:?} {phrase}");
+                assert!(!has_details(&hit));
+            }
+        }
+    }
+
+    #[test]
+    fn the_ascii_prefilter_ignores_case_only() {
+        assert!(contains_ascii_ci("The Heron flew", "heron"));
+        assert!(contains_ascii_ci("HERON", "heron"));
+        assert!(!contains_ascii_ci("her on", "heron"));
+        assert!(!contains_ascii_ci("he", "heron"));
+        assert!(contains_ascii_ci("anything", ""));
+    }
+
+    #[test]
+    fn index_candidates_rank_by_rank_then_recency_then_id() {
+        let candidate =
+            |id: &str, updated: &str, agent: &str, step: Option<usize>| IndexCandidate {
+                session_id: id.to_string(),
+                updated_at: updated.to_string(),
+                agent: agent.to_string(),
+                rank: index_rank_at(step, false),
+            };
+        let query = |agent: Option<&str>, limit: usize| SessionIndexQuery {
+            query: "q".to_string(),
+            agent: agent.map(str::to_string),
+            limit,
+        };
+        let all = vec![
+            candidate("s-old-created", "2026-01-01T00:00:00Z", "codex", Some(0)),
+            candidate("s-new-observed", "2026-03-01T00:00:00Z", "codex", Some(2)),
+            candidate("s-b", "2026-02-01T00:00:00Z", "claude-code", Some(1)),
+            candidate("s-a", "2026-02-01T00:00:00Z", "codex", Some(1)),
+            candidate("s-scattered", "2026-04-01T00:00:00Z", "codex", None),
+        ];
+        let order = |ranked: Vec<(IndexCandidate, IndexRank)>| {
+            ranked.into_iter().map(|(c, _)| c.session_id).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            order(rank_index_candidates(all.clone(), &query(None, 10))),
+            [
+                "s-old-created",
+                "s-a",
+                "s-b",
+                "s-new-observed",
+                "s-scattered"
+            ]
+        );
+        assert_eq!(
+            order(rank_index_candidates(
+                all.clone(),
+                &query(Some("claude-code"), 10)
+            )),
+            ["s-b"]
+        );
+        assert_eq!(
+            order(rank_index_candidates(all, &query(None, 2))),
+            ["s-old-created", "s-a"]
+        );
+    }
 
     #[test]
     fn urls_are_extracted_without_trailing_punctuation() {

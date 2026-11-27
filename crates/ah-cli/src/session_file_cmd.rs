@@ -290,6 +290,15 @@ pub enum SessionFileAgent {
     /// no Muse log: a Muse conversation is continued or forked through its
     /// session host (MSP `session/fork`), not by editing the log.
     Muse,
+    /// ZCode: `<data root>/.zcode/cli/db/db.sqlite`, one SQLite store for
+    /// every session of a home, with OpenCode's message/part schema
+    /// (read-only; `ah_agents::session_watchers::zcode`). Agent Harbor writes
+    /// no ZCode store until the ZCode campaign's M10.
+    Zcode,
+    /// MiniMax Code: `<data-dir>/v2/sessions/<YYYY>/<MM>/<DD>/<time>-session_<b64>/messages.jsonl`
+    /// (`ah_agents::session_watchers::minimax_code`; written by
+    /// `ah_agents::minimax_code_session`).
+    MinimaxCode,
 }
 
 /// A native session file found by directory discovery.
@@ -1775,7 +1784,9 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
         | SessionEvent::AgentSessionReport(_)
         | SessionEvent::LlmUsageTiming(_)
         | SessionEvent::SessionDeepResearchCompleted(_)
-        | SessionEvent::AgentCacheReport(_) => None,
+        | SessionEvent::AgentCacheReport(_)
+        // The derived prevented-halts level (PHM-AREQ1), not a timeline item.
+        | SessionEvent::PreventedHalts(_) => None,
     }
 }
 
@@ -2349,6 +2360,12 @@ pub(crate) async fn create_watcher(
             }
             SessionFileAgent::Zed => Box::new(ZedSessionWatcher::new(path.to_path_buf())),
             SessionFileAgent::Muse => Box::new(MuseSessionWatcher::new(path.to_path_buf())),
+            SessionFileAgent::Zcode => Box::new(
+                ah_agents::session_watchers::zcode_session_watcher(path.to_path_buf()),
+            ),
+            SessionFileAgent::MinimaxCode => Box::new(
+                ah_agents::session_watchers::MinimaxCodeSessionWatcher::new(path.to_path_buf()),
+            ),
         };
         return Ok((watcher, agent));
     }
@@ -3224,6 +3241,12 @@ fn looks_like_session_file_for_agent(path: &Path, agent: SessionFileAgent) -> bo
             ZedStoreFile::of_path(path).is_some_and(ZedStoreFile::is_session_source)
         }
         SessionFileAgent::Muse => file_name == "session.jsonl",
+        SessionFileAgent::Zcode => {
+            ah_agents::session_watchers::is_zcode_session_store(&path.to_string_lossy())
+        }
+        SessionFileAgent::MinimaxCode => {
+            ah_agents::session_watchers::is_minimax_code_session_log(&path.to_string_lossy())
+        }
     }
 }
 
@@ -3302,6 +3325,18 @@ pub(crate) fn writer_for_agent(
                  its session host (MSP session/fork); converting or exporting to Muse is not \
                  supported"
             )
+        }
+        SessionFileAgent::Zcode => {
+            bail!(
+                "ZCode session stores are read-only here until Agent Harbor's ZCode session \
+                 writer exists (milestones/2026-11-23-Zai-ZCode-Integration.milestones.org M10); \
+                 converting or exporting to ZCode is not supported"
+            )
+        }
+        // Writes a `messages.jsonl`; resuming it under a new session id also
+        // needs MiniMax Code's database rows (`ah_agents::minimax_code_session`).
+        SessionFileAgent::MinimaxCode => {
+            Box::new(ah_agents::minimax_code_session::MinimaxCodeSessionWriter::new())
         }
     };
     Ok(writer)
@@ -3749,6 +3784,8 @@ impl SessionFileAgent {
             SessionFileAgent::Windsurf => "windsurf",
             SessionFileAgent::Zed => "zed",
             SessionFileAgent::Muse => "muse",
+            SessionFileAgent::Zcode => "zcode",
+            SessionFileAgent::MinimaxCode => "minimax-code",
         }
     }
 
@@ -3793,6 +3830,11 @@ impl SessionFileAgent {
                 "expected session.jsonl files (as under \
                  ~/.local/share/muse/sessions/<YYYY>/<MM>/<DD>/<id>/)"
             }
+            SessionFileAgent::Zcode => "expected the .zcode/cli/db/db.sqlite store (as under ~/)",
+            SessionFileAgent::MinimaxCode => {
+                "expected messages.jsonl files (as under \
+                 ~/.minimax/v2/sessions/<YYYY>/<MM>/<DD>/<time>-session_<id>/)"
+            }
         }
     }
 
@@ -3820,7 +3862,9 @@ impl SessionFileAgent {
             | SessionFileAgent::CopilotChat
             | SessionFileAgent::Windsurf
             | SessionFileAgent::Zed
-            | SessionFileAgent::Muse => "jsonl",
+            | SessionFileAgent::Muse
+            | SessionFileAgent::Zcode
+            | SessionFileAgent::MinimaxCode => "jsonl",
         }
     }
 
@@ -3840,6 +3884,8 @@ impl SessionFileAgent {
             SessionFileAgent::Windsurf => AgentType::Windsurf,
             SessionFileAgent::Zed => AgentType::Zed,
             SessionFileAgent::Muse => AgentType::Muse,
+            SessionFileAgent::Zcode => AgentType::Zcode,
+            SessionFileAgent::MinimaxCode => AgentType::MinimaxCode,
         }
     }
 
@@ -3859,9 +3905,9 @@ impl SessionFileAgent {
             AgentType::Windsurf => Some(SessionFileAgent::Windsurf),
             AgentType::Zed => Some(SessionFileAgent::Zed),
             AgentType::Muse => Some(SessionFileAgent::Muse),
-            // `ah session import` reads no ZCode store until the ZCode
-            // campaign's M8 adds `SessionFileAgent::Zcode` with its watcher.
-            AgentType::Zcode | AgentType::MockAgent | AgentType::Unknown(_) => None,
+            AgentType::Zcode => Some(SessionFileAgent::Zcode),
+            AgentType::MinimaxCode => Some(SessionFileAgent::MinimaxCode),
+            AgentType::MockAgent | AgentType::Unknown(_) => None,
         }
     }
 }
@@ -3930,6 +3976,7 @@ mod tests {
                             | SessionFileAgent::Windsurf
                             | SessionFileAgent::Zed
                             | SessionFileAgent::Muse
+                            | SessionFileAgent::Zcode
                     ),
                     "{}",
                     agent.as_str()

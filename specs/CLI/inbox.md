@@ -31,6 +31,21 @@ names its hub.
 > [Fleet-Monitoring.md](../Fleet-Monitoring.md) (draft) writes `--hub` for
 > `ah agent monitor` and relies on the three commands taking the same option.
 
+## ah inbox answer, route and approve
+
+☐ Proposed (2026-11-25), not approved
+([Manager-Agent.md → FM-AREQ54](../Manager-Agent.md#fm-areq54-the-manager-answers-and-approves-inbox-items-with-ah-inbox)).
+The commands a Manager (or a script) uses to act on an item, each a client of an existing route:
+
+```text
+ah inbox answer <ITEM_ID> <TEXT>     POST /api/v1/sessions/{sessionId}/feedback/{requestId}/respond
+ah inbox approve <ITEM_ID>           POST /api/v1/sessions/{id}/permissions/{reqId}
+ah inbox route <ITEM_ID> <SESSION>   POST /api/v1/sessions/{id}/prompt
+```
+
+☐ Open: what `route` means. No route re-assigns an inbox item today, so it is only a prompt to
+another session unless the operator specifies more. `--hub <NAME>` as for `list`.
+
 ## ah inbox list
 
 ```text

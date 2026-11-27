@@ -90,7 +90,7 @@ use ah_project_materializer::{
     Isolation, PreparerDirs, PreparerOptions, ProjectMaterializerClient,
     ProjectMaterializerPreparer,
 };
-use ah_session_view::{CowProvider, SessionViewStore};
+use ah_session_subset::{CowProvider, SessionSubsetStore};
 use ah_starting_point::branch_maintenance::{BranchMaintenancePolicy, backoff_for_failure};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -116,14 +116,14 @@ const PROVIDER_LEASE_SECS: u64 = 3600;
 /// owns. ZFS is a Linux provider with experimental macOS support, so only
 /// its daemon client is gated to those two.
 ///
-/// Known defect: session views are not yet wired to the platform's real
+/// Known defect: session subsets are not yet wired to the platform's real
 /// providers, the `ah_fs_snapshots::provider_for` selection (AgentHarborFS
 /// on all three operating systems through FUSE, WinFsp or FSKit; Btrfs on
 /// Linux; ZFS on Linux with experimental macOS support). Tracked in
-/// `issues/2026-11-20-session-views-select-only-zfs-and-never-agentharborfs-or-btrfs.org`.
+/// `issues/2026-11-20-session-subsets-select-only-zfs-and-never-agentharborfs-or-btrfs.org`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn copy_on_write_provider(owner: String) -> Option<Arc<dyn CowProvider>> {
-    Some(Arc::new(ah_session_view::ZfsDaemonProvider::new(
+    Some(Arc::new(ah_session_subset::ZfsDaemonProvider::new(
         ah_fs_snapshots_daemon::client::DaemonClient::new(),
         owner,
         PROVIDER_LEASE_SECS,
@@ -133,7 +133,7 @@ fn copy_on_write_provider(owner: String) -> Option<Arc<dyn CowProvider>> {
 /// Without the ZFS daemon client (Windows included) no provider is wired in
 /// yet, so preparation takes the spec's fallback path, materializing only the
 /// selected closure (`specs/Workspace-Repositories.md` § "Full workspace
-/// starting points and session views"). This is the known defect above, not
+/// starting points and session subsets"). This is the known defect above, not
 /// the design: AgentHarborFS serves Windows through WinFsp.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn copy_on_write_provider(_owner: String) -> Option<Arc<dyn CowProvider>> {
@@ -701,8 +701,9 @@ impl NamedStartingPointMaintenance {
                     .ok()
                     .filter(|id| !id.is_empty())
                     .unwrap_or_else(|| "ah-local".to_string());
-                let views = SessionViewStore::new(state.views_dir(), copy_on_write_provider(owner))
-                    .map_err(|error| error.to_string())?;
+                let views =
+                    SessionSubsetStore::new(state.subsets_dir(), copy_on_write_provider(owner))
+                        .map_err(|error| error.to_string())?;
                 let client = ProjectMaterializerClient::new(materializer)
                     .map_err(|error| format!("cannot use the plain Git materializer: {error}"))?;
                 let preparer = Preparer::new(
@@ -774,7 +775,7 @@ impl NamedStartingPointMaintenance {
 }
 
 /// The preparation state of organization `org_id` below `state_dir`.
-fn tenant_root(state_dir: &Path, org_id: &str) -> Result<PathBuf, String> {
+pub(crate) fn tenant_root(state_dir: &Path, org_id: &str) -> Result<PathBuf, String> {
     // An organization id names one directory and nothing else.
     let safe = !org_id.is_empty()
         && org_id != "."

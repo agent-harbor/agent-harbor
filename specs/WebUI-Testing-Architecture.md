@@ -312,12 +312,21 @@ are page Views over the `@agent-harbor/platform-contract/admin` pages, given
 the admin calls through `useAdminPlatformApi`
 (`pages/admin/platform-services-context.tsx`); a story gives them
 `createStandInAdminPlatformApi` (`stand-ins/admin.ts`), and without the
-platform submodule they show the contract's notice. The hosted account
+platform submodule they show the contract's notice. The portal's platform
+pages (billing and the other organization pages) are page Views over page
+ViewModels handed the platform-contract page's calls and the viewer's
+organization, through `usePortalPlatformServices`
+(`pages/portal/platform-services-context.tsx`, `stand-ins/portal-platform.ts`
+in stories); a viewer in no organization sees `NoOrganization`. The hosted account
 forms (sign-in, sign-up, password reset) are one page View,
 `AuthFormPageView` over `createAuthFormPageVM`, over the platform's forms
 behind the `@agent-harbor/platform-contract/auth` seam, given the account
 calls through the auth page services (`api`, `stand-ins/auth.ts` in
-stories).
+stories). The hub's own sign-in pages (`/auth/password`, `/auth/passkey`)
+are `PasswordSignInPageView` and `PasskeySignInPageView` over their page
+ViewModels, given the hub's sign-in endpoints, WebAuthn and the page's
+address through `useSignInPageServices` (`stand-ins/sign-in.ts` in the
+`Pages/Sign In` stories).
 
 ### Components Needing ViewModel Extraction
 
@@ -406,7 +415,21 @@ ViewModel object, a layout or a variant of a component.
 - _Observed:_ for pages, `webui/app/src/architecture/page-architecture.test.ts`
   (WTA-AREQ6 rule 3: a page story renders the production page View and defines
   no component of its own) and the parity tests of WTA-AREQ7. Component
-  stories are not checked yet.
+  stories: the same test's rule 6 (`checkComponentStory` in
+  `page-architecture-rules.ts`) flags a story file that hand-writes a
+  ViewModel (an object literal typed, cast or `satisfies` as a `*VM` /
+  `*ViewModel`, or a `vm` argument or prop given an object literal) or that
+  takes its data from neither a stand-in module (`stand-ins/`, or the story
+  frame over them) nor a production ViewModel factory (`create…VM`,
+  `build…VM`). A presentational component (its props its whole interface,
+  no ViewModel or service behind it: an icon, a tooltip, a toast, a chip;
+  `PRESENTATIONAL_COMPONENTS`) passes its props. The files that break it
+  today are the allowlist's `componentStory` entry, which only shrinks; a
+  file leaves it by building over the stand-ins, or is dropped when a page
+  story already shows its states (`Sign In/Password` became `Pages/Sign In`
+  states, `Onboarding/OnboardingThemeStep` became `Pages/Welcome`, and the progress
+  viewer's story became the `Pages/TaskDetails` stories Pie Popup and Pie
+  Popup Sessions).
 
 #### WTA-AREQ11: Every interaction on a story works as it does in the product
 
@@ -892,10 +915,11 @@ own page or layout components.
   frame (`stories/app-page-frame.tsx`) or a page View. The rules ship with an allowlist of the files that
   violate them today (55 page routes and 8 page stories on 2026-11-05, the
   task details page and the dashboard among them; 50 routes and 6 page
-  stories on 2026-11-24, no page View or ViewModel); a second test fails when the allowlist grows
-  or names a file that no longer violates, so it only shrinks. Each page's
-  extraction removes its own entry; pages outside the task details page and the
-  dashboard migrate under their owners. A deliberately violating fixture proves
+  stories on 2026-11-24, no page View or ViewModel; empty since 2026-11-24:
+  every route renders a page View and every page story a production page
+  View); a second test fails when the allowlist grows or names a file that
+  no longer violates, so it only shrinks, and with it empty any new
+  violation fails. A new page starts as a page View over a page ViewModel. A deliberately violating fixture proves
   each rule can fail.
 - _Observed:_ the test itself, including one failing fixture per rule.
 

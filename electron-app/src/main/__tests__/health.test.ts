@@ -168,7 +168,6 @@ const SUCCESS_JSON: Record<string, string> = {
   'fix-daemon': JSON.stringify({
     action: 'fix-daemon',
     before: 'other',
-    eligible_before: true,
     outcome: 'restarted',
     changes: [{ action: 'restart-daemon', outcome: 'done' }],
     next_steps: [],

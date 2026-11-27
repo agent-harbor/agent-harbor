@@ -1,0 +1,91 @@
+#+TITLE: A retained data volume attached to a new instance fails the payload pickup and leaves the operator no break-glass key
+
+* Issue
+  :PROPERTIES:
+  :status: resolved 2026-11-26 (decision L, option (b), approved 2026-11-26 by operator, relayed by fm-mgr: a retained volume with a different payload keeps its staged state and still installs the new launcher document's creator key; spec Runtime Selection section 5 and 8 amended; VM case in the retained machine)
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor =cloud-launchers= at =78c14b6e55=, the real packaged x86_64 image (=nix build .#ah-oss-hub-image=) booted under QEMU/KVM with a NoCloud seed from the real renderer (milestones/2026-10-22-One-Click-Cloud-Launchers.milestones.org, M6 note REAL IMAGE BOOT, DECISION A (2026-11-25))
+  :area: crates/ah-cli/src/server/bootstrap_from_carrier.rs (=matching_transient_handoff=, =run_bootstrap=), nix/ah-oss-hub-appliance.nix (=ah-bootstrap-from-carrier=), specs/Cloud-VM-Bootstrap-Wire.md section 4, specs/One-Click-Cloud-Launchers.md (Runtime Selection section 5, retained volume)
+  :END:
+
+* Observed
+
+  Scenario: a hub is launched (AWS-style seed, internal CA, SQLite), then powered
+  off; a NEW instance (fresh root disk, so a new cloud-init instance id) is
+  launched with the same data volume and a launcher document of the same
+  parameters (only the =vm_id= differs; the =bootstrap.json= payload therefore
+  differs). The same happens when the launcher parameters differ.
+
+  - The runtime selector behaves as specified: it applies the record
+    ("from the record of ..."), keeps the CA root, ignores a changed file and
+    reports the drift.
+  - =ah-bootstrap-from-carrier.service= FAILS on the new instance, on every
+    boot of it:
+
+    : ah-bootstrap[1267]: Error: transient bootstrap handoff `/var/lib/ah/bootstrap.json`
+    : differs from staged state `/var/lib/ah/enrollment-daemon/bootstrap.json`;
+    : refusing to discard either credential
+
+    The unit stays =failed= (it is in =systemctl --failed=), and the handoff
+    =/var/lib/ah/bootstrap.json= (root-owned, 0600, the new launch's credential)
+    stays on the volume.
+  - The new instance's creator key is NOT written to =/home/admin/.ssh/authorized_keys=,
+    because that write happens only in the paths that run after the comparison
+    (=write_authorized_key= is reached only for a /matching/ handoff). The root
+    disk is new, so no key from the earlier instance exists either. Result: =ssh
+    admin@host= answers =Permission denied (publickey)= although the launcher
+    supplied the operator's key; the hub itself is up (selection, nginx, REST),
+    but the operator cannot log in to read its token (=sudo ah server
+    bootstrap-token=), to run =hub-select --reset= or to read any message. The
+    only way in found was a second operator key delivered by an extra cloud-init
+    =write_files= entry (a seed the real launchers do not produce).
+  - Nothing else regresses: the CA root, record, enrollment registry and data
+    are intact; the hub serves.
+
+  Evidence (scratchpad of the session): =rb2/= (in the session scratchpad) =e2.serial.log.keep=
+  (login refused), =e3.diag.log= (the journal lines above, the root-owned
+  handoff on the volume), =e3.state.txt= against =a.state-boot1.txt=,
+  =e4.evidence.log=. The NixOS VM check =ah-oss-hub-appliance-boot-test= covers a
+  retained volume with the SAME payload, which is why it passes.
+
+* Expected
+
+  The spec states the intent in two places and neither says what the appliance
+  must do with a different payload:
+
+  - One-Click-Cloud-Launchers.md (Runtime Selection section 5) says a retained
+    volume "follows" to a new instance and a launcher's other parameters must not
+    cause an outage; it is silent on the payload.
+  - Cloud-VM-Bootstrap-Wire.md section 4 keys re-run on a durable
+    =bootstrap.done= recording =instance_id=/=ah_owner_nonce=, and says an
+    identity that differs is a clone/restore to be scrubbed and re-enrolled
+    (section 4.1). The appliance does not implement =bootstrap.done=; the code
+    comment on =matching_transient_handoff= says "A different payload ... requires
+    the instance-identity reconciliation described by the wire specification.
+    Failing closed is safer".
+
+  So the decision needed is what a hub on a retained volume does with the new
+  launch's payload:
+
+  1. Install the new launch's creator key from the root-owned transient handoff
+     (it is root-owned and was written by cloud-init: the property the matching
+     rule checks for the staged copy does not apply to it) so the operator can
+     log in, keep the volume's staged payload and enrollment registry as they are
+     (the volume is the identity), scrub the handoff, and succeed; or
+  2. Treat it as section 4.1 (re-enroll: scrub the inherited identity, enroll with
+     the new payload); or
+  3. Keep refusing, but still install the creator key and say so on the serial
+     console, so the failure is not a lockout.
+
+  Whichever is chosen, a failed pickup must not leave the operator without the
+  key the launcher gave, and the unit must not fail on every later boot.
+
+  Not decided or changed here: the credential model (which payload wins on the
+  volume) is a spec decision, and an agent cannot approve it.
+
+* Reproduce
+
+  Boot the image twice with the same data disk and a fresh root disk and a seed
+  per boot made by =render_launcher_cloud_config= (different =vm_id=); on the
+  second boot =journalctl -u ah-bootstrap-from-carrier= shows the error above and
+  =ssh admin@host= is refused.

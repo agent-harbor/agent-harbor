@@ -280,6 +280,18 @@ async fn spawn_unhealthy_sessions_rest() -> Result<(RestEndpoint, tokio::task::J
     ))
 }
 
+/// A live but stale daemon's control socket: it accepts, and holds each
+/// connection until the client closes it, as a real daemon does.
+///
+/// Dropping the stream on accept made the client's check of the listener's
+/// kernel credentials (`ah_ipc::connect_trusted`) race the drop on macOS:
+/// Darwin answers `LOCAL_PEERPID` with `ENOTCONN` once the server end is
+/// closed, so the client refused the socket ("the connection carries no
+/// kernel peer credentials") instead of treating the daemon as stale. Linux
+/// keeps `SO_PEERCRED` after the peer closes. The same fixture fix is in
+/// `daemon_discovery.rs` (`hold_until_client_closes`); XNU's handling is in
+/// `uipc_ctloutput`:
+/// https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/uipc_usrreq.c
 async fn spawn_fake_control_socket(path: &std::path::Path) -> Result<tokio::task::JoinHandle<()>> {
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent)
@@ -290,8 +302,11 @@ async fn spawn_fake_control_socket(path: &std::path::Path) -> Result<tokio::task
     let listener = tokio::net::UnixListener::bind(path)
         .with_context(|| format!("bind fake control socket {}", path.display()))?;
     Ok(tokio::spawn(async move {
-        while let Ok((stream, _addr)) = listener.accept().await {
-            drop(stream);
+        while let Ok((mut stream, _addr)) = listener.accept().await {
+            tokio::spawn(async move {
+                // EOF (the client dropped its end) or an error ends the hold.
+                let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
+            });
         }
     }))
 }
@@ -759,6 +774,7 @@ async fn discovery_returns_rest_endpoint_after_cold_spawn() {
         expected_version: None,
         version_match: ah_server::client::PayloadVersionMatch::Exact,
         overall_timeout: DAEMON_READY_TIMEOUT,
+        launchd_registration: None,
     };
 
     let counter_for_closure = counter.clone();

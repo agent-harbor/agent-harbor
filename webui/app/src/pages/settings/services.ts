@@ -8,6 +8,10 @@
  * live set, the stories and tests a stand-in (`stand-ins/settings.ts`).
  */
 
+import type { TelemetryBadgeClient } from '@agent-harbor/webui-shared/services/telemetry-badge-client';
+import type { TelemetryHealthClient } from '@agent-harbor/webui-shared/services/telemetry-health-client';
+
+import type { BadgeClipboard } from '../../components/telemetry/TelemetryBadgeSettings';
 import type { apiClient } from '../../lib/api';
 import type { startBrowserVoiceCapture } from '../../lib/voice/audio-capture';
 import type { createAssistantAudioPlayback } from '../../lib/voice/assistant-audio-playback';
@@ -27,10 +31,23 @@ export type SettingsApi = Pick<
   | 'removeExtra'
   | 'getExtraDefaults'
   | 'setExtraDefaults'
+  | 'getCapabilityPolicy'
+  | 'listCapabilities'
+  | 'listPolicyPresets'
+  | 'previewCapabilityPolicy'
+  | 'patchCapabilityPolicy'
+  | 'listPendingSettlements'
+  | 'settlePendingRequests'
 >;
 
 export interface SettingsServices {
   api: SettingsApi;
+  /** The Telemetry tab's OpenTelemetry export health and self-test. */
+  telemetryHealth: Pick<TelemetryHealthClient, 'getStatus' | 'runTestExport'>;
+  /** The Public Badge tab's settings. */
+  telemetryBadge: Pick<TelemetryBadgeClient, 'getConfig' | 'putConfig'>;
+  /** The badge snippet's clipboard; absent: the browser's (`navigator.clipboard`). */
+  clipboard?: BadgeClipboard | null;
   voice: {
     /** Starts capturing the microphone for a call. */
     startCapture: typeof startBrowserVoiceCapture;

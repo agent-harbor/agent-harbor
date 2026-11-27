@@ -1882,6 +1882,65 @@ fn sds7_the_state_of_a_named_daemon_is_hidden() {
     }
 }
 
+/// SDS3 plan step 2 (`specs/Encrypted-Chat-History-Database.md` § "Who
+/// loads the daemon key", "Plan: switching keying on in release builds"):
+/// the daemon key's Linux key file, `daemon-db.key` beside `daemon.sqlite`,
+/// is unreadable to a sandboxed agent, in a release build's layout, a
+/// development build's per-worktree one and for a daemon the launcher names;
+/// and the agent's environment carries the agent-sandbox marker
+/// (`AH_AGENT_SANDBOX=1`), so the Agent Harbor processes it runs never try to
+/// load the key. The control is a sibling file in the same directory that the
+/// sandbox does not hide: it is readable, so the key file's hiding is the
+/// sensitive set's doing, not a hidden directory.
+#[test]
+fn sds3_the_daemon_key_file_is_hidden_and_the_sandbox_is_marked() {
+    let (mut log, log_path) = test_log("sds3-daemon-key-file");
+    const KEY_CONTENT: &str = "invented-daemon-key-file-content";
+    const CONTROL_CONTENT: &str = "invented-daemon-directory-sibling";
+    let mut failures = Vec::new();
+    for layout in ["release", "development", "named"] {
+        for static_mode in [false, true] {
+            let fixture = ConfigFixture::new(&mut log);
+            let fixture = match layout {
+                "development" => fixture.in_dev_mode(&mut log),
+                "named" => fixture.with_named_daemon(),
+                _ => fixture,
+            };
+            let dir = fixture.daemon_dir();
+            fs::create_dir_all(&dir).unwrap();
+            let key_file = dir.join(ah_local_db::history::migration::DAEMON_DB_KEY_FILE_NAME);
+            fs::write(&key_file, KEY_CONTENT).unwrap();
+            let sibling = dir.join("sds3-control.txt");
+            fs::write(&sibling, CONTROL_CONTENT).unwrap();
+            let script = format!(
+                "if grep -q '{KEY_CONTENT}' '{0}' 2>/dev/null; then echo daemon-key-readable; \
+                 else echo daemon-key-hidden; fi; \
+                 if grep -q '{CONTROL_CONTENT}' '{1}' 2>/dev/null; then echo sibling-readable; \
+                 else echo sibling-hidden; fi; \
+                 echo \"sandbox-marker=${{{2}:-unset}}\"",
+                key_file.display(),
+                sibling.display(),
+                ah_local_db::daemon_db_key::AGENT_SANDBOX_ENV,
+            );
+            let lines = fixture.run_agent(static_mode, &script, &mut log, &log_path);
+            writeln!(log, "{layout} static={static_mode}: {lines:?}").unwrap();
+            for expected in ["daemon-key-hidden", "sibling-readable", "sandbox-marker=1"] {
+                if !lines.iter().any(|line| line == expected) {
+                    failures.push(format!(
+                        "{layout} static={static_mode}: expected {expected} in {lines:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "the daemon key file or the sandbox marker:\n{}\n(log: {})",
+        failures.join("\n"),
+        log_path.display()
+    );
+}
+
 /// SDS9 (`specs/Sensitive-Data-Sources.md` § "Session availability", the
 /// `sensitive-data` set): the local stores of the mail and chat clients
 /// whose history the daemon's adapters serve are hidden in the real Linux
@@ -2442,6 +2501,7 @@ fn sds10_task_request() -> ah_rest_api_contract::CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     }
 }

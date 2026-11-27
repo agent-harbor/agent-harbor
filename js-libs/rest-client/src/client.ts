@@ -31,6 +31,7 @@
 
 import { ApiClientError, assertDeliveryAccepted } from './errors.js';
 import type {
+  OriginFrontEnd,
   ApproveBudgetRequest,
   ApproveBudgetResponse,
   InboxResponse,
@@ -212,6 +213,12 @@ import type {
   CreateLoginRequest,
   ApprovalRequest,
   ApprovalRequestListResponse,
+  CapabilityPolicy,
+  CapabilityPolicyUpdate,
+  CapabilitySummary,
+  PendingSettlements,
+  PolicyPreview,
+  PresetDescription,
   ApprovalDecisionRequest,
   PersonPasskeyAssertion,
   PersonPasskeyAssertionOptionsRequest,
@@ -1105,6 +1112,14 @@ export interface ApiClientOptions {
    * Useful for testing or for environments where global fetch is not available.
    */
   fetch?: typeof fetch;
+
+  /**
+   * The front-end this client belongs to (`webui`, an extension's front-end
+   * id, ...). `createTask` sends it as the request's `originFrontEnd` when the
+   * request names none, so every session the front-end starts records it
+   * (specs/Session-Lifecycle.md FES-AREQ10).
+   */
+  originFrontEnd?: OriginFrontEnd;
 }
 
 // =============================================================================
@@ -1130,6 +1145,8 @@ export class ApiClient {
   private readonly baseUrl: string;
   private readonly headers: Record<string, string>;
   private readonly fetchFn: typeof fetch;
+  /** See {@link ApiClientOptions.originFrontEnd}. */
+  private readonly originFrontEnd: OriginFrontEnd | undefined;
   /**
    * Browser-selected team routing hint. It is deliberately mutable because the
    * singleton WebUI client survives route navigation. The server treats the
@@ -1150,12 +1167,14 @@ export class ApiClient {
       // Use arrow function wrapper to avoid "Illegal invocation" errors
       // that occur when fetch loses its window context
       this.fetchFn = (...args: Parameters<typeof fetch>) => fetch(...args);
+      this.originFrontEnd = undefined;
     } else {
       this.baseUrl = options.baseUrl.replace(/\/$/, '');
       this.headers = options.headers ?? {};
       // Wrap custom fetch or default fetch to preserve context
       const baseFetch = options.fetch ?? fetch;
       this.fetchFn = (...args: Parameters<typeof fetch>) => baseFetch(...args);
+      this.originFrontEnd = options.originFrontEnd;
     }
   }
 
@@ -1331,9 +1350,13 @@ export class ApiClient {
    * @throws ApiClientError if the request fails
    */
   async createTask(data: CreateTaskRequest): Promise<CreateTaskResponse> {
+    const body: CreateTaskRequest =
+      data.originFrontEnd === undefined && this.originFrontEnd !== undefined
+        ? { ...data, originFrontEnd: this.originFrontEnd }
+        : data;
     return this.request('/tasks', {
       method: 'POST',
-      body: JSON.stringify(data),
+      body: JSON.stringify(body),
     });
   }
 
@@ -6574,6 +6597,116 @@ export class ApiClient {
     return this.request(`/approval-requests/${encodeURIComponent(requestId)}/withdraw`, {
       method: 'POST',
       body: JSON.stringify(reason ? { reason } : {}),
+    });
+  }
+
+  // ===========================================================================
+  // The capability policy (specs/Interactive-Login-Requests.md APR-AREQ7 to
+  // APR-AREQ11)
+  // ===========================================================================
+
+  /**
+   * The organization's policy and a workspace's (the tenant default without
+   * `workspace`). Backed by `GET /api/v1/capability-policy`.
+   */
+  async getCapabilityPolicy(workspace?: string): Promise<CapabilityPolicy[]> {
+    const query = workspace ? `?workspace=${encodeURIComponent(workspace)}` : '';
+    return this.request(`/capability-policy${query}`);
+  }
+
+  /**
+   * Sets the fields `update` names; the others keep their values. `revision`
+   * goes in `If-Match`, so a change based on an older revision is refused
+   * with 409. Backed by `PUT /api/v1/capability-policy/{scope}`.
+   */
+  async putCapabilityPolicy(
+    scope: 'org' | 'workspace',
+    update: CapabilityPolicyUpdate,
+    options: { workspace?: string; revision?: number } = {},
+  ): Promise<CapabilityPolicy> {
+    const query = options.workspace ? `?workspace=${encodeURIComponent(options.workspace)}` : '';
+    return this.request(`/capability-policy/${scope}${query}`, {
+      method: 'PUT',
+      body: JSON.stringify(update),
+      headers: options.revision === undefined ? {} : { 'If-Match': `"${options.revision}"` },
+    });
+  }
+
+  /**
+   * A JSON merge patch of the policy, in which `null` removes an entry.
+   * Backed by `PATCH /api/v1/capability-policy/{scope}`.
+   */
+  async patchCapabilityPolicy(
+    scope: 'org' | 'workspace',
+    patch: Record<string, unknown>,
+    options: { workspace?: string; revision?: number } = {},
+  ): Promise<CapabilityPolicy> {
+    const query = options.workspace ? `?workspace=${encodeURIComponent(options.workspace)}` : '';
+    return this.request(`/capability-policy/${scope}${query}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+      headers: {
+        'Content-Type': 'application/merge-patch+json',
+        ...(options.revision === undefined ? {} : { 'If-Match': `"${options.revision}"` }),
+      },
+    });
+  }
+
+  /**
+   * What a merge patch of the policy would change, without writing it: every
+   * capability whose effective effect would change, whether saving needs the
+   * person's confirmation (`os` or `passkey`), and the unattended entries with
+   * no limits. Backed by `POST /api/v1/capability-policy/{scope}/preview`.
+   */
+  async previewCapabilityPolicy(
+    scope: 'org' | 'workspace',
+    patch: Record<string, unknown>,
+    options: { workspace?: string; revision?: number } = {},
+  ): Promise<PolicyPreview> {
+    const query = options.workspace ? `?workspace=${encodeURIComponent(options.workspace)}` : '';
+    return this.request(`/capability-policy/${scope}/preview${query}`, {
+      method: 'POST',
+      body: JSON.stringify(patch),
+      headers: options.revision === undefined ? {} : { 'If-Match': `"${options.revision}"` },
+    });
+  }
+
+  /** The presets and their entries. Backed by `GET /api/v1/capability-policy/presets`. */
+  async listPolicyPresets(): Promise<PresetDescription[]> {
+    return this.request('/capability-policy/presets');
+  }
+
+  /**
+   * The capability registry; with `workspace` (`ws_<ULID>` or `default`)
+   * each capability's effects. Backed by `GET /api/v1/capabilities`.
+   */
+  async listCapabilities(workspace?: string): Promise<CapabilitySummary[]> {
+    const query = workspace ? `?workspace=${encodeURIComponent(workspace)}` : '';
+    return this.request(`/capabilities${query}`);
+  }
+
+  /**
+   * The pending requests the policy in force would settle. Backed by
+   * `GET /api/v1/capability-policy/workspace/pending-settlements`.
+   */
+  async listPendingSettlements(workspace?: string): Promise<PendingSettlements> {
+    const query = workspace ? `?workspace=${encodeURIComponent(workspace)}` : '';
+    return this.request(`/capability-policy/workspace/pending-settlements${query}`);
+  }
+
+  /**
+   * Settles the selected ones, each as the caller's own approval (with the
+   * per-request confirmation an approval by hand needs); nothing else is
+   * settled. Backed by `POST /api/v1/capability-policy/workspace/pending-settlements`.
+   */
+  async settlePendingRequests(
+    requestIds: string[],
+    workspace?: string,
+  ): Promise<PendingSettlements> {
+    const query = workspace ? `?workspace=${encodeURIComponent(workspace)}` : '';
+    return this.request(`/capability-policy/workspace/pending-settlements${query}`, {
+      method: 'POST',
+      body: JSON.stringify({ requestIds }),
     });
   }
 

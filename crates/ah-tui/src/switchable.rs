@@ -1260,6 +1260,12 @@ impl SwitchableSession {
         if changed {
             self.sync_status_widgets();
         }
+        // A widget's refused intent is said in the relay notice's place, in
+        // whichever view is shown (INT-AREQ7).
+        for notice in self.status_widgets.take_notices() {
+            self.native.status_template().announce_widget(notice.clone(), now);
+            self.activity.status_template().announce_widget(notice, now);
+        }
         let (template, view) = self.active_status_template(now);
         self.status_widgets.sync_viewer(
             self.viewed_session.as_deref(),
@@ -1854,6 +1860,14 @@ impl SwitchableSession {
     /// keeps catching up while the native viewer is shown.
     pub fn feed_session_event(&mut self, event: &ah_core::SessionEvent) -> bool {
         let changed = self.activity.handle_session_event(event);
+        // The session host's published prevented-halts count reaches BOTH
+        // views, like the snapshot mode does ([`Self::set_fs_snapshot_mode`]):
+        // the Activity model adopted it above, and the native viewer — which
+        // consumes no session events of its own, only PTY bytes and setters —
+        // is told here. Neither counts anything (PHM-AREQ1).
+        if let ah_core::SessionEvent::PreventedHalts { count, .. } = event {
+            self.native.set_halts_prevented(*count as usize);
+        }
         // Keep the native footer's `N% ctx` in lockstep with the Activity
         // model's.
         self.sync_native_context_percent();

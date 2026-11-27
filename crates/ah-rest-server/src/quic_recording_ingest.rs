@@ -19,7 +19,12 @@
 //! function:
 //!
 //! 1. Drops any record whose `event_idx <= acknowledged_seq` (HWM).
-//! 2. Persists survivors via `AhrEventWriterRegistry::write_raw_record`.
+//! 2. Persists survivors in batches via `AhrEventWriterRegistry::write_raw_records`
+//!    on the blocking pool: one AHR block per batch, never a blocking write
+//!    on the async worker (HHP-M5, audit row I12). A batch is written once
+//!    it holds [`BATCH_MAX_BYTES`] or [`BATCH_MAX_RECORDS`], and at EOF;
+//!    nothing is acknowledged before EOF, so a record still in a batch when
+//!    the stream breaks is one its peer sends again.
 //! 3. Bumps the `recordings_index.acknowledged_seq` row.
 //!
 //! Returns the post-ingest `acknowledged_seq` so the caller can reply
@@ -47,6 +52,33 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tracing::{debug, warn};
 
 use crate::ahr_events::{AhrEventWriterRegistry, events_ahr_path};
+
+/// The frame bytes a batch collects before it is written.
+pub const BATCH_MAX_BYTES: usize = 256 * 1024;
+/// The records a batch collects before it is written.
+pub const BATCH_MAX_RECORDS: usize = 1024;
+
+/// Write `batch` on the blocking pool; its records are gone from it after.
+async fn write_batch(
+    registry: &Arc<AhrEventWriterRegistry>,
+    session_id: &str,
+    batch: &mut Vec<Record>,
+) -> Result<usize> {
+    if batch.is_empty() {
+        return Ok(0);
+    }
+    let records = std::mem::take(batch);
+    let registry = Arc::clone(registry);
+    let session_id = session_id.to_string();
+    let (written, failure) =
+        tokio::task::spawn_blocking(move || registry.write_raw_records(&session_id, records))
+            .await
+            .context("joining the AHR batch write")?;
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(written),
+    }
+}
 
 /// Result of one QUIC ingest call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +134,8 @@ where
     let hwm: u64 = row.acknowledged_seq.max(0) as u64;
     let mut written: usize = 0;
     let mut max_written_seq: u64 = hwm;
+    let mut batch: Vec<Record> = Vec::new();
+    let mut batch_bytes = 0usize;
 
     loop {
         let mut len_buf = [0u8; 4];
@@ -147,15 +181,23 @@ where
             }
             max_written_seq = max_written_seq.max(ev_seq);
         }
-        registry.write_raw_record(session_id, record)?;
-        written += 1;
+        batch.push(record);
+        batch_bytes += len;
+        if batch_bytes >= BATCH_MAX_BYTES || batch.len() >= BATCH_MAX_RECORDS {
+            written += write_batch(&registry, session_id, &mut batch).await?;
+            batch_bytes = 0;
+        }
     }
+    written += write_batch(&registry, session_id, &mut batch).await?;
 
     if max_written_seq > hwm {
-        store
-            .bump_acknowledged_seq(session_id, max_written_seq as i64)
-            .await
-            .context("recordings_index bump_acknowledged_seq")?;
+        db.bump_acknowledged_seq_grouped(
+            session_id,
+            &events_path.to_string_lossy(),
+            max_written_seq as i64,
+        )
+        .await
+        .context("recordings_index bump_acknowledged_seq")?;
     }
 
     Ok(QuicIngestSummary {

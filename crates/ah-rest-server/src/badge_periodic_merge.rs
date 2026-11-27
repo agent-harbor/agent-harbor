@@ -51,10 +51,17 @@
 //!    ([`BadgeMergeObservation`], the round's confirmation time as its
 //!    timestamp) is applied to this machine's ledger through the update-only
 //!    rule for the candidate's owner
-//!    (`ah_local_db::BadgeLedgerStore::record_session_less_merges`), and,
-//!    when a [`BadgeObservationDelivery`] is installed (the daemon's upload
-//!    server under the user's credential), queued for
-//!    `POST /api/v1/user/badge-observations` and retried until delivered.
+//!    (`ah_local_db::BadgeLedgerStore::record_session_less_merges`), and
+//!    queued for `POST /api/v1/user/badge-observations` to each target of an
+//!    installed [`BadgeObservationDelivery`] that holds one of the request's
+//!    own sessions (D6: the `--remote-server` uploader's server, each
+//!    catalog server the daemon streams sessions to; never a server that
+//!    holds none of them). Each target has its own bounded queue, retried
+//!    each pass, the targets delivered concurrently.
+//!
+//! The cadence of the full pass and the lookback are
+//! [`DetectorSettings`] (`[badges] merge-detector-interval` and
+//! `merge-detector-lookback`, D7).
 //!
 //! **Privacy.** Nothing leaves the detector but the blinded fields of
 //! [`BadgeMergeObservation`]; the base branch, remote names, URLs and patch
@@ -104,8 +111,9 @@ pub const CONSUMER: &str = "badges";
 /// no badge.
 pub const MAX_CANDIDATE_AGE: Duration = Duration::from_secs(90 * 24 * 60 * 60);
 
-/// The most observations waiting for delivery; past it the oldest are
-/// dropped (logged). A restart re-derives them (module documentation).
+/// The most observations waiting for delivery to one target (each server has
+/// its own queue); past it the oldest are dropped (logged). A restart
+/// re-derives them (module documentation).
 const MAX_PENDING_DELIVERIES: usize = 4096;
 
 /// The longest one delivery attempt may take; past it the attempt counts as
@@ -122,87 +130,182 @@ const MAX_CACHED_PATCH_IDS: usize = 200_000;
 /// command line stays short on every platform.
 const PATCH_ID_BATCH: usize = 256;
 
-/// Where a daemon sends its session-less observations: the server that holds
-/// the user's badge ledger (the one the user's sessions upload their
-/// recordings to), under the user's own credential.
+/// The request's own sessions: the ids of the owner's sessions whose
+/// recorded events opened or updated the request or named its base branch
+/// (the sessions the fold read it from).
+pub type RequestSessions = BTreeSet<String>;
+
+/// Where a daemon sends its session-less observations: the servers that hold
+/// one of the request's own sessions, each under the access those sessions
+/// are streamed with (`specs/Public-Telemetry-Badges.md` §2 item 2,
+/// "Session-less merge observations", as amended for D6).
+///
+/// One delivery may stand for several servers (the daemon's catalog pool is
+/// one): each is a **target**, named by a string stable for as long as the
+/// server is configured, and has its own queue in the detector.
 #[async_trait]
 pub trait BadgeObservationDelivery: Send + Sync {
-    /// Whether this delivery carries `owner`'s observations: it holds that
-    /// user's credential, and the server applies an observation to the
-    /// caller's own rows only.
-    fn delivers_for(&self, owner: &BadgeOwner) -> bool;
+    /// The targets that hold one of `sessions` for `owner`, and so receive
+    /// that request's observation. Never a target that holds none of them:
+    /// a server must not learn of a request another server holds. Called
+    /// once per observed merge, off the async executor's hot path; may read
+    /// small files.
+    fn targets_for(&self, owner: &BadgeOwner, sessions: &RequestSessions) -> Vec<String>;
 
-    /// Deliver one request of at most [`MAX_BADGE_OBSERVATIONS`]; an error
-    /// leaves the observations queued for a later attempt.
-    async fn deliver(&self, request: &BadgeObservationsRequest) -> anyhow::Result<()>;
+    /// Whether `target` is still one this delivery can reach (still
+    /// configured). The detector drops the queue of a target that is not.
+    fn still_configured(&self, _target: &str) -> bool {
+        true
+    }
+
+    /// Deliver one request of at most [`MAX_BADGE_OBSERVATIONS`] to
+    /// `target`; an error leaves the observations queued for a later
+    /// attempt.
+    async fn deliver(&self, target: &str, request: &BadgeObservationsRequest)
+    -> anyhow::Result<()>;
 }
 
-/// The daemon's delivery over its REST client to the server it uploads its
-/// sessions' recordings to (`--remote-server`, signed in with `ah login`).
-/// The daemon is one user's machine, so every badge owner of its sessions
-/// (the local owner, or the user its tasks name) is the user whose
-/// credential the client carries; the server applies each observation to
-/// the caller's own rows only, so one of a request the caller has no row of
-/// changes nothing there.
+/// Which of the daemon's sessions one server holds: the record the daemon's
+/// upload path keeps of what that server acknowledged.
+pub trait StreamedSessions: Send + Sync {
+    /// Whether the server holds `session_id` (it acknowledged at least one
+    /// of its records and did not give it up).
+    fn holds(&self, session_id: &str) -> bool;
+}
+
+impl<F> StreamedSessions for F
+where
+    F: Fn(&str) -> bool + Send + Sync,
+{
+    fn holds(&self, session_id: &str) -> bool {
+        self(session_id)
+    }
+}
+
+/// A delivery over one REST client to one server: the server the daemon's
+/// M10 uploader streams its sessions' recordings to (`--remote-server`,
+/// signed in with `ah login`), under the same credential. An observation is
+/// delivered only when that server holds one of the request's sessions
+/// ([`StreamedSessions`]); the server applies it to the caller's own rows
+/// only.
 pub struct RestObservationDelivery {
+    target: String,
     client: ah_rest_client::RestClient,
+    streamed: Arc<dyn StreamedSessions>,
 }
 
 impl RestObservationDelivery {
-    /// A delivery through `client`, which carries the user's credential.
-    pub fn new(client: ah_rest_client::RestClient) -> Self {
-        Self { client }
+    /// A delivery to `target` through `client`, which carries the user's
+    /// credential, for the requests whose sessions `streamed` says the
+    /// server holds.
+    pub fn new(
+        target: impl Into<String>,
+        client: ah_rest_client::RestClient,
+        streamed: Arc<dyn StreamedSessions>,
+    ) -> Self {
+        Self {
+            target: target.into(),
+            client,
+            streamed,
+        }
     }
 }
 
 #[async_trait]
 impl BadgeObservationDelivery for RestObservationDelivery {
-    fn delivers_for(&self, _owner: &BadgeOwner) -> bool {
-        true
+    fn targets_for(&self, _owner: &BadgeOwner, sessions: &RequestSessions) -> Vec<String> {
+        if sessions.iter().any(|session| self.streamed.holds(session)) {
+            vec![self.target.clone()]
+        } else {
+            Vec::new()
+        }
     }
 
-    async fn deliver(&self, request: &BadgeObservationsRequest) -> anyhow::Result<()> {
+    async fn deliver(
+        &self,
+        target: &str,
+        request: &BadgeObservationsRequest,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(target == self.target, "not this delivery's target");
         Ok(self.client.post_badge_observations(request).await?)
     }
 }
 
-/// Where the daemon installs its [`BadgeObservationDelivery`]; empty by
-/// default (a server, or a daemon with no upload server), in which case the
-/// observations are applied to this machine's ledger only. Cloning shares
-/// it.
+/// Where the daemon installs its [`BadgeObservationDelivery`]s, by name
+/// (`remote-server`, `servers`); empty by default (a server, or a daemon
+/// with no upload server), in which case the observations are applied to
+/// this machine's ledger only. Cloning shares it.
 #[derive(Clone, Default)]
 pub struct BadgeObservationDeliverySlot {
-    inner: Arc<RwLock<Option<Arc<dyn BadgeObservationDelivery>>>>,
+    inner: Arc<RwLock<BTreeMap<String, Arc<dyn BadgeObservationDelivery>>>>,
 }
 
 impl std::fmt::Debug for BadgeObservationDeliverySlot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BadgeObservationDeliverySlot")
-            .field("installed", &self.get().is_some())
+            .field(
+                "installed",
+                &self.all().into_iter().map(|(name, _)| name).collect::<Vec<_>>(),
+            )
             .finish()
     }
 }
 
 impl BadgeObservationDeliverySlot {
-    /// Install `delivery`, replacing any installed one.
-    pub fn install(&self, delivery: Arc<dyn BadgeObservationDelivery>) {
-        *self.inner.write().unwrap_or_else(|poison| poison.into_inner()) = Some(delivery);
+    /// Install `delivery` under `name`, replacing one installed under it.
+    pub fn install(&self, name: &str, delivery: Arc<dyn BadgeObservationDelivery>) {
+        self.inner
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(name.to_string(), delivery);
     }
 
-    /// The installed delivery, if any.
-    pub fn get(&self) -> Option<Arc<dyn BadgeObservationDelivery>> {
-        self.inner.read().unwrap_or_else(|poison| poison.into_inner()).clone()
+    /// The installed deliveries, by name.
+    pub fn all(&self) -> Vec<(String, Arc<dyn BadgeObservationDelivery>)> {
+        self.inner
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .iter()
+            .map(|(name, delivery)| (name.clone(), Arc::clone(delivery)))
+            .collect()
+    }
+
+    /// Whether any delivery is installed.
+    pub fn is_empty(&self) -> bool {
+        self.inner.read().unwrap_or_else(|poison| poison.into_inner()).is_empty()
     }
 }
 
-/// The detector's cadences.
+/// One delivery queue's key: the installed delivery's name and its target.
+type QueueKey = (String, String);
+
+/// The detector's cadences: `[badges] merge-detector-interval` and
+/// `merge-detector-lookback` (`specs/Configuration.md` § "`[badges]`
+/// Section"), over these defaults.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetectorSettings {
     /// How often the candidates are folded again (a request a session just
-    /// opened becomes a candidate) and an undelivered observation is retried.
+    /// opened becomes a candidate), a full pass runs and an undelivered
+    /// observation is retried (`merge-detector-interval`, default 1m).
     pub candidate_refresh: Duration,
-    /// The oldest request watched ([`MAX_CANDIDATE_AGE`]).
+    /// The oldest request watched (`merge-detector-lookback`, default and at
+    /// most [`MAX_CANDIDATE_AGE`]).
     pub max_age: Duration,
+}
+
+impl DetectorSettings {
+    /// These settings with the validated `[badges]` section laid over them:
+    /// a key it sets replaces the setting, the rest stand. The lookback is
+    /// capped at [`MAX_CANDIDATE_AGE`] (validation already refuses more).
+    pub fn with_badges_settings(self, settings: &ah_config_types::badges::BadgesSettings) -> Self {
+        Self {
+            candidate_refresh: settings.merge_detector_interval.unwrap_or(self.candidate_refresh),
+            max_age: settings
+                .merge_detector_lookback
+                .unwrap_or(self.max_age)
+                .min(MAX_CANDIDATE_AGE),
+        }
+    }
 }
 
 impl Default for DetectorSettings {
@@ -241,10 +344,15 @@ pub struct PassReport {
     pub judged: usize,
     /// The merges observed.
     pub merges: Vec<DetectedMerge>,
-    /// Observations delivered to the remote ledger by this pass.
+    /// Observations delivered to the remote ledgers by this pass (all
+    /// targets).
     pub delivered: usize,
-    /// Observations still waiting for delivery.
+    /// Observations still waiting for delivery (all targets).
     pub pending_delivery: usize,
+    /// Observations delivered by this pass, by target.
+    pub delivered_to: BTreeMap<String, usize>,
+    /// Observations still waiting, by target.
+    pub pending_by_target: BTreeMap<String, usize>,
 }
 
 /// A candidate's identity: its owner, repository, forge and number.
@@ -278,6 +386,8 @@ fn fetcher_key(key: &CandidateKey) -> String {
 struct Watched {
     owner: BadgeOwner,
     candidate: MergeCandidate,
+    /// The request's own sessions (where its observation may be delivered).
+    sessions: RequestSessions,
     org_id: String,
     remote_id: String,
     /// The deciding commit it was last judged against, and the remote's
@@ -293,8 +403,8 @@ struct DetectorState {
     settled: BTreeSet<CandidateKey>,
     /// Blinded patch ids per `(org, remote)`.
     patch_ids: HashMap<(String, String), PatchIdCache>,
-    /// Observations waiting for delivery.
-    pending: Vec<BadgeMergeObservation>,
+    /// Observations waiting for delivery, one queue per target.
+    pending: BTreeMap<QueueKey, Vec<BadgeMergeObservation>>,
 }
 
 /// The next delivery request of the non-empty `pending` queue: its first
@@ -316,6 +426,45 @@ fn next_delivery(pending: &[BadgeMergeObservation]) -> BadgeObservationsRequest 
         }
         count /= 2;
     }
+}
+
+/// Deliver `queue` to `target` in requests of at most
+/// [`MAX_BADGE_OBSERVATIONS`] ([`next_delivery`]), each attempt bounded by
+/// [`DELIVERY_TIMEOUT`], stopping at the first failure. Answers how many were
+/// delivered and what is left.
+async fn deliver_queue(
+    delivery: &dyn BadgeObservationDelivery,
+    target: &str,
+    mut queue: Vec<BadgeMergeObservation>,
+) -> (usize, Vec<BadgeMergeObservation>) {
+    let mut delivered = 0;
+    while !queue.is_empty() {
+        let request = next_delivery(&queue);
+        let count = request.observations.len();
+        match tokio::time::timeout(DELIVERY_TIMEOUT, delivery.deliver(target, &request)).await {
+            Ok(Ok(())) => {
+                queue.drain(..count);
+                delivered += count;
+            }
+            Ok(Err(error)) => {
+                warn!(
+                    target = %target,
+                    pending = queue.len(),
+                    "badge merge detector: delivery refused; retried later: {error:#}"
+                );
+                break;
+            }
+            Err(_) => {
+                warn!(
+                    target = %target,
+                    pending = queue.len(),
+                    "badge merge detector: delivery timed out; retried later"
+                );
+                break;
+            }
+        }
+    }
+    (delivered, queue)
 }
 
 /// The periodic merge detector (module documentation).
@@ -402,7 +551,8 @@ impl PeriodicMergeDetector {
     async fn candidates(
         &self,
         now: u64,
-    ) -> anyhow::Result<BTreeMap<CandidateKey, (BadgeOwner, MergeCandidate, u64)>> {
+    ) -> anyhow::Result<BTreeMap<CandidateKey, (BadgeOwner, MergeCandidate, u64, RequestSessions)>>
+    {
         let mut candidates = BTreeMap::new();
         let max_age = self.settings.max_age.as_secs();
         for owner in self.owners().await? {
@@ -413,13 +563,15 @@ impl PeriodicMergeDetector {
                     continue;
                 }
             };
-            for (candidate, opened_at) in crate::session_git::open_requests_of(&sessions) {
+            for (candidate, opened_at, own) in
+                crate::session_git::open_requests_with_sessions_of(&sessions)
+            {
                 if !is_object_id(&candidate.head_sha) || now.saturating_sub(opened_at) > max_age {
                     continue;
                 }
                 candidates.insert(
                     key_of(&owner, &candidate),
-                    (owner.clone(), candidate, opened_at),
+                    (owner.clone(), candidate, opened_at, own),
                 );
             }
         }
@@ -590,18 +742,26 @@ impl PeriodicMergeDetector {
         // latest head or base changed (a later session pushed to the
         // request, or retargeted it) is judged anew as it now is, its keep
         // moved to the new head.
-        for (key, (owner, candidate, opened_at)) in current {
+        for (key, (owner, candidate, opened_at, sessions)) in current {
             if state.settled.contains(&key) {
                 continue;
             }
             let age = Duration::from_secs(now.saturating_sub(opened_at));
             if let Some(previous) = state.watched.get(&key).cloned() {
                 if previous.candidate == candidate {
+                    // A later session may have joined the request without
+                    // changing it: it is one of its sessions from now on.
+                    if previous.sessions != sessions {
+                        if let Some(watched) = state.watched.get_mut(&key) {
+                            watched.sessions = sessions;
+                        }
+                    }
                     continue;
                 }
                 let head_moved = previous.candidate.head_sha != candidate.head_sha;
                 let updated = Watched {
                     candidate,
+                    sessions,
                     judged: None,
                     ..previous.clone()
                 };
@@ -620,6 +780,7 @@ impl PeriodicMergeDetector {
             let watched = Watched {
                 owner,
                 candidate,
+                sessions,
                 org_id: record.org_id.clone(),
                 remote_id: record.remote_id.clone(),
                 judged: None,
@@ -632,7 +793,6 @@ impl PeriodicMergeDetector {
         self.release_orphans(&state).await;
         self.deliver_pending(&mut state, &mut report).await;
         report.watched = state.watched.len();
-        report.pending_delivery = state.pending.len();
         Ok(report)
     }
 
@@ -737,7 +897,6 @@ impl PeriodicMergeDetector {
         self.judge_and_record(&mut state, &remotes, &mut report).await;
         self.deliver_pending(&mut state, &mut report).await;
         report.watched = state.watched.len();
-        report.pending_delivery = state.pending.len();
         Ok(report)
     }
 
@@ -884,22 +1043,7 @@ impl PeriodicMergeDetector {
                 };
                 let observation = session_less_observation(&candidate, evidence, confirmed_at);
                 let ledger_changed = self.record(&watched.owner, &observation).await;
-                if self
-                    .delivery
-                    .get()
-                    .is_some_and(|delivery| delivery.delivers_for(&watched.owner))
-                {
-                    state.pending.push(observation.clone());
-                    if state.pending.len() > MAX_PENDING_DELIVERIES {
-                        let excess = state.pending.len() - MAX_PENDING_DELIVERIES;
-                        state.pending.drain(..excess);
-                        warn!(
-                            dropped = excess,
-                            "badge merge detector: too many undelivered observations; the \
-                             oldest wait for a restart"
-                        );
-                    }
-                }
+                self.queue_for_delivery(state, &watched, &observation).await;
                 self.release(&key, &watched).await;
                 state.settled.insert(key);
                 report.merges.push(DetectedMerge {
@@ -941,35 +1085,81 @@ impl PeriodicMergeDetector {
         }
     }
 
-    /// Deliver the queued observations in requests of at most
-    /// [`MAX_BADGE_OBSERVATIONS`], stopping at the first failure (retried at
-    /// the next pass).
+    /// Queue `observation` for every target of an installed delivery that
+    /// holds one of the request's own sessions (D6: never a server that
+    /// holds none of them). Each target's queue is bounded on its own.
+    async fn queue_for_delivery(
+        &self,
+        state: &mut DetectorState,
+        watched: &Watched,
+        observation: &BadgeMergeObservation,
+    ) {
+        for (name, delivery) in self.delivery.all() {
+            let owner = watched.owner.clone();
+            let sessions = watched.sessions.clone();
+            // The routing reads the upload records the daemon keeps beside
+            // each recording: small files, read off the executor.
+            let targets =
+                match tokio::task::spawn_blocking(move || delivery.targets_for(&owner, &sessions))
+                    .await
+                {
+                    Ok(targets) => targets,
+                    Err(error) => {
+                        warn!(delivery = %name, "badge merge detector: routing failed: {error}");
+                        continue;
+                    }
+                };
+            for target in targets {
+                let queue = state.pending.entry((name.clone(), target.clone())).or_default();
+                queue.push(observation.clone());
+                if queue.len() > MAX_PENDING_DELIVERIES {
+                    let excess = queue.len() - MAX_PENDING_DELIVERIES;
+                    queue.drain(..excess);
+                    warn!(
+                        target = %target,
+                        dropped = excess,
+                        "badge merge detector: too many undelivered observations for this \
+                         server; the oldest wait for a restart"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Deliver every target's queued observations, the targets concurrently
+    /// so that a failing or silent server delays no other; within one
+    /// target in requests of at most [`MAX_BADGE_OBSERVATIONS`], stopping at
+    /// its first failure (retried at the next pass). The queue of a target
+    /// its delivery no longer reaches (removed from the catalog), or whose
+    /// delivery is gone, is dropped.
     async fn deliver_pending(&self, state: &mut DetectorState, report: &mut PassReport) {
-        let Some(delivery) = self.delivery.get() else {
-            return;
-        };
-        while !state.pending.is_empty() {
-            let request = next_delivery(&state.pending);
-            let count = request.observations.len();
-            match tokio::time::timeout(DELIVERY_TIMEOUT, delivery.deliver(&request)).await {
-                Ok(Ok(())) => {
-                    state.pending.drain(..count);
-                    report.delivered += count;
-                }
-                Ok(Err(error)) => {
-                    warn!(
-                        pending = state.pending.len(),
-                        "badge merge detector: delivery refused; retried later: {error:#}"
-                    );
-                    break;
-                }
-                Err(_) => {
-                    warn!(
-                        pending = state.pending.len(),
-                        "badge merge detector: delivery timed out; retried later"
-                    );
-                    break;
-                }
+        let installed: BTreeMap<String, Arc<dyn BadgeObservationDelivery>> =
+            self.delivery.all().into_iter().collect();
+        let queues = std::mem::take(&mut state.pending);
+        let mut attempts = Vec::new();
+        for ((name, target), queue) in queues {
+            let Some(delivery) = installed.get(&name).cloned() else {
+                warn!(delivery = %name, dropped = queue.len(), "badge merge detector: the delivery is gone; its observations are dropped");
+                continue;
+            };
+            if !delivery.still_configured(&target) {
+                info!(target = %target, dropped = queue.len(), "badge merge detector: the server is no longer configured; its observations are dropped");
+                continue;
+            }
+            attempts.push(async move {
+                let (delivered, queue) = deliver_queue(delivery.as_ref(), &target, queue).await;
+                ((name, target), delivered, queue)
+            });
+        }
+        for (key, delivered, queue) in futures::future::join_all(attempts).await {
+            if delivered > 0 {
+                report.delivered += delivered;
+                *report.delivered_to.entry(key.1.clone()).or_default() += delivered;
+            }
+            if !queue.is_empty() {
+                report.pending_delivery += queue.len();
+                *report.pending_by_target.entry(key.1.clone()).or_default() += queue.len();
+                state.pending.insert(key, queue);
             }
         }
     }
@@ -1121,34 +1311,17 @@ impl MergeGit for MirrorGit {
     }
 
     /// Each commit's patch as `git diff-tree -p -r -M --root` prints it, read
-    /// with `git log --no-walk=unsorted -p` (the reader pipes no input). The
-    /// porcelain `log` reads the user's diff settings that the plumbing
-    /// `diff-tree` ignores (`diff.noprefix`, `diff.relative`,
-    /// `diff.algorithm`, `diff.context`, `diff.interHunkContext`;
-    /// <https://git-scm.com/docs/git-config#Documentation/git-config.txt-diffalgorithm>),
-    /// so each is named at its default here and no user setting changes the
-    /// patch and its id.
+    /// with `git log --no-walk=unsorted -p` (the reader pipes no input), with
+    /// every diff setting named
+    /// ([`ah_badge_attribution::MIRROR_PATCH_LOG_OPTIONS`], shared with the
+    /// VCS activity metrics so both compute the same id).
     fn patch_ids(&self, commits: &[&str]) -> Result<HashMap<String, String>, GitError> {
         Self::checked_ids(commits)?;
         let reader = self.reader.clone().fetching_missing_objects(true);
         let mut ids = HashMap::new();
         for batch in commits.chunks(PATCH_ID_BATCH) {
-            let mut args = vec![
-                "log",
-                "--no-walk=unsorted",
-                "--format=%H",
-                "--src-prefix=a/",
-                "--dst-prefix=b/",
-                "--no-relative",
-                "--diff-algorithm=myers",
-                "--unified=3",
-                "--inter-hunk-context=0",
-                "--ignore-submodules=all",
-                "-r",
-                "-M",
-                "--root",
-                "-p",
-            ];
+            let mut args = vec!["log"];
+            args.extend_from_slice(&ah_badge_attribution::MIRROR_PATCH_LOG_OPTIONS);
             args.extend_from_slice(batch);
             args.push("--");
             let pairs = reader.patch_ids(&args).map_err(|error| Self::failed("log", error))?;
@@ -1212,6 +1385,16 @@ pub fn start_periodic_merge_detector(
         info!("badge merge detector: not started on a multi-tenant server");
         return None;
     }
+    // `None` when the `[badges]` section was refused: only the detector is
+    // off (`specs/Configuration.md` § "`[badges]` Section", "Refusal"), and
+    // the reader logged the key.
+    let Some(settings) = state.config.badge_merge_detector.clone() else {
+        warn!(
+            "badge merge detector: not started; the [badges] configuration is refused (see the \
+             earlier error naming the key)"
+        );
+        return None;
+    };
     let detector = Arc::new(PeriodicMergeDetector::new(
         Arc::clone(&state.background_db),
         state.badge_store_pool().clone(),
@@ -1219,7 +1402,7 @@ pub fn start_periodic_merge_detector(
         Arc::clone(service),
         state.config.deployment_mode,
         state.config.badge_observation_delivery.clone(),
-        DetectorSettings::default(),
+        settings,
     ));
     Some(detector.spawn())
 }

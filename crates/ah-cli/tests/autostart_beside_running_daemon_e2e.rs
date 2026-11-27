@@ -20,9 +20,11 @@
 //!   not start it again every few seconds, and the running daemon must be
 //!   left alone.
 //! * `test_startup_service_with_run_at_startup_off_exits_cleanly` — the
-//!   setting is off (`ah server autostart disable`); the unit stays installed,
-//!   and its `ExecStart` exits 0 at once without starting a daemon, so nothing
-//!   enrolls until the user runs an `ah` command.
+//!   setting is off (`ah server autostart disable`); the toggle removes the
+//!   unit (one "Start at startup" toggle, operator 2026-11-18), and the
+//!   `ExecStart` it had (what an installer-owned unit, which `disable` leaves
+//!   in place, still runs) exits 0 at once without starting a daemon, so
+//!   nothing enrolls until the user runs an `ah` command.
 //! * `test_startup_service_with_run_at_startup_on_stays_up` — the setting is
 //!   on (`ah server autostart enable`); the unit's `ExecStart` brings up a
 //!   daemon that publishes its PID file and keeps running.
@@ -314,6 +316,9 @@ async fn test_startup_service_with_run_at_startup_off_exits_cleanly() -> Result<
     // Installed with the setting on, then turned off: the gesture the decision
     // names, separate from installing the unit.
     fixture.autostart("enable", &mut log)?;
+    // The unit as `enable` wrote it: what an installer-owned unit would still
+    // run after `disable`, which leaves such a unit alone.
+    let unit = fixture.read_unit(&mut log)?;
     // `enable` started no daemon here: the `systemctl` stand-in records only.
     let disabled = fixture.autostart("disable", &mut log)?;
     assert_eq!(
@@ -329,15 +334,14 @@ async fn test_startup_service_with_run_at_startup_off_exits_cleanly() -> Result<
         log.context()
     );
     assert!(
-        fixture.unit_path().is_file(),
-        "turning the setting off leaves the startup service installed; {}",
+        !fixture.unit_path().exists(),
+        "turning \"Start at startup\" off removes the daemon's login registration; {}",
         log.context()
     );
     let supervisor_calls = fixture.supervisor_calls(&mut log);
     assert!(
-        !supervisor_calls.contains("systemctl --user stop")
-            && !supervisor_calls.contains("systemctl --user disable"),
-        "disable changes the setting, not the unit; calls:\n{supervisor_calls}\n{}",
+        !supervisor_calls.contains("systemctl --user stop"),
+        "disable stops nothing that is running; calls:\n{supervisor_calls}\n{}",
         log.context()
     );
     assert!(
@@ -346,8 +350,7 @@ async fn test_startup_service_with_run_at_startup_off_exits_cleanly() -> Result<
         log.context()
     );
 
-    // What systemd runs at the next login.
-    let unit = fixture.read_unit(&mut log)?;
+    // What systemd runs at the next login for a unit that is still there.
     let unit_stderr = fixture.root.join("unit-stderr.log");
     let mut unit_process = fixture.start_unit(&unit, &unit_stderr)?;
     let status = wait_for_exit(&mut unit_process, &log).await?;

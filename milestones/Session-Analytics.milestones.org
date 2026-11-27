@@ -196,6 +196,83 @@
       status: passing
       file: crates/ah-tui/tests/session_viewer_indicators_tests.rs
 
+    - test_name: e2e_recorded_anti_halting_recovery_shows_one_halt_prevented_in_the_tui
+      description: A recorded session holding one =AntiHaltingResumeConfirmed= episode, driven through the production publication path (=SessionPreventedHalts::publish_after=) and the production TUI ingestion (=SwitchableSession::feed_contract_session_event=), makes the native status bar AND the Agent Activity footer render "1 halts prevented". The test never calls =set_halts_prevented=; it fails with "0 halts prevented" if the host stops publishing, if the contract-to-core conversion drops the publication, or if either view model stops adopting it
+      status: passing
+      note: =9 tests run: 9 passed, 2775 skipped=; this test reported =ok=. RUN IT WITH THE BROADER FILTER: it is NOT covered by the =prevented_halts= nextest filter the sibling entries use — the name contains "prevented" but not "prevented_halts" — so use =just test-rust-package-focused ah-tui prevented=. Falsified by two mutations: nullifying =SessionPreventedHalts::publish_after= (=let _ = self.observe(event); None=) fails it at =prevented_halts_published.rs:268= with =left: []= / =right: [1]=, and removing the recorder's live-view publish in =crates/ah-tui/src/record.rs= (=let _ = publication;=) fails the recorder units it shares the path with.
+      file: crates/ah-tui/tests/prevented_halts_published.rs
+
+    - test_name: e2e_prevented_halts_publication_keeps_the_episode_dedup_in_the_tui
+      description: The episode dedup survives publication, observed through the indicator the TUI renders: one episode recorded twice stays "1 halts prevented", a second distinct episode gives "2 halts prevented", three retries of one absorbed throttle plus a re-recorded Manager continuation give two episodes, and human/system resumes move nothing
+      status: passing
+      file: crates/ah-tui/tests/prevented_halts_published.rs
+
+    - test_name: e2e_replayed_recording_shows_its_own_prevented_halts_count_in_the_replay_viewer
+      description: The THIRD host — a recording opened with =ah replay=, which has neither a daemon nor a live recorder behind it, so the replaying process folds the count itself (=recording_prevented_halts=, applied by =configure_replay_viewer=). A real =.ahr=, written with the recorder's own =AhrWriter= and read back by =replay_ahr_file=, is driven through the two functions =ah replay --viewer= runs; the count is then read off the rendered status row. The recording holds one episode recorded twice, a second distinct episode, and a human resume plus a status event as negative controls, so a lost dedup reads "3 halts prevented" and a dead publisher reads "0" instead of "2". Never calls =set_halts_prevented=
+      status: passing
+      note: =Summary [ 31.649s] 10 tests run: 10 passed, 2775 skipped=; this test reported =... ok=. Run with =just test-rust-package-focused ah-tui prevented= (the same broader filter the sibling entries need). Added during review, 2026-11-26, to close a coverage gap: =recording_prevented_halts= was a third production publisher with no test at all — the same shape as the defect this change fixes
+      falsified_by: Nullifying the replay host's fold — =publish_history(&recorded_contract_events(events))= → =publish_history(&[])= in =recording_prevented_halts= — fails it at =prevented_halts_published.rs:582= with "the replay host folded the recording's two episodes and the status row shows the published count"; the test's own log records the status row rendering =0 halts prevented= where unmutated code renders =2=. Surgical: that run was =10 tests run: 9 passed, 1 failed=, this test being the only failure, which is itself the proof the pre-existing suite never covered =recording_prevented_halts=. It correctly SURVIVES the =switchable.rs= native-adoption mutation, which kills the three sibling entries instead — the two mutations discriminate between the replay host and the live/daemon path
+      provenance: Written by the reviewer of the PHM-AREQ1 change (not by the implementer) and reviewed independently by the campaign coordinator, who checked that it writes and reads back a real =.ahr=, reaches the publisher only through =replay_view_model= / =configure_replay_viewer=, asserts both the rendered row and the view-model indicator, never calls =set_halts_prevented=, and discriminates a retried intervention from a =SessionDeliverer::Human= resume
+      file: crates/ah-tui/tests/prevented_halts_published.rs
+
+    - test_name: test_prevented_halts_publication_levels_keep_the_episode_dedup
+      description: The published levels themselves (=SessionPreventedHalts::publish_after=): one episode retried publishes once, a distinct episode publishes the next level, a non-qualifying event publishes nothing, and the publication is stamped with the timestamp of the event that moved it
+      status: passing
+      falsified_by: Nullifying =publish_after= (=let _ = self.observe(event); None=) fails it at =crates/ah-analytics/tests/prevented_halts.rs:383= with =left: []= / =right: [1]=; dropping the per-session dedup (=first_sighting= → =PreventedHaltsDerivation::episode_of=) fails it at the same line with =left: [1, 2, 3]= / =right: [1]=
+      file: crates/ah-analytics/tests/prevented_halts.rs
+
+    - test_name: test_prevented_halts_history_publication_matches_the_store_counters
+      description: The publication a host sends for a session that already has history (=publish_history=) carries the derivation's own count — equal, episode for episode, to the =Metric::PreventedHalt= counters the M0 processor writes for the same events — and an empty history publishes a known zero
+      status: passing
+      falsified_by: Dropping the dedup fails it at =crates/ah-analytics/tests/prevented_halts.rs:454= with =count: 6= against =count: 5=; publishing a constant from =publication()= fails it at the same line with =count: 1= against =count: 5=. It correctly SURVIVES nullifying =publish_after=, which does not reach the history path
+      file: crates/ah-analytics/tests/prevented_halts.rs
+
+    - test_name: the_recorder_publishes_the_count_after_the_episode_that_moved_it
+      description: The live recorder's own fan-out (=RecorderEventSinks=, the session's host for a local session) publishes the count to the viewer right after the event that moved it, publishes nothing for an episode retried or for an event that is no prevented halt, and never puts the derived publication into the durable timeline
+      status: passing
+      falsified_by: Removing the live-view publish in =RecorderEventSinks::deliver= (=let _ = publication;=) fails this and both sibling recorder units — =record.rs:6557= =left: []= / =right: [1]=, =record.rs:6580= =left: []= / =right: [1, 2]=, and =record.rs:6608=
+      file: crates/ah-tui/src/record.rs
+
+*** Outstanding Tasks
+    - [X] *Gap found 2026-11-25 (operator report), fixed 2026-11-26.* This
+      milestone landed the indicator and never connected it to the metric: no
+      production code called =SessionViewerModel::set_halts_prevented= or
+      =AgentSessionViewModel::set_halts_prevented=, so the row read =0 halts
+      prevented= in every live session, every replay and the Agent Activity
+      view, while =PreventedHaltsDerivation= was registered by =GET
+      /api/v1/analytics= alone. The verification entries above hand the count to
+      the view model inside the test, which is why a green milestone hid it.
+      Recorded as [[file:../issues/2026-11-25-nothing-publishes-the-prevented-halts-count-so-the-tui-shows-zero-and-the-webui-counts-its-own.org][the prevented-halts count is never published]].
+      Fixed against =specs/Prevented-Halts-Metric.md= PHM-AREQ1 (operator,
+      2026-11-25): the count is computed once, by the derivation, in the daemon
+      or the session's host process, published live over the channel each
+      surface already consumes, and the views only display it.
+
+      What now feeds the TUI indicators: =ah_analytics::SessionPreventedHalts=
+      (=crates/ah-analytics/src/prevented_halts.rs=; =publish_after= /
+      =publish_history=, deferring to =PreventedHaltsDerivation= for the
+      selection and the dedup) folds the count in the session's host and
+      publishes it as
+      =ah_rest_api_contract::SessionEvent::PreventedHalts=
+      (=SessionPreventedHaltsEvent=, =crates/ah-rest-api-contract/src/types.rs=).
+      The two hosts are =build_session_event_sse=
+      (=crates/ah-rest-server/src/handlers/sessions.rs=; the stored history as
+      one publication, then a fresh level per live episode) and
+      =RecorderEventSinks= (=crates/ah-tui/src/record.rs=), which publishes to
+      the viewer it hosts. =session_event_from_contract=
+      (=crates/ah-core/src/rest_task_manager.rs=) and
+      =convert_api_session_event= (=crates/ah-core/src/local_task_manager.rs=)
+      forward it 1:1 as =ah_domain_types::SessionEvent::PreventedHalts=;
+      =AgentSessionViewModel::handle_session_event=
+      (=crates/ah-tui/src/view_model/agent_session_model.rs=) adopts it for the
+      Agent Activity footer and =SwitchableSession::feed_session_event=
+      (=crates/ah-tui/src/switchable.rs=) forwards it to the native session
+      viewer's status bar. A recording opened directly with =ah replay= has
+      neither host behind it, so the replaying process folds it:
+      =recording_prevented_halts= (=crates/ah-tui/src/replay.rs=), applied by
+      =configure_replay_viewer=. =ah-tui='s view models contain no counting
+      rule and inspect no event kinds to derive the number.
+
 ** M4: WebUI Task Details Indicators & Changes Reclamation
    :PROPERTIES:
    :status: completed
@@ -209,9 +286,9 @@
 
 *** Verification
     - test_name: test_webui_task_details_health_chips_store
-      description: Lowest layer (=webui/app/src/**/__tests__/= Vitest) — the store/viewmodel derives the halts-prevented and changes-recorded+disk chips and their deep-link targets from session data
+      description: Lowest layer (=webui/app/src/**/__tests__/= Vitest) — the store/viewmodel derives the halts-prevented and changes-recorded+disk chips and their deep-link targets from session data. Reworked for PHM-AREQ1: the halts chip displays the count the session's host published (=readPreventedHaltsPublication=), shows none until it is told one, ignores a malformed publication so the last known count stands, and updates live as the host republishes. Source events alone tell it nothing, and the former =countPreventedHaltEvents= assertions are gone with the function
       status: passing
-      evidence: =webui/app/src/viewmodel/__tests__/task-health-chips-vm.test.ts= (8 tests) — =yarn vitest run= green
+      evidence: =webui/app/src/viewmodel/__tests__/task-health-chips-vm.test.ts= (11 tests) — re-run by the reviewer 2026-11-26: =Test Files 3 passed (3)=, =Tests 15 passed (15)= over this file, the cross-surface parity file and the M4 scenario file
       file: webui/app/src/viewmodel/__tests__/task-health-chips-vm.test.ts
 
     - test_name: test_webui_snapshot_browser_store_delete_reclaim
@@ -235,6 +312,95 @@
       description: The Snapshot Browser deletes selected recorded changes, rejects pinned ones, and updates the storage bar and chip
       status: pending
       note: Spec written and registered (=webui/e2e-tests/tests/session-analytics-m4-snapshot-reclaim.spec.ts=, added to the =browser-tests= project). Same environment block as above (mock REST control server not running in this sandbox).
+
+    - test_name: e2e_sse_publishes_the_sessions_prevented_halts_count
+      description: Over a real SSE connection to a real server: the hub publishes =count = 2= for a session whose stored history holds two episodes (one recorded twice) when the stream opens, then =count = 3= for a live episode, and publishes nothing for a retried record of it. Pins =build_session_event_sse='s fold-and-publish; fails if it stops publishing, publishes a constant, or loses the dedup
+      status: passing
+      note: =1 test run: 1 passed=. Falsified by replacing the daemon's history-fold publication in =build_session_event_sse= with a debug log: the test then fails at =sse_event_filtering_tests.rs:1698= with =the first publication is the fold over the stored history: [3]=, =left: Some(3)= / =right: Some(2)=. NAME THE TEST BINARY when running it: =crates/ah-rest-server= declares no =[[test]]= sections, so Cargo auto-discovers 368 integration test binaries and =cargo nextest=, which filters at run time, builds all of them first (tens of GiB). Use =just test-rust-package-focused ah-rest-server --test sse_event_filtering_tests e2e_sse_publishes_the_sessions_prevented_halts_count=.
+      file: crates/ah-rest-server/tests/sse_event_filtering_tests.rs
+
+    - test_name: a_derived_publication_is_refused_and_the_next_frame_is_unaffected
+      description: The gateway ingest boundary REFUSES a prevented-halts publication instead of appending it: no durable row, no cumulative ack, and an error naming the frame and the reason. The frame offered after it, reusing the sequence number the refusal released, is appended (=AppendOutcome::Appended=, a first append rather than a dedup) and acked — a refusal drops nothing but itself. Finally no stored row has kind =prevented_halts=, so the durable timeline holds source events only and no late joiner can be served a stale level
+      status: passing
+      note: =2 tests run: 2 passed= with the sibling below. Run with =just test-rust-package-focused ah-rest-server --lib derived_publication= — the =--lib= matters for the same 368-binary reason as the SSE entry above
+      file: crates/ah-rest-server/src/gateway_event_ingest.rs
+
+    - test_name: the_gated_path_refuses_a_derived_publication_without_dropping_its_neighbour
+      description: The drop-policy-gated ingest path refuses it too, before the gate is consulted: reported as =Dropped(ReconstructableUi)= with =append: None=, no row, no drop counter advanced (a refusal is not spool pressure and must not read as data loss), and the gate's fill estimate unmoved — so a refused frame can never push a later legitimate frame over the hard mark. The frame offered right after it is admitted (=Spooled=) and durable
+      status: passing
+      evidence: =crates/ah-rest-server/src/gateway_event_ingest.rs= =derived_publication_ingest_tests=
+      file: crates/ah-rest-server/src/gateway_event_ingest.rs
+
+    - test_name: test_prevented_halts_tui_and_webui_show_the_same_count_for_one_recorded_session
+      description: Cross-surface parity. The Rust half runs the real derivation over a recorded session with one episode from each of the five counted sources (each retried), asserts the published payload and the TUI indicator built from it, and pins both into =crates/ah-tui/tests/fixtures/prevented_halts_cross_surface.json= (regenerated with =AH_UPDATE_PREVENTED_HALTS_FIXTURE=1=). The WebUI half reads that same fixture and asserts the chip renders that payload's number with that same label, and that it reaches the number from the publication alone and not from the fixture's recorded events. A drift in the derivation, the payload or either label fails one half
+      status: passing
+      evidence: =crates/ah-tui/tests/prevented_halts_published.rs= + =webui/app/src/viewmodel/__tests__/prevented-halts-cross-surface-parity.test.ts=
+      falsified_by: The drift check is real. Dropping the dedup fails it at =prevented_halts_published.rs:422= with =left: 10= / =right: 5= (every episode counted twice); publishing a constant from =publication()= fails it at the same line with =left: 1= / =right: 5=. Deleting the WebUI chip's publication reader fails the TypeScript half
+      file: crates/ah-tui/tests/prevented_halts_published.rs
+
+*** Outstanding Tasks
+    - [X] *Gap found 2026-11-25 (operator report), the WebUI half of M3's
+      entry; fixed 2026-11-26.* The chip's =countPreventedHaltEvents= was a
+      second implementation of the counting rule, in TypeScript, applied to
+      =initialActivityEvents= only — so it could drift from
+      =PreventedHaltsDerivation= and missed every qualifying event that arrived
+      after the page's first load. PHM-AREQ1 (operator, 2026-11-25) removes it
+      rather than keeping two rules: the chip displays the count the daemon
+      publishes, live. Same issue file as M3's entry.
+
+      What now feeds the chip: the daemon publishes
+      =SessionEvent::PreventedHalts= on =GET /api/v1/sessions/{id}/events=
+      (=build_session_event_sse=,
+      =crates/ah-rest-server/src/handlers/sessions.rs=), typed in TypeScript as
+      =SessionPreventedHaltsEvent= (=js-libs/rest-client/src/types.ts=). The
+      Task Details page subscribes to the same multiplexed event stream its
+      activity timeline already holds and holds the last published count
+      (=publishedPreventedHalts= /=preventedHaltsCount=,
+      =webui/app/src/pages/task-details/task-details-page-vm.ts=), reading each
+      publication with =readPreventedHaltsPublication=
+      (=webui/shared/src/viewmodel/task-health-chips-vm.ts=) and feeding it to
+      =deriveTaskHealthChips=, which keeps only its display clamping and
+      formatting. =countPreventedHaltEvents=, =PreventedHaltSourceEvent=,
+      =PREVENTED_HALT_EVENT_TYPES= and =preventedHaltEpisodeKey= are deleted;
+      no second copy of the rule exists in any UI language.
+
+    - [ ] *Coverage gap found 2026-11-26 (review of the PHM-AREQ1 change).*
+      The Task Details page's own live-subscription wiring is covered only by
+      inspection plus an environment-blocked spec. =publishedPreventedHalts=
+      and the =createEffect= that subscribes with =services.events(sessionId,
+      …, { replayRecentEvents: true })=
+      (=webui/app/src/pages/task-details/task-details-page-vm.ts=) are what
+      make the chip update live rather than only at first load — the precise
+      defect PHM-AREQ1 was raised over — and no executed test drives them.
+
+      The three Vitest files that look like they cover it do not: each
+      re-implements the page's holding rule as a local helper
+      (=heldPreventedHalts= / =holdPublications= in
+      =webui/app/src/viewmodel/__tests__/prevented-halts-cross-surface-parity.test.ts=,
+      =webui/app/src/viewmodel/__tests__/task-health-chips-vm.test.ts= and
+      =webui/app/src/test/__tests__/session-analytics-m4-scenario.test.ts=)
+      and asserts over that helper, never over the real signal and effect.
+      They do prove =readPreventedHaltsPublication= reads only publications
+      and that the source events alone yield nothing, which is the part that
+      matters for "no second counting rule".
+
+      Deliberately NOT closed with a fourth helper: another hand-rolled copy
+      of the holding rule is the very duplication PHM-AREQ1 forbids. What
+      closes it is the existing =e2e_webui_task_details_health_chips= spec
+      (=webui/e2e-tests/tests/session-analytics-m4-health-chips.spec.ts=),
+      already updated to serve the host's publications on the mocked stream;
+      it is =pending= only because the mock REST control server does not run
+      in this sandbox. Run it against the full e2e harness
+      (=webui/e2e-tests/start-servers.sh=) and this gap closes with it.
+
+      Why the wiring is nonetheless believed correct: it reuses the same
+      multiplexed subscription, with the same ={ replayRecentEvents: true }=
+      option, that =webui/app/src/components/task-details/ActivityFeed.tsx=
+      already holds for the activity timeline — so it adds no connection, and
+      the replay of recent events catches a publication sent before this
+      subscriber joined. That option's own behaviour is covered by
+      =webui/shared/src/lib/sse-manager.test.ts= and
+      =webui/app/src/hooks/__tests__/useActivityTimeline.test.ts=.
 
 ** M5: Analytics Screen (TUI + WebUI)
    :PROPERTIES:

@@ -7676,3 +7676,428 @@ async fn e2e_remote_proxy_runway_and_account_popup_reach_the_live_view() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// The WebUI against a real hub (M12c, issues/2026-11-14-webui-e2e-cannot-prove-
+// an-account-pinned-launch-reaches-the-replayed-provider.org)
+// ---------------------------------------------------------------------------
+
+/// How long the WebUI sidecar may take to answer its first page (vinxi builds
+/// the client on start).
+const WEBUI_READY_DEADLINE: Duration = Duration::from_secs(240);
+/// How long the browser child may run before the launcher stops it.
+const BROWSER_DEADLINE: Duration = Duration::from_secs(600);
+/// The web app's sidecar, run from the repository root with the workspace's
+/// own `yarn` (the same command `webui/e2e-tests/start-servers.sh` runs).
+const WEBUI_SIDECAR_WORKSPACE: &str = "ah-webui-ssr-sidecar";
+
+/// A process started in its own process group, killed with the group when it
+/// is dropped: the WebUI sidecar is `yarn`, which runs `vinxi`, and the group
+/// holds every child they start.
+struct GroupedChild {
+    child: Child,
+}
+
+impl GroupedChild {
+    fn spawn(command: &mut Command) -> Self {
+        use std::os::unix::process::CommandExt as _;
+        let child = command
+            .process_group(0)
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("spawn a grouped child");
+        Self { child }
+    }
+
+    /// SIGKILL to the whole group, then reap the leader.
+    fn kill_group(&mut self) {
+        let Ok(pid) = libc::pid_t::try_from(self.child.id()) else {
+            return;
+        };
+        // SAFETY: `killpg` only signals the process group this test created
+        // with `process_group(0)`, whose id is the leader's pid. A group that
+        // already ended answers ESRCH, which is ignored.
+        unsafe {
+            libc::killpg(pid, libc::SIGKILL);
+        }
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for GroupedChild {
+    fn drop(&mut self) {
+        self.kill_group();
+    }
+}
+
+/// The WebUI's SSR sidecar, started against the hub's REST address
+/// (`API_SERVER_URL`), serving on `port`.
+fn start_webui_sidecar(repo_root: &Path, hub_url: &str, port: u16, work: &Path) -> GroupedChild {
+    let stdout = std::fs::File::create(work.join("webui-sidecar.stdout")).expect("stdout");
+    let stderr = std::fs::File::create(work.join("webui-sidecar.stderr")).expect("stderr");
+    GroupedChild::spawn(
+        Command::new("yarn")
+            .args(["workspace", WEBUI_SIDECAR_WORKSPACE, "run", "dev"])
+            .current_dir(repo_root)
+            .env("PORT", port.to_string())
+            .env("QUIET_MODE", "true")
+            .env("API_SERVER_URL", hub_url)
+            .stdout(stdout)
+            .stderr(stderr),
+    )
+}
+
+/// Wait until the sidecar answers its page, or fail with its log's location.
+async fn wait_for_webui(base: &str, work: &Path, log: &mut TestLog) {
+    let client = reqwest::Client::builder().no_proxy().build().expect("http");
+    let deadline = tokio::time::Instant::now() + WEBUI_READY_DEADLINE;
+    loop {
+        if let Ok(response) = client.get(format!("{base}/")).send().await {
+            if response.status().is_success() || response.status().is_redirection() {
+                log.line(format!("webui ready at {base}"));
+                return;
+            }
+        }
+        log.check(
+            tokio::time::Instant::now() < deadline,
+            format!(
+                "the WebUI answers at {base} (sidecar log: {})",
+                work.join("webui-sidecar.stderr").display()
+            ),
+        );
+        sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// A temporary directory removed when its test passes, and kept when the test
+/// panics, so the logs a failed run wrote can be read afterwards.
+struct KeepOnPanic {
+    dir: Option<tempfile::TempDir>,
+}
+
+impl KeepOnPanic {
+    fn new(dir: tempfile::TempDir) -> Self {
+        Self { dir: Some(dir) }
+    }
+}
+
+impl std::ops::Deref for KeepOnPanic {
+    type Target = tempfile::TempDir;
+
+    fn deref(&self) -> &tempfile::TempDir {
+        self.dir.as_ref().expect("the directory is held until drop")
+    }
+}
+
+impl Drop for KeepOnPanic {
+    fn drop(&mut self) {
+        if let Some(dir) = self.dir.take() {
+            if std::thread::panicking() {
+                let path = dir.keep();
+                eprintln!("kept the failed run's directory: {}", path.display());
+            }
+        }
+    }
+}
+
+/// The free loopback port the sidecar is told to serve on.
+fn free_loopback_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a free port");
+    listener.local_addr().expect("local address").port()
+}
+
+/// What one browser run is given: the WebUI's base URL, its one-time login code,
+/// the session the page opens, the governed session the refusal step opens, and
+/// the step the spec runs.
+struct BrowserRun<'a> {
+    base: &'a str,
+    login_code: &'a str,
+    session: &'a str,
+    refused_session: &'a str,
+    step: &'a str,
+}
+
+/// Run the browser child (`status-row-parity-account-switch.real-hub.spec.ts`)
+/// against the stack's URLs, and wait for it, killing it after
+/// [`BROWSER_DEADLINE`]. Its environment carries the one-time login code and the
+/// result file; the code is never logged.
+async fn run_browser_child(
+    webui_dir: &Path,
+    run: &BrowserRun<'_>,
+    result_file: &Path,
+    log: &mut TestLog,
+) {
+    let mut child = GroupedChild::spawn(
+        Command::new("node")
+            .args([
+                "../../node_modules/playwright/cli.js",
+                "test",
+                "--config=playwright.config.ts",
+                "tests/status-row-parity-account-switch.real-hub.spec.ts",
+            ])
+            .current_dir(webui_dir)
+            .env("BASE_URL", run.base)
+            .env("REAL_HUB_LOGIN_CODE", run.login_code)
+            .env("REAL_HUB_SESSION_ID", run.session)
+            .env("REAL_HUB_REFUSED_SESSION_ID", run.refused_session)
+            .env("REAL_HUB_STEP", run.step)
+            .env("REAL_HUB_RESULT_FILE", result_file)
+            .stdout(std::fs::File::create(result_file.with_extension("stdout")).expect("stdout"))
+            .stderr(std::fs::File::create(result_file.with_extension("stderr")).expect("stderr")),
+    );
+    let deadline = tokio::time::Instant::now() + BROWSER_DEADLINE;
+    let status = loop {
+        if let Some(status) = child.child.try_wait().expect("poll the browser child") {
+            break status;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            child.kill_group();
+            log.check(false, "the browser child finished before its deadline");
+            unreachable!();
+        }
+        sleep(Duration::from_millis(250)).await;
+    };
+    log.check(
+        status.success(),
+        format!(
+            "the browser child exits successfully ({status}; its output: {}, {})",
+            result_file.with_extension("stdout").display(),
+            result_file.with_extension("stderr").display()
+        ),
+    );
+}
+
+/// The WebUI's account switch, driven in a real browser against a real hub, a
+/// real remote proxy with two enrolled accounts and a replay provider. Run by
+/// name: `just webui-account-switch-real-hub`.
+///
+/// The hub is the in-process REST server (`Server`); the proxy is the real
+/// `llm-api-proxy serve-remote`; the provider is the replay provider; the
+/// WebUI is the real SSR sidecar, which serves the page and forwards its data
+/// requests to the hub. The browser child
+/// (`status-row-parity-account-switch.real-hub.spec.ts`) signs in with a
+/// one-time login code minted by the hub, confirms a switch to a named account
+/// and then to the balanced choice, and writes the hub's answers to a result
+/// file. This test then asserts on the credential the replay provider saw on
+/// the session's next request after each confirmed switch.
+///
+/// Not covered here: the launch of an agent through `ah agent start` (the
+/// session is opened on the proxy as the device's agent would open it), and the
+/// `no_alternate` refusal, which the Rust suite covers in
+/// `e2e_remote_proxy_account_switch_refuses_pinned_and_unpermitted`.
+///
+/// Vacuity guards: the two accounts' credentials differ, and the first request
+/// before any switch carries the default account's credential.
+// The body's future is large (the stack of the hub, the proxy, the sidecar and
+// the browser child's helpers all live in it), so it runs on the same
+// large-stack runtime as the other tests that drive a whole stack
+// (`daemon_rest.rs`): the default 2 MiB test thread overflows its stack.
+#[test]
+#[ignore = "runs a browser and the WebUI sidecar: run by name with just webui-account-switch-real-hub"]
+fn webui_account_switch_real_hub() {
+    ah_cli::on_ah_main_stack(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .thread_stack_size(ah_core::async_entrypoint::ENTRYPOINT_STACK_BYTES)
+            .enable_all()
+            .build()
+            .expect("build the test's tokio runtime")
+            .block_on(webui_account_switch_real_hub_body())
+    });
+}
+
+async fn webui_account_switch_real_hub_body() {
+    let test = "webui_account_switch_real_hub";
+    let mut log = TestLog::new(test);
+    // Kept on failure: the sidecar's and the browser child's output live here,
+    // and a panic would otherwise remove them.
+    let work = KeepOnPanic::new(tempfile::tempdir().expect("work"));
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let repo_root = repo_root.canonicalize().expect("repository root");
+    let webui_dir = repo_root.join("webui/e2e-tests");
+
+    // The hub, the replay provider and the real proxy with two enrolled accounts.
+    let server = Server::start_with_scopes(&[ah_local_db::LLM_USAGE_WRITE_SCOPE]).await;
+    let mut provider = Provider::start_with(work.path(), Some(replay_for(SWITCH_TURNS))).await;
+    let proxy = Proxy::start(&server, &provider, work.path(), &mut log).await;
+    log.check(
+        HOST_CLAUDE_KEY != HOST_TEAM_KEY,
+        "the two enrolled accounts have different credentials",
+    );
+
+    // The session the page shows: opened on the proxy by its device, as the
+    // launch of the agent opens it, and known to the hub.
+    let token = server.issue_for(&uuid::Uuid::new_v4().simple().to_string()).await;
+    // The hub creates the session the page opens (`/tasks/{id}` reads it), and
+    // the proxy opens the same id as the session's capture.
+    let session = server.harness.create_session().await;
+    let (status, opened) = open_session_with(
+        &proxy,
+        &token,
+        json!({"ah_session_id": session, "agent": "claude"}),
+    )
+    .await;
+    log.check(
+        status == 201 && opened["account"] == HOST_CLAUDE_ACCOUNT,
+        format!("the session opens on the default account: {status} {opened}"),
+    );
+    let capture = opened["capture_session_id"].as_str().expect("capture id").to_string();
+    log.check(
+        request_turn(&proxy, &capture, &token, "sw-1").await == 200
+            && key_of_turn(&mut provider, "sw-1") == [HOST_CLAUDE_KEY],
+        "the first request carries the default account's credential",
+    );
+
+    // The fleet's burn of the two accounts, as the switch tests seed it: the
+    // hub's runway and the scored selection read it.
+    let base = chrono::Utc::now().timestamp_millis();
+    seed_fleet_burn(
+        &server,
+        "dev-a",
+        "claude:host-claude",
+        base,
+        &[(20.0, 20), (40.0, 0)],
+    )
+    .await;
+    seed_fleet_burn(&server, "dev-b", "claude:host-claude", base, &[(30.0, 10)]).await;
+    seed_fleet_burn(
+        &server,
+        "dev-a",
+        "claude:host-claude-team",
+        base,
+        &[(10.0, 20), (15.0, 10), (20.0, 0)],
+    )
+    .await;
+
+    // The governed session: its policy permits only the default account, so a
+    // balanced switch has no permitted alternate and the proxy refuses it.
+    let refused_session = server.harness.create_session().await;
+    let (status, governed) = open_session_with(
+        &proxy,
+        &token,
+        json!({
+            "ah_session_id": refused_session, "agent": "claude",
+            "llm_policy": {"repositories": [
+                {"id": "governed-repo", "account_sets": [[HOST_CLAUDE_ACCOUNT]]}
+            ]}
+        }),
+    )
+    .await;
+    log.check(
+        status == 201 && governed["account"] == HOST_CLAUDE_ACCOUNT,
+        format!("the governed session opens on the permitted account: {status} {governed}"),
+    );
+    let refused_capture = governed["capture_session_id"].as_str().expect("id").to_string();
+    // The page shows the session's account from its usage, so the session sends
+    // one request first (its turn is not one the checks below read).
+    log.check(
+        request_turn(&proxy, &refused_capture, &token, "sw-5").await == 200
+            && key_of_turn(&mut provider, "sw-5") == [HOST_CLAUDE_KEY],
+        "the governed session's first request carries its account's credential",
+    );
+
+    // The WebUI, served by the real sidecar against this hub.
+    let port = free_loopback_port();
+    // `localhost`, not `127.0.0.1`: vinxi's dev server listens on the IPv6
+    // loopback (`[::1]`) only, so the IPv4 literal refuses every connection.
+    let base_url = format!("http://localhost:{port}");
+    let _sidecar = start_webui_sidecar(&repo_root, &server.url(), port, work.path());
+    wait_for_webui(&base_url, work.path(), &mut log).await;
+
+    // The browser's two confirmed switches, one run each. A run confirms one
+    // switch; the launcher then checks the replay provider on the session's
+    // next request, and the next run starts from the account that switch left
+    // the session on. Each run has its own one-time login code, minted by the
+    // hub in-process and never written to the log.
+    let steps = [
+        (
+            "target",
+            json!({"target_account": HOST_TEAM_ACCOUNT}),
+            HOST_TEAM_ACCOUNT,
+            "sw-2",
+            HOST_TEAM_KEY,
+        ),
+        (
+            "balanced",
+            json!({"strategy": "balanced"}),
+            HOST_CLAUDE_ACCOUNT,
+            "sw-3",
+            HOST_CLAUDE_KEY,
+        ),
+    ];
+    for (step, request, account, turn, key) in steps {
+        let login_code = server
+            .harness
+            .ui_auth
+            .mint(ah_rest_server::data_auth::UiCredentialKind::LoginCode)
+            .expect("mint a WebUI login code");
+        let result_file = work.path().join(format!("browser-{step}.json"));
+        let run = BrowserRun {
+            base: &base_url,
+            login_code: &login_code,
+            session: &session,
+            refused_session: &refused_session,
+            step,
+        };
+        run_browser_child(&webui_dir, &run, &result_file, &mut log).await;
+
+        // What the hub answered to the confirmed switch.
+        let records: Vec<Value> = serde_json::from_str(
+            &std::fs::read_to_string(&result_file).expect("the browser child's result file"),
+        )
+        .expect("the result file is JSON");
+        log.check(
+            records.len() == 1
+                && records[0]["status"] == 200
+                && records[0]["request"] == request
+                && records[0]["answer"]["account"] == account,
+            format!("the {step} switch was sent and answered for {account}: {records:?}"),
+        );
+
+        // After Confirm: the session's next request carries the account the
+        // hub answered, as the replay provider records it.
+        log.check(
+            request_turn(&proxy, &capture, &token, turn).await == 200
+                && key_of_turn(&mut provider, turn) == [key],
+            format!("after the {step} switch the replay provider sees {account}'s credential"),
+        );
+    }
+    log.check(
+        bound_account(&proxy, &capture) == HOST_CLAUDE_ACCOUNT,
+        "the proxy records the session on the scored account",
+    );
+
+    // The refused switch: the page confirms the balanced choice on the governed
+    // session, and the proxy answers no_alternate.
+    let login_code = server
+        .harness
+        .ui_auth
+        .mint(ah_rest_server::data_auth::UiCredentialKind::LoginCode)
+        .expect("mint a WebUI login code");
+    let refused_result = work.path().join("browser-refused.json");
+    let run = BrowserRun {
+        base: &base_url,
+        login_code: &login_code,
+        session: &session,
+        refused_session: &refused_session,
+        step: "refused",
+    };
+    run_browser_child(&webui_dir, &run, &refused_result, &mut log).await;
+    let refused: Vec<Value> = serde_json::from_str(
+        &std::fs::read_to_string(&refused_result).expect("the browser child's result file"),
+    )
+    .expect("the result file is JSON");
+    log.check(
+        refused.len() == 1
+            && refused[0]["status"] == 409
+            && refused[0]["answer"]["reason"] == "no_alternate",
+        format!("the proxy refuses the balanced switch with no_alternate: {refused:?}"),
+    );
+    log.check(
+        request_turn(&proxy, &refused_capture, &token, "sw-4").await == 200
+            && key_of_turn(&mut provider, "sw-4") == [HOST_CLAUDE_KEY]
+            && bound_account(&proxy, &refused_capture) == HOST_CLAUDE_ACCOUNT,
+        "after the refused switch the replay provider still sees the session's credential",
+    );
+    log.line("webui_account_switch_real_hub: passed");
+}

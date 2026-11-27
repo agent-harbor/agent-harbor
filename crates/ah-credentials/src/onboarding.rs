@@ -49,7 +49,8 @@ use ah_account_limits::{
 use ah_domain_types::AgentSoftware;
 use ah_subscriptions::ProviderFamily;
 use ah_subscriptions::coding_plan::{
-    CodingPlanRecipe, KIMI_CODE_KEY_CHECK_MODEL, recipe_for, validate_companions,
+    CodingPlanRecipe, KIMI_CODE_KEY_CHECK_MODEL, MINIMAX_REGION_CHINA, MINIMAX_REGION_COMPANION,
+    recipe_for, validate_companions, validate_optional_companions,
 };
 use async_trait::async_trait;
 use chrono::Utc;
@@ -122,21 +123,45 @@ impl KeyPlan {
         }
     }
 
-    /// The OpenCode `auth.json` member the key is sealed under.
+    /// The OpenCode `auth.json` member the key is sealed under (for a
+    /// global-region key; [`Self::opencode_member_for`] reads the region).
     ///
-    /// For the three plans models.dev lists, it is that provider id, which
-    /// `account_ref_for` looks for. The Kimi Code membership has no
-    /// models.dev id, so it has a member of its own, `kimi-code`, read as its
-    /// own credential family and limit provider (milestone AL32) — never as
-    /// the Kimi API Platform's, whose balance endpoint refuses a membership
-    /// key.
+    /// For the three plans models.dev lists, it is the models.dev id of the
+    /// plan, which `account_ref_for` looks for: Z.ai's `zai-coding-plan` and
+    /// MiniMax's `minimax-coding-plan` (the Token Plan's id; `minimax` is the
+    /// pay-as-you-go one on the same endpoint, which accounts sealed before
+    /// MiniMax Code campaign M22 still use and the readers still accept). The
+    /// Kimi Code membership has no models.dev id, so it has a member of its
+    /// own, `kimi-code`, read as its own credential family and limit provider
+    /// (milestone AL32) — never as the Kimi API Platform's, whose balance
+    /// endpoint refuses a membership key.
     pub fn opencode_member(self) -> &'static str {
         match self {
             KeyPlan::Kimi => "kimi-code",
             KeyPlan::KimiPlatform => "moonshotai",
             KeyPlan::Zai => "zai-coding-plan",
-            KeyPlan::Minimax => "minimax",
+            KeyPlan::Minimax => "minimax-coding-plan",
         }
+    }
+
+    /// The OpenCode member for a key with these companions: a China-region
+    /// MiniMax key (`region=cn`) is sealed under models.dev's
+    /// `minimax-cn-coding-plan` (`api.minimax.cn`), every other key under
+    /// [`Self::opencode_member`].
+    pub fn opencode_member_for(self, companions: &BTreeMap<String, String>) -> &'static str {
+        if self == KeyPlan::Minimax && Self::is_china_region(companions) {
+            "minimax-cn-coding-plan"
+        } else {
+            self.opencode_member()
+        }
+    }
+
+    /// Whether the companions name the China region
+    /// ([`MINIMAX_REGION_COMPANION`] `cn`).
+    fn is_china_region(companions: &BTreeMap<String, String>) -> bool {
+        companions
+            .get(MINIMAX_REGION_COMPANION)
+            .is_some_and(|region| region.trim().eq_ignore_ascii_case(MINIMAX_REGION_CHINA))
     }
 
     /// The limit provider the sealed key resolves to. Each Kimi product has
@@ -246,6 +271,17 @@ pub enum OnboardError {
         field: String,
         /// Where to find it.
         help_url: &'static str,
+    },
+    /// A field holds a value the provider's method does not accept; no
+    /// request was made.
+    #[error("{field} for {provider} must be one of: {allowed}")]
+    InvalidField {
+        /// The provider key.
+        provider: &'static str,
+        /// The descriptor field name.
+        field: String,
+        /// The accepted values, comma-separated.
+        allowed: String,
     },
     /// The provider refused the key; nothing was sealed.
     #[error(
@@ -541,9 +577,17 @@ fn payload_member(submission: &KeySubmission) -> serde_json::Value {
     member.insert("type".into(), "api".into());
     member.insert("key".into(), submission.api_key.trim().into());
     for (name, value) in &submission.companions {
-        member.insert(name.clone(), value.trim().into());
+        let value = value.trim();
+        // The region is matched case-insensitively; it is stored as spelled
+        // in the recipe.
+        let value = if name == MINIMAX_REGION_COMPANION {
+            value.to_ascii_lowercase()
+        } else {
+            value.to_string()
+        };
+        member.insert(name.clone(), value.into());
     }
-    serde_json::json!({ submission.plan.opencode_member(): member })
+    serde_json::json!({ submission.plan.opencode_member_for(&submission.companions): member })
 }
 
 /// Map a probe's answer to a status, or the refusal it means.
@@ -628,6 +672,13 @@ pub async fn onboard_key_with(
             help_url: missing.dashboard_url,
         }
     })?;
+    validate_optional_companions(recipe, &submission.companions).map_err(|invalid| {
+        OnboardError::InvalidField {
+            provider,
+            field: invalid.field.to_string(),
+            allowed: invalid.allowed.join(", "),
+        }
+    })?;
     let payload = payload_member(submission);
 
     // 2. The label.
@@ -660,8 +711,12 @@ pub async fn onboard_key_with(
         }
     }
 
-    // 3. The probe.
-    let probe = if submission.probe {
+    // 3. The probe. The collectors read the international origins only
+    // (`ah_account_limits::bodies`), which refuse a China-region MiniMax key
+    // (a separate account), so such a key is sealed unverified.
+    let china_minimax =
+        plan == KeyPlan::Minimax && KeyPlan::is_china_region(&submission.companions);
+    let probe = if submission.probe && !china_minimax {
         let reference = AccountRef {
             account_id: format!("opencode:{label}"),
             agent: AgentSoftware::Opencode,
@@ -780,7 +835,8 @@ mod tests {
     }
 
     /// OB3: a MiniMax key with its group id is probed once and sealed as an
-    /// OpenCode `minimax` member, which the limits collector then reads back
+    /// OpenCode `minimax-coding-plan` member (MiniMax Code campaign M22), which
+    /// the limits collector then reads back
     /// with the limit provider `minimax`; the outcome (and its JSON) carries
     /// no key.
     #[tokio::test]
@@ -816,12 +872,68 @@ mod tests {
         let stored = crate::storage::read_account_credentials(&config, &account, None)
             .await
             .expect("stored");
-        assert_eq!(stored["minimax"]["key"], KEY);
-        assert_eq!(stored["minimax"]["group_id"], "OB3-group-1");
+        assert_eq!(stored["minimax-coding-plan"]["key"], KEY);
+        assert_eq!(stored["minimax-coding-plan"]["group_id"], "OB3-group-1");
+        assert!(
+            stored.get("minimax").is_none(),
+            "not the pay-as-you-go member"
+        );
         let reference = crate::account_limits::account_ref::account_ref_for(&config, &account)
             .await
             .expect("a collector reference");
         assert_eq!(reference.limit_provider, LimitProvider::Minimax);
+    }
+
+    /// MiniMax Code campaign M22: a China-region MiniMax key (`region=cn`,
+    /// any case) is sealed under models.dev's `minimax-cn-coding-plan`
+    /// without a probe (the remains collector reads the international origin
+    /// only, which refuses it), and a region outside `global` / `cn` is
+    /// refused before any request.
+    #[tokio::test]
+    async fn a_china_region_minimax_key_is_sealed_under_its_own_member_unprobed() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = config(root.path());
+        let fixture = Fixture::start().await;
+        let sub = submission(
+            KeyPlan::Minimax,
+            "minimax-cn",
+            &[("group_id", "M22-group"), ("region", " CN ")],
+        );
+        let outcome = onboard_key(&config, &sub, &fixture.probe, NOW_MS).await.expect("sealed");
+        assert_eq!(
+            fixture.calls("minimax"),
+            0,
+            "no probe of the international origin"
+        );
+        assert_eq!(outcome.probe, ProbeStatus::Unverified);
+        let registry = AccountRegistry::new(config.clone());
+        registry.load().await.expect("registry");
+        let account = registry
+            .find_account_by_name_and_agent("minimax-cn", &AgentSoftware::Opencode)
+            .await
+            .expect("registered");
+        let stored = crate::storage::read_account_credentials(&config, &account, None)
+            .await
+            .expect("stored");
+        assert_eq!(stored["minimax-cn-coding-plan"]["key"], KEY);
+        assert_eq!(stored["minimax-cn-coding-plan"]["region"], "cn");
+        assert!(stored.get("minimax-coding-plan").is_none());
+
+        let bad = submission(
+            KeyPlan::Minimax,
+            "minimax-eu",
+            &[("group_id", "g"), ("region", "eu")],
+        );
+        let err = onboard_key(&config, &bad, &fixture.probe, NOW_MS).await.expect_err("refused");
+        assert!(
+            matches!(&err, OnboardError::InvalidField { field, .. } if field == "region"),
+            "{err}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "region for minimax must be one of: global, cn"
+        );
+        assert_eq!(fixture.calls("minimax"), 0);
     }
 
     /// A key the provider refuses (401, and 403) is not sealed, and the error

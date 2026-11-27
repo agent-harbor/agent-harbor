@@ -42,7 +42,7 @@ describe('Onboarding page', () => {
     const { vm, services } = renderPage(HOSTED_CAPABILITIES);
     expect(vm.api).toBe(services.api);
     expect(vm.successPath).toBe(ONBOARDING_SUCCESS_PATH);
-    expect(ONBOARDING_SUCCESS_PATH).toBe('/portal');
+    expect(ONBOARDING_SUCCESS_PATH).toBe('/welcome?next=/portal');
     // With the platform's auth capability the wizard renders, not the upgrade card.
     expect(screen.queryByTestId('platform-feature-unavailable')).toBeNull();
   });

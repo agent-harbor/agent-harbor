@@ -87,6 +87,7 @@ impl TestEnv {
             expected_version: None,
             version_match: ah_server::client::PayloadVersionMatch::Exact,
             overall_timeout: COLD_SPAWN_LATENCY_BUDGET,
+            launchd_registration: None,
         }
     }
 }

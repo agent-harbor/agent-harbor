@@ -205,7 +205,9 @@ function Rows(props: { rows: PopupRow[]; testId?: string }) {
 function Section(props: { section: PopupSection; testId: string }) {
   return (
     <section data-testid={props.testId}>
-      <h3 class="popup-section-label px-0 pb-1 mt-2">{props.section.heading}</h3>
+      <h3 class="popup-section-label px-0 pb-1 mt-2" title={props.section.title}>
+        {props.section.heading}
+      </h3>
       <Show
         when={props.section.rows.length > 0}
         fallback={<p class="text-muted">{props.section.emptyNote ?? 'None'}</p>}
@@ -243,7 +245,9 @@ function CostPopupBody(props: {
         {figure => (
           <div class="mt-2" data-testid={`cost-popup-figure-${figure().figure}`}>
             <div class="flex items-baseline justify-between gap-3">
-              <span class="text-secondary">{figure().name}</span>
+              <span class="text-secondary" title={figure().title}>
+                {figure().name}
+              </span>
               <span class="tabular-nums text-heading">{figure().text}</span>
             </div>
             <Index each={figure().basis}>
@@ -252,6 +256,14 @@ function CostPopupBody(props: {
           </div>
         )}
       </Index>
+
+      <Show when={props.popup.savings}>
+        {savings => (
+          <div class="mt-2" data-testid="cost-popup-savings">
+            <Rows rows={[savings()]} />
+          </div>
+        )}
+      </Show>
 
       <Show when={props.popup.lineage}>
         {lineage => (
@@ -671,6 +683,11 @@ export function StatusRowChips(props: StatusRowChipsProps) {
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
       if (target && (popupRef?.contains(target) || anchor()?.contains(target))) return;
+      // The Switch Account picker is a modal, drawn on the body (Modal's portal), so
+      // its backdrop is not inside the popup's element: a click in it is not outside.
+      if (props.account?.picker && target instanceof Element) {
+        if (target.closest('[data-testid="account-picker-backdrop"]')) return;
+      }
       close(false);
     };
     const onKeyDown = (event: KeyboardEvent) => {
@@ -780,7 +797,7 @@ export function StatusRowChips(props: StatusRowChipsProps) {
             data-testid={`status-chip-${chip().id}`}
             data-tone={chip().tone}
             aria-label={chip().ariaLabel}
-            title={props.grouped && chip().id === 'context' ? chip().text : undefined}
+            title={props.grouped && chip().id === 'context' ? chip().text : chip().title}
             aria-haspopup="dialog"
             aria-expanded={open()?.chip === chip().id}
             aria-controls={

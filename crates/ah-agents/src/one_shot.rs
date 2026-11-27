@@ -138,6 +138,13 @@ const ONE_SHOT_ARGS: &[OneShotArgs] = &[
         subcommands: &["exec"],
         options: &[],
     },
+    // `mcode exec [prompt]` runs one headless turn
+    // (specs/3rd-Party-Agents/MiniMax-Code.md § Task start-up commands).
+    OneShotArgs {
+        agent: AgentSoftware::MinimaxCode,
+        subcommands: &["exec"],
+        options: &[],
+    },
     // `zcode --prompt` runs one headless turn; `--target` without a prompt
     // runs the goal headlessly too (`run.ts`).
     OneShotArgs {
@@ -379,6 +386,11 @@ mod tests {
                 &["--trust-workspace", "exec", "hi"][..],
             ),
             (AgentSoftware::Zcode, &["-p", "hi"][..]),
+            (AgentSoftware::MinimaxCode, &["exec", "hi"][..]),
+            (
+                AgentSoftware::MinimaxCode,
+                &["--model", "minimax/MiniMax-M3", "exec", "hi"][..],
+            ),
             (
                 AgentSoftware::Zcode,
                 &["--mode", "yolo", "--prompt", "hi"][..],
@@ -398,6 +410,8 @@ mod tests {
             (AgentSoftware::Muse, &["resume", "a-session"][..]),
             (AgentSoftware::Zcode, &["--resume", "sess_1"][..]),
             (AgentSoftware::Zcode, &["--", "--prompt"][..]),
+            (AgentSoftware::MinimaxCode, &["--session", "mvs_1"][..]),
+            (AgentSoftware::MinimaxCode, &["--", "exec"][..]),
             (AgentSoftware::Opencode, &["--model", "x/y"][..]),
             (
                 AgentSoftware::Claude,

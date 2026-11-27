@@ -153,19 +153,20 @@ pub const ACP_AGENT_FORBIDDEN_ENV_KEYS: &[&str] = &[
     "AH_SOCKET_DIR",
     "AH_TASK_MANAGER_DIRECT_SOCKET",
     crate::task_manager_wire::TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE_ENV,
+    crate::task_manager_wire::TASK_MANAGER_DIRECT_SOCKET_DAEMON_OBSERVED_ENV,
     // The daemon the wrapper's daemon-client route reports to, handed over
     // past the `AH_HOME` scrub (`crate::task_manager_wire::AcpClientDaemon`).
     crate::task_manager_wire::ACP_CLIENT_DAEMON_PID_FILE_ENV,
     crate::task_manager_wire::ACP_CLIENT_DAEMON_CONTROL_SOCK_ENV,
     "AH_TASK_MANAGER_PIPE",
     "AH_TASK_MANAGER_SOCKET",
-    // The command supervisor a launch runs under (macOS), named for that one
-    // hop (`ah_proc_contain::walk::tree_signal_sender`): a vendor agent, its
-    // tools or a launch it makes that inherited it would read every
-    // `kill(2)` from that pid as a tree-wide stop and not pass it on.
-    // `ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV`, spelled out because
-    // that module is Unix-only; a test pins the two.
-    "AH_TREE_SIGNAL_SENDER",
+    // The record of the tree-wide stops of the command supervisor a launch
+    // runs under (macOS), named for that one hop
+    // (`ah_proc_contain::tree_stops`): a stop recorded for the launch is not
+    // a vendor agent's, its tools' or a launch's it makes.
+    // `ah_proc_contain::tree_stops::TREE_STOP_RECORD_ENV`, spelled out
+    // because that module is Unix-only; a test pins the two.
+    "AH_TREE_STOP_RECORD",
 ];
 
 /// Spell `project_path` exactly the way Gemini CLI keys its project registry
@@ -672,11 +673,11 @@ mod tests {
         }
     }
 
-    /// The command supervisor's pid, named to the launch it starts on macOS
-    /// (`ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV`), is control-plane
-    /// state of that one hop: an ACP vendor agent that inherited it would
-    /// make every `ah` launch it runs read a `kill(2)` from that pid as a
-    /// tree-wide stop and not pass it on. Both the ACP client's override
+    /// The record of the command supervisor's tree-wide stops, named to the
+    /// launch it starts on macOS
+    /// (`ah_proc_contain::tree_stops::TREE_STOP_RECORD_ENV`), is control-plane
+    /// state of that one hop: it is not an ACP vendor agent's, nor that of an
+    /// `ah` launch the agent runs. Both the ACP client's override
     /// filter and the vendor spawn strip the keys listed here
     /// (`ah_agents::agent_init`'s vendor-environment regression iterates
     /// them), so the key must be listed, spelled as the supervisor exports it.
@@ -687,11 +688,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     #[serial_test::parallel(env)]
-    fn the_tree_signal_sender_never_reaches_an_acp_agent() {
+    fn the_tree_stop_record_never_reaches_an_acp_agent() {
         assert!(
-            ACP_AGENT_FORBIDDEN_ENV_KEYS.contains(&ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV),
+            ACP_AGENT_FORBIDDEN_ENV_KEYS
+                .contains(&ah_proc_contain::tree_stops::TREE_STOP_RECORD_ENV),
             "{} must be stripped from ACP agents",
-            ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV
+            ah_proc_contain::tree_stops::TREE_STOP_RECORD_ENV
         );
     }
 

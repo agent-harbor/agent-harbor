@@ -256,6 +256,7 @@ struct Prepared {
 async fn prepare(
     state: &AppState,
     tenant: &TenantContext,
+    workspace: Option<&str>,
     mailbox: &Mailbox,
     to: &str,
     request: &SendFirstEmailRequest,
@@ -272,14 +273,15 @@ async fn prepare(
             let fields = fields.clone().ok_or_else(|| {
                 bad("a template needs its field values (templateFields)".to_string())
             })?;
-            let template =
-                crate::handlers::session_capabilities::workspace_template(state, tenant, name)
-                    .await?
-                    .ok_or_else(|| {
-                        bad(format!(
-                            "'{name}' is not an approved template of the workspace policy"
-                        ))
-                    })?;
+            let template = crate::handlers::session_capabilities::workspace_template(
+                state, tenant, workspace, name,
+            )
+            .await?
+            .ok_or_else(|| {
+                bad(format!(
+                    "'{name}' is not an approved template of the workspace policy"
+                ))
+            })?;
             let subject = template.render_subject(&fields).map_err(bad)?;
             (subject, None, Some(fields))
         }
@@ -369,9 +371,21 @@ pub async fn start(
         )));
     }
 
-    let prepared = prepare(state, tenant, &mailbox, &to, &request).await?;
     let session_id =
         request_session(state, tenant, caller, sdk, request.session_id.as_ref()).await?;
+    // The approved template is the session's workspace's (APR-AREQ11).
+    let workspace = match session_id.as_deref() {
+        Some(session) => {
+            crate::handlers::capability_policy::session_workspace(
+                state.db.as_ref(),
+                tenant,
+                session,
+            )
+            .await?
+        }
+        None => None,
+    };
+    let prepared = prepare(state, tenant, workspace.as_deref(), &mailbox, &to, &request).await?;
     let task_id = request_task(caller, request.task_id.as_ref())?;
     let expires_at = match &request.expires_at {
         Some(at) => at.clone(),

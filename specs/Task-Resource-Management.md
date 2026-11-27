@@ -105,6 +105,9 @@ Ownership is a tree: `branch → {session, …} → {resource, …}`. Deleting a
 means reaping the transitive closure of its resources, **children before
 parents** (e.g. a clone dataset before the snapshot it depends on; a mount
 before its backing device).
+A branch made inside another records it as its parent
+([snapshot.md § ah branch create, Parent](CLI/snapshot.md#ah-branch)), but it
+is a separate obligation: deleting the parent does not reclaim it.
 
 ### Processes a session leaves behind
 
@@ -385,6 +388,28 @@ persistent record, and no persistent workspace intent of the local
 resource-intent ledger, names it or its branch; and the local ledger could be
 read at all (a pass that cannot read it destroys nothing).
 
+When `ah branch delete` keeps a deleted ZFS branch's children by promoting the
+dependent clone ([snapshot.md § delete](CLI/snapshot.md#ah-branch)), the
+snapshots `zfs promote` moves to that clone keep their own identities, and the
+deleted branch's origin snapshot, which the promoted clone now depends on, is
+**charged** to the promoted branch: the snapshots daemon sets its `ah:branch`
+and `ah:lease-id` to the promoted branch's and records the former owner as
+`ah:charged-from=<branch>/<lease-id>`. The former owner's exact delete and
+absence check then find it no longer its own and treat it as gone from that
+obligation; the promoted branch's teardown deletes it after its clone. A
+snapshot the promote moves that is a retained snapshot (one a branch was made
+from) or was charged to the deleted branch is charged to the promoted branch
+the same way, with lifecycle `ephemeral-workspace`, so it goes with the
+promoted branch's clone once nothing depends on it. Before promoting, the
+daemon deletes the deleted branch's own snapshots that nothing depends on, and
+reports its retained snapshots that nothing depends on and that the promote
+would move; the teardown deletes those through their own obligations, as it
+deletes every retained snapshot of a branch it deletes, and asks again. So
+none is moved where no obligation would delete it. The request is
+`PrepareZfsCloneTeardownExact`, authorized like the exact delete of the
+deleted branch's clone; it addresses snapshots by name, and no ledger locator
+is rewritten. (WA3b D1, 2026-11-25.)
+
 1. **Attributed** — a record in **this user's** registry names that exact
    object, with the same `ah:branch` and a kind matching its lifecycle (exactly
    one record per branch), and the recorded owner is **provably dead**: its
@@ -535,6 +560,19 @@ Providers today: **Cloud VM adapters** (per
   the live mirror of the remaining candidates. Urgency scales with the candidate
   class (an abandoned branch is low; a wedged control plane the reaper cannot
   auto-recover is high).
+  Every live branch is a cleanup obligation whether the ledger or only the
+  branch catalog records it, so a catalog-only branch (a git worktree, a Btrfs
+  subvolume) becomes an abandoned-branch candidate on the same threshold. A
+  candidate branch names the session that created it and its genesis parent,
+  marked `(deleted)` when the parent is gone
+  ([snapshot.md § delete](CLI/snapshot.md#ah-branch)). A branch whose parent is
+  deleted is idle from the later of its own last activity and its creating
+  session's end. Nothing about parentage makes a branch reclaimable: it is
+  closed, like any branch, by the user or a managing agent acting on the
+  candidate. ZFS candidates stay with the reconciler and `ah gc zfs-snapshots`,
+  which own the clone/origin closure. (Approved by Zahary Karadjov,
+  2026-11-25, BO1. Implementation status: not yet implemented; tracked by
+  `issues/2026-11-25-cleanup-candidates-miss-catalog-only-and-orphaned-branches.org`.)
 - **Explicit GC surfaces.** Operators/users can also reclaim leaked or abandoned
   resources directly through provider GC commands that inventory AH-owned
   resources, **preview by default**, destroy children before parents, and apply a

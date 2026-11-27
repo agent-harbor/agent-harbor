@@ -213,6 +213,13 @@ impl MockServerDependencies {
         options: ScenarioPlaybackOptions,
     ) -> Result<Self> {
         let db = Arc::new(Database::open_in_memory().await?);
+        // The capability registry: the step capabilities and the connector
+        // capabilities, with the tiers the served connectors give them
+        // (Department-SaaS-Connectors.md § "The connector entries of the
+        // registry"). A failure stops the server rather than leaving it with
+        // the step capabilities alone.
+        let capability_registry =
+            crate::handlers::connector_catalog::load_capability_registry().await?;
 
         let mock_control_state = MockControlState::new();
         let session_store: Arc<dyn SessionStore> = if options.scenario_files.is_empty() {
@@ -345,6 +352,7 @@ impl MockServerDependencies {
             server_port: None,
             ahr_event_writers,
             tray_metrics: None,
+            fleet_balance: None,
             multi_server_tray: None,
             servers_catalog_observer: None,
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
@@ -370,6 +378,7 @@ impl MockServerDependencies {
             context_asks: Default::default(),
             account_switches: Default::default(),
             reconnect_window: Default::default(),
+            checkpoint_liveness: Default::default(),
             upgrade_marks: Default::default(),
             inbox: Default::default(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
@@ -557,7 +566,7 @@ impl MockServerDependencies {
             // unrelated tests don't accidentally exercise the launch
             // path.
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
-            sandbox_jobs: None,
+            sandbox_jobs: Default::default(),
             ask_service: crate::ask_service::unconfigured_ask_service(),
             ask_accounting: std::sync::Arc::new(crate::ask_service::AskAccounting::default()),
             graph_admission: std::sync::Arc::new(crate::task_graph::AlwaysFunded),
@@ -570,6 +579,7 @@ impl MockServerDependencies {
             sudo_approvals: crate::sudo_approvals::SudoApprovalBridge::new(),
             domain_approvals: crate::domain_approvals::DomainApprovalBridge::new(),
             grantee_resolver,
+            capability_registry: std::sync::Arc::new(capability_registry),
         };
         // The recording summaries the session list reads, kept as a server
         // keeps them; the backfill task ends with the test's runtime.
@@ -900,12 +910,14 @@ impl SessionStore for ScenarioSessionStore {
                     description: None,
                     handle: None,
                     withheld: Vec::new(),
+                    manager: None,
                     links: SessionLinks {
                         self_link: format!("/api/v1/sessions/{}", session_id),
                         events: format!("/api/v1/sessions/{}/events", session_id),
                         logs: format!("/api/v1/sessions/{}/logs", session_id),
                     },
                     priority: request.priority.unwrap_or_default(),
+                    origin_front_end: Default::default(),
                     allowed_tools: request.allowed_tools.clone(),
                 };
 
@@ -2233,6 +2245,13 @@ impl RealAgentDependencies {
     /// * `working_dir` - Working directory for agent sessions
     pub async fn new(config: ServerConfig, working_dir: PathBuf) -> Result<Self> {
         let db = Arc::new(Database::open_in_memory().await?);
+        // The capability registry: the step capabilities and the connector
+        // capabilities, with the tiers the served connectors give them
+        // (Department-SaaS-Connectors.md § "The connector entries of the
+        // registry"). A failure stops the server rather than leaving it with
+        // the step capabilities alone.
+        let capability_registry =
+            crate::handlers::connector_catalog::load_capability_registry().await?;
         let session_store =
             AcpBridgeSessionStore::new(working_dir, config.deployment_mode, Arc::clone(&db));
 
@@ -2294,6 +2313,7 @@ impl RealAgentDependencies {
             server_port: None,
             ahr_event_writers: None,
             tray_metrics: None,
+            fleet_balance: None,
             multi_server_tray: None,
             servers_catalog_observer: None,
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
@@ -2319,6 +2339,7 @@ impl RealAgentDependencies {
             context_asks: Default::default(),
             account_switches: Default::default(),
             reconnect_window: Default::default(),
+            checkpoint_liveness: Default::default(),
             upgrade_marks: Default::default(),
             inbox: Default::default(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
@@ -2487,7 +2508,7 @@ impl RealAgentDependencies {
             // LR3: default launcher; tests inject a stub via post-build
             // AppState mutation.
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
-            sandbox_jobs: None,
+            sandbox_jobs: Default::default(),
             ask_service: crate::ask_service::unconfigured_ask_service(),
             ask_accounting: std::sync::Arc::new(crate::ask_service::AskAccounting::default()),
             graph_admission: std::sync::Arc::new(crate::task_graph::AlwaysFunded),
@@ -2500,6 +2521,7 @@ impl RealAgentDependencies {
             sudo_approvals: crate::sudo_approvals::SudoApprovalBridge::new(),
             domain_approvals: crate::domain_approvals::DomainApprovalBridge::new(),
             grantee_resolver,
+            capability_registry: std::sync::Arc::new(capability_registry),
         };
         // The recording summaries the session list reads, kept as a server
         // keeps them; the backfill task ends with the test's runtime.

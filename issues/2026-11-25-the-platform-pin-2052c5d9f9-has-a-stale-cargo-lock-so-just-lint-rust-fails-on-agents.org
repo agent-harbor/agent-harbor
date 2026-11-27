@@ -2,8 +2,10 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-25
+  :resolved: 2026-11-27
+  :resolved_in: e0e8dfa4ed (the platform pin moved to ff3ae0f)
   :observed_in: agent-harbor =origin/agents= =12309fb9cc= and =fc9a98c407= (platform pin =2052c5d9f9=, checked out at the pin), a fresh clone on high-mem-server
   :area: the =platform= gitlink; =platform/Cargo.lock=; =crates/ah-vault/Cargo.toml=
   :spec: AGENTS.md "Testing your changes" (=just lint-rust= lints both workspaces with =--locked=)
@@ -39,3 +41,11 @@
   Regenerate =platform/Cargo.lock= on the platform's mainline with the
   agent-harbor crates =agents= pins, and move the =platform= gitlink to that
   commit.
+
+* Resolution
+
+  =e0e8dfa4ed= moved the =platform= gitlink to =ff3ae0f=, whose
+  =Cargo.lock= lists =ah-proc-contain=. Checked on 2026-11-27 on the M6b
+  branch merged with =origin/agents= =800af2ad17=: =cargo metadata --locked
+  --offline= in =platform/= at =ff3ae0f= resolves. =just lint-rust= itself
+  was not run again.

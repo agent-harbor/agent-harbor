@@ -32,7 +32,6 @@ import {
 export interface HomePageOptions {
   conversationId?: string;
   api?: Partial<HomeApi>;
-  mocked?: string[];
   notice?: string;
   /** `null`: no changes service (the placeholder); absent: the changes stand-in. */
   changes?: ChangesApi | null;
@@ -61,14 +60,12 @@ export function page(opts: HomePageOptions = {}) {
   const vm = createHomePageVM(
     standInServices({
       api,
-      mocked: () => opts.mocked ?? [],
       navigate,
       // The left sidebar's stand-in, the very one the task page's stories inject.
       sidebar: createStandInWorkspaceSidebarServices({
         tree: api,
         navigate,
         pollMs: 2_000,
-        mocked: () => opts.mocked ?? [],
         ...(opts.history
           ? { readHistory: async () => ({ ok: true as const, items: opts.history! }) }
           : {}),

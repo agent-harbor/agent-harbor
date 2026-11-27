@@ -1,16 +1,17 @@
 ---
 title: Intents
-status: proposed
-last_updated: 2026-11-24
+status: approved
+last_updated: 2026-11-25
 ---
 
 # Intents
 
-> **Status:** ☐ Proposed, drafted 2026-11-24 for the operator's review from
-> the operator's decisions of 2026-11-23. Nothing here is implemented. The
-> requirements below become authoritative only when the operator approves
-> them ([Spec-Driven-Development](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design)).
-> The choices still open are in [Open decisions](#open-decisions).
+> **Status:** ☑ Approved by the operator on 2026-11-25, from the draft of
+> 2026-11-24 that followed the operator's decisions of 2026-11-23. The
+> requirements below are authoritative
+> ([Spec-Driven-Development](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design)).
+> Nothing here is implemented yet; the plan's M9c implements it. The choices
+> the operator made on review are in [Decisions](#decisions).
 
 ## Overview
 
@@ -53,13 +54,13 @@ approved at install like its other capabilities.
 
 ## Authoritative requirements
 
-All proposed (2026-11-24), pending the operator's approval.
+All approved by the operator on 2026-11-25.
 
 <a id="int-areq1"></a>
 
 ### INT-AREQ1: Every intent carries its origin, and the layer decides by origin
 
-☐ Proposed. An intent's origin is one of: an **Agent Harbor surface**; an
+☑ Approved 2026-11-25. An intent's origin is one of: an **Agent Harbor surface**; an
 **Extension**, with its identity (the Extension's name, its publisher's
 identity and the part that sent it); or the **OS URL handler** (a browser or
 another application). The process that delivers the intent states the origin.
@@ -73,7 +74,7 @@ refused from an Extension without the grant.
 
 ### INT-AREQ2: Agent Harbor's own surfaces run every intent
 
-☐ Proposed. An intent from an Agent Harbor surface runs. Where the surface
+☑ Approved 2026-11-25. An intent from an Agent Harbor surface runs. Where the surface
 already asks before an action, it keeps asking: Switch Account still shows its
 confirmation (SVSB-AREQ7). _Why_: Agent Harbor's own UI acts for the user who
 operates it. _Observed_: a click on a session's popup link in the dashboard
@@ -83,7 +84,7 @@ opens the popup with no extra prompt.
 
 ### INT-AREQ3: An Extension runs the forms it holds a grant for, and only those
 
-☐ Proposed. An intent from an Extension runs with no confirmation when the
+☑ Approved 2026-11-25. An intent from an Extension runs with no confirmation when the
 Extension holds a grant for that form, for the scope the intent needs. With
 no such grant the intent is refused: nothing runs, the Extension is told
 `not-granted`, and the refusal is logged. No confirmation is offered instead
@@ -96,21 +97,29 @@ from its widget with one click; one without the grant opens nothing.
 
 ### INT-AREQ4: From the OS URL handler, only today's open-a-page forms run unconfirmed
 
-☐ Proposed. From the OS URL handler, the forms that only open a page and that
+☑ Approved 2026-11-25. From the OS URL handler, the forms that only open a page and that
 the handler accepts today ([Open a page](#open-a-page)) run as they do today.
+A `shared/<id>` link whose grant resolves to `drive` does more than open a
+page, and asks ([Joining a shared session to drive it](#joining-a-shared-session-to-drive-it)).
 Every other form asks for confirmation in Agent Harbor's own UI before it
-runs. A form whose effect cannot be shown exactly in a confirmation is refused
-from this origin. _Why_: a web page can fire `agent-harbor://` links with only
+runs, with one named exception: opening a session popup runs unconfirmed
+while the configuration key `intents.from-links.session-popup` is `open`, its
+default ([Open a session popup](#open-a-session-popup)). No other key or
+setting lets a form run unconfirmed from this origin. A form whose effect
+cannot be shown exactly in a confirmation is refused from this origin. _Why_: a web page can fire `agent-harbor://` links with only
 the browser's prompt in the way, so an action must never run unconfirmed
 from a link. _Observed_: a link to `agent-harbor://account/switch?...` in a
 web page opens Agent Harbor's Switch Account confirmation, and nothing changes
-until the user confirms it there.
+until the user confirms it there. A link to
+`agent-harbor://session/<id>/popup/cost` opens the popup at once with the
+default configuration, and asks first with
+`intents.from-links.session-popup = "ask"`.
 
 <a id="int-areq5"></a>
 
 ### INT-AREQ5: Intent forms are Extension capabilities
 
-☐ Proposed. Each intent form an Extension may send is a capability in the
+☑ Approved 2026-11-25. Each intent form an Extension may send is a capability in the
 Extension capability model
 ([Extensions.md § Capability-bearing parts and grants](Extensions.md#capability-bearing-parts-and-grants)).
 An Extension requests it in its manifest, the user approves it at install,
@@ -127,7 +136,7 @@ capability.
 
 ### INT-AREQ6: An intent can prepare an input command
 
-☐ Proposed. One intent form opens an input box (the launcher or the command
+☑ Approved 2026-11-25. One intent form opens an input box (the launcher or the command
 palette) with an input command and its argument already typed, for example
 `/search migration retry`. Nothing runs until the user acts in the box.
 _Why_: Extensions and links can then lead the user to a command without
@@ -139,7 +148,7 @@ and nothing happened.
 
 ### INT-AREQ7: A status row widget's click can run an intent
 
-☐ Proposed. A contributed status row widget may declare the action
+☑ Approved 2026-11-25. A contributed status row widget may declare the action
 `{ "kind": "intent", "url": "agent-harbor://..." }`. A click on it sends the
 intent with the widget's Extension as the origin, so INT-AREQ3 decides it.
 _Why_: the operator wants widget actions beyond a panel, a link and an input
@@ -160,7 +169,7 @@ in the relay notice's place for 10 seconds, and opens nothing.
 - **Stated, never read.** No URL parameter can set or widen an origin. A link
   carrying a parameter the form does not define is refused, as
   [Handling-AH-URL-Scheme.md](Handling-AH-URL-Scheme.md) refuses one today.
-- **`ah open <url>`** delivers with origin `os` (proposed, [D1](#open-decisions)):
+- **`ah open <url>`** delivers with origin `os` ([D1](#decisions)):
   an agent in a session, a script or a hook can run it as easily as the user
   can, and a prompt-injected agent must not switch accounts unconfirmed.
 - **A WebUI page.** The WebUI is a surface only for the pages Agent Harbor
@@ -173,7 +182,8 @@ in the relay notice's place for 10 seconds, and opens nothing.
 | Form                                                     | `surface`                                  | `extension` with the grant | `extension` without | `os`                                       |
 | -------------------------------------------------------- | ------------------------------------------ | -------------------------- | ------------------- | ------------------------------------------ |
 | [Open a page](#open-a-page) (today's forms)              | runs                                       | runs                       | refused             | runs (today's behaviour)                   |
-| [Open a session popup](#open-a-session-popup)            | runs                                       | runs                       | refused             | asks                                       |
+| `shared/<id>` whose grant resolves to `drive`            | runs                                       | runs                       | refused             | asks, naming the session and the grant     |
+| [Open a session popup](#open-a-session-popup)            | runs                                       | runs                       | refused             | runs; asks when the key says `ask`         |
 | [Switch a session's account](#switch-a-sessions-account) | asks, with the Switch Account confirmation | runs                       | refused             | asks, with the Switch Account confirmation |
 | [Prepare an input command](#prepare-an-input-command)    | runs                                       | runs                       | refused             | asks                                       |
 | `create?spec=…`                                          | its Create Flow Confirmation               | not offered                | refused             | its Create Flow Confirmation               |
@@ -188,7 +198,7 @@ in the relay notice's place for 10 seconds, and opens nothing.
   or key meant for something else cannot confirm it. A confirmation not
   answered in 60 seconds is cancelled. While one confirmation from `os` is
   open, a further intent from `os` is refused and logged, so a page cannot
-  stack dialogs. There is no "always allow" for `os` ([D2](#open-decisions)).
+  stack dialogs. There is no "always allow" for `os` ([D2](#decisions)).
 - **Refusing.** A refused intent runs nothing. The sender is told why when it
   can be told (an Extension gets a result code), and the refusal is logged
   with the origin, the form and the reason. A user-visible refusal from `os`
@@ -198,7 +208,10 @@ in the relay notice's place for 10 seconds, and opens nothing.
   its form, the decision and, for an Extension, its identity. No query value
   is logged beyond the validated ids.
 - **Revocation.** Revoking a grant narrows the Extension's envelope at once:
-  its next intent of that form is refused.
+  its next intent of that form is refused. Each grant is revocable on its
+  own in the Extension's `extensions.<name>.grants` record, and the core
+  re-reads that record for every intent, so no decision outlives the grant
+  it was made from (decided by the operator on 2026-11-25).
 
 ## Capabilities
 
@@ -233,11 +246,17 @@ required versus optional, grants recorded with their approver.
   }
   ```
 
-  The Extension's install adapter derives one `CapabilityRequest` per entry
-  (`name` `intent.<form>`, the canonical `scope`, `required`, `reason`) for
-  the `(ui_plugin, <part-id>)` part, where `ah-extensions` already validates
-  each `ui_plugin`'s `ah-plugin.json`. An unknown form, or a scope the form
-  does not define, fails the install closed.
+  The Extension's install adapter derives the `CapabilityRequest`s of each
+  entry (`name` `intent.<form>`, the canonical `scope`, `required`, `reason`)
+  for the `(ui_plugin, <part-id>)` part, where `ah-extensions` already
+  validates each `ui_plugin`'s `ah-plugin.json`. A multi-valued scope becomes
+  one request per value: `targets` and `commands` are each a `named` scope
+  of one target or command id, and `sessions` is the `intent-sessions` scope
+  (`viewed` or `any`, `any` covering `viewed`), so a widened request is a new
+  or wider atom of the registry's lattice. `required` defaults to `false` and
+  `reason` to empty. An unknown form, a scope the form does not define, an
+  unknown key, a wrong type, or `sessions: "any"` without
+  `capabilities.sessions` containing `"read"` fails the install closed.
 
 - **Approving.** Install confirmation lists the intent forms with the plugin's
   other requests. The user approves, narrows or denies the optional ones; a
@@ -250,13 +269,29 @@ required versus optional, grants recorded with their approver.
   administrator's ceiling. A widened required form must be approved for the
   update to install; a widened optional one may be denied, and the update then
   installs without it.
+- **Whose grant.** Decided by the operator on 2026-11-25: the grant the core
+  checks for a plugin's intent is the effective grant of the installed
+  Extension the plugin belongs to, from that Extension's
+  `extensions.<name>.grants` record: approved at install, approved again
+  when an update widens it under the update policies (EX18), and revocable
+  per grant. Each plugin the server's plugin host runs is therefore linked to
+  its installed Extension and that record; the server's two install paths
+  (an Extension installed through `ah-extensions`, and a marketplace extra
+  staged into the plugin host's plugin directory) are joined so that every
+  hosted plugin has such a link. Until a plugin has the link, every intent it
+  sends is refused with `not-granted`. The manifest's `capabilities.intents`
+  is the request the install approves, never a grant: there is no fallback
+  to it.
 - **Using.** The plugin API gains `ctx.intents.run(url)`, which resolves to
   `{ ok: true }` or rejects with a code: `not-granted`, `invalid` (not a known
   form, or malformed), `unavailable` (the target surface or session is not
   there) or `refused` (the target refused it, for example a pinned session's
   account switch). On the wire it is a host-to-core request answered by the
-  core ([D5](#open-decisions)); the shared tier is refused, as for
-  `sessions.read`, because the forms name tenant data.
+  core ([D5](#decisions)); the shared tier is refused (`not-granted`), as
+  for `sessions.read`, because the forms name tenant data. The host also
+  refuses a URL that is not `agent-harbor://` or is longer than 2048 bytes,
+  and a `viewer` that is not a viewer id (`invalid`), before it asks the core
+  (Plugin-Framework.md § Plugin Protocol, protocol `1.5`).
 
 ## Input commands
 
@@ -283,7 +318,50 @@ session id as Handling-AH-URL-Scheme.md validates it.
 - **Does.** What Handling-AH-URL-Scheme.md says each does.
 - **Capability.** `intent.open-page`, scope `targets`: a subset of `task`,
   `account-limits`, `shared`, `portal`.
-- **From `os`.** Runs, as today.
+- **From `os`.** Runs, as today, except a `shared/<id>` link whose grant
+  resolves to `drive`, which asks
+  ([Joining a shared session to drive it](#joining-a-shared-session-to-drive-it)).
+
+#### Joining a shared session to drive it
+
+Decided by the operator on 2026-11-25 ([D4](#decisions)). A
+`shared/<id>?st=<token>` link opens the session joiner, `ah session join`
+([Session-Sharing.md § CLI/TUI — `ah session join`](Session-Sharing.md#clitui--ah-session-join)).
+With a `drive` grant the joiner steers the agent directly, so from `os` it
+must ask first.
+
+- **What decides.** The grant the server resolves for the token, after
+  intersecting it with the joiner's authority, is what counts. The link's
+  `scope=` hint and `ah session join --mode` are hints and never decide it.
+  `view` and `suggest` run from `os` as today: `view` only shows the session,
+  and a `suggest` prompt reaches the agent only after the owner approves it.
+- **When it asks.** The layer runs the form; the joiner resolves the token
+  before it registers on the roster or enables the composer. When the
+  resolved grant is `drive` and the intent's origin is `os`, the joiner shows
+  the confirmation first, and joins only when the user confirms it. It is
+  the confirmation of [Deciding](#deciding): Agent Harbor's own, Cancel the
+  default, the 500 ms input delay and the 60-second timeout.
+- **What it names.** The session, by its id and the description the resolved
+  descriptor gives (the first line of its task prompt; absent for a redacted,
+  external grant), the grant (`drive`: "your prompts will steer
+  the agent directly"), the server origin it is reached at, and the origin
+  of the link ("A link from a browser or another app"). Nothing is taken from
+  the URL as it stands.
+- **On cancel or timeout.** The joiner exits without joining: no join
+  announcement, no roster entry, and the token is not used further. The
+  refusal is logged as any `os` refusal is.
+- **How the joiner knows the origin.** The layer starts the joiner (the
+  tmux window the dashboard opens, or `ah open`'s hand-off) with the origin
+  as an argument the URL cannot set, `--intent-origin os`. A joiner started
+  without it, `ah session join <link>` typed by the user, is the user's own
+  command (`surface`) and does not ask. Wherever a `shared/` link opens a
+  view that can steer (the terminal joiner, or a WebUI or app page that
+  enables a `drive` composer), the same confirmation comes before steering
+  is enabled; a view that is read-only whatever the grant needs none.
+- **Downgrading.** The confirmation also offers "Join read-only", which joins
+  with `view`, as `ah session join --read-only` does.
+- **No knob.** No configuration key lets a `drive` join from `os` run
+  unconfirmed.
 
 ### Open a session popup
 
@@ -298,11 +376,40 @@ session id as Handling-AH-URL-Scheme.md validates it.
   (only the session the widget's viewer shows, the session the plugin was
   told in `contribution/open`) or `any` (any session of the tenant the
   Extension may read; requires `sessions.read` too).
-- **From `os`.** Asks: it is not one of today's forms.
+- **From `os`.** Runs with no confirmation by default, as the operator
+  decided on 2026-11-25 ([D3](#decisions)): the popup only shows the
+  session's data. The configuration key below turns the confirmation on.
+  This is INT-AREQ4's one named exception.
+- **Its configuration key.** `intents.from-links.session-popup`, a string,
+  `"open"` (the default) or `"ask"`:
+
+  ```toml
+  [intents.from-links]
+  session-popup = "ask"   # default "open"
+  ```
+
+  It is a [security-critical](Configuration.md#security-critical-keys-and-the-monotonic-policy-floor)
+  key on the ladder `"open"` < `"ask"`: the effective value is the strictest
+  any layer sets, so a layer can turn the confirmation on and none below a
+  stricter one can turn it off. Its layer is the user's own file
+  (`~/.config/agent-harbor/config.toml` and the other user locations of
+  [Configuration.md § Locations](Configuration.md#locations-by-scope)), where
+  `ah config set intents.from-links.session-popup ask` writes it. The system
+  file and the account's managed file may set it too, and may pin it with
+  `enforced`. A lower-trust layer (a repository's `.agents/config.toml` or
+  `.agents/config.user.toml`, a workspace file, the environment, `--config`,
+  the command line) may only make it `"ask"`; its `"open"` against a stricter
+  value is ignored and reported by `ah config --explain-security`, because an
+  agent in a session can write those layers. The URL handler, `ah open` and the Electron app
+  read it each time a popup link arrives, so a change takes effect on the
+  next link. It applies to `os` only: `surface` and `extension` are decided
+  by the table above whatever it says.
 
 ### Switch a session's account
 
-- **URL.** `agent-harbor://account/switch?session=<id>[&to=<account-id>]`.
+- **URL.** `agent-harbor://account/switch?session=<id>[&to=<account-id>]`,
+  `<account-id>` 1 to 128 characters of `A-Z a-z 0-9 _ . : @ -` after
+  decoding (an agent-qualified account such as `claude:work` is one).
 - **Does.** Switches the session's provider account
   ([Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md)
   § Operator-initiated switch), to `to` when given and the picker's
@@ -338,13 +445,20 @@ step) is refused from `os`, and is specified as such when it is added.
 ## A status row widget's `intent` action
 
 The action of [Session-Viewer-Status-Bar.md § Contributed widgets](Session-Viewer-Status-Bar.md#contributed-widgets)
-gains a fourth kind, proposed: `{ "kind": "intent", "url": "agent-harbor://..." }`.
+gains a fourth kind: `{ "kind": "intent", "url": "agent-harbor://..." }`.
 
 - The viewer takes the action only when the URL parses as one of the
   [first intent forms](#the-first-intent-forms) and is at most 2048 bytes;
   otherwise the widget has no action, as for a link of another scheme.
 - A click sends the intent to the layer with the widget's Extension as the
-  origin ([INT-AREQ7](#int-areq7)); the layer, not the viewer, decides.
+  origin ([INT-AREQ7](#int-areq7)); the layer, not the viewer, decides. The
+  viewer posts `{ contributionId, viewer, url }` to
+  `POST /api/v1/plugin/intent`, authorized and tenant-stamped as its
+  `contribution/open` is; the core decides it as it decides the plugin's own
+  `intent/run`, with the plugin of `contributionId` as the origin and the
+  viewer named, and answers with the `intent/result` params. A `not-granted`
+  answer shows the notice of INT-AREQ7 in the relay notice's place for 10
+  seconds; any other refusal is logged.
 - On the wire it is `slot/upsert`'s `action` with a new `kind` and `url`, an
   additive minor of the Plugin Protocol when it is implemented.
 
@@ -357,10 +471,17 @@ gains a fourth kind, proposed: `{ "kind": "intent", "url": "agent-harbor://..." 
   against the same cases, as its protocol handler mirrors the URL forms today.
 - **Extension intents.** The plugin host forwards `ctx.intents.run` and widget
   clicks to the core, tagged with the worker's tenant. The core resolves the
-  Extension's identity from its installed record and checks the grant, as it
-  checks `sessions.read` against the tenant's `hello`.
+  Extension's identity from its installed record and checks the effective
+  grant in that Extension's `extensions.<name>.grants` record (see
+  [Capabilities](#capabilities), "Whose grant"); a `hello` manifest never
+  grants an intent.
 - **Dispatch.** A decided intent is handed to the surface that shows its
   target, through the delivery paths Handling-AH-URL-Scheme.md specifies.
+  A session popup or an account switch goes to the session viewer that shows
+  the session, through the viewer registry proposed in
+  [Handling-AH-URL-Scheme.md § Intent delivery to session viewers](Handling-AH-URL-Scheme.md#intent-delivery-to-session-viewers-proposed)
+  (☐ proposed design, M9e); until it exists those intents are `unavailable`
+  when no Agent Harbor surface shows the session in process.
 
 ## Testing strategy
 
@@ -370,17 +491,31 @@ gains a fourth kind, proposed: `{ "kind": "intent", "url": "agent-harbor://..." 
 - End to end from `os`: the real URL handler given an action link shows the
   confirmation and changes nothing on cancel, on timeout, or while a second
   link arrives.
+- The session popup from `os`: a popup link opens the popup with no
+  confirmation by default, and asks with `intents.from-links.session-popup =
+"ask"` in the user's file; `"open"` in a repository's
+  `.agents/config.toml` does not turn that off and is reported by
+  `ah config --explain-security`.
+- A `drive` join from `os`: against a server that resolves the token to
+  `drive`, the joiner asks and names the session and the grant; on cancel or
+  timeout no join announcement is emitted and no roster entry appears; on
+  confirm it joins and steers. A `view` and a `suggest` link join with no
+  confirmation, and a `scope=drive` hint on a `view` token does not make it
+  ask.
 - End to end from an Extension: a fixture Extension granted one form runs it
   from a widget click and is refused the other; an update widening its
   request stays pending under each policy as Extensions.md says.
 
-## Open decisions
+## Decisions
 
-| #   | Question                                                                                                                                          | Proposed                                                                                           |
-| --- | ------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| D1  | Which origin does `ah open <url>` have?                                                                                                           | `os`: an agent or a script can run it as easily as the user.                                       |
-| D2  | Should a confirmation from `os` offer "allow this form from links for an hour"?                                                                   | No. `create?spec=` keeps the per-site trust rule it has.                                           |
-| D3  | Opening a session popup from `os` only shows something. Run it unconfirmed like today's forms?                                                    | Ask: the operator's rule admits only today's forms, and the popup shows spending data.             |
-| D4  | `shared/<id>` with a `drive` grant joins a session to steer it, yet runs unconfirmed today. Ask for it?                                           | Keep today's behaviour here; raise it as its own issue against Session-Sharing.md.                 |
-| D5  | The plugin's request: a new `intent/run` and `intent/result` pair (an additive protocol minor), or `ctx.intents.run` only through a widget click? | The request pair, so a panel can run intents too; the widget action uses the same path.            |
-| D6  | Place this in Handling-AH-URL-Scheme.md instead?                                                                                                  | A separate spec: intents also come from Extensions and surfaces, which the URL handler never sees. |
+Decided by the operator on 2026-11-25, on review of the draft. No decision
+is open.
+
+| #   | Question                                                                                                                                          | Decision                                                                                                                                                                                                                                             |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| D1  | Which origin does `ah open <url>` have?                                                                                                           | `os`: an agent or a script can run it as easily as the user.                                                                                                                                                                                         |
+| D2  | Should a confirmation from `os` offer "allow this form from links for an hour"?                                                                   | No. `create?spec=` keeps the per-site trust rule it has.                                                                                                                                                                                             |
+| D3  | Opening a session popup from `os` only shows something. Run it unconfirmed like today's forms?                                                    | Yes, by default: a configuration key, `intents.from-links.session-popup`, turns a confirmation on ([Open a session popup](#open-a-session-popup)). It is INT-AREQ4's one named exception.                                                            |
+| D4  | `shared/<id>` with a `drive` grant joins a session to steer it, yet runs unconfirmed today. Ask for it?                                           | Yes, from `os`, in this layer: the joiner asks in Agent Harbor's UI, naming the session and the grant, before it joins to drive ([Joining a shared session to drive it](#joining-a-shared-session-to-drive-it)). `view` and `suggest` are unchanged. |
+| D5  | The plugin's request: a new `intent/run` and `intent/result` pair (an additive protocol minor), or `ctx.intents.run` only through a widget click? | The request pair, so a panel can run intents too; the widget action uses the same path.                                                                                                                                                              |
+| D6  | Place this in Handling-AH-URL-Scheme.md instead?                                                                                                  | A separate spec: intents also come from Extensions and surfaces, which the URL handler never sees.                                                                                                                                                   |

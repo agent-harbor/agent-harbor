@@ -2,7 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-11-25
+  :resolved_in: 6d60b944aa
   :recorded: 2026-11-21
   :observed_in: agent-harbor =inbox6-acp-stdio= at =671b2ee052= (a merge of =origin/agents= =5d6820d065= whose only other changes are a new test), debug build, Linux x86_64 (nixos-ci-bare-003)
   :area: =crates/ah-rest-server/src/server.rs= (=Server::build_app=); the =#[tokio::test]= tests of =tests/e2e-tests/acp-client-runs-scenario= that start the in-process server through =RestTaskHarness=
@@ -87,18 +89,35 @@
   body on =run_on_entrypoint_stack=, with a runtime whose workers get the same
   stack.
 
-* Progress
+  The three hosted tests of =crates/ah-rest-server/tests/approval_person_passkey.rs=
+  overflow the same way on =agents= (=8eaf371ac7=, 4 of 4 runs) and use the
+  same workaround (=on_entrypoint_stack= in that file) until the fix lands.
 
-  2026-11-25 (milestone M6b of
-  milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org): the three
-  state-reading middlewares of =build_app= share one =Arc<AppState>= instead
-  of each holding an =AppState=, which shrinks every nested =Layer::layer=
-  frame of the layering and the middleware futures of a request. Measured on
-  =account_limits_api=
-  (issues/2026-11-24-ten-account-limits-api-e2e-tests-overflow-their-test-thread-stack.org):
-  the standings test's server start now fits in 1.25 MiB (it needed 2.1),
-  and the ten tests of that binary that overflowed pass. Boxing the service
-  between layers (the plan's second option) was tried and rejected: it adds
-  a boxed route per request, and nine task-creation tests then overflow. The
-  tests this issue lists were not rerun, and =build_app='s own 410 KiB frame
-  remains, so the issue stays open.
+* Resolution
+
+  Fixed by the second option: =Server::build_app= applies each middleware with
+  its own =Router::layer=, innermost first, instead of one =ServiceBuilder=
+  (6d60b944aa; written by the acq-approval driver of ah-acq-gaps-mgr, reviewed
+  and landed by rest-test-fixes). The entrypoint-stack workarounds in
+  =approval_person_passkey=, =evaluation_scheduler_rest= and
+  =manager_full_loop_e2e= are gone.
+
+  Shown, on home-pc, debug build, default stack, RUST_MIN_STACK unset:
+  =approval_person_passkey= 3/3, =evaluation_scheduler_rest= 40/40,
+  =manager_full_loop_e2e= 4/4. The first passkey run also showed a separate
+  "database is locked" in the registration route, fixed in 73dcd59374.
+
+  Not shown: =rest_cache_warmth= no longer overflows but fails its assertions
+  (issues/2026-11-25-the-rest-cache-warmth-e2e-tests-fail-on-their-assertions-once-the-router-layering-no-longer-overflows.org);
+  the e2e crate's other =RestTaskHarness= tests and the full =ah-rest-server=
+  package were not run, so the other tests this issue lists are not confirmed.
+
+  Also (milestone M6b of
+  milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org, merged
+  onto this fix): the three state-reading middlewares share one
+  =Arc<AppState>= instead of each holding an =AppState=, so neither a
+  layering frame nor a request's middleware future holds a copy of it.
+  Before this fix landed, that change alone took the =account_limits_api=
+  standings test's server start from 2.1 MiB to 1.25 MiB of stack
+  (issues/2026-11-24-ten-account-limits-api-e2e-tests-overflow-their-test-thread-stack.org).
+  The post-merge checks of M6b are in its review notes in that plan.

@@ -2176,7 +2176,7 @@ fn check_until_reminded(
 /// (M11): the delivery `[anti_halting.process_timeouts]` resolves for each
 /// command, recorded on its conclusion, and the `monitor` path publishing a
 /// class-1 event. The in-band (`auto_background`) takeover itself — synthetic
-/// exit code 130 and `[AH-ANTI-HALT]` in the tool result — needs the M11
+/// exit code 119 and `[AH-ANTI-HALT]` in the tool result — needs the M11
 /// phase-2b detachment transport.
 ///
 /// The resolution matrix: explicit `monitor` and `auto_background`; `auto`
@@ -2614,7 +2614,7 @@ fn test_initial_timeout_paces_reminders_not_the_conclusion() {
 /// command resolved to `monitor` publishes one class-1 `stall.concluded` to the
 /// queue and takes nothing over, while for a command resolved to
 /// `auto_background` the `[AH-ANTI-HALT]` block a transport would return as its
-/// tool output is rendered (synthetic exit code 130, the interaction commands)
+/// tool output is rendered (synthetic exit code 119, the interaction commands)
 /// and a real process tree handed to the
 /// [`ah_background_proc::BackgroundProcessManager`] is contained and reaped at
 /// session end.
@@ -2624,7 +2624,7 @@ fn test_initial_timeout_paces_reminders_not_the_conclusion() {
 /// here detaches a command from a parent waiting on it, because no transport
 /// can yet (`ah_agents`' `CommandTakeover` seam has no implementation until
 /// phase 2b). That test, which must show a real command's waiting parent
-/// released with exit 130 and the block while the tree keeps running, is
+/// released with exit 119 and the block while the tree keeps running, is
 /// written with the transport.
 ///
 /// Unix-only: process-tree containment (and `ah-test-process-tree`) exist only
@@ -2750,7 +2750,7 @@ async fn test_auto_background_block_and_containment_without_a_transport() {
     );
 
     // --- The `auto_background` half: the [AH-ANTI-HALT] block (synthetic ---
-    // exit 130) and a real tree handed to the manager, contained and reaped. ---
+    // exit 119) and a real tree handed to the manager, contained and reaped. ---
     let auto_resolved = policy(Auto).resolve(&foreground, &claude_code_verified);
     assert_eq!(auto_resolved.delivery, StallDelivery::InBand, "{log}");
     assert_eq!(auto_resolved.mode, AutoBackground, "{log}");
@@ -2776,12 +2776,13 @@ async fn test_auto_background_block_and_containment_without_a_transport() {
     let rendered = block.render();
     log.line(&rendered);
     assert_eq!(
-        SYNTHETIC_EXIT_CODE, 130,
-        "the synthetic exit code is 130: {log}"
+        SYNTHETIC_EXIT_CODE, 119,
+        "the synthetic exit code is 119: {log}"
     );
     assert!(rendered.starts_with("[AH-ANTI-HALT]"), "{log}");
     assert!(
-        rendered.contains("Exit code: 130 (synthetic - process backgrounded)"),
+        rendered
+            .contains("Exit code: 119 (detached - still running, not a failure; do not re-run)"),
         "{log}"
     );
     assert!(rendered.contains(&format!("PID: {pid}")), "{log}");
@@ -2817,20 +2818,17 @@ async fn test_auto_background_block_and_containment_without_a_transport() {
         survivors.is_empty(),
         "session end terminates it: {survivors:?} {log}"
     );
+    // Read from the process table, not through a `ps` subprocess: a `ps` that
+    // cannot be run is no evidence of death, and this assertion would then
+    // hold without checking anything (`ah_test_process_tree::state`).
     let gone = {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let alive = std::process::Command::new("/bin/ps")
-                .args(["-o", "stat=", "-p", &pid.to_string()])
-                .reliable_output()
-                .map(|o| {
-                    let s = String::from_utf8_lossy(&o.stdout);
-                    let s = s.trim();
-                    !(s.is_empty() || s.starts_with('Z'))
-                })
-                .unwrap_or(false);
-            if !alive || Instant::now() >= deadline {
-                break !alive;
+            if ah_test_process_tree::pid_terminated(pid) {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
             }
             std::thread::sleep(Duration::from_millis(25));
         }

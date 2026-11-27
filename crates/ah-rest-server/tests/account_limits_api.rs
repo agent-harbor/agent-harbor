@@ -250,8 +250,13 @@ fn window_observation(spec: &WindowSpec<'_>) -> WindowObservation {
     }
 }
 
+/// Through `db`'s announcing store: on the server's own handle the write is
+/// announced to its readers (the list's in-memory view, the change stream),
+/// as the daemon's own writes are; on the "proxy process" handle the
+/// announcement reaches only that handle, and the server sees the write
+/// through its watcher.
 async fn record(db: &Database, spec: WindowSpec<'_>) {
-    AccountLimitStore::new(db.pool())
+    AccountLimitStore::for_database(db)
         .record_observation(
             DEFAULT_TENANT_ID,
             &window_observation(&spec),
@@ -1579,9 +1584,10 @@ async fn e2e_account_removed_from_the_registry_leaves_the_dashboard() {
     assert!(ids.contains(&"codex:work-b"), "{ids:?}");
 }
 
-/// The first SSE frame is the snapshot. A window recorded through the second,
-/// independent database (the proxy's process) arrives as `window_updated`
-/// within 3 s, and changed credential facts as `credentials_updated`. An
+/// The first SSE frame is the snapshot. A window the daemon records (what the
+/// proxy's ingest does since RA-M1b: the daemon commits and announces it)
+/// arrives as `window_updated` within 3 s, and changed credential facts as
+/// `credentials_updated`. An
 /// idle stream gets the keep-alive.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_account_limits_sse_sees_writes_from_another_process() {
@@ -1606,7 +1612,7 @@ async fn e2e_account_limits_sse_sees_writes_from_another_process() {
     // write, and an earlier account id).
     let observed = now_ms();
     record(
-        &server.proxy_db,
+        &server.server_db,
         WindowSpec {
             account_id: REMOVED_ACCOUNT,
             agent: "codex",
@@ -1622,7 +1628,7 @@ async fn e2e_account_limits_sse_sees_writes_from_another_process() {
 
     // The proxy records a new reading of codex:work-b.
     record(
-        &server.proxy_db,
+        &server.server_db,
         WindowSpec {
             account_id: "codex:work-b",
             agent: "codex",
@@ -1658,7 +1664,7 @@ async fn e2e_account_limits_sse_sees_writes_from_another_process() {
 
     // A brand-new account's first window.
     record(
-        &server.proxy_db,
+        &server.server_db,
         WindowSpec {
             account_id: "claude:idle",
             agent: "claude",
@@ -1681,8 +1687,8 @@ async fn e2e_account_limits_sse_sees_writes_from_another_process() {
     assert_eq!(update["window"]["window_kind"], "weekly");
     assert_eq!(update["availability"]["state"], "now");
 
-    // Credential facts from the other process.
-    AccountLimitStore::new(server.proxy_db.pool())
+    // Credential facts the daemon records.
+    AccountLimitStore::for_database(&server.server_db)
         .upsert_credential_facts(
             DEFAULT_TENANT_ID,
             &CredentialFacts {
@@ -1950,8 +1956,8 @@ async fn e2e_account_limits_responses_contain_no_secret_bytes() {
     let mut events = SseReader::open(&http, &server.url("/events"), &auth).await;
     let mut frames = vec![events.next_event(Duration::from_secs(5)).await.expect("snapshot")];
     // Then one window update per write, until 50 frames. Most writes are this
-    // process's (announced at once); every fifth is the proxy's (seen by the
-    // watcher within a second), so both paths are scanned.
+    // process's (announced at once); every fifth goes through `record`, the
+    // daemon's own notifying store, as the proxy's ingest does since RA-M1b.
     let accounts = ["claude:work-a", "codex:work-b", "claude:idle"];
     let mut used = 1.0_f64;
     let mut last_observed = server.seeded_at_ms;
@@ -1965,7 +1971,7 @@ async fn e2e_account_limits_responses_contain_no_secret_bytes() {
         let spec = scan_write_spec(account_id, server.seeded_at_ms, observed, used);
         used += 1.0;
         if frames.len() % 5 == 0 {
-            record(&server.proxy_db, spec).await;
+            record(&server.server_db, spec).await;
         } else {
             AccountLimitStore::for_database(&server.server_db)
                 .record_observation(
@@ -2285,6 +2291,7 @@ fn sample_task_request() -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     }
 }
@@ -4889,7 +4896,7 @@ async fn record_five_hour_marker(
         PROXY_DEVICE,
         observed_at_ms,
     );
-    AccountLimitStore::new(db.pool())
+    AccountLimitStore::for_database(db)
         .record_observation(DEFAULT_TENANT_ID, &marker, None, now_ms())
         .await
         .expect("record the marker from the proxy connection");
@@ -4930,9 +4937,13 @@ async fn e2e_al48_an_absent_five_hour_limit_is_served_and_streamed() {
     let snapshot = events.next_event(Duration::from_secs(5)).await.expect("the snapshot");
     assert_eq!(snapshot.event.as_deref(), Some("snapshot"));
 
-    // The usage API says the 5-hour limit is gone.
+    // The usage API says the 5-hour limit is gone. Written through the
+    // server's own handle from here on, as a daemon's own collector writes:
+    // announced, so the next list read sees it (the list is served from an
+    // in-memory view, Hub Hot-Path Performance R4, which sees another
+    // process's write only within its 10 s safety net).
     let observed = now_ms();
-    record_five_hour_marker(&server.proxy_db, "claude:work-a", "absent", observed).await;
+    record_five_hour_marker(&server.server_db, "claude:work-a", "absent", observed).await;
     let update = loop {
         let frame = events
             .next_event(Duration::from_secs(5))
@@ -5004,7 +5015,7 @@ async fn e2e_al48_an_absent_five_hour_limit_is_served_and_streamed() {
         observed_at_ms,
     };
     record(
-        &server.proxy_db,
+        &server.server_db,
         five_hour(10.0, WindowStatus::Ok, observed + 1_000),
     )
     .await;
@@ -5025,7 +5036,7 @@ async fn e2e_al48_an_absent_five_hour_limit_is_served_and_streamed() {
     let mut meter = window_observation(&five_hour(12.0, WindowStatus::Ok, observed + 2_000));
     meter.values.source = LimitSource::BrowserPage;
     meter.values.source_detail = Some("claude.ai/settings/usage".into());
-    AccountLimitStore::new(server.proxy_db.pool())
+    AccountLimitStore::for_database(&server.server_db)
         .record_observation(DEFAULT_TENANT_ID, &meter, None, now_ms())
         .await
         .expect("record the page's 5-hour meter");
@@ -5042,7 +5053,7 @@ async fn e2e_al48_an_absent_five_hour_limit_is_served_and_streamed() {
     // Absent again, then a header reading that the 5-hour window is
     // limited: a limit that refuses requests exists, so present.
     record_five_hour_marker(
-        &server.proxy_db,
+        &server.server_db,
         "claude:work-a",
         "absent",
         observed + 3_000,
@@ -5054,7 +5065,7 @@ async fn e2e_al48_an_absent_five_hour_limit_is_served_and_streamed() {
         "absent"
     );
     record(
-        &server.proxy_db,
+        &server.server_db,
         five_hour(100.0, WindowStatus::Limited, observed + 4_000),
     )
     .await;

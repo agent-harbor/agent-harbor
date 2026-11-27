@@ -93,4 +93,23 @@ pub struct WorkspacePrepareOutput {
     /// it `None`, keeping the remaining fields byte-compatible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_id: Option<String>,
+
+    /// How a process enters an AgentHarborFS **interpose** branch: the
+    /// daemon endpoint the interpose shim connects to and the daemon's own
+    /// branch id it binds to (`specs/CLI/snapshot.md` § `ah branch exec`,
+    /// "Branches isolated by process interposition"). `ah branch create`
+    /// records it with the working copy; `None` (and omitted) for every
+    /// other provider, whose working copy is a directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interpose: Option<InterposeBindingOutput>,
+}
+
+/// The interpose binding of a prepared AgentHarborFS interpose branch
+/// ([`WorkspacePrepareOutput::interpose`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InterposeBindingOutput {
+    /// The AgentHarborFS daemon endpoint serving the branch.
+    pub endpoint: std::path::PathBuf,
+    /// The daemon's id of the branch.
+    pub branch_id: String,
 }

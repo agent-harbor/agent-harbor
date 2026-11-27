@@ -501,25 +501,11 @@ impl AgentHarborFsCommands {
         fs_snapshots: Option<crate::tui::FsSnapshotsType>,
     ) -> Result<()> {
         if let Some(activity) = &opts.activity {
-            let socket = opts
-                .recorder_socket
-                .as_ref()
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("AH_RECORDER_IPC_SOCKET").map(PathBuf::from));
-            if let Some(socket) = socket {
-                let response = tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    ah_recorder::ipc::IpcClient::new(socket)
-                        .notify_activity(activity == "awaiting-input"),
-                )
-                .await??;
-                anyhow::ensure!(
-                    response.is_success(),
-                    "activity hook rejected: {:?}",
-                    response.error_message()
-                );
-            }
-            return Ok(());
+            return report_activity(
+                activity == "awaiting-input",
+                opts.recorder_socket.as_deref(),
+            )
+            .await;
         }
 
         if let Some(edge) = &opts.subagent {
@@ -711,10 +697,37 @@ impl AgentHarborFsCommands {
         }
 
         let transport = ControlTransport::new(mount_point.clone())?;
-        let request = build_snapshot_list_request();
+        // Version 2 adds each snapshot's source branch and orphan flag
+        // (`AgentHarborFS-Control-Messages.md` § Versioning). A host that
+        // predates it answers version 1, or refuses the version; then the
+        // listing has no genesis facts.
+        let mut response =
+            send_control_request(transport.clone(), Request::snapshot_list_with_genesis()).await;
+        if matches!(&response, Ok(Response::Error(err)) if String::from_utf8_lossy(&err.error).contains("version"))
+        {
+            response = send_control_request(transport, build_snapshot_list_request()).await;
+        }
+        let response = response.map(|response| match response {
+            Response::SnapshotListWithGenesis(list) => Response::SnapshotListWithGenesis(list),
+            Response::SnapshotList(list) => Response::SnapshotListWithGenesis(
+                agentharborfs_proto::SnapshotListWithGenesisResponse {
+                    snapshots: list
+                        .snapshots
+                        .into_iter()
+                        .map(|s| agentharborfs_proto::SnapshotGenesisInfo {
+                            id: s.id,
+                            name: s.name,
+                            source_branch: Vec::new(),
+                            orphaned: false,
+                        })
+                        .collect(),
+                },
+            ),
+            other => other,
+        });
 
-        match send_control_request(transport, request).await {
-            Ok(Response::SnapshotList(list)) => {
+        match response {
+            Ok(Response::SnapshotListWithGenesis(list)) => {
                 if opts.json {
                     // JSON output
                     let snapshots: Vec<serde_json::Value> = list
@@ -724,9 +737,13 @@ impl AgentHarborFsCommands {
                             let id = String::from_utf8_lossy(&s.id).into_owned();
                             let name =
                                 s.name.as_ref().map(|n| String::from_utf8_lossy(n).into_owned());
+                            let source_branch = (!s.source_branch.is_empty())
+                                .then(|| String::from_utf8_lossy(&s.source_branch).into_owned());
                             serde_json::json!({
                                 "id": id,
-                                "name": name
+                                "name": name,
+                                "source_branch": source_branch,
+                                "orphaned": s.orphaned
                             })
                         })
                         .collect();
@@ -747,7 +764,8 @@ impl AgentHarborFsCommands {
                                 .as_ref()
                                 .map(|n| String::from_utf8_lossy(n).into_owned())
                                 .unwrap_or_else(|| "-".to_string());
-                            tracing::info!(target: "ah-cli", "  SNAPSHOT\t{}\t{}", id, name);
+                            let orphan = if snapshot.orphaned { "\torphaned" } else { "" };
+                            tracing::info!(target: "ah-cli", "  SNAPSHOT\t{}\t{}{}", id, name, orphan);
                         }
                     }
                 }
@@ -1177,12 +1195,38 @@ impl AgentHarborFsCommands {
 /// the sub-agent runs, so this wait is a safety margin, not the normal path.
 const SUBAGENT_LAUNCH_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Report a native turn boundary (`--activity awaiting-input|resumed`, Claude
+/// Code's `Stop` / `UserPromptSubmit` hooks) to the recorder at
+/// `recorder_socket`, else `AH_RECORDER_IPC_SOCKET`; nothing without either.
+/// Also run, unchanged, by `ah`'s argv fast path (`crate::hook_fast_path`).
+pub(crate) async fn report_activity(
+    awaiting_input: bool,
+    recorder_socket: Option<&str>,
+) -> Result<()> {
+    let socket = recorder_socket
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("AH_RECORDER_IPC_SOCKET").map(PathBuf::from));
+    if let Some(socket) = socket {
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            ah_recorder::ipc::IpcClient::new(socket).notify_activity(awaiting_input),
+        )
+        .await??;
+        anyhow::ensure!(
+            response.is_success(),
+            "activity hook rejected: {:?}",
+            response.error_message()
+        );
+    }
+    Ok(())
+}
+
 /// Report a sub-agent of the launch to the recorder (LU-M5). A start carries the
 /// `Agent` call's `tool_use_id` in the hook payload. A stop carries only the
 /// sub-agent's `agent_id`, so the call is read from the parent transcript the
 /// payload names. A sub-agent that cannot be matched is not reported; the hook command
 /// ends in `|| true`, so a failure never fails the agent's turn.
-async fn report_subagent(started: bool, recorder_socket: Option<&str>) -> Result<()> {
+pub(crate) async fn report_subagent(started: bool, recorder_socket: Option<&str>) -> Result<()> {
     let payload = read_hook_payload();
     let tool_use_id = if started {
         payload["tool_use_id"].as_str().map(str::to_string)
