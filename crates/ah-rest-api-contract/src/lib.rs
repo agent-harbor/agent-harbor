@@ -41,6 +41,7 @@ pub mod manager_decision;
 pub mod named_starting_points;
 pub mod org;
 pub mod person_passkeys;
+pub mod plan_worth;
 pub mod proposals;
 pub mod recording;
 pub mod redaction;
@@ -107,6 +108,7 @@ pub use login_mailboxes::{
 pub use manager_decision::*;
 pub use named_starting_points::*;
 pub use person_passkeys::*;
+pub use plan_worth::*;
 pub use proposals::{
     CreateProposalRequest, CreateProposalResponse, DENIED_CAPABILITY_MEMBER, DENIED_KEY_MEMBER,
     DecideProposalRequest, POLICY_REVISION_MEMBER, Proposal, ProposalDecisionInfo,

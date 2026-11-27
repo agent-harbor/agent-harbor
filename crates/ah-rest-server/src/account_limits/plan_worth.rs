@@ -2,13 +2,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The store join of the plan-cost oracle (`specs/Credentials-Management.md`
-//! § Plan cost; `specs/Account-Limits-Dashboard.md` AL-AREQ12; milestone M6).
+//! § Plan cost; `specs/Account-Limits-Dashboard.md` AL-AREQ12; milestones M6
+//! and M6b).
 //!
 //! It reads the two inputs of `ah_account_limits::plan_cost` from the local
 //! store: the account's served requests, from the session events of kind
 //! `llm_usage` of every session (priced by `ah_llm_cost::plan_worth`), and the
 //! weekly window's readings, from `AccountLimitStore::history`. The estimate
-//! itself is the engine's; this module only assembles its inputs.
+//! itself is the engine's; this module assembles its inputs, builds one row
+//! per series the oracle prices ([`plan_worth_rows`]) and keeps the computed
+//! listing per organization for a while ([`PlanWorthCache`]), since joining
+//! every session's usage is too heavy to repeat for every summary frame.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use ah_account_limits::model::WindowKind;
 use ah_account_limits::plan_cost::{
@@ -16,14 +24,14 @@ use ah_account_limits::plan_cost::{
 };
 use ah_llm_cost::PriceTable;
 use ah_llm_cost::plan_priors::{
-    PlanPriors, claude_plan_for, plan_price_usd_month, windows_per_month,
+    PlanPriors, plan_for, plan_price_usd_month, prior_series, windows_per_month,
 };
-use ah_llm_cost::plan_worth::{ServedRequest, served_request};
+use ah_llm_cost::plan_worth::{OTHER_CLASS, ServedRequest, served_request};
 use ah_local_db::{AccountLimitStore, Database, SessionEventStore, WindowKey};
 use ah_rest_api_contract::SessionEvent as ContractEvent;
+pub use ah_rest_api_contract::{PlanWorthList, PlanWorthRow};
 use anyhow::{Result, anyhow};
 use chrono::NaiveDate;
-use serde::{Deserialize, Serialize};
 
 /// The session-event kind of a served request's usage record.
 pub const LLM_USAGE_KIND: &str = "llm_usage";
@@ -103,88 +111,208 @@ pub fn engine_usage(served: &[ServedRequest], account_id: &str) -> Vec<ServedUsa
         .collect()
 }
 
-/// One plan's worth row of the listing: one account's Claude plan for one
-/// model class (`opus`, standard mode), with its estimate of `K`, its basis and
-/// the month's worth (`specs/Account-Limits-Dashboard.md` AL-AREQ12).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub struct PlanWorthRow {
-    pub account_id: String,
-    /// The `ah_llm_cost` plan row's name, `claude-pro`, `claude-max` or `claude-ultra`.
-    pub plan: String,
-    /// True for a bare `max` priced as Claude Max by default (operator decision,
-    /// 2026-11-15). Every surface shows it.
-    pub assumed_tier: bool,
-    pub model_class: String,
-    /// The window the worth is for (`weekly`).
-    pub window: String,
-    pub plan_price_usd_month: f64,
-    /// The point estimate `K`, API-equivalent USD of one full window.
-    pub k_usd: f64,
-    /// The 90% interval of `K`.
-    pub k_interval_90_usd: (f64, f64),
-    /// `prior`, `blended` or `measured`.
-    pub state: String,
-    /// Usable window observations behind the measurement.
-    pub observations: usize,
-    /// `K` times the windows of the kind in a month: what a month of the plan is
-    /// worth, API-equivalent USD.
-    pub worth_month_usd: f64,
-    /// `worth_month_usd` per dollar of the plan's price.
-    pub worth_per_dollar: Option<f64>,
+/// One series the listing considers: a model class in a speed mode, with its
+/// prior when it has one, and whether that prior is derived by `[weights]`.
+struct Candidate {
+    class: String,
+    mode: String,
+    prior: Option<Prior>,
+    derived: bool,
 }
 
-/// The plan-worth listing: every priced account's rows, with the time it was
-/// computed (`GET /api/v1/account-limits/plan-worth`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PlanWorthList {
-    pub now_ms: i64,
-    pub rows: Vec<PlanWorthRow>,
-}
+/// The window every row is for: the weekly window, which every plan with a
+/// prior row has (§ Plan cost: "the weekly window when the account has
+/// one").
+pub const PLAN_WORTH_WINDOW: &str = "weekly";
 
-/// The estimate of `K` for one account's Claude plan, weekly window, model
-/// class `opus`, standard mode, as the listing shows it. `None` when the plan
-/// tier is unpriced, no prior row is in force on `today`, or there is neither a
-/// prior nor a measurement.
-pub fn plan_worth_row(
+/// The plan-worth rows of one account: one per model class and speed mode
+/// the oracle prices, in the order of the plan's prior series and then the
+/// observed series (`specs/Account-Limits-Dashboard.md` AL-AREQ12, as the
+/// operator decided on 2026-11-23). A series is listed when it has a prior
+/// (`ah_llm_cost::plan_priors::prior_series`) or window observations the fit
+/// can use (`plan_cost::estimate` gives an estimate without a prior); a
+/// series with neither, and an account whose `plan_tier` is unpriced
+/// ([`plan_for`]), has no row. Served traffic of no described class
+/// ([`OTHER_CLASS`]) is never a series of its own.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_worth_rows(
     priors: &PlanPriors,
+    table: &PriceTable,
     account_id: &str,
+    account_name: &str,
+    limit_provider: &str,
     plan_tier: &str,
     served: &[ServedUsage],
     readings: &[WindowReading],
     today: NaiveDate,
-) -> Option<PlanWorthRow> {
-    let choice = claude_plan_for(plan_tier)?;
-    let row = priors.row_in_force("anthropic", choice.plan, "opus", "weekly", today);
-    let prior = row.map(|row| Prior {
-        low: row.low,
-        median: row.median,
-        high: row.high,
-    });
-    let estimate: CapacityEstimate =
-        plan_cost::estimate(prior, readings, served, "opus", "standard")?;
-    let price = plan_price_usd_month(None, row)?;
-    let per_month = windows_per_month("weekly")?;
-    let worth_month_usd = estimate.k_usd * per_month;
-    let state = match estimate.state {
-        PlanState::Prior => "prior",
-        PlanState::Blended => "blended",
-        PlanState::Measured => "measured",
+) -> Vec<PlanWorthRow> {
+    let Some(choice) = plan_for(limit_provider, plan_tier) else {
+        return Vec::new();
     };
-    Some(PlanWorthRow {
-        account_id: account_id.to_string(),
-        plan: choice.plan.to_string(),
-        assumed_tier: choice.assumed_tier,
-        model_class: "opus".to_string(),
-        window: "weekly".to_string(),
-        plan_price_usd_month: price,
-        k_usd: estimate.k_usd,
-        k_interval_90_usd: estimate.interval_90,
-        state: state.to_string(),
-        observations: estimate.observations,
-        worth_month_usd,
-        worth_per_dollar: (price > 0.0).then(|| worth_month_usd / price),
-    })
+    let window = PLAN_WORTH_WINDOW;
+    let Some(per_month) = windows_per_month(window) else {
+        return Vec::new();
+    };
+    // The plan's price: the account's own `plan_price_usd_month` is not
+    // stored yet (M6 open item), so the plan rows' price, which every row of
+    // a plan states alike.
+    let Some(price) = plan_price_usd_month(
+        None,
+        priors
+            .rows()
+            .iter()
+            .find(|row| row.provider == choice.provider && row.plan == choice.plan),
+    ) else {
+        return Vec::new();
+    };
+    let with_prior = prior_series(priors, table, choice.provider, choice.plan, window, today);
+    let mut series: Vec<Candidate> = with_prior
+        .iter()
+        .map(|known| Candidate {
+            class: known.class.clone(),
+            mode: known.mode.to_string(),
+            prior: Some(Prior {
+                low: known.prior.0,
+                median: known.prior.1,
+                high: known.prior.2,
+            }),
+            derived: known.derived,
+        })
+        .collect();
+    let observed: BTreeSet<(&str, &str)> = served
+        .iter()
+        .filter(|usage| usage.class != OTHER_CLASS)
+        .map(|usage| (usage.class.as_str(), usage.mode.as_str()))
+        .collect();
+    for (class, mode) in observed {
+        if !series.iter().any(|known| known.class == class && known.mode == mode) {
+            series.push(Candidate {
+                class: class.to_string(),
+                mode: mode.to_string(),
+                prior: None,
+                derived: false,
+            });
+        }
+    }
+    let mut rows = Vec::new();
+    for Candidate {
+        class,
+        mode,
+        prior,
+        derived,
+    } in series
+    {
+        let Some(estimate): Option<CapacityEstimate> =
+            plan_cost::estimate(prior, readings, served, &class, &mode)
+        else {
+            continue;
+        };
+        let worth_month_usd = estimate.k_usd * per_month;
+        let state = match estimate.state {
+            PlanState::Prior => "prior",
+            PlanState::Blended => "blended",
+            PlanState::Measured => "measured",
+        };
+        rows.push(PlanWorthRow {
+            account_id: account_id.to_string(),
+            account_name: account_name.to_string(),
+            provider: choice.provider.to_string(),
+            plan: choice.plan.to_string(),
+            assumed_tier: choice.assumed_tier,
+            mapping_source: choice.source.to_string(),
+            model_class: class,
+            mode,
+            window: window.to_string(),
+            plan_price_usd_month: price,
+            k_usd: estimate.k_usd,
+            k_interval_90_usd: estimate.interval_90,
+            state: state.to_string(),
+            // The prior is not rescaled to the account's cache mix until
+            // milestone M6c fits the meter weights (operator decision of
+            // 2026-11-23): a prior-state row says so.
+            unrescaled: estimate.state == PlanState::Prior,
+            prior_derived: derived,
+            observations: estimate.observations,
+            worth_month_usd,
+            worth_per_dollar: (price > 0.0).then(|| worth_month_usd / price),
+        });
+    }
+    rows
+}
+
+/// How long a computed listing is served before it is computed again. The
+/// weekly window's `K` moves over hours, and each computation reads every
+/// session's usage records.
+pub const PLAN_WORTH_TTL: Duration = Duration::from_secs(300);
+
+/// The computed plan-worth listing of each organization, kept for
+/// [`PLAN_WORTH_TTL`] (the `plan_worth` of `AppState`). The REST route waits
+/// for a computation when the kept listing is stale; the usage summary never
+/// waits: it prices with the listing it has and asks for a new one
+/// ([`Self::begin_refresh`]).
+#[derive(Debug, Default)]
+pub struct PlanWorthCache {
+    inner: Mutex<CacheInner>,
+}
+
+#[derive(Debug, Default)]
+struct CacheInner {
+    lists: HashMap<String, (Arc<PlanWorthList>, Instant)>,
+    /// Organizations whose listing is being computed for the summary.
+    refreshing: HashSet<String>,
+}
+
+impl PlanWorthCache {
+    fn lock(&self) -> std::sync::MutexGuard<'_, CacheInner> {
+        self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// `org_id`'s listing when one computed less than `ttl` ago is kept.
+    pub fn fresh(&self, org_id: &str, ttl: Duration) -> Option<Arc<PlanWorthList>> {
+        let inner = self.lock();
+        let (list, at) = inner.lists.get(org_id)?;
+        (at.elapsed() < ttl).then(|| Arc::clone(list))
+    }
+
+    /// `org_id`'s last listing, however old.
+    pub fn latest(&self, org_id: &str) -> Option<Arc<PlanWorthList>> {
+        self.lock().lists.get(org_id).map(|(list, _)| Arc::clone(list))
+    }
+
+    /// Keep `list` as `org_id`'s listing, computed now.
+    pub fn store(&self, org_id: &str, list: PlanWorthList) -> Arc<PlanWorthList> {
+        let list = Arc::new(list);
+        self.lock()
+            .lists
+            .insert(org_id.to_string(), (Arc::clone(&list), Instant::now()));
+        list
+    }
+
+    /// Claim `org_id`'s background refresh: `Some` when none is running, so
+    /// the caller starts one and holds the claim until it ends. The claim is
+    /// released when it is dropped, so a refresh whose task panics or is
+    /// cancelled with its runtime does not keep every later summary from
+    /// asking for a new listing.
+    pub fn begin_refresh(self: &Arc<Self>, org_id: &str) -> Option<RefreshClaim> {
+        self.lock().refreshing.insert(org_id.to_string()).then(|| RefreshClaim {
+            cache: Arc::clone(self),
+            org_id: org_id.to_string(),
+        })
+    }
+}
+
+/// An organization's claimed background refresh ([`PlanWorthCache::begin_refresh`]),
+/// released on drop.
+#[derive(Debug)]
+pub struct RefreshClaim {
+    cache: Arc<PlanWorthCache>,
+    org_id: String,
+}
+
+impl Drop for RefreshClaim {
+    fn drop(&mut self) {
+        self.cache.lock().refreshing.remove(&self.org_id);
+    }
 }
 
 #[cfg(test)]
@@ -204,26 +332,177 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_bare_max_is_claude_max_and_marked_assumed_and_other_labels_are_unpriced() {
+    fn priced(
+        provider: &str,
+        tier: &str,
+        served: &[ServedUsage],
+        readings: &[WindowReading],
+    ) -> Vec<PlanWorthRow> {
         let priors = PlanPriors::builtin().unwrap();
-        let today = NaiveDate::from_ymd_opt(2026, 11, 15).unwrap();
-        // No readings and no served usage: the prior alone is the estimate.
-        let max = plan_worth_row(&priors, "claude:work", "max", &[], &[], today).unwrap();
-        assert_eq!(max.plan, "claude-max");
-        assert!(max.assumed_tier);
-        assert_eq!(max.state, "prior");
+        let table = PriceTable::builtin().unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 11, 24).unwrap();
+        plan_worth_rows(
+            &priors, &table, "acct:a", "a", provider, tier, served, readings, today,
+        )
+    }
+
+    fn series(rows: &[PlanWorthRow]) -> Vec<(String, String, String, bool)> {
+        rows.iter()
+            .map(|row| {
+                (
+                    row.model_class.clone(),
+                    row.mode.clone(),
+                    row.state.clone(),
+                    row.unrescaled,
+                )
+            })
+            .collect()
+    }
+
+    /// With no traffic and no readings each series with a prior is listed in
+    /// the prior state, unrescaled: a Claude plan's Opus and Sonnet (the
+    /// Sonnet prior derived from the Opus row), a ChatGPT plan's Sol in both
+    /// modes. A bare `max` is Claude Max and an assumed tier; the ChatGPT
+    /// labels are assumed until the operator confirms them; other labels are
+    /// unpriced.
+    #[test]
+    fn every_series_with_a_prior_is_listed_and_unpriced_labels_have_no_rows() {
+        let max = priced("anthropic", "max", &[], &[]);
+        let prior = |class: &str, mode: &str| {
+            (
+                class.to_string(),
+                mode.to_string(),
+                "prior".to_string(),
+                true,
+            )
+        };
+        assert_eq!(
+            series(&max),
+            [prior("opus", "standard"), prior("sonnet", "standard")]
+        );
+        assert!(max.iter().all(|row| row.plan == "claude-max" && row.assumed_tier));
         assert!(
-            (max.k_usd - 775.0).abs() < 1e-9,
+            (max[0].k_usd - 775.0).abs() < 1e-9,
             "Max's weekly median is 775"
         );
-        assert!((max.worth_month_usd - 775.0 * 30.45 / 7.0).abs() < 1e-6);
-        let ultra = plan_worth_row(&priors, "claude:big", "max_20x", &[], &[], today).unwrap();
-        assert_eq!(ultra.plan, "claude-ultra");
-        assert!(!ultra.assumed_tier);
-        let pro = plan_worth_row(&priors, "claude:pro", "pro", &[], &[], today).unwrap();
-        assert!(!pro.assumed_tier);
-        assert!(plan_worth_row(&priors, "claude:team", "team", &[], &[], today).is_none());
+        assert!((max[0].worth_month_usd - 775.0 * 30.45 / 7.0).abs() < 1e-6);
+        assert!(!max[0].prior_derived && max[1].prior_derived);
+        let ultra = priced("anthropic", "max_20x", &[], &[]);
+        assert!(ultra.iter().all(|row| row.plan == "claude-ultra" && !row.assumed_tier));
+        let plus = priced("openai-chatgpt", "plus", &[], &[]);
+        assert_eq!(
+            series(&plus),
+            [prior("sol", "standard"), prior("sol", "fast")]
+        );
+        assert!(plus.iter().all(|row| row.assumed_tier && row.provider == "openai"));
+        assert!((plus[1].k_usd - 60.0 / 2.5).abs() < 1e-9);
+        assert!(priced("anthropic", "team", &[], &[]).is_empty());
+        assert!(priced("openai-chatgpt", "team", &[], &[]).is_empty());
+        // A Gemini tier has no mapping by evidence yet.
+        assert!(priced("google-code-assist", "g1-pro-tier", &[], &[]).is_empty());
+    }
+
+    /// A week of readings with one served Opus request per increment, each
+    /// moving the window by `usd / k * 100` points: `k` is what the fit
+    /// recovers.
+    fn measured_week(class: &str, mode: &str, k: f64) -> (Vec<ServedUsage>, Vec<WindowReading>) {
+        let hour = 3_600_000_i64;
+        let mut served = Vec::new();
+        let mut readings = vec![WindowReading {
+            at_ms: 0,
+            used_percent: 0.0,
+            reset_at_ms: Some(7 * 24 * hour),
+        }];
+        let mut used = 0.0;
+        for step in 1..=40_i64 {
+            let usd = 2.0 + (step % 3) as f64;
+            served.push(ServedUsage {
+                at_ms: step * hour - hour / 2,
+                usd,
+                class: class.to_string(),
+                mode: mode.to_string(),
+            });
+            used += usd / k * 100.0;
+            readings.push(WindowReading {
+                at_ms: step * hour,
+                used_percent: used,
+                reset_at_ms: Some(7 * 24 * hour),
+            });
+        }
+        (served, readings)
+    }
+
+    /// A series with observations and no prior is listed (Claude's fast mode,
+    /// which the priors give no weight), in the measured state and not
+    /// unrescaled; a series with a prior and observations moves off the
+    /// prior. Traffic of no described class is not a series.
+    #[test]
+    fn a_series_with_observations_is_listed_and_one_with_neither_is_not() {
+        let (served, readings) = measured_week("opus", "fast", 400.0);
+        let rows = priced("anthropic", "max_5x", &served, &readings);
+        let fast = rows
+            .iter()
+            .find(|row| row.model_class == "opus" && row.mode == "fast")
+            .expect("the observed fast series has a row");
+        assert_eq!(fast.state, "measured");
+        assert!(!fast.unrescaled && !fast.prior_derived);
+        assert!((fast.k_usd - 400.0).abs() / 400.0 < 0.05, "{}", fast.k_usd);
+        assert!(fast.observations >= 5);
+
+        let (served, readings) = measured_week("opus", "standard", 400.0);
+        let rows = priced("anthropic", "max_5x", &served, &readings);
+        let opus = rows.iter().find(|row| row.model_class == "opus").unwrap();
+        assert_ne!(opus.state, "prior");
+        assert!(!opus.unrescaled);
+        assert!(
+            opus.k_usd < 775.0,
+            "moved toward the measured 400: {}",
+            opus.k_usd
+        );
+        assert!(!rows.iter().any(|row| row.mode == "fast"), "{rows:?}");
+
+        let (served, readings) = measured_week(OTHER_CLASS, "standard", 400.0);
+        let rows = priced("anthropic", "max_5x", &served, &readings);
+        assert!(rows.iter().all(|row| row.model_class != OTHER_CLASS));
+    }
+
+    /// The cache keeps each organization's listing apart, reports it fresh
+    /// only within the time it is given, and lets one refresh run at a time.
+    #[test]
+    fn the_cache_keeps_each_organizations_listing_and_one_refresh() {
+        let cache = Arc::new(PlanWorthCache::default());
+        let list = |now_ms| PlanWorthList {
+            now_ms,
+            rows: Vec::new(),
+        };
+        assert!(cache.latest("org-a").is_none());
+        cache.store("org-a", list(1));
+        assert_eq!(cache.fresh("org-a", PLAN_WORTH_TTL).unwrap().now_ms, 1);
+        assert!(cache.fresh("org-a", Duration::ZERO).is_none());
+        assert_eq!(cache.latest("org-a").unwrap().now_ms, 1);
+        assert!(cache.latest("org-b").is_none());
+        let claim_a = cache.begin_refresh("org-a").expect("no refresh of org-a runs");
+        assert!(
+            cache.begin_refresh("org-a").is_none(),
+            "one refresh at a time"
+        );
+        let claim_b = cache.begin_refresh("org-b").expect("org-b's is its own");
+        drop(claim_a);
+        assert!(
+            cache.begin_refresh("org-a").is_some(),
+            "an ended refresh frees it"
+        );
+        // A refresh whose task panics releases its claim as it unwinds.
+        std::thread::spawn(move || {
+            let _claim = claim_b;
+            panic!("the refresh task fails");
+        })
+        .join()
+        .expect_err("the refresh panicked");
+        assert!(
+            cache.begin_refresh("org-b").is_some(),
+            "a failed refresh frees it"
+        );
     }
 
     #[test]
@@ -264,8 +543,9 @@ mod tests {
 
     /// The store join reads the `llm_usage` events of every session of the
     /// organization, in session order, and skips what is not a served request
-    /// (another kind, an undecodable payload, no account). A model in no
-    /// described class is kept as `other`, so its movement is not read as drain.
+    /// (another kind, an undecodable payload, no account). A Sonnet request
+    /// is its own class; a model in no described class (a Haiku) is kept as
+    /// `other`, so its movement is not read as drain.
     #[tokio::test]
     async fn served_requests_reads_every_session_and_keeps_other_classes() {
         let db = Database::open_in_memory().await.expect("database");
@@ -330,6 +610,19 @@ mod tests {
             )
             .await
             .expect("append");
+        store
+            .append(
+                "sess-b",
+                LLM_USAGE_KIND,
+                Some(&payload(usage_event(
+                    "claude:work",
+                    "claude-haiku-4-5",
+                    5_000_000,
+                    1_000_000,
+                ))),
+            )
+            .await
+            .expect("append");
 
         let served = served_requests(&db, DEFAULT_TENANT_ID).await.expect("join");
         let seen: Vec<(&str, &str, u64)> = served
@@ -340,8 +633,9 @@ mod tests {
             seen,
             [
                 ("claude:work", "opus", 1_000_000),
-                ("claude:work", "other", 2_000_000),
+                ("claude:work", "sonnet", 2_000_000),
                 ("claude:home", "opus", 3_000_000),
+                ("claude:work", "other", 5_000_000),
             ]
         );
         assert!(served.iter().all(|request| request.usd > 0.0));

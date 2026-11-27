@@ -220,34 +220,294 @@ impl PlanPriors {
     }
 }
 
-/// The Claude plan row an account's recorded plan tier is priced by, and
-/// whether that row is an assumption (operator decision, 2026-11-15, relayed
-/// by the manager; `specs/Credentials-Management.md` § Plan cost).
+/// Whether the operator has confirmed a plan-tier mapping
+/// (`specs/Credentials-Management.md` § Plan cost, "Plan rows by plan tier").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ClaudePlanChoice {
-    /// The row's `plan`: `claude-pro`, `claude-max` or `claude-ultra`.
-    pub plan: &'static str,
-    /// `true` only for a bare `max` with no other evidence, which the rule
-    /// prices as Claude Max by default. Every surface marks it as an assumed
-    /// tier.
-    pub assumed_tier: bool,
+pub enum MappingStatus {
+    /// The operator decided or confirmed the mapping.
+    Confirmed,
+    /// Mapped without asking: by the provider's own naming of the plan
+    /// (operator decision of 2026-11-23), or the default for an ambiguous
+    /// label. Every surface marks it as assumed until the operator confirms
+    /// it, which moves the entry to [`MappingStatus::Confirmed`].
+    Assumed,
 }
 
-/// The Claude plan row for a recorded plan tier. The spellings are those of
-/// `ah_account_limits`' `ClaudePlanTier`: `pro`; `max_5x` and
-/// `default_claude_max_5x` (Max); `max_20x`, `default_claude_max_20x` and
-/// `ultra` (Ultra). A bare `max` spans both Max plans, so it is priced as
-/// Claude Max and marked as an assumed tier. Any other label is unpriced
-/// (`None`), until the operator decides its row.
-pub fn claude_plan_for(plan_tier: &str) -> Option<ClaudePlanChoice> {
-    let plan_row = |plan, assumed_tier| Some(ClaudePlanChoice { plan, assumed_tier });
-    match plan_tier.trim() {
-        "pro" => plan_row("claude-pro", false),
-        "max_5x" | "default_claude_max_5x" => plan_row("claude-max", false),
-        "max_20x" | "default_claude_max_20x" | "ultra" => plan_row("claude-ultra", false),
-        "max" => plan_row("claude-max", true),
-        _ => None,
+/// One recorded plan tier and the prior row it is priced by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanMapping {
+    /// The account's limit provider (`AccountLimits::limit_provider`):
+    /// `anthropic`, `openai-chatgpt`, ...
+    pub limit_provider: &'static str,
+    /// The recorded `plan_tier` label.
+    pub label: &'static str,
+    /// The `provider` of the prior rows.
+    pub provider: &'static str,
+    /// The `plan` of the prior rows.
+    pub plan: &'static str,
+    pub status: MappingStatus,
+    /// The evidence the mapping rests on, as the spec records it.
+    pub source: &'static str,
+}
+
+/// The source of the Claude mappings the operator decided on 2026-11-15.
+const CLAUDE_RULE: &str = "operator decision, 2026-11-15";
+/// The source of the bare `max` default.
+const CLAUDE_BARE_MAX: &str =
+    "operator decision, 2026-11-15: a bare max with no other evidence is priced as Claude Max";
+/// The source of the ChatGPT mappings. The usage API answers with a bare
+/// `plan_type`; what ties each value to a priced plan is the name OpenAI's own
+/// Codex client displays for it (`codex-rs/tui/src/subscription.rs` of
+/// openai/codex at f69c660a83, 2026-11-05: `plus` "Plus", `prolite` "Pro 100",
+/// `pro` "Pro 200", `promax` "Pro 500"; <https://github.com/openai/codex>).
+/// That is the provider's client, not its plan page or its API, so it is
+/// weaker evidence than § Plan cost asks for to map a label without asking:
+/// these mappings stay [`MappingStatus::Assumed`] until the operator confirms
+/// them.
+const CODEX_CLIENT: &str = "OpenAI's Codex client's display name for the usage API's plan_type (openai/codex codex-rs/tui/src/subscription.rs, f69c660a83), not the plan page or the API: assumed until the operator confirms it";
+
+/// Every recorded plan tier that is priced, and its prior row
+/// (`specs/Credentials-Management.md` § Plan cost, "Claude plan rows ... and
+/// plan tiers mapped by evidence",
+/// which lists the same entries with their sources). A label not listed is
+/// unpriced. A new label is added here when the provider's own plan page or
+/// API names the plan unambiguously, as [`MappingStatus::Assumed`] with its
+/// source (operator decision of 2026-11-23).
+pub const PLAN_MAPPINGS: &[PlanMapping] = &[
+    PlanMapping {
+        limit_provider: "anthropic",
+        label: "pro",
+        provider: "anthropic",
+        plan: "claude-pro",
+        status: MappingStatus::Confirmed,
+        source: CLAUDE_RULE,
+    },
+    PlanMapping {
+        limit_provider: "anthropic",
+        label: "max_5x",
+        provider: "anthropic",
+        plan: "claude-max",
+        status: MappingStatus::Confirmed,
+        source: CLAUDE_RULE,
+    },
+    PlanMapping {
+        limit_provider: "anthropic",
+        label: "default_claude_max_5x",
+        provider: "anthropic",
+        plan: "claude-max",
+        status: MappingStatus::Confirmed,
+        source: CLAUDE_RULE,
+    },
+    PlanMapping {
+        limit_provider: "anthropic",
+        label: "max_20x",
+        provider: "anthropic",
+        plan: "claude-ultra",
+        status: MappingStatus::Confirmed,
+        source: CLAUDE_RULE,
+    },
+    PlanMapping {
+        limit_provider: "anthropic",
+        label: "default_claude_max_20x",
+        provider: "anthropic",
+        plan: "claude-ultra",
+        status: MappingStatus::Confirmed,
+        source: CLAUDE_RULE,
+    },
+    PlanMapping {
+        limit_provider: "anthropic",
+        label: "ultra",
+        provider: "anthropic",
+        plan: "claude-ultra",
+        status: MappingStatus::Confirmed,
+        source: CLAUDE_RULE,
+    },
+    // A bare `max` spans both Max plans: priced as Claude Max, and assumed.
+    PlanMapping {
+        limit_provider: "anthropic",
+        label: "max",
+        provider: "anthropic",
+        plan: "claude-max",
+        status: MappingStatus::Assumed,
+        source: CLAUDE_BARE_MAX,
+    },
+    PlanMapping {
+        limit_provider: "openai-chatgpt",
+        label: "plus",
+        provider: "openai",
+        plan: "chatgpt-plus",
+        status: MappingStatus::Assumed,
+        source: CODEX_CLIENT,
+    },
+    PlanMapping {
+        limit_provider: "openai-chatgpt",
+        label: "prolite",
+        provider: "openai",
+        plan: "chatgpt-pro-100",
+        status: MappingStatus::Assumed,
+        source: CODEX_CLIENT,
+    },
+    PlanMapping {
+        limit_provider: "openai-chatgpt",
+        label: "pro",
+        provider: "openai",
+        plan: "chatgpt-pro-200",
+        status: MappingStatus::Assumed,
+        source: CODEX_CLIENT,
+    },
+    PlanMapping {
+        limit_provider: "openai-chatgpt",
+        label: "promax",
+        provider: "openai",
+        plan: "chatgpt-pro-500",
+        status: MappingStatus::Assumed,
+        source: CODEX_CLIENT,
+    },
+];
+
+/// The prior row an account's recorded plan tier is priced by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanChoice {
+    /// The rows' `provider`.
+    pub provider: &'static str,
+    /// The rows' `plan`, `claude-max` or `chatgpt-plus`, say.
+    pub plan: &'static str,
+    /// The mapping is assumed, not confirmed by the operator. Every surface
+    /// marks it (`assumed tier`).
+    pub assumed_tier: bool,
+    /// The evidence the mapping rests on.
+    pub source: &'static str,
+}
+
+/// The prior row for an account of `limit_provider` whose recorded plan tier
+/// is `plan_tier`, by [`PLAN_MAPPINGS`]; `None` for an unpriced label.
+pub fn plan_for(limit_provider: &str, plan_tier: &str) -> Option<PlanChoice> {
+    let (provider, label) = (limit_provider.trim(), plan_tier.trim());
+    PLAN_MAPPINGS
+        .iter()
+        .find(|mapping| mapping.limit_provider == provider && mapping.label == label)
+        .map(|mapping| PlanChoice {
+            provider: mapping.provider,
+            plan: mapping.plan,
+            assumed_tier: mapping.status == MappingStatus::Assumed,
+            source: mapping.source,
+        })
+}
+
+/// The speed mode of a series the oracle prices.
+pub const STANDARD_MODE: &str = "standard";
+/// The fast speed mode.
+pub const FAST_MODE: &str = "fast";
+
+/// One series of a plan with a prior: a model class in a speed mode, and the
+/// prior's percentiles (low, median, high) of `K`, API-equivalent USD.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeriesPrior {
+    pub class: String,
+    pub mode: &'static str,
+    pub prior: (f64, f64, f64),
+    /// The prior is derived from another series' row by `[weights]`, not
+    /// written as a row of its own.
+    pub derived: bool,
+}
+
+/// The family of a `[weights]` key: `opus-5.5` is `opus`, `sonnet-5.5` is
+/// `sonnet`, the class names `crate::plan_worth::model_class` gives.
+fn weight_family(key: &str) -> &str {
+    let bytes = key.as_bytes();
+    (1..bytes.len())
+        .find(|&at| bytes[at - 1] == b'-' && bytes[at].is_ascii_digit())
+        .map_or(key, |at| &key[..at - 1])
+}
+
+/// Every series of `(provider, plan)` that has a prior for `window` on `on`
+/// (`specs/Credentials-Management.md` § Plan cost, "Series"):
+///
+/// - each row in force, in the standard mode;
+/// - each class whose `[weights]` entry says its value per limit is that of
+///   another class (`value_per_limit_as`), with that class's row: Claude
+///   Sonnet takes the Opus row (the same API-equivalent per window);
+/// - the fast mode of each of those, where the provider's `[weights]` give
+///   a speed multiplier and the price table prices none of the provider's
+///   models in fast mode: a fast request then costs what a standard one
+///   costs in API-equivalent dollars and uses `fast` times the window, so
+///   its prior is the standard one over `fast` (ChatGPT plans, 2.5).
+///
+/// A class whose `[weights]` entry is a `limit_per_token` needs the price
+/// ratio of two models the class names do not fix, and has no series here.
+pub fn prior_series(
+    priors: &PlanPriors,
+    table: &crate::PriceTable,
+    provider: &str,
+    plan: &str,
+    window: &str,
+    on: NaiveDate,
+) -> Vec<SeriesPrior> {
+    let mut series: Vec<SeriesPrior> = Vec::new();
+    let rows: Vec<&PlanPriorRow> = priors
+        .rows()
+        .iter()
+        .filter(|row| row.provider == provider && row.plan == plan && row.window == window)
+        .filter_map(|row| priors.row_in_force(provider, plan, &row.model_class, window, on))
+        .collect();
+    for row in rows {
+        if series.iter().any(|known| known.class == row.model_class) {
+            continue;
+        }
+        series.push(SeriesPrior {
+            class: row.model_class.clone(),
+            mode: STANDARD_MODE,
+            prior: (row.low, row.median, row.high),
+            derived: false,
+        });
     }
+    if let Some(weights) = priors.weights.get(provider) {
+        for (key, entry) in weights {
+            let WeightEntry::Alias { value_per_limit_as } = entry else {
+                continue;
+            };
+            let class = weight_family(key);
+            let target = weight_family(value_per_limit_as);
+            if series.iter().any(|known| known.class == class) {
+                continue;
+            }
+            let Some(prior) = series
+                .iter()
+                .find(|known| known.class == target && known.mode == STANDARD_MODE)
+                .map(|known| known.prior)
+            else {
+                continue;
+            };
+            series.push(SeriesPrior {
+                class: class.to_string(),
+                mode: STANDARD_MODE,
+                prior,
+                derived: true,
+            });
+        }
+        let fast_unpriced = table
+            .providers
+            .iter()
+            .filter(|prices| prices.id == provider)
+            .all(|prices| prices.models.iter().all(|model| model.fast.is_none()));
+        let speed = weights.values().find_map(|entry| match entry {
+            WeightEntry::Speed { fast, .. } => Some(*fast),
+            _ => None,
+        });
+        if let Some(fast) = speed.filter(|fast| *fast > 0.0 && fast_unpriced) {
+            let standard: Vec<SeriesPrior> = series.clone();
+            for known in standard {
+                let (low, median, high) = known.prior;
+                series.push(SeriesPrior {
+                    class: known.class,
+                    mode: FAST_MODE,
+                    prior: (low / fast, median / fast, high / fast),
+                    derived: true,
+                });
+            }
+        }
+    }
+    series
 }
 
 /// The plan's price per month an account is priced at: the account's own

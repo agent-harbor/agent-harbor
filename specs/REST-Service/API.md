@@ -2270,7 +2270,7 @@ part of the session event stream.
       "output": 2300000,
       "webSearch": 10000
     },
-    "byBasis": { "apiKey": 39, "planWithoutEstimate": 3, "unknown": 0 }
+    "byBasis": { "apiKey": 36, "planEstimate": 3, "planWithoutEstimate": 3, "unknown": 0 }
   },
   "rate": {
     "windowMinutes": 5,
@@ -2334,6 +2334,18 @@ part of the session event stream.
   total (Claude Code's `total_cost_usd`) is a TUI cross-check from the
   agent's status line and is not in this answer. The `by*` rows are the
   popup's breakdowns, each row's `key` the model, role or account.
+- `cost.byBasis` counts the requests by the basis of their real cost:
+  `apiKey` (served on an API key: the API-equivalent cost), `planEstimate`
+  (served on a subscription plan whose account has an estimate for the
+  request's model class and mode: the plan cost of
+  [Credentials-Management.md § Plan cost](../Credentials-Management.md#mas-plan-cost),
+  an estimate, the real figure's `≈`), `planWithoutEstimate` (served on a
+  plan without one: no real cost) and `unknown` (the record does not say: no
+  real cost). The server prices with the organization's plan-worth listing
+  ([Plan worth](#plan-worth)) as it last computed it and never waits for one,
+  so a summary computed before the first listing counts those requests as
+  `planWithoutEstimate`. A server that predates `planEstimate` omits it; a
+  client reads it as 0.
 - `rate` is `SessionCost::rate_per_hour` over the default window of 5 minutes
   and `rate_history` in 1-minute buckets, oldest first, both at `asOfMs`; the
   stream pushes the later figures
@@ -9592,6 +9604,28 @@ windows, until_ms?, detail?, now_ms}`; `outcome` is `ok` or why no reading
   Questions 1, Option A, behind `OPEN_QUESTION_1_WEBUI_COOKIE_ON_REFRESH_POSTS`);
   the GUI token needs neither. `refreshAccountLimits` in `js-libs/rest-client`
   sends the header.
+
+##### Plan worth
+
+`GET /api/v1/account-limits/plan-worth` (AL-AREQ12, milestones M6 and M6b of the status-row plan)
+→ `200` `{ "now_ms", "rows": [PlanWorthRow] }` (`ah_rest_api_contract::PlanWorthList`; snake_case
+fields): one row per account, model class and speed mode that the plan-cost oracle prices
+([Credentials-Management.md § Plan cost](../Credentials-Management.md#mas-plan-cost)), a data
+endpoint of the `account-limits` source like the routes above. A row is
+`{ account_id, account_name, provider, plan, assumed_tier, mapping_source, model_class, mode, window,
+plan_price_usd_month, k_usd, k_interval_90_usd: [low, high], state, unrescaled, prior_derived,
+observations, worth_month_usd, worth_per_dollar }`: `state` is `prior`, `blended` or `measured`;
+`unrescaled` is true on a `prior` row (the prior is not rescaled to the account's cache mix until
+milestone M6c); `assumed_tier` marks a plan-tier mapping the operator has not confirmed;
+`prior_derived` a prior derived from another series' row by the priors' `[weights]`;
+`worth_per_dollar` is `null` for a plan priced at 0. An account whose plan tier is unpriced has no
+row. The server computes the listing from its own store and keeps each organization's for five
+minutes: a request within them gets the kept listing, a later one waits for a new computation. The
+usage summary prices subscription requests with the kept listing and never waits
+([Session Usage Summary](#session-usage-summary)). `account_name` (the account's registry name, by which
+a usage record may name it), `provider`, `mapping_source`, `mode`, `unrescaled` and `prior_derived` are
+M6b's: a client reads a server that predates them with `""`, `""`, `""`, `standard`, `false` and
+`false`.
 
 ### Authentication Examples
 

@@ -157,6 +157,19 @@ pub(crate) fn start_state(
             summary.fold(&event);
         }
     }
+    // A subscription request's real cost is its account's plan cost
+    // (`specs/Credentials-Management.md` § Plan cost); the listing is the
+    // kept one, so a summary never waits for it. Only a session with a
+    // subscription request asks for it: the first ask computes the listing
+    // on a task that reads every usage record of the organization, and a
+    // session list attaches a summary to every item, so asking for sessions
+    // with nothing to price would start that work on every list and keep
+    // the store busy under the requests that follow.
+    if summary.has_subscription_requests() {
+        summary.set_plan_estimates(crate::handlers::account_limits::plan_estimates_now(
+            state, tenant_ctx,
+        ));
+    }
     summary
 }
 

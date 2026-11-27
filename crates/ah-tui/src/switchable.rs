@@ -1047,7 +1047,7 @@ impl SwitchableSession {
     /// the row or the popup must be drawn again (an answer arrived, or the
     /// countdown's minute changed).
     pub fn tick_account(&mut self) -> bool {
-        self.activity.session_usage().tick_account()
+        self.activity.session_usage_mut().tick_account()
     }
 
     /// Close the open status-row popup; the version popup's requests still

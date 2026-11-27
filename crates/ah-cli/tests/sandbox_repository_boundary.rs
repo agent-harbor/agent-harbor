@@ -2656,6 +2656,7 @@ fn e2e_sandboxed_agent_reaches_granted_source_only_through_daemon() {
             .unwrap();
         let ungranted_token =
             state.sdk_tokens.mint_session_capability_token(&sessions[1], &[]).unwrap();
+        let index_state = state.clone();
         let server = ah_rest_server::Server::with_state(config, state).await.unwrap();
         let bound = server.bind().await.unwrap();
         let gui_addr = bound.local_addr();
@@ -2668,6 +2669,17 @@ fn e2e_sandboxed_agent_reaches_granted_source_only_through_daemon() {
             let _ = bound.serve().await;
         });
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // The server opens the session index in the background, and a history
+        // read while it opens is answered 503 ("the session index is still
+        // opening") by design (specs/Encrypted-Chat-History-Database.md, "The
+        // migration never blocks the server", step 1). The probes below are
+        // about the sandbox boundary, so they start once the store is ready.
+        ah_rest_server::session_index::index_store_when_ready(
+            &index_state,
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .expect("the session index opens");
         (session_url, gui_addr, granted_token, ungranted_token)
     });
     let db_header = fs::read(&db_path).unwrap();

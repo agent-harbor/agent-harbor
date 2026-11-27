@@ -368,7 +368,11 @@ pub async fn watch_session(
         reader,
         sources,
         table,
-    );
+    )
+    .with_plan_source({
+        let (state, tenant_ctx) = (state.clone(), tenant_ctx.clone());
+        Box::new(move || crate::handlers::account_limits::plan_estimates_now(&state, &tenant_ctx))
+    });
     // The permit lives as long as the stream: dropping the response gives its
     // count back.
     let frames = stream::unfold((streamer, permit), |(mut streamer, permit)| async move {

@@ -5,7 +5,7 @@
   :status: open
   :recorded: 2026-11-15
   :observed_in: M6 (Plan-cost oracle, Credentials-Management.md § Plan cost), implementing crates/ah-llm-cost/data/plan-capacity-priors.toml
-  :area: specs/Credentials-Management.md § Plan cost ("The row's cache mix is rescaled to the account's own"); crates/ah-llm-cost/data/plan-capacity-priors.toml (cache_mix)
+  :area: specs/Credentials-Management.md § Plan cost ("The row's cache mix is rescaled to the account's own", "Mix rescale"); crates/ah-llm-cost/data/plan-capacity-priors.toml (cache_mix)
   :END:
 
 * Observed
@@ -21,24 +21,29 @@
     cache share, and "as claude-pro" and "unknown" refer to other rows or to
     nothing.
   - Without the meter weights the ratio cannot be computed from the price table
-    alone, and M6 does not invent them. The prior is used unrescaled until the
-    operator settles this.
+    alone, and M6 does not invent them.
 
 * Expected
 
-  A number per token kind (or a stated formula) for the window meter, and a
-  numeric cache-read share for each row, so the ratio is computable and
-  reproducible from the data file.
+  A weight per token kind on the window meter and a numeric cache-read share
+  for each row, so the ratio is computable and reproducible.
 
-* Options for the operator
+* Decision (operator, 2026-11-23)
 
-  - Give the per-kind meter weights (for example, the share of a window that one
-    cache-read token uses relative to one input token), and the numeric cache
-    share of each row. The ratio then follows from the price table.
-  - Or state that the prior is not rescaled, and that the mix difference is
-    carried by the measurement alone.
+  The meter weights are fitted from the fleet's own data, not given: each
+  token kind's weight on the window meter is estimated by a regression of the
+  movement of =utilization_ratio= on the tokens served by kind, across accounts
+  with different mixes, and the prior is then rescaled with them. Milestone M6c
+  of milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org does this.
+  Its prerequisite is the metric
+  =ah_llm_proxy_account_tokens_total{agent,account,direction}=, which no code
+  exports as of 2026-11-24 (it is planned in
+  milestones/2026-11-15-Model-Access-And-Reserve-Planning.milestones.org, for
+  probe P10), so M6c adds it unless that plan lands it first.
 
-* Workaround in place
+* Until M6c lands
 
-  M6 uses the prior unrescaled. The estimate's state does not say so yet; the
-  plan-worth listing must label that until this is settled.
+  The prior is used unrescaled, and M6b labels it: every plan-worth row in the
+  =prior= state carries =unrescaled: true= (REST and =--json=), the CLI's table
+  shows =prior (unrescaled)=, and the cost popup's estimate line says
+  =unrescaled=. The issue stays open until M6c rescales the prior.
