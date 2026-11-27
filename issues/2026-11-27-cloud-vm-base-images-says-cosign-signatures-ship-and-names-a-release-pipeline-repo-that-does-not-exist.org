@@ -1,0 +1,82 @@
+#+TITLE: Cloud-VM-Base-Images.md says cosign signatures ship and names a release-pipeline repo that does not exist
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: agent-harbor =agents= @ =48a135010a1=
+  :area: =specs/Cloud-VM-Base-Images.md= § "10. Future work" ("Image signing and provenance"); the image publishing workflows (=.github/workflows/build-and-push-ah-base-images.yml=, =.github/workflows/release.yml=, =.github/workflows/cloud-launcher-release.yml=)
+  :related: [[file:../specs/Cloud-VM-Base-Images.md][Cloud-VM-Base-Images.md]] § 6 "OCI fallback (the canonical artifact)" and § 7; [[file:../milestones/Cloud-VM-Adapters.status.md][Cloud-VM-Adapters.status.md]] (CV15); the server role images question (BPP, 2026-11-27), whose signing proposal found this
+  :END:
+
+* Observed
+
+  =specs/Cloud-VM-Base-Images.md= § "10. Future work", bullet "Image signing
+  and provenance", reads:
+
+  #+begin_quote
+  SLSA-level-3 provenance for every published image; cosign signatures
+  already shipped; SBOM generation is the gate. The AH =release-pipeline=
+  repo owns the keys.
+  #+end_quote
+
+  Both factual claims in it are false at =48a135010a1=:
+
+  1. *No cosign signature is produced anywhere.* No workflow, script,
+     recipe or Nix expression in the repository runs cosign or produces a
+     signature for an image. No file outside =specs/= and =docs/research/=
+     contains the word: =grep -rIl -i cosign= (excluding =node_modules=,
+     =third-party=, =platform=) lists only =specs/Cloud-VM-Base-Images.md=,
+     =specs/Managed-Agent-Sandbox-Executor.md=, =specs/Project-VM-Recipes.md=
+     and two =docs/research/= files, and the two other specs name cosign
+     only as a candidate design. =build-and-push-ah-base-images.yml= pushes
+     the base images with =tart push= and signs nothing; =release.yml= signs
+     only the APT and YUM repositories (GPG), the macOS app and the Windows
+     installers.
+  2. *There is no =release-pipeline= repository.* =gh api
+     repos/<org>/release-pipeline= answers 404 for =agent-harbor=,
+     =metacraft-labs= and =blocksense-network=, and no spec, milestone or
+     workspace manifest names one. No key for image signing exists to be
+     owned.
+
+  The sentence dates from the spec restructuring of 2026-09-18
+  (=401c94800cd=), the earliest revision that contains it.
+
+* Expected
+
+  [[file:../../metacraft-dev-guidelines/policies/documentation-conventions.md][Documentation Conventions]]
+  § "Tracking Changes": "The main body of each spec document always
+  describes the /currently implemented/ state", and § "Implementation
+  Status Markers" reserves ✓ (and wording such as "already shipped") for a
+  feature that "works today". A Future-work bullet must not state as
+  shipped what nothing ships, and must not name an owner that does not
+  exist.
+
+  The same spec's own status line agrees: "image-publishing pipeline still
+  Phase-2 (CV15)". § 6's statement that the OCI artifact carries "An SBOM
+  blob (CycloneDX) and a cosign signature" is target design for that
+  pipeline and is not itself wrong, but read with § 10 it suggests that
+  signing exists.
+
+* Evidence
+
+  - =sed -n '/^## 10. Future work/,/^## See also/p' specs/Cloud-VM-Base-Images.md=
+  - =grep -rIl -i cosign --exclude-dir=node_modules --exclude-dir=third-party --exclude-dir=platform .=
+  - =grep -n -i 'cosign\|attest\|sbom' .github/workflows/*.yml= (no match)
+  - =for o in agent-harbor metacraft-labs blocksense-network; do gh api repos/$o/release-pipeline; done= (404 each)
+  - =git log -S'cosign signatures already shipped' -- specs/Cloud-VM-Base-Images.md=
+
+* Suggested direction
+
+  Reword the bullet as planned work (☐): cosign signatures, SBOM and SLSA
+  provenance are not produced yet, and the signing identity is undecided.
+  If the server role images' keyless signing (the release workflow's
+  identity, no key) is approved, the base images can adopt the same
+  identity, which removes the need for a key-owning repository; that is a
+  decision for the base images' owner, not something this issue presumes.
+
+* Related
+
+  - [[file:../specs/Cloud-VM-Base-Images.md][Cloud-VM-Base-Images.md]] § 6 "OCI fallback (the canonical artifact)" and § 7 "Per-cloud publishing pipeline": the target design that the signing belongs to.
+  - [[file:../milestones/Cloud-VM-Adapters.status.md][Cloud-VM-Adapters.status.md]]: CV15, the image publishing pipeline.
+  - The BPP question on server role images (2026-11-27), which proposes keyless cosign signing for the hub and LLM proxy images; checking what already exists for signing found this.

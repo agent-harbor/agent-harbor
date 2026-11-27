@@ -29,9 +29,9 @@
 
    | Host              | Queue, in order                                                   | Why                                                                                                                                                             |
    |-------------------+-------------------------------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------|
-   | nixos-ci-bare-003 | M1, M2, M3, M5, M14, M9, M10, M15a, M15, M2c, M2d, M15b, M2e, M9b, M9c, M9d | the status row, ledger, template and popup work, in dependency order; M2c, M2d and M15b are landed, M2e is reviewed and lands, M9b is landed, M9c is in progress, and M9d follows |
+   | nixos-ci-bare-003 | M1, M2, M3, M5, M14, M9, M10, M15a, M15, M2c, M2d, M15b, M2e, M9b, M9c      | the status row, ledger, template and popup work, in dependency order; M2c, M2d and M15b are landed, M2e is reviewed and lands, M9b and M9c are landed                             |
    | nixos-ci-bare-001 | M4, M11, M6, M7                                                   | breakdown, side-call catalogue, plan cost and runway; alongside M5                                                                                              |
-   | nixos-ci-bare-002 | M9e                                                               | intent delivery to session viewers, by status-bar-q2 after M9c (manager, 2026-11-25)                                                                            |
+   | nixos-ci-bare-002 | M9f, M9d, M9e                                                     | M9f and M9d by status-bar-m9b (manager, 2026-11-26 and 2026-11-27; locked steps on arch); M9e by status-bar-q2 after M9c (manager, 2026-11-25)                  |
    | m1                | M8                                                                | the macOS terminal check, once m1's main workspace can cut a campaign again                                                                                     |
    | home-pc           | M12-spec, M13, M12d, M12a, M12e, M12b, M12c                       | WebUI parity and the shared picker, run by a third driver (operator, 2026-11-12); M12e (per-user preferences storage) after M12a, by the operator on 2026-11-14 |
    Moved 2026-11-14: M4, M11, M6 and M7 are on nixos-ci-bare-001, as the manager assigned them. They were queued on nixos-ci-bare-004 and moved after two OOM kills on that host.
@@ -74,6 +74,15 @@
    2026-11-25 (operator): an Extension's intent grant is the effective grant in its installed Extension's =extensions.<name>.grants= record (approved at install, re-approved when an update widens it under EX18, revocable per grant), not its manifest's =capabilities.intents=. Each server-hosted plugin is linked to its installed Extension; until a plugin is linked, its intents are refused =not-granted=, with no fallback to the manifest. Recorded in Intents.md § Capabilities ("Whose grant", "Revocation"). Joining the server's two install paths is too big for M9c and is its own milestone, M9d; M9c's core answer refuses every intent of an unlinked plugin.
 
    2026-11-25 (manager): delivering a decided session popup or account switch to the session viewer that shows the session needs a path that does not exist, so it is split out as M9e (intent delivery to session viewers: a viewer registry in the user's daemon like the primary-dashboard registry, and the app's task page at a panel when no viewer shows the session), owned by status-bar-q2 on nixos-ci-bare-002 after M9c. The parts of M9c's deliverables 2 and 5 that need delivery move there; M9c closes when its parts D, E and F land. The input-command form stays =unavailable= until input commands exist.
+
+   2026-11-27 (operator, through the manager): M9d's design, authoritative.
+   1. A server tenant's owner approvals live in a per-org owner grants record in the server's database. Only the approve and revoke routes write it, authorized as an org admin. It is read through one new =TrustedScope= classified as Owner; the org's =DbOrg= fragment stays the administrator ceiling. Extensions.md is amended to say so.
+   2. There is one install path. "Extras" is the old name of the Extensions system, and the extras marketplace is the Extensions marketplace; Plugin-Framework.md already retires the standalone =ah-extra.json= envelope into =extension.toml='s =[[ui_plugins]]=, but =plugin_install.rs= (X8c), =ah-agents='s =extras_install.rs= and =POST /api/v1/extras/install= never followed. The =ah-extra.json= install path is retired: the server installs Extensions through the verified EX18 transaction (=install_verified_extra=), which records =installed=, =parts= and =grants= and stages each =ui_plugin= into the plugin host under its manifest id; the link is manifest id → Extension, part path, publisher. Extras is renamed Extensions in the REST routes, the CLI, the code and the specs, replaced with no aliases unless an existing client needs one. This is its own milestone, M9f, which M9d depends on.
+   3. The WebUI approval screen is part of M9d: install shows each plugin's requested capabilities, intent forms included, with approve, narrow, deny and revoke-one-grant, next to the REST routes and CLI verbs. The screen starts from the TaskDetails and Portal Storybook stories, with its stories written first.
+
+   2026-11-27 (status-bar-m9b): the rename finishes what the Extensions rebranding plan (=2026-09-25-Extensions.milestones.org=, M3 to M6, last touched 2026-10-18, no executor) left open; M9f does those items and checks them off there as they land. The rename is about 300 files, so M9f lands in parts: the install path first (part A), then the routes and CLI, then the code and specs. M9d's work starts on part A's install record and lands after M9f.
+
+   2026-11-26 (manager): M9c is landed (=404a80ea99a4=). M9d moves from nixos-ci-bare-003, still busy with M6b, to status-bar-m9b on nixos-ci-bare-002, which built M9c; its locked commits and pushes run on arch while nixos-ci-bare-002's heavy-build queue is long. The operator's decision of 2026-11-25 governs it: each hosted plugin is tied to its installed Extension's =extensions.<name>.grants= record, grants are approved at install and again when an update widens them (the EX18 update policies), each grant can be revoked on its own, and a plugin's intents stay refused until the link exists for it.
 
    2026-11-17: M15 is reviewed and landed. The operator decided the same day that the =.ahr= replay viewer has the leader and that the attach viewer gets the version popup (LRK-AREQ9, SVSB-AREQ12); M15b, which builds both, runs next on nixos-ci-bare-003.
 
@@ -864,7 +873,7 @@
 
 ** M9c: The intents layer: origins, intent capabilities and the first four forms, and the widget intent action (INT-AREQ1 to INT-AREQ7)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M9b M7b M15a
    :executor: nixos-ci-bare-003
    :END:
@@ -874,20 +883,21 @@
    Governing text: Intents.md (all of it); Handling-AH-URL-Scheme.md § the URL forms, their validation and delivery; Session-Sharing.md § CLI/TUI — =ah session join=; Extensions.md § Capability-bearing parts and grants and § Per-plugin update authorization (EX18); Session-Viewer-Status-Bar.md § Contributed widgets and § Popups; Plugin-Framework.md § Plugin Protocol; Configuration.md § Security-critical keys.
 
 *** Deliverables
-    - [ ] 1. The resolver. A Rust library parses an =agent-harbor://= URL into a typed intent (open a page, open a session popup, switch a session's account, prepare an input command, and =create?spec== as today), takes the origin (=surface=, =extension= with its identity, =os=) from its caller, never from the URL, and returns =run=, =ask= or =refuse= with the reason, by the decision table of Intents.md § Deciding (INT-AREQ1 to INT-AREQ4). The URL handler, =ah open= (origin =os=, D1), the TUI, the session viewer and the server use it; the Electron app mirrors the table and is tested against the same cases. Every decision is logged with its origin, form and reason, and no query value beyond the validated ids.
-    - [ ] 2. Asking from =os=. Agent Harbor's own confirmation in the TUI dashboard and the Electron app: it names the origin and states the action from validated parts only, Cancel is the default, the confirm button ignores input for 500 ms, it is cancelled after 60 s, a further =os= intent while one is open is refused and logged, and there is no "always allow" (D2). A refusal from =os= is a notification naming the form.
-    - [ ] 3. =intents.from-links.session-popup= (="open"= default, ="ask"=): a security-critical key on the ladder =open= < =ask= (=Monotonicity::Ladder=), set in the user's file and settable or pinnable in the system and managed files; a lower-trust layer may only tighten it to =ask=, and its =open= against a stricter value is ignored and reported by =ah config --explain-security=; =config.schema.expected.json= regenerated. The one named exception of INT-AREQ4 (D3).
+    - [X] 1. The resolver. A Rust library parses an =agent-harbor://= URL into a typed intent (open a page, open a session popup, switch a session's account, prepare an input command, and =create?spec== as today), takes the origin (=surface=, =extension= with its identity, =os=) from its caller, never from the URL, and returns =run=, =ask= or =refuse= with the reason, by the decision table of Intents.md § Deciding (INT-AREQ1 to INT-AREQ4). The URL handler, =ah open= (origin =os=, D1), the TUI, the session viewer and the server use it; the Electron app mirrors the table and is tested against the same cases. Every decision is logged with its origin, form and reason, and no query value beyond the validated ids.
+    - [X] 2. Asking from =os=. Agent Harbor's own confirmation in the TUI dashboard and the Electron app: it names the origin and states the action from validated parts only, Cancel is the default, the confirm button ignores input for 500 ms, it is cancelled after 60 s, a further =os= intent while one is open is refused and logged, and there is no "always allow" (D2). A refusal from =os= is a notification naming the form.
+    - [X] 3. =intents.from-links.session-popup= (="open"= default, ="ask"=): a security-critical key on the ladder =open= < =ask= (=Monotonicity::Ladder=), set in the user's file and settable or pinnable in the system and managed files; a lower-trust layer may only tighten it to =ask=, and its =open= against a stricter value is ignored and reported by =ah config --explain-security=; =config.schema.expected.json= regenerated. The one named exception of INT-AREQ4 (D3).
     - [X] 4. A =drive= join from =os= asks (D4). The layer starts =ah session join= with =--intent-origin os=; after resolving the descriptor and before it registers on the roster or enables the composer, a =drive= grant shows the confirmation naming the session (its description from the resolved descriptor, and its id), the grant, the server origin and the link's origin, with "Join read-only"; cancel or timeout joins nothing and emits no join announcement. =view= and =suggest= join as today; the =scope== hint never decides.
-    - [ ] 5. The first four forms dispatched: open a page (today's forms); =session/<id>/popup/<popup>= (=cost=, =context=, =account=, =version=) opens that popup in the viewer showing the session, else the session's task page in the app with the matching panel; =account/switch?session=<id>[&to=<account-id>]= opens Switch Account's confirmation from =surface= and =os= and switches at once for a granted Extension (a pinned session refuses it); =input-command/prepare?surface=launcher|palette&text=<text>= opens the box with the text and never submits, =unavailable= until input commands exist (INT-AREQ6).
-    - [ ] 6. Intent forms as Extension capabilities (INT-AREQ5). =ah-plugin.json= =capabilities.intents= entries (=form=, =scope=, =required=, =reason=) become =CapabilityRequest=s =intent.<form>= for the =(ui_plugin, <part-id>)= part; an unknown form or scope fails the install closed; install confirmation lists them; an update that widens them stays pending under =only-manual-update= and =auto-update-only-with-the-same-capabilities= and extends within the ceiling under =auto-update-always=; revoking a grant refuses the next intent of that form.
-    - [ ] 7. The plugin's request (INT-AREQ3, D5). =ctx.intents.run(url)= in the plugin host, an =intent/run= and =intent/result= pair on the wire (an additive Plugin Protocol minor, the v1 baseline re-frozen), answered by the core after it resolves the Extension's identity from its installed record and checks the grant; results =ok=, =not-granted=, =invalid=, =unavailable=, =refused=; the shared tier refused. HTML a plugin supplies reaches the layer with the plugin's origin, never =surface=.
-    - [ ] 8. The widget's =intent= action (INT-AREQ7). =slot/upsert='s =action= gains =kind: "intent"= with =url= (one of the first forms, at most 2048 bytes, else no action); a click sends the intent with the widget's Extension as origin; a refusal for a missing grant shows =<plugin-id>: not allowed to <action>= in the relay notice's place for 10 seconds and opens nothing. The =command= action stays as specified.
+    - [X] 5. The first four forms dispatched: open a page (today's forms); =session/<id>/popup/<popup>= (=cost=, =context=, =account=, =version=) opens that popup in the viewer showing the session, else the session's task page in the app with the matching panel; =account/switch?session=<id>[&to=<account-id>]= opens Switch Account's confirmation from =surface= and =os= and switches at once for a granted Extension (a pinned session refuses it); =input-command/prepare?surface=launcher|palette&text=<text>= opens the box with the text and never submits, =unavailable= until input commands exist (INT-AREQ6).
+    - [X] 6. Intent forms as Extension capabilities (INT-AREQ5). =ah-plugin.json= =capabilities.intents= entries (=form=, =scope=, =required=, =reason=) become =CapabilityRequest=s =intent.<form>= for the =(ui_plugin, <part-id>)= part; an unknown form or scope fails the install closed; install confirmation lists them; an update that widens them stays pending under =only-manual-update= and =auto-update-only-with-the-same-capabilities= and extends within the ceiling under =auto-update-always=; revoking a grant refuses the next intent of that form.
+    - [X] 7. The plugin's request (INT-AREQ3, D5). =ctx.intents.run(url)= in the plugin host, an =intent/run= and =intent/result= pair on the wire (an additive Plugin Protocol minor, the v1 baseline re-frozen), answered by the core after it resolves the Extension's identity from its installed record and checks the grant; results =ok=, =not-granted=, =invalid=, =unavailable=, =refused=; the shared tier refused. HTML a plugin supplies reaches the layer with the plugin's origin, never =surface=.
+    - [X] 8. The widget's =intent= action (INT-AREQ7). =slot/upsert='s =action= gains =kind: "intent"= with =url= (one of the first forms, at most 2048 bytes, else no action); a click sends the intent with the widget's Extension as origin; a refusal for a missing grant shows =<plugin-id>: not allowed to <action>= in the relay notice's place for 10 seconds and opens nothing. The =command= action stays as specified.
 
     Moved to M9e (manager, 2026-11-25): the dispatch of a session popup and an account switch to the session viewer, the app's task page at a panel, and the OS-link confirmations of those two forms (the parts of deliverables 2 and 5 that need delivery).
 
     Split by the operator's decision of 2026-11-25 (see above): deliverable 6's install listing and per-grant revocation, and the effective-grant check of deliverables 7 and 8, need each server-hosted plugin linked to its installed Extension, which is M9d. In M9c the core answers every =intent/run= of an unlinked plugin =not-granted=.
 
     Notes for the reviewer (part F, the core's answer and the widget's =intent= action):
+    - Landed (parts E and F): =4713cc8964= (merged with =origin/agents= as =ae5c0d0be5=, committed and pushed from arch while nixos-ci-bare-002's heavy-build queue was long) landed on =agents= through the landing queue as =ecd297c56ece= (2026-11-26 16:15 UTC). M9c closes with it (manager, 2026-11-25): what is left of deliverables 2 and 5 is M9e's, the effective-grant check of deliverables 6 to 8 is M9d's.
     - =crates/ah-rest-server/src/plugin_intents.rs=: =decide= answers an =intent/run= line: no =requestId= is dropped; a shared-tier envelope or one naming no tenant is =not-granted=; a malformed request, a URL over 2048 bytes or one =ah_intents::parse_intent= refuses is =invalid=; =create= is =not-granted= (not offered); every other intent needs the plugin's link to its installed Extension (=IntentLinks=), and with none (=NoLinks=, until M9d) or without M9d's checked grant it is =not-granted=. The supervisor's =intent/run= arm writes the =intent/result= line.
     - =POST /api/v1/plugin/intent= (=plugin_frames.rs=): a viewer's =intent= action, authorized and tenant-stamped like =/plugin/open=, decided by the same =decide= with the plugin of =contributionId= as the origin; =200= with the =intent/result= params.
     - Viewer: =StatusWidgetAction::Intent= (=slot.rs=, an =agent-harbor://= URL of at most 2048 bytes with no control character); =StatusWidgetHost::activate= sends one that =ah_intents::parse_intent= accepts (=StatusWidgetFeed::post_intent=, the reply read by =http_post_reading=) and, on =not-granted=, keeps =<plugin-id>: not allowed to <what the form does>=, which the switchable session and the replay viewer announce in the relay notice's place for 10 seconds (=StatusTemplateState::announce_widget=).
@@ -931,49 +941,70 @@
     - test_name: the resolver's table tests
       file: the resolver crate's tests; the Electron app's protocol-handler tests
       description: Every form from each origin, granted and not, against Intents.md § Deciding; the session popup from =os= under both values of =intents.from-links.session-popup=; =shared/= from =os= with each resolved grant; every malformed URL of Handling-AH-URL-Scheme.md's refusal list; a URL trying to name its origin. The Electron mirror passes the same cases.
-      status: pending (2026-11-25, implementation agent: the Rust resolver's =crates/ah-intents/tests/decision_table.rs= 11/11 on nixos-ci-bare-002; the Electron mirror is a later part)
+      status: passing (2026-11-26, implementation agent on nixos-ci-bare-002: =ah-intents= 17/17 with =decision_table.rs= and the shared-fixture =fixture_table.rs=; the Electron mirror's =src/main/__tests__/intent-resolver.test.ts= 104/104 over the same 103-case table; the negative controls rerun and failing as stated)
       vacuity_guard: Each case asserts the exact decision and reason, and the table covers every cell.
       negative_control: A URL parameter naming an origin is refused, and an Extension without the grant is refused for every form.
-    - test_name: end to end from =os=
-      file: tests for =ah-url-handler= and =ah open= against a running dashboard
-      description: The real URL handler given an action link shows the confirmation and changes nothing on cancel, on timeout, or while a second link arrives. A popup link opens the popup with no confirmation by default and asks with =session-popup = "ask"= in the user's file; ="open"= in a repository's =.agents/config.toml= does not turn that off and is reported by =ah config --explain-security=.
-      status: pending
-      vacuity_guard: The confirm path is also exercised and changes what the link names.
-      negative_control: Cancel and timeout leave the session's account and the UI unchanged.
     - test_name: a =drive= join from =os=
       file: =ah session join= tests against a server resolving test tokens
       description: A token resolving to =drive=, opened through the URL handler, asks and names the session and the grant; on cancel or timeout no join announcement is emitted and no roster entry appears; on confirm it joins and steers; "Join read-only" joins with =view=. A =view= and a =suggest= link join with no confirmation, a =scope=drive= hint on a =view= token does not make it ask, and =ah session join <link>= typed by the user does not ask.
       status: passing (2026-11-25, implementation agent: =crates/ah-cli/tests/drive_join_from_link.rs= 5/5 on nixos-ci-bare-002, with the negative control below failing as stated; "Join read-only" and the 500 ms and 60 s rules are covered by =drive_join_confirm='s unit tests with a scripted clock, and the confirmed join is checked on the roster, not by sending a prompt)
       vacuity_guard: The confirmed join appears on the server's live roster; the cancelled one does not.
       negative_control: A cancelled join leaves the roster as it was.
-    - test_name: end to end from an Extension
-      file: a fixture Extension under =js-libs/plugin-host= tests and an =ah-tui= test with the real host and server
-      description: A fixture Extension granted =intent.session.open-popup= opens the cost popup from a widget click and through =ctx.intents.run=, and is refused =intent.account.switch= (=not-granted=, the 10-second notice, nothing changes); an update widening its request stays pending under =only-manual-update= and =auto-update-only-with-the-same-capabilities= as Extensions.md says; the new protocol minor is additive over every recorded minor.
+
+** M9f: One install path: Extensions installed through the verified transaction, =ah-extra.json= retired, extras renamed Extensions
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: M9c
+   :executor: nixos-ci-bare-002 (status-bar-m9b@ah-status-row; locked steps on arch)
+   :END:
+
+   The operator's decision of 2026-11-27 (item 2 above): "extras" is the old name of the Extensions system, and the server has one install path for an Extension and its UI plugins. Split out of M9d, which needs this install record for its link.
+
+   Governing text: Extensions.md § Capability-bearing parts and grants and § Per-plugin update authorization (EX18); Plugin-Framework.md § Packaging: Plugins and Extensions (the =ah-extra.json= envelope retired into =extension.toml='s =[[ui_plugins]]=); REST-Service/API.md; CLI/extensions.md; the open items of =2026-09-25-Extensions.milestones.org= M3 to M6.
+
+*** Deliverables
+    - [ ] A. The install path. =POST /api/v1/extensions/install= (and =ah extensions add=) installs an Extension through =install_verified_extra=, recording =extensions.<name>.installed=, =.parts= and =.grants= from the request's approvals; each =[[ui_plugins]]= part is staged into the plugin host's directory under its =ah-plugin.json= id and each agent-skill part lands in the agents' skill directories, as the X8c path did; the install record keeps each staged plugin's manifest id with its Extension, part path and publisher. Disabling or removing the Extension unstages its plugins.
+    - [ ] B. =ah-extra.json= retired. =ExtraBundle=, =plugin_install.rs='s =install_extra=, =POST /api/v1/plugin/extras/{install,disable}=, =ah-agents='s =extras_install.rs= and the plugin host's =ah-extra.json= reader are removed; their tests move to the Extension install.
+    - [ ] C. The routes and the CLI. =/api/v1/extras*= is =/api/v1/extensions*= and =/api/v1/marketplace/extras= is =/api/v1/marketplace/extensions=, with =js-libs/rest-client= and the WebUI following; =ah extras= is no longer an alias of =ah extensions=. An alias is kept only for a client that cannot change with this repository, and the manager is told which.
+    - [ ] D. The code and the specs. The remaining items of the Extensions rebranding plan's M3 to M6 (the =Extra*= types, the =extras_*= files, =RoleExtras.extras=, the =.ah/extras/= and =.ah/org/extras/= paths, help and UI text), checked off there as they land; the specs say Extensions throughout except where they record history.
+
+*** Verification
+    - test_name: an Extension installed through the one path
+      file: =crates/ah-rest-server= tests with a real plugin host and a fixture Extension
+      description: A signed fixture Extension with a =[[ui_plugins]]= part and an agent skill, installed through =POST /api/v1/extensions/install=, has its install, parts and grants records written, its plugin running under its manifest id, its skill landed, and its link resolved; disabling it stops the plugin and drops the link.
       status: pending
-      vacuity_guard: The granted click asserts the popup that opened.
-      negative_control: Revoking the grant makes the next click refused.
+      vacuity_guard: The running plugin is asserted through the host's plugin list, not the staging directory.
+      negative_control: An unsigned artifact is refused =UnauthenticatedPublisher= and stages nothing.
+    - test_name: no extras surface is left
+      file: a repository check run by the test suite
+      description: No =ah-extra.json= reader, =/api/v1/extras= or =/api/v1/plugin/extras= route, =ah extras= alias or =Extra*= public type remains outside recorded history and the aliases the manager approved.
+      status: pending
+      vacuity_guard: The check finds a planted =/api/v1/extras= route.
+      negative_control: History notes in milestones and dated spec notes are not reported.
 
 ** M9d: Server-hosted plugins linked to their installed Extensions and intent grants (INT-AREQ3, INT-AREQ5)
    :PROPERTIES:
-   :status: planned
-   :depends_on: M9c
-   :executor: nixos-ci-bare-003
+   :status: in_progress
+   :depends_on: M9c, M9f
+   :executor: nixos-ci-bare-002 (status-bar-m9b@ah-status-row; locked steps on arch)
    :END:
 
-   The operator's decision of 2026-11-25: the grant the core checks for a plugin's intent is the effective grant of its installed Extension (Intents.md § Capabilities, "Whose grant"). The server's plugin host runs plugins staged from marketplace extras (=crates/ah-rest-server/src/plugin_install.rs=, X8c), and nothing ties them to an installed Extension's =extensions.<name>.grants= record; this milestone joins the two install paths.
+   The operator's decision of 2026-11-25: the grant the core checks for a plugin's intent is the effective grant of its installed Extension (Intents.md § Capabilities, "Whose grant"). The server's plugin host runs plugins staged from marketplace extras (=crates/ah-rest-server/src/plugin_install.rs=, X8c), and nothing ties them to an installed Extension's =extensions.<name>.grants= record. The operator's decision of 2026-11-27 makes that one path (M9f) and places a server tenant's owner approvals in a per-org owner grants record; this milestone links each hosted plugin to its installed Extension and checks the grant.
 
    Governing text: Intents.md § Capabilities ("Whose grant", "Approving", "Updating", "Revocation"); Extensions.md § Capability-bearing parts and grants and § Per-plugin update authorization (EX18); Plugin-Framework.md § Plugin Protocol (protocol 1.5).
 
 *** Deliverables
-    - [ ] 1. The link. Every plugin the server's plugin host runs is tied to the installed Extension it belongs to (its name, publisher identity and =ui_plugin= part), whichever path installed it: an Extension installed through =ah-extensions=, or a marketplace extra staged into the plugin directory. A plugin with no installed Extension has no link.
-    - [ ] 2. Install approval lists the intent forms. Installing an Extension (either path) shows its UI plugins' =capabilities.intents= requests with its other capability requests and records the approval, narrowed or denied per request, in =extensions.<name>.grants=; a required form denied leaves the part =grant-blocked=.
-    - [ ] 3. The core's grant check. The supervisor's =intent/run= arm resolves the plugin's link and authorizes the intent's =intent.<form>= atom through =RuntimeGrantBroker= over the owner and administrator layers, for the scope the intent needs (a =viewed= session against the session the named viewer shows); an unlinked plugin, a missing or revoked grant, or a scope the grant does not cover is =not-granted=.
-    - [ ] 4. Updates and revocation. An update that widens a plugin's intent requests stays pending under =only-manual-update= and =auto-update-only-with-the-same-capabilities= until approved; revoking one grant refuses that form's next intent.
+    - [ ] 1. The link. Every plugin the server's plugin host runs is tied, through M9f's install record, to the installed Extension it belongs to: its name, publisher identity and =ui_plugin= part (manifest id → Extension, part path, publisher). A plugin with no installed Extension has no link.
+    - [ ] 2. The tenant's owner layer. A per-org owner grants record in the server's database, written only by the approve and revoke routes and authorized as an org admin, read through a new =TrustedScope= classified as Owner; the org's =DbOrg= fragment stays the administrator ceiling. Extensions.md § Capability-bearing parts and grants is amended to say so.
+    - [ ] 3. Install approval lists the intent forms. Installing an Extension shows its UI plugins' =capabilities.intents= requests with its other capability requests and records the approval, approved, narrowed or denied per request, in the org's owner grants record; a required form denied leaves the part =grant-blocked=. REST routes and =ah extensions= verbs list a plugin's requests and grants, approve, narrow, deny, and revoke one grant.
+    - [ ] 4. The WebUI approval screen. Install shows each plugin's requested capabilities, intent forms included, with approve, narrow, deny and revoke-one-grant. Its TaskDetails/Portal Storybook stories are written first.
+    - [ ] 5. The core's grant check. The supervisor's =intent/run= arm resolves the plugin's link and authorizes the intent's =intent.<form>= atom through =RuntimeGrantBroker= over the owner and administrator layers, for the scope the intent needs (a =viewed= session against the session the named viewer shows); an unlinked plugin, a missing or revoked grant, or a scope the grant does not cover is =not-granted=.
+    - [ ] 6. Updates and revocation. An update that widens a plugin's intent requests stays pending under =only-manual-update= and =auto-update-only-with-the-same-capabilities= until approved; revoking one grant refuses that form's next intent.
 
 *** Verification
     - test_name: the link and the grant check
       file: =crates/ah-rest-server= tests with a real plugin host and a fixture Extension
-      description: A fixture Extension installed through each path, granted =intent.session.open-popup= for =viewed=, has its plugin's popup intent run for the viewer's session and refused for another session; the same plugin staged without an installed Extension is refused =not-granted=; revoking the grant refuses the next intent.
+      description: A fixture Extension installed through the one install path, granted =intent.session.open-popup= for =viewed=, has its plugin's popup intent run for the viewer's session and refused for another session; the same plugin staged without an installed Extension is refused =not-granted=; revoking the grant refuses the next intent.
       status: pending
       vacuity_guard: The granted intent is observed reaching its surface.
       negative_control: The manifest declaring the form without an approved grant is refused.
@@ -983,6 +1014,18 @@
       status: pending
       vacuity_guard: The recorded grant names exactly the approved atoms.
       negative_control: An approval recorded for another part grants nothing.
+    - test_name: the tenant's owner layer and the approval screen
+      file: =crates/ah-rest-server= tests for the approve and revoke routes; the screen's Storybook stories and a WebUI test
+      description: An org admin's approval through the route is the owner layer the broker reads; a non-admin's approval is refused and writes nothing; an approval wider than the org's =DbOrg= ceiling grants only the ceiling. The screen lists a fixture plugin's requests with its intent forms, and approve, narrow, deny and revoke-one-grant each change the record the routes return.
+      status: pending
+      vacuity_guard: The approved grant is observed through the broker, not only the record.
+      negative_control: Another org's approval grants nothing to this org's plugin.
+    - test_name: end to end from an Extension
+      file: a fixture Extension under =js-libs/plugin-host= tests and an =ah-tui= test with the real host and server
+      description: (Moved from M9c, 2026-11-26.) A fixture Extension granted =intent.session.open-popup= opens the cost popup from a widget click and through =ctx.intents.run=, and is refused =intent.account.switch= (=not-granted=, the 10-second notice, nothing changes); an update widening its request stays pending under =only-manual-update= and =auto-update-only-with-the-same-capabilities= as Extensions.md says; the new protocol minor is additive over every recorded minor.
+      status: pending
+      vacuity_guard: The granted click asserts the popup that opened.
+      negative_control: Revoking the grant makes the next click refused.
 
 ** M9e: Intent delivery to session viewers (INT-AREQ4, INT-AREQ7)
    :PROPERTIES:
@@ -1014,6 +1057,12 @@
       status: pending
       vacuity_guard: The confirmed link opens the panel.
       negative_control: A cancelled confirmation leaves the screen unchanged.
+    - test_name: end to end from =os=
+      file: tests for =ah-url-handler= and =ah open= against a running dashboard
+      description: (Moved from M9c, 2026-11-26.) The real URL handler given an action link shows the confirmation and changes nothing on cancel, on timeout, or while a second link arrives. A popup link opens the popup with no confirmation by default and asks with =session-popup = "ask"= in the user's file; ="open"= in a repository's =.agents/config.toml= does not turn that off and is reported by =ah config --explain-security=.
+      status: pending
+      vacuity_guard: The confirm path is also exercised and changes what the link names.
+      negative_control: Cancel and timeout leave the session's account and the UI unchanged.
 
 ** M10: Leader key (LRK-AREQ2)
    :PROPERTIES:

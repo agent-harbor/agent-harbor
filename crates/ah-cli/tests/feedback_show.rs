@@ -80,6 +80,7 @@ fn task_request(workspace: &Path) -> CreateTaskRequest {
     CreateTaskRequest {
         execution_profile: None,
         priority: None,
+        origin_front_end: None,
         budget: None,
         org_id: None,
         project_id: None,

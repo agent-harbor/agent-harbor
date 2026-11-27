@@ -50,15 +50,16 @@ use ah_process_output::ReliableOutput as _;
 use ah_project_materializer::protocol::{PathSelection, Plan, ResolutionSnapshot};
 use ah_project_materializer::snapshots::SnapshotStore;
 use ah_rest_api_contract::{ContractContraction, ContractPathFocus};
-use ah_session_view::focus::{apply_focus, verify_focus};
-use ah_session_view::{
-    ExecutorPlacement, PublishedSessionView, SessionViewError, SessionViewRequest, ViewPathFocus,
+use ah_session_subset::focus::{apply_focus, verify_focus};
+use ah_session_subset::{
+    CacheDelivery, ExecutorPlacement, PublishedSessionSubset, SessionSubsetError,
+    SessionSubsetRequest, ViewPathFocus,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::definition::{FOCUS_ONLY, Selection};
 use crate::prepare::{
-    PlannedSelection, PrepareError, Preparer, Publication, SessionCacheBackends,
+    PlannedSelection, PrepareError, Preparer, Publication, SessionCacheBackends as _,
     ShippedSessionBackends, UpdaterKey, baseline_id, io_error,
 };
 
@@ -109,7 +110,7 @@ pub struct SessionStart<'a> {
 pub struct PreparedSession {
     /// The published view (WA3); its first sandboxed command is started
     /// through it.
-    pub view: PublishedSessionView,
+    pub view: PublishedSessionSubset,
     /// The baseline the view is an instance of.
     pub baseline_id: String,
     /// The session's cache artifact.
@@ -286,12 +287,12 @@ fn refuse_enforced_path_focus(
 ) -> Result<(), PrepareError> {
     match &record.focus {
         Some(focus) if placement == ExecutorPlacement::Hosted => Err(PrepareError::Baseline(
-            SessionViewError::EnforcedPathIsolation {
+            SessionSubsetError::EnforcedPathIsolation {
                 repository: focus.repository.clone(),
             },
         )),
         Some(focus) if focus.isolation != FOCUS_ONLY => Err(PrepareError::Baseline(
-            SessionViewError::EnforcedPathIsolation {
+            SessionSubsetError::EnforcedPathIsolation {
                 repository: focus.repository.clone(),
             },
         )),
@@ -599,7 +600,14 @@ impl Preparer {
             }
         };
 
-        let view = self.views.prepare(&SessionViewRequest {
+        // The artifact is exported here, on the host, and imported into the
+        // instance's cache store by the finishing helper inside the branch
+        // (WA3b), before the instance is published: under interpose the
+        // branch is visible only to processes bound to it.
+        let staging = tempfile::TempDir::new_in(self.state.root())
+            .map_err(|error| io_error("stage the session's cache bundle", error))?;
+        let delivery = self.export_for_delivery(&artifact, staging.path())?;
+        let view = self.views.prepare(&SessionSubsetRequest {
             session_id: start.session_id.clone(),
             baseline_id: baseline.clone(),
             selection: remaining,
@@ -608,14 +616,10 @@ impl Preparer {
             host_os: start.host_os.clone(),
             fallback: None,
             focus: focus.as_ref().map(PlannedFocus::view),
+            cache: Some(delivery),
         })?;
+        drop(staging);
         let cache_dir = view.session_root().join(SESSION_CACHE_DIR);
-        if let Err(error) = self.deliver(&artifact, &cache_dir) {
-            // The instance never reaches a session: end it so cleanup
-            // removes it with whatever was imported.
-            let _ = self.views.end_session(&view.record().id);
-            return Err(error);
-        }
         Ok(PreparedSession {
             view,
             baseline_id: baseline,
@@ -1055,13 +1059,15 @@ impl Preparer {
         Ok((baseline, artifact))
     }
 
-    /// Import `artifact` into the session's own cache store `cache_dir`
-    /// through a bundle the executor's backend exports: the store then holds
-    /// exactly that artifact.
-    fn deliver(&self, artifact: &Artifact, cache_dir: &Path) -> Result<(), PrepareError> {
-        let staging = tempfile::TempDir::new_in(self.state.root())
-            .map_err(|error| io_error("stage the session's cache bundle", error))?;
-        let bundle = staging.path().join("artifact.bundle");
+    /// Export `artifact` into a bundle under `staging` for the finishing
+    /// helper to import into the instance's cache store
+    /// ([`import_session_cache`]).
+    fn export_for_delivery(
+        &self,
+        artifact: &Artifact,
+        staging: &Path,
+    ) -> Result<CacheDelivery, PrepareError> {
+        let bundle = staging.join("artifact.bundle");
         let exported = self.backend.export(ExportParams {
             artifacts: vec![artifact.identity.clone()],
             destination: bundle.to_string_lossy().into_owned(),
@@ -1073,27 +1079,45 @@ impl Preparer {
                 artifact.identity, exported.artifacts
             )));
         }
-        std::fs::create_dir_all(cache_dir)
-            .map_err(|error| io_error(format!("create {}", cache_dir.display()), error))?;
-        let session_backend = match &self.session_backends {
-            Some(backends) => backends.open(cache_dir)?,
-            None => ShippedSessionBackends(self.backend.describe()?.mode).open(cache_dir)?,
-        };
-        let imported = session_backend.import(ImportParams {
-            bundle: exported.bundle,
+        Ok(CacheDelivery {
+            dir: SESSION_CACHE_DIR.to_string(),
+            mode: self.backend.describe()?.mode.as_str().to_string(),
+            bundle: PathBuf::from(exported.bundle),
             digest: exported.digest,
-        })?;
-        let identities: BTreeMap<&String, &Artifact> =
-            imported.artifacts.iter().map(|a| (&a.identity, a)).collect();
-        if identities.len() != 1 || !identities.contains_key(&artifact.identity) {
-            return Err(PrepareError::Backend(format!(
-                "the session's cache store imported {:?}, not exactly {}",
-                identities.keys().collect::<Vec<_>>(),
-                artifact.identity
-            )));
-        }
-        Ok(())
+            identity: artifact.identity.clone(),
+        })
     }
+}
+
+/// Import a delivered cache artifact into the session's cache store at
+/// `cache_dir`, opened with the shipped backend of the delivery's mode: what
+/// `ah agent workspace finish-subset` does inside the instance's branch. The
+/// import must yield exactly the delivered artifact.
+pub fn import_session_cache(
+    cache_dir: &Path,
+    delivery: &CacheDelivery,
+) -> Result<(), PrepareError> {
+    let mode: CacheMode = serde_json::from_value(serde_json::Value::String(delivery.mode.clone()))
+        .map_err(|error| {
+            PrepareError::Backend(format!("unknown cache mode {:?}: {error}", delivery.mode))
+        })?;
+    std::fs::create_dir_all(cache_dir)
+        .map_err(|error| io_error(format!("create {}", cache_dir.display()), error))?;
+    let session_backend = ShippedSessionBackends(mode).open(cache_dir)?;
+    let imported = session_backend.import(ImportParams {
+        bundle: delivery.bundle.to_string_lossy().into_owned(),
+        digest: delivery.digest.clone(),
+    })?;
+    let identities: BTreeMap<&String, &Artifact> =
+        imported.artifacts.iter().map(|a| (&a.identity, a)).collect();
+    if identities.len() != 1 || !identities.contains_key(&delivery.identity) {
+        return Err(PrepareError::Backend(format!(
+            "the session's cache store imported {:?}, not exactly {}",
+            identities.keys().collect::<Vec<_>>(),
+            delivery.identity
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1101,7 +1125,7 @@ mod tests {
     //! # Mocks
     //!
     //! None. The missing-snapshot refusal test uses the real preparation
-    //! state, the shipped composable backend and a session-view store on a
+    //! state, the shipped composable backend and a session-subset store on a
     //! temporary directory; its materializer client names the test binary
     //! itself as its program, which is never run: the refusal comes before
     //! anything is planned or materialized, and that is what the test shows.
@@ -1114,7 +1138,7 @@ mod tests {
     use ah_project_materializer::{
         PreparerDirs, PreparerOptions, ProjectMaterializerClient, ProjectMaterializerPreparer,
     };
-    use ah_session_view::SessionViewStore;
+    use ah_session_subset::SessionSubsetStore;
 
     /// Poll `future` once: it must be ready (the refusal it is expected to
     /// return comes before its first await point that could suspend).
@@ -1136,7 +1160,7 @@ mod tests {
         let state = PreparationState::open(dir.path().join("state")).expect("state");
         let backend = shipped_backend(&state, CacheMode::Composable).expect("backend");
         let described = ah_cache_algebra::CacheBackend::describe(&backend).expect("describe");
-        let views = SessionViewStore::new(state.views_dir(), None).expect("views");
+        let views = SessionSubsetStore::new(state.subsets_dir(), None).expect("views");
         let program = std::env::current_exe().expect("test binary");
         let client = ProjectMaterializerClient::new(ProjectMaterializerDescriptor {
             id: "unused".to_string(),

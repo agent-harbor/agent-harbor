@@ -944,6 +944,10 @@ fn a_captured_call_yields_its_usage_record_for_the_live_view_too() {
     let mut sinks = RecorderEventSinks {
         daemon: None,
         live_view: Some(live_tx),
+        // The fan-out also folds the session's prevented-halts count
+        // (PHM-AREQ1); none of the events below is a prevented halt, so it
+        // publishes nothing and the two events are all the view receives.
+        prevented_halts: ah_analytics::SessionPreventedHalts::new("rec-1"),
     };
     let request = session_event_from_llm_api_call(data, Some("rec-1"));
     sinks.deliver(request.clone());

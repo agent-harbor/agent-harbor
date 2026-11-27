@@ -110,6 +110,7 @@ pub mod tenant;
 #[path = "../tests/support/test_log.rs"]
 mod test_log;
 pub mod vault_storage;
+pub mod vcs_activity;
 pub mod vm_lifecycle;
 pub mod webui_sessions;
 pub mod workflow_runs;
@@ -538,6 +539,10 @@ pub use task_operations::{
 pub use task_wait_events::{
     DeliverOutcome, TaskWaitEventStore, WaitEventMatch, WaitEventRow, wait_event_timestamp,
 };
+pub use vcs_activity::{
+    VcsActivityCommit, VcsActivityStore, VcsActivityStoreError, VcsActivityStoreResult,
+    VcsAuthorFeatureRecord, VcsAuthorRecord, VcsAuthorStore,
+};
 /// Durable workflow-graph runs and their node instances (Graph-Workflows
 /// GW4): one row per (task, key), controller steps committed by
 /// compare-and-swap together with the instances they wrote.
@@ -921,6 +926,7 @@ pub use models::{
     RuntimeStore,
     SessionHandleFilter,
     SessionListFilter,
+    SessionListKey,
     SessionListPage,
     SessionRecord,
     SessionStore,
@@ -1009,7 +1015,7 @@ pub use chat_history::{
 pub use chat_history_keys::{
     ChatHistoryKeySource, ChatHistoryKeyStorage, ChatHistoryMasterKeyLoader, KeyStorePlatform,
     KeyStoreSource, KeystoreInteraction, TEST_INJECTED_KEYS_DIR_ENV, TEST_ISOLATED_OS_STORE_ENV,
-    TEST_RUN_MARKER_ENVS, TestKeyCustody, UnavailableKeySource,
+    TEST_RUN_MARKER_ENVS, TestKeyCustody, UnavailableKeySource, read_master_key_file,
 };
 
 #[cfg(test)]
@@ -1186,6 +1192,7 @@ mod integration_tests {
             effective_allowed_accounts: None,
             history_exposed_repositories: Vec::new(),
             priority: Default::default(),
+            origin_front_end: Default::default(),
             governing_data_sources: Vec::new(),
         };
         session_store.insert(&session).await.unwrap();

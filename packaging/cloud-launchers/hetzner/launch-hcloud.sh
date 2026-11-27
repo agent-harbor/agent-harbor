@@ -49,7 +49,8 @@ Options:
   --database-backend DB   sqlite (default) or postgresql (AH_DATABASE_BACKEND).
                           PostgreSQL needs an instance with at least 8 GiB of RAM
                           (the default settings); on a smaller instance
-                          PostgreSQL and the hub fail to start.
+                          the boot-time selection refuses PostgreSQL and the
+                          hub does not start (the refusal is on the console).
   --user-data-out FILE    write the rendered cloud-init there
   --dry-run               validate and render only; run no hcloud command
   -h, --help              this text

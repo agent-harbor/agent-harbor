@@ -895,6 +895,15 @@ Vec<BranchChange { branch, old, new }> }` is sent after the transaction
   and it ends a diff that prints more than 64 MiB, failing the call, so the
   diff, and the `patch-id` input and output derived from it, are bounded
   in memory.
+  As amended in VAM-M1 (approval pending operator review): `check-attr` joins
+  the reading commands (with `--source=<commit>`, Git 2.40 or later, it reads
+  a commit's own `.gitattributes`; VCS activity metrics read
+  `linguist-generated` and `linguist-vendored` with it); the bounded diff
+  read is public as `MirrorReader::diff(diff command)`, the same checks,
+  options and 64 MiB bound without the `patch-id` step, for a consumer that
+  parses the patch itself; and a read ended at the bound fails with
+  `GitFailureKind::OutputTooLarge` rather than `Exited`, so a consumer can
+  tell a commit too large to read from a read that failed.
 - `request_refresh(id)`, `register_interest(…)`, `keep(remote, consumer,
 commit, source_checkout)`, `release(…)`. `keep` copies a commit the mirror
   lacks from the named checkout by fetching, from that checkout, a ref of it
@@ -1034,7 +1043,10 @@ single-tenant server, the same binary):
    `diff-tree -p -r -M --root` gives whatever the user's diff settings (the
    porcelain `log` reads `diff.algorithm`, `diff.context` and
    `diff.interHunkContext`, which the plumbing ignores, so each is named at
-   its default).
+   its default). The read also takes `--no-show-signature` (amended in VAM-M3, approval
+   pending operator review): the porcelain `log` honours a user's
+   `log.showSignature = true` and would run `gpg` or `ssh-keygen` on every
+   signed commit it reads.
 6. **Emit** a merge observation for each request judged merged, with the
    fields `SessionPullRequestMergeObserved` carries except the session:
    `repo_fingerprint`, `forge_kind`, `pr_number`, `head_sha`, `evidence` and
@@ -1121,9 +1133,9 @@ pickers in the TUI and WebUI, and "your checkout is behind" indicators read
 the model instead of running `ls-remote`. Each moves when its own milestone
 touches it.
 
-☐ Planned: [VCS activity metrics](VCS-Activity-Metrics.md) (proposed, VAM-M1)
-count every author's commits and lines from the mirrors' branches, as a
-consumer started beside the badge detector.
+◐ [VCS activity metrics](VCS-Activity-Metrics.md) (VAM-M1 implemented, local
+only) count every author's commits and lines from the mirrors' branches, as
+a consumer started beside the badge detector (`ah_rest_server::vcs_activity_consumer`).
 
 ## Privacy
 

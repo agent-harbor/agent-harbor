@@ -7493,12 +7493,14 @@ pub(crate) mod tests {
             description: None,
             handle: None,
             withheld: Vec::new(),
+            manager: None,
             links: SessionLinks {
                 self_link: "/api/v1/sessions/demo-repo/feature".to_string(),
                 events: "/api/v1/sessions/demo-repo/feature/events".to_string(),
                 logs: "/api/v1/sessions/demo-repo/feature/logs".to_string(),
             },
             priority: Default::default(),
+            origin_front_end: Default::default(),
             allowed_tools: None,
         }
     }
@@ -9339,6 +9341,7 @@ mod approve_budget_tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            origin_front_end: None,
             allowed_tools: None,
         }
     }
@@ -9783,6 +9786,7 @@ mod attach_version_sources_tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            origin_front_end: None,
             allowed_tools: None,
         }
     }

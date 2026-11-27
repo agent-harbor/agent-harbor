@@ -1,0 +1,103 @@
+{
+  "at": "2026-11-09T10:15:00Z",
+  "horizon_hours": 5,
+  "sample_interval_seconds": 300,
+  "pools": [
+    {
+      "pool": "any",
+      "label": "Any",
+      "compute": 9,
+      "inference": 4,
+      "backlog": 7,
+      "operator": 10,
+      "throughput": 4,
+      "state": "unknown",
+      "deficit_sessions": null,
+      "waiting_on_operator": {
+        "specs": 0,
+        "plans": 0,
+        "initiatives": 0,
+        "inbox": 1,
+        "issues": 0
+      },
+      "unknown": {
+        "executors": 1,
+        "accounts": 3,
+        "operator": 0
+      }
+    }
+  ],
+  "total": {
+    "compute": 9,
+    "inference": 4,
+    "backlog": 7,
+    "operator": 10,
+    "throughput": 4,
+    "waiting_on_operator": {
+      "specs": 0,
+      "plans": 0,
+      "initiatives": 0,
+      "inbox": 1,
+      "issues": 0
+    },
+    "unknown": {
+      "executors": 1,
+      "accounts": 3,
+      "operator": 0
+    }
+  },
+  "perishable": [],
+  "fleet": {
+    "machines": {
+      "room": 3,
+      "ok": 0,
+      "full": 1,
+      "unknown": 0,
+      "offline": 1,
+      "executors": [
+        {
+          "name": "mac-1",
+          "status": "room"
+        },
+        {
+          "name": "linux-1",
+          "status": "room"
+        },
+        {
+          "name": "linux-2",
+          "status": "room"
+        },
+        {
+          "name": "linux-3",
+          "status": "full"
+        },
+        {
+          "name": "linux-4",
+          "status": "offline"
+        }
+      ]
+    },
+    "accounts": {
+      "in_rotation": 5,
+      "exhausted": 0,
+      "soonest_reset_at": null,
+      "needs_login": 0
+    },
+    "work": {
+      "running": 4,
+      "ready": 3,
+      "waiting_on_operator": 1
+    }
+  },
+  "operator": {
+    "verdict": "ok",
+    "basis": "measured",
+    "attention_per_session_minutes": 1.2,
+    "attention_available_minutes_per_hour": 12.0,
+    "present_latency_p50_seconds": 410,
+    "target_response_seconds": 900,
+    "oldest_wait_seconds": 1260,
+    "capped": false,
+    "away_until": null
+  }
+}

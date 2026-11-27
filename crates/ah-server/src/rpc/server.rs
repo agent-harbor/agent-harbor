@@ -2097,13 +2097,13 @@ fn steering_request(req: &ControlRequest) -> Option<(u64, SteeringKind)> {
         // input, or retract a stall notice the supervisor needs. The legitimate
         // callers are the viewers (`ah` launchers, recorders, reviewers), which
         // create sandboxes and so are not inside one; a viewer that is inside
-        // one is refused, and falls back to the direct write the sandbox then
-        // denies, as it did before this request existed.
+        // one is refused with a typed failure (RA-M1b S4), which no client answers
+        // by writing the file itself.
         ControlRequest::QueueWrite(r) => Some((r.request_id, SteeringKind::QueueWrite)),
         // RA-M1b S2: a wrapper's session-registry write names a session and
         // changes its row; the legitimate callers are the launchers, which
         // create sandboxes and so are not inside one. A wrapper that is inside
-        // one is refused and falls back to the direct write.
+        // one is refused with a typed failure, not a fallback to the direct write.
         ControlRequest::SessionWrite(r) => Some((r.request_id, SteeringKind::SessionWrite)),
         // ── Outside the gate, one stated verdict each ───────────────────
         //
@@ -2456,7 +2456,18 @@ impl SteeringKind {
                 })
             }
             Self::QueueWrite => {
-                let result: Result<serde_json::Value, String> = Err(reason);
+                // RA-M1b S4: a typed refusal that is not "write it yourself".
+                // As an `Err(string)` the client read the gate as a daemon that
+                // is down and wrote the file itself, so the gate held only as
+                // far as the sandbox hid the file. `Failed` is the daemon's
+                // answer for a write it will not perform and the caller must
+                // not retry directly (`RefusalKind::falls_back_to_direct_write`).
+                let reply = ah_notification_routing::queue_forward::QueueWriteReply::Refused {
+                    kind: ah_notification_routing::queue_forward::RefusalKind::Failed,
+                    message: format!("denied by the control socket's gate: {reason}"),
+                };
+                let result: Result<serde_json::Value, String> =
+                    serde_json::to_value(&reply).map_err(|error| error.to_string());
                 ControlResponse::QueueWrite(QueueWriteWireResponse {
                     request_id,
                     result_json: serde_json::to_vec(&result)
@@ -2464,7 +2475,15 @@ impl SteeringKind {
                 })
             }
             Self::SessionWrite => {
-                let result: Result<serde_json::Value, String> = Err(reason);
+                // RA-M1b S4, as for `QueueWrite`: the registry write and the
+                // proxy ledger's writes (the same request) both read
+                // `{"Failed":{"message":..}}` as a failure of the operation,
+                // not as a daemon to bypass.
+                let result: Result<serde_json::Value, String> = Ok(serde_json::json!({
+                    "Failed": {
+                        "message": format!("denied by the control socket's gate: {reason}")
+                    }
+                }));
                 ControlResponse::SessionWrite(
                     ah_core::control_plane_wire::SessionWriteWireResponse {
                         request_id,

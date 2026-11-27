@@ -239,12 +239,14 @@ mod tests {
             description: None,
             handle: None,
             withheld: Vec::new(),
+            manager: None,
             links: SessionLinks {
                 self_link: "/api/v1/sessions/child".to_string(),
                 events: "/api/v1/sessions/child/events".to_string(),
                 logs: "/api/v1/sessions/child/logs".to_string(),
             },
             priority: Default::default(),
+            origin_front_end: Default::default(),
             allowed_tools: None,
         }
     }

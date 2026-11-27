@@ -173,7 +173,16 @@ pub struct AreqLedgerService {
     /// Held across a write's read-decide-write, so two approvals never
     /// assign the same number.
     writes: tokio::sync::Mutex<()>,
+    /// Where the branches of the server's live sessions come from
+    /// (`FM-AREQ43`: a branch a live session works on is active), when the
+    /// server has set one.
+    session_branches: std::sync::RwLock<Option<SessionBranchSource>>,
 }
+
+/// The branches the server's live sessions work on, read at each
+/// recomputation.
+pub type SessionBranchSource =
+    Arc<dyn Fn() -> futures::future::BoxFuture<'static, Vec<String>> + Send + Sync>;
 
 impl std::fmt::Debug for AreqLedgerService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -215,7 +224,16 @@ impl AreqLedgerService {
             engine: Arc::new(Mutex::new(engine)),
             latest: RwLock::new(None),
             writes: tokio::sync::Mutex::new(()),
+            session_branches: std::sync::RwLock::new(None),
         })
+    }
+
+    /// Read the branches of the server's live sessions from `source` at each
+    /// recomputation, so a branch a live session works on is active
+    /// (`FM-AREQ43`).
+    pub fn set_session_branch_source(&self, source: SessionBranchSource) {
+        *self.session_branches.write().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(source);
     }
 
     pub fn settings(&self) -> &AreqLedgerSettings {
@@ -237,9 +255,21 @@ impl AreqLedgerService {
     }
 
     async fn refresh_with_input(&self) -> ServerResult<(Arc<AreqListResponse>, LedgerInput)> {
+        let source = self
+            .session_branches
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let session_branches = match source {
+            Some(source) => Some(source().await),
+            None => None,
+        };
         let engine = self.engine.clone();
         let (generation, ledger, input) = tokio::task::spawn_blocking(move || {
             let mut engine = engine.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let (Some(branches), Some(reader)) = (session_branches, engine.reader.as_mut()) {
+                reader.set_session_branches(branches);
+            }
             engine.generation += 1;
             let (ledger, input) = engine.compute();
             (engine.generation, ledger, input)

@@ -1,0 +1,14 @@
+{
+  "items": [
+    {
+      "id": "rem_01JD0000000000000000000010",
+      "kind": "inference",
+      "action": "inference.probe",
+      "pool": "any",
+      "status": "offered",
+      "summary": "Check the limits of 3 accounts",
+      "runs_inline": true,
+      "href": "/fleet/remedies/rem_01JD0000000000000000000010"
+    }
+  ]
+}
