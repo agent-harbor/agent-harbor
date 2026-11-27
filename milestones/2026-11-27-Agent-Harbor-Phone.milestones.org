@@ -15,6 +15,10 @@
   :related_specs: [[file:../specs/Phone-PWA.md][Phone-PWA.md]] (new), [[file:../specs/Communication-Channels.md][Communication-Channels.md]], [[file:../specs/Voice-Dictation-Intents.md][Voice-Dictation-Intents.md]], [[file:../specs/Voice-Transcription.md][Voice-Transcription.md]], [[file:../specs/Notification-Routing.md][Notification-Routing.md]], [[file:../specs/Voice-Channel.md][Voice-Channel.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]]
   :END:
 
+  The order (Zahary Karadjov, 2026-11-27, mobile-pwa question 2, Decision 1; relayed by voice-mgr):
+  P1 (the PWA) and P2a (the Android terminal app) now, P2 (the Capacitor shell) later. It replaced
+  his earlier "P1 PWA now, P2 Capacitor later" of the same day.
+
   Approved by Zahary Karadjov 2026-11-27 (relayed by voice-mgr): "P1 PWA now, P2 Capacitor later",
   and the rough-note mode, whose distil step needs the Manager owner's agreement. The specs of
   PHN-S1, the microphone header (=microphone=(self)=), the retention of notes (audio 30 days,
@@ -176,13 +180,76 @@
    :END:
 
 *** Deliverables
+    - [x] The fast loop (operator, 2026-11-27: "a locally running agent can upload a new build of the app, test on a locally connected phone, then iterate without any lengthy gated steps"): =scripts/phone-dev-loop.sh= / =just phone-dev=, a dev hub serving the CSR build from disk, one ssh session to the phone's host and =adb reverse=; Playwright drives Chrome on the phone through the forwarded adb server
+    - [ ] The real-origin variant: =https://localhost-app.agent-harbor.com:<port>= through =adb reverse=, with a TLS front holding that name's certificate (DNS-01, the challenge delegated; waits for the challenge zone)
     - [ ] The Android phone (m4) and the iPhone (m4), set up by the operator (Developer options and USB debugging; Trust and Safari's Web Inspector)
     - [ ] Install, push while the app is closed, a call opened from a tap, and a note captured, on each phone, driven from m4 (Chrome remote debugging over adb; Safari Web Inspector)
     - [ ] Measured: push latency, whether Chrome mints a WebAPK for the origin, and iOS audio when the screen locks during a call
 
 *** Verification
+    - test_name: phone_dev_loop_test.py
+      file: tests/phone_dev_loop_test.py
+      description: The loop script's exact ssh and adb commands (dry run); refusal without a phone host or a CSR build; the hub lifecycle: health wait, serving the build, reuse on a second up, and stopping exactly its own process
+      status: passing (2026-11-27, 4 tests)
     - test_name: phn_m6_real_device_report
       description: A report per phone: each flow passed or failed, push latency (median, p10, p90 over 20 pushes), the WebAPK result and the iOS background-audio result
+      status: pending
+
+** PHN-T1: The Android terminal app (P2a)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: PHN-S1
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Phone-PWA.md § The Terminal App: the approved paragraph applied; the operator's further points (Kotlin with no WebView in the audio path, a configurable hub, the charger and its alerts) approved
+    - [ ] A Kotlin app: Device Owner admin receiver, the persistent Home activity, Lock Task, stay-on-while-plugged-in, the update window, the battery exemption, =DISALLOW_SAFE_BOOT= and =DISALLOW_FACTORY_RESET=
+    - [ ] The microphone foreground service started from the visible Home activity; the VAD, the rolling buffer and the spotter of Voice-Apps § The Trigger Pipeline
+    - [ ] Pairing with a hub given by URL (Voice-Apps § Pairing); the hub is configurable
+    - [ ] Gap recorded for the hosted hub: =issues/2026-11-27-a-production-hub-session-has-no-specified-way-to-reach-a-home-gpu-voice-cascade-that-must-stay-local.org=
+
+*** Verification
+    - test_name: phn_t1_terminal_unit_tests
+      description: JVM unit tests of the boot path (Home activity starts the service; nothing starts it from BOOT_COMPLETED), the policy set the Device Owner applies, and pairing with a configured hub URL
+      status: pending
+    - test_name: phn_t1_terminal_on_device
+      description: On the pilot phone after approval: a reboot returns to the app in Lock Task with the microphone service running, with no human; Home, Recents and the status bar are blocked
+      status: pending
+
+** PHN-T2: Terminal health, watchdog and power (P2a)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: PHN-T1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] The self-test: no frames for 30 s, or a flat level for N minutes, restarts the audio pipeline; the microphone is re-armed after every session and interruption
+    - [ ] The heartbeat every 30 s: uptime, frames and a level percentile, the last wake-word fire, Wi-Fi RSSI, battery %, temperature, charging state and whether the cap holds
+    - [ ] The hub's alerts (with voice-apps' registry and notif-routing's route): dead, deaf, not charging (with the estimated time left), above 45 °C
+    - [ ] The hub's signed restart and reboot commands (=DevicePolicyManager.reboot()=)
+
+*** Verification
+    - test_name: phn_t2_watchdog_tests
+      description: A silenced fixture input restarts the pipeline within the limits; a stopped heartbeat is reported dead after 3 beats; a flat level is reported deaf; unplugging the charger raises "not charging" with a time estimate
+      status: pending
+
+** PHN-T3: The pilot phone (Pixel 4 XL), prepared over USB (P2a)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: PHN-T1
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] The route approved by the operator (mobile-pwa question 4: no factory reset; Device Owner over adb after the accounts are removed)
+    - [ ] The read-only inventory: model, Android version, users, account types, Battery Defender's state
+    - [ ] Provisioned, paired and running for two weeks
+
+*** Verification
+    - test_name: phn_t3_pilot_report
+      description: Two weeks on the charger: uptime, restarts by the watchdog, heartbeat gaps, the charge level held by the cap, the highest battery temperature
       status: pending
 
 ** PHN-M7: The native shell (P2), outline

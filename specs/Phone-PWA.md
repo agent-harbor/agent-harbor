@@ -33,6 +33,7 @@ the native shell ([The Native Shell](#the-native-shell-p2)).
   [WebUI-PRD.md](WebUI-PRD.md) § Incoming Calls.
 - Which sink a notification takes: [Notification-Routing.md](Notification-Routing.md).
 - Offline use of tasks and sessions: the service worker caches only the app shell.
+- Always-on listening in the PWA or the shell (see [The Terminal App](#the-terminal-app-android)).
 
 ## Platforms
 
@@ -176,6 +177,38 @@ A later phase wraps the same WebUI in Capacitor. It adds:
 The shell loads the hub origin, and its native parts call the same REST endpoints. It needs an
 Apple Developer Program membership (push, PushKit, TestFlight), a Play Console account and a
 Firebase project for FCM, which are the operator's to open.
+A phone used as an always-on voice endpoint runs neither the PWA nor this shell: it runs the
+Android terminal app ([The Terminal App](#the-terminal-app-android)).
+
+## The Terminal App (Android)
+
+A small native Android app turns a phone into an always-on voice endpoint of
+[Voice-Apps.md](Voice-Apps.md#voice-endpoints). It is the phone's Device Owner, provisioned on a
+phone with no accounts, and its persistent Home activity, so it starts at every boot and runs in
+Lock Task mode. The Home activity starts the microphone foreground service, because Android 14
+and later do not allow a microphone service to start at boot. The phone has no screen lock, so it
+recovers from a reboot without a person, and it holds only its endpoint key. The app restarts its
+audio pipeline when its frames stop or its level stays flat, re-arms the microphone after every
+session, reports a heartbeat to the hub every 30 s, and accepts the hub's signed restart and
+reboot commands. A web page or the PWA is never an always-on endpoint: browsers stop capture when
+the screen turns off or the app leaves the foreground. iPhones are not supported as terminals.
+
+_Approved 2026-11-27 by Zahary Karadjov (mobile-pwa question 2, Decision 1 and Decision 2; the
+text of question 2 § 7.2; relayed by voice-mgr)._
+
+☐ Proposed, approval pending (2026-11-27), from the operator's answers to question 2 (relayed by
+voice-mgr), which decided the points but not this wording:
+
+- The app is written in Kotlin, with no WebView in the audio path. A WebView may show the hub's
+  endpoint page on a phone with a screen; it never owns the microphone.
+- The hub is configurable: the app takes the hub's URL at pairing, and is not tied to one hub.
+- The phone stays on its charger. The heartbeat carries the charging state, whether the charge
+  cap holds, the battery level and its temperature. The hub alerts when a terminal stops
+  charging, which usually means a power cut or an unplugged charger, with the battery's
+  estimated time left, and warns above 45 °C. When power returns before the battery drains,
+  nothing is needed; after a full drain, the phone is powered on by hand.
+- The charge cap is the phone's own (Battery Defender on a Pixel; the vendor's on others),
+  checked on each phone; no custom ROM.
 
 ## Cross-References
 
