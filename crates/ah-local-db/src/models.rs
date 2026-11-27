@@ -1971,14 +1971,26 @@ pub(crate) fn session_list_rows_sql(
 /// rather than a scan of every row in every organization, followed by a sort
 /// (Hub Hot-Path Performance L4); PostgreSQL's `org_id` is a `uuid` compared
 /// as text.
+/// The tenant (and team) scope of a session listing, the first condition of
+/// its `WHERE`, binding the organization id, then the team id when there is
+/// one.
+///
+/// Written so the database uses the tenant indexes (`idx_sessions_tenant*`,
+/// `idx_sessions_team`; HHP-M2 L3, `milestones/2026-11-24-Hub-Hot-Path-Performance.milestones.org`):
+/// a function of the column (`CAST(org_id AS TEXT) = ?`) is served by no
+/// index, so the table was scanned for every listing. On SQLite `org_id` and
+/// `team_id` are `TEXT` and compare as they are. On PostgreSQL `org_id` is a
+/// `uuid`, so the bound id is cast instead of the column (a whole-table scan
+/// there measured 36 ms against 0.06 ms for the index); `team_id` is `text`
+/// on both.
 fn push_session_list_scope(sql: &mut String, team: Option<&crate::tenant::TeamId>, postgres: bool) {
-    if postgres {
-        sql.push_str("CAST(org_id AS TEXT) = ?");
+    sql.push_str(if postgres {
+        "org_id = CAST(? AS uuid)"
     } else {
-        sql.push_str("org_id = ?");
-    }
+        "org_id = ?"
+    });
     if team.is_some() {
-        sql.push_str(" AND (CAST(team_id AS TEXT) = ? OR team_id IS NULL)");
+        sql.push_str(" AND (team_id = ? OR team_id IS NULL)");
     }
 }
 
@@ -18760,5 +18772,178 @@ mod session_priority_tests {
             "vacuity: it is the row inserted above"
         );
         assert_eq!(legacy.priority, SessionPriority::Normal);
+    }
+}
+
+/// HHP-M2 L3: the session listing is served by the tenant indexes.
+#[cfg(test)]
+mod session_list_index_tests {
+    use super::*;
+
+    const ORG_A: &str = "11111111-1111-4111-8111-111111111111";
+    const ORG_B: &str = "22222222-2222-4222-8222-222222222222";
+    const TEAM: &str = "33333333-3333-4333-8333-333333333333";
+
+    /// The count and the page of a listing's scope, with and without a team.
+    fn listing_statements(postgres: bool) -> Vec<(String, bool)> {
+        let team = crate::tenant::TeamId::new(TEAM).unwrap();
+        let mut statements = Vec::new();
+        for team in [None, Some(&team)] {
+            let mut count = "SELECT COUNT(*) FROM sessions WHERE ".to_string();
+            push_session_list_scope(&mut count, team, postgres);
+            let mut rows = "SELECT id FROM sessions WHERE ".to_string();
+            push_session_list_scope(&mut rows, team, postgres);
+            rows.push_str(" ORDER BY started_at DESC, id DESC LIMIT 200");
+            statements.push((count, team.is_some()));
+            statements.push((rows, team.is_some()));
+        }
+        statements
+    }
+
+    /// SQLite: the count and the page search an index by the organization
+    /// (`idx_sessions_tenant*`, or `idx_sessions_team` with a team) and scan
+    /// no table; the listing is the tenant's alone.
+    #[tokio::test]
+    async fn the_sqlite_session_list_is_served_by_a_tenant_index() {
+        let db = crate::Database::open_in_memory().await.expect("database");
+        let pool = db.pool();
+        for (sql, with_team) in listing_statements(false) {
+            let explain = format!("EXPLAIN QUERY PLAN {sql}");
+            let mut query = sqlx::query(&explain).bind(ORG_A);
+            if with_team {
+                query = query.bind(TEAM);
+            }
+            let plan = query
+                .fetch_all(pool)
+                .await
+                .expect("a query plan")
+                .iter()
+                .map(|row| row.try_get::<String, _>("detail").expect("detail"))
+                .collect::<Vec<_>>();
+            assert!(
+                plan.iter().any(|step| step.starts_with("SEARCH sessions USING")
+                    && step.contains("INDEX idx_sessions_")
+                    && step.contains("(org_id=?")),
+                "{sql}\nis not served by an index on org_id: {plan:?}"
+            );
+            assert!(
+                !plan.iter().any(|step| step.starts_with("SCAN sessions")),
+                "{sql}\nscans the sessions table: {plan:?}"
+            );
+        }
+
+        for (id, org) in [("s-a1", ORG_A), ("s-a2", ORG_A), ("s-b1", ORG_B)] {
+            crate::models::test_insert_minimal_session_row(pool, id, org)
+                .await
+                .expect("row");
+        }
+        let tenant =
+            crate::tenant::TenantContext::new(crate::tenant::TenantId::new(ORG_A).unwrap());
+        let page = SessionStore::new(pool, &tenant)
+            .list_filtered_prefix(&SessionListFilter::default(), Some(10))
+            .await
+            .expect("a page");
+        let mut ids = page.records.iter().map(|record| record.id.as_str()).collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(
+            (ids, page.total),
+            (vec!["s-a1", "s-a2"], 2),
+            "org A's sessions alone"
+        );
+    }
+
+    /// PostgreSQL (the migrated database `just test-rust-package` provides):
+    /// with sequential scans disabled, so that the plan shows whether an
+    /// index CAN serve the statement whatever the table's size, the count
+    /// and the page search an index by `org_id` (an `Index Cond`); the old
+    /// scope, `CAST(org_id AS TEXT) = ?`, could not.
+    #[tokio::test]
+    async fn the_postgres_session_list_is_served_by_a_tenant_index() {
+        let url = std::env::var("DATABASE_URL")
+            .expect("just test-rust-package must provide an ephemeral PostgreSQL DATABASE_URL");
+        assert!(
+            url.starts_with("postgres://") || url.starts_with("postgresql://"),
+            "package test DATABASE_URL must target PostgreSQL"
+        );
+        let db =
+            crate::Database::open_postgres(&url, &crate::connection::PostgresConfig::default())
+                .await
+                .unwrap_or_else(|error| panic!("open migrated PostgreSQL database: {error}"));
+        let plan_of = |sql: String, binds: Vec<String>, limit: Option<i64>| {
+            let pool = db.pool().clone();
+            async move {
+                let mut tx = pool.begin().await.expect("tx");
+                sqlx::query("SET LOCAL enable_seqscan = off")
+                    .execute(&mut *tx)
+                    .await
+                    .expect("disable seqscan");
+                let explain = crate::dialect::to_pg_placeholders(&format!("EXPLAIN {sql}"));
+                let mut query = sqlx::query(&explain);
+                for value in &binds {
+                    query = query.bind(value.as_str());
+                }
+                if let Some(limit) = limit {
+                    query = query.bind(limit);
+                }
+                let plan = query
+                    .fetch_all(&mut *tx)
+                    .await
+                    .expect("a query plan")
+                    .iter()
+                    .map(|row| row.try_get::<String, _>(0).expect("plan line"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                tx.rollback().await.expect("rollback");
+                plan
+            }
+        };
+        for (sql, with_team) in listing_statements(true) {
+            let mut binds = vec![ORG_A.to_string()];
+            if with_team {
+                binds.push(TEAM.to_string());
+            }
+            let plan = plan_of(sql.clone(), binds, None).await;
+            // An index search: an index condition on the organization, not a
+            // whole-index scan that filters every entry.
+            assert!(
+                plan.contains("Index Cond") && plan.contains("org_id"),
+                "{sql}\nis not an index search on PostgreSQL:\n{plan}"
+            );
+        }
+        // A keyset page (`filter.after`, as `list_filtered_prefix` writes
+        // and binds it): its `started_at` bound is part of the index search
+        // under the uuid scope, not a filter over the organization's rows.
+        let after = SessionListFilter {
+            after: Some(SessionListKey {
+                started_at: "2026-11-01T00:00:00.000Z".to_string(),
+                id: "s-0500".to_string(),
+            }),
+            ..SessionListFilter::default()
+        };
+        let keyset = session_list_rows_sql(None, &after, true, true);
+        let binds = vec![
+            ORG_A.to_string(),
+            "2026-11-01T00:00:00.000Z".to_string(),
+            "2026-11-01T00:00:00.000Z".to_string(),
+            "s-0500".to_string(),
+        ];
+        let plan = plan_of(keyset.clone(), binds, Some(50)).await;
+        let conditions = plan
+            .lines()
+            .filter(|line| line.contains("Index Cond"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            conditions.contains("org_id") && conditions.contains("started_at"),
+            "{keyset}\nkeyset page: org_id and started_at are not both index conditions:\n{plan}"
+        );
+        // The measurement this guards: the old scope is no index search
+        // (a whole-table, or at best whole-index, scan).
+        let old = "SELECT COUNT(*) FROM sessions WHERE CAST(org_id AS TEXT) = ?".to_string();
+        let plan = plan_of(old, vec![ORG_A.to_string()], None).await;
+        assert!(
+            !plan.contains("Index Cond"),
+            "the old scope was expected to search no index:\n{plan}"
+        );
     }
 }

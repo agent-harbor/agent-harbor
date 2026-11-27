@@ -31,6 +31,7 @@ use ah_rest_api_contract::FeedbackListResponse;
 use crate::data_auth::DataPrincipal;
 use crate::error::{ServerError, ServerResult};
 use crate::manager_conversations::ListFilter;
+use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::state::AppState;
 
 /// Who is calling a conversation route. An agent session is known only by
@@ -125,6 +126,22 @@ pub async fn list_conversations(
     }))
 }
 
+/// The owner who talks to a tenant's Manager first is its installer: the
+/// identity its credential carries (FM23). Recorded before the Manager's
+/// session is launched. The credential is minted with the owner role, so only
+/// a caller whose authoritative role is `owner` can become the installer: a
+/// plain member who posts a turn is not recorded, and a tenant with no owner
+/// installer gets no Manager credential (fail closed).
+fn record_installer(state: &AppState, tenant: &str, acting: Option<&AuthenticatedTenantPrincipal>) {
+    let Some(principal) = acting.filter(|principal| principal.role.as_deref() == Some("owner"))
+    else {
+        return;
+    };
+    if let Some(user) = principal.user_id.as_deref() {
+        state.config.manager_tenants.record_installer(tenant, user);
+    }
+}
+
 /// `POST /api/v1/manager/conversations`. From the operator by default; with
 /// an `event`, `schedule` or `split` origin it is the Manager starting one
 /// (`ah agent conversation start`), and its message is a Manager turn.
@@ -132,6 +149,7 @@ pub async fn create_conversation(
     State(state): State<AppState>,
     tenant: Option<Extension<TenantContext>>,
     principal: Option<Extension<DataPrincipal>>,
+    acting: Option<Extension<AuthenticatedTenantPrincipal>>,
     Json(mut request): Json<CreateConversationRequest>,
 ) -> ServerResult<(StatusCode, Json<Conversation>)> {
     let author = match caller(&state, principal.as_deref()).await? {
@@ -161,6 +179,7 @@ pub async fn create_conversation(
     // The operator's first message is answered by a Manager fork (FM-AREQ47);
     // a conversation the Manager started waits for the operator.
     if author == TurnAuthor::Operator {
+        record_installer(&state, &tenant, acting.as_deref());
         crate::manager_conversation_reply::spawn_reply(
             state.clone(),
             tenant,
@@ -285,6 +304,7 @@ pub async fn post_turn(
     State(state): State<AppState>,
     tenant: Option<Extension<TenantContext>>,
     principal: Option<Extension<DataPrincipal>>,
+    acting: Option<Extension<AuthenticatedTenantPrincipal>>,
     Path(id): Path<String>,
     Json(request): Json<PostTurnRequest>,
 ) -> ServerResult<(StatusCode, Json<ConversationTurn>)> {
@@ -323,6 +343,7 @@ pub async fn post_turn(
     // An operator's turn is answered by a Manager fork, in the background:
     // the reply arrives as a later `manager` turn (FM-AREQ47).
     if author == TurnAuthor::Operator {
+        record_installer(&state, &tenant, acting.as_deref());
         crate::manager_conversation_reply::spawn_reply(state.clone(), tenant, id.clone());
     }
     Ok((StatusCode::CREATED, Json(turn)))

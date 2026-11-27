@@ -260,6 +260,8 @@ pub mod retirement;
 #[cfg(all(test, unix))]
 mod test_log;
 #[cfg(unix)]
+pub mod tree_stops;
+#[cfg(unix)]
 pub mod walk;
 // Termination signals a launcher passes on to the command it waits for.
 #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -9,9 +9,10 @@
  * and deep-link targets (halts -> Session Analytics session view; changes ->
  * Snapshot Browser).
  *
- * Only the network/API boundary is mocked: the session (with prevented-halt
- * source events) is provided through the mock control API, and the session
- * fs-snapshots footprint is stubbed via `page.route`.
+ * Only the network/API boundary is mocked: the session's event stream (the
+ * objective source events plus the host's prevented-halts publications) is
+ * provided through the mock control API, and the session fs-snapshots
+ * footprint is stubbed via `page.route`.
  */
 
 import { expect, test } from '@playwright/test';
@@ -22,14 +23,21 @@ const MB = 1024 * 1024;
 const SESSION_ID = 'sa-m4-chips-session';
 const PROMPT = 'Implement user authentication with JWT';
 
-// Prevented-halt source events (mirrors the analytics metric): a Manager
-// resume, one rate-limit episode (deduped over two retries) and one
-// anti-halting recovery => 3 halts prevented.
+// The session's event stream as a host serves it
+// (`specs/Prevented-Halts-Metric.md` PHM-AREQ1): the objective source events —
+// a Manager resume, one rate-limit episode recorded twice, one anti-halting
+// recovery — each followed by the host's PUBLICATION of the running count. The
+// retried rate-limit record publishes nothing, because the dedup lives in the
+// host's one computation. The chip reads the publications; it counts nothing,
+// so the final `prevented_halts` level (3) is what it shows.
 const RECENT_EVENTS = [
   { type: 'session_resumed', deliverer: 'manager', timestamp: 1000 },
+  { type: 'prevented_halts', count: 1, timestamp: 1000 },
   { type: 'proxy_rate_limit_absorbed', upstreamRequestId: 'req-1', attempts: 2, timestamp: 1100 },
+  { type: 'prevented_halts', count: 2, timestamp: 1100 },
   { type: 'proxy_rate_limit_absorbed', upstreamRequestId: 'req-1', attempts: 3, timestamp: 1150 },
   { type: 'anti_halting_resume_confirmed', interventionId: 'inc-9', timestamp: 1200 },
+  { type: 'prevented_halts', count: 3, timestamp: 1200 },
 ];
 
 const FS_SNAPSHOTS_RESPONSE = {
@@ -80,7 +88,7 @@ test.describe('Session-Analytics M4 — Task Details health chips', () => {
     await page.route(`**/api/v1/tasks/${SESSION_ID}/sessions`, route =>
       route.fulfill({ status: 404, contentType: 'application/json', body: '{}' }),
     );
-    // The session GET carries the prevented-halt source events.
+    // The session GET carries the stream's events (source + publications).
     await page.route(new RegExp(`/api/v1/sessions/${SESSION_ID}(\\?.*)?$`), route =>
       route.fulfill({
         status: 200,

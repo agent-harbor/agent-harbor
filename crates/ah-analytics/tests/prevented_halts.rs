@@ -345,3 +345,133 @@ fn test_turn_end_steer_counted_as_prevented_halt() {
     assert_eq!(count(&store, "sess-steer", kind::DISPATCHER_RESTART), 0);
     assert_eq!(total_prevented_halts(&store, "sess-steer"), 1);
 }
+
+// ===========================================================================
+// test_prevented_halts_publication
+// ===========================================================================
+
+/// The publication the session's host sends (`specs/Prevented-Halts-Metric.md`
+/// PHM-AREQ1): [`ah_analytics::SessionPreventedHalts`] is the one computation,
+/// and [`ah_analytics::SessionPreventedHalts::publish_after`] is the one
+/// publisher the Agent Harbor daemon and the live recorder both call.
+///
+/// The dedup must survive publication, so the levels a surface is told are
+/// asserted directly: one episode retried publishes once, two distinct
+/// episodes publish twice with increasing levels, and a non-qualifying event
+/// publishes nothing. A publication path that lost the dedup (one level per
+/// record) or published a constant fails here.
+#[test]
+fn test_prevented_halts_publication_levels_keep_the_episode_dedup() {
+    let mut halts = ah_analytics::SessionPreventedHalts::new("sess-pub-1");
+
+    /// The levels published for `events`, in order.
+    fn levels(
+        halts: &mut ah_analytics::SessionPreventedHalts,
+        events: &[SessionEvent],
+    ) -> Vec<u64> {
+        events
+            .iter()
+            .filter_map(|event| match halts.publish_after(event) {
+                Some(SessionEvent::PreventedHalts(level)) => Some(level.count),
+                Some(other) => panic!("the publisher produced {other:?}"),
+                None => None,
+            })
+            .collect()
+    }
+
+    // One episode, recorded three times: one publication of level 1.
+    assert_eq!(
+        levels(
+            &mut halts,
+            &[
+                SessionEvent::proxy_rate_limit_absorbed("req-1", 1, 1_000, 10),
+                SessionEvent::proxy_rate_limit_absorbed("req-1", 2, 2_000, 11),
+                SessionEvent::proxy_rate_limit_absorbed("req-1", 3, 3_000, 12),
+            ],
+        ),
+        vec![1]
+    );
+    assert_eq!(halts.count(), 1);
+
+    // A second, distinct episode: one more publication, at level 2.
+    assert_eq!(
+        levels(
+            &mut halts,
+            &[SessionEvent::anti_halting_resume_confirmed(
+                "iv-1",
+                "interactive",
+                13
+            )],
+        ),
+        vec![2]
+    );
+
+    // Events that are not prevented halts publish nothing at all.
+    assert_eq!(
+        levels(
+            &mut halts,
+            &[
+                SessionEvent::session_resumed(SessionDeliverer::Human, 14),
+                SessionEvent::session_resumed(SessionDeliverer::System, 15),
+                SessionEvent::status(ah_rest_api_contract::SessionStatus::Running, 16),
+                SessionEvent::session_ended(SessionEndOutcome::Completed, 17),
+            ],
+        ),
+        Vec::<u64>::new()
+    );
+    assert_eq!(halts.count(), 2);
+
+    // The publication is stamped with the timestamp of the event that moved
+    // it, so a surface can order it against the episode it reports.
+    let mut fresh = ah_analytics::SessionPreventedHalts::new("sess-pub-2");
+    assert_eq!(
+        fresh.publish_after(&SessionEvent::dispatcher_restarted("camp-1", 7, 99)),
+        Some(SessionEvent::prevented_halts(1, 99))
+    );
+}
+
+/// A host serving a session that already has history publishes the fold over
+/// it before the live tail, so a surface that opens a running or a recorded
+/// session starts from the right number rather than from zero.
+///
+/// The count is the derivation's own: it agrees, episode for episode, with the
+/// `Metric::PreventedHalt` counters the M0 processor writes for the same
+/// events.
+#[test]
+fn test_prevented_halts_history_publication_matches_the_store_counters() {
+    let events = vec![
+        SessionEvent::proxy_credential_rotated("req-1", "anthropic", "acct-b", 401, 10),
+        SessionEvent::proxy_credential_rotated("req-1", "anthropic", "acct-b", 401, 11),
+        SessionEvent::proxy_rate_limit_absorbed("req-2", 1, 1_000, 12),
+        SessionEvent::dispatcher_restarted("camp-1", 1, 13),
+        SessionEvent::anti_halting_resume_confirmed("iv-1", "interactive", 14),
+        SessionEvent::session_resumed(SessionDeliverer::Manager, 15),
+        SessionEvent::session_resumed(SessionDeliverer::Human, 16),
+    ];
+
+    let mut halts = ah_analytics::SessionPreventedHalts::new("sess-history-1");
+    let publication = halts.publish_history(&events);
+    assert_eq!(
+        publication,
+        // Five episodes; stamped with the last folded event's timestamp.
+        SessionEvent::prevented_halts(5, 16)
+    );
+
+    // The same number the analytics store holds for the same events.
+    let processor = prevented_halts_processor();
+    let ctx = SessionContext::new("sess-history-1");
+    let mut store = AnalyticsStore::new();
+    processor.process(&ctx, &events, &mut store);
+    assert_eq!(
+        halts.count(),
+        total_prevented_halts(&store, "sess-history-1")
+    );
+
+    // An empty history publishes a known zero ("nothing was prevented"), not
+    // nothing at all: a surface told zero is different from one not yet told.
+    let mut empty = ah_analytics::SessionPreventedHalts::new("sess-history-2");
+    assert_eq!(
+        empty.publish_history(&[]),
+        SessionEvent::prevented_halts(0, 0)
+    );
+}

@@ -40,6 +40,7 @@
 //! and every caller stay as they are.
 
 mod adapter_store;
+pub mod backup;
 pub(crate) mod fts_lookup;
 pub(crate) mod fts_segment_upgrade;
 pub(crate) mod fts_segments;
@@ -58,6 +59,7 @@ pub mod segments;
 pub mod sessions;
 
 pub use adapter_store::MAX_MESSAGES_PER_CONVERSATION;
+pub use backup::{HistoryBackup, HistoryBackupError, HistoryBackupResult, backup_history_database};
 pub use fts_segment_upgrade::SegmentUpgradeStep;
 pub use fts_segments::SegmentIndexReport;
 pub use fts_sessions::OpenRepairReport;

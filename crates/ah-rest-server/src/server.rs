@@ -536,6 +536,22 @@ impl Server {
             );
         }
 
+        // FM-AREQ43: a branch a live session works on is an active branch;
+        // the ledger reads the live sessions' branches at each recomputation.
+        {
+            let db = state.db.clone();
+            state.config.areq_ledger.set_session_branch_source(std::sync::Arc::new(move || {
+                let db = db.clone();
+                Box::pin(async move {
+                    ah_local_db::task_operations::live_session_branches(&db)
+                        .await
+                        .unwrap_or_else(|error| {
+                            tracing::warn!(%error, "could not read the live sessions' branches for the AREQ ledger");
+                            Vec::new()
+                        })
+                })
+            }));
+        }
         // FM-AREQ40: the AREQ ledger converges without events, recomputed
         // every `areq-ledger.refresh-interval`.
         let refresher = state.config.areq_ledger.start_refresher();
@@ -1248,7 +1264,15 @@ impl Server {
         // layer (which treats it as public) never bounces an ingress liveness probe.
         if let Some(cell) = hosted_cell {
             app = app.route("/healthz", get(real_hosted_healthz));
-            app = app.merge(cell.router.clone());
+            // A token that carries the Manager claim is refused on the
+            // platform routes explicitly (FM23): they sit outside the tenant
+            // middleware and its Manager allowlist.
+            app = app.merge(
+                cell.router.clone().layer(axum::middleware::from_fn_with_state(
+                    AuthConfig::from_server_config(config),
+                    crate::manager_consent::refuse_manager_token_on_platform_router,
+                )),
+            );
 
             // The front-door layer enforces the normative Worker-Contract behaviors
             // on the DEPLOYABLE origin (audit finding M15-G1): alias hosts

@@ -11,9 +11,6 @@
 
 #[path = "common/private_daemon.rs"]
 mod private_daemon;
-#[path = "common/private_tmux.rs"]
-mod private_tmux;
-
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -22,7 +19,10 @@ use std::time::Duration;
 use ah_domain_types::agent::AgentSoftware;
 use ah_process_output::ReliableOutput as _;
 use ah_recorder::{AhrEvent, AhrReader, TerminalState};
-use private_tmux::{PrivateTmux, shell_quote, tmux_available};
+use tui_testing::tmux_oracle::{
+    TmuxTerminal, assert_screen_rows_match, replay_bytes_in_tmux, shell_quote, tmux_available,
+    vt100_screen_rows,
+};
 
 const PTY_COLS: u16 = 140;
 const PTY_ROWS: u16 = 42;
@@ -300,7 +300,8 @@ fn drive_agy_in_tmux(
     cols: u16,
     rows: u16,
 ) -> Result<String, String> {
-    let tmux = PrivateTmux::start(tmux_dir, label, script, cols, rows);
+    let tmux = TmuxTerminal::start_script(tmux_dir, label, script, cols, rows)
+        .map_err(|e| format!("{label}: start tmux failed: {e:#}"))?;
     let ready = tmux
         .wait_until(
             STARTUP_TIMEOUT,
@@ -316,9 +317,10 @@ fn drive_agy_in_tmux(
     }
     // Let initial startup paint settle before typing.
     std::thread::sleep(Duration::from_secs(2));
-    tmux.type_text("Run the parity check");
+    tmux.type_text("Run the parity check")
+        .map_err(|e| format!("{label}: type_text: {e:#}"))?;
     std::thread::sleep(Duration::from_millis(300));
-    tmux.keys(&["Enter"]);
+    tmux.send_keys(&["Enter"]).map_err(|e| format!("{label}: Enter: {e:#}"))?;
 
     let answered = tmux
         .wait_until(
@@ -334,64 +336,17 @@ fn drive_agy_in_tmux(
     }
     // Allow final streaming repaint to settle.
     std::thread::sleep(Duration::from_secs(2));
-    let final_screen = tmux.screen();
+    let final_screen = tmux.capture_screen().map_err(|e| format!("{label}: capture: {e:#}"))?;
     // Ask agy to exit cleanly so AHR flushes when running under `ah agent record`.
-    tmux.keys(&["C-c"]);
+    let _ = tmux.send_keys(&["C-c"]);
     std::thread::sleep(Duration::from_millis(400));
-    tmux.keys(&["C-c"]);
+    let _ = tmux.send_keys(&["C-c"]);
     let _ = tmux.wait_until(
         Duration::from_secs(5),
         |_| {},
         |screen| screen.contains("AH-EXITED"),
     );
     Ok(final_screen)
-}
-
-fn replay_raw_bytes_in_tmux(tmux_dir: &Path, cols: u16, rows: u16, bytes: &[u8]) -> Vec<String> {
-    let stream_path = tmux_dir.join("ahr-raw.bin");
-    std::fs::write(&stream_path, bytes).expect("write raw ahr stream");
-    let sock_dir = tmux_dir.join("replay");
-    std::fs::create_dir_all(&sock_dir).expect("create replay tmux dir");
-    let script = format!(
-        "stty -opost; cat {}; sleep 30",
-        shell_quote(&stream_path.display().to_string())
-    );
-    let tmux = PrivateTmux::start(&sock_dir, "replay", &script, cols, rows);
-    std::thread::sleep(Duration::from_millis(500));
-    let mut prev = tmux.screen();
-    for _ in 0..10 {
-        std::thread::sleep(Duration::from_millis(200));
-        let cur = tmux.screen();
-        if cur == prev {
-            break;
-        }
-        prev = cur;
-    }
-    let mut lines: Vec<String> = prev
-        .lines()
-        .take(usize::from(rows))
-        .map(|l| expand_tabs(l).trim_end().to_string())
-        .collect();
-    lines.resize(usize::from(rows), String::new());
-    lines
-}
-
-fn expand_tabs(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut col = 0usize;
-    for ch in line.chars() {
-        if ch == '\t' {
-            let spaces = 8 - (col % 8);
-            for _ in 0..spaces {
-                out.push(' ');
-            }
-            col += spaces;
-        } else {
-            out.push(ch);
-            col += 1;
-        }
-    }
-    out
 }
 
 fn find_line<'a>(screen: &'a str, needle: &str) -> Option<&'a str> {
@@ -597,29 +552,27 @@ async fn real_agy_screen_under_agent_harbor_matches_regular_terminal() {
 
     let mut state = TerminalState::new_with_scrollback(rows, cols, 10_000);
     state.process_data(&raw_pty);
-    let vt_rows: Vec<String> = state
-        .parser()
-        .screen()
-        .rows(0, cols)
-        .map(|r| r.trim_end().to_string())
-        .collect();
+    let vt_rows = vt100_screen_rows(state.parser().screen(), cols);
 
-    let tmux_dir_replay = tmux_dir.path().to_path_buf();
     let raw_for_tmux = raw_pty.clone();
-    let tmux_rows = tokio::task::spawn_blocking(move || {
-        replay_raw_bytes_in_tmux(&tmux_dir_replay, cols, rows, &raw_for_tmux)
+    let tmux_snap = tokio::task::spawn_blocking(move || {
+        replay_bytes_in_tmux(cols, rows, &raw_for_tmux).expect("replay raw ahr stream in tmux")
     })
     .await
     .expect("join replay tmux");
 
     log.line(format!(
-        "=== AHR REPLAY: raw_bytes={} cols={cols} rows={rows} ===",
-        raw_pty.len()
+        "=== AHR REPLAY: raw_bytes={} cols={cols} rows={rows} tmux_cursor={:?} ===",
+        raw_pty.len(),
+        tmux_snap.cursor,
     ));
-    assert_eq!(
-        vt_rows,
-        tmux_rows,
-        "TerminalState replay of real agy .ahr differed from real tmux; log {}",
-        log.path.display()
+    assert_screen_rows_match("TerminalState", &vt_rows, "tmux", &tmux_snap.rows).unwrap_or_else(
+        |diff| {
+            panic!(
+                "TerminalState replay of real agy .ahr differed from real tmux: {diff}
+log {}",
+                log.path.display()
+            );
+        },
     );
 }

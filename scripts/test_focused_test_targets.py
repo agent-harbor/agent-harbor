@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+"""scripts/focused_test_targets.py derives a build bound only when the filter proves one.
+
+The cases are filters as callers write them for `just
+test-rust-package-focused` (the first is the one that wrote 54 GiB a run,
+issues/2026-11-27-the-focused-test-recipe-builds-every-test-binary-of-the-package-whatever-the-filter-selects.org).
+`Targets` is given directly, standing in for `cargo metadata`: what is under
+test is the reasoning about the filter, and a real metadata call would only
+make the cases depend on which test files the tree has today. The end-to-end
+path, with metadata, is covered through the real recipe in
+scripts/test_just_variadic_args.py.
+
+`DevBinCargo` runs the repo's real `dev-bin/cargo` with a recording
+stand-in as the "real" cargo it finds on PATH: running the real cargo would
+build the package, which is what is being prevented; the stand-in records
+the arguments the wrapper hands on, and answers `cargo metadata` with a
+heavy package's targets.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from focused_test_targets import (  # noqa: E402
+    NARROWED, PASS, REFUSED, Targets, Unbounded, guard, target_options,
+)
+
+TARGETS = Targets(
+    lib="ah_cli",
+    tests=frozenset({"daemon_live_upgrade_m2", "daemon_reconnect", "team_cli"}),
+    bins=frozenset({"ah"}),
+)
+
+
+def options(*arguments: str) -> list[str]:
+    return target_options("ah-cli", list(arguments), TARGETS)
+
+
+class BoundedFilters(unittest.TestCase):
+    def test_the_overnight_filter_builds_its_two_binaries(self) -> None:
+        self.assertEqual(
+            options(
+                "-E",
+                "(binary_id(=ah-cli::daemon_live_upgrade_m2) & "
+                "test(=a_leaving_daemon_removes_its_socket_but_never_the_run_directory)) | "
+                "(binary_id(=ah-cli::daemon_reconnect) & test(=events_after_a_reconnect))",
+            ),
+            ["--test=daemon_live_upgrade_m2", "--test=daemon_reconnect"],
+        )
+
+    def test_each_exact_form_names_its_target(self) -> None:
+        self.assertEqual(options("-E", "binary(=team_cli)"), ["--test=team_cli"])
+        self.assertEqual(options("-E", "binary_id(=ah-cli)"), ["--lib"])
+        self.assertEqual(options("-E", "binary_id(=ah-cli::bin/ah)"), ["--bin=ah"])
+        self.assertEqual(options("--filterset=binary(=team_cli) & test(/x/)"), ["--test=team_cli"])
+        # A name with no glob metacharacter matches exactly (nextest's
+        # default glob), as most of the repo's filters write it.
+        self.assertEqual(options("-E", "binary(team_cli)"), ["--test=team_cli"])
+
+    def test_operators_that_keep_a_bound(self) -> None:
+        self.assertEqual(
+            options("-E", "binary(=team_cli) + binary(=daemon_reconnect)"),
+            ["--test=daemon_reconnect", "--test=team_cli"],
+        )
+        self.assertEqual(options("-E", "binary(=team_cli) and not test(=slow)"), ["--test=team_cli"])
+        self.assertEqual(options("-E", "binary(=team_cli) - test(=slow)"), ["--test=team_cli"])
+        self.assertEqual(options("-E", "test(=x) & binary(=team_cli)"), ["--test=team_cli"])
+        # Several -E values are united.
+        self.assertEqual(
+            options("-E", "binary(=team_cli)", "-E", "binary_id(=ah-cli)"),
+            ["--lib", "--test=team_cli"],
+        )
+
+    def test_a_regex_may_hold_parentheses_and_bars(self) -> None:
+        self.assertEqual(
+            options("-E", "binary(=team_cli) & test(/^(a|b)\\)$/)"),
+            ["--test=team_cli"],
+        )
+
+    def test_other_options_and_their_values_are_skipped(self) -> None:
+        self.assertEqual(
+            options("--no-capture", "-j", "1", "--run-ignored", "all", "-E", "binary(=team_cli)"),
+            ["--test=team_cli"],
+        )
+
+
+class UnboundedFilters(unittest.TestCase):
+    def assert_unbounded(self, *arguments: str) -> None:
+        with self.assertRaises(Unbounded, msg=str(arguments)):
+            options(*arguments)
+
+    def test_a_term_without_an_exact_binary(self) -> None:
+        self.assert_unbounded("-E", "test(a) | test(b)")
+        self.assert_unbounded("-E", "binary(=team_cli) | test(=x)")
+        self.assert_unbounded("-E", "binary(team*)")  # a glob
+        self.assert_unbounded("-E", "binary(/team/)")  # a regex
+        self.assert_unbounded("-E", "not binary(=team_cli)")
+        self.assert_unbounded("-E", "package(=ah-cli)")
+        self.assert_unbounded("-E", "kind(test)")
+
+    def test_a_name_the_package_has_no_target_for(self) -> None:
+        self.assert_unbounded("-E", "binary(=no_such_test)")
+        self.assert_unbounded("-E", "binary_id(=ah-rest-server::team_cli)")
+
+    def test_the_caller_already_chose_targets(self) -> None:
+        self.assert_unbounded("--test", "team_cli", "-E", "binary(=team_cli)")
+        self.assert_unbounded("--lib", "-E", "binary_id(=ah-cli)")
+
+    def test_name_filters_outside_the_filterset(self) -> None:
+        self.assert_unbounded("-E", "binary(=team_cli)", "some_test_name")
+        self.assert_unbounded("-E", "binary(=team_cli)", "--", "--exact", "x")
+        self.assert_unbounded("some_test_name")
+
+    def test_no_filter_or_an_unreadable_one(self) -> None:
+        self.assert_unbounded()
+        self.assert_unbounded("--no-capture")
+        self.assert_unbounded("-E", "binary(=team_cli")
+        self.assert_unbounded("-E", "(binary(=team_cli)")
+        self.assert_unbounded("-E", "none()")  # selects nothing: no bound to give
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+HEAVY = Targets(
+    lib="ah_cli",
+    tests=frozenset({"team_cli", "daemon_reconnect"} | {f"t{n}" for n in range(200)}),
+    bins=frozenset({"ah"}),
+)
+LIGHT = Targets(lib="small", tests=frozenset({"only"}), bins=frozenset())
+
+
+def decide(*cargo: str, **environ: str):
+    packages = {"ah-cli": HEAVY, "ah-rest-server": HEAVY, "small": LIGHT}
+    return guard(list(cargo), targets_of=lambda name: packages[name], environ=environ)
+
+
+class Guard(unittest.TestCase):
+    """What dev-bin/cargo does with a `cargo nextest` invocation."""
+
+    def test_a_bounded_filter_narrows_the_build(self) -> None:
+        decision, new, _ = decide("nextest", "run", "-p", "ah-cli", "-E", "binary(=team_cli)")
+        self.assertEqual(decision, NARROWED)
+        self.assertEqual(new, ["nextest", "run", "--test=team_cli", "-p", "ah-cli", "-E", "binary(=team_cli)"])
+        decision, new, _ = decide("+1.94", "nextest", "list", "--package=ah-cli", "-E", "binary_id(=ah-cli)")
+        self.assertEqual((decision, new[:4]), (NARROWED, ["+1.94", "nextest", "list", "--lib"]))
+
+    def test_an_unbounded_filter_on_a_heavy_package_is_refused(self) -> None:
+        # The fourth runaway: hub-perf-roster's script on home-pc.
+        decision, _, reason = decide(
+            "nextest", "run", "--locked", "--no-fail-fast", "-p", "ah-rest-server",
+            "-E", "test(/read_cache/) | binary(/account_limits/)",
+        )
+        self.assertEqual(decision, REFUSED)
+        self.assertIn("AH_ALLOW_FULL_PACKAGE_BUILD=1", reason)
+        self.assertEqual(decide("nextest", "run", "-p", "ah-cli", "some_test")[0], REFUSED)
+        self.assertEqual(
+            decide("nextest", "run", "-p", "ah-cli", "-p", "small", "-E", "binary(=team_cli)")[0], REFUSED,
+        )
+
+    def test_what_runs_unchanged(self) -> None:
+        for cargo in (
+            ("nextest", "run", "-p", "ah-cli"),  # the whole package, on purpose
+            ("nextest", "run", "-p", "ah-cli", "--test", "team_cli", "-E", "test(x)"),  # bounded by the caller
+            ("nextest", "run", "-p", "small", "-E", "test(x)"),  # a light package
+            ("nextest", "run", "--workspace", "-E", "test(x)"),  # the whole suite
+            ("nextest", "run", "-E", "test(x)"),  # no package named
+            ("build", "-p", "ah-cli"),  # not nextest
+            ("nextest", "show-config", "test-groups"),  # builds nothing
+        ):
+            with self.subTest(cargo=cargo):
+                self.assertEqual(decide(*cargo)[0], PASS)
+        self.assertEqual(
+            decide("nextest", "run", "-p", "ah-cli", "-E", "test(x)", AH_ALLOW_FULL_PACKAGE_BUILD="1")[0], PASS,
+        )
+
+
+ROOT = Path(__file__).resolve().parent.parent
+FAKE_CARGO = r"""#!/usr/bin/env python3
+import json, os, sys
+if sys.argv[1:2] == ["metadata"]:
+    print(os.environ["AH_TEST_CARGO_METADATA"])
+    sys.exit(0)
+with open(os.environ["AH_TEST_ARGV_LOG"], "a", encoding="utf-8") as log:
+    log.write(json.dumps(sys.argv[1:]) + "\n")
+"""
+
+
+class DevBinCargo(unittest.TestCase):
+    """The guard in front of every `cargo nextest` of the dev shell."""
+
+    def setUp(self) -> None:
+        scratch = tempfile.TemporaryDirectory(prefix="dev-bin-cargo-guard-")
+        self.addCleanup(scratch.cleanup)
+        self.dir = Path(scratch.name)
+        fake = self.dir / "cargo"
+        fake.write_text(FAKE_CARGO, encoding="utf-8")
+        fake.chmod(0o755)
+        self.log = self.dir / "argv.jsonl"
+        listing = {"packages": [{"name": "ah-cli", "targets": [{"name": "ah_cli", "kind": ["lib"]}] + [
+            {"name": name, "kind": ["test"]} for name in sorted(HEAVY.tests)
+        ]}]}
+        self.env = {
+            key: value for key, value in os.environ.items()
+            if key not in ("AH_ALLOW_FULL_PACKAGE_BUILD", "AH_TEST_RESOURCE_GUARD")
+        }
+        self.env.update(
+            PATH=os.pathsep.join([str(self.dir), os.environ["PATH"]]),
+            AH_TEST_ARGV_LOG=str(self.log),
+            AH_TEST_CARGO_METADATA=json.dumps(listing),
+        )
+
+    def cargo(self, *arguments: str, **environ: str) -> tuple[int, list[list[str]], str]:
+        result = subprocess.run(
+            [str(ROOT / "dev-bin" / "cargo"), *arguments],
+            env={**self.env, **environ}, capture_output=True, text=True, timeout=60, check=False,
+        )
+        calls = [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
+        self.log.unlink(missing_ok=True)
+        return result.returncode, calls, result.stderr
+
+    def test_the_wrapper_narrows_refuses_or_passes(self) -> None:
+        code, calls, err = self.cargo("nextest", "run", "-p", "ah-cli", "-E", "binary(=team_cli) & test(=x)")
+        self.assertEqual((code, calls), (0, [["nextest", "run", "--test=team_cli", "-p", "ah-cli", "-E", "binary(=team_cli) & test(=x)"]]), err)
+        self.assertIn("building only --test=team_cli", err)
+
+        code, calls, err = self.cargo("nextest", "run", "-p", "ah-cli", "-E", "test(/read_cache/)")
+        self.assertEqual((code, calls), (1, []), "an unbounded filtered build reached cargo")
+        self.assertIn("refusing to build every test target of ah-cli", err)
+
+        for arguments, environ in (
+            (("nextest", "run", "-p", "ah-cli"), {}),
+            (("nextest", "run", "-p", "ah-cli", "-E", "test(/read_cache/)"), {"AH_ALLOW_FULL_PACKAGE_BUILD": "1"}),
+            (("metadata", "--no-deps"), {}),
+        ):
+            with self.subTest(arguments=arguments):
+                code, calls, err = self.cargo(*arguments, **environ)
+                self.assertEqual(code, 0, err)
+                if arguments[0] != "metadata":
+                    self.assertEqual(calls, [list(arguments)])

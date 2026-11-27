@@ -76,9 +76,13 @@ pub use merge::{
 /// patch and its id. One list for every reader of a mirror's patch ids: the
 /// periodic merge detector and the VCS activity metrics
 /// (`specs/VCS-Activity-Metrics.md` § "Deduplication") must compute the same
-/// id for the same commit.
-pub const MIRROR_PATCH_LOG_OPTIONS: [&str; 13] = [
+/// id for the same commit. `--no-show-signature` keeps a user's
+/// `log.showSignature = true` from running a signature program (`gpg`,
+/// `ssh-keygen`) on every signed commit read: the daemon verifies nothing
+/// (`specs/VCS-Activity-Metrics.md` § "Features").
+pub const MIRROR_PATCH_LOG_OPTIONS: [&str; 14] = [
     "--no-walk=unsorted",
+    "--no-show-signature",
     "--format=%H",
     "--src-prefix=a/",
     "--dst-prefix=b/",
