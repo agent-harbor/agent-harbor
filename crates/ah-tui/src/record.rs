@@ -1726,6 +1726,11 @@ impl NativeTurnSettle {
         None
     }
 
+    /// When the candidate turn end settles, if one is being timed.
+    fn deadline(&self) -> Option<std::time::Instant> {
+        self.candidate
+    }
+
     fn settled(&mut self, now: std::time::Instant) -> Option<Vec<SessionEvent>> {
         if self.candidate.is_some_and(|candidate| now >= candidate) {
             self.candidate = None;
@@ -13470,10 +13475,15 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     let mut question_safety_tick = tokio::time::interval(std::time::Duration::from_millis(500));
     question_safety_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    // FM1: periodic tick to flush fusion items whose correlation counterpart
-    // never arrived (only meaningful when the session-file watcher is active).
-    let mut fusion_flush_tick = tokio::time::interval(std::time::Duration::from_secs(1));
-    fusion_flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // FM1: the step that flushes fusion items whose correlation counterpart
+    // never arrived (only meaningful when the session-file watcher is active),
+    // and drives the state feed, the Codex turn settle and the attribution
+    // log. Once a second while anything may be pending, every few seconds
+    // otherwise (RA-M4, `fusion_schedule`).
+    let mut fusion_schedule =
+        crate::fusion_schedule::FusionSchedule::new(std::time::Instant::now());
+    // The last wake was one of the loop's own timers, not an event.
+    let mut quiet_wake = false;
 
     // Agent Notification Channel M6: TUI injection. Armed by the launch's
     // decision (IPC `TuiInjection`), it types the session's queued events into
@@ -13596,6 +13606,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     let mut frame_pacer = crate::frame_pacer::FramePacer::new(LIVE_FRAME_INTERVAL);
     'relay: loop {
         trace!("Main loop tick start");
+        if !std::mem::take(&mut quiet_wake) {
+            fusion_schedule.event(std::time::Instant::now());
+        }
 
         let mut needs_redraw = false;
         // The loop is alive: the relay watchdog paints "relay stalled" only
@@ -13654,6 +13667,13 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 now,
             )
         };
+        let fusion_due = session_watcher_active.then(|| {
+            fusion_schedule.next_look(
+                std::time::Instant::now(),
+                activity.next_deadline().is_some(),
+                use_settle_heuristic.then(|| turn_settle.deadline()).flatten(),
+            )
+        });
         tokio::select! {
                     // A frame is owed and its interval has passed: the loop
                     // comes back round and draws it.
@@ -14768,6 +14788,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             None => future::pending::<()>().await,
                         }
                     } => {
+                        quiet_wake = true;
                         let now_ms = chrono::Utc::now().timestamp_millis() as u64;
                         let emitted = checkpoint_look(
                             &mut activity,
@@ -14925,7 +14946,14 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             .await;
                         }
                     }
-                    _ = fusion_flush_tick.tick(), if session_watcher_active => {
+                    _ = async {
+                        match fusion_due {
+                            Some(at) => tokio::time::sleep_until(at.into()).await,
+                            None => future::pending::<()>().await,
+                        }
+                    }, if session_watcher_active => {
+                        quiet_wake = true;
+                        fusion_schedule.looked(std::time::Instant::now());
                         let attribution = native_attribution.take_events();
                         emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, attribution);
                         if let Some(feed) = state_feed.as_mut() {
@@ -15606,6 +15634,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     // relay notice, which also keeps the heartbeat going while the
                     // loop is otherwise idle.
                     _ = relay_busy_tick.tick(), if live_relay.as_ref().is_some_and(|relay| relay.terminal_busy()) => {
+                        quiet_wake = true;
                         if let (Some(relay), Some((switchable, _, _))) = (live_relay.as_mut(), &mut viewer_setup) {
                             if let Some(notice) = relay.refresh_notice() {
                                 switchable.native_mut().relay_notice = notice.clone();
@@ -15615,6 +15644,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         }
                     }
                     _ = relay_tick.tick(), if live_relay.is_some() => {
+                        quiet_wake = true;
                         if let (Some(relay), Some((switchable, _, _))) = (live_relay.as_mut(), &mut viewer_setup) {
                             if let Some(notice) = relay.refresh_notice() {
                                 switchable.native_mut().relay_notice = notice.clone();
@@ -15624,6 +15654,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         }
                     }
                     _ = account_tick.tick(), if viewer_setup.is_some() => {
+                        quiet_wake = true;
                         if let Some((switchable, _, _)) = &mut viewer_setup {
                             needs_redraw |= switchable.tick_account();
                         }
@@ -21319,7 +21350,13 @@ impl SessionStateFeed {
         signals: impl FnOnce(&mut Self, u64) -> Vec<ah_agent_activity::Signal>,
     ) -> Vec<SessionEvent> {
         let now_ms = session_state_clock_ms();
-        for signal in signals(self, now_ms) {
+        // The tracker's clock is the feed's ticks; with the flush running only
+        // every few seconds when idle (`fusion_schedule`), bring it up to date
+        // before applying what has just arrived, so a park or a deadline reads
+        // the time it happened and not the last tick's.
+        let mut applied: Vec<ah_agent_activity::Signal> = self.tick(now_ms).into_iter().collect();
+        applied.extend(signals(self, now_ms));
+        for signal in applied {
             if let Some(incomplete) = self.incomplete_rebuild.as_mut() {
                 incomplete.own_lines.apply(signal.clone());
                 // Nothing reads them; dropped so they do not accumulate.
@@ -21663,6 +21700,28 @@ mod activity_wiring_tests {
             ah_agent_activity::Observed::Known(Vec::new())
         );
         assert_eq!(observed(&feed.observe_followed(true)), 0, "only once");
+    }
+
+    /// RA-M4: an idle recorder's flush runs every few seconds, so a step
+    /// that applies what has just arrived first brings the tracker's clock up
+    /// to date; a park or a deadline then reads the time it happened.
+    #[test]
+    fn a_step_brings_the_trackers_clock_up_to_date_before_what_arrived() {
+        let followed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut feed = SessionStateFeed::for_launch(Some("claude"), Some(followed), None)
+            .expect("Claude Code with a watcher has a feed");
+        let mut tracker =
+            ah_agent_activity::ActivityTracker::new(ah_agent_activity::Observability::none());
+        assert_eq!(feed.last_tick_ms, 0);
+        feed.step(&mut tracker, |_, _| Vec::new());
+        assert!(
+            feed.last_tick_ms > 0,
+            "the clock was not brought up to date"
+        );
+        let first = feed.last_tick_ms;
+        // Not again within the tick interval: the clock is ticked once a second at most.
+        feed.step(&mut tracker, |_, _| Vec::new());
+        assert_eq!(feed.last_tick_ms, first);
     }
 
     /// A runner that continues a recording (Session-Activity-States.md T10):
