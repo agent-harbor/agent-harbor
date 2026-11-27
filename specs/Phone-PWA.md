@@ -73,7 +73,7 @@ Which origin a phone uses:
   hub on the local network. They follow the environment-prefix naming of production names, and
   they are never offered to users.
 
-_Which origin a phone uses: approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr; "end users use the production hub", the proposed name becomes a development origin)._
+☐ Proposed, approval pending (2026-11-27): the text of this list, including the development names and what the hosted front door serves, was written by the driver and has not been shown to the operator. His decisions behind it (relayed by voice-mgr, 2026-11-27) were that end users use the production hub at agent-harbor.com and no user gets a subdomain, and that the name proposed for the home hub becomes a development name.
 
 ## The Manifest
 
