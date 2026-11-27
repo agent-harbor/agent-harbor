@@ -18,12 +18,13 @@ Components: `PageTopBar`, `TopBarIconButton`, `TopBarSearch`
 `TaskProgressViewer`, `PriorityLight`/`TaskPriorityLight`,
 `SessionBreadcrumbs` and `ActiveAgentsPill`, `ShareControl`,
 `OpenInIdeButton`, `ActivityStrip`; on the dashboard and secondary pages the
-app layout's `Navbar`. Legacy, not mounted by any route today:
-`AccountMenu` (its entries move to the hamburger menu, TOP-36) and
-`SessionTimelineScrubber` (its body replaced by `ActivityStrip`). Removed
-(2026-11-24): `GlobalSearchPanel` (replaced by the search box's completion
-popup, TDP-AREQ20) and `NotificationPanel` (replaced by the status bar's
-inbox, TDP-AREQ21).
+app layout's `Navbar`. Legacy: `SessionTimelineScrubber` (its body on the
+task page replaced by `ActivityStrip`; still mounted by the shared session's
+follower seek control, `SharedSessionTimeline`, until that moves onto
+`ActivityStrip`). Removed (2026-11-24): `GlobalSearchPanel` (replaced by the
+search box's completion popup, TDP-AREQ20) and `NotificationPanel` (replaced
+by the status bar's inbox, TDP-AREQ21); (2026-11-26) `AccountMenu`, which
+no route mounted (TOP-36).
 
 ## 1. Purpose and top workflows
 
@@ -498,13 +499,15 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
 
 ### 2.13 Legacy surfaces (only if remounted)
 
-- **TOP-36** `AccountMenu` is not mounted by any route (`NotificationPanel`
-  and `GlobalSearchPanel` were removed, 2026-11-24: the status bar's inbox
-  and the search completion popup replaced them). It is captured in the
-  `popups` group for consistency only; if it is remounted it must meet TOP-8/TOP-27 (shared
-  popup, 13 px items, 11 px labels, no 9–10 px uppercase actions, no
-  full-screen search overlay) and its placement must be specified first
-  (see the spec audit).
+- **TOP-36** There is no upper-right account menu. `AccountMenu`, which no
+  route mounted, was removed (2026-11-26; `NotificationPanel` and
+  `GlobalSearchPanel` on 2026-11-24: the status bar's inbox and the search
+  completion popup replaced them). Its entries (the executors by OS, the
+  Manager's status and per-network chat presence, "Onboard to new channel")
+  are to be built into the hamburger menu; until then the WebUI has no UI
+  for them (the executors are in the `Navbar`'s `ExecutorSummary`). Their
+  placement and look are specified there first, meeting TOP-8/TOP-27 (shared
+  popup, 13 px items, 11 px labels).
 
 ## 3. Layout and density
 
@@ -654,7 +657,7 @@ just webui-screenshot-stories --group themes --sizes 1280 --themes dark \
 | `popups` (bar)   | `shell-top-bar--search-completions`, `shell-top-bar--search-fails`, `pages-taskdetails--pie-popup`, `pages-taskdetails--pie-popup-clipboard-refuses`, `pages-taskdetails--pie-popup`, `components-workspaceswitcher--dropdown-open`, `components-workspaceswitcher--with-template-picker`, `components-taskdetails-openinidebutton--story-task-details-open-ide-local-and-remote`, `task-details-sessionbreadcrumbs--dropdown-open`                                                       | 1280, 1600            | dark, light |
 | strip            | `components-taskdetails-activitystrip--default`, `components-taskdetails-activitystrip--running`, `components-taskdetails-activitystrip--viewing`, `components-taskdetails-activitystrip--idle-spans`, `components-taskdetails-activitystrip--mostly-idle`, `components-taskdetails-activitystrip--mostly-active`, `components-taskdetails-activitystrip--empty`; `components-taskdetails-timelinescrub--one-hour-terminal`, `components-taskdetails-timelinescrub--five-thousand-events` | 1280                  | dark, light |
 | `components`     | `components-taskdetails-progressdot--all-states`, `shell-top-bar--task-page`, `shell-top-bar--status-bar-row`, `task-details-instructionscard--full-featured-session`                                                                                                                                                                                                                                                                                                                     | 1280 (zoom 2×)        | dark, light |
-| legacy (popups)  | `components-layout-accountmenu--local-mode`, `components-layout-accountmenu--platform-mode`, `components-layout-accountmenu--no-executors`; `task-details-sessiontimelinescrubber--default`, `task-details-sessiontimelinescrubber--with-branch-points`                                                                                                                                                                                                                                   | 1280                  | dark        |
+| legacy (popups)  | `task-details-sessiontimelinescrubber--default`, `task-details-sessiontimelinescrubber--with-branch-points`                                                                                                                                                                                                                                                                                                                                                                               | 1280                  | dark        |
 
 Also in `task-details-sessionbreadcrumbs--*` (`simple-task`, `with-active-agents`,
 `parallel-agents`, `large-scale`, `viewing-reviewer`, `compaction-origin`) for

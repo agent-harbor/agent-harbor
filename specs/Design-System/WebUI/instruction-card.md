@@ -1,4 +1,4 @@
-<!-- cspell:words AREQ AREQs Codex composer's ux-home attachmentmanager contextwindowindicator drafttaskcard drafttaskcardview filecontextselectorpanel instructionscard launchoptionsmodal modelsdropdown recognisable savestatus taskdetails taskfeed voicepanel insturction -->
+<!-- cspell:words AREQ AREQs Codex composer's ux-home contextwindowindicator drafttaskcard drafttaskcardview instructionscard launchoptionsmodal modelsdropdown recognisable savestatus taskdetails taskfeed voicepanel insturction -->
 
 # The instruction card — design brief
 
@@ -51,8 +51,7 @@ Go/Stop, save status, fork-point label),
 `instructions-card-host`), `webui/shared/src/components/task-details/StatusRowChips.tsx`
 (the chip group, the cost, context and account popups),
 `TaskHealthChips.tsx` (halts prevented, changes recorded),
-`ModelSwitchDialog.tsx`, `AttachmentManager.tsx`,
-`FileContextSelectorPanel.tsx`, `VoicePanel.tsx`,
+`ModelSwitchDialog.tsx`, `VoicePanel.tsx`,
 `webui/shared/src/components/task-feed/draft/` (`DraftTaskCard*`,
 `SaveStatus`, `LaunchOptionsModal`), `components/common/ModelsDropdown`.
 
@@ -263,15 +262,20 @@ recorded (TDP-AREQ24, SVSB segments): `[ <model> | <spend> <rate> ◔ ]`
   text area's content with the corrected transcript, corrections marked
   (underline plus colour), with OK and Cancel; `task-details-voicepanel--*`
   covers the panel's idle, listening, thinking and transcript states.
-- **CARD-28** **File context selector** (`FileContextSelectorPanel`): a
+- **CARD-28** **File context selector** (to be built: the earlier
+  `FileContextSelectorPanel` was removed 2026-11-26, no route rendered it;
+  the agent's context files are the task page's `ContextFilesPanel`): a
   searchable list with checkboxes in the shared style, each file's token
   cost right-aligned, the budget as a bar with remaining tokens, the
   over-budget state in warning colour and words, keyboard navigation
   (↑/↓, Space toggles, Enter confirms).
-- **CARD-29** **Attachment manager** (`AttachmentManager`): drop zone with a
-  dashed ≥ 3:1 boundary and a "Drop files or browse" affordance, per-file
-  rows with size and token estimate, limits stated before the user hits
-  them, a collapsed state that shows the count.
+- **CARD-29** **Attachments** are the composer's own: Attach adds files,
+  each shown as a chip above the bottom row (`attachmentChips`,
+  `instructions-attachments`) with its name and a remove button, an error
+  stated in the same place. The separate `AttachmentManager` panel (drop
+  zone, per-file token estimate, limits), which no route rendered, was
+  removed 2026-11-26; a drop zone and stated limits are to be built into
+  the chips' row.
 
 ### 2.6 States of the card
 
@@ -512,8 +516,6 @@ Component stories at 1280 × dark, light:
 - `components-drafttaskcard--{empty-draft,draft-focused,draft-with-prompt-and-agents,draft-with-multiple-agents,draft-with-long-prompt,draft-saving,draft-saved,draft-with-validation-errors,draft-in-edit-mode}`
 - `components-drafttaskcardview--{empty-draft,with-prompt,fully-configured,multiple-models,arena-mode,with-options-open,submitting,save-status-unsaved,save-status-saving,save-status-saved,save-status-error}`
 - `components-taskfeed-draft-savestatus--{unsaved,saving,saved,save-error}`
-- `components-taskdetails-attachmentmanager--{empty,collapsed,with-token-budget,with-type-restriction,small-limits}`
-- `components-taskdetails-filecontextselectorpanel--{default,closed,large-file-list,limited-budget,no-budget}`
 - `task-details-voicepanel--{idle,listening,thinking,with-transcript}`
 - `common-modelsdropdown--{default,empty,single-model,multiple-models,arena-mode,compact,compact-arena}`
 - `task-feed-launchoptionsmodal--{default,with-extras}` (also in `popups`)
