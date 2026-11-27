@@ -354,6 +354,7 @@ async fn insert_vm_session(
             logs: format!("/api/v1/sessions/{session_id}/logs"),
         },
         priority: Default::default(),
+        origin_front_end: Default::default(),
         allowed_tools: None,
     };
     state

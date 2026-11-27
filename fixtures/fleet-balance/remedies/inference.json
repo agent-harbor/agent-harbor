@@ -1,0 +1,24 @@
+{
+  "items": [
+    {
+      "id": "rem_01JD0000000000000000000005",
+      "kind": "inference",
+      "action": "inference.relogin",
+      "pool": "any",
+      "status": "offered",
+      "summary": "Sign in to 1 account to return it to rotation",
+      "runs_inline": false,
+      "href": "/fleet/remedies/rem_01JD0000000000000000000005"
+    },
+    {
+      "id": "rem_01JD0000000000000000000006",
+      "kind": "inference",
+      "action": "inference.upgrade_plan",
+      "pool": "any",
+      "status": "offered",
+      "summary": "Upgrade 1 plan for 8 more sessions",
+      "runs_inline": false,
+      "href": "/fleet/remedies/rem_01JD0000000000000000000006"
+    }
+  ]
+}

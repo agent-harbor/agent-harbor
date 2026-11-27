@@ -1623,12 +1623,22 @@ allowlist, because a viewer's claim that an event is admitted is not evidence.
 
 - _Performed_: done. The viewer never opened a write transaction.
 - _Unavailable_ (no running daemon, a daemon that predates the request and closes
-  the connection on it, a sandboxed caller, an unreadable answer) or _declined as
+  the connection on it, an unreadable answer) or _declined as
   version skew_ (`wrong_database`, `unsupported_version`, `unsupported`,
   `not_admitted`): the viewer writes the file itself, exactly as before. A write
   is never lost to a version mismatch in either direction. A viewer older than
   this rule never forwards and writes directly; the daemon tolerates it, because
   its own writes are ordinary writers of one WAL file under SQLite's busy handler.
+- _Denied_ (RA-M1b S4: the control socket's gate refused a peer the kernel does
+  not attest unsandboxed): the daemon answers `refused` with kind `failed` and the
+  message `denied by the control socket's gate: ...`, a reply that is not "write it
+  yourself". Before S4 the gate answered an error string, which a viewer read as an
+  absent daemon and answered by writing the file itself; the refusal then held only
+  as far as the sandbox hid the file. `SessionWrite` (the wrapper's registry writes
+  and the proxy ledger's) answers the same way with its own `failed` reply. The
+  Linux sandbox cannot hide a file that does not exist when it starts; that
+  boundary is the sandbox's, recorded in
+  `issues/2026-11-26-a-sandboxed-peer-the-control-socket-gate-refuses-writes-the-queue-and-session-registry-itself.org`.
 - _Failed_ (the daemon tried and its database was locked) or _no answer within
   `LAUNCH_DATABASE_LOCK_WAIT`_: the viewer does **not** write the file itself,
   because it would wait on the same lock. The run goes on without the
@@ -1636,6 +1646,15 @@ allowlist, because a viewer's claim that an event is admitted is not evidence.
 - _Unavailable_ (the daemon could not open its own store for the write, for
   instance for lack of descriptors): nothing was attempted, so the viewer writes
   directly, as for an absent daemon.
+
+**Direct writes that remain while a daemon is up.** After RA-M1b only these cases
+write the file from a viewer while the daemon answers: _version skew_
+(`wrong_database`, `unsupported_version`, `unsupported`, `not_admitted`: an older
+daemon declining a newer viewer, or a request for another database) and
+_unavailable_ (the daemon could not open its own store). None can be pushed to a
+waiting reader by the daemon, because the daemon did not perform the write: a
+reader that waits on the daemon's push covers them with its timed poll
+(RA-M7). Denying them instead would lose the write, so they stay.
 
 **The daemon gives up before its viewer does.** The daemon works on one write
 for at most `DAEMON_WRITE_BUDGET` (4 s) and then rolls its transaction back and

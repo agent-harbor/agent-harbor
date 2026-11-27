@@ -104,6 +104,9 @@ pub struct FleetSession {
     pub created_at: Option<DateTime<Utc>>,
     pub updated_at: Option<DateTime<Utc>>,
     pub ended_at: Option<DateTime<Utc>>,
+    /// The front-end the session was started from (FES-AREQ10), as its
+    /// server reported it; `unknown` from a server that predates it.
+    pub origin_front_end: ah_domain_types::OriginFrontEnd,
 }
 
 /// A change of the daemon's index of fleet sessions.

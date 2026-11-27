@@ -3115,17 +3115,15 @@ async fn mint_limit_ingest_capability(
     session_id: String,
     account: String,
     bind_to_connection: bool,
-) -> Option<(
-    ah_server::rpc::client::SessionIngestCapability,
-    Option<LimitIngestLeaseConnection>,
-)> {
+) -> LimitIngestMint {
+    use ah_server::rpc::client::MintFailure;
     let mint = async {
         let options = crate::rest_cli::observer_local_daemon_ensure_options()
-            .map_err(|error| format!("{error:#}"))?;
+            .map_err(|error| MintFailure::Unavailable(format!("{error:#}")))?;
         let mut stream = crate::daemon::launchd_start::ensure_daemon_running(options)
             .await
-            .map_err(|error| format!("{error:#}"))?;
-        let capability = ah_server::rpc::client::request_session_capability_on_stream(
+            .map_err(|error| MintFailure::Unavailable(format!("{error:#}")))?;
+        let capability = ah_server::rpc::client::request_session_capability_typed(
             &mut stream,
             &session_id,
             std::slice::from_ref(&account),
@@ -3135,28 +3133,48 @@ async fn mint_limit_ingest_capability(
         let lease = bind_to_connection.then(|| {
             LimitIngestLeaseConnection(std::sync::Arc::new(std::sync::Mutex::new(stream)))
         });
-        Ok::<_, String>((capability, lease))
+        Ok::<_, MintFailure>((capability, lease))
     };
     match tokio::time::timeout(LIMIT_INGEST_MINT_TIMEOUT, mint).await {
-        Ok(Ok(minted)) => Some(minted),
-        Ok(Err(reason)) => {
+        Ok(Ok((capability, lease))) => LimitIngestMint::Minted(capability, lease),
+        Ok(Err(MintFailure::Unavailable(reason))) => {
             tracing::debug!(
                 %account,
                 %reason,
-                "account limits: the daemon gave no limit-ingest capability, so the sandboxed \
-                 capture wrapper records no limits"
+                "account limits: the daemon was not reached for a limit-ingest capability"
             );
-            None
+            LimitIngestMint::NotReached
+        }
+        Ok(Err(MintFailure::Refused(reason))) => {
+            tracing::debug!(
+                %account,
+                %reason,
+                "account limits: the daemon refused a limit-ingest capability"
+            );
+            LimitIngestMint::Refused
         }
         Err(_) => {
             tracing::debug!(
                 %account,
-                "account limits: the daemon did not answer in time, so the sandboxed capture \
-                 wrapper records no limits"
+                "account limits: the daemon did not answer in time for a limit-ingest capability"
             );
-            None
+            LimitIngestMint::NotReached
         }
     }
+}
+
+/// How the daemon answered a request for a limit-ingest capability
+/// ([`mint_limit_ingest_capability`]): it minted one, it was not reached (none
+/// runs, or it did not answer in time), or it answered and refused. A launch on
+/// the host writes the database itself only in the second case (RA-M1b S4a: a
+/// refusal is not a daemon to go around).
+enum LimitIngestMint {
+    Minted(
+        ah_server::rpc::client::SessionIngestCapability,
+        Option<LimitIngestLeaseConnection>,
+    ),
+    NotReached,
+    Refused,
 }
 
 /// The ingest coordinates a sandboxed capture wrapper gets on Linux
@@ -6685,37 +6703,19 @@ impl AgentStartArgs {
         // removed `ah agent workspace prepare`).
         let ah_path =
             ah_full_path().map_err(|e| anyhow::anyhow!("Failed to get ah binary path: {}", e))?;
-        let mut cmd = Command::new(ah_path);
-        cmd.arg("branch")
-            .arg("create")
-            .arg("--json")
-            .env("AH_BRANCH_EPHEMERAL_OWNER", "1");
-
-        // Add working copy mode if not auto
-        if self.working_copy != WorkingCopyMode::Isolated {
-            cmd.arg("--working-copy").arg(self.working_copy.as_str());
-        }
-
-        // Add filesystem snapshot provider if not auto
-        if self.fs_snapshots != FsSnapshotsType::Auto {
-            cmd.arg("--fs-snapshots").arg(self.fs_snapshots.as_config_str());
-        }
-
-        // Add working directory if specified
-        if let Some(ref cwd) = self.cwd {
-            cmd.arg("--cwd").arg(cwd);
-        }
-
-        // Forward the resolved starting point (if any) so that the
-        // `ah branch create` subprocess restores from the requested snapshot.
         let starting_point_repository = agent_starting_point_repository(self.cwd.as_deref());
-        if let Some(ref sp) = resolve_agent_starting_point(
-            &self.from_snapshot,
-            &self.starting_point,
-            &starting_point_repository,
-        ) {
-            cmd.arg("--from-snapshot").arg(sp);
-        }
+        let create = cli_launcher_branch_create(
+            self.working_copy,
+            self.fs_snapshots,
+            self.cwd.clone(),
+            resolve_agent_starting_point(
+                &self.from_snapshot,
+                &self.starting_point,
+                &starting_point_repository,
+            ),
+        );
+        let mut cmd = Command::new(ah_path);
+        cmd.args(create.args()).envs(create.env());
 
         tracing::debug!("Executing `ah branch create` command: {:?}", cmd);
 
@@ -8932,6 +8932,7 @@ impl AgentStartArgs {
             )),
             sub_session_launch: None,
             priority: Some(priority),
+            origin_front_end: None,
             allowed_tools: None,
         })
     }
@@ -12792,16 +12793,26 @@ impl AgentStartArgs {
                         projected_account,
                         self.launch_affinity.daemon_database.as_deref(),
                         |account| async {
-                            let (capability, connection) = mint_limit_ingest_capability(
+                            match mint_limit_ingest_capability(
                                 session_id,
                                 account,
                                 LIMIT_INGEST_BIND_TO_CONNECTION,
                             )
-                            .await?;
-                            if let Ok(mut slot) = lease.lock() {
-                                *slot = connection;
+                            .await
+                            {
+                                LimitIngestMint::Minted(capability, connection) => {
+                                    if let Ok(mut slot) = lease.lock() {
+                                        *slot = connection;
+                                    }
+                                    crate::agent_launchers::CapabilityAnswer::Minted(capability)
+                                }
+                                LimitIngestMint::NotReached => {
+                                    crate::agent_launchers::CapabilityAnswer::NotReached
+                                }
+                                LimitIngestMint::Refused => {
+                                    crate::agent_launchers::CapabilityAnswer::Refused
+                                }
                             }
-                            Some(capability)
                         },
                         Self::proxy_limit_device_id,
                     )
@@ -12836,12 +12847,16 @@ impl AgentStartArgs {
                         agent_software,
                         projected_account,
                         |account| async {
-                            let (capability, connection) = mint_limit_ingest_capability(
-                                session_id,
-                                account,
-                                LIMIT_INGEST_BIND_TO_CONNECTION,
-                            )
-                            .await?;
+                            let LimitIngestMint::Minted(capability, connection) =
+                                mint_limit_ingest_capability(
+                                    session_id,
+                                    account,
+                                    LIMIT_INGEST_BIND_TO_CONNECTION,
+                                )
+                                .await
+                            else {
+                                return None;
+                            };
                             if let Ok(mut slot) = lease.lock() {
                                 *slot = connection;
                             }
@@ -22013,4 +22028,78 @@ pub(crate) fn open_launch_vault_with(
     let how = crate::credentials::vault_unlock::try_unlock_vault(&mut vault, handed_over, policy)?
         .ok_or_else(|| anyhow::anyhow!("the vault is locked and no passphrase was handed over"))?;
     Ok((vault, how))
+}
+
+/// The CLI launcher's `ah branch create` (WA3b G1-3,
+/// [`ah_core::branch_ops::BranchCreate`]): the working copy and provider when
+/// they are not the defaults, the source, and the resolved starting point,
+/// forwarded as `--from-snapshot`. Cleanup goes with the launched session.
+pub(crate) fn cli_launcher_branch_create(
+    working_copy: WorkingCopyMode,
+    fs_snapshots: FsSnapshotsType,
+    cwd: Option<PathBuf>,
+    from_snapshot: Option<String>,
+) -> ah_core::branch_ops::BranchCreate {
+    ah_core::branch_ops::BranchCreate {
+        branch_id: None,
+        working_copy: (working_copy != WorkingCopyMode::Isolated)
+            .then(|| working_copy.as_str().to_string()),
+        fs_snapshots: (fs_snapshots != FsSnapshotsType::Auto)
+            .then(|| fs_snapshots.as_config_str().to_string()),
+        cwd,
+        from_snapshot,
+        task_id: None,
+        base_branch: None,
+        ephemeral_owner: true,
+    }
+}
+
+#[cfg(test)]
+mod wa3b_branch_create_tests {
+    use super::*;
+
+    /// WA3b G1-3: the CLI launcher's `ah branch create` is the shared
+    /// builder's: defaults omitted, the source and the resolved starting
+    /// point forwarded, cleanup with the launched session.
+    #[test]
+    fn the_cli_launcher_composes_branch_create_through_the_builder() {
+        let defaults = cli_launcher_branch_create(
+            WorkingCopyMode::Isolated,
+            FsSnapshotsType::Auto,
+            None,
+            None,
+        );
+        assert_eq!(
+            defaults.args(),
+            ["branch", "create", "--json"].map(std::ffi::OsString::from).to_vec()
+        );
+        assert_eq!(
+            defaults.env(),
+            vec![(ah_core::branch_ops::ENV_BRANCH_EPHEMERAL_OWNER, "1".into())]
+        );
+        let chosen = cli_launcher_branch_create(
+            WorkingCopyMode::CowOverlay,
+            FsSnapshotsType::Zfs,
+            Some(PathBuf::from("/src")),
+            Some("sp".into()),
+        );
+        let args: Vec<String> =
+            chosen.args().into_iter().map(|a| a.into_string().unwrap()).collect();
+        assert_eq!(
+            args,
+            [
+                "branch",
+                "create",
+                "--json",
+                "--working-copy",
+                "cow-overlay",
+                "--fs-snapshots",
+                "zfs",
+                "--cwd",
+                "/src",
+                "--from-snapshot",
+                "sp",
+            ]
+        );
+    }
 }

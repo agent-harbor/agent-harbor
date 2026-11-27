@@ -29,6 +29,7 @@ pub mod endpoint;
 pub mod error;
 pub mod execution_profiles;
 pub mod fleet;
+pub mod fleet_balance;
 pub mod fleet_servers;
 pub mod inbox_events;
 pub mod link_map;

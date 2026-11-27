@@ -127,13 +127,15 @@ pub mod analysis;
 pub mod buffer;
 pub mod guard;
 pub mod redirect;
+pub mod retention;
 pub mod summary;
 
 // Re-export commonly used types for convenience
 pub use analysis::ContentAnalysis;
 pub use buffer::RingBuffer;
-pub use guard::{GuardError, GuardResult, OutputGuard, OutputGuardConfig};
+pub use guard::{DEFAULT_REDIRECT_DIR, GuardError, GuardResult, OutputGuard, OutputGuardConfig};
 pub use redirect::{FileRedirect, RedirectError, RedirectSummary, format_bytes};
+pub use retention::{DEAD_WRITER_RETENTION, SweepReport, remove_at_exit, sweep_dead_writer_logs};
 pub use summary::{OutputSummary, OutputSummaryBuilder};
 
 /// Checks if a command is likely to produce excessive output.

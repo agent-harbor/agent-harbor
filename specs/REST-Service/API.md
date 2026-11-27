@@ -303,7 +303,8 @@ run is made on reference-class hardware before a change to a hot path lands.
 
 A scaled-down run (factor 0.05, with a fleet daemon's upload shape) is part of
 CI, gated against the stored baseline of the CI host; a run is compared only
-with a baseline of the same workload. A path regresses when its p99 rises more than 25 %
+with a baseline of the same workload and the same CPU frequency policy
+(governor, turbo, frequency limits), which each run records. A path regresses when its p99 rises more than 25 %
 over the baseline's, or when the requests it leaves incomplete, or that hit the load
 generator's client timeout (`timed_out`, counted apart from errors), rise per
 run by more than max(1, 10 %) over the baseline's (the counts jitter between
@@ -757,7 +758,7 @@ terminal. See [Agent-Session-Supervision.md § 2.1](../Agent-Session-Supervision
 - **Base URL**: `/api/v1`
 - **Content type**: `application/json; charset=utf-8`
 - **Idempotency**: Supported via `Idempotency-Key` header on POSTs.
-- **Pagination**: `page`, `perPage` query params; responses include `nextPage` and `total`. `GET /api/v1/sessions` also takes `offset`, where the page starts in the list (from 0, in place of `page`), and then echoes it as the response's `offset`; a reader that starts each page one session inside the one before can tell whether sessions were deleted from the pages it has read (the daemon's lifecycle resync does).
+- **Pagination**: `page`, `perPage` query params; responses include `nextPage` and `total`. `GET /api/v1/sessions` pages by keyset: its `nextPage` names `after=<cursor>` ([List Sessions](#list-sessions)). It also takes `offset`, where the page starts in the list (from 0, in place of `page`), and then echoes it as the response's `offset`; a reader that starts each page one session inside the one before can tell whether sessions were deleted from the pages it has read (the daemon's lifecycle resync does).
 - **Filtering**: Standard filters via query params (e.g., `status`, `agent`, `projectId`).
 - **Errors**: Problem+JSON style:
 
@@ -1557,6 +1558,20 @@ Response `404 Not Found` when the task does not exist.
 - `GET /api/v1/sessions?status=running&projectId=storefront&page=1&perPage=20`
 
 Response `200 OK` includes array of sessions and pagination metadata. Each session represents one agent-software/model pair working on a task.
+
+Keyset pages (Hub Hot-Path Performance L4): the list is ordered newest first,
+by `startedAt` and then `id`, both descending. `after=<cursor>` returns the
+`perPage` sessions after the one the cursor names, in place of `page` and
+`offset`. A request that combines it with either, or with `perPage=0`, is
+refused with `400`, and so is a value that is not a cursor. Every
+`nextPage` names the next page this way, except for a reader paging by
+`offset`, which keeps getting offsets. The cursor is opaque. It narrows the
+list within the caller's organization and team, and never widens it. A
+page costs the same wherever it is in the list: the server reads the
+organization's index from the cursor on, never the sessions before it.
+`total` still counts the whole list. A session created or deleted while a
+reader walks the pages moves no later page: it is either before the cursor
+or listed in order.
 
 Filters by who a session is `[status:proposed]`
 ([issue](../../issues/2026-11-17-a-cold-session-list-page-waits-on-every-listed-sessions-history-for-cache-warmth-and-the-list-has-no-handle-or-manager-filter.org)),
@@ -3463,7 +3478,16 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   `proposal_executed` (with the tool's result, for a window of `0`),
   `proposal_executing` or `proposal_scheduled` beside `proposal_queued`.
   `GET /api/v1/proposals` gains `?capability=`, `?context=` and
-  `?settled_by=`. See
+  `?settled_by=`. The decide route checks the effect again (built): approving
+  a call the policy now denies is `403` `capability-denied`, with the same
+  `errors`, and sends nothing. A pending proposal, and an approved one no
+  attempt may have sent, is then rejected by the policy: `status` `rejected`,
+  `execution.state` `not_started`, and a `decision` with no `person`, the
+  `note` "denied by policy, revision N" and the `subject`
+  `policy:<policy id>@<revision>` (`policy:default@<revision>` when the
+  workspace has no policy record). An approved call an earlier attempt may
+  have sent stays `ambiguous`, its `reason` naming the capability, and is
+  never sent again. Rejecting is never checked. See
   [Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](../Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls).
 
 #### Capability policy (APR-AREQ7 to APR-AREQ11)
@@ -3992,7 +4016,7 @@ Query parameters for events endpoint:
 
 Frames:
 
-- `event: lifecycle`, `id: <epoch>-<seq>`, `data`: `{"kind": "session_created" | "session_status_changed" | "session_completed" | "session_removed", "sessionId", "status", "previousStatus"?, "agent"?, "repo"?, "createdAt"?, "updatedAt"?, "endedAt"?, "executor"?, "at"}`. `session_completed` covers every terminal status; `status` says which. `executor` is the enrolled executor the session runs on when the frame is sent (the `executorId` of `GET /api/v1/sessions/{id}/info`: its executor route, else the executor its placement assigned it to), absent for a server-resident or not yet placed session and for `session_removed`.
+- `event: lifecycle`, `id: <epoch>-<seq>`, `data`: `{"kind": "session_created" | "session_status_changed" | "session_completed" | "session_removed", "sessionId", "status", "previousStatus"?, "agent"?, "repo"?, "createdAt"?, "updatedAt"?, "endedAt"?, "executor"?, "at"}`. `session_completed` covers every terminal status; `status` says which. `executor` is the enrolled executor the session ran on when the change was recorded (the `executorId` of `GET /api/v1/sessions/{id}/info`: its executor route, else the executor its placement assigned it to), absent for a server-resident or not yet placed session and for `session_removed`. It is fixed when the change is recorded, not looked up per frame (Hub Hot-Path Performance L9). When an active session's executor changes (it is placed or routed after it was created), the server records a `session_status_changed` with `previousStatus` equal to `status` and the new `executor`, so a follower learns where the session runs now. A follower treats it as an update of the session, not as a change of its status. An ended session's executor change is not recorded.
 - `event: resync`, `data`: `{"cursor", "reason": "no_cursor" | "invalid_cursor" | "unknown_epoch" | "cursor_expired" | "lagged"}` — sent first when the cursor cannot be replayed (none, malformed, from before a server restart, older than the server's window of 4096 changes). The client rebuilds its view from `GET /api/v1/sessions` and keeps reading: the stream continues with the changes after `cursor`.
 - `event: caught_up`, `data`: `{"cursor", "replayed"}` — after the replay that follows a valid cursor; later frames are live.
 
@@ -4009,6 +4033,16 @@ origin's recording. Every `lifecycle` frame, and every row of
 recorded before the field). See
 [Session-Lifecycle.md § Every Session on the Lifecycle Feed](../Session-Lifecycle.md#every-session-on-the-lifecycle-feed-fes-m0)
 (FES-AREQ9, FES-AREQ10).
+
+_Amendment (FES-M2, proposed 2026-11-26, awaiting the operator's approval):_
+the request that creates a session names its origin: `originFrontEnd`
+(optional string, the same values) on `POST /api/v1/tasks`, `POST
+/api/v1/sessions` and `PUT /api/v1/sessions/{id}/direct`. A malformed value is
+refused. Absent, the session records the origin of its `parentSessionId`, else
+`unknown`; a direct session keeps the one its first registration named.
+`originFrontEnd` is always present on a `lifecycle` frame and on a session
+object, `session_removed` included; a client reading a server that predates it
+treats a missing field as `unknown`.
 
 #### Session Recording Upstream (M10)
 
@@ -6338,6 +6372,78 @@ the four ledger reads (`GET /areqs`, `/areqs/{key}`, `/active-branches`,
 ledger is one hub-wide ledger that is not tenant-scoped until FM25. (Recorded
 2026-11-26, option 1 of the Manager-marker issue; approved 2026-11-26 by
 operator, relayed by fm-mgr.)
+
+**A Manager's credential and the session's consent** (FM23, B38, decided
+2026-11-26; approved 2026-11-26 by operator, relayed by fm-mgr). The credential a
+Manager session gets for the ordinary CLI is an owner Bearer JWT: `sub` is the
+installer, `org_id` the Manager's organization, and one more claim,
+`ah_manager_session`, names the Manager session. The server sets that claim when
+it mints the token (executors do not hold the signing key) and it is inside the
+signed token, so a client cannot add or alter it; a token without it is the
+installer's own, and every other reader ignores it. Where a request's validated
+token carries the claim, the server enforces the consent of the session the
+request acts on, on `POST /api/v1/sessions/{id}/prompt`, `POST
+/api/v1/sessions/{id}/input`, `POST /api/v1/sessions/{id}/feedback/{request}/respond`,
+`POST /api/v1/tasks/{id}/feedback/{fid}/respond` and `POST
+/api/v1/sessions/{id}/permissions/{reqId}`, `POST
+/api/v1/sessions/{id}/sudo-approvals/{rid}/decision` and `POST
+/api/v1/sessions/{id}/domain-approvals/{rid}/decision` (the inbox answer and approve routes
+reuse the same check):
+
+- the claimed session must be a Manager session (its execution contract's launch
+  caller kind is `manager`) of the caller's organization, else `403` (a worker, a
+  missing session and another organization's Manager are all refused);
+- the target session, in the caller's organization (`404` otherwise, as for any
+  caller), must have given consent: its stored `manager` block
+  ([`autoAnswer`](../Manager-Agent.md#fm-areq8-drafted-and-automatic-answers-on-a-timeline))
+  must cover the act, with the categories read as the Manager's own consent
+  boundary reads them: answering a question needs `questions` (or `all`), deciding a
+  permission needs `permissions` (or `all`), and prompting the session needs
+  some consent. A session with no block, an empty set or `none` takes no Manager act at all, a bare
+  `continue` included. The refusal is `403` and names consent.
+
+The token is owner-scoped in its tenant, but a request authenticated by a token that
+carries the claim is **deny by default** (proposed by the driver and told to fm-mgr,
+approval pending: B38 is "A now, C later", and this is the interim, Manager-only
+application of C, keyed on the signed claim). The tenant middleware, with the claim and
+before any handler, allows it only on an explicit allowlist and answers `403` with
+`a Manager token may not call this route` on every other route, so a route added to the
+router is refused until it is listed. The allowlist
+(`manager_consent::MANAGER_TOKEN_ALLOWLIST`, each entry documented in the code):
+
+- reads (`GET`, and `HEAD`): `GET /sessions`, `/sessions/resolve`, `/sessions/{id}`,
+  `/sessions/{id}/info`, `/sessions/{id}/events` and `/events/history`, the pending
+  `/sessions/{id}/sudo-approvals` and `/domain-approvals`, `GET /tasks`, `/tasks/{id}`,
+  `/tasks/{id}/sessions`, `/tasks/{id}/events`, `/tasks/{id}/feedback` and
+  `/tasks/{id}/feedback/{fid}`, `GET /inbox` and `/inbox/events`, `GET /executors`,
+  `/executors/summary`, `/executors/fleet-availability`, `GET /agents`. The event
+  streams are allowed because they only read;
+- creation as the ordinary CLI does it: `POST /tasks` and `POST /sessions`;
+- the Manager's own conversation routes (`/manager/conversations` and its `{id}`,
+  `turns`, `settle` and `reopen`), and the four AREQ ledger reads, which a multi-tenant hub
+  still refuses (`403`) as for a session token until FM25;
+- the seven consent-guarded acts above (enforced by `enforce_manager_consent` after this
+  gate).
+
+A JSON answer to a Manager token has every `apiKey` and `api_key` field replaced with
+`[redacted]` (an LLM provider key a launch carried is otherwise returned by the session
+reads); an answer that is not JSON (an event stream) is passed as it is.
+
+Not allowed, among everything else: `POST /sessions/{id}/messages`, the `/terminal` and
+`/pty` WebSockets (they type into a session), suggestion approval, stop, pause, resume,
+delete, branch, switch-os, model, continuations, shares and participants,
+`/approval-requests/{id}/decision`, `/areqs/{key}/approve` and `/reject`, conversation
+dispatch and proposal decisions, inbox claim, endpoint-approval decisions, and every read
+that returns a secret or a credential (credentials, vault, LLM proxy tokens, enrollment
+and bootstrap tokens) or a session's content (files, diffs, logs, recording, LLM traffic,
+shares). The `ah inbox answer` and `ah inbox approve` routes (FM23 step 3) join the list
+with their consent check, not before. A token without the claim (the installer's own, an
+API key, a session capability token, the WebUI) is unchanged. General scoped JWTs, for any
+credential, stay the later issue
+(`issues/2026-11-26-scoped-jwts-an-optional-scope-claim-enforced-deny-by-default.org`).
+What keeps other processes on the machine from reading the token is the sandbox profile
+the Manager session is configured with (B39: the Manager follows the configured sandbox
+profile like any session).
 
 ###### `POST /api/v1/areqs/{key}/reject`
 
@@ -9483,6 +9589,17 @@ windows, until_ms?, detail?, now_ms}`; `outcome` is `ok` or why no reading
   they opened. Shape and rules:
   [Fleet-Balance/Fleet-Summary.md → Data sources and gaps](../Fleet-Balance/Fleet-Summary.md#data-sources-and-gaps)
   (G1). Not implemented: a client treats `404` as "no history".
+
+- ☐ Proposed 2026-11-25 (with [Balance-Model.md](../Fleet-Balance/Balance-Model.md#interfaces),
+  awaiting the operator): `GET /api/v1/fleet/balance[?detail=accounts,executors]`
+  returns the balance snapshot
+  ([schema](../Schemas/fleet-balance-snapshot.v1.schema.json)), and
+  `GET /api/v1/fleet/events` is the fleet event stream (Server-Sent Events)
+  carrying the `balance` event, whose data is one snapshot without the detail
+  arrays. An unknown or repeated `detail` value is `400`. A server that does
+  not compute the balance answers both with `501`, which clients show as
+  unavailable; one that does answers the snapshot endpoint with `501` until
+  its first snapshot, while the stream stays open and sends it when computed.
 
 - Tracing: provision → run → delivery spans with session id.
 

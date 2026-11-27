@@ -156,10 +156,11 @@ pub struct Args {
     /// only, each `event_idx` equal to its frame sequence, gapless. That is
     /// production's shape. `in-vm` interleaves PTY data records with the agent
     /// events in one frame sequence, as an in-VM session's recording does, so
-    /// the agent events' `event_idx` skip numbers. `in-vm` stays the default
-    /// until the CI gate's baseline is re-recorded with `daemon`: changing the
-    /// default changes the gate's workload.
-    #[arg(long, value_enum, default_value_t = UploadShape::InVm)]
+    /// the agent events' `event_idx` skip numbers. `daemon` is the default
+    /// since the CI gate stored its first baseline with it (2026-11-26); the
+    /// report's workload records the shape, and the gate compares only runs
+    /// of the same workload.
+    #[arg(long, value_enum, default_value_t = UploadShape::Daemon)]
     pub upload_shape: UploadShape,
 
     /// Prefix of the seeded session ids, so a seeded hub can be reused.

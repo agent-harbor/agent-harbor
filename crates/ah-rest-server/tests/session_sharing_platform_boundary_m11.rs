@@ -210,6 +210,7 @@ fn create_mock_session(mock_control: &MockControlState, prompt: &str) -> (String
             logs: format!("/api/v1/sessions/{}/logs", session_id),
         },
         priority: Default::default(),
+        origin_front_end: Default::default(),
         allowed_tools: None,
     };
 
@@ -519,6 +520,7 @@ fn make_task_request() -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     }
 }

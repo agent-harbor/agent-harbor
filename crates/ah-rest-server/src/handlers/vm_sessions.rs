@@ -1823,6 +1823,7 @@ async fn record_vm_session_state(
                         logs: format!("/api/v1/sessions/{session_id}/logs"),
                     },
                     priority: Default::default(),
+                    origin_front_end: Default::default(),
                     allowed_tools: None,
                 },
                 logs: Vec::new(),

@@ -397,6 +397,11 @@ export interface CreateTaskRequest {
    * set, exactly like the Rust `CreateTaskRequest.extras` field.
    */
   extras?: ExtrasRequest;
+  /**
+   * The front-end that creates the task, which its sessions record as their
+   * origin (specs/Session-Lifecycle.md FES-AREQ10). The WebUI sends `webui`.
+   */
+  originFrontEnd?: OriginFrontEnd | undefined;
 }
 
 /**
@@ -1134,6 +1139,20 @@ export interface VcsConfig {
  *
  * Represents a single agent execution session.
  */
+/**
+ * The front-end a session was started from (specs/Session-Lifecycle.md
+ * FES-AREQ10): a built-in value, or the id of a front-end an extension
+ * contributes. `unknown` when it was not recorded; show no label for it.
+ */
+export type OriginFrontEnd =
+  | 'cli'
+  | 'ah-lite'
+  | 'webui'
+  | 'tui'
+  | 'manager'
+  | 'unknown'
+  | (string & Record<never, never>);
+
 export interface Session {
   /** Unique session identifier */
   id: string;
@@ -1232,6 +1251,11 @@ export interface Session {
   contextReconstructionWarning?: string | undefined;
   /** The user-set level (specs/Inbox-Prioritization.md § Session Priority). */
   priority?: SessionPriority | undefined;
+  /**
+   * The front-end the session was started from (specs/Session-Lifecycle.md
+   * FES-AREQ10). Absent from an older server: read it as `unknown`.
+   */
+  originFrontEnd?: OriginFrontEnd | undefined;
   /** The prompt-cache warmth estimate, once the server has anything to estimate from. */
   cacheWarmth?: SessionCacheWarmth | undefined;
   /**

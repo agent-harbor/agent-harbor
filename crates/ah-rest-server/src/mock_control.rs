@@ -1633,6 +1633,7 @@ mod tests {
                 logs: format!("/api/v1/sessions/{}/logs", session_id),
             },
             priority: Default::default(),
+            origin_front_end: Default::default(),
             allowed_tools: None,
         }
     }

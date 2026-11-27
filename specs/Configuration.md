@@ -2740,6 +2740,56 @@ merge-detector-lookback = "30d"
   finalization still observes merges (M3). The standalone `ah-rest-server`
   refuses to start, as for `[repository-fetcher]`.
 
+### `[vcs-activity-metrics]` Section
+
+◐ VAM-M1 (the keys below; the spec's export, author and series-bound keys
+arrive with VAM-M2 to VAM-M4). The settings of the
+[VCS activity metrics](VCS-Activity-Metrics.md#configuration) consumer:
+per-author commits and lines counted from the repository state fetcher's
+mirrors (`EngineSettings` in `ah-vcs-activity`;
+`VcsActivityMetricsConfig` in `ah-config-types`). Counting is off by
+default (decided 2026-11-26, VCS-Activity-Metrics Q10).
+
+Every key is `host` scope in the
+[Key scopes](#key-scopes-daemon-wide-and-task-scoped-keys) proposal: the
+daemon computes one set of counts for the whole host, so no workspace or
+repository file may switch counting on or widen what it counts. Until that
+proposal is implemented the keys are read exactly as `[repository-fetcher]`
+and `[badges]` are, by the same reader (`ah_config_types::host_section`): from
+the system file, the account's managed file and the user's own file only; a
+value in any other layer is ignored and logged with its scope. Every key is
+also [security-critical](#security-critical-keys-and-the-monotonic-policy-floor)
+with the `TrustedScopesOnly` rule.
+
+| Key                                         | Type           | Purpose                                                                                         | Default  |
+| ------------------------------------------- | -------------- | ----------------------------------------------------------------------------------------------- | -------- |
+| `vcs-activity-metrics.enabled`              | bool           | Count at all, the local `ah vcs-activity` report included                                       | `false`  |
+| `vcs-activity-metrics.include-repos`        | array of globs | Repositories counted, by canonical form (`github.com/org/*`)                                    | `["**"]` |
+| `vcs-activity-metrics.exclude-repos`        | array of globs | Repositories never counted                                                                      | `[]`     |
+| `vcs-activity-metrics.max-commits-per-pass` | integer        | Commits a pass reads (1 to 100000); the rest are counted as backlog and read by the next passes | `2000`   |
+| `vcs-activity-metrics.min-pass-interval`    | duration       | Least time between two passes (at least `10s`)                                                  | `5m`     |
+
+```toml
+[vcs-activity-metrics]
+enabled = true
+exclude-repos = ["github.com/some-client/*"]
+```
+
+- Globs use the repository state fetcher's syntax: `*`, `?` and `[…]` never
+  match a `/`; `**` matches any number of path components. A malformed or
+  empty pattern is refused, not dropped: a dropped exclusion would count
+  what the user excluded.
+- **Readers.** The device daemon and `ah server start` read the section from
+  their host configuration as above; the standalone `ah-rest-server` reads a
+  `[vcs-activity-metrics]` table from its own TOML file (unknown keys
+  refused). A multi-tenant server refuses to start with `enabled = true`
+  (in its TOML file and at boot), as it refuses `mirror-location =
+"reprobuild-clones"`.
+- **Refusal.** A malformed or out-of-range value in the files the daemon
+  reads (or one of those files that does not load at all) turns the consumer
+  off, logged with the key or the file, and the rest of the daemon runs. The
+  standalone `ah-rest-server` refuses to start.
+
 ### Repository LLM Provider/Account Policy and Credential Switching
 
 ✓ Implemented by `RAR2` (schema, policy floor and resolver). Per-repository LLM

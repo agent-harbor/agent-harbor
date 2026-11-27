@@ -1382,6 +1382,8 @@ async fn a_prompt_to_a_fleet_session_reaches_its_server() {
         created_at: None,
         updated_at: None,
         ended_at: None,
+        // The route under test does not read where the session started.
+        origin_front_end: Default::default(),
     });
 
     let prompt = |session: String| {

@@ -57,13 +57,13 @@ use super::segments::{self, ClassMask, HistoryIndexFeatures, TextClass};
 use super::sessions::SessionIndexStore;
 use crate::chat_history::session_index::{
     IndexCandidate, IndexEvidence, PreparedSessionIndex, QueryPlan, RANK_STEPS,
-    SESSION_INDEX_PROFILE, SESSION_SEARCH_SCAN_WITHOUT_TOKENS, SessionIndexAppend,
-    SessionIndexAppendOutcome, SessionIndexBacklogItem, SessionIndexBacklogScope,
-    SessionIndexDocument, SessionIndexExcerpt, SessionIndexHit, SessionIndexQuery,
-    SessionIndexSearch, append_payload, appended_agent, capped_candidates, entry_payload,
-    entry_summary, entry_times, excerpt_for_features, has_details, index_hit, index_rank,
-    map_in_parallel, payload_turn_kinds, rank_index_candidates, rank_of_hit, rank_session_hits,
-    ranked_hit,
+    SESSION_INDEX_PROFILE, SESSION_SEARCH_MAX_CANDIDATES, SESSION_SEARCH_SCAN_WITHOUT_TOKENS,
+    SessionIndexAppend, SessionIndexAppendOutcome, SessionIndexBacklogItem,
+    SessionIndexBacklogScope, SessionIndexDocument, SessionIndexExcerpt, SessionIndexHit,
+    SessionIndexQuery, SessionIndexSearch, append_payload, appended_agent, capped_candidates,
+    entry_payload, entry_summary, entry_times, excerpt_for_features, has_details, index_hit,
+    index_rank, map_in_parallel, payload_turn_kinds, rank_index_candidates, rank_of_hit,
+    rank_session_hits, ranked_hit,
 };
 use crate::chat_history::{
     ChatAeadCipher, ChatConversationPayload, ChatHistoryError, ChatHistoryResult, ChatOrigin,
@@ -735,9 +735,9 @@ impl SessionIndexStore for PgSessionIndex {
                 suggestions: Vec::new(),
             });
         }
-        let mut suggestions: Vec<String> = Vec::new();
-        let mut ids: Option<std::collections::BTreeSet<String>> = None;
-        let mut word_classes = Vec::with_capacity(probes.len());
+        // Each word as a predicate over a segment row, and the texts whose
+        // word rows tell its classes (`ProbePredicate`).
+        let mut predicates = Vec::with_capacity(probes.len());
         for probe in &probes {
             let expansion = if features.vocabulary_trigrams
                 && !features.full_trigrams
@@ -748,85 +748,31 @@ impl SessionIndexStore for PgSessionIndex {
             } else {
                 Vec::new()
             };
-            let mut words = vec![probe.word.clone()];
-            words.extend(expansion.iter().cloned());
-            words.extend(probe.part_phrase.clone());
-            // Without the substring rule the word lookup is the candidate
-            // lookup, and its classes are the evidence; with it the evidence
-            // is read after the cap, for the ranked candidates only.
-            let (found, classes): (std::collections::BTreeSet<String>, _) =
-                if features.full_trigrams && probe.has_trigrams() {
-                    let mut found = probe_rows(conn, org_id, &probe.word).await?;
-                    // Its identifier phrase finds it too, as on SQLite.
-                    if let Some(phrase) = &probe.part_phrase {
-                        found.extend(
-                            class_masks(conn, org_id, std::slice::from_ref(phrase), None)
-                                .await?
-                                .into_keys(),
-                        );
-                    }
-                    (found, None)
-                } else {
-                    let classes = class_masks(conn, org_id, &words, None).await?;
-                    (classes.keys().cloned().collect(), Some(classes))
-                };
-            if found.is_empty() && features.vocabulary_trigrams && probe.has_trigrams() {
-                // A word no entry holds gets did-you-mean suggestions, as on
-                // SQLite.
-                for term in suggestions_from_vocabulary(conn, org_id, &probe.word).await? {
-                    if !suggestions.contains(&term) {
-                        suggestions.push(term);
-                    }
-                }
-            }
-            ids = Some(match ids {
-                None => found,
-                Some(previous) => previous.intersection(&found).cloned().collect(),
-            });
-            word_classes.push((words, classes));
-            if ids.as_ref().is_some_and(std::collections::BTreeSet::is_empty) {
-                break;
-            }
+            predicates.push(ProbePredicate::of(features, probe, &expansion));
         }
-        let ids: Vec<String> = ids.unwrap_or_default().into_iter().collect();
-        let mut candidates = Vec::with_capacity(ids.len());
-        for chunk in ids.chunks(400) {
-            let sql = format!(
-                "SELECT id, index_updated_at, index_agent FROM conversations \
-                 WHERE org_id = $1 AND owner_user_id = $2 AND source = $3 \
-                   AND record IS NOT NULL AND content_hash IS NOT NULL \
-                   AND index_source_seq IS NOT NULL AND id IN ({})",
-                placeholders(4, chunk.len())
-            );
-            let mut statement = sqlx::query(&sql)
-                .bind(org_id)
-                .bind(TENANT_WIDE_OWNER)
-                .bind(SESSION_HISTORY_SOURCE);
-            for id in chunk {
-                statement = statement.bind(id.as_str());
-            }
-            for row in statement.fetch_all(&mut *conn).await? {
-                candidates.push(IndexCandidate {
-                    session_id: row.try_get("id")?,
-                    updated_at: row
-                        .try_get::<Option<String>, _>("index_updated_at")?
-                        .unwrap_or_default(),
-                    agent: row.try_get::<Option<String>, _>("index_agent")?.unwrap_or_default(),
-                    rank: index_rank(&IndexEvidence::default()),
-                });
-            }
-        }
-        // Only the capped candidates are ranked, as on SQLite.
-        let (mut candidates, considered, truncated) = capped_candidates(candidates, query);
+        let suggestions = if features.vocabulary_trigrams {
+            suggestions_for_unfound(conn, org_id, &probes, &predicates).await?
+        } else {
+            Vec::new()
+        };
+        // The candidates, the most recently updated first, at most the cap
+        // and one (`recent_candidates`); only the capped ones are ranked, as
+        // on SQLite.
+        let found = recent_candidates(
+            conn,
+            org_id,
+            query.agent.as_deref(),
+            &predicates,
+            SESSION_SEARCH_MAX_CANDIDATES + 1,
+        )
+        .await?;
+        let (mut candidates, considered, truncated) = capped_candidates(found, query);
         let capped: Vec<String> = candidates.iter().map(|c| c.session_id.clone()).collect();
-        let mut evidence = Vec::with_capacity(word_classes.len());
+        let mut evidence = Vec::with_capacity(predicates.len());
         let mut phrase_classes = std::collections::BTreeMap::new();
         if !capped.is_empty() {
-            for (words, classes) in word_classes {
-                evidence.push(match classes {
-                    Some(classes) => classes,
-                    None => class_masks(conn, org_id, &words, Some(&capped)).await?,
-                });
+            for predicate in &predicates {
+                evidence.push(class_masks(conn, org_id, &predicate.words, Some(&capped)).await?);
             }
             phrase_classes = class_masks(
                 conn,
@@ -849,7 +795,6 @@ impl SessionIndexStore for PgSessionIndex {
             .into_iter()
             .map(|(candidate, rank)| ranked_hit(&candidate.session_id, rank))
             .collect();
-        suggestions.truncate(segments::MAX_SUGGESTIONS);
         Ok(SessionIndexSearch {
             hits,
             candidates: considered,
@@ -942,36 +887,265 @@ impl SessionIndexStore for PgSessionIndex {
     }
 }
 
-/// The entries of `org_id` with a segment row whose text holds `word` as a
-/// substring (`full-trigrams`, served by `pg_trgm`'s index over the folded
-/// text): the lookup rule's substring part, as the SQLite store's
-/// `history_subs` serves it.
-async fn probe_rows(
+/// One word of a query as a predicate over a segment row `h` of
+/// `history_index_segments`, by the lookup rule both backends share
+/// ([`segments`]): with `full-trigrams` a word of three or more characters
+/// is a substring of the row's folded text (`LIKE`, narrowed by `pg_trgm`)
+/// or its identifier phrase is a phrase of the row's vector; otherwise one
+/// of its word alternatives (the word, its vocabulary terms, its identifier
+/// phrase) is a stemmed word or phrase of the row's vector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProbePredicate {
+    /// The `LIKE` pattern of the substring rule, when it applies.
+    substring: Option<String>,
+    /// The texts whose phrases find the word: the identifier phrase alone
+    /// with the substring rule, every word alternative without it.
+    phrases: Vec<String>,
+    /// The word alternatives: the texts whose rows tell the word's classes
+    /// ([`class_masks`]).
+    words: Vec<String>,
+}
+
+impl ProbePredicate {
+    fn of(
+        features: HistoryIndexFeatures,
+        probe: &segments::WordProbe,
+        expansion: &[String],
+    ) -> Self {
+        let mut words = vec![probe.word.clone()];
+        words.extend(expansion.iter().cloned());
+        words.extend(probe.part_phrase.clone());
+        if features.full_trigrams && probe.has_trigrams() {
+            Self {
+                substring: Some(format!("%{}%", like_escape(&probe.word))),
+                phrases: probe.part_phrase.iter().cloned().collect(),
+                words,
+            }
+        } else {
+            Self {
+                substring: None,
+                phrases: words.clone(),
+                words,
+            }
+        }
+    }
+
+    /// The predicate as SQL over `h`, its values bound from `binds` on.
+    fn sql(&self, binds: &mut Vec<String>) -> String {
+        let mut alternatives = Vec::new();
+        if let Some(pattern) = &self.substring {
+            binds.push(pattern.clone());
+            alternatives.push(format!(
+                "ah_history_fold(h.body) LIKE ah_history_fold(${})",
+                binds.len()
+            ));
+        }
+        for text in &self.phrases {
+            binds.push(text.clone());
+            alternatives.push(format!(
+                "h.words_vector @@ pg_catalog.phraseto_tsquery('ah_history_stem'::regconfig, \
+                     ah_history_words_text(${}))",
+                binds.len()
+            ));
+        }
+        if alternatives.is_empty() {
+            "FALSE".to_string()
+        } else {
+            format!("({})", alternatives.join(" OR "))
+        }
+    }
+}
+
+/// The most segment rows of one word the lookup reads to find its entries
+/// ([`recent_candidates`]): a word with fewer rows is rare, and its entries
+/// are where the candidates are looked for.
+const PG_RARE_WORD_ROWS: usize = 8_192;
+
+/// The tenant's entries that every word of `predicates` finds (of `agent`
+/// when it is given), the most recently updated first, at most `limit`
+/// (`specs/Encrypted-Chat-History-Database.md`, "The latency target").
+///
+/// Each word's segment rows are first read up to [`PG_RARE_WORD_ROWS`]
+/// (its index narrows them, and the read stops there). When a word has
+/// fewer, its entries are all of them, and the candidates are looked for
+/// among them only: the entries of the rarest such word, read by id, each
+/// other word an `EXISTS` over the entry's rows. When every word has more,
+/// the words are common, and one statement reads the tenant's entries in
+/// recency order (`idx_conversations_index_recency`) with an `EXISTS` per
+/// word and stops at `limit`, which a common word reaches soon. Either way
+/// no candidate past `limit` is returned, and no class is read for one.
+/// Leaving the choice to the planner did not work: with a rare word it
+/// still walked the entries in recency order, checking each entry's
+/// vectors, seconds at 10,000 entries (measured 2026-11-26).
+async fn recent_candidates(
     conn: &mut AnyConnection,
     org_id: &str,
-    word: &str,
-) -> ChatHistoryResult<std::collections::BTreeSet<String>> {
-    let rows = sqlx::query(
-        "SELECT DISTINCT conversation_id FROM history_index_segments \
-         WHERE org_id = $1 AND owner_user_id = $2 \
-           AND ah_history_fold(body) LIKE ah_history_fold($3)",
-    )
-    .bind(org_id)
-    .bind(TENANT_WIDE_OWNER)
-    .bind(format!("%{}%", like_escape(word)))
-    .fetch_all(&mut *conn)
-    .await?;
-    rows.iter()
-        .map(|row| Ok(row.try_get::<String, _>("conversation_id")?))
-        .collect()
+    agent: Option<&str>,
+    predicates: &[ProbePredicate],
+    limit: usize,
+) -> ChatHistoryResult<Vec<IndexCandidate>> {
+    if predicates.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut rarest: Option<(usize, std::collections::BTreeSet<String>)> = None;
+    for (at, predicate) in predicates.iter().enumerate() {
+        let mut binds = vec![org_id.to_string(), TENANT_WIDE_OWNER.to_string()];
+        let condition = predicate.sql(&mut binds);
+        let sql = format!(
+            "SELECT h.conversation_id AS id FROM history_index_segments h \
+             WHERE h.org_id = $1 AND h.owner_user_id = $2 AND {condition} \
+             LIMIT {}",
+            PG_RARE_WORD_ROWS + 1
+        );
+        let mut statement = sqlx::query(&sql);
+        for value in &binds {
+            statement = statement.bind(value.as_str());
+        }
+        let rows = statement.fetch_all(&mut *conn).await?;
+        if rows.len() > PG_RARE_WORD_ROWS {
+            continue;
+        }
+        let ids = rows
+            .iter()
+            .map(|row| row.try_get::<String, _>("id"))
+            .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if rarest.as_ref().is_none_or(|(_, best)| ids.len() < best.len()) {
+            rarest = Some((at, ids));
+        }
+    }
+    let mut binds = vec![
+        org_id.to_string(),
+        TENANT_WIDE_OWNER.to_string(),
+        SESSION_HISTORY_SOURCE.to_string(),
+    ];
+    let mut filter = String::from(
+        "c.org_id = $1 AND c.owner_user_id = $2 AND c.source = $3 \
+         AND c.record IS NOT NULL AND c.content_hash IS NOT NULL \
+         AND c.index_source_seq IS NOT NULL",
+    );
+    if let Some(agent) = agent {
+        binds.push(agent.to_string());
+        filter.push_str(&format!(
+            " AND COALESCE(c.index_agent, '') = ${}",
+            binds.len()
+        ));
+    }
+    for (at, predicate) in predicates.iter().enumerate() {
+        if rarest.as_ref().is_some_and(|(rare, _)| *rare == at) {
+            continue;
+        }
+        let condition = predicate.sql(&mut binds);
+        filter.push_str(&format!(
+            " AND EXISTS (SELECT 1 FROM history_index_segments h \
+               WHERE h.org_id = c.org_id AND h.owner_user_id = c.owner_user_id \
+                 AND h.conversation_id = c.id AND {condition})"
+        ));
+    }
+    let columns = "c.id AS id, c.index_updated_at AS index_updated_at, \
+                   c.index_agent AS index_agent";
+    let order = "ORDER BY c.index_updated_at DESC NULLS LAST, c.id ASC";
+    let candidate = |row: &sqlx::any::AnyRow| -> ChatHistoryResult<IndexCandidate> {
+        Ok(IndexCandidate {
+            session_id: row.try_get("id")?,
+            updated_at: row.try_get::<Option<String>, _>("index_updated_at")?.unwrap_or_default(),
+            agent: row.try_get::<Option<String>, _>("index_agent")?.unwrap_or_default(),
+            rank: index_rank(&IndexEvidence::default()),
+        })
+    };
+    let Some((_, ids)) = rarest else {
+        let sql =
+            format!("SELECT {columns} FROM conversations c WHERE {filter} {order} LIMIT {limit}");
+        let mut statement = sqlx::query(&sql);
+        for value in &binds {
+            statement = statement.bind(value.as_str());
+        }
+        return statement.fetch_all(&mut *conn).await?.iter().map(candidate).collect();
+    };
+    let ids: Vec<String> = ids.into_iter().collect();
+    let mut found = Vec::new();
+    for chunk in ids.chunks(1_000) {
+        let sql = format!(
+            "SELECT {columns} FROM conversations c WHERE {filter} AND c.id IN ({}) {order} \
+             LIMIT {limit}",
+            placeholders(binds.len() + 1, chunk.len())
+        );
+        let mut statement = sqlx::query(&sql);
+        for value in binds.iter().map(String::as_str).chain(chunk.iter().map(String::as_str)) {
+            statement = statement.bind(value);
+        }
+        for row in statement.fetch_all(&mut *conn).await? {
+            found.push(candidate(&row)?);
+        }
+    }
+    // The most recent `limit` of every chunk's (`capped_candidates` orders
+    // them again, by the parsed time).
+    found.sort_by(|a, b| {
+        b.updated_at.cmp(&a.updated_at).then_with(|| a.session_id.cmp(&b.session_id))
+    });
+    found.truncate(limit);
+    Ok(found)
+}
+
+/// Whether one of the tenant's segment rows satisfies `predicate`.
+async fn tenant_holds(
+    conn: &mut AnyConnection,
+    org_id: &str,
+    predicate: &ProbePredicate,
+) -> ChatHistoryResult<bool> {
+    let mut binds = vec![org_id.to_string(), TENANT_WIDE_OWNER.to_string()];
+    let condition = predicate.sql(&mut binds);
+    let sql = format!(
+        "SELECT 1 AS one FROM history_index_segments h \
+         WHERE h.org_id = $1 AND h.owner_user_id = $2 AND {condition} LIMIT 1"
+    );
+    let mut statement = sqlx::query(&sql);
+    for value in &binds {
+        statement = statement.bind(value.as_str());
+    }
+    Ok(statement.fetch_optional(&mut *conn).await?.is_some())
+}
+
+/// Did-you-mean suggestions for the words of a query that the tenant holds
+/// nowhere (`vocabulary-trigrams`), as on SQLite
+/// (`fts_session_index::suggestions_for_unfound`): the words in order, a
+/// word no entry holds gets suggestions, and none after the point where the
+/// words so far share no entry.
+async fn suggestions_for_unfound(
+    conn: &mut AnyConnection,
+    org_id: &str,
+    probes: &[segments::WordProbe],
+    predicates: &[ProbePredicate],
+) -> ChatHistoryResult<Vec<String>> {
+    let mut suggestions: Vec<String> = Vec::new();
+    for (at, (probe, predicate)) in probes.iter().zip(predicates).enumerate() {
+        if !tenant_holds(conn, org_id, predicate).await? {
+            if probe.has_trigrams() {
+                for term in suggestions_from_vocabulary(conn, org_id, &probe.word).await? {
+                    if !suggestions.contains(&term) {
+                        suggestions.push(term);
+                    }
+                }
+            }
+            break;
+        }
+        if at + 1 < probes.len()
+            && recent_candidates(conn, org_id, None, &predicates[..=at], 1).await?.is_empty()
+        {
+            break;
+        }
+    }
+    suggestions.truncate(segments::MAX_SUGGESTIONS);
+    Ok(suggestions)
 }
 
 /// The entries of `org_id` whose segment rows hold one of `texts` as a
 /// stemmed word or phrase (`phraseto_tsquery` under `ah_history_stem`),
 /// each with the classes of the rows that do
 /// (`specs/Encrypted-Chat-History-Database.md`, "Search ranks from the
-/// index"), as the SQLite store's `fts_segments::word_class_sessions` reads
-/// them. Read from the index alone.
+/// index"), as the SQLite store's `fts_lookup::ProbeRows` reads them. Read from the index alone.
 async fn class_masks(
     conn: &mut AnyConnection,
     org_id: &str,

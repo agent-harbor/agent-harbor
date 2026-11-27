@@ -321,6 +321,48 @@ async fn the_inbox_stream_takes_the_inbox_credentials_and_notifies_on_one_connec
             break;
         }
     }
+
+    // Hub Hot-Path Performance L9: a session placed on an executor after it
+    // was created is published on the lifecycle feed with its status
+    // unchanged. The inbox is not changed by it, and the stream says nothing.
+    let placed = harness
+        .session_store
+        .create_session(&RestHarness::sample_task_request())
+        .await
+        .expect("create a session")
+        .into_iter()
+        .next()
+        .expect("a session");
+    let mut running = harness
+        .session_store
+        .get_session(&placed)
+        .await
+        .expect("read")
+        .expect("the session");
+    running.session.status = SessionStatus::Running;
+    harness.session_store.update_session(&placed, &running).await.expect("run it");
+    // The stream reads the inbox after those changes and finds it unchanged.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let journal = harness.session_store.session_lifecycle().expect("a journal");
+    let before = journal.head();
+    journal.executor_placed(&placed, "exec-a");
+    assert_eq!(
+        journal.head(),
+        before + 1,
+        "the executor change is published"
+    );
+    let quiet =
+        tokio::time::timeout(Duration::from_secs(3), frames.next(Duration::from_secs(10))).await;
+    if let Ok(frame) = &quiet {
+        log.line(format!(
+            "frame after the executor change: {} {}",
+            frame.event, frame.data
+        ));
+    }
+    assert!(
+        quiet.is_err(),
+        "an executor-only change sends no inbox frame"
+    );
 }
 
 /// HHP-M3 (`specs/REST-Service/API.md` § The inbox stream; § Claim an inbox

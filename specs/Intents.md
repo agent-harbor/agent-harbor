@@ -451,7 +451,14 @@ gains a fourth kind: `{ "kind": "intent", "url": "agent-harbor://..." }`.
   [first intent forms](#the-first-intent-forms) and is at most 2048 bytes;
   otherwise the widget has no action, as for a link of another scheme.
 - A click sends the intent to the layer with the widget's Extension as the
-  origin ([INT-AREQ7](#int-areq7)); the layer, not the viewer, decides.
+  origin ([INT-AREQ7](#int-areq7)); the layer, not the viewer, decides. The
+  viewer posts `{ contributionId, viewer, url }` to
+  `POST /api/v1/plugin/intent`, authorized and tenant-stamped as its
+  `contribution/open` is; the core decides it as it decides the plugin's own
+  `intent/run`, with the plugin of `contributionId` as the origin and the
+  viewer named, and answers with the `intent/result` params. A `not-granted`
+  answer shows the notice of INT-AREQ7 in the relay notice's place for 10
+  seconds; any other refusal is logged.
 - On the wire it is `slot/upsert`'s `action` with a new `kind` and `url`, an
   additive minor of the Plugin Protocol when it is implemented.
 
@@ -470,6 +477,11 @@ gains a fourth kind: `{ "kind": "intent", "url": "agent-harbor://..." }`.
   grants an intent.
 - **Dispatch.** A decided intent is handed to the surface that shows its
   target, through the delivery paths Handling-AH-URL-Scheme.md specifies.
+  A session popup or an account switch goes to the session viewer that shows
+  the session, through the viewer registry proposed in
+  [Handling-AH-URL-Scheme.md § Intent delivery to session viewers](Handling-AH-URL-Scheme.md#intent-delivery-to-session-viewers-proposed)
+  (☐ proposed design, M9e); until it exists those intents are `unavailable`
+  when no Agent Harbor surface shows the session in process.
 
 ## Testing strategy
 

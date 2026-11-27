@@ -744,6 +744,10 @@ pub(crate) struct ConnectorOperationEffect {
     pub source: EffectSource,
     /// The policy revision it was resolved under.
     pub revision: u64,
+    /// The record of the workspace policy it was resolved under (the
+    /// workspace's own or the tenant default); `None` when none was ever
+    /// written, so the effect is `standard`'s and the caps'.
+    pub policy_id: Option<ah_local_db::LoginRequestId>,
 }
 
 impl ConnectorOperationEffect {
@@ -773,27 +777,34 @@ impl ConnectorOperationEffect {
 /// from the server's registry, and the tightenings of the session's
 /// workspace files. A `deny` spec of the session only turns `unattended`
 /// into `approval`, which holds the call either way, so it is not read here.
+///
+/// `session_id` is `None` only for a proposal recorded before a proposal
+/// named its session: its call is resolved under the tenant default policy
+/// and the caps, with no workspace file.
 pub(crate) async fn connector_operation_effect(
     state: &AppState,
     tenant: &TenantContext,
-    session_id: &str,
+    session_id: Option<&str>,
     capability: &str,
     tier: &str,
 ) -> ServerResult<ConnectorOperationEffect> {
-    let workspace = session_workspace(state.db.as_ref(), tenant, session_id).await?;
-    let (body, revision) =
+    let workspace = match session_id {
+        Some(session) => session_workspace(state.db.as_ref(), tenant, session).await?,
+        None => None,
+    };
+    let (body, revision, policy_id) =
         match workspace_policy(state.db.as_ref(), tenant, workspace.as_deref()).await? {
             Some((row, _)) => {
                 let document = policy_document(&row)?;
-                (document.policy, document.revision)
+                (document.policy, document.revision, Some(row.id))
             }
-            None => (CapabilityPolicyBody::default(), 0),
+            None => (CapabilityPolicyBody::default(), 0, None),
         };
     let policy = PolicyRef {
         preset: body.preset,
         effects: &body.effects,
     };
-    let (layers, _warnings) = session_cap_layers(state, tenant, Some(session_id), policy).await?;
+    let (layers, _warnings) = session_cap_layers(state, tenant, session_id, policy).await?;
     let caps = cap_refs(&layers);
     let resolution = resolve_effect(
         state.capability_registry.as_ref(),
@@ -807,6 +818,7 @@ pub(crate) async fn connector_operation_effect(
         effect: resolution.effect,
         source: resolution.source,
         revision,
+        policy_id,
     })
 }
 

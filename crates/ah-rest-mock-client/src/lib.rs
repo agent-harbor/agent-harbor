@@ -1152,6 +1152,7 @@ impl ah_core::RestApiClient for MockRestClient {
                         logs: format!("/api/v1/sessions/{}/logs", task.id),
                     },
                     priority: Default::default(),
+                    origin_front_end: Default::default(),
                     allowed_tools: None,
                 }
             })

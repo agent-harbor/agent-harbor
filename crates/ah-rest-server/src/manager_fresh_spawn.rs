@@ -522,6 +522,9 @@ pub fn manager_task_request(
         "output": { "format": "text", "flavor": "native" },
         "agents": [agent],
         "labels": labels,
+        // Every session the Manager host launches is the Manager's
+        // (`specs/Session-Lifecycle.md` FES-AREQ10).
+        "originFrontEnd": ah_domain_types::OriginFrontEnd::Manager.as_str(),
     });
     if let Some(workdir) = workdir {
         request["workspace_path"] = workdir.into();
@@ -740,6 +743,13 @@ async fn install_for(state: &AppState, tenant: &str) -> anyhow::Result<()> {
                     spawn.feed_state.clone(),
                     config.manager_account.clone(),
                 )?;
+                // The default organization's Manager forks a baseline seeded
+                // by `ah manager tui` once one is registered (FM21).
+                let baseline = if tenant == ah_local_db::DEFAULT_TENANT_ID {
+                    baseline.with_adopted(config.manager_adopted.clone())
+                } else {
+                    baseline
+                };
                 mechanisms =
                     mechanisms.with(agent, Mechanism::ProxyFedBaseline, Arc::new(baseline));
             }

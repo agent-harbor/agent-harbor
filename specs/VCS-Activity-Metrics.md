@@ -11,7 +11,9 @@ last_updated: 2026-11-26
 > **Status:** Approved 2026-11-26 by operator, relayed by fm-mgr: the
 > operator accepted the recommendation of every open question, Q1 to Q12
 > ([§ Open Questions](#open)), and VAM-AREQ1 to VAM-AREQ9 are
-> `[status:approved]`. ☐ Planned: nothing here is implemented. The
+> `[status:approved]`. ◐ VAM-M1 (the counting engine, deduplication, file
+> types and the local `ah vcs-activity` report) is implemented; export,
+> the author registry and the forge import are planned. The
 > operator's answers of 2026-11-24 to four design questions are recorded in
 > [§ Decisions](#decisions) as direction ("decided 2026-11-24 by operator").
 >
@@ -58,7 +60,7 @@ message-digest deduplication reused here),
 | Component                                                       | Status | Milestone |
 | --------------------------------------------------------------- | ------ | --------- |
 | This spec and its milestone plan                                | ✓      | VAM-M0    |
-| Counting engine, deduplication, file types, `ah vcs-activity`   | ☐      | VAM-M1    |
+| Counting engine, deduplication, file types, `ah vcs-activity`   | ✓      | VAM-M1    |
 | OTLP export, Grafana dashboard and recording rules              | ☐      | VAM-M2    |
 | Author registry from local features (email, signing keys, etc.) | ☐      | VAM-M3    |
 | Forge import of author features                                 | ☐      | VAM-M4    |
@@ -225,7 +227,12 @@ how a user picks surfaces. _Observed by:_ the same value through OTLP and
    the remotes the fetcher fetches for the user's own repositories
    ([Repository-State-Fetcher.md § Which repositories](Repository-State-Fetcher.md#which-repositories),
    sources 1 to 3). A remote present only through a consumer interest
-   (source 4) is not counted on its own. `include-repos` and `exclude-repos`
+   (source 4) is not counted on its own. As implemented (amended in VAM-M1, approval pending operator review): the
+   model does not record which source brought a remote in, so a remote is
+   counted when a checkout maps to it or when no live consumer interest
+   names it (an enrolled workspace's remote has no checkout mapping and no
+   interest); a remote with an interest and no checkout mapping is not
+   counted. `include-repos` and `exclude-repos`
    narrow the set ([§ Configuration](#configuration)). The remotes of every
    organization of the daemon are counted once, as one set keyed by
    canonical form: two organizations never share a mirror (RSF), but the
@@ -259,7 +266,9 @@ how a user picks surfaces. _Observed by:_ the same value through OTLP and
 6. **Empty commits** (no diff) are counted as commits with no lines.
 7. **Author date** is the commit's author date (`%at`). A date more than one
    day after the pass's `now` is not counted and is reported as
-   `reason="future_date"` ([§ Series](#series)).
+   `reason="future_date"` ([§ Series](#series)). A date at most one day
+   after `now` counts as `now` (amended in VAM-M1, approval pending operator review): the windows end at `now`, and the
+   day of slack is for the committing machine's clock.
 
 ### Deduplication (reusing the badges machinery)
 
@@ -306,7 +315,13 @@ badge ledger's behaviour is unchanged, which its existing tests
 date, then the smallest commit id. Its author, author date and line counts
 are the change's. Its remote (the `repo` label) is, among the family's
 remotes whose branches reach it: a remote whose default branch reaches it,
-else any; ties by the smallest canonical form. So a change merged upstream
+else any; ties by the smallest canonical form. As implemented (amended in VAM-M1, approval pending operator review):
+"reach it" is "reach any commit of the change" (a rebased copy merged
+upstream makes the upstream's default branch reach the change, though the
+representative may be the fork's original); a merge commit's remote is
+chosen by the same rule for the merge alone. The patch-id merge runs
+first; the message fold then takes each patch-id group as one row (its
+earliest member) beside the commits without a patch id. So a change merged upstream
 from a fork is counted under the upstream, and a change only on a fork under
 the fork.
 
@@ -331,7 +346,12 @@ git log --no-walk=unsorted -p -r -M --root --unified=0 --inter-hunk-context=0
         --format=<commit header> <commit ids…>
 ```
 
-(the badge detector's option set with zero context). Per file, each hunk
+(the badge detector's option set with zero context; `--no-show-signature`
+is added, so a user's `log.showSignature` cannot make the read run a
+signature program, (amended in VAM-M1, approval pending operator review)). The patch ids are read in a
+separate `git log -p` with the detector's own options, shared in code as
+`ah_badge_attribution::MIRROR_PATCH_LOG_OPTIONS` so the two consumers
+cannot drift (amended in VAM-M1, approval pending operator review). Per file, each hunk
 header `@@ -a,s +c,t @@` (an omitted count is 1; GNU diff's unified format,
 <https://www.gnu.org/software/diffutils/manual/html_node/Detailed-Unified.html>,
 which Git's patch output follows, <https://git-scm.com/docs/diff-generate-patch>)
@@ -360,7 +380,12 @@ option A, 2026-11-26).
 - **Whitespace-only changes** are lines like any other.
 - **A diff over the reader's 64 MiB bound** (`MirrorReader::patch_ids`'
   bound, RSF): the commit is counted, its lines are not, and it is reported
-  as `reason="diff_too_large"`.
+  as `reason="diff_too_large"`. As implemented (amended in VAM-M1, approval pending operator review): the line read
+  goes through `MirrorReader::diff`, the bounded read `patch_ids` itself
+  uses, which fails with the new `GitFailureKind::OutputTooLarge` (so a
+  commit too large to read is told from one that could not be read); a
+  failing batch is halved until the failing commit is alone, and that
+  commit's metadata is read without its patch.
 
 ### Generated, vendored and lock files
 
@@ -386,7 +411,13 @@ Attributes are read from the commit's own tree with
 `git check-attr --source=<commit> linguist-generated linguist-vendored -- <paths>`
 (<https://git-scm.com/docs/git-check-attr>, Git 2.40 or later), so they are
 the repository's at that commit. `check-attr` is a read-only command that
-`MirrorReader` does not list today; VAM-M1 adds it.
+`MirrorReader` does not list today; VAM-M1 adds it. As implemented
+(amended in VAM-M1, approval pending operator review): `check-attr` also reads the mirror's `info/attributes` (empty)
+and the user's global `core.attributesFile`, as Git always does; the
+reader cannot pin the latter, so a user who sets `linguist-*` attributes
+globally changes their own classification. An attribute is set when
+`check-attr` prints `set` or `true`; `linguist-vendored=false` does not
+undo a vendored path component.
 
 <a id="file-types"></a>
 
@@ -397,7 +428,11 @@ code (`FILE_TYPE_MAP_VERSION = 1`, exported as
 `ah_vcs_activity_info{file_type_map="1"}`). The match order is: the three
 classes above; an exact file name; the lowercased last extension; else
 `other`. A changed map bumps the version and recounts the cached commits
-([§ Computation and cost](#cost)).
+([§ Computation and cost](#cost)). Exact names are compared without regard
+to ASCII case (amended in VAM-M1, approval pending operator review), so `Justfile` and `makefile`, which their
+tools accept, are `build` like `justfile` and `Makefile`; the vendored
+components are directory components (not the file name), as the badges'
+`**/vendor/**` pathspecs match them.
 
 | `file_type`                         | Extensions or names                                                                                                                                                                   |
 | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -716,7 +751,18 @@ three windows, recomputed per pass; `1d` revisited after use).
 **Incremental.** Per commit, the consumer caches what it read, keyed by
 commit id and the two versions of `ah_vcs_activity_info`: author email and
 date, signing-key feature, parents count, patch-id digest, message digest,
-and lines per `(file_type, change)`. A commit is diffed once over its life in
+and lines per `(file_type, change)`. As implemented (amended in VAM-M1, approval pending operator review): the
+cache (`vcs_activity_commits`, migration `20261126001300`) also keeps the
+author name (`%an`), read only to match a `.mailmap` entry that names the
+commit's author (gitmailmap's fourth form) and never counted or exported;
+the signing-key feature waits for VAM-M3. A second table,
+`vcs_activity_reports`, keeps the last pass's report (the series, backlog,
+skips and per-remote status), which `ah vcs-activity show` and `status`
+read from the daemon's database read-only, so the local report is exactly
+what the pass computed. Both tables take the **unserved** hosted posture
+(`UNSERVED_TENANT_TABLES`: the tenant floor with no serving authority),
+not the fetcher tables' background-login posture, because no hosted path
+runs the consumer. A commit is diffed once over its life in
 the cache; the cache drops a commit whose author date is older than 91 days
 or that no counted tip has reached for 7 days. Per pass:
 
@@ -739,7 +785,9 @@ first enablement, the blobs of every file changed in 90 days of every
 branch; afterwards only new commits. Lazily fetched blobs stay in the mirror
 (RSF: a blob-less mirror's repack keeps every object fetched from the
 promisor), which is disk the user pays for this feature; `ah vcs-activity
-status` reports it per mirror. A commit whose blobs cannot be read (offline,
+status` reports it per mirror (as implemented (amended in VAM-M1, approval pending operator review): the size of a
+daemon-owned mirror's object store, an upper bound of that cost; none for
+a Reprobuild pool, whose objects are Reprobuild's). A commit whose blobs cannot be read (offline,
 `auth_required`) is `reason="blob_unavailable"` and retried at the next pass.
 
 **Reprobuild pools.** A pool is read under RSF's rules 5 and 7 unchanged: the
@@ -854,21 +902,28 @@ point it elsewhere (CKS-AREQ3). Until CKS-M1 lands, the keys are read the way
 `[repository-fetcher]` is (system, managed and user files only;
 `TrustedScopesOnly`).
 
-| Key                                         | Type                                                                          | Default  | Purpose                                                                  |
-| ------------------------------------------- | ----------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------ |
-| `vcs-activity-metrics.enabled`              | bool                                                                          | `false`  | Count at all (the local report included)                                 |
-| `vcs-activity-metrics.export`               | array of `otlp` \| `prometheus`                                               | `[]`     | Surfaces the series go to; `prometheus` is accepted once FOBS-M8 lands   |
-| `vcs-activity-metrics.include-repos`        | array of globs                                                                | `["**"]` | Repositories counted (canonical form)                                    |
-| `vcs-activity-metrics.exclude-repos`        | array of globs                                                                | `[]`     | Repositories never counted                                               |
-| `vcs-activity-metrics.include-authors`      | array of globs                                                                | `["*"]`  | Author labels exported                                                   |
-| `vcs-activity-metrics.exclude-authors`      | array of globs                                                                | `[]`     | Author labels never exported                                             |
-| `vcs-activity-metrics.unresolved-authors`   | `email` \| `other` \| `drop`                                                  | `email`  | Label of an author the registry does not know                            |
-| `vcs-activity-metrics.max-series`           | integer ≥ 1                                                                   | `20000`  | Series bound ([§ Cardinality](#cardinality))                             |
-| `vcs-activity-metrics.max-commits-per-pass` | integer ≥ 1                                                                   | `2000`   | Commits read per pass                                                    |
-| `vcs-activity-metrics.min-pass-interval`    | duration                                                                      | `5m`     | Least time between passes                                                |
-| `vcs-activity-metrics.refresh-interval`     | duration                                                                      | `60s`    | Re-recording interval of unchanged series (below the backend's lookback) |
-| `vcs-activity-metrics.forge-import`         | bool                                                                          | `false`  | VAM-M4's automatic import                                                |
-| `vcs-activity-metrics.authors.<key>`        | table: `display-name`, `emails`, `openpgp-keys`, `ssh-keys`, `forge-accounts` | none     | Authors declared in configuration                                        |
+| Key                                         | Type                            | Default  | Purpose                                                                  |
+| ------------------------------------------- | ------------------------------- | -------- | ------------------------------------------------------------------------ |
+| `vcs-activity-metrics.enabled`              | bool                            | `false`  | Count at all (the local report included)                                 |
+| `vcs-activity-metrics.export`               | array of `otlp` \| `prometheus` | `[]`     | Surfaces the series go to; `prometheus` is accepted once FOBS-M8 lands   |
+| `vcs-activity-metrics.include-repos`        | array of globs                  | `["**"]` | Repositories counted (canonical form)                                    |
+| `vcs-activity-metrics.exclude-repos`        | array of globs                  | `[]`     | Repositories never counted                                               |
+| `vcs-activity-metrics.include-authors`      | array of globs                  | `["*"]`  | Author labels exported                                                   |
+| `vcs-activity-metrics.exclude-authors`      | array of globs                  | `[]`     | Author labels never exported                                             |
+| `vcs-activity-metrics.unresolved-authors`   | `email` \| `other` \| `drop`    | `email`  | Label of an author the registry does not know                            |
+| `vcs-activity-metrics.max-series`           | integer ≥ 1                     | `20000`  | Series bound ([§ Cardinality](#cardinality))                             |
+| `vcs-activity-metrics.max-commits-per-pass` | integer ≥ 1                     | `2000`   | Commits read per pass                                                    |
+| `vcs-activity-metrics.min-pass-interval`    | duration                        | `5m`     | Least time between passes                                                |
+| `vcs-activity-metrics.refresh-interval`     | duration                        | `60s`    | Re-recording interval of unchanged series (below the backend's lookback) |
+| `vcs-activity-metrics.forge-import`         | bool                            | `false`  | VAM-M4's automatic import                                                |
+
+As implemented in VAM-M1 (amended in VAM-M1, approval pending operator review): the section reads `enabled`,
+`include-repos`, `exclude-repos`, `max-commits-per-pass` (1 to 100000) and
+`min-pass-interval` (at least `10s`), the keys the milestone lists; the
+others arrive with the milestones that use them, and until then a file that
+sets one is refused as an unknown key rather than silently ignored. A
+malformed glob is refused, not dropped.
+| `vcs-activity-metrics.authors.<key>` | table: `display-name`, `emails`, `openpgp-keys`, `ssh-keys`, `forge-accounts` | none | Authors declared in configuration |
 
 ```toml
 [vcs-activity-metrics]
@@ -1071,7 +1126,7 @@ as the record of what was weighed.
 
 ## Implementation
 
-☐ Planned. Proposed layout:
+◐ VAM-M1 implemented in this layout; the rest is planned:
 
 - `crates/ah-vcs-activity`: the counting engine (walk, families, changes,
   representatives, windows), the hunk parser, the file-type map, the

@@ -246,6 +246,7 @@ mod tests {
                 logs: "/api/v1/sessions/child/logs".to_string(),
             },
             priority: Default::default(),
+            origin_front_end: Default::default(),
             allowed_tools: None,
         }
     }

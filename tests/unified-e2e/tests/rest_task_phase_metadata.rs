@@ -123,6 +123,7 @@ async fn create_task_via_rest(rest_client: &RestClient, workspace_path: &Path) -
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     };
 
@@ -361,6 +362,7 @@ async fn test_create_task_response_has_phase_fields() {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     };
 
