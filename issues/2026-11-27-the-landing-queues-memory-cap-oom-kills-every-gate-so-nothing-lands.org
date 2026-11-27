@@ -1,0 +1,111 @@
+#+TITLE: The landing queue's new memory cap OOM-kills every gate, so nothing lands
+
+* Issue
+  :PROPERTIES:
+  :status: filed, unowned
+  :recorded: 2026-11-27
+  :observed_in: agent-harbor =92aa16cc3f= (landed in =931ccf8c4729=); gate host nixos-ci-bare-004
+  :area: scripts/land-queue.service
+  :END:
+
+* Observed
+
+  Between 2026-11-27T11:46:29Z and 12:44Z the landing queue landed nothing,
+  while reporting 11-14 ready candidates and a healthy heartbeat. Two pushes
+  of =halt-discovery= and (by the depth) a dozen other branches sat deferred.
+
+  =just land-status=, 34 minutes apart:
+
+  | field        | 12:10:21Z check | 12:43:37Z check |
+  |--------------+-----------------+-----------------|
+  | pid          |           91651 |          185625 |
+  | running since|      12:10:21Z  |      12:43:37Z  |
+  | depth        |              14 |              11 |
+  | last landing |      11:46:29Z  |      11:46:29Z  |
+
+  A new pid and start time on each look, and =last landing= frozen. The
+  heartbeat is current throughout, so =land-status= reports the queue as
+  healthy: the restart is invisible to it.
+
+* Root cause
+
+  The unit is OOM-killed by its own cap part way through each gate.
+  =journalctl --user -u agent-harbor-land-queue.service= on the gate host:
+
+  #+begin_example
+  agent-harbor-land-queue.service: Killing process 182048 (clippy-driver) with signal SIGKILL.
+  ... 18 more clippy-driver and collect2 kills ...
+  agent-harbor-land-queue.service: Main process exited, code=killed, status=9/KILL
+  agent-harbor-land-queue.service: Failed with result 'oom-kill'.
+  agent-harbor-land-queue.service: Consumed 1h 2min 44.856s CPU time over
+    33min 52.373s wall clock time, 10.4G memory peak.
+  agent-harbor-land-queue.service: Scheduled restart job, restart counter is at 2.
+  land-queue: abandoning the batch in flight before the restart; its
+    candidates are collected again
+  Started Agent Harbor landing queue for agents.
+  #+end_example
+
+  Two =oom-kill= results in the three hours to 12:44Z, and the unit's caps are
+
+  #+begin_example
+  MemoryHigh=10737418240   # 10 GiB
+  MemoryMax=15032385536    # 14 GiB
+  NRestarts=2
+  #+end_example
+
+  So each cycle is: collect the candidates, gate them for about 34 minutes,
+  exceed the cap, die, restart, *collect the same candidates again*. The
+  queue never reaches the push, so no branch lands and none is bounced.
+
+  This is the documented behaviour of =92aa16cc3f= ("fix(landing): cap the
+  queue service's memory, gate at 8 jobs", 2026-11-27T10:28Z) working as
+  written -- "A kill at the cap stops the unit; the queue restarts, abandons
+  the batch in flight and gates its candidates again" -- but the values it
+  chose are below what a gate of this batch needs. That commit was itself
+  delivered by =931ccf8c4729=, the 11:46:29Z landing, which is the last one
+  that happened.
+
+** Why the restart does not converge
+
+  Abandon-and-re-collect is only safe if the next attempt is cheaper or
+  smaller. It is neither: the same candidates are gathered again, so the same
+  gate runs again and dies at the same place. Nothing in the loop reduces the
+  batch, and a deferral has no ceiling, so the branches are deferred
+  indefinitely rather than failing visibly.
+
+* Expected
+
+  Either a gate fits the cap, or a gate that cannot fit it fails loudly.
+  Points worth considering, none of them decided here:
+
+  - The cap must cover a *whole-batch* gate, not a single-branch one. The
+    11:44Z incident the commit responds to measured 11.7 GB at
+    =CARGO_BUILD_JOBS=32=; this kill reached 10.4 GB at 8 jobs, so eight jobs
+    did not buy the headroom the commit expected.
+  - A repeated OOM on the same candidate set should shrink the batch (gate
+    fewer branches, down to one) rather than retry it whole.
+  - An OOM-killed gate is not a red gate, but it is not nothing either: after
+    N kills on one batch the branches should be bounced with a reason, so the
+    session learns instead of waiting.
+  - =land-status= should surface it. A current heartbeat plus a frozen
+    =last landing= plus a rising =NRestarts= reads as healthy today; the
+    restart count and the last OOM belong in the health line.
+
+* Impact
+
+  Every registered branch is blocked while this holds. Observed here:
+  =halt-discovery= =a7ff350e4b=, pushed 2026-11-27T11:40Z, neither landed
+  nor bounced 63 minutes later -- past the pilot's ~45 min target median
+  (policy section 8).
+
+* Not done here
+
+  The service is the operator's: per =agent-harbor/AGENTS.md=, "Never restart
+  or signal the service". This issue is read-only observation. The cap values
+  and the restart policy are a decision for whoever owns =92aa16cc3f=.
+
+* Related
+
+  - =92aa16cc3f= fix(landing): cap the queue service's memory, gate at 8 jobs
+  - =931ccf8c4729= the landing that delivered it, and the last one to complete
+  - metacraft-dev-guidelines =policies/agents-landing-queue.md= section 8 (the pilot)
