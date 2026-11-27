@@ -29,7 +29,7 @@
   },
   "talker_sources_commit": "9481b863025 on vuc-chunk (fix(voice-poc): first talker delta holds first_chunk_secs after trim): the files in /app of the base image and in ~/voice-poc/talker-src on gpu-server-002 (read 2026-11-27)",
   "study_sources": {
-   "integ_decode.py": "7b2421fcacb7820edd0bcd3f568e7e6760c426228a1c0eac433616881bc1b1ca",
+   "integ_decode.py": "cd762eb7e526cb76b8dea0e0b72e44bdf145caabb3a1d410f383c8d5a7aa3546",
    "prerun_check.py": "ef56e41d5c041a3e74fa14117ba958ddc128861dc4989fc4769f47a526d63d25"
   },
   "packages": {
