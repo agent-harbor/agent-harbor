@@ -391,9 +391,10 @@ g. **The home's other listeners pause.** While a child-audience session runs, ev
 
 ## Packaging as Extensions
 
-A voice app is an Extension part, `[[voice_apps]]`, and an Extension may carry a `[setup]` prompt.
-☐ The manifest fields join [Extensions](Extensions.md) once its owner agrees (decision D7); until
-then this section is the proposed text.
+A voice app is an Extension part,
+[`[[voice_apps]]`](Extensions.md#voice_apps), and its Extension may carry a
+[`[setup]`](Extensions.md#setup-adapting-an-extension-after-installation) prompt, which is general
+to every Extension (D7 (a), approved 2026-11-27 by Zahary Karadjov).
 
 ```toml
 # extension.toml
@@ -458,7 +459,7 @@ end_phrases = ["край на часа"]
 
 [setup]
 prompt = "setup/setup.md"
-execution_profile = "voice-app-setup"
+execution_profile = "extension-setup"
 ```
 
 - `[[voice_apps]]` joins the closed part-type discriminator
@@ -473,35 +474,19 @@ execution_profile = "voice-app-setup"
 
 ### Setup
 
-1. **Install** is unchanged: nothing runs at install time
-   ([Extensions → Type-aware plugin management](Extensions.md#type-aware-plugin-management)).
-2. **Options** are set in the schema-driven dialog.
-3. **Setup**, when `[setup]` is present: enabling the app offers **Run setup**, which starts an
-   ordinary **setup session** under the `voice-app-setup` profile, narrowed by the install grant:
-   1. **Plan.** The agent reads the setup prompt and the relevant state (read-only) and writes a
-      setup plan: every change as a typed operation (configuration keys with their scope and value,
-      endpoint assignments, execution profiles to create, credential references to request, files
-      in the Extension's state directory).
-   2. **Approval.** The plan is an inbox item that the user approves, edits or rejects on a trusted
-      device. Nothing has changed yet.
-   3. **Execute.** The agent applies exactly the approved operations; each is recorded as an owned
-      resource of the Extension
-      ([Extensions → Owned-resource reconciliation](Extensions.md#owned-resource-reconciliation))
-      with its before-value.
-   4. **Check.** The agent runs the app's self-test, if any (a fixture through the verifier, with no
-      microphone), and reports.
+Setup is specified once, for every Extension, in
+[Extensions → `[setup]`](Extensions.md#setup-adapting-an-extension-after-installation): the plan,
+its approval by a person, the recorded operations with their before-values, the self-test, and
+uninstall and rollback. A setup session holds to the
+[conditions from the approval and site-pack lanes](Extensions.md#conditions-from-the-approval-and-site-pack-lanes):
+the plan is decided by a person on the approval-request substrate, never by the setup agent; it
+never changes the capability policy, grants, presets or the organization cap; its capability steps
+resolve under the workspace policy like any session's; it never approves, promotes or publishes a
+site-pack version; and any `siteModes` it writes follow the site-pack rules.
 
-The setup agent **may** change the configuration keys, bindings, profiles and files its approved
-plan lists; profiles it creates are named `ext:<extension>/<id>` and are narrower than the install
-grant. It **may not** grant itself capabilities, credentials or network beyond the install grant;
-change inbound or voice authority policies; raise an app's authority; enroll voices or touch
-biometric profiles; install anything on a device; or touch another Extension's resources.
-`voice-app-setup` has no repositories unless the plan names read-only ones, reaches only the model
-provider and the hosts the grant lists, has no `sudo`, and is capped in budget and runtime.
-
-Uninstall reverses the owned resources in reverse order, restoring each before-value that has not
-changed since and listing the conflicts instead of overwriting them. Re-running setup replaces the
-previous plan's resources through a new approved plan. Removing an app keeps its trigger history.
+For a voice app, a setup session additionally may not raise the app's authority level, change a
+voice inbound policy, or enroll a voice: those are the user's own acts on a trusted device. A
+voice app's self-test is a fixture utterance through its verifier, with no microphone.
 
 ## Cross-References
 
