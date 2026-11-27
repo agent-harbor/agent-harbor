@@ -298,6 +298,23 @@ none of these is not allowed.
 ☐ **Pending** (D9, voice-apps question 3): whether a phone's endpoint mode is a separate endpoint
 app or a native shell around the phone app.
 
+### Rooms
+
+A home is described as **rooms**, and every endpoint is placed in one room (its room label). A room
+may hold several endpoints, and a home typically has several rooms with an endpoint each, for
+example the room where a game is played, the kitchen and the bedrooms. Rooms are used to:
+
+- **bind a voice app to places:** an app's triggers may be limited to the endpoints of named rooms,
+  and its output endpoint chosen per room, so that a game started in one room answers there and is
+  not started by the same words heard in another;
+- **say where something was heard** in proposals, cues and the audit, in words the user knows
+  ("heard in the kitchen").
+
+Rooms never decide authority or identity: rooms that share open air hear each other, so the
+[arbitration](#arbitration) rules and the speaker gate apply across rooms, and "the home" in
+[Child audiences → g](#child-audiences) is every endpoint of every room. _Room placement approved
+2026-11-27 by Zahary Karadjov (voice-apps question 4 answers; relayed by voice-mgr)._
+
 ### Device classes
 
 - **Android phones.** Always-on capture needs a native app with a microphone foreground service
