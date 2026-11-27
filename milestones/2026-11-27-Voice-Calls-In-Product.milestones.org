@@ -1,0 +1,330 @@
+#+TITLE: Voice Calls in the Product Milestones
+
+# cspell:words VCP VUC VAPID PWA Capacitor CallKit PushKit conductor's
+
+* Document
+  :PROPERTIES:
+  :next_steps: VCP-S1 and VCP-S2: the surface spec text and the ring and call API text are drafted in =~/.local/state/voice-mgr/call-surfaces-question-1.md= and wait for the operator's approval and the WebUI shell's (ux-home@agent-upgrades) and Electron app's (bg-packaging@voice-mgr) agreement. VCP-1 is built test-first after that.
+  :last_updated: 2026-11-27
+  :current_milestone: VCP-S1
+  :manager: @voice-mgr
+  :executive_summary: Voice calls blessed for the product (operator, 2026-11-27). Plan created; specs drafted, not applied; nothing built.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Calls the operator has taken on the labs page (VUC-D1) become a product feature: a call rings on every open WebUI and in the Agent Harbor app, stops everywhere on the first answer, opens a call that continues while the user navigates, ends with a verdict the user confirms, and can walk the inbox by voice; then reaches the user where they are (presence and routing), on the phone (PWA, then a native shell), and takes rough voice notes.
+  :related_specs: [[file:../specs/Voice-Channel.md][Voice-Channel.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]], [[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]], [[file:../specs/REST-Service/API.md][REST-Service/API.md]], [[file:../specs/Notification-Routing.md][Notification-Routing.md]], [[file:../specs/Slint-Tier1-Launcher-PRD.md][Slint-Tier1-Launcher-PRD.md]], [[file:../specs/Communication-Channels.md][Communication-Channels.md]], [[file:2026-11-21-Voice-Use-Cases.milestones.org][Voice Use Cases Milestones]]
+  :END:
+
+  The operator blessed voice calls for the product on 2026-11-27: "My experience
+  with the voice calls so far is good enough, so I can officially bless them for
+  inclusion in the product, so you can now design the proper web UI surfaces for
+  incoming calls." He approved call-demo's question 10, decision 1 (the surfaces:
+  a WebUI-PRD § Incoming Calls, an Agent-Harbor-GUI § Incoming Calls and three
+  Voice-Channel.md bullets) and decision 5 (this plan, with VUC C5-C8 in it and
+  voice-mgr as its manager), relayed by voice-mgr. The design is
+  =~/.local/state/voice-mgr/call-demo-question-10.md=, sections 1 and 6. The
+  exact spec text is a separate approval (VCP-S1, VCP-S2).
+
+  *VUC C5-C8 are referenced, not moved.* Their ids, deliverables and tests stay
+  in the Voice Use Cases plan, so nothing that cites them breaks; each gains a
+  =:carried_by: VCP-n= property pointing here, and this plan sequences them.
+
+  *Prototype and product.* The D1 prototype (=PoC/voice-mode/call-demo=, the
+  conductor's =call_server.py=, the labs page =/labs/call-demo=) stays
+  call-demo@voice-mgr's while its inbox-mode experiment runs. This plan does not
+  edit the labs page, its view-model or =components/call/=: the product
+  components are new files that reuse the audio modules in =webui/app/src/lib/voice/=
+  (capture, PCM streaming, playback) unchanged. When the experiment ends,
+  call-demo moves the labs page onto the product components and the prototype
+  copies are deleted (VCP-1h).
+
+  *Lines of work and their drivers.* Each line is a separate driver under
+  voice-mgr:
+
+  | Line                        | Driver                     | Milestones          |
+  |-----------------------------+----------------------------+---------------------|
+  | Surfaces (WebUI, Electron)  | call-surfaces@voice-mgr    | VCP-S1, S2, VCP-1   |
+  | Calls in the product (C5)   | call-surfaces@voice-mgr    | VCP-2 (VUC-C5)      |
+  | Routing and presence        | notif-routing@voice-mgr    | VCP-3, VCP-4        |
+  | The phone                   | mobile-pwa@voice-mgr       | VCP-5, VCP-7        |
+  | Voice notes                 | not assigned               | VCP-6               |
+  | Real use                    | voice-mgr                  | VCP-8 (VUC-C8)      |
+
+  *Dependencies.* VCP-S1 and VCP-S2 gate VCP-1. Inside VCP-1, the hub's
+  rings (1a) and the engine bridge (1b) run in parallel; the ring (1c) needs
+  1a; the call panel (1d) needs 1b and 1c; the verdict review (1e) and the inbox
+  toggle (1f) need 1d; the app (1g) needs 1c and 1d. VCP-2 needs VCP-1. VCP-3
+  and VCP-4's sinks run in parallel with VCP-1; VUC-C6 needs VCP-2, VUC-C7 needs
+  VUC-C6 and VCP-4. VCP-5 needs VCP-1. VCP-8 needs VUC-C7.
+
+  Test rules (=common-driver-rules.md=): no audio is played aloud and no
+  microphone is opened in automated runs (=say -o= WAV fixtures and a faked
+  =getUserMedia=); every mock is justified in its test file's header; m1-mini
+  builds nothing.
+
+* Milestones
+
+** VCP-S1: Apply the call surfaces to WebUI-PRD.md, Agent-Harbor-GUI.md and Voice-Channel.md
+   :PROPERTIES:
+   :status: planned
+   :depends_on: the operator's approval of the exact text (call-surfaces question 1)
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] WebUI-PRD.md § Incoming Calls (WCALL-AREQ1 to WCALL-AREQ8), agreed by ux-home@agent-upgrades
+    - [ ] Agent-Harbor-GUI.md § Incoming Calls, agreed by bg-packaging@voice-mgr (and ux-home for the window)
+    - [ ] Voice-Channel.md § WebUI And Desktop Voice Surfaces: the three bullets, and the product call engine paragraph
+
+*** Verification
+    - test_name: vcp_s1_spec_text_matches_approval
+      description: Each applied section is the approved text verbatim and carries its approval line; the cross-links resolve (the docs link check)
+      status: pending
+
+** VCP-S2: The ring and call API in REST-Service/API.md
+   :PROPERTIES:
+   :status: planned
+   :depends_on: the operator's approval of the exact text (call-surfaces question 1)
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] REST-Service/API.md § Voice Input, TTS, and Calls: the rings and their stream, the first response winning on the existing call-request and urgent-call routes (VUC-S10), the call's event stream and media socket, hang-up, the verdicts, the inbox voice mode, the call history
+
+*** Verification
+    - test_name: vcp_s2_api_text_matches_approval
+      description: The applied text is the approved text; the rest-client's types are generated from it in VCP-1a
+      status: pending
+
+** VCP-1a: Rings on the hub
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VCP-S2
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] The ring store (ringing, then exactly one outcome), =GET /voice/rings= and its SSE stream, and the call-request and urgent-call response routes, in =crates/ah-rest-server=
+    - [ ] The first response wins; every later response gets =409= with the outcome and the surface that gave it
+    - [ ] The ring ends by itself after =ring_timeout_s=, with outcome =unanswered=
+    - [ ] The rest-client methods (=js-libs/rest-client=)
+
+*** Verification
+    - test_name: vcp_1a_ring_first_response_wins
+      description: Two concurrent answers on one ring, from two surfaces: exactly one gets a call id, the other 409 naming the first surface
+      status: pending
+    - test_name: vcp_1a_ring_stream_retracts_within_1s
+      description: Three subscribers of the ring stream see =ring_ended= within 1 s of the answer (p100 over 50 runs, loopback)
+      status: pending
+    - test_name: vcp_1a_ring_stream_snapshot_on_connect
+      description: A subscriber that connects or reconnects while a call rings receives it first; one that connects after the end does not
+      status: pending
+    - test_name: vcp_1a_ring_times_out
+      description: A ring nobody answers ends =unanswered= at ring_timeout_s ± 1 s and leaves a call request in the inbox
+      status: pending
+
+** VCP-1b: The hub's bridge to the call engine
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VCP-S2; call-demo@voice-mgr's agreement for the conductor's engine endpoint
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] =[voice.call] engine_url=: the hub reaches the call engine (the conductor) over one WebSocket per call
+    - [ ] When a call starts ringing, the hub asks the engine to prepare it (brief, talker): the preparing/ready state is relayed on the ring (=ring_updated=)
+    - [ ] On the answer, the call's media socket (=GET /api/v1/voice/calls/{id}/media=) is relayed both ways, and the engine's events become the call's SSE stream
+    - [ ] The engine endpoint in the conductor, as a mode of =call_server.py= that keeps the labs protocol working (built by or with call-demo)
+
+*** Verification
+    - test_name: vcp_1b_engine_bridge_relays_a_call
+      description: Against the conductor with the fake talker (=e2e-servers.sh='s arrangement) and =say -o= WAV input: the opening line arrives as audio frames, the transcript and brain events arrive on the SSE stream in order, hang-up ends both sides with =user_requested=
+      status: pending
+    - test_name: vcp_1b_no_media_before_answer
+      description: Media frames sent before the answer, or by a surface that lost the race, are refused and never reach the engine
+      status: pending
+    - test_name: vcp_1b_engine_down
+      description: With the engine unreachable the call still rings, says the call cannot be taken now, and offers Text me instead
+      status: pending
+
+** VCP-1c: The ring in the WebUI
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VCP-1a, VCP-S1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] The ring toast in the app shell (WCALL-AREQ1), from the ring stream, on every page
+    - [ ] One ring across tabs and devices (WCALL-AREQ2): one tab per browser plays the tone and shows the system notification
+    - [ ] Permissions (WCALL-AREQ3)
+
+*** Verification
+    - test_name: vcp_1c_ring_component_tests
+      description: Vitest: urgent and call-request content and buttons; no capture before Answer; focus not taken from a text field; the shortcuts from a focused input; the alertdialog role and its live announcement; the timeout
+      status: pending
+    - test_name: vcp_1c_two_tabs_one_answer
+      description: Playwright, two pages of one browser context and one of another, against the hub with a staged ring: all three ring, one tone plays, Answer in one removes the others within 1 s, a second Answer reads "Answered on …", getUserMedia called once in total
+      status: pending
+    - test_name: vcp_1c_denied_microphone
+      description: Playwright, microphone permission denied: Answer offers Text me instead and the help link; the call is not answered
+      status: pending
+
+** VCP-1d: The in-call panel and the call bar
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VCP-1b, VCP-1c
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] The call panel (WCALL-AREQ4): state, microphone, activation mode, brief, transcript apart from the assistant's activity, read-back and decisions, Hang up
+    - [ ] The call bar: the call continues across in-app navigation
+    - [ ] The developer view of per-turn timings, off by default
+
+*** Verification
+    - test_name: vcp_1d_call_panel_tests
+      description: Vitest over a scripted event stream: every call state label; the transcript kept apart from the assistant's rows; the read-back; the microphone always shown; Hang up releases the microphone on every end reason
+      status: pending
+    - test_name: vcp_1d_call_survives_navigation
+      description: Playwright against the hub and the conductor with the fake talker: answer, navigate to three pages, the audio frames keep flowing and the call bar stays; Hang up ends it
+      status: pending
+
+** VCP-1e: The verdict review
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VCP-1d
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] The verdict after the call, with Confirm, Edit and Discard (WCALL-AREQ5); the inbox item "A verdict to confirm"; the call history page (WCALL-AREQ7)
+    - [ ] The hub's confirm and discard routes, which hand a confirmed verdict to the Manager to relay
+
+*** Verification
+    - test_name: vcp_1e_verdict_review_tests
+      description: Confirm relays once; Edit relays the edited text; Discard relays nothing and keeps the record; a delegated decision shows as recorded; a second Confirm is a no-op
+      status: pending
+
+** VCP-1f: The inbox voice mode toggle
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VCP-1d, the inbox voice-mode experiment's result (call-demo)
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] "Inbox by voice" (WCALL-AREQ6): on, "Item 1 of N", off by the toggle, an end phrase or Hang up; the verdicts to confirm afterwards
+
+*** Verification
+    - test_name: vcp_1f_inbox_voice_mode_tests
+      description: Against the conductor with briefs for three fixture items: the toggle opens the call at item 1 of 3; the toggle ends it mid-item; nothing is relayed until the verdicts are confirmed
+      status: pending
+
+** VCP-1g: Calls in the Agent Harbor app
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VCP-1c, VCP-1d, bg-packaging@voice-mgr's agreement
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] The daemon relays the hub's ring stream, the call's events and its media socket (as M15's terminal bridge relays terminals)
+    - [ ] The native notification, the window brought to the front on Answer, the microphone permission (Agent-Harbor-GUI § Incoming Calls)
+    - [ ] The tray's "in a call" state, in Tier 1 (which owns the icon)
+
+*** Verification
+    - test_name: vcp_1g_app_call_tests
+      description: The notifier over a scripted ring stream: one notification per ring, removed on its end; Answer from the notification focuses the window and answers; the permission handler grants the microphone only to the WebUI's origin
+      status: pending
+
+** VCP-1h: The labs page on the product components
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VCP-1d, the end of call-demo's inbox-mode experiment
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] call-demo moves =/labs/call-demo= onto the product components (=components/calls/=); =components/call/= and =call-demo-client.ts='s duplicated parts are deleted
+
+*** Verification
+    - test_name: vcp_1h_labs_on_product_components
+      description: call-demo-labs.spec.ts passes unchanged on the product components
+      status: pending
+
+** VCP-2: Call requests and briefs in the product (VUC-C5)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VCP-1e
+   :complexity: large
+   :END:
+
+   Carries =VUC-C5= of the Voice Use Cases plan, whose deliverables and tests
+   are authoritative: the Manager publishes a call request with its brief, and it
+   rings; accept, defer and decline; capture only on accept; decisions read back.
+
+** VCP-3: Presence ingestion (UI-Broker M1)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: the UI-Broker plan's owner
+   :complexity: large
+   :END:
+
+   Referenced, not owned here: UI-Broker M1's =UserPresenceState= from the
+   WebUI, the app and the phone. Driven by notif-routing@voice-mgr with the
+   UI-Broker owner's agreement.
+
+** VCP-4: Routing for calls
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VCP-3 for "at the screen"; VCP-2
+   :complexity: large
+   :END:
+
+   The =PresenceAware= sink, the real =PresenceTracker= and the =Push= sink
+   (Web Push first), in the Notification Routing plan (notif-routing@voice-mgr);
+   then =VUC-C6= (the urgent-call policy) and =VUC-C7= (delivery and
+   escalation), whose deliverables and tests stay authoritative in the Voice
+   Use Cases plan.
+
+** VCP-5: The phone, as a PWA (P1)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VCP-1; the hub's stable HTTPS origin
+   :complexity: large
+   :END:
+
+   The manifest, the service worker, Web Push (VAPID) and small-screen layouts
+   of the call; driven by mobile-pwa@voice-mgr.
+
+** VCP-6: Voice notes
+   :PROPERTIES:
+   :status: planned
+   :depends_on: the operator's decision 4 of call-demo question 10; VCP-5 for the phone; the Manager owner's agreement for distilling
+   :complexity: large
+   :END:
+
+   The rough-note mode of question 10 § 4: capture, note drafts, the review UI,
+   then the Manager's distil pass. No driver yet.
+
+** VCP-7: The phone, as a native shell (P2)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VCP-5 measured on the test iPhone; the operator's Apple and Google accounts
+   :complexity: large
+   :END:
+
+   Capacitor around the same WebUI: CallKit with PushKit, Core-Telecom, the
+   Action Button and the Quick Settings tile; driven by mobile-pwa@voice-mgr.
+
+** VCP-8: Urgent calls in real use (VUC-C8)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VUC-C7; VCP-7 for the locked phone
+   :complexity: medium
+   :END:
+
+   Carries =VUC-C8=: two weeks of real use, approved by the operator by name.
