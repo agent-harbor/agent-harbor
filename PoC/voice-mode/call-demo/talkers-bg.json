@@ -1,0 +1,26 @@
+[
+  {
+    "id": "cascade-bg-piper",
+    "label": "Cascade (bg, Piper)",
+    "kind": "cascade",
+    "options": {
+      "language": "bg",
+      "stt_model": "Systran/faster-whisper-large-v3",
+      "tts_url": "http://gpu-server-002.home.arpa:8773/v1",
+      "tts_model": "piper-bg",
+      "tts_voice": "dimitar"
+    }
+  },
+  {
+    "id": "cascade-bg-bgtts",
+    "label": "Cascade (bg, BgTTS)",
+    "kind": "cascade",
+    "options": {
+      "language": "bg",
+      "stt_model": "Systran/faster-whisper-large-v3",
+      "tts_url": "http://gpu-server-002.home.arpa:8773/v1",
+      "tts_model": "bgtts",
+      "tts_voice": "dimitar"
+    }
+  }
+]
