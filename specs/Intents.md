@@ -385,9 +385,10 @@ switch-account <id> [--to <account>]` for Switch Account): the viewer most
   viewer is to register under the recording's session id; until it does, a
   popup for a replayed session falls back to the task page. `ah session attach`
   does not register: it is a terminal passthrough with no popup, so an intent
-  for it always falls back to the task page. A `version` intent is never sent
-  to a viewer, since no viewer has a version popup; it opens the task page
-  with no popup, as above.
+  for it always falls back to the task page. A `version` intent goes to a
+  viewer like the other popups: the TUI viewers have the version popup
+  (SVSB-AREQ12). Only the WebUI has none, so a `version` link with no live
+  viewer opens the task page with no popup, as above.
 - **Native confirmation.** In the desktop app, the confirmation from `os` is a
   native dialog whose Cancel is the default. The dialog cannot disable its
   confirm button, so a Confirm answer within the first 500 ms is refused and

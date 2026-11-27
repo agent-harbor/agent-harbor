@@ -206,12 +206,7 @@ fn apply_viewer_intent(
             ViewerPopup::Cost => session.open_cost_popup(),
             ViewerPopup::Context => session.open_context_popup(),
             ViewerPopup::Account => session.open_account_popup(),
-            // The live viewer has no version popup. The daemon already reported
-            // this intent delivered, so the page fallback does not run: a gap to
-            // settle in the spec, logged so it is not silent.
-            ViewerPopup::Version => tracing::warn!(
-                "session viewer: the version popup is not in the live viewer; intent not shown"
-            ),
+            ViewerPopup::Version => session.open_version_popup(),
         },
         ViewerIntent::SwitchAccount { to } => {
             session.open_account_popup();

@@ -13,8 +13,9 @@
  * argument vector (never a shell line), and reads the one JSON line the CLI
  * prints: `{"outcome":"delivered"}` or `{"outcome":"no-viewer"}`.
  *
- * The version popup never goes to a viewer: the live viewer has no version
- * popup, so the link opens the task page with no popup, the defined fallback.
+ * A version popup goes to a viewer like the others: the TUI viewers have one
+ * (SVSB-AREQ12). Only the WebUI has none, so with no viewer the link opens the
+ * task page with no popup, the defined fallback.
  */
 
 import type { Intent } from './intent-resolver';
@@ -58,7 +59,7 @@ export function sessionIntentArgs(intent: Intent): string[] | null {
  * The task page a session intent falls back to: `/tasks/<session>`, with
  * `?panel=` naming the popup (`cost`, `context` or `account`). The account
  * switch opens the account panel. The version popup opens the page with no
- * panel, since the WebUI has no version popup.
+ * panel, since the WebUI has no version popup (the fallback is the page only).
  */
 export function taskPageRoute(intent: SessionIntent): string {
   const session = encodeURIComponent(intent.session);
@@ -89,17 +90,11 @@ export function readSessionIntentDelivery(run: AhRun): SessionIntentDelivery {
   return { kind: 'failed', reason };
 }
 
-/**
- * Delivers `intent` to the session's viewers. A version popup is not delivered
- * (no viewer has one): it answers `no-viewer` without running `ah`.
- */
+/** Delivers `intent` to the session's viewers through `ah`. */
 export async function deliverSessionIntent(
   intent: SessionIntent,
   run: AhRunner,
 ): Promise<SessionIntentDelivery> {
-  if (intent.form === 'session.open-popup' && intent.popup === 'version') {
-    return { kind: 'no-viewer' };
-  }
   const args = sessionIntentArgs(intent);
   if (args === null) return { kind: 'failed', reason: 'not a session intent' };
   try {

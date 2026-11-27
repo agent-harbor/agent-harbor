@@ -88,6 +88,9 @@ export async function askOsConfirmation(
   const timer = setTimeout(() => controller.abort(), ANSWER_TIMEOUT_MS);
   try {
     const answer = await show(controller.signal);
+    // The timer's abort is the timeout itself; the clock is read only for an
+    // answer the user gave.
+    if (controller.signal.aborted) return 'timed-out';
     return classifyAnswer(answer, shownAt, now());
   } finally {
     clearTimeout(timer);

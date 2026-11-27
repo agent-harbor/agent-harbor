@@ -122,14 +122,14 @@ test.describe('delivery', () => {
     expect(calls).toEqual([['session', 'popup', SESSION, 'cost']]);
   });
 
-  test('a version popup is never sent to a viewer', async () => {
-    let ran = false;
-    const runner: AhRunner = async () => {
-      ran = true;
-      return run('{"outcome":"delivered"}\n');
+  test('a version popup is delivered to a viewer like the others', async () => {
+    const calls: string[][] = [];
+    const runner: AhRunner = async args => {
+      calls.push([...args]);
+      return run('{"outcome":"delivered","viewer_id":"v1"}\n');
     };
-    expect(await deliverSessionIntent(popup('version'), runner)).toEqual({ kind: 'no-viewer' });
-    expect(ran).toBe(false);
+    expect(await deliverSessionIntent(popup('version'), runner)).toEqual({ kind: 'delivered' });
+    expect(calls).toEqual([['session', 'popup', SESSION, 'version']]);
   });
 
   test('a runner that throws is a failed delivery, not an error', async () => {
