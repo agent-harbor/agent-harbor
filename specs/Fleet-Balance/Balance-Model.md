@@ -192,6 +192,17 @@ not there, [Fleet-Capacity.md → Signal 3](../Fleet-Capacity.md#signal-3-backlo
 `B` is unknown, listed under `unknown.backlog`, and the pools' `backlog` and
 `fleet.work.ready` are `null`. It is never counted as zero ready work, which
 would read as "no work".
+_Implementation choices of FBAL-M2 (2026-11-27), where this document is
+silent; open to the operator's review:_
+
+- Not delayed by `fleet.balance.window`: an unknown backlog is reported as
+  `unknown` at once and clears at once when the source returns, because a held
+  state such as `backlog` cannot stand beside a `null` backlog.
+- Shares split by running work: inference and the operator supply are split
+  across pools by running work alone while ready work is unknown. No state or
+  deficit reads those shares then, because every pool is `unknown`.
+- No pool for ready-only classes: a requirement class with only ready work is
+  not reported, and spare compute goes to `any`.
 
 _Known limits of the ready-work count (FBAL-M2, 2026-11-27), documented and
 not yet solved:_
