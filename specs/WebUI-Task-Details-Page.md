@@ -376,7 +376,9 @@ height and the hit area below are kept.
   request until it is answered, and the gap from a turn end to the next prompt.
   Derived spans are marked "approximate" in the popup. When the server sends
   `idleSpans` they win and the mark goes away.
-- _Design:_ `ActivityStrip` (replacing the body of `SessionTimelineScrubber`;
+- _Design:_ `ActivityStrip` (replacing the body of `SessionTimelineScrubber`,
+  which was removed on 2026-11-27 when the shared session's follower seek
+  control moved onto this strip;
   the pure logic is `viewmodel/activity-strip-vm.ts`) is a 6 px strip flush
   with the top edge of the viewport, above the header row, 16 px tall on hover
   for hit-testing. The strip is one bar over the session's span (start to end,

@@ -491,9 +491,9 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
   },
 
   'states-task-details': {
-    description: 'every Pages/TaskDetails story',
+    description: 'every Pages/TaskDetails story, and the page on a provider chat',
     sizes: PAGE_SIZES,
-    entries: [{ title: 'Pages/TaskDetails' }],
+    entries: [{ title: 'Pages/TaskDetails' }, { title: 'Pages/TaskDetails/Chat history' }],
   },
 
   // specs/Design-System/WebUI/dashboard.md section 9.

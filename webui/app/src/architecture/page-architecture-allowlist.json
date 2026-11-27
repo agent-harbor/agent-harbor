@@ -27,7 +27,6 @@
     "components/task-details/OutputInspectionModal.stories.tsx",
     "components/task-details/SessionBreadcrumbs.stories.tsx",
     "components/task-details/SessionGraph.stories.tsx",
-    "components/task-details/SessionTimelineScrubber.stories.tsx",
     "components/task-details/SnapshotBrowser.stories.tsx",
     "components/task-details/TaskDiffSummary.stories.tsx",
     "components/task-details/TimelineScrub.stories.tsx",
