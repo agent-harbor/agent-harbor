@@ -340,7 +340,11 @@ mod tests {
         let db = open_file_db(dir.path()).await;
         let store = RecordingsIndexStore::new(db.pool());
         store.ensure_row("held", "events.ahr").await.expect("row");
-        assert_eq!(db.group_commit_pending(), 0, "nothing before the first bump");
+        assert_eq!(
+            db.group_commit_pending(),
+            0,
+            "nothing before the first bump"
+        );
         let max = db.pool().options().get_max_connections();
         let mut held = Vec::new();
         for _ in 0..max {
@@ -359,7 +363,11 @@ mod tests {
         .expect("the bump is pending while it waits for a connection");
         drop(held);
         bump.await.expect("join").expect("bump");
-        assert_eq!(db.group_commit_pending(), 0, "nothing pending once answered");
+        assert_eq!(
+            db.group_commit_pending(),
+            0,
+            "nothing pending once answered"
+        );
         assert_eq!(
             store.get("held").await.expect("get").expect("row").acknowledged_seq,
             4
