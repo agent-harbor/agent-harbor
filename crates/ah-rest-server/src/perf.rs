@@ -490,6 +490,33 @@ mod tests {
         );
     }
 
+    /// HHP-M6: each whole-history read is also counted by its caller: the
+    /// request it ran in (its method and route), or `untracked` outside any.
+    #[tokio::test]
+    async fn a_history_load_is_counted_by_the_request_that_made_it() {
+        use ah_hub_metrics::context::{Instrumented, REQUEST_API, TaskContext};
+        let callers = &ah_hub_metrics::hub().history_load_callers_total;
+        let count = |caller: &str| callers.get(&[caller]).map_or(0, |counter| counter.get());
+        let route = "GET /api/v1/sessions/{id}/test-history-caller";
+        let (in_request, untracked) = (
+            count(route),
+            count(crate::handlers::sessions::UNTRACKED_HISTORY_CALLER),
+        );
+        let context = TaskContext::new(REQUEST_API, route);
+        Instrumented::new(
+            async { crate::handlers::sessions::count_history_load("test_caller", "s-caller") },
+            context,
+            "handler",
+        )
+        .await;
+        assert_eq!(count(route), in_request + 1, "counted under its request");
+        crate::handlers::sessions::count_history_load("test_caller", "s-caller");
+        assert!(
+            count(crate::handlers::sessions::UNTRACKED_HISTORY_CALLER) > untracked,
+            "outside any request: untracked"
+        );
+    }
+
     #[tokio::test]
     async fn metrics_listener_serves_the_text_format() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
