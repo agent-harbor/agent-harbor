@@ -32,6 +32,18 @@
 //! operator's asks are not paced. A request that fails keeps the last answer
 //! the viewer holds, so a hub that stops answering does not blank the row;
 //! the popup says the hub did not answer.
+//!
+//! A source that is fed by a stream ([`AccountSource::live`]; RA-M3, the
+//! daemon's relay of the hub's account limits) is not polled while it says
+//! so ([`SourceState::Pushed`]): each list it is pushed is the model's
+//! answer, at once. When it says [`SourceState::Poll`] (no relay serves this
+//! launch's hub) the model polls it as above, every
+//! [`AccountSource::poll_interval`] when the source names one.
+//!
+//! A viewer's loop waits on the model, not on a clock: [`AccountModel::answers`]
+//! wakes it when an answer arrived or a pushed list changed, and
+//! [`AccountModel::next_look`] says when a timed look is due (the next poll,
+//! or the minute the countdown next turns over), `None` when nothing is.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -44,7 +56,9 @@ use ah_rest_api_contract::{
 };
 use ah_rest_client::AccountSwitchClientError;
 use ah_rest_client::herd::{HubFailure, PollPacer};
+use futures::StreamExt as _;
 use futures::future::BoxFuture;
+use futures::stream::BoxStream;
 use rand::SeedableRng as _;
 use rand::rngs::StdRng;
 
@@ -120,6 +134,59 @@ pub trait AccountSource: Send + Sync {
         &self,
         request: AccountSwitchRequest,
     ) -> BoxFuture<'static, Result<AccountSwitchResponse, AccountSwitchClientError>>;
+
+    /// Whether the source is fed by a stream: its state now, then each
+    /// change ([`SourceState`]). `None` (the default): a polled source.
+    fn live(&self) -> Option<BoxStream<'static, SourceState>> {
+        None
+    }
+
+    /// The interval between polls this source wants, when it is polled;
+    /// `None` (the default): [`POLL_INTERVAL`].
+    fn poll_interval(&self) -> Option<Duration> {
+        None
+    }
+}
+
+/// What a stream-fed source ([`AccountSource::live`]) says of itself.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SourceState {
+    /// The stream feeds the source: do not poll. The list, when it has one
+    /// (`None` while it connects, or reconnects with nothing yet).
+    Pushed(Option<Arc<AccountLimitsList>>),
+    /// No stream feeds the source now: poll it.
+    Poll,
+}
+
+/// "Something the viewer shows changed": set by every answer and every
+/// pushed change, taken by the redraw ([`AccountModel::changed`]), awaited by
+/// a viewer's loop ([`Self::arrived`]).
+#[derive(Debug, Default)]
+pub struct Changed {
+    flag: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl Changed {
+    fn set(&self) {
+        self.flag.store(true, Ordering::Release);
+        // One stored permit: a set before the loop awaits is not lost.
+        self.notify.notify_one();
+    }
+
+    fn take(&self) -> bool {
+        self.flag.swap(false, Ordering::AcqRel)
+    }
+
+    /// Resolves once something changed since the last [`AccountModel::changed`]
+    /// (at once when it already has). It can resolve once more after a
+    /// change the redraw already took, which costs one look.
+    pub async fn arrived(&self) {
+        if self.flag.load(Ordering::Acquire) {
+            return;
+        }
+        self.notify.notified().await;
+    }
 }
 
 /// [`AccountSource`] over the hub's REST API, as the launcher's client reads
@@ -292,6 +359,10 @@ struct Inner {
     answered_wait: Option<Duration>,
     /// The source of the poll's draws.
     rng: StdRng,
+    /// A stream feeds the source ([`SourceState::Pushed`]): no poll.
+    pushed: bool,
+    /// The task following the source's stream was started.
+    following: bool,
 }
 
 impl Default for Inner {
@@ -308,6 +379,8 @@ impl Default for Inner {
             next_poll: None,
             answered_wait: None,
             rng: StdRng::from_entropy(),
+            pushed: false,
+            following: false,
         }
     }
 }
@@ -355,7 +428,7 @@ impl Inner {
 pub struct AccountModel {
     inner: Arc<Mutex<Inner>>,
     source: Option<Arc<dyn AccountSource>>,
-    changed: Arc<AtomicBool>,
+    changed: Arc<Changed>,
     asks: Arc<AtomicUsize>,
     poll_interval: Duration,
 }
@@ -413,7 +486,88 @@ impl AccountModel {
 
     /// Whether an answer arrived since the last call: a redraw is due.
     pub fn changed(&self) -> bool {
-        self.changed.swap(false, Ordering::AcqRel)
+        self.changed.take()
+    }
+
+    /// The change signal a viewer's loop awaits ([`Changed::arrived`]): set
+    /// by every answer, poll or opening, and every change of a stream-fed
+    /// source.
+    pub fn answers(&self) -> Arc<Changed> {
+        Arc::clone(&self.changed)
+    }
+
+    /// How long after now the viewer must look again without being woken
+    /// ([`Self::answers`]); see [`Self::next_look_at`].
+    pub fn next_look(&self, has_account: bool, now_ms: i64) -> Option<Duration> {
+        self.next_look_at(has_account, now_ms, Instant::now())
+    }
+
+    /// [`Self::next_look`] with the poll's clock reading `now`: the earlier
+    /// of the next poll and, while the countdown is shown, the minute it next
+    /// turns over (`now_ms` on the clock it counts with). `None` when nothing
+    /// is timed: no source, no account, or a stream-fed source and no list.
+    /// Zero when a tick is due to schedule the poll (none ticked yet, or an
+    /// answer's wait is not scheduled).
+    pub fn next_look_at(&self, has_account: bool, now_ms: i64, now: Instant) -> Option<Duration> {
+        if self.source.is_none() || !has_account {
+            return None;
+        }
+        let inner = self.lock();
+        let poll = if inner.pushed || inner.list_in_flight || inner.opening_in_flight {
+            None
+        } else if inner.pacer.is_none() || inner.answered_wait.is_some() {
+            Some(Duration::ZERO)
+        } else {
+            inner.next_poll.map(|at| at.saturating_duration_since(now))
+        };
+        let minute = inner.list.is_some().then(|| {
+            let into = u64::try_from(now_ms.rem_euclid(60_000)).unwrap_or(0);
+            Duration::from_millis(60_000 - into)
+        });
+        match (poll, minute) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// The interval the poll paces around: the source's, else the model's.
+    fn interval(&self) -> Duration {
+        self.source
+            .as_ref()
+            .and_then(|source| source.poll_interval())
+            .unwrap_or(self.poll_interval)
+    }
+
+    /// Follow a stream-fed source's state on a task of this runtime, once.
+    /// The task holds the model's state weakly: it ends with the model, or
+    /// with the source's stream.
+    fn follow_source(&self, handle: &tokio::runtime::Handle) {
+        let Some(source) = self.source.as_ref() else {
+            return;
+        };
+        {
+            let mut inner = self.lock();
+            if inner.following {
+                return;
+            }
+            inner.following = true;
+        }
+        let Some(mut states) = source.live() else {
+            return;
+        };
+        let (inner, changed) = (Arc::downgrade(&self.inner), Arc::clone(&self.changed));
+        let interval = self.interval();
+        handle.spawn(async move {
+            while let Some(state) = states.next().await {
+                let Some(inner) = inner.upgrade() else {
+                    return;
+                };
+                let mut guard = inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                apply_source_state(&mut guard, interval, state);
+                drop(guard);
+                changed.set();
+            }
+        });
     }
 
     /// How many requests the viewer made in all (limits and alternates).
@@ -470,7 +624,7 @@ impl AccountModel {
                 Err(error) => SwitchState::Failed(switch_failure_words(error)),
             };
             inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).switch = state;
-            changed.store(true, Ordering::Release);
+            changed.set();
             if result.is_err() {
                 return;
             }
@@ -481,7 +635,7 @@ impl AccountModel {
                 &mut inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
                 listed,
             );
-            changed.store(true, Ordering::Release);
+            changed.set();
             if let Some(agent) = agent {
                 let alternates = match source.alternates(&agent).await {
                     Ok(items) => AlternatesState::Ready(Arc::new(items)),
@@ -489,7 +643,7 @@ impl AccountModel {
                 };
                 inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).alternates =
                     alternates;
-                changed.store(true, Ordering::Release);
+                changed.set();
             }
         });
     }
@@ -511,18 +665,23 @@ impl AccountModel {
         if self.source.is_none() || !has_account {
             return redraw;
         }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            self.follow_source(&handle);
+        }
+        let interval = self.interval();
         let due = {
             let mut inner = self.lock();
             let inner = &mut *inner;
             if inner.pacer.is_none() {
-                let pacer = PollPacer::new(self.poll_interval);
+                let pacer = PollPacer::new(interval);
                 inner.next_poll = Some(now + pacer.first_wait(&mut inner.rng));
                 inner.pacer = Some(pacer);
             }
             if let Some(wait) = inner.answered_wait.take() {
                 inner.next_poll = Some(now + wait);
             }
-            !inner.list_in_flight
+            !inner.pushed
+                && !inner.list_in_flight
                 && !inner.opening_in_flight
                 && inner.next_poll.is_some_and(|at| now >= at)
         };
@@ -543,7 +702,7 @@ impl AccountModel {
         let Some(source) = self.source.clone() else {
             return;
         };
-        let interval = self.poll_interval;
+        let interval = self.interval();
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             let mut inner = self.lock();
             inner.list_error = Some(AccountSourceError::NoAnswer);
@@ -564,9 +723,13 @@ impl AccountModel {
             let result = future.await;
             let mut guard = inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.list_in_flight = false;
-            apply_paced_limits(&mut guard, interval, result);
+            // A stream began feeding the source while the poll was out: its
+            // list stands, and no poll is scheduled.
+            if !guard.pushed {
+                apply_paced_limits(&mut guard, interval, result);
+            }
             drop(guard);
-            changed.store(true, Ordering::Release);
+            changed.set();
         });
     }
 
@@ -599,14 +762,18 @@ impl AccountModel {
         self.asks.fetch_add(2, Ordering::AcqRel);
         let (inner, changed) = (Arc::clone(&self.inner), Arc::clone(&self.changed));
         let account = account.map(str::to_string);
-        let interval = self.poll_interval;
+        let interval = self.interval();
         handle.spawn(async move {
             let listed = source.limits_with_retry_after().await;
             let agent = {
                 let mut guard = inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 // The opening's answer counts as a poll: the next one is a
-                // paced wait after it.
-                apply_paced_limits(&mut guard, interval, listed);
+                // paced wait after it. A stream-fed source is not polled.
+                if guard.pushed {
+                    apply_limits(&mut guard, listed.map_err(|(error, _)| error));
+                } else {
+                    apply_paced_limits(&mut guard, interval, listed);
+                }
                 guard
                     .list
                     .as_deref()
@@ -614,7 +781,7 @@ impl AccountModel {
                     .and_then(|(list, name)| find_account(list, name))
                     .map(|account| account.agent.clone())
             };
-            changed.store(true, Ordering::Release);
+            changed.set();
             let alternates = match agent {
                 Some(agent) => match source.alternates(&agent).await {
                     Ok(items) => AlternatesState::Ready(Arc::new(items)),
@@ -628,7 +795,7 @@ impl AccountModel {
             guard.alternates = alternates;
             guard.opening_in_flight = false;
             drop(guard);
-            changed.store(true, Ordering::Release);
+            changed.set();
         });
     }
 }
@@ -644,6 +811,31 @@ fn apply_paced_limits(
     let wait = inner.pace(interval, &outcome);
     inner.answered_wait = Some(wait);
     apply_limits(inner, result.map_err(|(error, _)| error));
+}
+
+/// A stream-fed source's `state` ([`SourceState`]): a pushed list is the
+/// answer and no poll is due; a source that falls back to polling is polled
+/// from a draw within one `interval`, so the viewers of a host that lost its
+/// relay together do not poll together.
+fn apply_source_state(inner: &mut Inner, interval: Duration, state: SourceState) {
+    match state {
+        SourceState::Pushed(list) => {
+            inner.pushed = true;
+            inner.next_poll = None;
+            inner.answered_wait = None;
+            if let Some(list) = list {
+                inner.list = Some(list);
+                inner.list_error = None;
+            }
+        }
+        SourceState::Poll => {
+            if inner.pushed {
+                inner.pushed = false;
+                let pacer = inner.pacer.get_or_insert_with(|| PollPacer::new(interval));
+                inner.answered_wait = Some(pacer.first_wait(&mut inner.rng));
+            }
+        }
+    }
 }
 
 /// Keep an answer; keep the last good answer when the request failed.
@@ -1337,5 +1529,200 @@ mod pacing_tests {
             "{buckets:?}"
         );
         assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[cfg(test)]
+mod feed_tests {
+    //! The model over a stream-fed source (RA-M3): it takes pushed lists as
+    //! its answers and does not poll while the source is fed, polls on the
+    //! source's interval when it falls back, and tells a viewer's loop when to
+    //! look (`answers`, `next_look_at`).
+    //!
+    //! # Mocks
+    //!
+    //! `FedSource` stands in for the daemon's relay source
+    //! (`ah-cli`'s `daemon_account_source.rs`, tested there against a real
+    //! daemon and hub): the property here is the model's reaction to the
+    //! states a stream-fed source reports, which the test drives through a
+    //! `watch` channel, and the number of polls it makes, which the stand-in
+    //! counts. The poll's clock is injected (`tick_at`).
+
+    use super::*;
+    use tokio::sync::watch;
+
+    struct FedSource {
+        states: watch::Receiver<SourceState>,
+        polls: AtomicUsize,
+    }
+
+    fn list(now_ms: i64) -> AccountLimitsList {
+        serde_json::from_value(serde_json::json!({"now_ms": now_ms, "accounts": []}))
+            .expect("a list")
+    }
+
+    impl AccountSource for FedSource {
+        fn limits(&self) -> BoxFuture<'static, Result<AccountLimitsList, AccountSourceError>> {
+            self.polls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(list(7)) })
+        }
+        fn alternates(
+            &self,
+            _: &str,
+        ) -> BoxFuture<'static, Result<AccountPickerItems, AccountSourceError>> {
+            Box::pin(async { Err(AccountSourceError::NoAnswer) })
+        }
+        fn switch(
+            &self,
+            _: AccountSwitchRequest,
+        ) -> BoxFuture<'static, Result<AccountSwitchResponse, AccountSwitchClientError>> {
+            unreachable!("the tests switch nothing")
+        }
+        fn live(&self) -> Option<BoxStream<'static, SourceState>> {
+            Some(Box::pin(futures::stream::unfold(
+                (self.states.clone(), true),
+                |(mut states, first)| async move {
+                    if !first && states.changed().await.is_err() {
+                        return None;
+                    }
+                    let state = states.borrow_and_update().clone();
+                    Some((state, (states, false)))
+                },
+            )))
+        }
+        fn poll_interval(&self) -> Option<Duration> {
+            Some(Duration::from_secs(300))
+        }
+    }
+
+    fn fed(start: SourceState) -> (AccountModel, Arc<FedSource>, watch::Sender<SourceState>) {
+        let (tx, rx) = watch::channel(start);
+        let source = Arc::new(FedSource {
+            states: rx,
+            polls: AtomicUsize::new(0),
+        });
+        let mut model = AccountModel::default();
+        model.set_source(source.clone());
+        model.set_random_seed(3);
+        (model, source, tx)
+    }
+
+    /// Waits for the model's change signal, bounded.
+    async fn arrived(model: &AccountModel) {
+        tokio::time::timeout(Duration::from_secs(10), model.answers().arrived())
+            .await
+            .expect("the model was told of the change");
+    }
+
+    #[tokio::test]
+    async fn a_fed_source_is_never_polled_and_its_lists_are_the_answers() {
+        let (model, source, tx) = fed(SourceState::Pushed(None));
+        let mut now = Instant::now();
+        model.tick_at(true, 0, now);
+        arrived(&model).await;
+        assert!(model.changed());
+        assert_eq!(
+            model.next_look_at(true, 0, now),
+            None,
+            "fed, and nothing to count down: nothing timed"
+        );
+
+        tx.send_replace(SourceState::Pushed(Some(Arc::new(list(42)))));
+        arrived(&model).await;
+        assert!(model.tick_at(true, 0, now), "a pushed list redraws");
+        assert_eq!(model.view().list.expect("the pushed list").now_ms, 42);
+
+        // An hour of ticks: the minute boundary is the only timed look, and
+        // nothing is polled.
+        for minute in 0..60 {
+            let now_ms = minute * 60_000 + 15_000;
+            assert_eq!(
+                model.next_look_at(true, now_ms, now),
+                Some(Duration::from_secs(45)),
+                "the countdown's next minute"
+            );
+            now += Duration::from_secs(60);
+            model.tick_at(true, u64::try_from(now_ms).expect("ms"), now);
+        }
+        assert_eq!(
+            source.polls.load(Ordering::SeqCst),
+            0,
+            "a fed source is not polled"
+        );
+        assert_eq!(model.asks(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_source_that_falls_back_is_polled_on_its_own_interval() {
+        let (model, source, tx) = fed(SourceState::Pushed(Some(Arc::new(list(1)))));
+        let mut now = Instant::now();
+        model.tick_at(true, 0, now);
+        arrived(&model).await;
+        model.changed();
+
+        tx.send_replace(SourceState::Poll);
+        arrived(&model).await;
+        assert_eq!(
+            model.next_look_at(true, 0, now),
+            Some(Duration::ZERO),
+            "the fallback's first poll is for the next tick to schedule"
+        );
+        model.tick_at(true, 0, now);
+        let wait = model.next_poll_in(now).expect("the fallback poll is scheduled");
+        assert!(
+            wait <= Duration::from_secs(300),
+            "drawn within the source's interval: {wait:?}"
+        );
+        let look = model.next_look_at(true, 0, now).expect("a timed look");
+        assert_eq!(
+            look,
+            wait.min(Duration::from_secs(60)),
+            "the earlier of the poll and the minute"
+        );
+
+        now += wait;
+        model.tick_at(true, 0, now);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while source.polls.load(Ordering::SeqCst) == 0 || model.next_poll_in(now).is_none() {
+            assert!(Instant::now() < deadline, "the poll was not made");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            model.tick_at(true, 0, now);
+        }
+        let next = model.next_poll_in(now).expect("the next poll");
+        assert!(
+            (Duration::from_secs(240)..=Duration::from_secs(360)).contains(&next),
+            "the source's 5 minutes, ±20 %: {next:?}"
+        );
+
+        // Fed again: no more polls. (`arrived` can resolve on a wake the
+        // poll's answer left, so the pushed list itself is waited for.)
+        tx.send_replace(SourceState::Pushed(Some(Arc::new(list(2)))));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while model.view().list.map(|l| l.now_ms) != Some(2) {
+            assert!(Instant::now() < deadline, "the pushed list never arrived");
+            arrived(&model).await;
+            model.changed();
+        }
+        let polls = source.polls.load(Ordering::SeqCst);
+        for _ in 0..10 {
+            now += Duration::from_secs(600);
+            model.tick_at(true, 0, now);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            source.polls.load(Ordering::SeqCst),
+            polls,
+            "fed again, not polled"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_change_before_the_loop_waits_is_not_lost() {
+        let model = AccountModel::default();
+        model.changed.set();
+        tokio::time::timeout(Duration::from_secs(1), model.answers().arrived())
+            .await
+            .expect("already set: resolves at once");
+        assert!(model.changed());
     }
 }
