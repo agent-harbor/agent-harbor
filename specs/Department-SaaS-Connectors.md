@@ -2248,6 +2248,28 @@ category, and a `draft` capability can be settled by the session's own
 capability grant; see
 [Capabilities and Grant Bundles for Connector Tool Calls](#capabilities-and-grant-bundles-for-connector-tool-calls).)_
 
+**Which person a signed-in principal is.** A signed-in principal is mapped to
+an org person by the identity chain of
+[Organizational-Context.md § Identity-resolution chain](Organizational-Context.md#identity-resolution-chain),
+the same chain, through the same function, the server uses to resolve a
+session-sharing grantee's authority: first the person whose `ah_user_ids` lists
+the principal's subject; failing that, the person whose `[[people]].chat`
+entry equals one of the principal's **active** chat bindings recorded **in the
+caller's tenant**. The account match wins when both match, even when the chat
+binding names a person who could decide; a revoked binding, or one recorded for
+another tenant, matches nobody; a failure to read the chat bindings is logged
+and treated as no binding, so a principal the account match misses then
+decides nothing (`403`, fail closed); and the chain's Telegram-handle caveat
+applies (a chat entry is matched by exact string, so author it as the
+canonical platform id). This path is **not reachable today**: a multi-tenant server
+answers `404` to every proposal route ("Scope" below), and a single-user
+server's decisions carry no signed-in principal (the approver credential and
+the WebUI's credentials prove the local owner, below). It is specified and
+built so that the proposal path and the grantee resolver cannot disagree about
+who a principal is once a proposal-serving server authenticates principals.
+_(Amended in M7b, decision J (a), approved 2026-11-27 by operator, relayed by
+fm-mgr; this text is agent-proposed, approval pending.)_
+
 **The WebUI decides as the local owner.** On a single-user server the
 person's GUI token is a second proof of the local owner, beside the approver
 credential: a decision from a caller with no signed-in principal on the
@@ -3936,6 +3958,7 @@ and M6, and the department presets; the triggers are later):
 - [`workspace_cmd.rs`](../crates/ah-cli/src/workspace_cmd.rs) `test_approving_proposal_executes_effect_once_with_idempotency_receipt`: `ah proposals approve` executes the held call once under the proposal id, appends the receipt, and refuses a replay
 - [`connector_gateway_cli.rs`](../crates/ah-cli/tests/connector_gateway_cli.rs) `e2e_gateway_holds_write_calls_and_proposals_approve_runs_them_once`: the same through the `ah` binary, with the stdio gateway in front of a stand-in MCP server
 - [`connector_proposal_store.rs`](../crates/ah-rest-server/tests/connector_proposal_store.rs) `proposal_store_on_sqlite`, `proposal_store_on_postgres`: on both database backends, concurrent approvals claim an effect once, concurrent take-overs of a lapsed claim claim it once, a superseded executor's outcome is refused and kept in the effect log, and proposals and claims are read back after the database is reopened (with the storage-level [`connector_proposals.rs`](../crates/ah-local-db/tests/connector_proposals.rs) beneath it)
+- [`connector_proposals.rs`](../crates/ah-rest-server/tests/connector_proposals.rs) `a_principal_known_only_by_a_chat_binding_decides_as_that_person`, `an_inactive_or_foreign_tenant_chat_binding_decides_nothing`, `the_account_match_wins_over_a_chat_binding` (M7b): on the real SQLite proposal store with real chat-binding rows, a signed-in principal no `ah_user_ids` lists decides as the person its active chat binding in the caller's tenant names (the effect runs once); a revoked binding and one recorded for another tenant decide nothing (`403`, the proposal unchanged); a principal whose account and chat binding name different people is decided as the account's person, and the grantee resolver resolves it to the same person
 - [`connector_proposals.rs`](../crates/ah-rest-server/tests/connector_proposals.rs) `a_claim_left_by_a_stopped_server_is_recovered_from_the_database_after_a_restart`: a server restarted over the database recovers a stopped server's claims, never re-sending an effect to a non-idempotent receiver
 - [`hosted_rls_boot.rs`](../crates/ah-rest-server/tests/hosted_rls_boot.rs) `hosted_connector_proposals_are_unserved_and_tenant_floored`: on hosted PostgreSQL the request login reaches neither table, the tenant floor keeps one organization's proposals from another's, and the boot refuses a drifted posture
 - [`stdio_server.rs`](../crates/ah-mcp-connector/tests/stdio_server.rs) `stdio_initialize_list_and_call_round_trip_through_the_binary`, `malformed_json_rpc_is_answered_and_the_server_keeps_serving`, `the_binary_refuses_bad_command_lines_and_unknown_connectors_without_writing_to_stdout`: the built `ah-mcp-connector` binary over real pipes. It covers the lifecycle, `tools/list` with input schemas, `tools/call` results, tool errors and protocol errors, each malformed input's JSON-RPC error with serving continuing, and command-line refusals that leave stdout empty

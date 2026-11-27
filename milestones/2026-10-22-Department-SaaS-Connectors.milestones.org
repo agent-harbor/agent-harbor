@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Operator decisions of 2026-11-15 (relayed by fm-mgr) recorded: M7a is completed (both Spec Changes approved). Unblocked now, in this order: M7f (decision E: shielding in the session's LLM proxy), then the M4-M6 parts decided by Q (WebUI credentials decide proposals on single-user servers, with a no-sandbox-reach test; M6) and R (credential status API and the role spend envelope; M6). Operator decisions of 2026-11-19 (relayed by fm-mgr) recorded: H (a connector credential declares its vault service, which its placeholder names; built 2026-11-19 with M7c's vault binding load, M7c's text approved 2026-11-21), write scopes (a second, write-scoped credential only the executor receives; M7e) and cookie stores (masked in the Linux sandbox; built 2026-11-20 with decision Q's cookie half, M6; text approval pending). Next in order: M7d (brokered launch), then M7e (fresh-sandbox executor, I, with the executor-only write credential), then M4's approved-call execution, which waits on M7e. M7b waits on decision J (chat-binding fallback). P and O (M5 staging drafts, M6's eight write tools) are blocked pending approval of the capability-model proposal, written 2026-11-16 in Department-SaaS-Connectors.md § Capabilities and Grant Bundles for Connector Tool Calls and Organizational-Context.md § Capabilities and grant bundles (Spec Changes in M5 and M6, approval pending; eight open questions listed there). The M4-M6 webhook and polling triggers are decided (L, N) and wait on GW8 of the Graph-Workflows-and-Triggers plan (:external_prereqs:). Decision X: the broker only, no sandbox allowlist from allowed_egress_hosts. New future milestone M8 (planned): the out-of-uid TPWI broker extended to connector hosts with a tenant-vault handoff, a platform spec change outside M7. Decision S is implemented (2026-11-17, M4): a built-in connector's ah-mcp-connector is started only from beside ah, and every distribution ships it there (spec text approved 2026-11-21; no Nix or platform package was built to check it). Decision K is implemented (2026-11-17, M4 and M5): the accounting-operations and marketing-operations practice Extensions, in Enabled-Practices.md, and the finance-suite (with xero-accounting) and marketing-suite presets. Operator approvals of 2026-11-21 (relayed by fm-mgr) recorded: every Spec Changes entry of M7c, M7d and M7e (all three completed), and M4's and M5's entries other than the approved-execution entries (digest group 8, `268832785c`) and the capability-model proposal (group 11, `57323a2887`); the group 9 scope cuts were approved as the current scope with their gaps filed as issues. Operator rulings of 2026-11-23 (relayed by fm-mgr) recorded: group 8 (the M4/M5 approved-execution entry, `268832785c` with its option-4 rewrite, and the approved text it edits) is approved; decision R's credential status is to report executor credentials with a `role` field (`session` / `executor`), a versioned REST contract change specified and built test-first in M6; WordPress.com takes option 2 (no session credential; `wordpress.posts.list` and the scheduled-queue read run through the executor as approved calls), built test-first in M5; and decision N's QuickBooks poll got a design directive instead of an option: every connector operation, reads and writes, interactive or scheduled, maps to a granular capability whose admin policy (unattended / approval / denied) decides, to be written into a revision of the capability-model proposal (group 11), which stays pending, and the poll is not built until it is approved. M4 and M5 stay `partially_completed` (open deliverables and Outstanding Tasks). Still `approval: pending`: the capability-model proposal and every M7f and M6 entry. A live check of the seven OAuth providers needs registered OAuth applications (human step).
-  :last_updated: 2026-11-21
+  :next_steps: Operator decisions of 2026-11-15 (relayed by fm-mgr) recorded: M7a is completed (both Spec Changes approved). Unblocked now, in this order: M7f (decision E: shielding in the session's LLM proxy), then the M4-M6 parts decided by Q (WebUI credentials decide proposals on single-user servers, with a no-sandbox-reach test; M6) and R (credential status API and the role spend envelope; M6). Operator decisions of 2026-11-19 (relayed by fm-mgr) recorded: H (a connector credential declares its vault service, which its placeholder names; built 2026-11-19 with M7c's vault binding load, M7c's text approved 2026-11-21), write scopes (a second, write-scoped credential only the executor receives; M7e) and cookie stores (masked in the Linux sandbox; built 2026-11-20 with decision Q's cookie half, M6; text approval pending). Next in order: M7d (brokered launch), then M7e (fresh-sandbox executor, I, with the executor-only write credential), then M4's approved-call execution, which waits on M7e. Decision J approved 2026-11-27 by operator (relayed by fm-mgr), option (a): M7b built the chat-binding fallback for proposal decisions 2026-11-27 through the function the grantee resolver uses, stated as not reachable today (its spec text is `approval: pending`). P and O (M5 staging drafts, M6's eight write tools) are blocked pending approval of the capability-model proposal, written 2026-11-16 in Department-SaaS-Connectors.md § Capabilities and Grant Bundles for Connector Tool Calls and Organizational-Context.md § Capabilities and grant bundles (Spec Changes in M5 and M6, approval pending; eight open questions listed there). The M4-M6 webhook and polling triggers are decided (L, N) and wait on GW8 of the Graph-Workflows-and-Triggers plan (:external_prereqs:). Decision X: the broker only, no sandbox allowlist from allowed_egress_hosts. New future milestone M8 (planned): the out-of-uid TPWI broker extended to connector hosts with a tenant-vault handoff, a platform spec change outside M7. Decision S is implemented (2026-11-17, M4): a built-in connector's ah-mcp-connector is started only from beside ah, and every distribution ships it there (spec text approved 2026-11-21; no Nix or platform package was built to check it). Decision K is implemented (2026-11-17, M4 and M5): the accounting-operations and marketing-operations practice Extensions, in Enabled-Practices.md, and the finance-suite (with xero-accounting) and marketing-suite presets. Operator approvals of 2026-11-21 (relayed by fm-mgr) recorded: every Spec Changes entry of M7c, M7d and M7e (all three completed), and M4's and M5's entries other than the approved-execution entries (digest group 8, `268832785c`) and the capability-model proposal (group 11, `57323a2887`); the group 9 scope cuts were approved as the current scope with their gaps filed as issues. Operator rulings of 2026-11-23 (relayed by fm-mgr) recorded: group 8 (the M4/M5 approved-execution entry, `268832785c` with its option-4 rewrite, and the approved text it edits) is approved; decision R's credential status is to report executor credentials with a `role` field (`session` / `executor`), a versioned REST contract change specified and built test-first in M6; WordPress.com takes option 2 (no session credential; `wordpress.posts.list` and the scheduled-queue read run through the executor as approved calls), built test-first in M5; and decision N's QuickBooks poll got a design directive instead of an option: every connector operation, reads and writes, interactive or scheduled, maps to a granular capability whose admin policy (unattended / approval / denied) decides, to be written into a revision of the capability-model proposal (group 11), which stays pending, and the poll is not built until it is approved. M4 and M5 stay `partially_completed` (open deliverables and Outstanding Tasks). Still `approval: pending`: the capability-model proposal and every M7f and M6 entry. A live check of the seven OAuth providers needs registered OAuth applications (human step).
+  :last_updated: 2026-11-27
   :current_milestone: M7f
   :executive_summary: Turnkey SaaS connectors and extension presets (--with <connector>) for Finance & Billing (Stripe, QuickBooks, Xero, Mercury/Brex), Marketing & CRM (HubSpot, Salesforce, GA4/Search Console, CMS/Social), and Legal & Knowledge (Google Workspace, Notion, DocuSign/PandaDoc), with vault OAuth/credential brokering, outbound secret shielding, write-gated tool approval proposals, and webhook triggers.
   :status: active
@@ -1053,39 +1053,73 @@
 
 ** M7b: Proposal Decisions Resolve Principals Through the Org Identity Chain
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M3
    :complexity: small
    :END:
 
-   Still blocked on decision J, which the operator has not decided (the
-   2026-11-15 decisions left it open): the authenticated branch this changes
-   is not reachable on any server that serves proposals today (see Notes
-   under M7).
+   Decision J was approved 2026-11-27 by operator (relayed by fm-mgr):
+   option (a), implement the chat-binding fallback now through one function
+   shared with `DefaultGranteeResolver`, stated as not reachable today. The
+   authenticated branch this changes is not reachable on any server that
+   serves proposals today: a multi-tenant server answers `404` to every
+   proposal route, and a single-user server's decisions carry no JWT
+   principal (see Notes under M7). Built 2026-11-27; every deliverable and
+   Verification entry is done, and the milestone waits only on approval of
+   its Spec Changes text (`approval: pending`), which the completion gate
+   requires (Milestones-Files.md § Review Record, "A `pending` entry refuses
+   completion in required mode"), so it is `partially_completed`, not
+   `completed`.
 
 *** Deliverables
-    - [ ] (Blocked on decision J, still open.) In `crates/ah-rest-server/src/handlers/proposals.rs` `approver_for`, map an authenticated principal to an org person by the identity chain of Organizational-Context.md § Identity-resolution chain: `person_for_account(sub)` first, then the principal's active chat bindings in the caller's tenant (`ChatBindingStore::list_for_user`) through `OrgContext::person_for_bindings`. Use one shared function with `DefaultGranteeResolver` (`crates/ah-rest-server/src/grantee_resolver.rs`) instead of a second copy, so the two resolvers cannot drift.
-    - [ ] Amend `specs/Department-SaaS-Connectors.md` § Approval Proposals "Who may decide" to name the identity chain, with a pending Spec Changes entry.
+    - [x] (Decision J (a).) In `crates/ah-rest-server/src/handlers/proposals.rs` `approver_for`, map an authenticated principal to an org person by the identity chain of Organizational-Context.md § Identity-resolution chain: `person_for_account(sub)` first, then the principal's active chat bindings in the caller's tenant (`ChatBindingStore::list_for_user`) through `OrgContext::person_for_bindings`. Use one shared function with `DefaultGranteeResolver` (`crates/ah-rest-server/src/grantee_resolver.rs`) instead of a second copy, so the two resolvers cannot drift.
+    - [x] Amend `specs/Department-SaaS-Connectors.md` § Approval Proposals "Who may decide" to name the identity chain, with a pending Spec Changes entry.
+
+*** Spec Changes
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Approval Proposals ("Who may decide", new paragraph "Which person a signed-in principal is"); Key Integration Tests
+      summary: A signed-in principal deciding a proposal is mapped to an org person by the identity chain of Organizational-Context.md § Identity-resolution chain, through the same function the grantee resolver uses: the `ah_user_ids` account match first, then the person whose `[[people]].chat` equals one of the principal's active chat bindings in the caller's tenant; the account match wins when both match, a revoked or other-tenant binding matches nobody, and the Telegram-handle caveat applies. Stated as not reachable today (multi-tenant servers answer 404 to proposals; single-user decisions carry no JWT principal).
+      commits: (uncommitted 2026-11-27; the reviewer fills in the SHA on commit)
+      approval: pending
 
 *** Verification
     - test_name: a_principal_known_only_by_a_chat_binding_decides_as_that_person
       file: crates/ah-rest-server/tests/connector_proposals.rs
       description: On the real SQLite proposal store, a signed-in principal with no ah_user_ids entry but an active chat binding matching a [[people]].chat entry in the chain approves a proposal within that person's envelope; the effect runs once
-      status: pending
-      falsifying_mutation: Removing the binding lookup (today's code) makes the same approval 403
+      status: passing 2026-11-27
+      falsifying_mutation: Removing the binding lookup (today's code) makes the same approval 403. Applied 2026-11-27: the test, run before the change, failed with 403 ("'acct-cora' is not bound to a person").
     - test_name: an_inactive_or_foreign_tenant_chat_binding_decides_nothing
       file: crates/ah-rest-server/tests/connector_proposals.rs
       description: A revoked binding, and an active binding recorded for another tenant, map to nobody: the decision is 403 and the proposal is unchanged in the store
-      status: pending
+      status: passing 2026-11-27
+      falsifying_mutation: Applied 2026-11-27, each failing the test: dropping the `is_active` filter in `active_chat_binding_pairs` (the revoked binding's principal approved), and listing bindings without the tenant (`list_for_user(sub, None, None)` on the background store; the other tenant's binding approved as cora).
     - test_name: the_account_match_wins_over_a_chat_binding
       file: crates/ah-rest-server/tests/connector_proposals.rs
       description: A principal whose account maps to a person outside the chain and whose chat binding maps to one inside it is decided as the account's person (403); the grantee resolver gives the same person for the same principal
-      status: pending
+      status: passing 2026-11-27
+      falsifying_mutation: Applied 2026-11-27: trying the chat bindings before the account match in `person_for_principal` failed the test (acct-ian approved as cora).
 
 *** Implementation Details
     The chain and its Telegram-handle caveat are already specified and
     implemented for the grantee resolver; this sub-milestone only stops the
     proposal path from using a shorter copy of it.
+
+    Built 2026-11-27. The chain is one function,
+    `ah_rest_server::grantee_resolver::person_for_principal` (account match,
+    then `active_chat_binding_pairs`: the request-scoped `ChatBindingStore`
+    listing in the caller's tenant, active rows only, a lookup failure
+    treated as no binding). `DefaultGranteeResolver::resolve_with` and
+    `handlers::proposals::approver_for` (now `async`, given the server's
+    database) both call it. The tests drive the real decision handlers with a
+    JWT principal set as the authentication middleware sets it, on a
+    single-user server's state, since no proposal-serving server reaches that
+    branch otherwise (the test file's header says so). `budget_approval.rs`
+    still maps an approver by `person_for_account` alone, as
+    Spend-Circuit-Breakers.md § Authority Check and Audit Trail specifies; it
+    is outside this sub-milestone's deliverable and was left unchanged. The
+    disagreement with Organizational-Context.md § Identity-resolution chain
+    is recorded in
+    `issues/2026-11-27-budget-approvals-resolve-the-approver-by-account-only-not-by-the-identity-chain.org`.
 
 ** M7c: SaaS Connector Egress Broker
    :PROPERTIES:
@@ -2106,7 +2140,7 @@
 
 *** Deliverables
     - [x] Filter `tools/list` (M7a, completed 2026-11-15).
-    - [ ] The chat-binding fallback for proposal decisions (M7b; blocked on decision J, still open).
+    - [ ] The chat-binding fallback for proposal decisions (M7b; decision J taken 2026-11-27, option (a)). Built 2026-11-27 through the function `DefaultGranteeResolver` uses; waits on approval of M7b's spec text.
     - [x] The SaaS egress broker (M7c) and brokered launch materialization, lifting operator decision C (M7d); decisions F and G taken 2026-11-15, H 2026-11-19. M7c and M7d completed 2026-11-21 (spec text approved 2026-11-21 by operator, relayed by fm-mgr).
     - [x] Approved-call execution against stdio connectors in a fresh sandbox, `http`/`sse` connector servers staying refused (M7e; decision I taken 2026-11-15, the executor-only write credential 2026-11-19). Built 2026-11-20 with the executor-only write credential; M7e completed 2026-11-21 (spec text approved 2026-11-21 by operator, relayed by fm-mgr).
     - [ ] Live shielding of connector data in the LLM proxy (M7f; decision E taken 2026-11-15; unblocked).
@@ -2132,7 +2166,8 @@
     feeding `allowed_egress_hosts` into the sandbox egress allowlist.
     Decided 2026-11-15 by operator (relayed by fm-mgr): E, F, G, I and the
     allowlist question (X: broker only); H on 2026-11-19; see Outstanding
-    Tasks. J remains open.
+    Tasks. J was decided 2026-11-27 by operator (relayed by fm-mgr): option
+    (a), see Outstanding Tasks.
 
 *** Implementation Details
     Each sub-milestone is a residual of M2 or M3; their rationale is in the M2
@@ -2148,16 +2183,16 @@
 *** Outstanding Tasks
     Operator decisions. Each was relayed to the operator by fm-mgr on
     2026-11-14 with the recommendation below. E, F, G and I were decided
-    2026-11-15 and H 2026-11-19 (marked `[X]` with the decision); J is still
-    open, and the deliverables it blocks wait for it.
+    2026-11-15, H 2026-11-19 and J 2026-11-27 (marked `[X]` with the
+    decision).
     - [X] Decision E, approved 2026-11-15 by operator (relayed by fm-mgr): shielding in the LLM proxy, option (b). Pass the union of the connectors' `shield_patterns` to the session's `llm-api-proxy` and its `PlaceholderMap`; refuse launch without a shielding proxy; under `third_party_no_store` the gateway refuses tool calls whose arguments carry tokens. Unblocks M7f. The question as relayed: Decision E (blocks M7f): where connector `shield_patterns` are applied and what restores a token the agent passes back. (a) Tokenize in the Connector Tool Gateway. (b) Tokenize in the session's LLM proxy: the launcher passes the union of the effective connectors' patterns, `llm-api-proxy` links the `ah-active-proxy` department detectors into its one `PlaceholderMap`, a launch whose connectors declare `shield_patterns` is refused without a shielding proxy, and in a `third_party_no_store` session the gateway refuses a tool call whose arguments carry a token. (c) Both. Recommended: (b).
     - [X] Decision F, approved 2026-11-15 by operator (relayed by fm-mgr): the launcher broker, option F3. `ah agent start` runs a per-session broker outside the sandbox (same uid), reached via `HTTPS_PROXY` and a per-session CA, reusing `llm-api-proxy`'s mitm CA/CONNECT code with `ConnectorRelay::substitute` and its destination lock. The platform keeps refusing credentialed write-gated connectors until the out-of-uid TPWI broker is extended to connector hosts with a tenant-vault handoff, a platform spec change recorded as its own future milestone (M8), not part of M7. M7c and M7d still waited on decision H (decided 2026-11-19). The question as relayed: Decision F (blocks M7c, M7d): which process terminates TLS for SaaS hosts and runs `ConnectorRelay`. F1: the out-of-uid TPWI credential broker (needs a platform spec change). F2: the per-session LLM MITM proxy. F3: a per-session connector broker run by the `ah` launcher outside the sandbox, holding the vault the launcher unlocks; the connector gets `HTTPS_PROXY` and the session CA; the CA/CONNECT code is factored out of `llm-api-proxy`; `third_party_no_store` sessions with credentialed connectors stay refused. F4: the local daemon. Recommended: F3.
     - [X] Decision G, approved 2026-11-15 by operator (relayed by fm-mgr): option (a). All connector credentials are always brokered and `broker_only` is deleted; decision C lifts once the broker ships. M7d still waited on decision H (decided 2026-11-19). The question as relayed: Decision G (blocks M7d): which connector credentials are brokered. (a) Every saas-connector credential; `broker_only` is deleted. (b) Brokering is mandatory for write-gated connectors and in `third_party_no_store` sessions, and `broker_only` stays optional for read-only connectors. (c) A per-credential flag. Recommended: (a).
     - [X] Decision H, approved 2026-11-19 by operator (relayed by fm-mgr): option (a). An optional `service` on `[[credentials]]`, required for a saas-connector; the placeholder `ah_broker_ref:<svc>:<cred>` names that service; the `ah-workspace-template` hint prints the declared service (resolving `issues/2026-11-14-workspace-template-credential-hints-name-the-extension-as-the-vault-service.org`, deleted on resolution as the issue convention requires). Built 2026-11-19 (M7c Implementation Details): the schema and its validation, the built-in connectors' services, the broker's vault binding load, the launch injection, decision R's credential status and the template hints. Unblocks M7c (deliverable 4, done), M7d, M7e's credential path and the M4-M6 approved-call execution, to be built in that order. The question as relayed: Decision H (blocks M7c, M7d, hence M7e's credential path): the service a placeholder `ah_broker_ref:<svc>:<cred>` names. (a) An optional `service` on `[[credentials]]`, required for a saas-connector, and the `--service {extension}` hint in `ah-workspace-template` fixed to print it (`issues/2026-11-14-workspace-template-credential-hints-name-the-extension-as-the-vault-service.org`). (b) The service of the single vault entry whose credential name matches. (c) The Extension name. Recommended: (a).
     - [X] Decision I, approved 2026-11-15 by operator (relayed by fm-mgr): a fresh-sandbox executor. The daemon runs each approved write-gated call by starting the connector's declared command in a new sandbox (the session's profile, credentials only via the broker); a lost reply is ambiguous unless the connector declares the call idempotent. M7e's credential path waits on M7d (decision H, which M7d waited on, was decided 2026-11-19). The question as relayed: Decision I (blocks M7e): transports for approved calls. (a) A server-side stdio executor: the daemon runs the command its own Extension store declares, with brokered credentials; a lost answer is ambiguous unless the connector is declared idempotent; this runs third-party code in the daemon and needs explicit approval, and where it runs and whether it is sandboxed are part of the decision. (b) HTTP only: the M4-M6 connectors also ship a streamable HTTP endpoint. (c) Also proxy `http`/`sse` connector servers on the agent side. Recommended: (a).
-    - [ ] Decision J (still open after the 2026-11-15 decisions; blocks M7b): whether to implement the chat-binding fallback for proposal decisions now, although no proposal-serving server reaches it (proposals answer 404 on multi-tenant servers, and single-user mode has no JWT claims). (a) Implement it through one function shared with `DefaultGranteeResolver`, stated as not reachable today. (b) Defer it. (c) Map single-user per-user API key user ids to people (widens the scope). Recommended: (a).
+    - [X] Decision J, approved 2026-11-27 by operator (relayed by fm-mgr): option (a). Implement the chat-binding fallback for proposal decisions now, through one function shared with `DefaultGranteeResolver` so the two resolvers cannot drift, and state in the spec and the plan that the path is not reachable today (multi-tenant servers answer 404 to proposals; single-user mode has no JWT principal). Built 2026-11-27 in M7b. The question as relayed: Decision J (blocks M7b): whether to implement the chat-binding fallback for proposal decisions now, although no proposal-serving server reaches it (proposals answer 404 on multi-tenant servers, and single-user mode has no JWT claims). (a) Implement it through one function shared with `DefaultGranteeResolver`, stated as not reachable today. (b) Defer it. (c) Map single-user per-user API key user ids to people (widens the scope). Recommended: (a).
     Scope items that need a human's approval before the work they gate:
-    - [ ] Approve the text of every M7 spec amendment (each sub-milestone's `*** Spec Changes` entries, `approval: pending`): decision D approved the items, not the spec text. M7a's two entries were approved 2026-11-15 by operator (relayed by fm-mgr), and every entry of M7c, M7d and M7e was approved 2026-11-21 by operator, relayed by fm-mgr; M7f's seven entries stay pending.
+    - [ ] Approve the text of every M7 spec amendment (each sub-milestone's `*** Spec Changes` entries, `approval: pending`): decision D approved the items, not the spec text. M7a's two entries were approved 2026-11-15 by operator (relayed by fm-mgr), and every entry of M7c, M7d and M7e was approved 2026-11-21 by operator, relayed by fm-mgr; M7f's seven entries and M7b's entry (2026-11-27) stay pending.
     - [X] F1 (the out-of-uid broker serving connector hosts) is not part of M7: decision F chose the launcher broker (F3), and the platform extension of the out-of-uid TPWI broker to connector hosts with a tenant-vault handoff is its own future milestone, M8 (a platform spec change that only a human can approve); approved 2026-11-15 by operator (relayed by fm-mgr).
     - [X] I-(a) runs third-party Extension code with the operator's authority: approved with the sandbox decided, a new sandbox per approved call with the session's profile and credentials only via the broker; approved 2026-11-15 by operator (relayed by fm-mgr).
     - [X] Decision X, approved 2026-11-15 by operator (relayed by fm-mgr): broker only. `allowed_egress_hosts` is not fed into the sandbox network allowlist; a placeholder is useless off the broker, so direct egress leaks nothing.
