@@ -58,10 +58,29 @@ class CallRecord:
                      # One clock for the whole trace: the conductor's (time.time(), which every
                      # stage is marked with), as seconds since this record opened ("rel").
                      "clock": {"wall0": time.time(), "unit": "s"}, "trace": []}
+        # An inbox call's current item (1-based; call_server.py sets it): every
+        # trace entry, page event and turn recording is tagged with it, so the
+        # report can tell the items apart. None for a single-item call.
+        self.item = None
+
+    def rel(self, t: float) -> float:
+        """`t` (time.time()) on the call's clock: seconds since the record opened."""
+        return round(max(0.0, t - self.data["clock"]["wall0"]), 4)
+
+    def write_private(self, name: str, text: str) -> Path:
+        """A text file of the record (0600), by name inside the record's directory."""
+        if not name or "/" in name or name.startswith("."):
+            raise ValueError(f"not a record file name: {name!r}")
+        path = self.dir / name
+        with _open_private(path) as f:
+            f.write(text.encode())
+        return path
 
     def trace(self, event: dict):
         """One stage the conductor marked ({"stage", "t", ...}), kept with its offset on the call's clock."""
         entry = dict(event)
+        if self.item is not None:
+            entry.setdefault("item", self.item)
         t = entry.get("t")
         if isinstance(t, (int, float)):
             entry["rel"] = round(max(0.0, t - self.data["clock"]["wall0"]), 4)
@@ -70,7 +89,8 @@ class CallRecord:
     def add_turn_audio(self, turn: int, pcm16k: bytes) -> str:
         """Write one user turn as a WAV; its path relative to the record."""
         _mkdir_private(self.dir / "turns")
-        rel = f"turns/turn-{turn:03d}.wav"
+        # A reset item's turns count from 1 again: the item keeps their files apart.
+        rel = f"turns/turn-{turn:03d}.wav" if self.item is None else f"turns/item-{self.item}-turn-{turn:03d}.wav"
         with _open_private(self.dir / rel) as f, wave.open(f, "wb") as w:
             w.setnchannels(1)
             w.setsampwidth(2)
@@ -83,6 +103,8 @@ class CallRecord:
     def event(self, event: dict):
         """A page event: kept under the part of the record it belongs to."""
         stamped = dict(event, t=round(time.time(), 3))
+        if self.item is not None:
+            stamped.setdefault("item", self.item)
         kind = event.get("type")
         if kind == "transcript":
             self.data["transcript"].append(stamped)
@@ -92,16 +114,16 @@ class CallRecord:
             self.data["timings"].append(stamped)
         elif kind == "decision":
             self.data["decisions"].append(stamped)
+        elif kind == "open":  # a promised check that found nothing (call_mode.FOLLOW_UP)
+            self.data.setdefault("open", []).append(stamped)
         elif kind == "ended":
             self.data["ended"] = event.get("reason")
             self.data["ended_at"] = stamped["t"]
 
-    def write_verdict(self, text: str) -> Path:
-        """verdict.md (0600): the thinking assistant's final verdict of the call, as it answered it."""
-        path = self.dir / "verdict.md"
-        with _open_private(path) as f:
-            f.write(text.encode())
-        return path
+    def write_verdict(self, text: str, item: int | None = None) -> Path:
+        """verdict.md (0600): the thinking assistant's final verdict of the call, as it answered it;
+        verdict-<item>.md for one item of an inbox call."""
+        return self.write_private("verdict.md" if item is None else f"verdict-{item}.md", text)
 
     def page_stats(self, message: dict):
         """The page's playback and connection (call_server.py's player_stats): the

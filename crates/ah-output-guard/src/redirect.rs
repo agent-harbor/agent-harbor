@@ -14,6 +14,8 @@
 //! - Handle I/O errors gracefully without panicking
 //! - Track statistics about bytes written
 //! - Provide the file path for inclusion in agent summaries
+//! - Optionally cap what the file keeps on disk ([`FileRedirect::create_capped`]),
+//!   keeping the latest output
 //!
 //! # Example
 //!
@@ -34,6 +36,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::retention::{ActiveLog, rotated_path};
 
 /// Errors that can occur during file redirection.
 #[derive(Debug, Error)]
@@ -84,7 +88,22 @@ pub struct FileRedirect {
     path: PathBuf,
     /// Total number of bytes written so far.
     bytes_written: usize,
+    /// Most bytes one part of a capped log holds; `None` when uncapped.
+    part_limit: Option<usize>,
+    /// Bytes in the part being written, including its rotation marker.
+    part_bytes: usize,
+    /// Keeps the log out of its own process's budget while it is written
+    /// ([`crate::retention::trim_own_logs`]); `None` for a log outside it.
+    active: Option<ActiveLog>,
 }
+
+/// The smallest part a capped log rotates at, so a rotation marker always
+/// leaves room for output.
+const MIN_PART_BYTES: usize = 4096;
+
+/// The first line of every part after the first.
+const ROTATION_MARKER: &str = "[output-guard: this log was capped; earlier output is in the \
+     same file name with .1 appended, and anything older was discarded]\n";
 
 impl FileRedirect {
     /// Creates a new file redirect at the specified path.
@@ -118,7 +137,30 @@ impl FileRedirect {
             writer: BufWriter::new(file),
             path: path.to_path_buf(),
             bytes_written: 0,
+            part_limit: None,
+            part_bytes: 0,
+            active: None,
         })
+    }
+
+    /// Creates a redirect whose files never hold more than `max_file_bytes`
+    /// (or 8 KiB, if that is larger) on disk, keeping the latest output.
+    ///
+    /// The log is written in two parts of half the cap each. When the current
+    /// part is full it is renamed to the log's path with `.1` appended,
+    /// replacing (and so discarding) the part before it, and a new part
+    /// starts at the log's path with a marker line saying so. A command that
+    /// writes gigabytes therefore leaves at most `max_file_bytes`, ending
+    /// with its latest output. [`bytes_written`](Self::bytes_written) still
+    /// counts everything written.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RedirectError::CreateFailed`] if the file cannot be created.
+    pub fn create_capped(path: &Path, max_file_bytes: usize) -> Result<Self, RedirectError> {
+        let mut redirect = Self::create(path)?;
+        redirect.part_limit = Some((max_file_bytes / 2).max(MIN_PART_BYTES));
+        Ok(redirect)
     }
 
     /// Writes data to the redirect file.
@@ -150,13 +192,56 @@ impl FileRedirect {
     /// # Ok::<(), ah_output_guard::RedirectError>(())
     /// ```
     pub fn write(&mut self, data: &[u8]) -> Result<usize, RedirectError> {
-        let written = self.writer.write(data).map_err(|source| RedirectError::WriteFailed {
+        let mut rest = data;
+        while !rest.is_empty() {
+            let room = self
+                .part_limit
+                .map_or(rest.len(), |limit| limit.saturating_sub(self.part_bytes));
+            if room == 0 {
+                self.rotate()?;
+                continue;
+            }
+            let (now, later) = rest.split_at(room.min(rest.len()));
+            self.write_to_part(now)?;
+            rest = later;
+        }
+
+        self.bytes_written = self.bytes_written.saturating_add(data.len());
+        Ok(data.len())
+    }
+
+    /// Protects this log from its process's budget until the redirect is
+    /// finished or dropped.
+    pub(crate) fn mark_active(&mut self) {
+        self.active = Some(ActiveLog::new(self.path.clone()));
+    }
+
+    fn write_to_part(&mut self, data: &[u8]) -> Result<(), RedirectError> {
+        self.writer.write_all(data).map_err(|source| RedirectError::WriteFailed {
             path: self.path.clone(),
             source,
         })?;
+        self.part_bytes = self.part_bytes.saturating_add(data.len());
+        Ok(())
+    }
 
-        self.bytes_written = self.bytes_written.saturating_add(written);
-        Ok(written)
+    /// Moves the full part to the `.1` path and starts a new part with the
+    /// rotation marker.
+    fn rotate(&mut self) -> Result<(), RedirectError> {
+        self.flush()?;
+        std::fs::rename(&self.path, rotated_path(&self.path)).map_err(|source| {
+            RedirectError::WriteFailed {
+                path: self.path.clone(),
+                source,
+            }
+        })?;
+        let file = File::create(&self.path).map_err(|source| RedirectError::CreateFailed {
+            path: self.path.clone(),
+            source,
+        })?;
+        self.writer = BufWriter::new(file);
+        self.part_bytes = 0;
+        self.write_to_part(ROTATION_MARKER.as_bytes())
     }
 
     /// Writes a line of text followed by a newline.
@@ -492,6 +577,80 @@ mod tests {
                 assert_eq!(r.bytes_written(), usize::MAX);
             }
         }
+    }
+
+    fn on_disk(path: &Path) -> usize {
+        let len = |p: &Path| fs::metadata(p).map(|m| m.len() as usize).unwrap_or(0);
+        len(path) + len(&rotated_path(path))
+    }
+
+    /// The incident: a command wrote 9.3 GB into one log. Whatever is written
+    /// and however it is chunked, a capped log holds at most its cap on disk
+    /// and ends with the latest output.
+    #[test]
+    fn a_capped_log_stays_within_its_cap_and_keeps_the_latest_output() {
+        const CAP: usize = 64 * 1024;
+        for chunk_len in [1, 100, 4096, CAP / 2 - 1, CAP / 2, CAP / 2 + 1, 3 * CAP] {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("capped.log");
+            let mut redirect = FileRedirect::create_capped(&path, CAP).unwrap();
+
+            let mut total = 0;
+            let mut counter = 0usize;
+            while total < 20 * CAP {
+                let chunk: Vec<u8> = (0..chunk_len)
+                    .map(|_| {
+                        counter += 1;
+                        b'a' + (counter % 26) as u8
+                    })
+                    .collect();
+                assert_eq!(redirect.write(&chunk).unwrap(), chunk_len);
+                total += chunk_len;
+                assert!(
+                    on_disk(&path) <= CAP,
+                    "chunk {chunk_len}: {} > {CAP}",
+                    on_disk(&path)
+                );
+            }
+            redirect.write(b"\nLAST LINE\n").unwrap();
+            let summary = redirect.finish().unwrap();
+
+            assert_eq!(summary.bytes_written, total + 11, "chunk {chunk_len}");
+            assert!(on_disk(&path) <= CAP, "chunk {chunk_len}");
+            let latest = fs::read_to_string(&path).unwrap();
+            assert!(
+                latest.starts_with("[output-guard: this log was capped"),
+                "chunk {chunk_len}"
+            );
+            assert!(latest.ends_with("\nLAST LINE\n"), "chunk {chunk_len}");
+            assert!(rotated_path(&path).exists(), "chunk {chunk_len}");
+        }
+    }
+
+    #[test]
+    fn a_capped_log_below_its_cap_is_one_plain_file() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("small.log");
+        let mut redirect = FileRedirect::create_capped(&path, 64 * 1024).unwrap();
+        redirect.write(b"just a little output\n").unwrap();
+        redirect.finish().unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "just a little output\n");
+        assert!(!rotated_path(&path).exists());
+    }
+
+    #[test]
+    fn a_tiny_cap_still_leaves_room_for_output_after_the_marker() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("tiny.log");
+        let mut redirect = FileRedirect::create_capped(&path, 1).unwrap();
+        for _ in 0..10 {
+            redirect.write(&[b'x'; 5000]).unwrap();
+        }
+        redirect.finish().unwrap();
+
+        assert!(on_disk(&path) <= 2 * MIN_PART_BYTES);
+        assert!(fs::read_to_string(&path).unwrap().ends_with('x'));
     }
 
     #[test]

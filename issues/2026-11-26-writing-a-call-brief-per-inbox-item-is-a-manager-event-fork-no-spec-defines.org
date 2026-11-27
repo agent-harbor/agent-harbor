@@ -1,0 +1,35 @@
+#+TITLE: Writing a call brief per inbox item is a Manager event fork that no spec defines
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-26
+  :observed_in: agent-harbor agents 7ce10ed1c5, by reading the specs
+  :area: Manager event forks (FM-AREQ25) and the journal (FM-AREQ22/23)
+  :related: [[file:../specs/Voice-Channel.md][Voice-Channel.md]] § "The Inbox Voice Mode" ("Briefs"); [[file:../specs/Manager-Agent.md][Manager-Agent.md]] FM-AREQ25
+  :END:
+
+* Observed
+
+  The approved inbox voice mode says each item's brief "is written by the Manager the way it
+  processes any inbox item, by an event fork seeded from its journal (FM-AREQ25), into the template
+  of The call brief, plain words first", with the next item's brief prepared while the current one
+  is discussed. FM-AREQ25 lists the events that start a fork (an inbox item coming due, and so on).
+  "Brief this item for a call" is not among them, and nothing says:
+
+  - what such a fork may read (the item's session workspace only through a read-only snapshot);
+  - what it returns (the brief);
+  - how its snapshot's age is kept.
+
+  The prototype is =PoC/voice-mode/call-demo/brief_from_session.py=, which works from
+  =fleet-campaign harvest='s report and a =git archive= snapshot.
+
+* Expected
+
+  The Manager behaviour the approved mode relies on is specified by the Manager spec's owner.
+
+* Suggested direction
+
+  A Manager requirement for a "brief for a call" event fork. It takes the inbox item and a read-only
+  snapshot of the session's workspace, and returns a brief in the call brief template. It needs the
+  Manager spec owner's approval; this voice work does not edit Manager-Agent.md.

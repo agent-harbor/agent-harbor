@@ -124,3 +124,78 @@ def test_a_record_without_the_new_parts_still_reports(tmp_path):
     (call / "call.json").write_text(json.dumps(old))
     text = ca.report(call)
     assert "no trace in this record" in text and "## Verdict" in text and "no verdict.md" in text
+
+
+def test_single_voice_breaks_and_guessed_options_are_flagged():
+    # Window 3b, call 2: "The agent notes that ..." (a second agent heard in speech), and
+    # "That would mean choosing Option C" to "it should be optional" (it was opt-in within A).
+    rec = record()
+    rec["transcript"] += [
+        {"type": "transcript", "role": "user", "turn": 10, "text": "I like this, but it should be optional"},
+        {"type": "transcript", "role": "assistant", "turn": 10, "kind": "reply",
+         "text": "That would mean choosing Option C, where the backup only handles static keys."},
+        {"type": "transcript", "role": "assistant", "turn": 10, "kind": "note",
+         "text": "The agent notes that this can be an opt-in choice per account."},
+        {"type": "transcript", "role": "assistant", "turn": 10, "kind": "note",
+         "text": "It takes over within ten seconds, so the agent never notices."},
+        {"type": "transcript", "role": "user", "turn": 12, "text": "Okay, this makes sense."},
+        {"type": "transcript", "role": "assistant", "turn": 12, "kind": "reply", "text": "So: Option A. OK?"},
+        {"type": "transcript", "role": "user", "turn": 11, "text": "Explain option A."},
+        {"type": "transcript", "role": "assistant", "turn": 11, "kind": "reply", "text": "Option A means a second login."},
+    ]
+    assert ca.voice_breaks(rec) == [{"turn": 10, "text": "The agent notes that this can be an opt-in choice per account."}]
+    assert ca.guessed_options(rec) == [{"turn": 10, "user": "I like this, but it should be optional",
+                                        "reply": "That would mean choosing Option C, where the backup only handles "
+                                                 "static keys."}]
+    import json as _json, tempfile, pathlib
+    with tempfile.TemporaryDirectory() as d:
+        p = pathlib.Path(d) / "c"
+        p.mkdir()
+        (p / "call.json").write_text(_json.dumps(rec))
+        text = ca.report(p)
+    assert "## Single voice" in text and "The agent notes" in text
+    assert "named an option the user did not" in text and "Option C" in text
+
+
+def inbox_record():
+    """An inbox call of two items (call_server.py's record): per-item boundaries,
+    briefs, and every trace entry and transcript line tagged with its item."""
+    rec = record()
+    rec.update(arm="reset", order=[1, 0])
+    rec["items"] = [
+        {"n": 1, "title": "Who may withdraw terms", "started_rel": 0.0, "ended_rel": 10.0, "end_reason": "decided",
+         "decisions": ["Require the partner role."], "open": [],
+         "brief": "# Call brief: Who may withdraw terms\n\nWithdrawal needs the partner role; 1117 grants exist.\n"},
+        {"n": 2, "title": "Compiler ticks", "started_rel": 10.0, "ended_rel": 20.0, "end_reason": "user_next",
+         "decisions": [], "open": [],
+         "brief": "# Call brief: Compiler ticks\n\nThe recorder counts 2021 branches.\n"},
+    ]
+    rec["trace"] = [dict(e, item=1) for e in rec["trace"]] + [
+        mark("talker_audible_playback", 12.3, 0, response_id="o2", kind="opening", item=2)]
+    rec["transcript"] = [dict(e, item=1) for e in rec["transcript"]] + [
+        {"type": "transcript", "role": "assistant", "turn": 0, "kind": "opening", "item": 2,
+         "text": "Now the recorder: it counts 2021 branches, and like the partner role, 1117 grants."},
+    ]
+    return rec
+
+
+def test_each_item_reports_its_seam_and_the_facts_that_leaked_from_another_item():
+    rows = ca.items_report(inbox_record())
+    assert [r["n"] for r in rows] == [1, 2]
+    assert rows[0]["seam"] is None  # the first item follows the answer, not another item
+    assert round(rows[1]["seam"], 2) == 2.3  # end of item 1 -> the first audible word of item 2
+    leaks = {(leak["fact"], leak["from_item"]) for leak in rows[1]["leaks"]}
+    assert ("1117", 1) in leaks and ("partner", 1) in leaks
+    assert not any(leak["fact"] in ("2021", "recorder", "branches") for leak in rows[1]["leaks"])
+    assert rows[0]["leaks"] == []
+
+
+def test_the_report_has_an_items_section_for_an_inbox_call(tmp_path):
+    call = tmp_path / "call-3"
+    call.mkdir()
+    (call / "call.json").write_text(json.dumps(inbox_record()))
+    (call / "verdict-1.md").write_text("# Verdict\n\nDecision: Require the partner role.\n")
+    text = ca.report(call)
+    assert "## Items (reset arm, order [1, 0])" in text
+    assert "seam 2.30 s" in text and "leaked from item 1" in text and "1117" in text
+    assert "verdict-1.md" in text and "verdict-2.md: none" in text

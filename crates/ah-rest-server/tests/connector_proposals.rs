@@ -2223,6 +2223,577 @@ async fn an_escalated_capability_the_policy_denies_is_refused_by_the_server() {
 }
 
 // ---------------------------------------------------------------------------
+// Slice 5: the policy is consulted again before a person's approval takes
+// effect and before an approved call runs (`specs/Department-SaaS-Connectors.md`
+// § "Argument-conditioned selection (decision O)", "The server re-selects";
+// `specs/Interactive-Login-Requests.md` APR-AREQ10, "Held steps": "A pending
+// request whose capability becomes `denied` is rejected the same way [with
+// the note "denied by policy, revision N"] [...] Nothing is sent").
+// ---------------------------------------------------------------------------
+
+/// Change the tenant-default workspace policy that [`seed_policy`] recorded to
+/// `revision` with the admin `effects`, in place: what a later
+/// `PUT /api/v1/capability-policy/workspace` leaves (a second record would not
+/// be read, since a scope has one record, APR-AREQ11).
+async fn change_policy(state: &AppState, revision: u64, effects: Value) {
+    let tenant = tenant();
+    let store = ah_local_db::LoginRequestStore::new(state.db.as_ref(), &tenant);
+    let rows = store
+        .list(&ah_local_db::LoginRequestFilter {
+            kind: Some(ah_local_db::RequestKind::CapabilityPolicy),
+            ..Default::default()
+        })
+        .await
+        .expect("the policy records");
+    let row = rows
+        .into_iter()
+        .find(|row| {
+            row.approval
+                .clone()
+                .and_then(|value| serde_json::from_value::<CapabilityPolicyDocument>(value).ok())
+                .is_some_and(|document| {
+                    document.scope == PolicyScope::Workspace && document.workspace.is_none()
+                })
+        })
+        .expect("seed_policy recorded the workspace policy first");
+    store
+        .update_approval(row.id, move |_, document| {
+            let mut parsed: CapabilityPolicyDocument =
+                serde_json::from_value(document.clone()).expect("a policy document");
+            parsed.revision = revision;
+            parsed.policy.effects = serde_json::from_value(effects).expect("policy entries");
+            *document = serde_json::to_value(&parsed).expect("a policy document");
+            Ok(None)
+        })
+        .await
+        .expect("the policy changed");
+}
+
+/// Assert that `proposal` was rejected by the policy at `revision`, not by a
+/// person: the note APR-AREQ10 gives it, no person, a `policy:` subject, and
+/// nothing sent.
+fn assert_rejected_by_policy(proposal: &Proposal, revision: u64) {
+    assert_eq!(proposal.status, ProposalStatus::Rejected, "{proposal:?}");
+    assert_eq!(proposal.execution.state, "not_started", "{proposal:?}");
+    let decision = proposal.decision.as_ref().expect("a decision is recorded");
+    assert_eq!(
+        decision.note.as_deref(),
+        Some(format!("denied by policy, revision {revision}").as_str()),
+        "{proposal:?}"
+    );
+    assert!(decision.person.is_none(), "no person decided: {proposal:?}");
+    assert!(
+        decision.subject.starts_with("policy:")
+            && decision.subject.ends_with(&format!("@{revision}")),
+        "{proposal:?}"
+    );
+    assert!(decision.credential.is_none(), "{proposal:?}");
+}
+
+/// A proposal held under `approval` whose capability the policy then denies:
+/// the person's approval does not take effect. The decider is answered `403`
+/// `capability-denied` naming the capability, the key and the revision; the
+/// proposal is rejected by the policy with the note "denied by policy,
+/// revision N" (APR-AREQ10), and the connector is never called. A person may
+/// still reject a pending proposal as before, and a proposal approved while
+/// the policy was `approval` ran as it always did.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn a_pending_proposal_whose_capability_became_denied_is_not_approved_and_never_runs() {
+    let fx = fixture(
+        "a_pending_proposal_whose_capability_became_denied_is_not_approved_and_never_runs",
+        None,
+    );
+    let state = state(&fx, &refund_action(&fx, false)).await;
+    seed_policy(
+        &state,
+        1,
+        json!({ "payments.refund": { "effect": "approval" } }),
+    )
+    .await;
+
+    // Under `approval`, an approval runs the call as before.
+    let ran = create(&state, refund_request(json!({ "amount_usd": 5 }))).await.expect("held");
+    let ran = approve(&state, owner(), &ran.id, None).await.expect("approved under approval");
+    assert_eq!(ran.execution.state, "executed", "{ran:?}");
+    assert_eq!(fx.stub.effect_count(), 1);
+
+    let held = create(&state, refund_request(json!({ "amount_usd": 150 })))
+        .await
+        .expect("held");
+    let other = create(&state, refund_request(json!({ "amount_usd": 20 }))).await.expect("held");
+    change_policy(
+        &state,
+        2,
+        json!({ "payments.refund": { "effect": "denied" } }),
+    )
+    .await;
+
+    let refused = approve(&state, owner(), &held.id, Some("looks right"))
+        .await
+        .expect_err("the policy now denies the capability");
+    fx.note(format_args!("refused: {refused:?}"));
+    assert_denied(&refused, "payments.refund", "payments.refund", 2);
+    let after = show(&state, &held.id).await;
+    fx.note(format_args!("after: {after:?}"));
+    assert_rejected_by_policy(&after, 2);
+    let text = artifact_text(&fx, &held);
+    assert!(
+        text.contains("**rejected**") && text.contains("> denied by policy, revision 2"),
+        "{text}"
+    );
+    // Decided once: approving it again is a conflict, and sends nothing.
+    assert!(matches!(
+        approve(&state, owner(), &held.id, None).await,
+        Err(ServerError::Conflict(_))
+    ));
+
+    // A person may always reject.
+    let rejected = reject(&state, owner(), &other.id, Some("not needed"))
+        .await
+        .expect("a rejection is not affected by the policy");
+    assert_eq!(rejected.status, ProposalStatus::Rejected);
+    let decision = rejected.decision.expect("decided");
+    assert_eq!(decision.note.as_deref(), Some("not needed"));
+    assert_eq!(decision.subject, "owner");
+
+    assert_eq!(
+        fx.stub.effect_count(),
+        1,
+        "nothing more reached the connector"
+    );
+    assert_eq!(fx.stub.calls().len(), 1);
+}
+
+/// An approved call that has not run yet (its first send never connected) is
+/// re-checked before the executor sends it again. Once the policy denies its
+/// capability, it is a step "not yet run" (APR-AREQ10, "Held steps"):
+/// approving again sends nothing, the decider gets `403`
+/// `capability-denied`, and the proposal is rejected by the policy with the
+/// note "denied by policy, revision N", so a later loosening does not run it.
+/// An effect that may already have reached the receiver (`ambiguous`) is not
+/// a step "not yet run": it stays `ambiguous`, its reason naming the
+/// capability, and is never re-sent.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn an_approved_call_whose_capability_became_denied_before_it_runs_is_not_sent() {
+    let fx = fixture(
+        "an_approved_call_whose_capability_became_denied_before_it_runs_is_not_sent",
+        None,
+    );
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let down = vec![(
+        "stripe.refunds.create",
+        action_for(&format!("http://127.0.0.1:{port}/mcp"), false),
+    )];
+    let broken = file_backed_state(&fx, &down).await;
+    seed_policy(
+        &broken,
+        1,
+        json!({ "payments.refund": { "effect": "approval" } }),
+    )
+    .await;
+    let held = create(&broken, refund_request(json!({ "amount_usd": 10 }))).await.unwrap();
+    let first = approve(&broken, owner(), &held.id, None).await.expect("decision recorded");
+    assert_eq!(first.execution.state, "failed");
+    assert_eq!(first.execution.retryable, Some(true));
+
+    let healthy = file_backed_state(&fx, &refund_action(&fx, false)).await;
+    change_policy(
+        &healthy,
+        2,
+        json!({ "payments.refund": { "effect": "denied" } }),
+    )
+    .await;
+    let refused = approve(&healthy, owner(), &held.id, None)
+        .await
+        .expect_err("the policy now denies the capability");
+    fx.note(format_args!("refused: {refused:?}"));
+    assert_denied(&refused, "payments.refund", "payments.refund", 2);
+    let after = show(&healthy, &held.id).await;
+    fx.note(format_args!("after: {after:?}"));
+    assert_rejected_by_policy(&after, 2);
+    let text = artifact_text(&fx, &held);
+    assert!(
+        text.contains("**approved**")
+            && text.contains("**rejected**")
+            && text.contains("> denied by policy, revision 2"),
+        "{text}"
+    );
+    assert!(fx.stub.calls().is_empty(), "the connector was never called");
+
+    // Rejected: a later loosening does not run it.
+    change_policy(
+        &healthy,
+        3,
+        json!({ "payments.refund": { "effect": "approval" } }),
+    )
+    .await;
+    assert!(matches!(
+        approve(&healthy, owner(), &held.id, None).await,
+        Err(ServerError::Conflict(_))
+    ));
+    assert!(fx.stub.calls().is_empty(), "the connector was never called");
+
+    // An ambiguous effect stays ambiguous.
+    let fx = fixture(
+        "an_approved_call_whose_capability_became_denied_before_it_runs_is_not_sent",
+        None,
+    );
+    let state = state(&fx, &refund_action(&fx, false)).await;
+    seed_policy(
+        &state,
+        1,
+        json!({ "payments.refund": { "effect": "approval" } }),
+    )
+    .await;
+    let held = create(&state, refund_request(json!({ "amount_usd": 10 }))).await.unwrap();
+    fx.stub.lose_next_answers(1);
+    let lost = approve(&state, owner(), &held.id, None).await.expect("decision recorded");
+    assert_eq!(lost.execution.state, "ambiguous", "{lost:?}");
+    change_policy(
+        &state,
+        2,
+        json!({ "payments.refund": { "effect": "denied" } }),
+    )
+    .await;
+    let refused = approve(&state, owner(), &held.id, None).await.expect_err("denied");
+    assert_denied(&refused, "payments.refund", "payments.refund", 2);
+    let after = show(&state, &held.id).await;
+    fx.note(format_args!("ambiguous after: {after:?}"));
+    assert_eq!(after.execution.state, "ambiguous", "{after:?}");
+    let reason = after.execution.reason.as_deref().expect("a reason");
+    assert!(reason.contains("payments.refund"), "{reason}");
+    change_policy(
+        &state,
+        3,
+        json!({ "payments.refund": { "effect": "approval" } }),
+    )
+    .await;
+    let again = approve(&state, owner(), &held.id, None).await.expect("resumed");
+    assert_eq!(again.execution.state, "ambiguous", "never re-sent blindly");
+    assert_eq!(fx.stub.calls().len(), 1);
+}
+
+/// A call an earlier claim may have sent is never rejected as "nothing
+/// sent", even when a later claim that never connected overwrote the
+/// record's state with a retryable `failed`. Here the first claim was left by
+/// a stopped server (its effect-log entry never closed), the receiver is
+/// idempotent, so the next approval re-sends and the re-send never connects
+/// (`dispatch_failed`). Once the policy denies the capability, the next
+/// approval consults every earlier claim in the effect log: the call is kept
+/// `ambiguous`, naming the capability, it is not rejected, and it is not
+/// sent, then or after a loosening to a receiver registered as not
+/// idempotent.
+///
+/// The stopped claim is written through the proposal store with a decision
+/// an hour old, as `a_claim_left_by_a_stopped_server_is_recovered_from_the_database_after_a_restart`
+/// does: a server cannot be stopped mid-send in process, and the store's
+/// record is what a restarted server reads.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn a_call_an_earlier_claim_may_have_sent_is_kept_ambiguous_not_rejected() {
+    use ah_extensions::proposal::{Approver, EXECUTION_CLAIM_LEASE_SECONDS, Verdict};
+    use ah_rest_server::proposal_store::ProposalStore;
+
+    let fx = fixture(
+        "a_call_an_earlier_claim_may_have_sent_is_kept_ambiguous_not_rejected",
+        None,
+    );
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let down = vec![(
+        "stripe.refunds.create",
+        action_for(&format!("http://127.0.0.1:{port}/mcp"), true),
+    )];
+    let broken = file_backed_state(&fx, &down).await;
+    seed_policy(
+        &broken,
+        1,
+        json!({ "payments.refund": { "effect": "approval" } }),
+    )
+    .await;
+    let held = create(&broken, refund_request(json!({ "amount_usd": 10 }))).await.unwrap();
+    let an_hour_ago = chrono::Utc::now() - chrono::Duration::hours(1);
+    ProposalStore::new(&broken.db, ah_local_db::DEFAULT_TENANT_ID)
+        .update(&held.id, |record| {
+            record.decide(
+                &Approver {
+                    subject: "owner".to_string(),
+                    person: None,
+                },
+                Verdict::Approve,
+                None,
+                an_hour_ago,
+                EXECUTION_CLAIM_LEASE_SECONDS,
+            )
+        })
+        .await
+        .expect("store")
+        .expect("decided");
+
+    // The re-send to the idempotent receiver never connects.
+    let resent = approve(&broken, owner(), &held.id, None).await.expect("resumed");
+    fx.note(format_args!("resent: {resent:?}"));
+    assert_eq!(resent.execution.state, "failed", "{resent:?}");
+    assert_eq!(resent.execution.retryable, Some(true));
+
+    let healthy = file_backed_state(&fx, &refund_action(&fx, true)).await;
+    change_policy(
+        &healthy,
+        2,
+        json!({ "payments.refund": { "effect": "denied" } }),
+    )
+    .await;
+    let refused = approve(&healthy, owner(), &held.id, None).await.expect_err("denied");
+    fx.note(format_args!("refused: {refused:?}"));
+    assert_denied(&refused, "payments.refund", "payments.refund", 2);
+    let after = show(&healthy, &held.id).await;
+    fx.note(format_args!("after: {after:?}"));
+    assert_eq!(
+        after.status,
+        ProposalStatus::Approved,
+        "not rejected: {after:?}"
+    );
+    assert_eq!(after.execution.state, "ambiguous", "{after:?}");
+    let reason = after.execution.reason.as_deref().expect("a reason");
+    assert!(reason.contains("payments.refund"), "{reason}");
+    assert!(fx.stub.calls().is_empty(), "the connector was never called");
+
+    // Loosened, and the receiver no longer registered as idempotent: still
+    // never re-sent blindly.
+    change_policy(
+        &healthy,
+        3,
+        json!({ "payments.refund": { "effect": "approval" } }),
+    )
+    .await;
+    let plain = file_backed_state(&fx, &refund_action(&fx, false)).await;
+    let again = approve(&plain, owner(), &held.id, None).await.expect("resumed");
+    assert_eq!(again.execution.state, "ambiguous", "{again:?}");
+    assert!(fx.stub.calls().is_empty(), "never re-sent blindly");
+}
+
+/// The two re-checks judge an escalated call as `POST /api/v1/proposals` does
+/// (slice 4): without trusted option values, under the strictest effect of
+/// the rule's own capability and every `escalate` capability. A suggestion
+/// held while `docs.suggest` needed approval is refused once the policy is
+/// `{"docs.suggest": denied, "docs.suggest.legal": approval}`, both at the
+/// decision and before an approved call runs.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn an_escalated_call_is_rechecked_under_the_strictest_candidate_before_it_is_approved_or_run()
+{
+    let fx = fixture(
+        "an_escalated_call_is_rechecked_under_the_strictest_candidate_before_it_is_approved_or_run",
+        None,
+    );
+    install(&fx, "docs-suggest", DOCS_SUGGEST_TOML);
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let down = vec![(
+        "gdocs.suggestions.create",
+        action_for(&format!("http://127.0.0.1:{port}/mcp"), false),
+    )];
+    let broken = file_backed_state(&fx, &down).await;
+    seed_policy(
+        &broken,
+        1,
+        json!({ "docs.suggest": { "effect": "approval" } }),
+    )
+    .await;
+    let suggestion = || CreateProposalRequest {
+        extension: "docs-suggest".to_string(),
+        tool: "gdocs.suggestions.create".to_string(),
+        arguments: json!({ "document_id": "doc-1", "folder_id": "marketing", "text": "s" }),
+        session_id: SESSION.to_string(),
+        supporting_documents: Vec::new(),
+    };
+    let pending = create(&broken, suggestion()).await.expect("held");
+    let approved = create(&broken, suggestion()).await.expect("held");
+    let first = approve(&broken, owner(), &approved.id, None).await.expect("decision recorded");
+    assert_eq!(first.execution.state, "failed");
+    assert_eq!(first.execution.retryable, Some(true));
+
+    let healthy = file_backed_state(
+        &fx,
+        &[("gdocs.suggestions.create", action_for(&mcp(&fx), false))],
+    )
+    .await;
+    change_policy(
+        &healthy,
+        2,
+        json!({
+            "docs.suggest": { "effect": "denied" },
+            "docs.suggest.legal": { "effect": "approval" },
+        }),
+    )
+    .await;
+
+    let refused = approve(&healthy, owner(), &pending.id, None)
+        .await
+        .expect_err("the rule's own capability is denied");
+    fx.note(format_args!("decision: {refused:?}"));
+    assert_denied(&refused, "docs.suggest", "docs.suggest", 2);
+    assert_rejected_by_policy(&show(&healthy, &pending.id).await, 2);
+
+    let refused = approve(&healthy, owner(), &approved.id, None)
+        .await
+        .expect_err("the rule's own capability is denied before the run");
+    fx.note(format_args!("run: {refused:?}"));
+    assert_denied(&refused, "docs.suggest", "docs.suggest", 2);
+    assert_rejected_by_policy(&show(&healthy, &approved.id).await, 2);
+
+    // The refinement denied, the rule's own capability at approval: refused,
+    // naming the refinement.
+    change_policy(
+        &healthy,
+        3,
+        json!({ "docs.suggest": { "effect": "approval" } }),
+    )
+    .await;
+    let third = create(&healthy, suggestion()).await.expect("held under approval");
+    change_policy(
+        &healthy,
+        4,
+        json!({
+            "docs.suggest": { "effect": "approval" },
+            "docs.suggest.legal": { "effect": "denied" },
+        }),
+    )
+    .await;
+    let refused = approve(&healthy, owner(), &third.id, None)
+        .await
+        .expect_err("the refinement is denied");
+    assert_denied(&refused, "docs.suggest.legal", "docs.suggest.legal", 4);
+    assert_rejected_by_policy(&show(&healthy, &third.id).await, 4);
+    assert!(fx.stub.calls().is_empty(), "the connector was never called");
+}
+
+/// The re-checks fail closed when they cannot judge the call.
+///
+/// - **A connector, or a write-gated rule, gone from the store.** With no
+///   rule there is nothing to check the policy against, so the approval is
+///   refused before anything is claimed (`404` for a connector the store no
+///   longer holds, `422` for a tool it no longer holds as write-gated): the
+///   proposal stays pending and nothing is sent.
+/// - **A policy that cannot be read after the claim.** Nothing is sent: the
+///   execution is recorded as `failed`, retryable, with a `dispatch_failed`
+///   receipt whose response says the policy could not be read, the decider
+///   gets the error, and approving again once the policy can be read runs
+///   the call once.
+///
+/// The unreadable policy is a real database fault, not a stub: the policy
+/// records' table (`login_requests`) is renamed away between the approval
+/// that left the call unsent and the next approval, and renamed back after.
+/// No other step of an approval reads that table before the claim (the
+/// pre-approval check runs only on a pending proposal), so the failure lands
+/// exactly at the re-check before the send.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn the_rechecks_fail_closed_when_the_rule_or_the_policy_cannot_be_read() {
+    let fx = fixture(
+        "the_rechecks_fail_closed_when_the_rule_or_the_policy_cannot_be_read",
+        None,
+    );
+    install(&fx, "docs-suggest", DOCS_SUGGEST_TOML);
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let down = vec![(
+        "stripe.refunds.create",
+        action_for(&format!("http://127.0.0.1:{port}/mcp"), false),
+    )];
+    let broken = file_backed_state(&fx, &down).await;
+    seed_policy(
+        &broken,
+        1,
+        json!({ "payments.refund": { "effect": "approval" } }),
+    )
+    .await;
+
+    // The connector is gone from the store.
+    let suggestion = create(
+        &broken,
+        CreateProposalRequest {
+            extension: "docs-suggest".to_string(),
+            tool: "gdocs.suggestions.create".to_string(),
+            arguments: json!({ "document_id": "doc-1", "folder_id": "marketing", "text": "s" }),
+            session_id: SESSION.to_string(),
+            supporting_documents: Vec::new(),
+        },
+    )
+    .await
+    .expect("held");
+    std::fs::remove_dir_all(fx._home.path().join("extensions").join("docs-suggest")).unwrap();
+    let refused = approve(&broken, owner(), &suggestion.id, None)
+        .await
+        .expect_err("the connector is gone");
+    fx.note(format_args!("connector gone: {refused:?}"));
+    assert!(matches!(refused, ServerError::NotFound(_)), "{refused:?}");
+    let after = show(&broken, &suggestion.id).await;
+    assert_eq!(after.status, ProposalStatus::Pending, "{after:?}");
+    assert_eq!(after.execution.state, "not_started");
+
+    // The tool is no longer write-gated (the installed copy, which overrides
+    // the built-in one, now forbids it).
+    let refund = create(&broken, refund_request(json!({ "amount_usd": 10 }))).await.unwrap();
+    let forbidding = STRIPE_FINANCE_TOML
+        .replace(
+            "  { tool = \"stripe.refunds.create\", capability = \"payments.refund\", amount_field = \"$.amount_usd\", artifact_dir = \"departments/finance/outbox/refunds\" },\n",
+            "",
+        )
+        .replace("forbidden_tools = [\n", "forbidden_tools = [\n  \"stripe.refunds.create\",\n");
+    assert_ne!(forbidding, STRIPE_FINANCE_TOML);
+    install(&fx, "stripe-finance", &forbidding);
+    let refused = approve(&broken, owner(), &refund.id, None)
+        .await
+        .expect_err("the tool is no longer write-gated");
+    fx.note(format_args!("rule gone: {refused:?}"));
+    assert!(
+        matches!(refused, ServerError::UnprocessableEntity(_)),
+        "{refused:?}"
+    );
+    let after = show(&broken, &refund.id).await;
+    assert_eq!(after.status, ProposalStatus::Pending, "{after:?}");
+    assert_eq!(after.execution.state, "not_started");
+    install(&fx, "stripe-finance", STRIPE_FINANCE_TOML);
+
+    // An approved call left unsent, then a policy that cannot be read.
+    let first = approve(&broken, owner(), &refund.id, None).await.expect("decision recorded");
+    assert_eq!(first.execution.state, "failed");
+    assert_eq!(first.execution.retryable, Some(true));
+    let healthy = file_backed_state(&fx, &refund_action(&fx, false)).await;
+    sqlx::query("ALTER TABLE login_requests RENAME TO login_requests_away")
+        .execute(healthy.db.pool())
+        .await
+        .expect("the policy table renamed away");
+    let refused = approve(&healthy, owner(), &refund.id, None).await;
+    sqlx::query("ALTER TABLE login_requests_away RENAME TO login_requests")
+        .execute(healthy.db.pool())
+        .await
+        .expect("the policy table restored");
+    let refused = refused.expect_err("the policy cannot be read");
+    fx.note(format_args!("policy unreadable: {refused:?}"));
+    let after = show(&healthy, &refund.id).await;
+    fx.note(format_args!("after: {after:?}"));
+    assert_eq!(after.status, ProposalStatus::Approved, "{after:?}");
+    assert_eq!(after.execution.state, "failed");
+    assert_eq!(after.execution.retryable, Some(true), "nothing was sent");
+    let receipt = after.execution.receipt.as_ref().expect("a receipt");
+    assert_eq!(receipt.outcome, "dispatch_failed");
+    assert!(
+        receipt
+            .response
+            .as_str()
+            .is_some_and(|why| why.contains("capability policy could not be read")),
+        "{receipt:?}"
+    );
+    assert!(fx.stub.calls().is_empty(), "the connector was never called");
+
+    // Once the policy can be read, approving again runs it once.
+    let ran = approve(&healthy, owner(), &refund.id, None).await.expect("runs");
+    assert_eq!(ran.execution.state, "executed", "{ran:?}");
+    assert_eq!(fx.stub.effect_count(), 1);
+}
+
+// ---------------------------------------------------------------------------
 // Operator decision Q: on a single-user server the person's UI credentials
 // decide, the GUI token and the WebUI's session cookie, the cookie only under
 // the SDS5 CSRF rule (`specs/Department-SaaS-Connectors.md` § Approval

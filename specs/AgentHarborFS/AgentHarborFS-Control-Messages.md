@@ -195,8 +195,9 @@ Implementation status (2026-11-25): on Linux and macOS the interpose daemon
 enforces this section: the kernel-attested caller (pid, parent, uid and gid;
 a process not yet bound takes its nearest bound ancestor's binding by the
 kernel's parent links, also when a process between them never connected),
-the scoped endpoint (`branch.endpoint`, served beside the daemon's socket
-and revoked when its branch is deleted), `bound_connection_rebind`,
+the scoped endpoint (`branch.endpoint`, served beside the daemon's socket,
+or under a short per-user directory in `/tmp` when a path beside it would
+not fit a Unix socket path, and revoked when its branch is deleted), `bound_connection_rebind`,
 `outside_branch_scope`, `branch_policy_inherited`, `own_branch_immutable`
 (`branch.delete`, `close_session`), `daemon_scope_refused` (`interpose.set`,
 `snapshot.export` and its release, the `daemon_state.*` queries and

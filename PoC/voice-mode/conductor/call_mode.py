@@ -74,16 +74,23 @@ _END = re.compile(
 END_REPLY_GRACE_SECS = 10.0
 DEFAULT_MAX_DURATION_SECS = 600.0
 
+# The opening's shape (window 3b, the operator, 2026-11-26: "I need to [be]
+# given a bit more context in the opening sentence"): who is calling and what
+# about, then why it matters, then the question; never a question first.
 _OPENING_URGENT = (
-    "[call opens] The user has just answered this urgent call. Speak first. In one sentence, say why "
-    "this call cannot wait, from the brief's Why now, in plain words; then ask the brief's first question "
-    "in one short sentence, in plain words, and end with: \"If this can wait, say later.\" Name no "
-    "identifier."
+    "[call opens] The user has just answered this urgent call and has not heard anything yet. Speak first, "
+    "now. First sentence: who is calling and what about, in plain words, from the brief's plain words or "
+    "Situation (for example: \"Hi, it's Harbor, calling about [the subject]: [what is waiting on the "
+    "user].\"). Do not ask anything in the first sentence. Then, in one sentence, why it matters and why it "
+    "cannot wait, from the brief's Why now. Then ask the brief's first question in one short sentence, in "
+    "plain words, and end with: \"If this can wait, say later.\" Name no identifier."
 )
 _OPENING_REQUEST = (
-    "[call opens] The user has just accepted this call request. Speak first. In one sentence, state the "
-    "brief's Situation in plain words; then ask the brief's first question in one short sentence, in plain "
-    "words. Name no identifier."
+    "[call opens] The user has just accepted this call request and has not heard anything yet. Speak first, "
+    "now. First sentence: who is calling and what about, in plain words, from the brief's plain words or "
+    "Situation (for example: \"Hi, it's Harbor, calling about [the subject]: [what is waiting on the "
+    "user].\"). Do not ask anything in the first sentence. Then, in one sentence, why it matters. Then ask the "
+    "brief's first question in one short sentence, in plain words. Name no identifier."
 )
 
 
@@ -102,20 +109,41 @@ DECISION_CLAUSE = (
 
 # The plain voice (the operator's verdict after window 2, 2026-11-26: "PR
 # numbers, etc, are meaningless in this context ... speak in terms of why
-# the decision at hand matters and what it consists of"), and no promise of
-# what no one on the call can do (window 2's "Let me check if it has merged":
-# the thinking assistant reads the brief and the workspace, and has no
-# network or shell to look anything up).
+# the decision at hand matters and what it consists of"), and one mind
+# (question 5, S3, the operator, 2026-11-26: "We want to create the
+# illusion of talking to a single brain"): speech never mentions a thinking
+# assistant or handing anything on; the talker says "Let me check" or "Let
+# me think about this", and the call keeps that promise (FOLLOW_UP below).
 PLAIN_VOICE_CLAUSE = (
     "\n\nSpeak in plain words, as to a busy person who cannot see the brief: say why the decision matters "
     "and what each option means for the user, from the brief's plain words when it has them. Do not read "
     "out identifiers: pull request or issue numbers, commit hashes or revisions, file names or paths, task, "
     "milestone or question ids, configuration keys, host names. Say what each stands for instead (\"the "
     "change to the voice server\"), unless the user asks for the identifier itself; then give it exactly as "
-    "the brief writes it. Never promise to check, look up or do anything yourself. When the brief does not "
-    "answer a question, say you will pass it to the thinking assistant; when it is something no one on the "
-    "call can find out now (a live status, a merge, a running job), say you cannot check that on this call."
+    "the brief writes it. You and everything that helps you are one mind to the user: Never mention an "
+    "assistant, an agent, a colleague or anyone you would pass a question to. When the brief does not answer "
+    "a question, say \"Let me check.\" or \"Let me think about this.\" and stop there; what you find will "
+    "reach you, and you tell it as your own: never say \"the agent\", \"the assistant\" or \"they found\"; say "
+    "\"I checked\" or just say it. When the user proposes something that is not plainly one of the brief's "
+    "options (a variant, a condition, a different framing), do not map it to an option yourself: say \"Let me "
+    "think about this.\""
 )
+
+# The call's note item (window 3b: the cascade said "The agent notes that ...").
+# The "[from the agent]" prefix is the one the pre-registered talker prompt
+# knows (notes.NOTE_TEMPLATE, which VUC-C9 pins and is not edited); the rest
+# tells the talker the finding is its own.
+CALL_NOTE_TEMPLATE = ("[from the agent] {note}\n(This is what you found yourself. Tell the user now, briefly, in "
+                      "your own words and in your own voice; never mention the agent or anyone else.)")
+OPENING_GRACE_SECS = 1.0  # the opening is not cut by speech until it has been heard this long
+
+# Every "let me check" is a promise the call keeps (S3 (ii) as the operator
+# redirected it): when the thinking assistant has nothing for that turn, this
+# reaches the talker as a finding, and the question is recorded as open.
+PROMISE = re.compile(r"\b(let me (check|think|look|find out|see)|i'?ll (check|look|find out|come back)|one moment)\b",
+                     re.IGNORECASE)
+FOLLOW_UP = ("I couldn't find that just now. Tell the user, in your own words, that you will come back to it "
+             "after the call.")
 
 
 def call_talker_instructions(name: str) -> str:
@@ -135,6 +163,48 @@ def opening_text(kind: str) -> str:
 def wants_to_end(text: str) -> bool:
     """Whether the user's words end the call (an end phrase, as a phrase of its own)."""
     return bool(text) and _END.search(text.strip()) is not None
+
+
+# The inbox call (specs/Voice-Channel.md § The Inbox Voice Mode): the user may
+# skip an item or move on. Only an utterance that is the phrase itself counts,
+# so "what happens next?" or "the next step" does not move the call on.
+_NEXT = re.compile(
+    r"^\s*(?:(?:ok(?:ay)?|alright|right|so|fine|good)[,.!]?\s*)?(?:let'?s\s+)?(?:go\s+(?:on\s+)?to\s+the\s+)?"
+    r"(?:next(?:\s+(?:item|one|question))?|skip(?:\s+(?:it|this(?:\s+one)?))?|move\s+on"
+    r"(?:\s+to\s+the\s+next(?:\s+(?:item|one))?)?)(?:\s*,?\s*please)?\s*[.!]?\s*$",
+    re.IGNORECASE,
+)
+
+
+def wants_next(text: str) -> bool:
+    """Whether the user's words move an inbox call on to its next item."""
+    return bool(text) and _NEXT.match(text.strip()) is not None
+
+
+def next_item_text(n: int, of: int) -> str:
+    """The system item that opens item `n` of `of` (the opening rule, Voice-Channel.md
+    S3 (iii), approved 2026-11-26: who and what, why it matters, then the question)."""
+    return (f"[next item] The previous item is finished. The call now turns to item {n} of {of}; its brief is "
+            "the latest \"[call brief]\" note, which replaces the earlier one. Speak first, now: in a few words, "
+            "say you are moving on to the next item; then, in plain words, what this item is about, with no "
+            "question in that sentence; then why it matters; then ask its first question in one short sentence. "
+            "Name no identifier.")
+
+
+def so_far_text(done: list[dict], next_n: int, of: int) -> str:
+    """The "so far" stitch at the head of a reset item (Voice-Channel.md § The Inbox
+    Voice Mode): the items done, their decisions and what stayed open.
+
+    done: [{"title", "decisions": [text], "open": [text]}], in the call's order."""
+    parts = []
+    for item in done:
+        line = f"{item['title']}: " + (f"decided: {' '.join(item['decisions'])}" if item.get("decisions")
+                                       else "no decision")
+        if item.get("open"):
+            line += f"; open: {' '.join(item['open'])}"
+        parts.append(line)
+    return (f"[so far] This call has covered {len(done)} item(s): " + " | ".join(parts)
+            + f". Now comes item {next_n} of {of}. Mention what was decided only if the user asks.")
 
 
 LATE_SECS = 0.1  # a chunk counts as late when it comes more than this after the audio before it ran out
@@ -204,7 +274,7 @@ class CallConductor(Conductor):
 
     def __init__(self, args, talker, stt, brain, timeline, detector, *, kind, summary, emit,
                  max_duration=DEFAULT_MAX_DURATION_SECS, stt_ids=(), record=None, screen_sources=None,
-                 primed=False):
+                 primed=False, multi=False, opening=None, stitch=None):
         if kind not in KINDS:
             raise ValueError(f"kind {kind!r} is not one of {', '.join(KINDS)}")
         if not summary or not summary.strip():
@@ -215,6 +285,21 @@ class CallConductor(Conductor):
         # The brief item is already in the talker's conversation (call_server.py
         # prepared and warmed the talker while the call rang): Answer sends the opening only.
         self.primed = primed
+        # An inbox call (call_server.py): this conductor runs one item of several
+        # (the reset arm) or all of them (the long arm). It reports an item as
+        # done ({"type": "item_done", "reason": "decided" | "user_next"}) once the
+        # user has confirmed a decision on it or asked to move on, and the reply
+        # has been heard; the server moves the call on. `opening` replaces the
+        # call's opening item (a later item's, next_item_text); `stitch` is the
+        # "so far" item sent before it.
+        self.multi = multi
+        self.opening = opening
+        self.stitch = stitch
+        self.next_turn = None  # the turn whose words were a "next" phrase
+        self.item_decided = False
+        self.item_done_sent = False
+        self.item_decisions: list[str] = []
+        self.opening_from = None  # when this item's opening was asked for (its timing counts from it)
         self._page_emit = emit
         self.answered_at = None
         self.kind = kind
@@ -229,9 +314,15 @@ class CallConductor(Conductor):
         self.ended_event = asyncio.Event()
         self.refused_frames = 0
         self.decisions: list[dict] = []  # confirmed decisions, in order: {"turn", "text", "t"}
+        # Promises kept (PROMISE): the turns whose reply promised to check, the brain's
+        # outcome per turn, and what stayed open: [{"turn", "question"}], for the verdict.
+        self.promised: dict[int, str] = {}
+        self.brain_outcome: dict[int, str] = {}
+        self.open_items: list[dict] = []
         self.end_turn = None  # the turn whose words were an end phrase
         self._timers: list[asyncio.Task] = []
         self.state = None
+        self.note_template = CALL_NOTE_TEMPLATE
         super().__init__(args, talker, stt, brain, timeline, detector, screen_sources=screen_sources)
 
     def audio_stats(self) -> dict:
@@ -269,13 +360,48 @@ class CallConductor(Conductor):
             return
         self.answered = True
         self.answered_at = time.time() if at is None else at
+        self.opening_from = self.answered_at
         self._set_state("connected")
         if not self.primed:
             await self.talker.inject_text(brief_item(self.summary), role="system", respond=False)
+        if self.stitch:
+            await self.talker.inject_text(self.stitch, role="system", respond=False)
         self.requests.append({"kind": "opening", "turn": 0})
-        await self.talker.inject_text(opening_text(self.kind), role="system", respond=True)
+        await self.talker.inject_text(self.opening or opening_text(self.kind), role="system", respond=True)
         if self.max_duration:
             self._timers.append(asyncio.create_task(self._end_after(self.max_duration, "max_duration")))
+
+    async def next_item(self, summary, n, of):
+        """The long arm: the same talker conversation moves to item `n` of `of`:
+        its brief as a new brief item, then its opening (next_item_text)."""
+        if self.ended:
+            return
+        self.summary = summary
+        self.next_turn, self.item_decided, self.item_done_sent = None, False, False
+        self.item_decisions = []
+        self.opening_from = time.time()
+        await self.talker.inject_text(brief_item(summary), role="system", respond=False)
+        self.requests.append({"kind": "opening", "turn": self.turn_no})
+        await self.talker.inject_text(next_item_text(n, of), role="system", respond=True)
+
+    def _maybe_item_done(self):
+        """An inbox item is done once its decision is confirmed or the user asked to
+        move on, and nothing more is being said: no reply pending, nothing playing."""
+        if not self.multi or self.item_done_sent or self.ended:
+            return
+        if self.next_turn is not None:
+            replies = [r for r in self.responses.values() if r["kind"] == "reply" and r["turn"] == self.next_turn]
+            if not (replies and all(r.get("done") for r in replies)) or self.player.playing:
+                return
+            reason = "user_next"
+        elif self.item_decided:
+            if self.player.playing or self.requests or self.talker_busy:
+                return
+            reason = "decided"
+        else:
+            return
+        self.item_done_sent = True
+        self.emit({"type": "item_done", "reason": reason, "decisions": list(self.item_decisions)})
 
     async def end(self, reason: str):
         """End the call with `reason`; a call ends once."""
@@ -306,6 +432,23 @@ class CallConductor(Conductor):
             self.refused_frames += 1
             return
         await super().on_frame(frame)
+
+    async def barge_in(self):
+        """Speech while the talker is busy. The opening is not cut by a "hello" before it
+        has been heard (window 3b, call 1: the operator's "Hello!" cancelled it): the
+        user's words are answered after it."""
+        if any(r.get("kind") == "opening" for r in self.requests):  # asked for, not started yet
+            self.mark("opening_protected", time.time(), self.turn_no, response_id=None, heard_secs=0.0)
+            return
+        for rid, resp in self.responses.items():
+            if resp.get("kind") != "opening" or resp.get("interrupted"):
+                continue
+            heard = self.player.played_ms(rid) / 1000
+            playing = not resp.get("done") or self.player.current == rid or self.player.queued_bytes > 0
+            if playing and heard < OPENING_GRACE_SECS:
+                self.mark("opening_protected", time.time(), self.turn_no, response_id=rid, heard_secs=heard)
+                return
+        await super().barge_in()
 
     async def talker_loop(self):
         await super().talker_loop()
@@ -346,17 +489,23 @@ class CallConductor(Conductor):
                 self._timers.append(asyncio.create_task(
                     self._end_after(END_REPLY_GRACE_SECS, "user_requested")))
                 self._maybe_end_after_reply()
+            elif self.multi and wants_next(text) and self.next_turn is None:
+                self.next_turn = event.get("turn")
+                self._maybe_item_done()
         elif stage == "talker_response_done":
             text = (event.get("text") or "").strip()
             if text:
                 self.emit({"type": "transcript", "role": "assistant", "turn": event.get("turn"),
                            "kind": event.get("kind"), "text": text, "interrupted": bool(event.get("cut"))})
+            if event.get("kind") == "reply" and event.get("turn") and PROMISE.search(text):
+                self._promise(event["turn"])
         elif stage == "talker_audible_playback":
             # Per-turn latency (what the demo is for: the pace of the conversation):
             # end of speech (the VAD's) -> the first audible sample of the reply or the finding.
             turn, kind = event.get("turn"), event.get("kind")
-            if kind == "opening" and self.answered_at:
-                self.emit({"type": "timing", "turn": 0, "what": "opening", "secs": round(event["t"] - self.answered_at, 3)})
+            if kind == "opening" and self.opening_from:
+                self.emit({"type": "timing", "turn": 0, "what": "opening",
+                           "secs": round(event["t"] - self.opening_from, 3)})
             elif kind in ("reply", "note"):
                 eos = (self.turns.get(turn) or {}).get("eos")
                 if eos:
@@ -371,6 +520,11 @@ class CallConductor(Conductor):
             self.emit({"type": "brain", "turn": event.get("turn"), "state": "asked",
                        "question": " ".join(a for a in asked if a).strip()})
         elif stage == "brain_done":
+            turn = event.get("turn")
+            if turn:
+                self.brain_outcome[turn] = "finding" if event.get("note") else "nothing"
+                if turn in self.promised and not event.get("note"):
+                    self._keep_promise(turn)
             outcome = {"type": "brain", "turn": event.get("turn"), "secs": round(event.get("secs") or 0.0, 3)}
             if event.get("status") not in (None, "completed"):
                 outcome.update(state="failed", status=event.get("status"))
@@ -383,6 +537,24 @@ class CallConductor(Conductor):
         elif stage == "brain_note_dropped":
             self.emit({"type": "brain", "turn": event.get("turn"), "state": "dropped", "text": event.get("note")})
 
+    def _promise(self, turn):
+        """The reply to `turn` promised to check: keep it if the brain already had nothing."""
+        if turn in self.promised:
+            return
+        self.promised[turn] = (self.turns.get(turn) or {}).get("text") or ""
+        if self.brain_outcome.get(turn) == "nothing":
+            self._keep_promise(turn)
+
+    def _keep_promise(self, turn):
+        """Nothing was found for a promised check: say so in the one voice, and record it as open."""
+        if any(o["turn"] == turn for o in self.open_items):
+            return
+        item = {"turn": turn, "question": self.promised.get(turn, "")}
+        self.open_items.append(item)
+        self.emit({"type": "open", **item})
+        self._schedule_note(FOLLOW_UP, turn)
+        asyncio.get_running_loop().create_task(self.maybe_deliver())
+
     def _decision(self, event):
         if event.get("decision"):
             # The decision contract: the brain reports a decision only after
@@ -390,6 +562,10 @@ class CallConductor(Conductor):
             decision = {"turn": event.get("turn"), "text": event["decision"], "t": event["t"]}
             self.decisions.append(decision)
             self.emit({"type": "decision", "turn": decision["turn"], "text": decision["text"]})
+            if self.multi:
+                self.item_decisions.append(decision["text"])
+                self.item_decided = True
+                self._maybe_item_done()
 
     def _on_play_drained(self, tag, now):
         super()._on_play_drained(tag, now)
@@ -397,6 +573,7 @@ class CallConductor(Conductor):
         if resp is not None and resp.get("done") and self.answered and not self.ended:
             self._set_state("listening")
             self._maybe_end_after_reply()
+            self._maybe_item_done()
 
     def _maybe_end_after_reply(self):
         """After an end phrase: end once the talker's reply to it has been heard."""

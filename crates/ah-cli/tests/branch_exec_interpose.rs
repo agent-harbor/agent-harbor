@@ -23,7 +23,7 @@
 //! and the real interpose shim. Linux only for now: the macOS cells need a
 //! macOS host (and `sandbox-tools`), which this suite does not run on.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use ah_process_output::{ReliableOutput, ReliableWaitWithOutput};
 use std::path::{Path, PathBuf};
@@ -137,6 +137,47 @@ impl World {
         self.ok(&format!("exec in {b}: {script}"), &out)
     }
 
+    /// A second git repository in this world, beside `source`.
+    fn add_source(&self, name: &str) -> PathBuf {
+        let source = self._dir.path().join(name);
+        std::fs::create_dir(&source).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.email", "test@example.com"],
+            &["config", "user.name", "Test User"],
+            &["config", "commit.gpgsign", "false"],
+        ] {
+            git(&source, args);
+        }
+        std::fs::write(source.join("README.md"), format!("# {name}\n")).unwrap();
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "-q", "-m", "init"]);
+        source
+    }
+
+    /// `ah branch create --fs-snapshots agentharborfs-interpose --json` of
+    /// `source` as production runs it: no runtime hint, so each create asks
+    /// the supervisor for a fresh session under `$XDG_RUNTIME_DIR`, which is
+    /// `runtime` (a private directory of this world's).
+    fn create_unhinted(&self, source: &Path, runtime: &Path) -> serde_json::Value {
+        let out = self
+            .ah()
+            .env_remove("AGENTHARBORFS_INTERPOSE_RUNTIME_DIR_HINT")
+            .env("XDG_RUNTIME_DIR", runtime)
+            .args([
+                "branch",
+                "create",
+                "--json",
+                "--working-copy",
+                "cow-overlay",
+            ])
+            .args(["--fs-snapshots", "agentharborfs-interpose", "--cwd"])
+            .arg(source)
+            .reliable_output()
+            .unwrap();
+        json(&self.ok("branch create (interpose, no runtime hint)", &out))
+    }
+
     fn delete(&self, b: &str) {
         let out = self.ah().args(["branch", "delete", b]).reliable_output().unwrap();
         self.ok(&format!("branch delete {b}"), &out);
@@ -188,6 +229,65 @@ fn f1_interpose_branch_outlives_its_creator() {
     world.delete(&b);
     let out = world.exec_sh(&b, "true");
     assert!(!out.status.success(), "a deleted branch cannot be entered");
+}
+
+/// Two interpose branches of two repositories, and a second one of the
+/// first repository, each created as production does (no runtime hint):
+/// every branch stays enterable after the later creates, deleting one leaves
+/// the others, and once all are deleted their sessions are gone and so are
+/// their runtime directories (`specs/CLI/snapshot.md` § `ah branch exec`,
+/// "The binding belongs to the branch";
+/// `issues/2026-11-26-the-interpose-supervisor-serves-one-session-so-a-second-interpose-branch-ends-the-first.org`).
+/// Red before: the second create replaced the first branch's session, so
+/// `exec` of the first branch failed (its daemon and socket were gone), and
+/// a deleted branch's runtime directory stayed behind.
+#[test]
+fn f1_interpose_branches_of_two_repositories_keep_their_sessions() {
+    let world = World::new("two-repos");
+    let other = world.add_source("ws2");
+    // A short root, as `/run/user/<uid>` is: the session's socket goes
+    // below `<runtime>/agentharborfs-interpose-sessions/agentharborfs-driver-*/`
+    // and must fit a Unix socket path (`unix(7)`), which the test's own
+    // temporary directory does not leave room for.
+    let runtime_dir = tempfile::Builder::new()
+        .prefix("wa3b-xdg-")
+        .tempdir_in("/tmp")
+        .expect("short runtime directory");
+    let runtime = runtime_dir.path().to_path_buf();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let a = id(&world.create_unhinted(&world.source, &runtime));
+    world.exec_ok(&a, "echo a > f");
+    let b = id(&world.create_unhinted(&other, &runtime));
+    world.exec_ok(&b, "echo b > f");
+    let a2 = id(&world.create_unhinted(&world.source, &runtime));
+    world.exec_ok(&a2, "echo a2 > f");
+
+    assert_eq!(
+        world.exec_ok(&a, "cat f"),
+        "a\n",
+        "A keeps its session after later creates"
+    );
+    assert_eq!(world.exec_ok(&b, "cat f"), "b\n", "B keeps its session");
+    assert_eq!(world.exec_ok(&a2, "cat f"), "a2\n", "A2 keeps its session");
+    assert!(!world.source.join("f").exists() && !other.join("f").exists());
+
+    world.delete(&b);
+    assert_eq!(world.exec_ok(&a, "cat f"), "a\n", "deleting B leaves A");
+    assert_eq!(world.exec_ok(&a2, "cat f"), "a2\n", "deleting B leaves A2");
+    world.delete(&a);
+    world.delete(&a2);
+
+    let sessions = runtime.join("agentharborfs-interpose-sessions");
+    let left: Vec<PathBuf> = std::fs::read_dir(&sessions)
+        .map(|dir| dir.flatten().map(|entry| entry.path()).collect())
+        .unwrap_or_default();
+    assert!(
+        left.is_empty(),
+        "every session's runtime directory is reclaimed with it: {left:?}"
+    );
 }
 
 /// A grandchild of `CMD` writes into the branch; two concurrent `ah branch
@@ -245,6 +345,7 @@ fn f1_branch_exec_binds_cmd_and_its_descendants() {
     world.delete(&other);
 }
 
+#[cfg(target_os = "linux")]
 /// Linux: a bound `sh` starting a statically linked image fails with
 /// `EPERM`, naming the image, and `ah branch exec <id> -- <static>` exits
 /// 126. Nothing is written to the source. Red before: the static image ran
@@ -363,6 +464,7 @@ fn f1_post_create_hook_runs_bound() {
 
 /// `ah branch exec <id> -- ah sandbox --mode static -- sh -c 'echo z > n'`
 /// writes `n` into the branch, and the source has no `n`.
+#[cfg(target_os = "linux")]
 #[test]
 fn f1_nested_sandbox_keeps_the_binding() {
     let world = World::new("nested-sandbox");
@@ -482,4 +584,91 @@ fn a2_refusals_over_the_interpose_path_exit_1() {
     world.exec_ok(&sibling, "true");
     world.delete(&b);
     world.delete(&sibling);
+}
+
+/// macOS: a bound `sh` starting a SIP-protected image (`/bin/ls`, which
+/// `dyld` would start without the shim) fails, naming the image, and
+/// `ah branch exec <id> -- /bin/ls` exits 126; `sh` itself is the packaged
+/// `sandbox-tools` one, which `ah branch exec` puts first on `PATH`.
+/// Nothing is written to the source.
+#[cfg(target_os = "macos")]
+#[test]
+fn f1_bound_tree_refuses_an_image_the_shim_cannot_load_macos() {
+    let world = World::new("sip-image");
+    let b = id(&world.create(&[]));
+    let before: Vec<_> = std::fs::read_dir(&world.source)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    let out = world.exec_sh(&b, "rc=0; /bin/ls >/dev/null || rc=$?; echo status=$rc");
+    let stdout = world.ok("sh starting a SIP-protected image", &out);
+    assert_eq!(
+        stdout, "status=126\n",
+        "the shell reports the refused start"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("/bin/ls") && stderr.contains("SIP-protected"),
+        "the refusal names the image: {stderr}"
+    );
+    let direct = world
+        .ah()
+        .args(["branch", "exec", &b, "--", "/bin/ls"])
+        .reliable_output()
+        .unwrap();
+    assert_eq!(
+        direct.status.code(),
+        Some(126),
+        "{}",
+        String::from_utf8_lossy(&direct.stderr)
+    );
+    let after: Vec<_> = std::fs::read_dir(&world.source)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(before, after, "nothing is written to the source");
+    world.delete(&b);
+}
+
+/// macOS: with FSKit reported unavailable (the provider's debug-build test
+/// seam, `AGENTHARBORFS_TEST_FSKIT_UNAVAILABLE`, so the host's FSKit
+/// extension is left alone), `ah branch create --fs-snapshots agentharborfs`
+/// resolves to the interpose transport and records an interpose binding,
+/// and the branch is entered bound. The resolution itself is
+/// `f1_macos_auto_without_fskit_resolves_interpose`
+/// (`crates/ah-fs-snapshots/src/agentharborfs.rs`).
+#[cfg(target_os = "macos")]
+#[test]
+fn f1_macos_auto_without_fskit_records_an_interpose_binding() {
+    let world = World::new("auto-no-fskit");
+    let out = world
+        .ah()
+        .env(
+            "AGENTHARBORFS_TEST_FSKIT_UNAVAILABLE",
+            "reported unavailable by the test",
+        )
+        .args([
+            "branch",
+            "create",
+            "--json",
+            "--working-copy",
+            "cow-overlay",
+        ])
+        .args(["--fs-snapshots", "agentharborfs", "--cwd"])
+        .arg(&world.source)
+        .reliable_output()
+        .unwrap();
+    let created = json(&world.ok("branch create (agentharborfs, FSKit unavailable)", &out));
+    let binding = &created["interpose"];
+    assert!(
+        binding["endpoint"].is_string() && binding["branch_id"].is_string(),
+        "auto without FSKit records an interpose binding: {created:#}"
+    );
+    let b = id(&created);
+    world.exec_ok(&b, "echo m > f");
+    assert_eq!(world.exec_ok(&b, "cat f"), "m\n");
+    assert!(!world.source.join("f").exists(), "the source is untouched");
+    world.delete(&b);
 }

@@ -193,8 +193,8 @@ pub enum Numbering {
 /// `ah_hub_topic_history_only_total`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HistoryOnlyReason {
-    /// A producer frame skipped a number (an in-VM or import upload, whose
-    /// numbers are not contiguous over events).
+    /// The hub's own event was numbered below an event the topic already
+    /// published (a restart's floor was wrong).
     Gap,
     /// Producer frames reached a topic the store numbers (an odd import).
     SourceChanged,
@@ -212,6 +212,9 @@ impl HistoryOnlyReason {
         }
     }
 }
+
+/// How often the server sweeps ended topics ([`ActiveSessions::spawn_eviction`]).
+pub const EVICTION_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Events dropped from a lagging subscriber's channel, over the process'
 /// life (HHP-M4 F6: slow consumers are counted, never silently dropped).
@@ -612,6 +615,16 @@ pub struct ActiveSession {
     /// the blocking pool (`spawn_blocking`, or a writer's dedicated thread),
     /// never on a Tokio worker: it is held across file I/O and `fsync`.
     writer: Mutex<Option<ActiveSessionWriter>>,
+    /// Bumped each time an event reaches the session's recording through the
+    /// store (an upload, or the hub's own event mirrored there), so a reader
+    /// that follows the recording (the legacy stream's tail) reads it at once
+    /// instead of on its next poll. A `watch`: a bump between two reads is
+    /// never missed.
+    recorded: watch::Sender<u64>,
+    /// The session's latest cache-warmth estimate (HHP-M4 F7), routed here
+    /// from the tracker's one channel ([`ActiveSessions::spawn_warmth_router`]);
+    /// its own channel, so a publish does not wake warmth watchers.
+    warmth: watch::Sender<Option<Arc<ah_rest_api_contract::SessionCacheWarmthEvent>>>,
     /// What a recording append needs to know about the session (HHP-M5,
     /// owned by ingest: [`crate::ingest_facts`]).
     ingest: crate::ingest_facts::IngestSlot,
@@ -653,6 +666,8 @@ impl ActiveSession {
             tx,
             durable_offset: AtomicU64::new(0),
             writer: Mutex::new(None),
+            recorded: watch::channel(0).0,
+            warmth: watch::channel(None).0,
             ingest: crate::ingest_facts::IngestSlot::default(),
         }
     }
@@ -816,10 +831,10 @@ impl ActiveSession {
                 Some(last) if seq <= last => {
                     return fanout.ring.iter().rev().find(|e| e.id == EventId::from(seq)).cloned();
                 }
-                Some(last) if seq > last + 1 => {
-                    fanout.turn_history_only(&self.id, &self.tx, HistoryOnlyReason::Gap);
-                    return None;
-                }
+                // A later number, contiguous or not: an uploader may number
+                // every frame it sends, not only the events (the in-VM
+                // uploader, an import), and history gives each upload the
+                // same `event_idx`, so ids still agree.
                 Some(_) => {}
                 None => {
                     // The first producer event this topic sees: everything
@@ -1052,9 +1067,38 @@ impl ActiveSession {
         (next > 1).then(|| next - 1)
     }
 
+    /// An event reached the session's recording: wake its recording readers.
+    pub fn notify_recorded(&self) {
+        self.recorded.send_modify(|count| *count = count.wrapping_add(1));
+    }
+
+    /// A receiver told each time an event reaches the session's recording.
+    pub fn watch_recorded(&self) -> watch::Receiver<u64> {
+        self.recorded.subscribe()
+    }
+
+    /// Set the session's latest cache-warmth estimate; watchers are told.
+    pub fn set_warmth(&self, update: ah_rest_api_contract::SessionCacheWarmthEvent) {
+        self.warmth.send_replace(Some(Arc::new(update)));
+    }
+
+    /// A receiver told of every later warmth change of this session.
+    pub fn watch_warmth(
+        &self,
+    ) -> watch::Receiver<Option<Arc<ah_rest_api_contract::SessionCacheWarmthEvent>>> {
+        self.warmth.subscribe()
+    }
+
     /// The live subscriber count.
     pub fn subscriber_count(&self) -> usize {
         self.tx.receiver_count()
+    }
+
+    /// The events the broadcast channel holds for its slowest subscriber
+    /// (at most [`ActiveSessionConfig::channel_capacity`]).
+    #[cfg(test)]
+    pub(crate) fn queued_events(&self) -> usize {
+        self.tx.len()
     }
 
     /// The recording byte offset up to which the session's events are
@@ -1160,10 +1204,91 @@ impl ActiveSessions {
     /// Evict the topics whose session ended at least
     /// [`ActiveSessionConfig::linger_after_end`] before `now`. Returns how
     /// many were evicted.
+    /// Sweep ended topics every `every` (HHP-M4 F5), timed as the
+    /// `topic_eviction` job. The task holds the map weakly and stops once
+    /// the map is gone; the caller keeps its handle to abort it at shutdown.
+    pub fn spawn_eviction(self: &Arc<Self>, every: Duration) -> tokio::task::JoinHandle<()> {
+        let topics = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(every);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let Some(topics) = topics.upgrade() else {
+                    return;
+                };
+                let started = Instant::now();
+                let evicted = topics.evict_ended(Instant::now());
+                ah_hub_metrics::record_job(
+                    ah_hub_metrics::Job::TopicEviction,
+                    ah_hub_metrics::Outcome::Ok,
+                    started.elapsed(),
+                    Duration::ZERO,
+                );
+                if evicted > 0 {
+                    tracing::debug!(
+                        evicted,
+                        remaining = topics.len(),
+                        "evicted ended active-session topics"
+                    );
+                }
+            }
+        })
+    }
+
+    /// Route every cache-warmth update of `updates` (the tracker's one
+    /// channel) to its session's topic, if the session has one (HHP-M4 F7).
+    /// A lagged router skips what it missed: the next update of a session
+    /// carries its whole estimate.
+    pub fn spawn_warmth_router(
+        self: &Arc<Self>,
+        mut updates: broadcast::Receiver<ah_rest_api_contract::SessionCacheWarmthEvent>,
+    ) -> tokio::task::JoinHandle<()> {
+        let topics = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                match updates.recv().await {
+                    Ok(update) => {
+                        let Some(topics) = topics.upgrade() else {
+                            return;
+                        };
+                        if let Some(topic) = topics.get(&update.session_id) {
+                            topic.set_warmth(update);
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return,
+                }
+            }
+        })
+    }
+
     pub fn evict_ended(&self, now: Instant) -> usize {
-        let before = self.topics.len();
-        self.topics.retain(|_, topic| !topic.expired(now));
-        before.saturating_sub(self.topics.len())
+        // Dropped here, after every shard lock is released.
+        self.take_ended(now).len()
+    }
+
+    /// Remove the topics that have lingered past their end and hand them to
+    /// the caller. The map holds no shard lock while a topic is freed: the
+    /// last reference to its ring (up to [`ActiveSessionConfig::ring_max_bytes`])
+    /// is dropped by the caller, not inside `retain`, where a lookup of any
+    /// session on the same shard would wait behind the free (HHP-M4 2c.1).
+    /// Each removal re-checks the topic under its shard's lock, so a topic
+    /// whose session resumed after the scan stays.
+    pub(crate) fn take_ended(&self, now: Instant) -> Vec<Arc<ActiveSession>> {
+        let ended: Vec<Arc<str>> = self
+            .topics
+            .iter()
+            .filter(|entry| entry.value().expired(now))
+            .map(|entry| Arc::clone(entry.key()))
+            .collect();
+        ended
+            .iter()
+            .filter_map(|id| {
+                self.topics.remove_if(id, |_, topic| topic.expired(now)).map(|(_, topic)| topic)
+            })
+            .collect()
     }
 }
 

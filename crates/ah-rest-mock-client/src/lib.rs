@@ -1145,12 +1145,14 @@ impl ah_core::RestApiClient for MockRestClient {
                     description: None,
                     handle: None,
                     withheld: Vec::new(),
+                    manager: None,
                     links: ah_rest_api_contract::SessionLinks {
                         self_link: format!("/api/v1/sessions/{}", task.id),
                         events: format!("/api/v1/sessions/{}/events", task.id),
                         logs: format!("/api/v1/sessions/{}/logs", task.id),
                     },
                     priority: Default::default(),
+                    origin_front_end: Default::default(),
                     allowed_tools: None,
                 }
             })

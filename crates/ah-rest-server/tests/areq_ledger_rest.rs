@@ -89,6 +89,20 @@ fn roles(workspace: &Path) -> Vec<RepoRoles> {
     }]
 }
 
+/// Every `.org` file under `dir`.
+fn walk_org(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            out.extend(walk_org(&path));
+        } else if path.extension().is_some_and(|e| e == "org") {
+            out.push(path);
+        }
+    }
+    out
+}
+
 /// Propose a card as `ah agent areq propose` does, returning its key.
 fn propose(workspace: &Path, title: &str, conversation: &str) -> String {
     let input = WorkspaceReader::new(workspace, RolesSource::Fixed(roles(workspace))).read();
@@ -105,6 +119,7 @@ fn propose(workspace: &Path, title: &str, conversation: &str) -> String {
             conversation: Some(conversation.into()),
             status: CardStatus::Proposed,
             by: "manager".into(),
+            policy: Some("judgement".into()),
         },
         chrono::Utc::now(),
     )
@@ -153,6 +168,17 @@ async fn session_with_labels(harness: &RestHarness, labels: &[(&str, &str)]) -> 
         .expect("create session")
         .pop()
         .expect("session id")
+}
+
+/// A session of the Manager as the server launches one: it carries the role
+/// label and its execution contract names the Manager as its launch caller,
+/// which is what the Manager routes check (a label alone is a worker's).
+async fn launched_manager_session(harness: &RestHarness, role: &str) -> String {
+    let session = session_with_labels(harness, &[("ah.manager.role", role)]).await;
+    ah_rest_server::test_harness::record_manager_launch(harness.db.as_ref(), &session, role)
+        .await
+        .expect("record the Manager's launch contract");
+    session
 }
 
 async fn get(client: &Client, url: String) -> Value {
@@ -241,6 +267,17 @@ async fn ledger_lists_filters_and_approves_over_rest() {
         approved["approval"]["landing"]["branch"],
         "areq/approve-p-areq2"
     );
+    // The approval left a journal entry for the Manager's next fork
+    // (Manager-Agent.md § Approving: "Each action appends a journal entry").
+    let journal: Vec<String> = walk_org(&ws.path().join(".ah/manager-journal"))
+        .into_iter()
+        .map(|p| std::fs::read_to_string(p).unwrap())
+        .collect();
+    assert!(
+        journal.iter().any(|e| e.starts_with("* AREQ approve: product:P-AREQ2")
+            && e.contains("branch:areq/approve-p-areq2")),
+        "{journal:?}"
+    );
     let again = client.post(format!("{base}/areqs/{key}/approve")).send().await.unwrap();
     assert_eq!(again.status(), StatusCode::CONFLICT);
     let missing = client.get(format!("{base}/areqs/product:P-AREQ9")).send().await.unwrap();
@@ -311,7 +348,7 @@ async fn conversations_start_reply_settle_and_reopen_over_rest() {
 
     // The Manager answers (as `ah agent conversation reply` posts it, with
     // its session's capability token: the author comes from the token).
-    let manager_session = session_with_labels(&harness, &[("ah.manager.role", "evaluation")]).await;
+    let manager_session = launched_manager_session(&harness, "evaluation").await;
     let manager_token = harness
         .sdk_tokens
         .mint_session_capability_token(&manager_session, &[])
@@ -437,8 +474,22 @@ async fn only_the_managers_session_posts_manager_turns() {
         .unwrap();
     assert_eq!(by_worker.status(), StatusCode::FORBIDDEN);
 
+    // A worker that carries the Manager's role label is not the Manager: a task
+    // launch can set any label, so the route checks the session's execution
+    // contract (the server's Manager launch is its only writer of the caller).
+    let spoofer = session_with_labels(&harness, &[("ah.manager.role", "evaluation")]).await;
+    let spoofer_token = harness.sdk_tokens.mint_session_capability_token(&spoofer, &[]).unwrap();
+    let by_spoofer = client
+        .post(format!("{base}/{id}/turns"))
+        .header("authorization", format!("AhSessionToken {spoofer_token}"))
+        .json(&json!({ "text": "I carry the label" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(by_spoofer.status(), StatusCode::FORBIDDEN);
+
     // The Manager's session starts one: its message is a Manager turn, origin event.
-    let manager = session_with_labels(&harness, &[("ah.manager.role", "evaluation")]).await;
+    let manager = launched_manager_session(&harness, "evaluation").await;
     let token = harness.sdk_tokens.mint_session_capability_token(&manager, &[]).unwrap();
     let started: Value = client
         .post(&base)
