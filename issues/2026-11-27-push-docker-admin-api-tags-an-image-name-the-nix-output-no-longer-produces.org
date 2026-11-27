@@ -1,0 +1,80 @@
+#+TITLE: push-docker-admin-api tags an image name the Nix output no longer produces
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: agent-harbor =agents= @ =48a135010a1=
+  :area: =scripts/push-docker-admin-api.sh=; =Justfile= (=load-docker-admin-api=, =push-docker-admin-api=); =nix/packages.nix= (=docker-image-admin-api=)
+  :related: [[file:../milestones/ah-workflow-commands.milestones.org][ah-workflow-commands M41]] (the =blocksense-network= URL migration, which left these references on purpose); [[file:../milestones/2026-11-02-Background-Process-Packaging.milestones.org][BPP-M2o]] (keeps the admin-API image)
+  :END:
+
+* Observed
+
+  The image the Nix output builds and the image the push script tags have
+  different names:
+
+  - =nix/packages.nix=, =docker-image-admin-api=: =name =
+    "ghcr.io/agent-harbor/ah-admin-api"; tag = "latest";= (its comment's run
+    example also says =ghcr.io/agent-harbor/ah-admin-api=). The name was
+    changed by =e98c1397150= (2026-06-11, "retarget public-release config
+    after repo rename+transfer").
+  - =scripts/push-docker-admin-api.sh= loads =result-docker-admin-api= and
+    then runs
+    =docker tag ghcr.io/blocksense-network/ah-admin-api:latest "ghcr.io/blocksense-network/ah-admin-api:${version}"=
+    and pushes both =blocksense-network= tags.
+  - =Justfile= =load-docker-admin-api= prints the run line with
+    =ghcr.io/blocksense-network/ah-admin-api:latest=.
+
+  =docker load= creates =ghcr.io/agent-harbor/ah-admin-api:latest=, so the
+  script's =docker tag= names a source image that does not exist and
+  =just push-docker-admin-api <version>= cannot push anything. *Inferred
+  from the code, not executed*: building the image needs the commercial
+  =platform= workspace and a Docker daemon, and pushing needs registry
+  credentials, so I did not run the script. =gh api
+  orgs/blocksense-network/packages/container/ah-admin-api= and the same for
+  =agent-harbor= both answer 404 to my credentials, so I cannot tell
+  whether either package exists (a private package also answers 404 to an
+  account without access).
+
+  The M41 migration (=ah-workflow-commands.milestones.org=, § "What must
+  NOT be rewritten") listed =ah-admin-api= with 6 occurrences in these two
+  files as "genuinely different repositories that this workspace depends
+  on" which "resolve today". For the registry name that premise does not
+  hold: the image is built in this repository, under the =agent-harbor=
+  name, since =e98c1397150=.
+
+* Expected
+
+  Not specified. No spec names the admin-API image's registry or
+  repository; =specs/Repository-Layout.md= (=ah-admin-api= bullet) says
+  only that "the =ah-admin-api= Nix package, the NixOS module
+  (=nix/nixos-modules/ah-admin-api.nix=), the Docker image and the WebUI
+  e2e server launcher are all in this repository and resolve the same
+  binary name", and =specs/Packaging.md= § "Packaged Component Upgrade
+  Stance" lists the "Docker admin image". Proposed: the build, the load
+  hint and the push script use one image name, so that the documented
+  =build-docker-admin-api= → =push-docker-admin-api= sequence works; which
+  namespace that is (=agent-harbor=, as the Nix output says, or
+  =blocksense-network=) is for the admin API's owner (the commercial
+  =platform= side) to decide.
+
+* Evidence
+
+  - =grep -n 'name = "ghcr.io' nix/packages.nix=
+  - =sed -n '/^docker load/,$p' scripts/push-docker-admin-api.sh=
+  - =grep -n 'blocksense-network/ah-admin-api' Justfile scripts/push-docker-admin-api.sh=
+  - =git log -S'name = "ghcr.io/agent-harbor/ah-admin-api"' -- nix/packages.nix=
+
+* Suggested direction
+
+  Either take the name from the loaded image (=docker load= prints it) or
+  name it once, in one place both the Nix output and the script read.
+  Moving the push to =agent-harbor= changes where existing deployments
+  pull from, so it needs whoever deploys the admin API to agree.
+
+* Related
+
+  - [[file:../milestones/ah-workflow-commands.milestones.org][ah-workflow-commands]] M41: the =blocksense-network= URL migration, which left these references on purpose.
+  - [[file:../milestones/2026-11-02-Background-Process-Packaging.milestones.org][BPP-M2o]]: discontinued the end-user image and kept the admin-API image and its recipes.
+  - [[file:../specs/Repository-Layout.md][Repository-Layout.md]] (=ah-admin-api= bullet) and [[file:../specs/Packaging.md][Packaging.md]] § "Packaged Component Upgrade Stance".

@@ -511,7 +511,8 @@ fn format_task_event_as_text(event: &CoreSessionEvent) -> Option<String> {
         // not output.
         CoreSessionEvent::LlmUsage { .. }
         | CoreSessionEvent::AgentSessionReport { .. }
-        | CoreSessionEvent::CostLineage { .. } => None,
+        | CoreSessionEvent::CostLineage { .. }
+        | CoreSessionEvent::PreventedHalts { .. } => None,
     }
 }
 
@@ -1257,7 +1258,8 @@ pub(crate) fn task_event_to_activity_row(
         // the agent's session report.
         | CoreSessionEvent::LlmUsage { .. }
         | CoreSessionEvent::AgentSessionReport { .. }
-        | CoreSessionEvent::CostLineage { .. } => None,
+        | CoreSessionEvent::CostLineage { .. }
+        | CoreSessionEvent::PreventedHalts { .. } => None,
     }
 }
 
@@ -1515,7 +1517,9 @@ fn task_event_to_session_event(session_id: &str, event: &CoreSessionEvent) -> Op
             ))
         }
         // Resolved in the viewing process; it has no wire form.
-        CoreSessionEvent::CostLineage { .. } => None,
+        CoreSessionEvent::CostLineage { .. }
+        // Published by a host TO a view; a view never emits it upstream.
+        | CoreSessionEvent::PreventedHalts { .. } => None,
     }
 }
 
