@@ -1,4 +1,4 @@
-<!-- cspell:words RMODE unscannable renameat2 renamex RENAME_EXCHANGE RENAME_SWAP LockFileEx ReplaceFileW keepassxc xorrisofs -->
+<!-- cspell:words openpgp signingkey RMODE unscannable renameat2 renamex RENAME_EXCHANGE RENAME_SWAP LockFileEx ReplaceFileW keepassxc xorrisofs -->
 
 ## AH Configuration
 
@@ -2742,9 +2742,9 @@ merge-detector-lookback = "30d"
 
 ### `[vcs-activity-metrics]` Section
 
-◐ VAM-M1 and VAM-M2 (the keys below; the spec's author tables and
-`forge-import` arrive with VAM-M3 and VAM-M4, and are refused as unknown keys
-until then; the VAM-M2 keys were added in VAM-M2, approval pending operator
+◐ VAM-M1, VAM-M2 and VAM-M3 (the keys below; `forge-import` arrives with
+VAM-M4 and is refused as an unknown key until then; the VAM-M2 keys were added
+in VAM-M2 and the `authors` tables in VAM-M3, approval pending operator
 review). The settings of the
 [VCS activity metrics](VCS-Activity-Metrics.md#configuration) consumer:
 per-author commits and lines counted from the repository state fetcher's
@@ -2776,6 +2776,7 @@ with the `TrustedScopesOnly` rule.
 | `vcs-activity-metrics.unresolved-authors`   | `email` \| `other` \| `drop` | Label of an author no registry entry names                                                                                                      | `email`  |
 | `vcs-activity-metrics.include-authors`      | array of globs               | Author labels exported (`*` matches any character, `/` included)                                                                                | `["*"]`  |
 | `vcs-activity-metrics.exclude-authors`      | array of globs               | Author labels never exported; their changes are still deduplicated against                                                                      | `[]`     |
+| `vcs-activity-metrics.authors.<key>`        | table                        | An author of the registry's configuration source (below); `<key>` is its `author` label                                                         | none     |
 
 ```toml
 [vcs-activity-metrics]
@@ -2783,8 +2784,35 @@ enabled = true
 export = ["otlp"]
 exclude-repos = ["github.com/some-client/*"]
 unresolved-authors = "other"
+
+[vcs-activity-metrics.authors.zahary]
+display-name = "Zahary"
+emails = ["zahary@example.com", "12345+zah@users.noreply.github.com"]
+ssh-keys = ["SHA256:6ETA5mcqxLoF4kKOUNva6H7SW823AcZ12RHaN/D3kKM"]
+openpgp-keys = ["98495F57B1A58A5CEECCCA7379382D0B41C919BA"]
+forge-accounts = ["github:12345"]
 ```
 
+- **Authors** (VAM-M3, added in VAM-M3, approval pending operator review). Each
+  `[vcs-activity-metrics.authors.<key>]` table declares one author of the
+  [registry](VCS-Activity-Metrics.md#the-registry)'s configuration source,
+  which wins every conflict with the registry's other sources (the user's own
+  global `user.email` and `user.signingkey`, `ah vcs-activity authors`, the
+  forge import). `<key>` is 1 to 64 characters of `[a-z0-9._-]`. Its fields,
+  each optional: `display-name` (1 to 128 printable characters, never
+  exported), `emails` (matched trimmed and without regard to case, after the
+  repository's `.mailmap`), `openpgp-keys` (a 40- or 64-hex fingerprint or a
+  16-hex key id, with or without `0x` and spaces; an 8-hex short id is
+  refused), `ssh-keys` (`SHA256:` fingerprints as `ssh-keygen -l` prints them)
+  and `forge-accounts` (`github:<id>`, `gitlab:<id>` for gitlab.com, or
+  `gitlab:<host>:<id>`). A malformed value, an unknown field, an invalid key,
+  or a feature two configured authors both name (an OpenPGP key by its key id)
+  is refused with the key that names it. The tables are one templated
+  `TrustedScopesOnly` key, `vcs-activity-metrics.authors.*`: a repository or
+  workspace file can neither add an author nor claim a feature. Layers merge
+  author by author: the user's `authors.<key>` table replaces the system
+  file's table of the same key whole, and the system file's other authors
+  stand.
 - Repository globs use the repository state fetcher's syntax: `*`, `?` and
   `[…]` never match a `/`; `**` matches any number of path components. Author
   globs match the label, and their `*` matches any character. A malformed or
