@@ -248,6 +248,20 @@ const SCHEMA: &[&str] = &[
     // decision 2026-11-25).
     "CREATE INDEX IF NOT EXISTS idx_chat_sessions_org_kind_updated
         ON chat_sessions (org_id, session_kind, updated_at DESC)",
+    // The session index's candidate lookup reads a tenant's indexed coding
+    // entries in recency order, a page at a time, and stops at the cap
+    // (`super::fts_lookup`; specs/Encrypted-Chat-History-Database.md, "The
+    // latency target"). This index holds every column that read needs, so
+    // a page reads index pages only, not one table page per entry (the
+    // rows carry their payloads inline); `session_kind` and
+    // `index_source_seq` are in it, though its condition fixes them,
+    // because SQLite does not treat a partial index as covering a column
+    // only its condition names. Created on open, so a store from before
+    // gains it; no segment table changes.
+    "CREATE INDEX IF NOT EXISTS idx_chat_sessions_coding_recency
+        ON chat_sessions (org_id, updated_at DESC, session_id, provider, session_kind,
+                          index_source_seq)
+        WHERE session_kind = 'coding' AND index_source_seq IS NOT NULL",
 ];
 
 /// `bytes` framed as `AHZ1` + little-endian uncompressed length + a `zstd`

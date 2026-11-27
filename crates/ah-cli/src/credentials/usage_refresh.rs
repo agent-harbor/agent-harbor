@@ -106,40 +106,15 @@ impl UsageStore {
         })
     }
 
-    /// Record `observations` (opening, and migrating, the database once).
+    /// Record `observations`: through the daemon while one runs (RA-M1b S4c),
+    /// else in this process (opening, and migrating, the database once).
     async fn record(&self, observations: &[ah_account_limits::WindowObservation]) -> Result<()> {
-        if observations.is_empty() {
-            return Ok(());
-        }
-        if let Some(parent) = self.database_path.parent() {
-            std::fs::create_dir_all(parent).with_context(|| {
-                format!("create the daemon database directory {}", parent.display())
-            })?;
-        }
-        let database = ah_local_db::Database::open_sqlite_path(
+        crate::limit_write::record_observations(
             &self.database_path,
-            &ah_local_db::PoolConfig::default(),
+            ah_local_db::DEFAULT_TENANT_ID,
+            observations,
         )
         .await
-        .with_context(|| format!("open the daemon database {}", self.database_path.display()))?;
-        let store = ah_local_db::AccountLimitStore::for_database(&database);
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        let mut result = Ok(());
-        for observation in observations {
-            if let Err(error) = store
-                .record_observation(ah_local_db::DEFAULT_TENANT_ID, observation, None, now_ms)
-                .await
-            {
-                result = Err(anyhow!(
-                    "record the {} window of {}: {error}",
-                    observation.values.window_kind,
-                    observation.values.account_id
-                ));
-                break;
-            }
-        }
-        database.close().await;
-        result
     }
 }
 

@@ -488,6 +488,12 @@ agentic` sits inside.
 - **Code**: Stored in SQLite: `id`, `task_id`, agent config, status, timestamps, log paths.
 - **Notes**: Multiple sessions per task. Each session is stateless; state is reconstructed from external sources.
 
+**Session Subset**
+
+- **Definition**: The narrowed workspace a session runs in: a copy-on-write instance of a full workspace baseline holding only the repositories (and, for a repository, the path prefixes) the session selected, prepared and published as a record rather than a path ([Workspace-Repositories.md § Full workspace starting points and session subsets](Workspace-Repositories.md#full-workspace-starting-points-and-session-subsets)).
+- **Code**: `crates/ah-session-subset` (`SessionSubsetStore`, `PublishedSessionSubset`, `SessionSubsetRequest`); a preparer keeps its state in `subsets/`.
+- **Notes**: Formerly "session view". Not the session viewer (`ah session view`, the TUI and WebUI session views) nor the REST `SessionView`, which show a session's activity.
+
 **Execution Strategy**
 
 - **Definition**: The approach the Start-Up Agent / Manager Agent selects for a task. One of: ONE-OFF (single session), PLANNING (milestone-driven iteration), RESEARCH (web search then plan), CUSTOM LOOP (specialized iteration), or SPEC_WRITING (generate specs then plan).

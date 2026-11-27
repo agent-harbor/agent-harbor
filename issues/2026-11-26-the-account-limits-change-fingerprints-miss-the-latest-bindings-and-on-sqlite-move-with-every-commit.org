@@ -40,6 +40,15 @@
   second, and a binding written by another process only with the next
   change to another table.
 
+* Update 2026-11-27: the SQLite half is gone
+
+  RA-M1b S4b (5863959260, ra-db-routing) removed the SQLite watcher: while
+  a daemon runs it is the database's only writer and announces what it
+  writes, so a SQLite database polls nothing, and no subscriber is told of
+  changes it did not make. What remains is the PostgreSQL half: the xmin
+  digest still leaves out =account_limit_latest_bindings=. The counter
+  proposed below is now only for PostgreSQL, if its digest's gap matters.
+
 * Proposed fix
 
   A table-precise fingerprint on SQLite, which also covers the bindings: a

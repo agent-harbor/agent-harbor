@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved (2026-11-26, budget 2026-11-27): logs are capped, held to a per-writer budget, removed at normal exit and swept after their writer dies; the hard-coded /tmp and the output_dir and retention keys remain M23, see Resolution
   :recorded: 2026-11-20
   :observed_in: agent-harbor @ 5b9246cdf89 (origin/agents); arch Linux host, long-running =ah claude= sessions
   :area: =crates/ah-output-guard/src/guard.rs= (=generate_temp_path=, =process_redirecting=);
@@ -37,6 +37,37 @@
   1.6 days old). The largest single file was 4,312,088,270 bytes; several
   others written within minutes of each other were 0.7-0.9 GB each, and the
   set regrew from 433 MB to 8.7 GB within about 40 minutes.
+
+* Recurrence (2026-11-26)
+
+  Reported by the fleet operator. On home-pc, main-manager deleted 288
+  =output-guard-<pid>-<ms>.log= files whose writer processes were gone,
+  9 GiB in all. On 2026-11-20 the same cleanup had removed 212 such logs,
+  92 GB. Logs of live writers grow to 9.3 GB each. On a host whose =/home=
+  and =/tmp= share a pool, this is the same failure as disk exhaustion.
+
+* Recurrence (2026-11-27, arch)
+
+  arch's =/tmp= is a 32 GB tmpfs with a quota. It filled and failed another
+  session's release build (hub-perf-fanout). The largest files were other
+  sessions' output-guard logs, at 5.2, 1.7, 1.1 and 0.9 GB. By the time
+  they were inspected the next day, those had been removed. =/tmp= held
+  9.0 GB, 87 logs of 2.5 GB, all owned by the same user and all written by
+  live =ah claude= sessions running 0.6.17 builds that predate the fix
+  below:
+
+  #+begin_example
+  writer pid  session (tmux window)              logs  bytes
+  2536600     homeostate-campaign@main-manager    52   2.46 GB  (up 4.6 days)
+  486308      clispec@clispec-mgr                  7   0.03 GB
+  1219007     hub-perf-ingest@agent-upgrades       6   0.02 GB
+  1219008     hub-perf-roster@agent-upgrades      15   0.02 GB
+  1879669     rq-daemon@rq-reform-mgr              7   0.02 GB
+  #+end_example
+
+  The first writer shows that a per-log cap alone is not enough. A
+  long-lived session keeps adding logs, so even capped ones add up on a
+  shared tmpfs. The 2026-11-27 change below adds a per-writer budget.
 
 * Cause
 
@@ -96,3 +127,74 @@
   wrote them, and removing them while it runs can delete output its agent was
   told to read. The owner of each session can delete its own
   =/tmp/output-guard-<its pid>-*.log= files.
+
+* Resolution
+
+  Fixed in =crates/ah-output-guard= (spec § "Output Guard" → "Redirect log
+  retention", which states the rules):
+
+  - Each log is capped at =max_redirect_file_bytes= (64 MiB by default). It is
+    written in two halves: the full half moves to =<log>.1=, discarding the
+    one before it, and the new half starts with a marker line. The log keeps
+    the latest output. =FileRedirect::create_capped=.
+  - A generated log is registered with an =atexit= handler, which removes it
+    and its =.1= when the writer returns from =main= or calls =exit=.
+    =retention::remove_at_exit=.
+  - Every time a guard starts a generated log, it sweeps the directory. For
+    each writer pid that no longer exists, it keeps the newest log, for
+    diagnosis, until that log is a day old, and removes the others at once.
+    Logs of live writers, including other users', and of the sweeping process
+    itself are never touched. =retention::sweep_dead_writer_logs=.
+
+  A writer that aborts or is killed runs no exit handler. Its last log
+  therefore stays within the cap, and the sweep removes it a day later.
+  Tests: =retention.rs= (the sweep's rules), =redirect.rs= (the cap, every
+  chunk size around the halves), and =guard.rs= =retention_tests=. The last
+  of these runs the guard in a child process that exits normally (its log is
+  gone) or is killed (its log stays, then is swept once a day old).
+
+  2026-11-27: a per-writer budget makes the =/tmp= default safe on a shared
+  tmpfs. Before a writer starts a log, it removes its own oldest finished
+  logs until they and the new log fit =max_redirect_bytes_per_writer=
+  (256 MiB by default). It never removes a log a command of the same writer
+  is still writing: each redirect holds an =ActiveLog= marker until its
+  guard finishes. It never touches another writer's logs.
+  =retention::trim_own_logs=. With both bounds, =n= live sessions keep at
+  most =n= x 256 MiB, plus 64 MiB for each writer that died in the last
+  day. Moving the logs out of =/tmp= into the session's state directory was
+  considered and not done: the agent must be able to read the path it is
+  given, and a sandboxed agent may not see the state directory.
+
+  Not changed: logs still go to =/tmp= unless the embedder sets
+  =redirect_dir=. The configurable =output_dir=, =retention_hours= and
+  =max_total_size= remain M23. A dead writer whose pid has been reused
+  looks live, so its logs wait until that process ends. Windows gets only
+  the cap: it has neither =kill(pid, 0)= nor the exit hook.
+
+* Cleaning up logs left by older builds
+
+  Only an =ah= build that contains the fix caps, budgets and cleans up its
+  logs: =270da5ac2a= for the cap, the exit removal and the sweep, and the
+  2026-11-27 landing for the budget. A session started from an older build
+  keeps writing unbounded logs until it is restarted on a newer one. Its
+  logs are never removed automatically: it registers no exit handler, and
+  the sweep runs only in sessions on the new build.
+
+  Each user can safely remove the logs they own whose writer has exited.
+  This leaves alone any log whose writer is still running, because its
+  agent may still be pointed at it, and any file owned by another user:
+
+  #+begin_src sh
+  for f in /tmp/output-guard-*.log /tmp/output-guard-*.log.1; do
+    [ -f "$f" ] && [ -O "$f" ] || continue   # only files you own
+    pid=${f#/tmp/output-guard-}; pid=${pid%%-*}
+    kill -0 "$pid" 2>/dev/null && continue   # writer alive: its agent may read it
+    rm -f -- "$f"
+  done
+  #+end_src
+
+  A dry run on arch (2026-11-27, with =echo= instead of =rm=) selected none
+  of its 87 logs, because every writer was live. A live session's logs go
+  once the session is restarted on a fixed build; this command then finds
+  them dead. Until then, its owner can delete that session's older logs by
+  hand, if they know its agent no longer needs them.

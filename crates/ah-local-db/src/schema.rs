@@ -112,6 +112,9 @@ pub mod sessions {
     pub const STARTING_POINT_FALLBACK_REASON: &str = "starting_point_fallback_reason";
     /// User-set priority (`urgent`/`high`/`normal`/`low`, default `normal`).
     pub const PRIORITY: &str = "priority";
+    /// The front-end the session was started from (`cli`, `ah-lite`,
+    /// `webui`, `tui`, `manager`, an extension's id; default `unknown`).
+    pub const ORIGIN_FRONT_END: &str = "origin_front_end";
 }
 
 // Column names for tasks table - first-class user entity

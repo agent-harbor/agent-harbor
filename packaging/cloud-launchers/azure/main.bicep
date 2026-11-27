@@ -93,7 +93,7 @@ param customCertificateFile string = ''
 @maxLength(255)
 param customKeyFile string = ''
 
-@description('AH_DATABASE_BACKEND: the hub\'s database, sqlite or postgresql. PostgreSQL needs an instance with at least 8 GiB of RAM (the default settings); on a smaller instance PostgreSQL and the hub fail to start.')
+@description('AH_DATABASE_BACKEND: the hub\'s database, sqlite or postgresql. PostgreSQL needs an instance with at least 8 GiB of RAM (the default settings); on a smaller instance the boot-time selection refuses PostgreSQL and the hub does not start (the refusal is on the serial console).')
 @allowed([
   'sqlite'
   'postgresql'

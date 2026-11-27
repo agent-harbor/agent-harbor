@@ -261,7 +261,7 @@ impl DataSourceGovernance {
 }
 
 /// Why a data source cannot join a session's governing set.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DisjointDataSourceReason {
     /// The session's bound account (or its provider) is outside the source's
     /// allowed set.
@@ -284,7 +284,7 @@ pub enum DisjointDataSourceReason {
 
 /// A data source the session's LLM governance refuses
 /// (`disjoint-data-source-policy`), naming the source.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisjointDataSourcePolicy {
     /// The refused source.
     pub source: String,

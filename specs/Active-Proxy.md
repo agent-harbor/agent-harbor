@@ -1258,6 +1258,60 @@ warm call carries what a forwarded request would.
   directory) with `origin: agent_harbor_synthesized`, the baseline's
   conversation id, the turn's block count and the warm-up taken or skipped,
   never a credential or a body.
+- **The seed script (the seeded start).** ◐ The design is approved by the
+  operator, 2026-11-24 ([`FM-AREQ36`](Manager-Agent.md#fm-areq36-claude-codes-manager-sessions-are-made-by-the-proxy-fed-baseline),
+  "The seeded start"): the proxy answers the baseline with scripted turns
+  whose tool calls the agent executes, then hands off, and only forks are
+  forwarded. ☐ Proposed, pending the operator's approval: the rules below.
+  A baseline's spec may carry a seed script
+  (`ManagerFeedSpec.seed`, the format `ah_domain_types::manager_seed::SeedScript`,
+  defined with the launcher: [Manager Agent → The seed script](Manager-Agent.md#the-seed-script)).
+  Only role `baseline` carries one; a spec with one on another role, one that
+  does not validate, or one over 64 KiB serialized (it travels as a
+  command-line argument) fails the launch. Its feed turns, chosen by the rule
+  above, are then answered as follows, the step read from the request and
+  never from a counter, so a retried request gets the answer it got before
+  (`llm_api_proxy::manager_seed`):
+  - a turn whose last message answers step _k_'s calls gets step _k+1_, and
+    after the last step the **hand-off** turn; the first main-loop turn (one
+    that offers tools) gets step 1, and a request offering no tools (a quota
+    probe, a title request) gets the fixed reply. A step is one assistant
+    turn: its text, then its calls as `tool_use` blocks with positional ids
+    (`toolu_ahseed_<step>_<call>`), `stop_reason: tool_use`, zero usage and
+    a `msg_agentharbor_seed_` id, marked
+    `x-agent-harbor-synthesized: manager-seed`. The agent executes the calls for real, so the session holds
+    the files' bytes as they were at that moment. One script always gives the
+    same turns, byte for byte;
+  - the hand-off is a text turn ending `end_turn`, which closes the agent's
+    tool loop (under thinking, a forwarded request whose tail answers a turn
+    without a thinking block is refused by the provider). From then on the
+    baseline is an ordinary one: its turns get the fixed reply, and its forks
+    are forwarded. The baseline itself is never forwarded. At the hand-off
+    the stage sets the baseline's fed blocks in its cache record to the seeded
+    history, the cap of the first fork's cache observation;
+  - a step **fails** when any of its calls' results is an error
+    (`is_error`), a result is missing, or the request does not offer one of
+    the next step's tools; seed calls in the history that the request neither
+    answers nor follows with the hand-off (an interrupted turn) fail too. The
+    stage answers once with a text turn naming the step, the call and an
+    excerpt of the error, and refuses every later turn of the baseline with
+    `400` (which Claude Code does not retry), so a session that believes something false is never fed or forked.
+    Whether the seed was handed off or failed is kept per baseline in the
+    spec's `state_dir`, so a restarted proxy answers as before; a kept state
+    it cannot read counts as failed;
+  - each answered step, the hand-off and a failure are one ledger record:
+    `manager_seed_turn` (the step, its tools and ids), `manager_seed_handoff`,
+    `manager_seed_failed` (the step, call, tool, reason and at most 512 bytes
+    of the error). The launcher hands S's forks out only after
+    `manager_seed_handoff`, and reports `manager_seed_failed`. Seed turns are
+    never warmed: they stand mid tool loop.
+    The script's `watches` are not played yet: a script with any fails the
+    launch; a fork's watches come from the first-response monitor bootstrap.
+    Shown with the real Claude Code through `ah claude --manager-feed`
+    (`tests/e2e-tests/acp-client-runs-scenario/tests/manager_fork.rs`,
+    `e2e_claude_code_seed_reads_current_bytes_and_hands_off`): a scripted Read
+    holds bytes written just before the launch, the fork's first upstream Edit
+    of that file applies, and a seed whose Read fails is refused afterwards.
 - **Wires.** Production reads Anthropic Messages only, the wire of Claude Code,
   the one agent this mechanism is decided for. The OpenAI Responses rule the
   measurement build used for Codex (the last `input` item that is a user

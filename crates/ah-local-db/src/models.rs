@@ -719,7 +719,7 @@ impl<'a> TaskStore<'a> {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources
             FROM sessions WHERE task_id = ? AND CAST(org_id AS TEXT) = ?{team_clause}
             ORDER BY started_at ASC
             "#
@@ -815,7 +815,7 @@ impl<'a> TaskStore<'a> {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources
             FROM sessions
             WHERE CAST(org_id AS TEXT) = ? AND task_id IS NOT NULL{team_clause}
             ORDER BY task_id ASC, id ASC
@@ -963,6 +963,12 @@ pub struct SessionRecord {
     /// before the column existed read as `normal`.
     #[serde(default)]
     pub priority: ah_domain_types::SessionPriority,
+    /// The front-end the session was started from (`specs/Session-Lifecycle.md`
+    /// § Every Session on the Lifecycle Feed, FES-AREQ10), written with the
+    /// row and never changed: a lifecycle upsert keeps the stored one. Rows
+    /// written before the column existed read `unknown`.
+    #[serde(default)]
+    pub origin_front_end: ah_domain_types::OriginFrontEnd,
     /// SDS7: the data sources whose content is in the session's transcript,
     /// each with the LLM governance it imposed; only ever grows, and only
     /// through [`SessionStore::record_data_source_read`] and the affinity
@@ -1019,6 +1025,7 @@ impl SessionRecord {
             effective_allowed_accounts: None,
             history_exposed_repositories: Vec::new(),
             priority: ah_domain_types::SessionPriority::default(),
+            origin_front_end: ah_domain_types::OriginFrontEnd::default(),
             governing_data_sources: Vec::new(),
         }
     }
@@ -1771,6 +1778,18 @@ pub struct SessionListFilter {
     pub manager: Option<String>,
     /// Only the sessions naming this id among their `parent_session_ids`.
     pub parent_session_id: Option<String>,
+    /// Only the rows after this one in the listing's order (newest first):
+    /// a keyset page. It narrows the rows read, never the count, and always
+    /// within the organization and team scope.
+    pub after: Option<SessionListKey>,
+}
+
+/// A row's place in the listing's order, `started_at` then `id`, both
+/// descending, as the rows are stored: the `started_at` text and the id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionListKey {
+    pub started_at: String,
+    pub id: String,
 }
 
 /// The handle a session list is narrowed to ([`SessionListFilter::handle`]).
@@ -1906,10 +1925,58 @@ const SESSION_LIST_COLUMNS: &str = "id, task_id, role, project_id, repo_id, work
     head_snapshot_id, starting_point_selection_kind, starting_point_artifact_identity, \
     starting_point_fallback_reason, associated_account, associated_provider, account_lineage, \
     effective_allowed_providers, effective_allowed_accounts, history_exposed_repositories, \
-    priority, governing_data_sources";
+    priority, origin_front_end, governing_data_sources";
 
-fn push_session_list_scope(sql: &mut String, team: Option<&crate::tenant::TeamId>) {
-    sql.push_str("CAST(org_id AS TEXT) = ?");
+/// The statement counting the rows of a listing (its `total`).
+pub(crate) fn session_list_count_sql(
+    team: Option<&crate::tenant::TeamId>,
+    filter: &SessionListFilter,
+    postgres: bool,
+) -> String {
+    let mut sql = "SELECT COUNT(*) FROM sessions WHERE ".to_string();
+    push_session_list_scope(&mut sql, team, postgres);
+    push_session_list_filters(&mut sql, filter, postgres);
+    sql
+}
+
+/// The statement reading a listing's rows, newest first, with a `LIMIT`
+/// when `limited`. Binds: the scope's, the filters', the key's (`started_at`
+/// twice, then `id`), then the limit.
+pub(crate) fn session_list_rows_sql(
+    team: Option<&crate::tenant::TeamId>,
+    filter: &SessionListFilter,
+    postgres: bool,
+    limited: bool,
+) -> String {
+    let mut sql = format!("SELECT {SESSION_LIST_COLUMNS} FROM sessions WHERE ");
+    push_session_list_scope(&mut sql, team, postgres);
+    push_session_list_filters(&mut sql, filter, postgres);
+    if filter.after.is_some() {
+        // Strictly after the key in `started_at DESC, id DESC`. The first
+        // conjunct bounds the index range on both databases; written as one
+        // disjunction, PostgreSQL filters the range from the newest row
+        // instead (issues/2026-11-26-on-postgresql-the-session-list-scope-
+        // casts-org-id-to-text-and-scans-every-organization.org).
+        sql.push_str(" AND started_at <= ? AND (started_at < ? OR id < ?)");
+    }
+    sql.push_str(" ORDER BY started_at DESC, id DESC");
+    if limited {
+        sql.push_str(" LIMIT ?");
+    }
+    sql
+}
+
+/// The listing's organization and team scope. On SQLite `org_id` is compared
+/// as stored, so the scope is a search of `idx_sessions_tenant_started`
+/// rather than a scan of every row in every organization, followed by a sort
+/// (Hub Hot-Path Performance L4); PostgreSQL's `org_id` is a `uuid` compared
+/// as text.
+fn push_session_list_scope(sql: &mut String, team: Option<&crate::tenant::TeamId>, postgres: bool) {
+    if postgres {
+        sql.push_str("CAST(org_id AS TEXT) = ?");
+    } else {
+        sql.push_str("org_id = ?");
+    }
     if team.is_some() {
         sql.push_str(" AND (CAST(team_id AS TEXT) = ? OR team_id IS NULL)");
     }
@@ -1971,7 +2038,7 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources
             FROM sessions
             LIMIT 0
             "#,
@@ -2009,9 +2076,7 @@ impl SessionStore {
         let postgres = crate::db_time::conn_is_postgres(tx.as_mut());
         let filter_binds =
             session_list_filter_binds(filter, self.tenant.org_id().as_str(), postgres);
-        let mut count_sql = "SELECT COUNT(*) FROM sessions WHERE ".to_string();
-        push_session_list_scope(&mut count_sql, self.team.as_ref());
-        push_session_list_filters(&mut count_sql, filter, postgres);
+        let count_sql = session_list_count_sql(self.team.as_ref(), filter, postgres);
         let count_sql = portable_conn(tx.as_mut(), &count_sql);
         let mut count_query =
             sqlx::query_scalar::<Any, i64>(&count_sql).bind(self.tenant.org_id().as_str());
@@ -2026,10 +2091,6 @@ impl SessionStore {
             crate::Error::Generic(format!("invalid negative session count: {total_i64}"))
         })?;
 
-        let mut rows_sql = format!("SELECT {SESSION_LIST_COLUMNS} FROM sessions WHERE ");
-        push_session_list_scope(&mut rows_sql, self.team.as_ref());
-        push_session_list_filters(&mut rows_sql, filter, postgres);
-        rows_sql.push_str(" ORDER BY started_at DESC, id DESC");
         let sql_limit = limit
             .map(|limit| {
                 i64::try_from(limit).map_err(|_| {
@@ -2037,9 +2098,8 @@ impl SessionStore {
                 })
             })
             .transpose()?;
-        if sql_limit.is_some() {
-            rows_sql.push_str(" LIMIT ?");
-        }
+        let rows_sql =
+            session_list_rows_sql(self.team.as_ref(), filter, postgres, sql_limit.is_some());
 
         let rows_sql = portable_conn(tx.as_mut(), &rows_sql);
         let mut rows_query = sqlx::query(&rows_sql).bind(self.tenant.org_id().as_str());
@@ -2048,6 +2108,12 @@ impl SessionStore {
         }
         for value in &filter_binds {
             rows_query = rows_query.bind(value.as_str());
+        }
+        if let Some(after) = filter.after.as_ref() {
+            rows_query = rows_query
+                .bind(after.started_at.as_str())
+                .bind(after.started_at.as_str())
+                .bind(after.id.as_str());
         }
         if let Some(limit) = sql_limit {
             rows_query = rows_query.bind(limit);
@@ -2069,12 +2135,13 @@ impl SessionStore {
 
         let mut tx = self.begin_operation().await?;
         let mut existing = HashSet::new();
+        let postgres = crate::db_time::conn_is_postgres(tx.as_mut());
         for chunk in session_ids.chunks(CHUNK_SIZE) {
             if chunk.is_empty() {
                 continue;
             }
             let mut sql = "SELECT id FROM sessions WHERE ".to_string();
-            push_session_list_scope(&mut sql, self.team.as_ref());
+            push_session_list_scope(&mut sql, self.team.as_ref(), postgres);
             sql.push_str(" AND id IN (");
             for index in 0..chunk.len() {
                 if index > 0 {
@@ -2111,12 +2178,13 @@ impl SessionStore {
 
         let mut tx = self.begin_operation().await?;
         let mut records = Vec::with_capacity(session_ids.len());
+        let postgres = crate::db_time::conn_is_postgres(tx.as_mut());
         for chunk in session_ids.chunks(CHUNK_SIZE) {
             if chunk.is_empty() {
                 continue;
             }
             let mut sql = format!("SELECT {SESSION_LIST_COLUMNS} FROM sessions WHERE ");
-            push_session_list_scope(&mut sql, self.team.as_ref());
+            push_session_list_scope(&mut sql, self.team.as_ref(), postgres);
             sql.push_str(" AND id IN (");
             sql.push_str(&vec!["?"; chunk.len()].join(", "));
             sql.push(')');
@@ -2154,6 +2222,40 @@ impl SessionStore {
             .await?;
         tx.commit().await?;
         Ok(scope)
+    }
+
+    /// [`Self::team_scope`] of each of `session_ids`, in one statement per
+    /// 500 ids: the owning team of each session with a row in this
+    /// organization (`None`: org-level); an id without a row is left out.
+    /// For a reader of many sessions at once (the roster's seed after a
+    /// restart), which would otherwise read them one at a time.
+    pub async fn team_scopes(
+        &self,
+        session_ids: &[String],
+    ) -> crate::Result<HashMap<String, Option<String>>> {
+        const CHUNK_SIZE: usize = 500;
+
+        let mut tx = self.begin_operation().await?;
+        let mut scopes = HashMap::with_capacity(session_ids.len());
+        let postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        for chunk in session_ids.chunks(CHUNK_SIZE) {
+            let mut sql = "SELECT id, CAST(team_id AS TEXT) AS team_id FROM sessions WHERE "
+                .to_string();
+            push_session_list_scope(&mut sql, None, postgres);
+            sql.push_str(" AND id IN (");
+            sql.push_str(&vec!["?"; chunk.len()].join(", "));
+            sql.push(')');
+            let sql = portable_conn(tx.as_mut(), &sql);
+            let mut query = sqlx::query(&sql).bind(self.tenant.org_id().as_str());
+            for session_id in chunk {
+                query = query.bind(session_id);
+            }
+            for row in query.fetch_all(tx.as_mut()).await? {
+                scopes.insert(row.try_get("id")?, row.try_get("team_id")?);
+            }
+        }
+        tx.commit().await?;
+        Ok(scopes)
     }
 
     /// Look up the tenant that owns a session ID without returning session data.
@@ -2297,9 +2399,9 @@ impl SessionStore {
                 starting_point_fallback_reason,
                 associated_account, associated_provider, account_lineage,
                 effective_allowed_providers, effective_allowed_accounts,
-                history_exposed_repositories, priority, governing_data_sources
+                history_exposed_repositories, priority, origin_front_end, governing_data_sources
             )
-            VALUES (?, {tenant_id_expression}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, {tenant_id_expression}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 org_id = excluded.org_id,
                 team_id = excluded.team_id,
@@ -2362,7 +2464,12 @@ impl SessionStore {
                 history_exposed_repositories = CASE WHEN excluded.associated_account IS NULL
                     OR sessions.governing_data_sources <> '[]'
                     THEN sessions.history_exposed_repositories ELSE excluded.history_exposed_repositories END,
-                priority = excluded.priority
+                priority = excluded.priority,
+                -- Set once, when the session is created (FES-AREQ10): a later
+                -- upsert, which may not know it, never changes a recorded
+                -- origin, and fills one in only for a row that had none.
+                origin_front_end = CASE WHEN sessions.origin_front_end = 'unknown'
+                    THEN excluded.origin_front_end ELSE sessions.origin_front_end END
             WHERE sessions.org_id = excluded.org_id
             "#
         );
@@ -2413,6 +2520,7 @@ impl SessionStore {
             )?)
             .bind(encode_json_list(&record.history_exposed_repositories)?)
             .bind(record.priority.as_str())
+            .bind(record.origin_front_end.as_str())
             .bind(encode_json_list(&record.governing_data_sources)?)
             .execute(&mut *conn)
             .await?;
@@ -2528,7 +2636,7 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources
             FROM sessions WHERE id = ? AND CAST(org_id AS TEXT) = ?
             "#,
         );
@@ -2559,7 +2667,7 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources
             FROM sessions WHERE task_id = ? AND CAST(org_id AS TEXT) = ?
             ORDER BY started_at ASC
             "#,
@@ -2633,6 +2741,12 @@ impl SessionStore {
                 "governing_data_sources",
             )?,
             priority: Self::priority_from_row(row)?,
+            // Unlike `priority` this column has no CHECK (an extension's
+            // front-end id is open-ended), so a value that does not parse
+            // reads `unknown`, which front-ends show no label for.
+            origin_front_end: ah_domain_types::OriginFrontEnd::from_stored(
+                &row.try_get::<String, _>("origin_front_end")?,
+            ),
         })
     }
 
@@ -3442,7 +3556,7 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources
             FROM sessions
             WHERE CAST(org_id AS TEXT) = ?{team_clause}
             ORDER BY started_at DESC
@@ -3489,7 +3603,7 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories, priority, governing_data_sources
+                   history_exposed_repositories, priority, origin_front_end, governing_data_sources
             FROM sessions
             WHERE CAST(org_id AS TEXT) = ?{team_clause} AND status = ?
             ORDER BY started_at DESC
@@ -8996,6 +9110,237 @@ mod tests {
             ],
             "the bounded prefix must retain deterministic newest-first ordering"
         );
+    }
+
+    /// Two organizations' sessions, interleaved in `started_at` (organization
+    /// A on even minutes, B on odd ones), `per_org` each, with org-level and
+    /// team-owned rows in both.
+    async fn interleaved_organizations(db: &Database, per_org: u32) -> [TenantContext; 2] {
+        let tenants = [
+            TenantContext::default(),
+            TenantContext::new(TenantId::new("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap()),
+        ];
+        for index in 0..per_org * 2 {
+            let tenant = &tenants[(index % 2) as usize];
+            let session_id = format!("org{}-session-{index:05}", index % 2);
+            test_insert_minimal_session_row(db.pool(), &session_id, tenant.org_id().as_str())
+                .await
+                .expect("insert session");
+            let team = interleaved_team(index);
+            sqlx::query("UPDATE sessions SET started_at = ?, status = 'completed', team_id = ? WHERE id = ?")
+                .bind(format!(
+                    "2026-07-{:02}T{:02}:{:02}:00+00:00",
+                    1 + index / 1440,
+                    (index / 60) % 24,
+                    index % 60
+                ))
+                .bind(team)
+                .bind(&session_id)
+                .execute(db.pool())
+                .await
+                .expect("date session");
+        }
+        tenants
+    }
+
+    const TEAM_A: &str = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+    const TEAM_B: &str = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+
+    /// The team owning the `index`th of [`interleaved_organizations`]' rows.
+    fn interleaved_team(index: u32) -> Option<&'static str> {
+        match index % 3 {
+            0 => Some(TEAM_A),
+            1 => Some(TEAM_B),
+            _ => None,
+        }
+    }
+
+    /// The query plan SQLite chooses for `sql`, one line per step.
+    async fn query_plan(db: &Database, sql: &str, org_id: &str, limited: bool) -> Vec<String> {
+        let binds = sql.matches('?').count();
+        let explain = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut query = sqlx::query(&explain);
+        for index in 0..binds {
+            query = if limited && index + 1 == binds {
+                query.bind(50_i64)
+            } else if index == 0 {
+                query.bind(org_id.to_string())
+            } else {
+                query.bind(TEAM_A.to_string())
+            };
+        }
+        query
+            .fetch_all(db.pool())
+            .await
+            .expect("explain")
+            .iter()
+            .map(|row| row.try_get::<String, _>("detail").expect("plan detail"))
+            .collect()
+    }
+
+    /// Hub Hot-Path Performance L4: the listing's page, its count and a
+    /// keyset page search the organization's part of an index, from the key
+    /// on. Comparing `CAST(org_id AS TEXT)` made SQLite scan every row of
+    /// every organization and sort them all, for every page.
+    #[tokio::test]
+    async fn session_list_page_and_count_search_the_organization_index() {
+        let db = setup_test_db().await;
+        let [tenant, _] = interleaved_organizations(&db, 500).await;
+        let team = TeamId::new(TEAM_A).unwrap();
+        for team in [None, Some(&team)] {
+            let after = SessionListFilter {
+                after: Some(SessionListKey {
+                    started_at: "2026-07-01T04:10:00+00:00".to_string(),
+                    id: "org0-session-00250".to_string(),
+                }),
+                ..SessionListFilter::default()
+            };
+            for (sql, limited) in [
+                (
+                    session_list_count_sql(team, &SessionListFilter::default(), false),
+                    false,
+                ),
+                (
+                    session_list_rows_sql(team, &SessionListFilter::default(), false, true),
+                    true,
+                ),
+                (session_list_rows_sql(team, &after, false, true), true),
+            ] {
+                let plan = query_plan(&db, &sql, tenant.org_id().as_str(), limited).await;
+                assert!(
+                    plan.iter().any(|step| step.starts_with("SEARCH sessions USING")),
+                    "the listing searches an index of sessions: {sql}\n{plan:#?}"
+                );
+                assert!(
+                    !plan.iter().any(|step| step.starts_with("SCAN sessions")),
+                    "the listing scans no sessions: {sql}\n{plan:#?}"
+                );
+                assert!(
+                    !plan.iter().any(|step| step == "USE TEMP B-TREE FOR ORDER BY"),
+                    "the listing sorts no more than the rows of one started_at: {sql}\n{plan:#?}"
+                );
+            }
+        }
+    }
+
+    /// The organization scope compares `org_id` as SQLite stores it (text),
+    /// so it matches the organization's rows, all of them and only them, in a
+    /// page and in its count, with or without a team.
+    #[tokio::test]
+    async fn session_list_never_crosses_organizations() {
+        let db = setup_test_db().await;
+        let tenants = interleaved_organizations(&db, 60).await;
+        let types = sqlx::query_scalar::<_, String>("SELECT DISTINCT typeof(org_id) FROM sessions")
+            .fetch_all(db.pool())
+            .await
+            .expect("org_id types");
+        assert_eq!(types, vec!["text".to_string()], "org_id is written as text");
+        for (org, tenant) in tenants.iter().enumerate() {
+            for team in [None, Some(TEAM_A)] {
+                // Newest first: started_at grows with the index.
+                let expected = (0..120u32)
+                    .rev()
+                    .filter(|index| *index % 2 == org as u32)
+                    .filter(|index| team.is_none() || interleaved_team(*index) != Some(TEAM_B))
+                    .map(|index| format!("org{org}-session-{index:05}"))
+                    .collect::<Vec<_>>();
+                let store = SessionStore::new(db.pool(), tenant)
+                    .with_team(team.map(|team| TeamId::new(team).unwrap()));
+                let all = store
+                    .list_filtered_prefix(&SessionListFilter::default(), None)
+                    .await
+                    .expect("whole listing");
+                let page = store
+                    .list_filtered_prefix(&SessionListFilter::default(), Some(7))
+                    .await
+                    .expect("first page");
+                let ids = |page: &SessionListPage| {
+                    page.records.iter().map(|record| record.id.clone()).collect::<Vec<_>>()
+                };
+                assert_eq!(ids(&all), expected, "organization {org}, team {team:?}");
+                assert_eq!(page.total, expected.len(), "the count is the scope's");
+                assert_eq!(all.total, expected.len(), "the count is the scope's");
+                assert_eq!(
+                    ids(&page),
+                    expected[..7].to_vec(),
+                    "the page is the scope's newest"
+                );
+            }
+        }
+    }
+
+    /// Keyset pages, walked from the first by the last row of each, are the
+    /// scope's listing cut in pages: every row once, in order, none of
+    /// another organization or team, and the count is the scope's on each.
+    /// The key comes from a client, so it narrows within the scope only: a
+    /// key naming another organization's row still lists only this one's.
+    #[tokio::test]
+    async fn keyset_pages_walk_the_scope_and_only_the_scope() {
+        let db = setup_test_db().await;
+        let tenants = interleaved_organizations(&db, 60).await;
+        // Same-second ties: the id decides.
+        sqlx::query("UPDATE sessions SET started_at = '2026-07-01T00:30:00+00:00' WHERE started_at > '2026-07-01T00:20:00+00:00' AND started_at < '2026-07-01T00:40:00+00:00'")
+            .execute(db.pool())
+            .await
+            .expect("tie sessions");
+        for (org, tenant) in tenants.iter().enumerate() {
+            for team in [None, Some(TEAM_A)] {
+                let store = SessionStore::new(db.pool(), tenant)
+                    .with_team(team.map(|team| TeamId::new(team).unwrap()));
+                let all = store
+                    .list_filtered_prefix(&SessionListFilter::default(), None)
+                    .await
+                    .expect("whole listing");
+                let mut walked = Vec::new();
+                let mut after = None;
+                loop {
+                    let page = store
+                        .list_filtered_prefix(
+                            &SessionListFilter {
+                                after: after.clone(),
+                                ..SessionListFilter::default()
+                            },
+                            Some(7),
+                        )
+                        .await
+                        .expect("keyset page");
+                    assert_eq!(page.total, all.records.len(), "the count ignores the key");
+                    let Some(last) = page.records.last() else {
+                        break;
+                    };
+                    after = Some(SessionListKey {
+                        started_at: last.started_at.clone(),
+                        id: last.id.clone(),
+                    });
+                    walked.extend(page.records.iter().map(|record| record.id.clone()));
+                }
+                assert_eq!(
+                    walked,
+                    all.records.iter().map(|record| record.id.clone()).collect::<Vec<_>>(),
+                    "organization {org}, team {team:?}"
+                );
+
+                let foreign = SessionListKey {
+                    started_at: "2026-07-01T01:00:00+00:00".to_string(),
+                    id: format!("org{}-session-00061", 1 - org),
+                };
+                let page = store
+                    .list_filtered_prefix(
+                        &SessionListFilter {
+                            after: Some(foreign),
+                            ..SessionListFilter::default()
+                        },
+                        None,
+                    )
+                    .await
+                    .expect("page after a foreign key");
+                assert!(!page.records.is_empty());
+                assert!(
+                    page.records.iter().all(|record| record.id.starts_with(&format!("org{org}-"))),
+                    "a key never widens the scope"
+                );
+            }
+        }
     }
 
     #[tokio::test]

@@ -31,23 +31,24 @@
 //! written or deleted; the backlog finds a missing or stale entry and the
 //! next catch-up rebuilds it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use sha2::{Digest as _, Sha256};
 use sqlx::any::AnyRow;
 use sqlx::{AnyConnection, Row as _};
 
+use super::fts_lookup;
 use super::fts_segments;
 use super::fts_store::Fts5HistoryStore;
 use super::segments::{self, HistoryIndexFeatures, SegmentRange};
 use super::sessions::SESSION_COLUMNS;
 use crate::chat_history::session_index::{
-    IndexCandidate, IndexEvidence, PENDING_SOURCE_SEQ, PreparedSessionIndex, QueryPlan,
+    PENDING_SOURCE_SEQ, PreparedSessionIndex, QueryPlan, SESSION_SEARCH_MAX_CANDIDATES,
     SESSION_SEARCH_SCAN_WITHOUT_TOKENS, SessionIndexAppend, SessionIndexAppendOutcome,
     SessionIndexBacklogItem, SessionIndexBacklogScope, SessionIndexDocument, SessionIndexExcerpt,
     SessionIndexHit, SessionIndexQuery, SessionIndexSearch, append_payload, appended_agent,
     capped_candidates, entry_payload, entry_summary, entry_times, excerpt_for_features,
-    has_details, index_hit, index_rank, map_in_parallel, payload_turn_kinds, rank_index_candidates,
+    has_details, index_hit, map_in_parallel, payload_turn_kinds, rank_index_candidates,
     rank_of_hit, rank_session_hits, ranked_hit,
 };
 use crate::chat_history::{
@@ -305,38 +306,6 @@ fn segments_per_batch(batch_rows: usize) -> usize {
     (batch_rows / 125).clamp(1, 64)
 }
 
-/// The candidates of `ids` among the entries of `org_id` (the indexed coding
-/// entries), with the columns their rows carry in the clear; their evidence
-/// is the caller's to read (the rank of no evidence until it does).
-async fn candidate_rows(
-    conn: &mut AnyConnection,
-    org_id: &str,
-    ids: &[String],
-) -> ChatHistoryResult<Vec<IndexCandidate>> {
-    let mut out = Vec::with_capacity(ids.len());
-    for chunk in ids.chunks(ID_CHUNK) {
-        let sql = format!(
-            "SELECT session_id, updated_at, provider FROM chat_sessions \
-             WHERE org_id = ? AND session_kind = 'coding' AND index_source_seq IS NOT NULL \
-               AND session_id IN ({})",
-            vec!["?"; chunk.len()].join(", ")
-        );
-        let mut query = sqlx::query(&sql).bind(org_id);
-        for id in chunk {
-            query = query.bind(id);
-        }
-        for row in query.fetch_all(&mut *conn).await? {
-            out.push(IndexCandidate {
-                session_id: row.try_get("session_id")?,
-                updated_at: row.try_get("updated_at")?,
-                agent: row.try_get("provider")?,
-                rank: index_rank(&IndexEvidence::default()),
-            });
-        }
-    }
-    Ok(out)
-}
-
 /// The entry rows of `ids` in `org_id`, for decoding (in no order).
 async fn entry_rows(
     conn: &mut AnyConnection,
@@ -345,9 +314,12 @@ async fn entry_rows(
 ) -> ChatHistoryResult<Vec<AnyRow>> {
     let mut rows = Vec::with_capacity(ids.len());
     for chunk in ids.chunks(ID_CHUNK) {
+        // `+org_id`, `+session_kind`: each id is looked up by its key; served
+        // by `idx_chat_sessions_org_kind_updated` instead, every list scanned
+        // the tenant's entries (`fts_lookup`'s `record_filter`).
         let sql = format!(
             "SELECT {} FROM chat_sessions \
-             WHERE org_id = ? AND session_kind = 'coding' AND session_id IN ({})",
+             WHERE +org_id = ? AND +session_kind = 'coding' AND session_id IN ({})",
             entry_select(),
             vec!["?"; chunk.len()].join(", ")
         );
@@ -388,7 +360,7 @@ async fn entry_states(
     for chunk in ids.chunks(ID_CHUNK) {
         let sql = format!(
             "SELECT session_id, index_source_seq FROM chat_sessions \
-             WHERE org_id = ? AND session_id IN ({})",
+             WHERE +org_id = ? AND session_id IN ({})",
             vec!["?"; chunk.len()].join(", ")
         );
         let mut query = sqlx::query(&sql).bind(org_id);
@@ -840,13 +812,13 @@ impl Fts5HistoryStore {
 
     /// Search the entries of `org_id` (see
     /// `EncryptedChatHistoryStore::search_session_index`). The candidates
-    /// are the entries whose segments every word of the query finds
-    /// ([`fts_segments::probe_sessions`], the shared lookup rule of
-    /// [`segments`]), and they are ranked from the index alone
-    /// (`specs/Encrypted-Chat-History-Database.md`, "Search ranks from the
-    /// index"): which text classes' word rows hold each word and the whole
-    /// query ([`fts_segments::word_class_sessions`]), then
-    /// [`rank_index_candidates`]. Only the entries of the hits returned are
+    /// are the entries whose segments every word of the query finds (the
+    /// shared lookup rule of [`segments`]), the most recently updated first,
+    /// at most [`SESSION_SEARCH_MAX_CANDIDATES`], read by the bounded lookup
+    /// of [`fts_lookup`] ("The latency target"), and they are ranked from
+    /// the index alone (`specs/Encrypted-Chat-History-Database.md`, "Search
+    /// ranks from the index"): which text classes' word rows hold each word
+    /// and the whole query, then [`rank_index_candidates`]. Only the entries of the hits returned are
     /// decompressed, for their snippets and metadata
     /// ([`Self::entry_hit_details`]). A query without a
     /// word (only stop words or one-letter words) has nothing to look up:
@@ -894,82 +866,47 @@ impl Fts5HistoryStore {
                 suggestions: Vec::new(),
             });
         }
-        let mut suggestions: Vec<String> = Vec::new();
-        let mut ids: Option<BTreeSet<String>> = None;
+        // The index is read once per word, as rowids, and the records most
+        // recently updated first until the cap is reached
+        // (`fts_lookup`, "The latency target").
         let mut expansions = Vec::with_capacity(probes.len());
+        let mut rows = Vec::with_capacity(probes.len());
         for probe in &probes {
             let expansion =
                 fts_segments::probe_expansion(&mut conn, features, org_id, probe).await?;
-            let found = Box::pin(fts_segments::probe_sessions(
-                &mut conn,
-                features,
-                org_id,
-                fts_segments::CODING_SOURCE,
-                probe,
-                &expansion,
-            ))
-            .await?;
-            if found.is_empty() && features.vocabulary_trigrams && probe.has_trigrams() {
-                for term in fts_segments::suggestions(&mut conn, org_id, &probe.word).await? {
-                    if !suggestions.contains(&term) {
-                        suggestions.push(term);
-                    }
-                }
-            }
+            rows.push(fts_lookup::probe_rows(&mut conn, features, probe, &expansion).await?);
             expansions.push(expansion);
-            ids = Some(match ids {
-                None => found,
-                Some(previous) => previous.intersection(&found).cloned().collect(),
-            });
-            if ids.as_ref().is_some_and(BTreeSet::is_empty) {
-                break;
-            }
         }
-        let ids: Vec<String> = ids.unwrap_or_default().into_iter().collect();
-        // The candidates the index admits, the most recently updated first,
-        // at most `SESSION_SEARCH_MAX_CANDIDATES`: only those are ranked, so
-        // the ranking's reads are bounded by the cap, not by the store.
-        let (mut candidates, considered, truncated) =
-            capped_candidates(candidate_rows(&mut conn, org_id, &ids).await?, query);
-        let capped: Vec<String> = candidates.iter().map(|c| c.session_id.clone()).collect();
-        let mut word_classes = Vec::with_capacity(probes.len());
-        let mut phrase_classes = BTreeMap::new();
-        if !capped.is_empty() {
-            for (probe, expansion) in probes.iter().zip(&expansions) {
-                word_classes.push(
-                    fts_segments::word_class_sessions(
-                        &mut conn,
-                        org_id,
-                        fts_segments::CODING_SOURCE,
-                        &fts_segments::word_alternatives(probe, expansion),
-                        &capped,
-                    )
-                    .await?,
-                );
-            }
-            phrase_classes = fts_segments::word_class_sessions(
-                &mut conn,
-                org_id,
-                fts_segments::CODING_SOURCE,
-                &super::query::fts_string(&plan.phrase),
-                &capped,
-            )
-            .await?;
-        }
-        for candidate in &mut candidates {
-            candidate.rank = index_rank(&IndexEvidence {
-                words: word_classes
-                    .iter()
-                    .map(|classes| classes.get(&candidate.session_id).copied().unwrap_or(0))
-                    .collect(),
-                phrase: phrase_classes.get(&candidate.session_id).copied().unwrap_or(0),
-            });
-        }
+        let scope = fts_lookup::LookupScope {
+            org_id,
+            source: fts_segments::CODING_SOURCE,
+            agent: query.agent.as_deref(),
+        };
+        let suggestions = if features.vocabulary_trigrams {
+            suggestions_for_unfound(&mut conn, &scope, &probes, &rows).await?
+        } else {
+            Vec::new()
+        };
+        let phrase_rows = if rows.iter().all(|r| !r.segments().is_empty()) {
+            fts_lookup::phrase_rows(&mut conn, &plan.phrase).await?
+        } else {
+            Vec::new()
+        };
+        let found = fts_lookup::bounded_candidates(
+            &mut conn,
+            &scope,
+            &rows,
+            &phrase_rows,
+            SESSION_SEARCH_MAX_CANDIDATES,
+        )
+        .await?;
+        // At most the cap, the most recently updated first; `considered` is
+        // at most the cap and one, which says there were more.
+        let (candidates, considered, truncated) = capped_candidates(found, query);
         let hits = rank_index_candidates(candidates, query)
             .into_iter()
             .map(|(candidate, rank)| ranked_hit(&candidate.session_id, rank))
             .collect();
-        suggestions.truncate(segments::MAX_SUGGESTIONS);
         Ok(SessionIndexSearch {
             hits,
             candidates: considered,
@@ -1042,6 +979,46 @@ impl Fts5HistoryStore {
             .await?
             .map(|session| excerpt_for_features(&session, query, context, max_windows, features)))
     }
+}
+
+/// Did-you-mean suggestions for the words of a query that the tenant holds
+/// nowhere (`vocabulary-trigrams`), as the lookup decided them when it read
+/// each word's records in turn: the words are taken in order, a word no
+/// entry of the tenant holds gets suggestions, and the words after the
+/// point where the words so far share no entry get none.
+async fn suggestions_for_unfound(
+    conn: &mut AnyConnection,
+    scope: &fts_lookup::LookupScope<'_>,
+    probes: &[segments::WordProbe],
+    rows: &[fts_lookup::ProbeRows],
+) -> ChatHistoryResult<Vec<String>> {
+    // The agent filter applies to the ranking, not to whether a word is held.
+    let unscoped = fts_lookup::LookupScope {
+        agent: None,
+        ..*scope
+    };
+    let mut suggestions: Vec<String> = Vec::new();
+    for (at, (probe, probe_rows)) in probes.iter().zip(rows).enumerate() {
+        if !fts_lookup::scope_holds_any(conn, &unscoped, &probe_rows.segments()).await? {
+            if probe.has_trigrams() {
+                for term in fts_segments::suggestions(conn, scope.org_id, &probe.word).await? {
+                    if !suggestions.contains(&term) {
+                        suggestions.push(term);
+                    }
+                }
+            }
+            break;
+        }
+        if at + 1 < probes.len()
+            && fts_lookup::bounded_candidates(conn, &unscoped, &rows[..=at], &[], 0)
+                .await?
+                .is_empty()
+        {
+            break;
+        }
+    }
+    suggestions.truncate(segments::MAX_SUGGESTIONS);
+    Ok(suggestions)
 }
 
 /// How long a rebuild in batches leaves the writer free between two batches
