@@ -1,0 +1,36 @@
+#+TITLE: thinking.stall fires while the agent runs a command every minute
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: ah 0.6.17-dev (channel release), m1-mini, session =11aba90e-41e4-4209-8e9f-fb5b1b050a9c= (Claude Code 2.1.322)
+  :area: halting and stall detection (specs/Agent-Notification-Channel.md § "1. Halting and stall detection"), =analysis_paralysis=
+  :END:
+
+* Observed
+
+  At 12:15:22Z the session was sent a =thinking.stall= warning: "has made
+  no meaningful progress for 10m0s: model turns without any workspace
+  change (analysis_paralysis) — no file written, no output produced and no
+  new command run in that time".
+
+  In those ten minutes (12:05:22Z to 12:15:22Z) the session ran 18 shell
+  commands, the last at 12:14:35Z. It was diagnosing an unreachable host:
+  ssh attempts, a probe of the remote sshd, reading a terminal's screen.
+  None of them wrote a file in the workspace, and most failed or printed
+  little.
+
+* Expected
+
+  A new command run counts as progress, as the warning's own text says it
+  does. Diagnosis that runs commands and changes no file is not a stall.
+
+* Evidence
+
+  - The session's transcript,
+    =~/.claude/projects/-Users-zahary-dotfiles/2b855027-8d13-4c60-b107-65803f7b5f7b.jsonl=
+    on m1-mini: 18 =tool_use= blocks (Bash) timestamped 12:05:46Z to
+    12:14:35Z.
+  - The note, in that session's =synthesized-turns.jsonl= (=note_id= ending
+    =0f1172=).
