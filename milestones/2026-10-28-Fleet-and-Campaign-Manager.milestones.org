@@ -1739,7 +1739,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 
 ** FM15: The AREQ Ledger
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: FM1
    :complexity: large
    :END:
@@ -1755,29 +1755,31 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - =specs/Agent-Memory.md= (`§Expertise`), =ah-lib/roles/README.md= (`§Who maintains the spec files`)
 
 *** Deliverables
-    - [ ] AREQ discovery over every workspace repository on its agentic mainline and the active branches (`:landing_branch:` of the milestones files; the schema gains the property), proposed cards included; the card parser shared with =crates/ah-rest-server/src/review_record.rs=. The `.ah/areqs/` record store that ux-ledger built is removed (operator, 2026-11-19; confirmed 2026-11-24 for conversation-proposed AREQs: they are cards in the governing spec file with the existing `[status:proposed]` marker).
-    - [ ] Provenance and approver marks (`[origin:…]`, `[approved-by:…]`, `Overridden:`), read and shown; the approval policy (`[areq-ledger] approval` and its overrides, trusted scopes only); `--approved-by-policy`.
-    - [ ] `GET /api/v1/active-branches` (with `/api/v1/initiatives` as a deprecated alias).
-    - [ ] Stage computation (the table of FM-AREQ42) from status tags, milestones files, review records and branch/tag reachability; the stuck flag; the undelivered inventory.
-    - [ ] Recomputation from scratch on start, on a timer and on push or record events, with an equality test between the two.
-    - [ ] `GET /api/v1/areqs` (filters by stage, repo, branch, conversation; `undelivered`, `stuck`, `approvedByPolicy`), `POST /api/v1/areqs/{key}/approve|reject`, `PATCH /api/v1/areqs/{key}` (edit), as REST-Service/API.md § AREQ Ledger specifies them. Approve records the approval at once and the AREQ enters the undelivered inventory; its in-place status flip lands later through the landing queue (repositories with `agents`) or as a pull request to `latest` (spec repositories), never by a direct commit.
-    - [ ] `ah agent areq propose|track|withdraw|list|show`.
-    - [ ] Prompt guidance for the spec-maintaining roles only (`ah-lib/agents/Manager-Agent.md`, `manager/Distill-Operator-Message.md`, `ah-lib/roles/reviewer/`): propose under the approval policy reading `.ah/memory/expertise.md`, record approvers and overrides, track, withdraw, raise a stuck AREQ. The implementation, planning, research, auditor and supervisor prompts gain nothing.
+    - [X] AREQ discovery over every workspace repository on its agentic mainline and the active branches (`:landing_branch:` of the milestones files; the schema gains the property), proposed cards included; the card parser shared with =crates/ah-rest-server/src/review_record.rs=. The `.ah/areqs/` record store that ux-ledger built is removed (operator, 2026-11-19; confirmed 2026-11-24 for conversation-proposed AREQs: they are cards in the governing spec file with the existing `[status:proposed]` marker). (landed 2ce74a0845, 3ef68ce0a0: active branches from `:landing_branch:`, `<repo>:<ID>@<branch>` keys, cards on `areq/<kind>-<id>` write branches; live-session branches have a reader hook but are not fed from the session registry yet)
+    - [ ] Provenance and approver marks (`[origin:…]`, `[approved-by:…]`, `Overridden:`), read and shown; the approval policy (`[areq-ledger] approval` and its overrides, trusted scopes only); `--approved-by-policy`. (marks, `[areq-ledger] approval` and `--approved-by-policy` landed in e7f455590a, 3ef68ce0a0; not yet: `[[areq-ledger.approval-override]]` per repository or spec path)
+    - [X] `GET /api/v1/active-branches` (with `/api/v1/initiatives` as a deprecated alias). (landed 2ce74a0845)
+    - [X] Stage computation (the table of FM-AREQ42) from status tags, milestones files, review records and branch/tag reachability; the stuck flag; the undelivered inventory. (landed; `reviewed` from `:review: passed` in 2ce74a0845)
+    - [ ] Recomputation from scratch on start, on a timer and on push or record events, with an equality test between the two. (on start, on the `refresh-interval` timer and after every write, with the equality test, landed; not yet: recomputing on a push)
+    - [X] `GET /api/v1/areqs` (filters by stage, repo, branch, conversation; `undelivered`, `stuck`, `approvedByPolicy`), `POST /api/v1/areqs/{key}/approve|reject`, `PATCH /api/v1/areqs/{key}` (edit), as REST-Service/API.md § AREQ Ledger specifies them. Approve records the approval at once and the AREQ enters the undelivered inventory; its in-place status flip lands later through the landing queue (repositories with `agents`) or as a pull request to `latest` (spec repositories), never by a direct commit. (landed; writes are card edits on `areq/*` branches since 3ef68ce0a0)
+    - [X] `ah agent areq propose|track|withdraw|list|show`. (landed; `track` writes Manager Journal entries since c153e6dc50)
+    - [X] Prompt guidance for the spec-maintaining roles only (`ah-lib/agents/Manager-Agent.md`, `manager/Distill-Operator-Message.md`, `ah-lib/roles/reviewer/`): propose under the approval policy reading `.ah/memory/expertise.md`, record approvers and overrides, track, withdraw, raise a stuck AREQ. The implementation, planning, research, auditor and supervisor prompts gain nothing. (landed c4c0b2d5a8)
 
 *** Verification
     - test_name: areq_ledger_rebuild_equals_incremental
       file: crates/ah-areq-ledger/tests/level_triggered.rs
       description: A fixture workspace of two repositories (one with `latest`, one with `agents`), an active branch declared by two milestones files, milestones and tags; the ledger kept current through events equals a from-scratch rebuild, and dropping every event still converges at the periodic recomputation.
-      status: pending
+      status: passed
       falsifying_mutation: Updating a stage only from the push event, without recomputation, fails the dropped-event case.
     - test_name: areq_ledger_lifecycle_stages
       file: crates/ah-areq-ledger/tests/lifecycle.rs
       description: One AREQ walks proposed, approved, planned, implemented, reviewed, merged into agents, landed on mainline and shipped as the fixture's files, review records, branches and tags change; rejected, superseded and withdrawn are terminal.
-      status: pending
+      status: passed
+      note: `reviewed` and active-branch stages are exercised in `crates/ah-areq-ledger/tests/active_branches.rs`
     - test_name: ah_agent_areq_propose_appears_globally
       file: crates/ah-cli/tests/agent_areq.rs
       description: `ah agent areq propose` in a Manager fork writes a `[status:proposed]` card into the spec file on the agentic mainline and, once pushed, it is in `GET /api/v1/areqs?stage=proposed` and another session's review record; under `manual`, `--status approved` is refused; outside a Manager session the command is refused with exit 2.
       status: pending
+      note: not written yet; `crates/ah-areq-ledger/tests/writes.rs` and `crates/ah-rest-server/tests/areq_ledger_rest.rs` cover the proposal reaching the ledger before it lands
       negative_control: `ah agent areq list` outside a Manager session succeeds read-only.
 
 ** FM16: The Changes Sidebar: Requirements Tab, Scopes, Edit, Approve and Comment
@@ -1817,7 +1819,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 
 ** FM17: Manager Conversations: Start, Settle, Hide, Summarize
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: FM14
    :external_prereqs: 2026-10-14-Inbox-Prioritization.milestones.org#M6, 2026-10-14-Inbox-Prioritization.milestones.org#M15
    :complexity: medium
@@ -1832,25 +1834,28 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - =specs/Configuration.md= (`§[manager] Section`: conversation keys)
 
 *** Deliverables
-    - [ ] The registry (`GET /api/v1/manager/conversations`, state, origin, split-from, turns with their forks) in the server's database.
-    - [ ] `ah agent conversation start|reply|settle|reopen|list|history|current`.
-    - [ ] `manager/Conversation-Kickoff.md` and `manager/Summarize-Conversation.md`, and the shared prompt's instructions on starting, splitting and settling.
-    - [ ] Hide after `manager.conversation-hide-settled-after` (3 days); hiding only, still searchable and reopenable; summary on expiry when `manager.conversation-summarize-on-expiry` (default off); settle and unsettle from the conversation's menu.
+    - [X] The registry (`GET /api/v1/manager/conversations`, state, origin, split-from, turns with their forks) in the server's database. (landed ef17577f39; kept as JSON files beside the server database, ux-ledger Q6)
+    - [X] `ah agent conversation start|reply|settle|reopen|list|history|current`. (`current` landed bec6a1bbf3)
+    - [X] `manager/Conversation-Kickoff.md` and `manager/Summarize-Conversation.md`, and the shared prompt's instructions on starting, splitting and settling. (Summarize-Conversation landed 7f2e49f99e)
+    - [ ] Hide after `manager.conversation-hide-settled-after` (3 days); hiding only, still searchable and reopenable; summary on expiry when `manager.conversation-summarize-on-expiry` (default off); settle and unsettle from the conversation's menu. (hiding and the summary knob landed, 7f2e49f99e; the conversation menu is the WebUI's, FM18)
 
 *** Verification
     - test_name: manager_conversation_kickoff_names_conversation_and_history
       file: crates/ah-rest-server/tests/manager_conversations.rs
       description: A message in a conversation whose fork has retired starts a fresh fork from the latest journal whose kick-off prompt names the conversation, its last turns and the history command.
       status: pending
+      note: the kick-off is covered by `the_kickoff_lists_the_conversations_areqs_with_their_stages` and the rendering tests in `crates/ah-rest-server/src/manager_conversation_reply.rs`; this named test is not written yet
       allowed_mocks: LLM API Proxy scenario mock for the LLM only
     - test_name: manager_conversation_settle_sinks_hides_and_reopens
       file: crates/ah-rest-server/tests/manager_conversations.rs
       description: Settling sorts a conversation below the active ones; after the hide delay it leaves the list but not the history; a new message reopens it; settle is refused while a proposed AREQ belongs to it.
-      status: pending
+      status: passed
+      note: in `crates/ah-rest-server/src/manager_conversations.rs` (module tests)
     - test_name: manager_conversation_summary_on_expiry_knob
       file: crates/ah-rest-server/tests/manager_conversations.rs
       description: With the knob on, hiding writes a summary and a journal entry pointing to it; with it off, nothing is written.
-      status: pending
+      status: passed
+      note: in `crates/ah-rest-server/src/manager_conversation_summary.rs` (module tests)
       allowed_mocks: LLM API Proxy scenario mock for the LLM only
 
 *** Manager Acts (fm-mgr task 2026-11-24)

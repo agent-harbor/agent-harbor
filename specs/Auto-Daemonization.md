@@ -1633,9 +1633,29 @@ reconnect, so it decides in this order:
    `events.ahr` still awaits its recorder: its latest status is not
    terminal and no agent exit (`ExitStatus`, `PtyExit`) is recorded
    after it. Those are left to step 2. A direct session (another
-   machine registered it and uploads its recording) is never left: it
-   has no recorder here, so it is stopped as before, and its origin
-   registers it again when it reconnects.
+   machine registered it and uploads its recording) is never stopped by
+   the start: its row stays `running`, with no end. It has no recorder
+   here, and steps 2 and 3 never decide it. Its origin decides how it
+   stands: the origin's daemon registers it again on its new connection
+   (§ AHR streaming upstream, step 0), with the status it has there, so a
+   session that ended while this server was down reads as ended from
+   that registration on. A session whose origin never comes back stays
+   `running` here, as it does when its origin goes away while this
+   server runs.
+
+   _Amended 2026-11-27 (operator decision of 2026-11-26, relayed by
+   agent-upgrades: "KEEP live direct sessions running across a hub
+   restart ('Keep them running'). A hub restart no longer stops them;
+   they keep working, reconnect and re-register when the hub is back.";
+   issue
+   `2026-11-27-a-hub-restart-interrupts-every-live-direct-session-until-its-origin-registers-it-again`):
+   until then the start stopped (from NI-OD5, interrupted) every direct
+   session and relied on its origin to register it `running` again. A
+   live session read `interrupted` on the hub until its origin got
+   through, which on a slow hub took hours (issue
+   `2026-11-26-live-sessions-sorted-after-a-timed-out-upload-are-never-registered-with-the-hub`),
+   and work placed on it in that time failed._
+
 2. The recording aggregator waits a startup grace of 12 s, which covers
    the recorder control link's reconnect backoff (at most 5 s) twice.
    A session with a connected recorder at the end of the grace is
