@@ -13,7 +13,8 @@ last_updated: 2026-11-27
 > 2026-11-27 by Zahary Karadjov (voice-apps question 2, decisions D1–D3, D5–D7, D11, D13–D17;
 > relayed by voice-mgr). Three parts wait for his answers to voice-apps question 3 and are marked
 > **☐ pending** where they stand: the authority levels and escalation (D10), what the ambient rule
-> does to the desktop's always-on Manager wake (D4), and nested triggers. Where a phone's endpoint
+> does to the desktop's always-on Manager wake (D4), nested triggers, and endpoint health (proposed
+> with mobile-pwa). Where a phone's endpoint
 > mode lives (D9) was decided 2026-11-27 by Zahary Karadjov (mobile-pwa question 2; relayed by
 > voice-mgr). The implementation plan is
 > [2026-11-27-Voice-Apps](../milestones/2026-11-27-Voice-Apps.milestones.org).
@@ -315,13 +316,46 @@ recording indicator: a device with a screen shows a persistent listening mark; a
 uses an LED where it has one; otherwise it plays a periodic soft tone. An always-on endpoint with
 none of these is not allowed.
 
-**A phone's endpoint mode is a separate terminal app** (D9 (a)), not a mode of the operator's
-signed-in phone app: a phone placed in a shared room holds no account, only its paired device key.
-How the terminal app meets this contract on a phone (the microphone foreground service, kiosk,
-starting at boot, the battery and charger rules) is specified in
-[Phone PWA](Phone-PWA.md) § The Terminal App, which mobile-pwa owns; this section holds what every
-endpoint must do, whatever the device. _Decided 2026-11-27 by Zahary Karadjov (mobile-pwa question
-2, decision 1, which also settles voice-apps D9; relayed by voice-mgr)._
+A phone's endpoint mode is a separate endpoint app: the Android terminal app
+([Phone PWA → The Terminal App](Phone-PWA.md#the-terminal-app-android)), not the phone app or its
+shell. A phone placed in a shared room holds no account, only its paired device key. How the
+terminal app meets this contract on a phone (the microphone foreground service, kiosk, starting at
+boot, charging) is Phone PWA's; this section holds what every endpoint must do, whatever the device.
+_D9 decided 2026-11-27 by Zahary Karadjov (mobile-pwa question 2, Decision 1; relayed by
+voice-mgr)._
+
+### Health
+
+☐ **Proposed, approval pending** (voice-apps, worded with mobile-pwa, 2026-11-27). An always-on
+endpoint that stops listening fails silently: nobody in the room can tell a deaf phone from a quiet
+one. The hub therefore watches every paired endpoint and says when one stops working.
+
+**The heartbeat.** Every endpoint sends a signed heartbeat every 30 s carrying: its uptime; the
+audio frames processed since the last beat and a percentile of their level; the time of the
+spotter's last hit; and, where the device has them, the Wi-Fi signal strength (RSSI), battery %,
+temperature, charging state and charge-cap state. It carries no audio and no transcript. The
+endpoint registry keeps each endpoint's last heartbeat and derives its state from them:
+
+| State | When | Raised to the operator |
+| --- | --- | --- |
+| **dead** | 3 heartbeats missed in a row | yes |
+| **deaf** | frames arrive, but their level stays flat (a muted or failed microphone) | yes |
+| **not charging** | a device meant to be on its charger reports it is not charging: usually a power cut or an unplugged charger | yes, with the battery's estimated time left |
+| **hot** | temperature above about 45 °C | yes |
+| **listening** | none of the above | no |
+
+Each raised state is a level-triggered notification in
+[Notification Routing](Notification-Routing.md#level-triggered-condition-mirrored-notifications):
+one item per endpoint and condition (`correlation_id` `endpoint:<device>:<state>`), kept current
+while the condition holds and retracted when it clears. The registry and the states are this
+spec's; the route to the operator is Notification Routing's.
+
+**Recovery.** An endpoint resumes listening after a reboot or a power loss with nobody touching it,
+and never resumes without its [indicator](#voice-endpoints). An endpoint that cannot listen says so
+in its heartbeat rather than going quiet. From a trusted device the operator can restart an
+endpoint's listener or reboot the endpoint. Phones stay on their chargers; when power returns
+before the battery drains nothing is needed, and after a full drain the operator switches the phone
+on by hand (mobile-pwa question 2, decisions 4 and 5, approved 2026-11-27 by Zahary Karadjov).
 
 ### Rooms
 
@@ -347,6 +381,9 @@ Rooms never decide authority or identity: rooms that share open air hear each ot
   `RECORD_AUDIO` from Android 14), started while the app is in the foreground
   ([Android foreground service types](https://developer.android.com/develop/background-work/services/fgs/service-types)).
   A web page is not an always-on endpoint: browsers stop capture when the screen turns off.
+  The endpoint app is a separate app
+  ([Phone PWA → The Terminal App](Phone-PWA.md#the-terminal-app-android)), not the phone app or its
+  shell.
 - **Small boards** (Raspberry Pi class) need a USB microphone; whether a spotter fits beside other
   workloads is measured per device.
 - <a id="webos-tvs"></a>**webOS TVs** are **output-only** endpoints (`screen`, `speaker`). LG
