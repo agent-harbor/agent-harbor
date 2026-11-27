@@ -6339,6 +6339,15 @@ impl DefaultServerDependencies {
         // (L9): the router reports its routes from now on, and the open
         // placements are entered.
         Box::pin(crate::session_lifecycle_persist::index_executors(&state)).await;
+        // The stored session reports' outcomes, which the session list
+        // shows on a single-user server (Hub Hot-Path Performance L5): read
+        // and watched from now on, in the background, so a list reads no
+        // report file.
+        if crate::handlers::sessions::allow_unscoped_sessions(&state) {
+            crate::report_outcomes::ReportOutcomes::for_database(std::path::Path::new(
+                &state.config.database_path,
+            ));
+        }
         // The roster of active sessions (HHP-M3): the sessions active before
         // this start, entered once (a task that ends when it has); it answers
         // the running list from then on.
