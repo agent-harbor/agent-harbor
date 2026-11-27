@@ -281,6 +281,32 @@ async fn account_limit_observations_of_one_account_are_one_write() {
     assert_eq!(latest.len(), 1, "one latest row");
 }
 
+/// RA-M1b S4b: a write that no watcher discovers any more is announced by the writer.
+/// The sync worker's cursor write is one: the worker wakes on its own write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sync_cursor_write_is_announced() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let daemon = open_sqlite(&temp.path().join("daemon.sqlite")).await;
+    let mut changes = daemon.account_limit_changes().subscribe();
+    AccountLimitStore::for_database(&daemon)
+        .write_sync_cursor(
+            DEFAULT_TENANT_ID,
+            &ah_local_db::SyncCursorRow {
+                server_id: "hub-a".to_string(),
+                last_acked_local_seq: 3,
+                last_pulled_cursor: Some("1:2".to_string()),
+                clock_skew_ms: 0,
+                last_contact_at_ms: Some(NOW),
+            },
+            NOW,
+        )
+        .await
+        .expect("write the cursor");
+    let change = next_change(&mut changes).await;
+    assert_eq!(change.origin, ChangeOrigin::InProcess);
+    assert_eq!(change.org_id.as_deref(), Some(DEFAULT_TENANT_ID));
+}
+
 /// Subscribing to a SQLite database, however often, starts no watcher: there
 /// is nothing to stop, and no connection polls the file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
