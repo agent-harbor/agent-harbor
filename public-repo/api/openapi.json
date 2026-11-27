@@ -10712,6 +10712,14 @@
             ],
             "description": "The session's name (`--name`, `specs/Session-Handles.md` SH-AREQ2):\na slug unique among the live sessions of its scope. Without one the\nsession is given a generated name (SH-AREQ3). A name a live session\nholds is refused with `409` naming that session, unless `replace`."
           },
+          "originFrontEnd": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The front-end that creates the session (`cli`, `webui`, `tui`,\n`manager`, an extension's front-end id), recorded as its origin\n(`specs/Session-Lifecycle.md` FES-AREQ10). Absent: the origin of the\nsession `parentSessionId` names, else `unknown`.",
+            "example": "webui"
+          },
           "output": {
             "oneOf": [
               {
@@ -11021,6 +11029,14 @@
                 "description": "The channel this task arrived on (`specs/Communication-Channels.md`\n§ \"Channel Symmetry\").\n\nThe surface that submitted the task declares itself here — the\nlauncher, the WebUI, the CLI, or a chat channel together with the\nconversation the task came from. It is recorded on the task and copied\nonto every feedback request the task raises, so the request returns\nwhere the user started the work. A request that omits it arrived on\nthe REST API channel and is recorded as `rest_api`.\n\n```json\n{ \"origin\": { \"channel\": \"telegram\", \"conversationId\": \"-1001\", \"threadId\": \"42\" } }\n```"
               }
             ]
+          },
+          "originFrontEnd": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The front-end that creates the task (`cli`, `webui`, `tui`,\n`manager`, an extension's front-end id), which each of its sessions\nrecords as its origin (`specs/Session-Lifecycle.md` § Every Session on\nthe Lifecycle Feed, FES-AREQ10). Absent: a session started by another\n(`parentSessionId`) records its parent's origin, any other `unknown`.\nA malformed value is rejected when the body is parsed.",
+            "example": "webui"
           },
           "output": {
             "$ref": "#/components/schemas/OutputConfig",
@@ -23292,6 +23308,11 @@
                   "string",
                   "null"
                 ]
+              },
+              "originFrontEnd": {
+                "type": "string",
+                "description": "The front-end the session was started from (`cli`, `ah-lite`,\n`webui`, `tui`, `manager`, an extension's front-end id), set when the\nsession is created and never changed (`specs/Session-Lifecycle.md`\n§ Every Session on the Lifecycle Feed, FES-AREQ10). Always serialized;\na session recorded before the field, and a payload from an older\nserver that omits it, read `unknown`.",
+                "example": "cli"
               },
               "parentSessionIds": {
                 "type": "array",
