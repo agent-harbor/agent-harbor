@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-26
   :observed_in: agent-harbor =origin/agents= @ =f3e1150774d= plus the WA3b slice-7 diff (which does not touch the function or the test), m3 (macOS 26.5.1, arm64), =just test-rust-package-focused ah-fs-snapshots --lib=
   :area: =crates/ah-fs-snapshots/src/lib.rs= (=tests::test_path_validation=)
@@ -27,3 +27,10 @@
 
   Gate the =/dev/shm= assertion to Linux; keep the other assertions for
   every Unix.
+
+* Resolution
+
+  Fixed 2026-11-26 (WA3b slice 9, =wa3b-impl-9=): the =/dev/shm= assertion
+  is =#[cfg(target_os = "linux")]=; the other assertions hold on every Unix.
+  Passing on m3 (macOS, =just test-rust-package-focused ah-fs-snapshots
+  --lib -E 'test(test_path_validation)'=, 2026-11-26) and home-pc.

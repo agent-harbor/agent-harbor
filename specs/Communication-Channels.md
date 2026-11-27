@@ -1,7 +1,7 @@
 ---
 title: Communication Channels
 status: Draft
-last_updated: 2026-11-24
+last_updated: 2026-11-27
 ---
 
 # Communication Channels
@@ -874,7 +874,8 @@ Record-and-send workflow for hands-free task submission. Suited for:
 
 **Flow:**
 
-1. User records a voice memo (`ah voice memo` or mobile app).
+1. User records a voice memo (`ah voice memo`, the WebUI, or the phone app:
+   [Phone-PWA.md](Phone-PWA.md#voice-notes-on-the-phone)).
 2. Recording is transcribed and domain-corrected.
 3. Intent is parsed ([Voice Dictation Intents](Voice-Dictation-Intents.md#intent-parsing)): a
    task, feedback, a project or spec draft, or a question.
@@ -915,6 +916,38 @@ auto_submit = false            # per-surface override of [voice.readback] auto_s
 save_audio = true              # keep original audio files
 audio_path = ".ah/voice-memos/"
 ```
+
+##### Rough Notes
+
+<a id="rough-notes"></a>
+
+A rough note is a voice memo recorded on the go that expects no answer: a thought, a reminder,
+half an idea. It is kept as a **note draft** and distilled later, together with the other
+unreviewed notes, into proposals the user reviews.
+
+- **Capture:** the phone's voice note ([Phone-PWA.md](Phone-PWA.md#voice-notes-on-the-phone)),
+  the WebUI or desktop hold-to-talk set to "note", `ah voice memo --note`, or a voice message
+  to a chat bot's note command. The surface says "Noted" (a sound or a short vibration) and reads
+  nothing back; nothing is committed at capture.
+- **The note draft:** the corrected transcript, the time, the surface, and the session or page
+  in focus if any, kept on the hub that transcribed it. Its audio and text follow
+  [Voice-Transcription.md](Voice-Transcription.md#real-use-data-collection)'s directory modes
+  and redaction; its audio is deleted after `retention_days`, while the transcript stays until the
+  user reviews or deletes the note.
+- **Listing:** the WebUI's Notes page, and one inbox item, "N unreviewed notes".
+- **Distilling:** on the user's request or schedule, the unreviewed notes are distilled into
+  proposals ([Voice-Dictation-Intents.md](Voice-Dictation-Intents.md#distilling-notes)).
+- **Review:** each proposal is accepted, edited or dropped in the WebUI or by voice in the inbox
+  voice mode; accepting commits it as [What OK Commits](Voice-Dictation-Intents.md#what-ok-commits) says.
+
+```toml
+[voice.notes]
+retention_days = 30        # audio; transcripts stay until reviewed or deleted
+distil_schedule = ""       # empty: only on request; e.g. "daily 18:00"
+max_duration_secs = 300
+```
+
+_Approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr; the phone proposal, rough notes)._
 
 ### Channel Registration
 

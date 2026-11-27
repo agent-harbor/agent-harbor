@@ -2,6 +2,7 @@
 
 * Document
 :PROPERTIES:
+:manager: @fsa-mgr
 :status: in_progress
 :last_updated: 2026-10-26
 :current_milestone: SDS2
@@ -29,6 +30,8 @@ sources with the repository LLM routing model.
 |-------------------+-------------------------------------------------------------------|
 | nixos-ci-bare-001 | SDS1, SDS2 (Linux), SDS11, SDS12, SDS4, SDS5, SDS6, SDS7, SDS8, SDS9, SDS10, then SDS13 to SDS27 (SDS14: Linux) |
 | gpu-server-002    | SDS3 (reassigned 2026-11-17)                                      |
+| m3                | SDS3 (macOS deliverable only; new driver 2026-11-27, m3:sds3-macos@fsa-mgr; m4 had no disk room; coordination partner session-archive@fsa-mgr on gpu-server-002) |
+| eli-pc            | SDS3 (Windows deliverable only; new driver 2026-11-27, eli-pc:sds3-windows@fsa-mgr, clone C:\ah\sds3-windows; coordination partner session-archive@fsa-mgr on gpu-server-002) |
 | CI (pull request) | SDS2 (macOS, Windows)                                             |
 | not yet assigned  | SDS14 (macOS, Windows): needs a disposable macOS image and a Windows desktop, never m1 |
 
@@ -611,6 +614,8 @@ Manager decisions (fsa-mgr; reversible by the operator):
     - [X] Plan step 5, the end-to-end run (Linux, 2026-11-26): one run with keying on (debug test hook, injected keys) against one =daemon.sqlite=; no opener was refused and none had to change. =ah server start= encrypts a plaintext file and serves on it. A direct sandboxed =ah claude --non-interactive= launch (stand-in agent) loads the key itself, registers, serves its monitor endpoint and settles its session in the file. In the real Linux sandbox the agent is marked, reads neither key file nor the database, its =ah agent monitor= streams a queued event through the launch's endpoint and its =ah agent notification-hook= (no endpoint, no daemon route there) does nothing. Marked processes with a daemon-minted token then drain and stream through the daemon's session-queue route. With the daemon stopped, =ah credentials status --json= (offline) loads the key itself and reads the file. No refusal in any log, no key load by a sandboxed or marked process, no plaintext header or row. Test: =ah-cli= =tests/sds3_keying_end_to_end.rs= =the_daemon_a_direct_launch_a_sandboxed_agent_and_an_offline_command_share_one_keyed_file=: 1/1 passed (62.7 s). Spec amendment: Encrypted-Chat-History-Database.md § "Who loads the daemon key", "Built on Linux (2026-11-26, plan step 5)" (the session-queue route serves only a recorded session; a sandboxed direct launch has no daemon route today), and plan step 5 marked built. Found: a direct launch's AQ6 browser session is always refused because the launch registers its session first (=issues/2026-11-26-a-direct-launch-gets-no-browser-session-because-the-launch-registered-its-session-first.org=, owner AQ6); the test plays the launcher's request itself. Not covered: =ah agent fs snapshot= (no ZFS dataset; its route is step 3's cell), a daemon-launched (executor) session's sandboxed hooks over a real slirp uplink, macOS and Windows.
 - [ ] Invoke =migrate_history= on daemon startup/upgrade when the legacy =chat_sessions= tables are present, and page the copy for stores larger than =MAX_SCAN= (2000) conversations. — 2026-11-17: paging done and tested with 2,050 conversations, cursors and adapter ids carried; invoking it waits for (a) above, because it drops =chat_sessions=, which the chat-history readers still use.
 - [ ] macOS and Windows: build and run the SDS3 suites on those platforms (the code is platform-neutral; SQLCipher's CommonCrypto/OpenSSL providers are SDS2's pending-CI item).
+  - [ ] macOS (executor: m3, m3:sds3-macos@fsa-mgr, new driver 2026-11-27): build and run the SDS3 suites (history.sqlite, daemon.sqlite keying, the foreign helper, the segment index and its format upgrade) and fix what is platform-specific; the macOS sandbox marker and the Keychain item's reach (plan step 2).
+  - [ ] Windows (executor: eli-pc, eli-pc:sds3-windows@fsa-mgr, new driver 2026-11-27): the same on Windows, including the conversion's close-before-rename and the Windows sandbox marker and Credential Manager reach.
 - [x] Decide the retention/removal of the SDS8 =history_sync_cursors= sealing path once cursors live in the page-encrypted =history.sqlite= (the new store stores positions in the clear within the encrypted file). — 2026-11-17: settled by the spec (page encryption drops the per-row AEAD envelope, and a sealed position is one): =history.sqlite= keeps positions in the clear; the sealing path stays only in the SDS8 store, which the migration reads, and is retired with it. Recorded in specs/Encrypted-Chat-History-Database.md.
 
 ** SDS4: Lockable history key, sealed ingest spool, recorder sealing

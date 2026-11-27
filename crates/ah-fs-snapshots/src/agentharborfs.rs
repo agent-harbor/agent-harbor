@@ -98,6 +98,10 @@ const META_MOUNT_ROOT: &str = "agentharborfs.mount.root";
 /// Metadata key for the workspace path inside the FUSE mount.
 #[allow(dead_code)] // Reserved for future use
 const META_WORKSPACE_PATH: &str = "agentharborfs.workspace.path";
+/// The daemon branch a snapshot of a plain directory was captured through
+/// (`AgentHarborFsProvider::capture_plain_directory`): it holds the
+/// snapshot as an explicit snapshot of a live branch, and is deleted with it.
+const META_CAPTURE_BRANCH: &str = "agentharborfs.capture.branch";
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const ENV_INTERPOSE_PRELOADED: &str = "AGENTHARBORFS_INTERPOSE_PRELOADED";
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1119,6 +1123,51 @@ pub struct AgentHarborFsProvider {
 }
 
 impl AgentHarborFsProvider {
+    /// Capture the plain directory `dir` under the interpose or FUSE
+    /// transport (`specs/CLI/snapshot.md` § `ah snapshot create`:
+    /// `--workspace-path` names a directory; WA3b, a session subset's
+    /// baseline).
+    ///
+    /// An AgentHarborFS snapshot lives in a session, so one is started over
+    /// `dir` (a branch of it, holding exactly its content), the branch is
+    /// snapshotted, and the session is handed off as `ah branch create`
+    /// hands off a branch (it outlives this process). The capture
+    /// branch stays, recorded with the snapshot, and is deleted with it
+    /// (`delete_snapshot`): deleting it at once would make the snapshot an
+    /// orphan, which the daemon releases with its last dependent branch
+    /// (WA3b D1), while a baseline must outlive its instances. A later
+    /// process branches it through the socket the snapshot records.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn capture_plain_directory(&self, dir: &Path, label: Option<&str>) -> Result<SnapshotRef> {
+        let ws = self.prepare_writable_workspace(dir, WorkingCopyMode::CowOverlay)?;
+        let snapshot = match self.snapshot_now(&ws, label) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                let _ = self.cleanup(&ws.cleanup_token);
+                return Err(error);
+            }
+        };
+        let branch_id = {
+            let state = self._state.lock().expect("AgentHarborFS provider state poisoned");
+            match state.sessions.get(&ws.cleanup_token) {
+                Some(MacOsSession::Interpose(session)) => session.branch_id.clone(),
+                Some(MacOsSession::Fuse(session)) => session.branch_id.clone(),
+                _ => {
+                    return Err(Error::provider(
+                        "the directory's capture session is neither an interpose nor a FUSE \
+                         session",
+                    ));
+                }
+            }
+        };
+        self.release_cleanup_ownership(&ws.cleanup_token)?;
+        let mut snapshot = snapshot;
+        snapshot.meta.insert(META_CAPTURE_BRANCH.into(), branch_id);
+        Ok(snapshot)
+    }
+}
+
+impl AgentHarborFsProvider {
     /// Create a new AgentHarborFsProvider with auto-detected mode.
     pub fn new() -> Self {
         Self::with_mode(AgentHarborFsMode::Auto)
@@ -2061,6 +2110,17 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                     if let Some(snap) = try_snapshot_via_fuse_env(&ws.exec_path, label)? {
                         return Ok(snap);
                     }
+                    // A plain directory (`ah snapshot create --workspace-path
+                    // <dir>` with no session of this process behind it):
+                    // capture it through a session of its own.
+                    if ws.cleanup_token.is_empty()
+                        && matches!(
+                            self.effective_mode(),
+                            AgentHarborFsMode::Interpose | AgentHarborFsMode::Fuse
+                        )
+                    {
+                        return self.capture_plain_directory(&ws.exec_path, label);
+                    }
                     return Err(Error::provider(format!(
                         "Unknown AgentHarborFS workspace cleanup token: {}",
                         ws.cleanup_token
@@ -2107,6 +2167,13 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                     meta.insert(
                         META_SOCKET_PATH.into(),
                         harness.socket_path().display().to_string(),
+                    );
+                    // The workspace the snapshot is of, which a later process
+                    // branches it at (`branch_from_snapshot` through the
+                    // recorded socket), as the env-bound path records it.
+                    meta.insert(
+                        META_WORKSPACE_PATH.into(),
+                        ws.exec_path.display().to_string(),
                     );
                     meta.insert(META_SNAPSHOT_ID.into(), snapshot.id.clone());
 
@@ -2409,6 +2476,17 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                     )
                 },
             )?;
+            // A plain directory's capture branch goes with its snapshot.
+            if let Some(branch) = snap.meta.get(META_CAPTURE_BRANCH) {
+                runtime::delete_interpose_branch(Path::new(socket_path), branch).map_err(
+                    |error| {
+                        provider_error(
+                            &format!("delete the capture branch {branch} at {socket_path}"),
+                            error,
+                        )
+                    },
+                )?;
+            }
             // The last object of an interpose session ends it.
             runtime::release_interpose_session_if_empty(Path::new(socket_path)).map_err(
                 |error| {
@@ -2426,6 +2504,10 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                 Path::new(mount_root).join(".agentharborfs").join("control"),
             )?;
             control.snapshot_delete(&snapshot_id)?;
+            // A plain directory's capture branch goes with its snapshot.
+            if let Some(branch) = snap.meta.get(META_CAPTURE_BRANCH) {
+                control.branch_delete(branch)?;
+            }
             return Ok(());
         }
         Err(Error::provider(format!(

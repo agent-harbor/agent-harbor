@@ -51,6 +51,11 @@ pub mod leak_gc;
 
 mod agentharborfs;
 
+/// The paths through which each provider exposes copies other than a hosted
+/// session's own branch, hidden from that session (WA3b).
+pub mod hosted_private_paths;
+pub use hosted_private_paths::hosted_private_paths;
+
 /// The devcontainer's AgentHarborFS daemon as the image entrypoint leaves it:
 /// its socket, store and the reason it is not running
 /// (`specs/Nix-Devcontainer/Devcontainer-Design.md`, item 5).
@@ -469,7 +474,94 @@ fn validate_destination_path(dest: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+
+    /// WA3b: a hosted session's private paths, per provider kind
+    /// (`specs/Workspace-Repositories.md` § "What a narrowed selection
+    /// guarantees", the hosted bullet). For a kernel-transport root
+    /// `<mount>/branches/<id>/<rel>` they are `<mount>/branches`,
+    /// `<mount>/snapshots`, `<mount>/.agentharborfs` and
+    /// `<mount>/branches/<id>/.agentharborfs/control`; for an interpose
+    /// instance the daemon's runtime directory (its backstore root and
+    /// unbound endpoint) and its scoped endpoints; ZFS and Btrfs give their
+    /// snapshot directories and the rest of the clone. The session's own
+    /// root is never among them, and Git gives none.
+    #[test]
+    fn wa3b_agentharborfs_private_paths_cover_control_and_snapshots() {
+        let afs = SnapshotProviderKind::AgentHarborFs;
+        let mount = Path::new("/run/user/1/agentharborfs/m");
+        let root = mount.join("branches/b7/work/ws");
+        let paths = hosted_private_paths(&afs, Path::new("/base/ws"), &root, None);
+        assert_eq!(
+            paths,
+            vec![
+                mount.join("branches"),
+                mount.join("snapshots"),
+                mount.join(".agentharborfs"),
+                mount.join("branches/b7/.agentharborfs/control"),
+            ]
+        );
+        assert!(!paths.contains(&root));
+
+        // Interpose: the instance is at the baseline's own path; what is
+        // hidden is the daemon's, never that path.
+        let runtime = Path::new("/run/user/1/ah-interpose/r1");
+        let endpoint = runtime.join("agentharborfs.sock");
+        let baseline = Path::new("/srv/roots/b1");
+        let paths = hosted_private_paths(&afs, baseline, baseline, Some(&endpoint));
+        assert!(paths.contains(&runtime.to_path_buf()), "{paths:?}");
+        let scoped = agentharborfs_daemon::daemon::scoped_endpoint_dir_for(&endpoint);
+        assert!(
+            paths.iter().any(|hidden| scoped.starts_with(hidden)),
+            "the scoped endpoints {} are covered: {paths:?}",
+            scoped.display()
+        );
+        assert!(!paths.iter().any(|hidden| hidden == baseline), "{paths:?}");
+        // A long socket path puts the scoped endpoints under /tmp; they are
+        // hidden too.
+        let deep = Path::new("/tmp").join("d".repeat(80)).join("agentharborfs.sock");
+        let paths = hosted_private_paths(&afs, baseline, baseline, Some(&deep));
+        let scoped = agentharborfs_daemon::daemon::scoped_endpoint_dir_for(&deep);
+        assert!(
+            paths.iter().any(|hidden| scoped.starts_with(hidden)),
+            "{paths:?}"
+        );
+
+        // ZFS: the baseline dataset's snapshots and the rest of the clone.
+        let mounted = vec![
+            ("pool/ds".to_string(), PathBuf::from("/pool/ds")),
+            (
+                "pool/ds-ah_c1".to_string(),
+                PathBuf::from("/tmp/ah-zfs-clones/c1"),
+            ),
+        ];
+        let clone_root = Path::new("/tmp/ah-zfs-clones/c1/roots/b1");
+        assert_eq!(
+            hosted_private_paths::zfs_private_paths(
+                Path::new("/pool/ds/roots/b1"),
+                clone_root,
+                &mounted
+            ),
+            vec![
+                PathBuf::from("/pool/ds/.zfs/snapshot"),
+                PathBuf::from("/tmp/ah-zfs-clones/c1")
+            ]
+        );
+        // Btrfs: the directory of the snapshot and branch subvolumes.
+        assert_eq!(
+            hosted_private_paths(
+                &SnapshotProviderKind::Btrfs,
+                Path::new("/mnt/btrfs/roots/b1"),
+                Path::new("/mnt/btrfs/roots/ah_branch_7"),
+                None
+            ),
+            vec![PathBuf::from("/mnt/btrfs/roots")]
+        );
+        // Git gives none.
+        assert!(
+            hosted_private_paths(&SnapshotProviderKind::Git, baseline, baseline, None).is_empty()
+        );
+    }
 
     fn write_test_log(test_name: &str, body: &str) -> std::path::PathBuf {
         use std::time::{SystemTime, UNIX_EPOCH};
@@ -646,6 +738,9 @@ mod tests {
         // Valid paths should pass validation
         assert!(validate_destination_path(Path::new("/tmp/test")).is_ok());
         assert!(validate_destination_path(Path::new("./test")).is_ok());
+        // `/dev/shm` exists on Linux only (macOS has none), and the function
+        // requires the destination's parent to exist.
+        #[cfg(target_os = "linux")]
         assert!(validate_destination_path(Path::new("/dev/shm/ah-test")).is_ok());
 
         // Invalid paths should be rejected
