@@ -107,3 +107,46 @@
     nothing reported it.
   - The =env -u LD_PRELOAD printenv LD_PRELOAD= and =env LD_PRELOAD="/a /b"
     printenv LD_PRELOAD= probes in the session print the shim.
+
+* Also observed: the same on macOS, through DYLD_INSERT_LIBRARIES (2026-11-27)
+
+  This answers the "macOS" open question under * Status. Observed on m4
+  (macOS 26.5.1, arm64) from an agent session running the fleet shim 0.6.17
+  (=/nix/store/sjci4qnl7hcabnk18svzxdk53z7ncn0k-agent-harbor-cli-0.6.17/lib/libah_command_trace_shim.dylib=),
+  with RunQuota =agents= at =d6bf86b=. The session carries
+  =DYLD_INSERT_LIBRARIES= (the shim), =AH_CMDTRACE_SOCKET= and
+  =AH_CMDTRACE_LOG=.
+
+  - =libs/runquota_process/tests/t_isolated_environment.nim=, test case "an
+    isolated child sees ONLY the declared environment", fails at =d6bf86b=
+    with no RunQuota change applied (checked in a clean worktree of
+    =origin/agents=):
+    #+begin_example
+    t_isolated_environment.nim(75, 18): Check failed: entries == expected
+    entries was @["DYLD_INSERT_LIBRARIES=/nix/store/sjci4qnl7hcabnk18svzxdk53z7ncn0k-agent-harbor-cli-0.6.17/lib/libah_command_trace_shim.dylib", "RQ_TEST_DECLARED=yes"]
+    expected was @["RQ_TEST_DECLARED=yes"]
+    #+end_example
+  - The minimal form, with coreutils' =env= (not a platform binary):
+    #+begin_example
+    $ env -i FOO=1 /nix/store/chdj76m79c3lbwdn6bflwlqa2n2igx02-coreutils-9.10/bin/env
+    FOO=1
+    DYLD_INSERT_LIBRARIES=/nix/store/sjci4qnl7hcabnk18svzxdk53z7ncn0k-agent-harbor-cli-0.6.17/lib/libah_command_trace_shim.dylib
+    #+end_example
+    Only the preload variable comes back. Unlike the Linux case of
+    2026-11-13, =AH_CMDTRACE_SOCKET= and =POSIX_SPAWN_USEVFORK= are not
+    re-injected.
+  - The leave marker of 2026-11-15 works on macOS in this (unarmed) session:
+    #+begin_example
+    $ env -i FOO=1 AH_CMDTRACE_DISABLE_AUTO_PROPAGATION=1 /nix/store/…-coreutils-9.10/bin/env
+    AH_CMDTRACE_DISABLE_AUTO_PROPAGATION=1
+    FOO=1
+    #+end_example
+  - A platform binary is not affected: =/usr/bin/env -i FOO=1 /usr/bin/env=
+    prints only =FOO=1=, because dyld drops =DYLD_*= variables for
+    SIP-protected binaries. The re-injection reaches every non-platform
+    child, which on a Nix host is nearly every build tool.
+
+  So macOS behaves like Linux here: the defect is in the propagation, not in
+  RunQuota, and the RunQuota isolation suite fails inside any agent session
+  on macOS too. The leave marker is the available remedy for a consumer,
+  with the same caveat as on Linux: an armed session ignores it.
