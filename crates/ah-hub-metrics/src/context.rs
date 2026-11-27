@@ -173,6 +173,9 @@ pub struct GroupCommitTotals {
     pub bumps: u64,
     /// The fold-writer batches the commits carried.
     pub fold_batches: u64,
+    /// Of those, the batches committed with no append's bump in their
+    /// transaction (the rest rode one).
+    pub fold_batches_alone: u64,
     pub acquire: Duration,
     /// The bumps' statements: waiting for and holding SQLite's write lock.
     pub statements: Duration,
@@ -190,6 +193,7 @@ pub fn set_group_commit_totals(totals: GroupCommitTotals) {
         commits,
         bumps,
         fold_batches,
+        fold_batches_alone,
         acquire,
         statements,
         fold,
@@ -203,6 +207,14 @@ pub fn set_group_commit_totals(totals: GroupCommitTotals) {
         (
             metrics.group_commit_fold_batches_total.with(&[]),
             fold_batches,
+        ),
+        (
+            metrics.group_commit_fold_rides_total.with(&["rode"]),
+            fold_batches.saturating_sub(fold_batches_alone),
+        ),
+        (
+            metrics.group_commit_fold_rides_total.with(&["alone"]),
+            fold_batches_alone,
         ),
     ] {
         counter.add(total.saturating_sub(counter.get()));
@@ -468,6 +480,7 @@ mod tests {
                 commits: 7,
                 bumps: 21,
                 fold_batches: 5,
+                fold_batches_alone: 2,
                 acquire: Duration::from_millis(1),
                 statements: Duration::from_millis(2),
                 fold: Duration::from_millis(4),
@@ -480,6 +493,8 @@ mod tests {
             "ah_hub_group_commits_total 7",
             "ah_hub_group_commit_bumps_total 21",
             "ah_hub_group_commit_fold_batches_total 5",
+            "ah_hub_group_commit_fold_rides_total{outcome=\"rode\"} 3",
+            "ah_hub_group_commit_fold_rides_total{outcome=\"alone\"} 2",
             "ah_hub_group_commit_seconds_total{phase=\"fold\"} 0.004",
             "ah_hub_group_commit_seconds_total{phase=\"commit\"} 0.003",
             "# TYPE ah_hub_group_commit_seconds_total counter",

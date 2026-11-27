@@ -5023,6 +5023,7 @@ impl DefaultServerDependencies {
                         commits: totals.commits,
                         bumps: totals.bumps,
                         fold_batches: totals.works,
+                        fold_batches_alone: totals.works_alone,
                         acquire: totals.acquire,
                         statements: totals.statements,
                         fold: totals.work,

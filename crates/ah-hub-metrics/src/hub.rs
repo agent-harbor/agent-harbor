@@ -63,6 +63,7 @@ pub struct HubMetrics {
     pub group_commits_total: Family<Counter>,
     pub group_commit_bumps_total: Family<Counter>,
     pub group_commit_fold_batches_total: Family<Counter>,
+    pub group_commit_fold_rides_total: Family<Counter>,
     pub group_commit_seconds_total: Family<SecondsCounter>,
     // The runtime.
     pub runtime_watchdog_lateness_seconds: Family<Histogram>,
@@ -197,6 +198,12 @@ impl HubMetrics {
                 &[],
                 Counter::default,
             ),
+            group_commit_fold_rides_total: Family::new(
+                "ah_hub_group_commit_fold_rides_total",
+                "Fold batches by how they committed: rode an append's group commit (outcome=rode) or, with no append within FOLD_RIDE_MAX_WAIT, alone (outcome=alone).",
+                &["outcome"],
+                Counter::default,
+            ),
             group_commit_seconds_total: Family::new(
                 "ah_hub_group_commit_seconds_total",
                 "Seconds the group commits spent, by phase: acquire (a connection), statements (the bumps: waiting for and holding SQLite's write lock), fold (the fold batches they carried), commit (the fsync).",
@@ -322,6 +329,7 @@ impl HubMetrics {
             &self.group_commits_total,
             &self.group_commit_bumps_total,
             &self.group_commit_fold_batches_total,
+            &self.group_commit_fold_rides_total,
             &self.group_commit_seconds_total,
             &self.runtime_watchdog_lateness_seconds,
             &self.runtime_stalls_total,

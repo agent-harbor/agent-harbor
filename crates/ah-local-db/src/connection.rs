@@ -2711,6 +2711,16 @@ impl Database {
             .run_work(work)
     }
 
+    /// Start the high-water-mark group committer with work items waiting at
+    /// most `ride_wait` for a bump to ride, before its first use (tests of
+    /// [`crate::group_commit::FOLD_RIDE_MAX_WAIT`]).
+    #[cfg(test)]
+    pub(crate) fn start_group_committer_with_ride_wait(&self, ride_wait: std::time::Duration) {
+        let _ = self.hwm_committer.get_or_init(|| {
+            crate::group_commit::HwmCommitter::spawn_with_ride_wait(self.pool.clone(), ride_wait)
+        });
+    }
+
     /// How many appends' high-water-mark bumps and other writers' work items
     /// ([`Self::run_in_group_commit`]) the group committer holds now: queued,
     /// or in the transaction it is committing (0 before its first use). Background work that would compete with the appends for
