@@ -86,10 +86,12 @@ from audio_io import FRAME_BYTES
 from call_mode import KINDS, CallConductor, WsOutput, next_item_text, so_far_text, talker_is_shared
 from talker_prompts import brief_item
 from call_record import CallRecord
+from talker_choices import BUILT_IN, find, public
 
 # The live responders the page can choose per call (answers of 2026-11-25,
-# Q2 (c)): the speech-to-speech talker, or STT -> chat model -> TTS (cascade.py).
-TALKERS = ("minicpm", "cascade")
+# Q2 (c)): the built-in ones, plus any from --talkers (talker_choices.py; VMP's
+# Bulgarian cascades, 2026-11-27).
+TALKERS = tuple(c.id for c in BUILT_IN)
 
 MAX_RING_DELAY_S = 300
 RING_TIMEOUT_S = 45  # Voice-Channel.md [voice.call] ring_timeout_s
@@ -180,8 +182,9 @@ class CallServer:
     def __init__(self, parts_factory: PartsFactory, brief_provider: BriefProvider, *,
                  max_duration: float = 600.0, ring_timeout: float = RING_TIMEOUT_S, records=None, static_dir=None,
                  log=print, warm: bool = True, host_sampler=None, keep_warm=None, keep_warm_every: float = 240.0,
-                 items_provider=None):
+                 items_provider=None, talkers=None):
         self.parts_factory = parts_factory
+        self.talkers = list(talkers) if talkers is not None else list(BUILT_IN)  # talker_choices.TalkerChoice
         # An inbox call's briefs (kind -> [Brief]), or None: every call has one brief.
         self.items_provider = items_provider
         self.warm = warm
@@ -263,8 +266,8 @@ class CallServer:
         indexes (default: a random one, recorded in the call record)."""
         if kind not in KINDS:
             return f"kind must be one of {', '.join(KINDS)}"
-        if talker not in TALKERS:
-            return f"talker must be one of {', '.join(TALKERS)}"
+        if find(self.talkers, talker) is None:
+            return f"talker must be one of {', '.join(c.id for c in self.talkers)}"
         if self.items_provider is not None:
             arm = arm or "reset"
             if arm not in ARMS:
@@ -306,7 +309,8 @@ class CallServer:
             raise
         self.ring = ring
         self.calls.append({"call_id": ring.call_id, "kind": kind, "talker": talker, "rang": time.time()})
-        message = {"type": "ring", "call_id": ring.call_id, "kind": kind, "talker": talker, "title": brief.title,
+        message = {"type": "ring", "call_id": ring.call_id, "kind": kind, "talker": talker,
+                   "talker_label": find(self.talkers, talker).label, "title": brief.title,
                    "situation": brief.situation, "questions": brief.questions, "brief": brief.markdown}
         if brief.why_now:
             message["why_now"] = brief.why_now
@@ -415,7 +419,7 @@ class CallServer:
         self.pages.add(ws)
         if self.keep_warm is not None and (self._keeping_warm is None or self._keeping_warm.done()):
             self._keeping_warm = asyncio.create_task(self._keep_warm_loop())
-        hello = {"type": "hello", "kinds": list(KINDS), "pages": len(self.pages)}
+        hello = {"type": "hello", "kinds": list(KINDS), "pages": len(self.pages), "talkers": public(self.talkers)}
         if self.items_provider is not None:
             hello.update(items=len(self.items_provider("call_request")), arms=list(ARMS))
         await ws.send_json(hello)
@@ -882,7 +886,16 @@ def dirs_items_provider(brief_dirs):
     return lambda kind: [p(kind) for p in providers]
 
 
-def real_parts_factory(opts):
+def cascade_settings(opts, choice) -> dict:
+    """A cascade talker's settings: the server's --stt/--llm/--tts, overridden by the choice's options."""
+    o = choice.options if choice is not None else {}
+    return {"stt_url": o.get("stt_url", opts.stt), "stt_model": o.get("stt_model", opts.stt_model),
+            "llm_url": o.get("llm_url", opts.llm), "llm_model": o.get("llm_model", opts.llm_model),
+            "tts_url": o.get("tts_url", opts.tts), "tts_model": o.get("tts_model", "kokoro"),
+            "voice": o.get("tts_voice", opts.tts_voice)}
+
+
+def real_parts_factory(opts, talkers=None):
     """The call's real parts: the talker, STT and brain at opts' URLs, Silero VAD + Smart Turn."""
     from brain_client import BrainClient
     from call_mode import call_talker_instructions
@@ -895,12 +908,11 @@ def real_parts_factory(opts):
     async def make(kind, _brief, choice):
         args = parse_args(["--note-grace", str(opts.note_grace), "--vad-stop-secs", str(opts.vad_stop_secs),
                            "--smart-turn", opts.smart_turn, "--rebuffer-secs", str(opts.rebuffer_secs), "--quiet"])
-        if choice == "cascade":
+        chosen = find(talkers if talkers is not None else BUILT_IN, choice)
+        if chosen is not None and chosen.kind == "cascade":
             from cascade import CascadedTalker
 
-            talker = CascadedTalker(stt_url=opts.stt, llm_url=opts.llm, tts_url=opts.tts, stt_model=opts.stt_model,
-                                    llm_model=opts.llm_model, voice=opts.tts_voice,
-                                    instructions=call_talker_instructions(opts.name))
+            talker = CascadedTalker(**cascade_settings(opts, chosen), instructions=call_talker_instructions(opts.name))
         else:
             talker = make_talker(opts.talker, instructions=call_talker_instructions(opts.name),
                                  prefill="incremental")
@@ -965,6 +977,8 @@ def main(argv=None):
                     help="while a page is open, keep the cascade's model warm this often (0: never)")
     ap.add_argument("--no-warm", action="store_true",
                     help="prepare the talker at Answer, not while the call rings (for the before/after)")
+    ap.add_argument("--talkers", help="a JSON file of more talker choices (talker_choices.py); the built-in "
+                                      "minicpm and cascade are always offered unless a file entry replaces them")
     ap.add_argument("--brief-dir", help="stage calls from a brief written by ../call-demo/brief_from_session.py "
                                         "(situation.json, brief.md, summary.txt) instead of the demo brief")
     ap.add_argument("--brief-dirs", help="an inbox call over several such briefs (comma-separated directories): "
@@ -1002,7 +1016,10 @@ def main(argv=None):
             async with http.post(f"{opts.llm.rstrip('/')}/chat/completions", json=body) as resp:
                 resp.raise_for_status()
                 await resp.read()
-    server = CallServer(real_parts_factory(opts), briefs,
+    from talker_choices import load_choices
+
+    talkers = load_choices(opts.talkers)
+    server = CallServer(real_parts_factory(opts, talkers), briefs, talkers=talkers,
                         max_duration=opts.max_duration, records=None if opts.records == "none" else opts.records,
                         static_dir=opts.static, warm=not opts.no_warm,
                         keep_warm=keep_warm if opts.llm and opts.keep_warm_every > 0 else None,

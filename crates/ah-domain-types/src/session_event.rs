@@ -770,6 +770,22 @@ pub enum SessionEvent {
         lineage: CostLineage,
         ts: DateTime<Utc>,
     },
+    /// The session host's **publication** of the session's prevented-halts
+    /// count (`specs/Prevented-Halts-Metric.md` PHM-AREQ1). Bridged 1:1 from
+    /// `ah_rest_api_contract::SessionEvent::PreventedHalts`, which the Agent
+    /// Harbor daemon publishes on a session's channel and the live recorder
+    /// publishes to the viewer it hosts.
+    ///
+    /// Derived state, not a timeline item: it is the number
+    /// `ah_analytics::SessionPreventedHalts` folded out of the session's
+    /// qualifying objective events, so the view models that show
+    /// "N halts prevented" hold it instead of counting anything themselves.
+    /// Being a level rather than an increment, the last one received wins.
+    PreventedHalts {
+        /// Deduplicated prevented-halt episodes attributed to the session.
+        count: u64,
+        ts: DateTime<Utc>,
+    },
 }
 
 /// See [`SessionEvent::AgentSessionReport`].
