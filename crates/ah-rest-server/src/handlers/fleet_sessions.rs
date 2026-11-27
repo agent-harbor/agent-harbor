@@ -831,6 +831,22 @@ mod tests {
             Followed::Unchanged,
             "an unchanged status is not sent again"
         );
+        // Hub Hot-Path Performance L9: the session was placed on an
+        // executor after it was created; its status did not change, so its
+        // card's stream sends nothing.
+        let mut placed = entry("hub", "s1", SessionStatus::Running);
+        placed.executor = Some("exec-a".to_string());
+        assert_eq!(
+            follow_change(
+                FleetSessionChange::Upserted(placed),
+                "hub",
+                "s1",
+                &running,
+                || None
+            ),
+            Followed::Unchanged,
+            "an executor-only change sends no status"
+        );
         let done = entry("hub", "s1", SessionStatus::Completed);
         assert_eq!(
             follow_change(

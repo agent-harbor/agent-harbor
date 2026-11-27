@@ -925,6 +925,7 @@ pub use models::{
     RuntimeStore,
     SessionHandleFilter,
     SessionListFilter,
+    SessionListKey,
     SessionListPage,
     SessionRecord,
     SessionStore,

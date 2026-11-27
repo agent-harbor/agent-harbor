@@ -10179,6 +10179,12 @@ pub struct FilterQuery {
     /// moved between its requests.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offset: Option<u32>,
+    /// A keyset page: the sessions after the one this cursor names, in
+    /// place of `page` and `offset`. The cursor is opaque; a list's
+    /// `nextPage` carries it. A page costs the same wherever it is in the
+    /// list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
     /// Only the sessions shown with this handle: a full handle
     /// `<qualifier>:<name>` in its scope, or a name (`@<name>` or bare) in
     /// every scope. A child session holds no handle of its own and matches
