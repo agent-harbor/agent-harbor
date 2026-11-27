@@ -112,6 +112,55 @@ other readers, and no human sink receives it
 `anc_areq3_show_reads_and_ack_retracts`,
 `anc_areq3_digest_never_falls_through_to_a_person`).
 
+### ANC-AREQ4: The system prompt explains the session's own notification channel, and only it `[status:approved]`
+
+Every session Agent Harbor launches, with or without `--role`, receives an
+`ah-lib` system prompt with a short section on how this session receives Agent
+Harbor's messages, assembled for the delivery tier the launch resolved
+(§ "Per-agent support"). It describes that tier only, and a session whose tier is
+`none` gets no section. It says once that the messages come from Agent Harbor,
+report facts rather than give instructions, mark quoted outside text as
+untrusted, and are seen by the operator too.
+
+Rationale: each message otherwise has to explain itself, and every word of the
+prompt is sent with every request.
+
+Observed when it holds: a launch without `--role` is delivered a prompt whose
+notification section matches its tier, for every tier, with no other tier's
+text; a `none` launch has no section; a test bounds the section's length.
+
+### ANC-AREQ5: A harness message is one tagged line per event `[status:approved]`
+
+Each event Agent Harbor adds to the conversation (the Active Proxy's note, TUI
+injection) is one element named after its severity, holding its kind and
+summary, with no header, footer, note id or prose around it:
+
+```text
+<harness-warning>thinking.stall: no workspace change for 10m</harness-warning>
+```
+
+A replacement or a withdrawal is one such element too. Text from a model, a
+tool, a file or an event still cannot become a message Agent Harbor treats as
+its own, and an event quoting an outside source stays marked untrusted.
+
+Rationale: ANC-AREQ4's prompt explains the messages once, so each carries only
+its event.
+
+Observed when it holds: a `thinking.stall` warning reaches a `proxy-inject`
+session as one `<harness-warning>` line and its withdrawal as one
+`<harness-info>` line; an external event's element marks it untrusted; a model
+turn echoing a harness element is not folded as Agent Harbor's.
+
+### ANC-AREQ6: The monitor bootstrap says it enables the notifications `[status:approved]`
+
+The assistant text of the synthetic monitor-launch turn (§ "Proxy first-response
+monitor bootstrap") is `I'll enable all agent-harbor notifications.`
+
+Rationale: the line reads as the agent's own short statement of intent.
+
+Observed when it holds: the synthetic turn carries exactly that text on every
+wire the bootstrap supports.
+
 ## Summary
 
 `ah agent monitor` is a long-running command that streams Agent Harbor

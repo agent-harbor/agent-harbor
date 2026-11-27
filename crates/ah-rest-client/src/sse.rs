@@ -10,8 +10,8 @@ use futures::stream::Stream;
 use hyper::client::HttpConnector;
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use std::pin::Pin;
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll};
 use tokio::sync::mpsc;
 
@@ -21,8 +21,68 @@ use crate::error::{RestClientError, RestClientResult};
 
 /// SSE event stream for session events
 pub struct SessionEventStream {
-    receiver: mpsc::Receiver<Result<SessionEvent, RestClientError>>,
+    receiver: mpsc::Receiver<Result<IdentifiedSessionEvent, RestClientError>>,
     _handle: tokio::task::JoinHandle<()>,
+    state: Arc<Mutex<StreamState>>,
+}
+
+/// The server's refusal of a stream: the status it answered the request
+/// with, not `2xx`, and its `Retry-After`
+/// ([`SessionEventStream::refusal`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamRefusal {
+    /// The HTTP status.
+    pub status: u16,
+    /// The `Retry-After`, read with [`crate::herd::parse_retry_after`].
+    pub retry_after: Option<std::time::Duration>,
+}
+
+/// What the stream's task learned of its connections, for the owner's
+/// pacing ([`crate::herd::StreamPacer`]): whether the server accepted one,
+/// and how it refused the last one it refused.
+#[derive(Debug, Default)]
+struct StreamState {
+    connected: bool,
+    refusal: Option<StreamRefusal>,
+}
+
+/// A session event with the SSE id the server sent it under, if any.
+///
+/// The id is the server's resume cursor (`"seq"` or `"seq.sub"` on the hub's
+/// topic stream, a position on its legacy one) and is opaque here: a caller
+/// hands it back as `from=` ([`SessionEventStream::connect_resuming`]) and
+/// compares it only for equality. Usage records the hub serves from its
+/// remote-proxy usage table carry none.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IdentifiedSessionEvent {
+    /// The frame's SSE `id:` field; `None` when the server sent none.
+    pub id: Option<String>,
+    /// The decoded event.
+    pub event: SessionEvent,
+}
+
+/// [`SessionEventStream`] with each event's SSE id
+/// ([`SessionEventStream::identified`]).
+pub struct IdentifiedSessionEventStream(SessionEventStream);
+
+impl IdentifiedSessionEventStream {
+    /// [`SessionEventStream::connected`].
+    pub fn connected(&self) -> bool {
+        self.0.connected()
+    }
+
+    /// [`SessionEventStream::refusal`].
+    pub fn refusal(&self) -> Option<StreamRefusal> {
+        self.0.refusal()
+    }
+}
+
+impl Stream for IdentifiedSessionEventStream {
+    type Item = Result<IdentifiedSessionEvent, RestClientError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.0.receiver.poll_recv(cx)
+    }
 }
 
 /// How one SSE connection ended, as far as the stream's owner cares.
@@ -69,7 +129,47 @@ impl SessionEventStream {
             None => format!("/api/v1/sessions/{}/events", session_id),
         };
         let url = client.base_url().join(&path).map_err(RestClientError::from)?;
+        Self::connect_url(client, url).await
+    }
 
+    /// A session-event stream that resumes after the event whose SSE id is
+    /// `from` (an id an earlier stream delivered,
+    /// [`IdentifiedSessionEvent::id`]) and keeps only the event types named
+    /// in `kinds` (the wire type names, `llm_usage` for usage records), with
+    /// `client`'s credential renewed as in [`Self::connect_after`].
+    ///
+    /// Both are requests: a hub that predates `?from=`/`?kinds=` (HHP-M4)
+    /// ignores them and replays the session from its first event, all kinds.
+    /// A caller that must not see an event twice de-duplicates on the ids.
+    pub async fn connect_resuming(
+        client: &RestClient,
+        session_id: &str,
+        from: Option<&str>,
+        kinds: &[&str],
+    ) -> RestClientResult<Self> {
+        let mut url = client
+            .base_url()
+            .join(&format!("/api/v1/sessions/{session_id}/events"))
+            .map_err(RestClientError::from)?;
+        if from.is_some() || !kinds.is_empty() {
+            let mut query = url.query_pairs_mut();
+            if let Some(from) = from {
+                query.append_pair("from", from);
+            }
+            if !kinds.is_empty() {
+                query.append_pair("kinds", &kinds.join(","));
+            }
+        }
+        Self::connect_url(client, url).await
+    }
+
+    /// The events with their SSE ids.
+    pub fn identified(self) -> IdentifiedSessionEventStream {
+        IdentifiedSessionEventStream(self)
+    }
+
+    /// [`Self::connect_after`]'s connection, renewal and forwarding, for `url`.
+    async fn connect_url(client: &RestClient, url: url::Url) -> RestClientResult<Self> {
         // The first connection is prepared here, so a credential known to be
         // expired that cannot be renewed, or one that cannot be rendered as a
         // header, fails this call rather than the stream's first item.
@@ -79,12 +179,14 @@ impl SessionEventStream {
 
         let client = client.clone();
         let (tx, rx) = mpsc::channel(32);
+        let state = Arc::new(Mutex::new(StreamState::default()));
+        let task_state = Arc::clone(&state);
         let handle = tokio::spawn(async move {
             let mut source = first;
             let mut presented = auth.method;
             let mut renewed = false;
             loop {
-                let message = match forward_events(source, &tx).await {
+                let message = match forward_events(source, &tx, &task_state).await {
                     ConnectionEnd::Finished => return,
                     ConnectionEnd::Unauthorized(message) => message,
                 };
@@ -122,7 +224,20 @@ impl SessionEventStream {
         Ok(SessionEventStream {
             receiver: rx,
             _handle: handle,
+            state,
         })
+    }
+
+    /// Whether the server accepted a connection of this stream (answered
+    /// it `2xx`), so its end is a disconnect rather than a refusal.
+    pub fn connected(&self) -> bool {
+        lock_state(&self.state).connected
+    }
+
+    /// How the server refused this stream's last refused connection, when
+    /// it refused one.
+    pub fn refusal(&self) -> Option<StreamRefusal> {
+        lock_state(&self.state).refusal
     }
 
     /// Create a new SSE stream for a **shared permalink** — the stable
@@ -154,8 +269,12 @@ impl SessionEventStream {
         // No `auth.headers()`: the `st` token in the query is the authorization.
         let source = builder.build_with_conn(session_event_connector(base_url.as_str()));
         let (tx, rx) = mpsc::channel(32);
+        let state = Arc::new(Mutex::new(StreamState::default()));
+        let task_state = Arc::clone(&state);
         let handle = tokio::spawn(async move {
-            if let ConnectionEnd::Unauthorized(message) = forward_events(source, &tx).await {
+            if let ConnectionEnd::Unauthorized(message) =
+                forward_events(source, &tx, &task_state).await
+            {
                 let _ = tx.send(Err(RestClientError::Sse(message))).await;
             }
         });
@@ -163,6 +282,7 @@ impl SessionEventStream {
         Ok(SessionEventStream {
             receiver: rx,
             _handle: handle,
+            state,
         })
     }
 }
@@ -279,13 +399,25 @@ pub fn session_event_connector(url: &str) -> HttpsConnector<HttpConnector> {
 /// never polled).
 async fn forward_events(
     source: impl Client,
-    tx: &mpsc::Sender<Result<SessionEvent, RestClientError>>,
+    tx: &mpsc::Sender<Result<IdentifiedSessionEvent, RestClientError>>,
+    state: &Mutex<StreamState>,
 ) -> ConnectionEnd {
     let mut stream = source.stream();
     while let Some(event) = stream.next().await {
+        if let Err(eventsource_client::Error::UnexpectedResponse(response, _)) = &event {
+            let retry_after =
+                response.get_header_value("retry-after").ok().flatten().and_then(|value| {
+                    crate::herd::parse_retry_after(value, std::time::SystemTime::now())
+                });
+            lock_state(state).refusal = Some(StreamRefusal {
+                status: response.status(),
+                retry_after,
+            });
+        }
         match event {
             Ok(SSE::Connected(_)) => {
-                // Keep the stream alive; no payload to decode.
+                // No payload to decode; the server accepted the connection.
+                lock_state(state).connected = true;
             }
             Ok(SSE::Event(ev)) => {
                 // Default event type is "message"; server uses "session"
@@ -294,7 +426,11 @@ async fn forward_events(
                 }
                 match serde_json::from_str::<SessionEvent>(&ev.data) {
                     Ok(parsed) => {
-                        if tx.send(Ok(parsed)).await.is_err() {
+                        let identified = IdentifiedSessionEvent {
+                            id: ev.id.filter(|id| !id.is_empty()),
+                            event: parsed,
+                        };
+                        if tx.send(Ok(identified)).await.is_err() {
                             return ConnectionEnd::Finished;
                         }
                     }
@@ -324,11 +460,18 @@ async fn forward_events(
     ConnectionEnd::Finished
 }
 
+/// The stream's state, also when a holder panicked: it is two plain facts.
+fn lock_state(state: &Mutex<StreamState>) -> std::sync::MutexGuard<'_, StreamState> {
+    state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 impl Stream for SessionEventStream {
     type Item = Result<SessionEvent, RestClientError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.receiver.poll_recv(cx)
+        self.receiver
+            .poll_recv(cx)
+            .map(|item| item.map(|item| item.map(|identified| identified.event)))
     }
 }
 

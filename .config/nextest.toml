@@ -667,6 +667,14 @@ slow-timeout = { period = "60s", terminate-after = 2, grace-period = "10s" }
 filter = 'package(=ah-cli) & binary(=idle_wrapper_wakeups)'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
+# RA-M3's `fifty_wrappers_make_one_hub_connection` holds fifty wrapper feeds
+# idle for 5 minutes by design (the plan's verification counts the hub
+# requests over that window), after starting a hub and a workstation daemon:
+# about 6 minutes in all.
+[[profile.default.overrides]]
+filter = 'package(=ah-cli) & binary(=account_limits_daemon_feed)'
+slow-timeout = { period = "120s", terminate-after = 5, grace-period = "10s" }
+
 # ── the shim's fork-exec-window test ─────────────────────────────────────
 # `crates/ah-command-trace-shim/tests/fork_exec_window.rs` runs a 13-thread
 # program that forks 3600 children under the shim. It tells a hang by no
