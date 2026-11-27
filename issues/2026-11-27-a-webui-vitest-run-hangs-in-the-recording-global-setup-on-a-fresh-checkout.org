@@ -1,0 +1,51 @@
+#+TITLE: A WebUI vitest run hangs in the recording global setup on a fresh checkout
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: agent-harbor =mobile-pwa= at =origin/agents= =800af2ad17= plus the PHN-M1 work, a fresh checkout (no recording cache), nixos-ci-bare-003, x86_64-linux, inside =nix develop=
+  :area: =webui/app/vitest.config.ts= (=globalSetup=), =webui/app/vite/ah-recording-global-setup.ts=
+  :END:
+
+* Observed
+
+  =CI=1 yarn vitest run src/lib/pwa= in =webui/app= printed vitest's =RUN=
+  banner and nothing else for 25 minutes, until an outer =timeout 1500= ended
+  it (exit 124). No test file ran: the one file selected imports no recorded
+  scenario.
+
+  With the same command and a config that only empties =globalSetup= (the
+  app's config spread, =test.globalSetup: []=), the same file ran in 13 ms
+  (=5 passed=). So the time is spent in the global setup, which records
+  =codex_all_events=, =claude_code_all_events=, =webui_feed_coverage= and
+  =webui_feed_runs= before any worker starts, whatever files are selected.
+
+  A first run on a checkout therefore records four agent scenarios before it
+  runs one unit test, and here it did not finish at all. The setup's own
+  comment expects about a minute per interactive recording.
+
+* Expected
+
+  A unit-test run starts its tests in seconds when the selected files import
+  no recorded scenario, and a recording that cannot finish fails with a
+  message rather than blocking the run. The setup could record only the
+  scenarios the selected files import, or bound each recording's time.
+
+* Evidence
+
+  - The hanging run: =CI=1 yarn vitest run src/lib/pwa= (exit 124 after
+    1500 s; the log ends at the =RUN= banner).
+  - The same file without the global setup: =5 passed= in 13 ms.
+  - Afterwards no =vitest= or recording process of this user remained.
+
+* Related
+
+  - =webui/app/vite/ah-recording-global-setup.ts= (the four scenarios, and the
+    60 s worker RPC timeout it works around).
+  - WTA-AREQ13, which the recordings serve.
+
+* Not investigated
+
+  Which scenario blocked, and why (a missing credential, a tool waiting for
+  input, or a slow recording).
