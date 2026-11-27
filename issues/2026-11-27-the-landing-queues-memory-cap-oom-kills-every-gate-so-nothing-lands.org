@@ -93,6 +93,34 @@
   =STALE= is reached only after the fact: the heartbeat was current in both
   earlier checks while the queue was already failing to land anything.
 
+** A second failure mode: the heartbeat stops, the process does not
+
+  From 15:06Z the shape changed. The restart cycle stopped and one process
+  (pid 850923) stayed up while its heartbeat went stale and kept aging:
+
+  | time (UTC) | pid    | since     | heartbeat | depth |
+  |------------+--------+-----------+-----------+-------|
+  | 14:41Z     | 690015 | 14:30:46Z | 11 min    |    22 |
+  | 15:12Z     | 850923 | 15:06:13Z | 5 min     |    23 |
+  | 15:42Z     | 850923 | 15:06:13Z | 36 min    |    23 |
+  | 16:13Z     | 850923 | 15:06:13Z | 67 min    |    23 |
+
+  So the unit is =active= to systemd for over an hour while publishing no
+  heartbeat and landing nothing. The unit has no watchdog, so nothing
+  notices: an OOM kill is at least self-correcting, whereas this state
+  persists until someone looks. =land-status= does say =STALE=, which is the
+  one signal that works here.
+
+  Meanwhile =ssh= to the gate host does not answer within 40 s, while
+  =nixos-ci-bare-001=, =-002= and =-003= each answer in a few seconds, so the
+  host is saturated rather than merely busy. Whether the queue process is
+  blocked on the host or the host is saturated by the gate is not
+  distinguishable from outside, and was not investigated further: the service
+  is the operator's.
+
+  Depth has grown 11 -> 14 -> 20 -> 22 -> 23 over the four hours to 16:13Z,
+  and the last completed landing remains =vuc-plan-d2= at 13:07:28Z.
+
 * Expected
 
   Either a gate fits the cap, or a gate that cannot fit it fails loudly.
