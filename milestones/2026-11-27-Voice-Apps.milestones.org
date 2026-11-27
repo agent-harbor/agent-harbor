@@ -166,7 +166,7 @@
    :END:
 
 *** Deliverables
-    - [ ] The design proposed in voice-apps question 3 (prior art, what happens to the running session, returning to it, each one's authority, the child-session exception), applied once approved, together with the D4, D9 and D10 text
+    - [ ] The design proposed in voice-apps question 3 (prior art, what happens to the running session, returning to it, each one's authority, the child-session exception), applied once approved, together with the D4 and D10 text (D9 was decided separately, 2026-11-27)
 
 *** Verification
     - test_name: just lint-specs
@@ -422,7 +422,7 @@
       description: A fixture reply with three tagged segments is spoken in three voices in order; the teacher's speech stops the current segment
       status: pending
 
-** VA-I9: The Android endpoint app
+** VA-I9: The Android endpoint: the voice side of the terminal app
    :PROPERTIES:
    :status: proposed
    :depends_on: VA-I1 VA-P1
@@ -430,7 +430,7 @@
    :END:
 
 *** Deliverables
-    - [ ] A native app: microphone foreground service, VAD, the VA-P1 spotter, pairing by code, a persistent listening indicator, and playback; as a product app (D9, agreed with mobile-pwa@voice-mgr)
+    - [ ] The terminal app is built by mobile-pwa as the Phone plan's P2a (Phone-PWA.md § The Terminal App; D9 (a), decided 2026-11-27): a separate Kotlin app, no WebView in the audio path, with the microphone foreground service, kiosk and start at boot. This item delivers the voice side it embeds: VAD, the VA-P1 spotter, pairing by code against the endpoint registry (VA-I1), the persistent listening indicator, and playback
 
 *** Verification
     - test_name: endpoint app instrumentation tests on fixtures

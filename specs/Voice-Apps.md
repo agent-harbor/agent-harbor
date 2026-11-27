@@ -13,8 +13,9 @@ last_updated: 2026-11-27
 > 2026-11-27 by Zahary Karadjov (voice-apps question 2, decisions D1–D3, D5–D7, D11, D13–D17;
 > relayed by voice-mgr). Three parts wait for his answers to voice-apps question 3 and are marked
 > **☐ pending** where they stand: the authority levels and escalation (D10), what the ambient rule
-> does to the desktop's always-on Manager wake (D4), where a phone's endpoint mode lives (D9), and
-> nested triggers. The implementation plan is
+> does to the desktop's always-on Manager wake (D4), and nested triggers. Where a phone's endpoint
+> mode lives (D9) was decided 2026-11-27 by Zahary Karadjov (mobile-pwa question 2; relayed by
+> voice-mgr). The implementation plan is
 > [2026-11-27-Voice-Apps](../milestones/2026-11-27-Voice-Apps.milestones.org).
 
 ## Summary
@@ -314,8 +315,13 @@ recording indicator: a device with a screen shows a persistent listening mark; a
 uses an LED where it has one; otherwise it plays a periodic soft tone. An always-on endpoint with
 none of these is not allowed.
 
-☐ **Pending** (D9, voice-apps question 3): whether a phone's endpoint mode is a separate endpoint
-app or a native shell around the phone app.
+**A phone's endpoint mode is a separate terminal app** (D9 (a)), not a mode of the operator's
+signed-in phone app: a phone placed in a shared room holds no account, only its paired device key.
+How the terminal app meets this contract on a phone (the microphone foreground service, kiosk,
+starting at boot, the battery and charger rules) is specified in
+[Phone PWA](Phone-PWA.md) § The Terminal App, which mobile-pwa owns; this section holds what every
+endpoint must do, whatever the device. _Decided 2026-11-27 by Zahary Karadjov (mobile-pwa question
+2, decision 1, which also settles voice-apps D9; relayed by voice-mgr)._
 
 ### Rooms
 
