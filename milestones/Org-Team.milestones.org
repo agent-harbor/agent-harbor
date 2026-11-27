@@ -562,7 +562,29 @@
       shutdown, and join all platform sweepers while preserving any primary
       serving/startup error.
     - [X] Align the current product Nix release source with the current
-      reviewed platform commit =703a47281d19c7c55a6b83daf46c868f53bb800a=.
+      reviewed platform commit =34727d0e95d43994486e9c2df7bfb6cc4a70a176=.
+      (2026-11-27: the gitlink moves to =34727d0=, the M30 D5 landing on top
+      of =703a4728=.  It adds =2b7a6682=, which gives
+      =ah-platform-dev-serve= its first =[[bin]]= — the TPWI local-lane
+      binary M30 D5's served stack needs — plus the M30 ledger tick and one
+      filed issue; =bde2cb44=, the merge that carried =899c8e7b= (issue
+      documents only); and =34727d0e=, which records D5's real-nginx routing
+      evidence in the same ledger entry.  **The gitlink HAD to move for this
+      unit**, which is why this record does: measured at =703a4728=, the
+      dev-serve crate declares **0** =[[bin]]= and has no =src/bin/=, so the
+      parent's committed =just start-tpwi-local-lane= recipe could not build
+      anything at the old pin.  The range is published on platform =agents=
+      (=34727d0e= == its =origin/agents=, both pushes reporting
+      =repro check: OK= under reprobuild 0.2.36, checkout clean), so this
+      records an existing revision rather than publishing a new one.  **One honest qualification on the
+      word "reviewed" above:** this range was written and measured by the same
+      agent session that moves the pin, and has had no independent review.
+      What is measured is =just test-platform-package ah-platform-dev-serve=
+      at **141 tests run, 141 passed, 0 skipped** (138 at the old pin plus the
+      lane's three, each selected by name with a zero-select control) and the
+      lane's two build arms and smoke check, all recorded in
+      =platform/specs/Third-Party-Web-Integration.part8-M30.milestones.org=
+      D5.  The lock, the three contract oracles and this record move with it.)
       (2026-11-26: the gitlink moves to =703a472=, the M30 D2b landing on top
       of =ff3ae0f1=, which mounts every third-party contract row on its own
       origin's entry point (=37b843b8=) and then widens platform's own test
@@ -843,7 +865,7 @@
       The product
       =flake.lock= and the committed superproject gitlink record that exact
       revision; the
-      reviewed platform lock NAR =sha256-mBNrs+wcKn9syqXTU6NWjO9ORZT2W/r7XCJa7ClA70s== with lastModified =1795690554=.
+      reviewed platform lock NAR =sha256-TJnfE5gNZuonreiaMzzYVbPKUHwGwBTdFHKIujubeXU== with lastModified =1795770607=.
       Actual GitHub-type Nix fetchTree and an independent NAR hash
       agree on this exact landed revision (458-byte
       =D:/ah/repro-support/ex18e-github-pin-land21-4ba59157-20260918.log=).
