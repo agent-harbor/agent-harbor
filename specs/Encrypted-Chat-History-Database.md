@@ -3291,6 +3291,27 @@ made these choices; each is part of the rule:
   removes a copy that differs. The hub's snapshot unit runs it with the hub's
   `AH_HOME`, `HOME` and `AH_DAEMON_DB_PATH`, which select the same key storage
   as the hub's.
+- **The history backup command** (operator decision 2026-11-26).
+  `ah server backup-history-database`, with `--db-path` (the
+  `history.sqlite`), `--key-file` (its `chat-history.master.key`) and
+  `--output` (a new file), copies a hub's `history.sqlite` online, for
+  staging a release on a copy of production's
+  history. It reads the master key from the named file as it is (no OS store,
+  no provisioning, no change to the file) and derives the history key from it
+  as every opener does (HKDF of the master key alone, no input from
+  `daemon.sqlite`). It opens the file read-only on one connection keyed before
+  anything else runs on it, with statement logging off, proves the key opens
+  it, and runs `VACUUM INTO` there: one read transaction's snapshot, which in
+  WAL mode neither blocks the hub's writers nor is blocked by them. SQLCipher
+  writes the copy under the main database's key. The command refuses a
+  plaintext source and an existing output, and keeps the copy only if its
+  header is encrypted and it opens under the history key with the source's
+  schema; otherwise it removes it. The copy is made owner-only. Neither key is
+  printed or logged. It uses `VACUUM INTO` rather than the SQLite online
+  backup API between two keyed connections, as `backup-database` does: the
+  backup API copies pages as they are and needs the two files' cipher
+  settings and key material to match, while `VACUUM INTO` writes the copy
+  through the source connection's own codec and needs no second connection.
 - **Item 11: the access point keys first.** `ah server start` with an access
   point (`--fleet-listen`, or the ACP loop) runs the daemon's start-time keying
   before anything in it opens the file, and the unified server's own keying

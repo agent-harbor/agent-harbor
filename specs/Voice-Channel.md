@@ -1,7 +1,7 @@
 ---
 title: Voice Channel
 status: Draft
-last_updated: 2026-11-26
+last_updated: 2026-11-27
 ---
 
 # Voice Channel
@@ -26,13 +26,15 @@ _Summary, Goals and Non-Goals: re-scoped to prepared calls, approved 2026-11-21 
 ## Non-Goals
 
 - Voice input outside a call (dictation, review narration, voice memos): see the voice-input specs named in the Summary and each surface's PRD.
-- Calls that open the microphone without the user answering. An urgent call rings; it never listens before the user answers.
-- Building a general-purpose voice assistant. Voice is a channel to Agent Harbor, not a standalone product.
-- Speaker identification or multi-speaker diarization (single-user assumption).
-  Verifying that the speaker is the one enrolled user
-  ([Voice enrollment](Voice-Activation.md#voice-enrollment)) is not speaker identification and is
-  in scope (MN-Q12, approved 2026-11-03 by Zahary Karadjov).
+- Calls that open the microphone without the user answering or asking. An urgent call rings; it never listens before the user answers. A voice app's `call` opens after the user's own verified trigger, which is the user asking ([Voice Apps](Voice-Apps.md)).
+- A built-in general-purpose voice assistant. What a voice session can do comes from the voice apps the user installs and the workspaces and tools they are given ([Voice Apps](Voice-Apps.md)); Agent Harbor ships the channel, not the assistant.
+- Multi-speaker diarization within a call. A call has one user. Telling enrolled household
+  members apart to gate a voice app's trigger is in scope
+  ([Voice Apps → Speaker Gating](Voice-Apps.md#speaker-gating)); it is a signal, never
+  authentication.
 - Voice-controlled IDE operations (voice is for communication, not for controlling the editor).
+
+_Non-Goals 2, 3 and 4 amended for voice apps, approved 2026-11-27 by Zahary Karadjov (voice-apps question 2, D5 and D6; relayed by voice-mgr)._
 
 ## Architecture
 
@@ -248,6 +250,22 @@ transport-neutral: adapters push WAV chunks into the session and consume
 `UserTurn`, `AssistantAudio`, and `Ended` events. WebRTC, Slack/Telegram voice
 adapters, and the desktop always-on listener should be thin bridges around this
 session rather than separate voice pipelines.
+
+**The call engine of the product's calls.** A call answered on the WebUI, the
+Agent Harbor app or the launcher runs on the **call engine**: the conductor of
+the voice prototypes, with the live talker and the thinking assistant
+(`PoC/voice-mode/conductor`, `talker`, `brain`), the pipeline the operator's
+calls were taken on. The hub reaches it at `[voice.call] engine_url`, one
+WebSocket per call. It asks the engine to prepare the call with its brief when
+the call starts ringing, relays the call's audio between the surface and the
+engine after the answer, and turns the engine's events into the call's event
+stream ([REST-Service/API.md](REST-Service/API.md#voice-input-tts-and-calls)).
+The surfaces never reach the engine directly. Converging the engine with
+`VoiceCallSession` (the Rust call core) is later work, and does not change the
+hub's routes. _Operator's blessing of 2026-11-27: "My experience with the voice
+calls so far is good enough, so I can officially bless them for inclusion in
+the product"; the engine: approved 2026-11-27 by Zahary Karadjov (call-surfaces
+question 1, D2; relayed by voice-mgr)._
 
 The REST server now exposes an HTTP chunk bridge for this contract:
 
@@ -503,7 +521,11 @@ decision and why it matters rather than the identifiers behind it. It names a pu
 number, a commit hash or revision, a file name or path, a task, milestone or question id, a
 configuration key or a host name only when the user asked for that identifier. The live responder
 tells a finding as its own: the call is one mind to the user, and speech never refers to a thinking
-assistant or any other agent. The page may show each request to the assistant and its outcome as it
+assistant or any other agent. A voice app may declare characters
+([Voice Apps → Characters](Voice-Apps.md#characters)): each talker segment is then tagged with one
+character and spoken in its voice. The characters are voices of that one mind, and none of them
+refers to a thinking assistant or any agent either (approved 2026-11-27 by Zahary Karadjov,
+voice-apps question 2; relayed by voice-mgr). The page may show each request to the assistant and its outcome as it
 happens (asked, then a finding, nothing to add, or a failure, with how long it took). _Approved 2026-11-26 by Zahary Karadjov (call-demo question 5, S4; relayed by voice-mgr)._
 
 Assistants run as agent sessions that Agent Harbor starts through its ACP
@@ -642,6 +664,17 @@ The WebUI must expose:
   from background assistant findings.
 - Consent prompts for mutating interventions and for using page/channel/desktop
   context outside read-only summaries.
+- One ring per user, on every open tab and device, ended everywhere by the
+  first answer, decline, "Later" or "Text me instead"
+  ([WebUI-PRD.md → WCALL-AREQ2](WebUI-PRD.md#wcall-areq2-one-ring-per-user-the-first-answer-stops-it-everywhere-statusproposed)).
+- The verdict review after a call: Confirm, Edit or Discard; nothing is
+  relayed before Confirm
+  ([WebUI-PRD.md → WCALL-AREQ5](WebUI-PRD.md#wcall-areq5-after-the-call-the-verdict-is-reviewed-statusproposed)).
+- The inbox voice mode's toggle, "Inbox by voice", which starts and ends it
+  ([WebUI-PRD.md → WCALL-AREQ6](WebUI-PRD.md#wcall-areq6-inbox-by-voice-turns-the-inbox-voice-mode-on-and-off-statusproposed)).
+
+_The last three items: approved 2026-11-27 by Zahary Karadjov (call-surfaces
+question 1; relayed by voice-mgr)._
 
 Browser microphone capture must use secure contexts and explicit user
 permission as required by `getUserMedia`
@@ -942,6 +975,7 @@ ring_timeout_s = 45                   # initial value; to be tuned from the call
 max_per_hour = 2                      # initial value
 max_per_day = 4                       # initial value
 cooldown_after_decline_min = 240      # initial value; Critical overrides
+engine_url = ""                       # the call engine's WebSocket, e.g. "ws://127.0.0.1:8790/engine"; empty: calls cannot be answered here
 ```
 
 Transcription and correction settings are in

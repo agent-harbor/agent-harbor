@@ -252,7 +252,7 @@ impl OtlpRecorder {
                     Attribute::new("file_type_map", report.file_type_map.to_string()),
                 ],
             ),
-            (&IDENTITY_CONFLICTS, 0, Vec::new()),
+            (&IDENTITY_CONFLICTS, report.identity_conflicts, Vec::new()),
             (
                 &SERIES_DROPPED,
                 report.series_dropped + summary.scrubbed,
