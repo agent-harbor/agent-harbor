@@ -2595,23 +2595,42 @@ compaction delivers each record once, live.
   announces the capture session, and for a session it never serves. A stream
   it served ends when the hub restarts, or when a session with no row loses
   its binding. The recorder's feed reconnects after every refusal, failure or
-  end for as long as the recorder wants records, and never gives up:
-  - **Backoff.** The wait before the next attempt starts at 250 ms and
-    doubles with each attempt, up to 5 minutes. Each wait is drawn uniformly
-    from the upper half of the current step, so recorders refused together do
-    not retry together. A session refused for an hour costs the hub 20 to 35
-    requests from each recorder.
-  - **Reset on progress.** The wait returns to 250 ms only when a connection
-    delivers a record the feed had not received before. A connection that
-    opens and ends without a new record, such as the hub's replay of records
-    already received, does not reset it. The hub replays a session's records
-    on each connection, so a wait delays records and never loses them. A launch
-    whose capture session opens after the recorder started (the REST
-    executor's `ah agent start`) is connected within the current wait, at
-    most 5 minutes.
+  end for as long as the recorder wants records, and never gives up. A host
+  runs one feed per session, and every wait is drawn at random so that the
+  feeds of a host do not reach the hub together (`ah_rest_client::herd::StreamPacer`,
+  RA-M11 of the Single-Instance Work plan, after the 2026-11-27 hub restart
+  storms):
+  - **First connection.** The first connection waits up to 3 seconds. A
+    session's records still show almost at once, and a fleet that relaunches
+    every wrapper together connects over seconds rather than in one instant.
+  - **After a disconnect.** When a stream the hub had accepted ends (a hub
+    restart, a dropped connection), the wait is drawn uniformly over 0-30
+    seconds. A restart's reconnects then arrive spread over half a minute,
+    instead of all within a quarter second. A stream that keeps ending
+    without a new record waits the backoff's draw when that is longer, up to
+    a minute.
+  - **Backoff.** Each failure doubles a step that starts at 1 second, and the
+    wait is drawn uniformly from zero to it ("full jitter"). While the hub
+    fails the connection (a `5xx` or `429` answer, a timeout or a connection
+    error), the draw is at most 1 minute. It is never sooner than the hub's
+    `Retry-After` (seconds or an HTTP date), which is honoured up to 10
+    minutes; a longer one is logged and read as 10 minutes. While the hub
+    refuses the session (another `4xx`), the step grows to 5 minutes. A
+    session refused for an hour costs the hub about 30 requests from each
+    recorder.
+  - **Reset on progress.** The step returns to 1 second only when a
+    connection delivers a record the feed had not received before. A
+    connection that opens and ends without a new record, such as the hub's
+    replay of records already received, does not reset it. The hub replays a
+    session's records on each connection, so a wait delays records and never
+    loses them. A launch whose capture session opens after the recorder
+    started (the REST executor's `ah agent start`) is connected within the
+    current wait, at most 5 minutes.
   - **Logging.** The first refusal or failure is logged at info, with the
-    hub's answer (its HTTP status, or the connection error) and the wait
-    before the next attempt. Each failure that differs from the one before is
+    hub's answer (its HTTP status, or the connection error), whether the hub
+    is failing or refusing, and the wait before the next attempt. A stream
+    that delivered new records and ended is logged at info with its
+    reconnect wait, and one that ends again without news at debug. Each failure that differs from the one before is
     logged at info too, and the same failure again at debug. A new record
     starts this over, so the first failure after a working stream is logged
     at info.

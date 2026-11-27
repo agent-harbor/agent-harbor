@@ -20,13 +20,18 @@
 //!
 //! ## Requests
 //!
-//! [`AccountModel::poll`] asks the source for the account limits at most once
-//! every [`POLL_INTERVAL`] while a source is attached and the session has a
-//! known account, so the segment is on the row without the popup being open.
-//! [`AccountModel::open`] (the popup opened) asks again at once and then asks
-//! for the alternates of the account's agent, on one task. A request that
-//! fails keeps the last answer the viewer holds, so a hub that stops
-//! answering does not blank the row; the popup says the hub did not answer.
+//! [`AccountModel::tick`] polls the source for the account limits while a
+//! source is attached and the session has a known account, so the segment is
+//! on the row without the popup being open. A host runs a viewer per session,
+//! so the poll is paced ([`ah_rest_client::herd::PollPacer`]; RA-M11): the
+//! first poll is drawn within the first [`POLL_INTERVAL`], each later wait is
+//! the interval ±20 %, drawn again every time, and while the hub fails (a
+//! `5xx` or `429`, no answer) the waits grow to 2 minutes and honour its
+//! `Retry-After`. [`AccountModel::open`] (the popup opened) asks again at once
+//! and then asks for the alternates of the account's agent, on one task; the
+//! operator's asks are not paced. A request that fails keeps the last answer
+//! the viewer holds, so a hub that stops answering does not blank the row;
+//! the popup says the hub did not answer.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -38,12 +43,15 @@ use ah_rest_api_contract::{
     limit_eta_state,
 };
 use ah_rest_client::AccountSwitchClientError;
+use ah_rest_client::herd::{HubFailure, PollPacer};
 use futures::future::BoxFuture;
+use rand::SeedableRng as _;
+use rand::rngs::StdRng;
 
 use crate::view_model::version_popup::{CHECKING, UNKNOWN, VersionRow};
 
 /// How often the viewer asks the hub for the account limits while the popup
-/// is closed.
+/// is closed, on average: each wait is drawn within ±20 % of it.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(30);
 
 /// The runway under which the segment is in the warning color
@@ -64,6 +72,15 @@ pub enum AccountSourceError {
 }
 
 impl AccountSourceError {
+    /// What the failure says about the hub, for the poll's pacing: no
+    /// answer, a `5xx` or a `429` is the hub failing.
+    pub fn failure(self) -> HubFailure {
+        match self {
+            Self::NoAnswer => HubFailure::Failing,
+            Self::Http(status) => HubFailure::of_status(status),
+        }
+    }
+
     /// The reason in words.
     pub fn reason(self) -> String {
         match self {
@@ -79,6 +96,15 @@ pub trait AccountSource: Send + Sync {
     /// `GET /api/v1/account-limits`: every account with its windows and its
     /// runway.
     fn limits(&self) -> BoxFuture<'static, Result<AccountLimitsList, AccountSourceError>>;
+
+    /// [`Self::limits`], with the hub's `Retry-After` of a refusal, which the
+    /// poll honours. A source that cannot read it reports none.
+    fn limits_with_retry_after(
+        &self,
+    ) -> BoxFuture<'static, Result<AccountLimitsList, (AccountSourceError, Option<Duration>)>> {
+        let limits = self.limits();
+        Box::pin(async move { limits.await.map_err(|error| (error, None)) })
+    }
 
     /// `GET /api/v1/account-picker?agent=<agent>&sessionId=<session>`: the
     /// accounts the session could be moved to, with their headroom.
@@ -125,8 +151,20 @@ fn source_error(error: ah_rest_client::RestClientError) -> AccountSourceError {
 
 impl AccountSource for RestAccountSource {
     fn limits(&self) -> BoxFuture<'static, Result<AccountLimitsList, AccountSourceError>> {
+        let limits = self.limits_with_retry_after();
+        Box::pin(async move { limits.await.map_err(|(error, _)| error) })
+    }
+
+    fn limits_with_retry_after(
+        &self,
+    ) -> BoxFuture<'static, Result<AccountLimitsList, (AccountSourceError, Option<Duration>)>> {
         let client = self.client.clone();
-        Box::pin(async move { client.get_account_limits().await.map_err(source_error) })
+        Box::pin(async move {
+            client
+                .get_account_limits_with_retry_after()
+                .await
+                .map_err(|failure| (source_error(failure.error), failure.retry_after))
+        })
     }
 
     fn alternates(
@@ -233,7 +271,7 @@ pub struct AccountView {
     pub switch: SwitchState,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Inner {
     /// The operator's switch ([`AccountModel::switch`]).
     switch: SwitchState,
@@ -243,10 +281,72 @@ struct Inner {
     list_in_flight: bool,
     /// The opening's task (limits, then alternates) is running.
     opening_in_flight: bool,
-    last_ask: Option<Instant>,
     alternates: AlternatesState,
     /// The minute (of the clock the viewer reads) the row was last drawn in.
     drawn_minute: Option<u64>,
+    /// The poll's pacing; made at the first tick, for the interval then set.
+    pacer: Option<PollPacer>,
+    /// When the next poll is due; `None` while one is awaited.
+    next_poll: Option<Instant>,
+    /// The wait an answer chose, counted from the next tick's clock.
+    answered_wait: Option<Duration>,
+    /// The source of the poll's draws.
+    rng: StdRng,
+}
+
+impl Default for Inner {
+    fn default() -> Self {
+        Self {
+            switch: SwitchState::default(),
+            list: None,
+            list_error: None,
+            list_in_flight: false,
+            opening_in_flight: false,
+            alternates: AlternatesState::default(),
+            drawn_minute: None,
+            pacer: None,
+            next_poll: None,
+            answered_wait: None,
+            rng: StdRng::from_entropy(),
+        }
+    }
+}
+
+impl Inner {
+    /// The limits request ended with `result`: the wait before the next
+    /// poll, as the pacer draws it. A failure that starts a backoff is
+    /// logged at info, and each later one at debug, so a restart's spread
+    /// shows in the wrapper's log without flooding it.
+    fn pace(
+        &mut self,
+        interval: Duration,
+        result: &Result<(), (AccountSourceError, Option<Duration>)>,
+    ) -> Duration {
+        let pacer = self.pacer.get_or_insert_with(|| PollPacer::new(interval));
+        match *result {
+            Ok(()) => pacer.answered(&mut self.rng),
+            Err((error, retry_after)) => {
+                let was_backing_off = pacer.backing_off();
+                let wait = pacer.failed(error.failure(), retry_after, &mut self.rng);
+                if pacer.backing_off() && !was_backing_off {
+                    tracing::info!(
+                        reason = %error.reason(),
+                        ?retry_after,
+                        next_poll_in = ?wait,
+                        "the hub failed the account-limits poll; backing off"
+                    );
+                } else {
+                    tracing::debug!(
+                        reason = %error.reason(),
+                        ?retry_after,
+                        next_poll_in = ?wait,
+                        "the account-limits poll failed"
+                    );
+                }
+                wait
+            }
+        }
+    }
 }
 
 /// The viewer's state of the hub's account data. See the module
@@ -296,6 +396,19 @@ impl AccountModel {
     /// Replace the interval between polls (a test's own clock).
     pub fn set_poll_interval(&mut self, interval: Duration) {
         self.poll_interval = interval;
+    }
+
+    /// Draw the poll's waits from a source seeded with `seed`, so a test
+    /// draws the same waits every run.
+    pub fn set_random_seed(&mut self, seed: u64) {
+        self.lock().rng = StdRng::seed_from_u64(seed);
+    }
+
+    /// How long after `now` the next poll is due: `None` before the first
+    /// tick and while a poll is awaited, or its answer is not yet scheduled.
+    pub fn next_poll_in(&self, now: Instant) -> Option<Duration> {
+        let inner = self.lock();
+        inner.next_poll.map(|at| at.saturating_duration_since(now))
     }
 
     /// Whether an answer arrived since the last call: a redraw is due.
@@ -382,19 +495,36 @@ impl AccountModel {
     }
 
     /// The session has a known account (`has_account`) and the clock reads
-    /// `now_ms`: ask for the limits when none were asked for
-    /// [`POLL_INTERVAL`], and say whether the row must be drawn again (an
-    /// answer arrived, or the minute the countdown counts in has changed).
+    /// `now_ms`: ask for the limits when the paced poll is due (see the
+    /// module documentation), and say whether the row must be drawn again
+    /// (an answer arrived, or the minute the countdown counts in has
+    /// changed).
     pub fn tick(&self, has_account: bool, now_ms: u64) -> bool {
+        self.tick_at(has_account, now_ms, Instant::now())
+    }
+
+    /// [`Self::tick`] with the poll's clock reading `now`. The first tick
+    /// schedules the first poll within the interval; a tick after an answer
+    /// schedules the next one from `now`.
+    pub fn tick_at(&self, has_account: bool, now_ms: u64, now: Instant) -> bool {
         let mut redraw = self.changed();
         if self.source.is_none() || !has_account {
             return redraw;
         }
         let due = {
-            let inner = self.lock();
+            let mut inner = self.lock();
+            let inner = &mut *inner;
+            if inner.pacer.is_none() {
+                let pacer = PollPacer::new(self.poll_interval);
+                inner.next_poll = Some(now + pacer.first_wait(&mut inner.rng));
+                inner.pacer = Some(pacer);
+            }
+            if let Some(wait) = inner.answered_wait.take() {
+                inner.next_poll = Some(now + wait);
+            }
             !inner.list_in_flight
                 && !inner.opening_in_flight
-                && inner.last_ask.is_none_or(|at| at.elapsed() >= self.poll_interval)
+                && inner.next_poll.is_some_and(|at| now >= at)
         };
         if due {
             self.ask_limits();
@@ -413,25 +543,28 @@ impl AccountModel {
         let Some(source) = self.source.clone() else {
             return;
         };
+        let interval = self.poll_interval;
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             let mut inner = self.lock();
             inner.list_error = Some(AccountSourceError::NoAnswer);
-            inner.last_ask = Some(Instant::now());
+            inner.next_poll = None;
+            let wait = inner.pace(interval, &Err((AccountSourceError::NoAnswer, None)));
+            inner.answered_wait = Some(wait);
             return;
         };
         {
             let mut inner = self.lock();
             inner.list_in_flight = true;
-            inner.last_ask = Some(Instant::now());
+            inner.next_poll = None;
         }
         self.asks.fetch_add(1, Ordering::AcqRel);
         let (inner, changed) = (Arc::clone(&self.inner), Arc::clone(&self.changed));
-        let future = source.limits();
+        let future = source.limits_with_retry_after();
         handle.spawn(async move {
             let result = future.await;
             let mut guard = inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.list_in_flight = false;
-            apply_limits(&mut guard, result);
+            apply_paced_limits(&mut guard, interval, result);
             drop(guard);
             changed.store(true, Ordering::Release);
         });
@@ -457,7 +590,6 @@ impl AccountModel {
                 return;
             }
             inner.opening_in_flight = true;
-            inner.last_ask = Some(Instant::now());
             inner.alternates = AlternatesState::Loading;
             // The last switch's answer belongs to the popup that asked it.
             if inner.switch != SwitchState::Sending {
@@ -467,11 +599,14 @@ impl AccountModel {
         self.asks.fetch_add(2, Ordering::AcqRel);
         let (inner, changed) = (Arc::clone(&self.inner), Arc::clone(&self.changed));
         let account = account.map(str::to_string);
+        let interval = self.poll_interval;
         handle.spawn(async move {
-            let listed = source.limits().await;
+            let listed = source.limits_with_retry_after().await;
             let agent = {
                 let mut guard = inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                apply_limits(&mut guard, listed);
+                // The opening's answer counts as a poll: the next one is a
+                // paced wait after it.
+                apply_paced_limits(&mut guard, interval, listed);
                 guard
                     .list
                     .as_deref()
@@ -496,6 +631,19 @@ impl AccountModel {
             changed.store(true, Ordering::Release);
         });
     }
+}
+
+/// [`apply_limits`] for a request the poll's pacing counts: also the wait
+/// before the next poll, which the next tick schedules.
+fn apply_paced_limits(
+    inner: &mut Inner,
+    interval: Duration,
+    result: Result<AccountLimitsList, (AccountSourceError, Option<Duration>)>,
+) {
+    let outcome = result.as_ref().map(|_| ()).map_err(|failure| *failure);
+    let wait = inner.pace(interval, &outcome);
+    inner.answered_wait = Some(wait);
+    apply_limits(inner, result.map_err(|(error, _)| error));
 }
 
 /// Keep an answer; keep the last good answer when the request failed.
@@ -1035,5 +1183,159 @@ mod tests {
             clean(&"x".repeat(100)).chars().count(),
             MAX_SERVED_TEXT_CHARS
         );
+    }
+}
+
+#[cfg(test)]
+mod pacing_tests {
+    //! The poll's pacing (RA-M11) through the real `RestAccountSource` and
+    //! `RestClient`, against a real local HTTP server (axum) that plays the
+    //! hub. The poll's clock and its random source are injected
+    //! ([`AccountModel::tick_at`], [`AccountModel::set_random_seed`]): the
+    //! test moves the clock past each due poll instead of sleeping through
+    //! it, and only waits, briefly, for the hub's real answer to arrive.
+
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    use axum::Router;
+    use axum::http::StatusCode;
+    use axum::http::header::RETRY_AFTER;
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::get;
+
+    const SESSION: &str = "s-1";
+
+    /// A local hub whose account-limits route answers its `n`th request
+    /// (from 1) with `script(n)`; the number of requests it answered.
+    async fn hub(script: fn(usize) -> Response) -> (ah_rest_client::RestClient, Arc<AtomicUsize>) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let app = Router::new().route(
+            "/api/v1/account-limits",
+            get(move || {
+                let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                async move { script(n) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+        let client = ah_rest_client::RestClient::from_url(
+            &format!("http://{addr}"),
+            ah_rest_client::AuthConfig::default(),
+        )
+        .expect("client");
+        (client, hits)
+    }
+
+    fn served() -> Response {
+        axum::Json(serde_json::json!({"now_ms": 0, "accounts": []})).into_response()
+    }
+
+    fn model(client: ah_rest_client::RestClient, seed: u64) -> AccountModel {
+        let mut model = AccountModel::default();
+        model.set_source(RestAccountSource::new(client, SESSION));
+        model.set_random_seed(seed);
+        model
+    }
+
+    /// Moves the poll's clock to `at`, which is past the due poll, and waits
+    /// for the hub's answer: the wait the answer chose, as the next tick
+    /// schedules it.
+    async fn poll_at(model: &AccountModel, at: Instant) -> Duration {
+        let asked = model.asks();
+        model.tick_at(true, 0, at);
+        assert_eq!(model.asks(), asked + 1, "the poll was due at {at:?}");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            model.tick_at(true, 0, at);
+            if let Some(wait) = model.next_poll_in(at) {
+                return wait;
+            }
+            assert!(Instant::now() < deadline, "the hub never answered the poll");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failing_hub_slows_the_account_poll() {
+        fn script(n: usize) -> Response {
+            match n {
+                1 => (StatusCode::SERVICE_UNAVAILABLE, [(RETRY_AFTER, "50")]).into_response(),
+                2..=6 => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                _ => served(),
+            }
+        }
+        let (client, hits) = hub(script).await;
+        let model = model(client, 7);
+        let mut now = Instant::now();
+        model.tick_at(true, 0, now);
+        let first = model.next_poll_in(now).expect("the first poll is scheduled");
+        assert!(
+            first <= POLL_INTERVAL,
+            "the first poll within the interval: {first:?}"
+        );
+        assert_eq!(model.asks(), 0, "the first poll is not made at once");
+
+        now += first;
+        let after_retry_after = poll_at(&model, now).await;
+        assert!(
+            after_retry_after >= Duration::from_secs(50),
+            "{after_retry_after:?}"
+        );
+
+        // Failing: never sooner than the interval's lower bound, never later
+        // than the cap, and longer than the interval's upper bound once the
+        // backoff has grown.
+        let mut failing = Vec::new();
+        for _ in 0..5 {
+            now += model.next_poll_in(now).expect("scheduled");
+            let wait = poll_at(&model, now).await;
+            assert!(
+                (Duration::from_secs(24)..=Duration::from_secs(120)).contains(&wait),
+                "{wait:?}"
+            );
+            failing.push(wait);
+        }
+        assert!(
+            failing.iter().any(|wait| *wait > Duration::from_secs(36)),
+            "the poll never backed off past the interval: {failing:?}"
+        );
+
+        // An answer puts it back on the jittered interval.
+        now += model.next_poll_in(now).expect("scheduled");
+        let answered = poll_at(&model, now).await;
+        assert!(
+            (Duration::from_secs(24)..=Duration::from_secs(36)).contains(&answered),
+            "{answered:?}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 7);
+        assert!(model.view().list.is_some(), "the answer is kept");
+    }
+
+    #[tokio::test]
+    async fn first_polls_of_many_viewers_spread_over_the_period() {
+        // No poll is made: only the first tick of each viewer, which
+        // schedules its first poll.
+        let (client, hits) = hub(|_| served()).await;
+        let now = Instant::now();
+        let mut buckets = [0usize; 30];
+        for seed in 0..200 {
+            let model = model(client.clone(), seed);
+            model.tick_at(true, 0, now);
+            let first = model.next_poll_in(now).expect("scheduled");
+            assert!(first <= POLL_INTERVAL, "{first:?}");
+            buckets[(first.as_secs() as usize).min(29)] += 1;
+        }
+        // 200 viewers over 30 s average 6.7 a second; a uniform spread
+        // varies by about the square root of that, a burst does not.
+        let peak = *buckets.iter().max().expect("buckets");
+        assert!(peak <= 17, "the first polls bunch up: {buckets:?}");
+        assert!(
+            buckets.iter().filter(|count| **count > 0).count() >= 28,
+            "{buckets:?}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
     }
 }
