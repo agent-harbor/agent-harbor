@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! `ah vcs-activity show|status` (`specs/VCS-Activity-Metrics.md`
-//! § "Where the series are exported", item 3; milestone VAM-M1).
+//! § "Where the series are exported", item 3; milestones VAM-M1 and VAM-M2).
 //!
 //! Both commands print the daemon's last VCS activity metrics pass, read
 //! from the daemon's database **read-only**
@@ -19,14 +19,19 @@
 //!   same names and label names every export surface uses. `json` and
 //!   `prometheus` print every window unless `--window` names one.
 //! * `status`: when the last pass ran, what is pending (backlog, blobs that
-//!   could not be read), what was skipped, and per counted remote its
-//!   branches, commits in the window and mirror object-store size.
+//!   could not be read), what was skipped, the `(repo, author)` pairs
+//!   `max-series` dropped, and per counted remote its branches, commits in
+//!   the window and mirror object-store size.
+//!
+//! The report holds the series the export surfaces carry: after
+//! `unresolved-authors`, `include-authors`, `exclude-authors` and
+//! `max-series`.
 //!
 //! Counting is off by default (`[vcs-activity-metrics] enabled`, host files
 //! only); with it off, or before the first pass, both commands say so.
 
 use ah_domain_types::telemetry_badge::BadgeWindow;
-use ah_vcs_activity::report::{GroupBy, render_prometheus, render_text};
+use ah_vcs_activity::report::{GroupBy, render_json, render_prometheus, render_text};
 use ah_vcs_activity::{EngineSettings, Report};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
@@ -188,15 +193,7 @@ impl VcsActivityArgs {
                         )
                     }
                     ShowFormat::Json => {
-                        let series: Vec<_> = report.series_in(window).collect();
-                        let document = serde_json::json!({
-                            "computed_at": report.computed_at,
-                            "file_type_map": report.file_type_map,
-                            "counting_rules": report.counting_rules,
-                            "series": series,
-                            "pending": report.pending,
-                            "skipped": report.skipped,
-                        });
+                        let document = render_json(&report, window);
                         outln!(out, "{}", serde_json::to_string_pretty(&document)?);
                     }
                     ShowFormat::Prometheus => out!(out, "{}", render_prometheus(&report, window)),
@@ -220,6 +217,8 @@ impl VcsActivityArgs {
                         "computed_at": report.computed_at,
                         "pending": report.pending,
                         "skipped": report.skipped,
+                        "series_dropped": report.series_dropped,
+                        "dropped_pairs": report.dropped_pairs,
                         "remotes": report.remotes,
                     });
                     outln!(out, "{}", serde_json::to_string_pretty(&document)?);
@@ -231,6 +230,23 @@ impl VcsActivityArgs {
                 }
                 for (reason, count) in &report.skipped {
                     outln!(out, "skipped {reason}: {count}");
+                }
+                if report.series_dropped > 0 {
+                    outln!(
+                        out,
+                        "series dropped by max-series: {} (raise \
+                         [vcs-activity-metrics] max-series to export them)",
+                        report.series_dropped
+                    );
+                    for pair in &report.dropped_pairs {
+                        outln!(
+                            out,
+                            "dropped\t{}\t{}\t{} series",
+                            pair.repo,
+                            pair.author,
+                            pair.series
+                        );
+                    }
                 }
                 for remote in &report.remotes {
                     let objects = remote

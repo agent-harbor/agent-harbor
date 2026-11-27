@@ -15,6 +15,7 @@ ah-badge-attribution = { workspace = true }
 ah-config-types = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-local-db = { workspace = true }
+ah-otel = { workspace = true }
 ah-repository-fetcher = { workspace = true }
 anyhow = { workspace = true }
 glob = { workspace = true }
@@ -24,6 +25,7 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+ah-otel = { workspace = true, features = ["test-support"] }
 ah-process-output = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

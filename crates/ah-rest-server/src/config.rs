@@ -1274,6 +1274,15 @@ pub struct ServerConfig {
     /// `enabled = true` ([`crate::vcs_activity_consumer::check_vcs_activity_deployment`]).
     pub vcs_activity_metrics: Option<ah_vcs_activity::EngineSettings>,
 
+    /// The daemon's host OTLP emitter (`ah_cli::telemetry::DaemonTelemetry`,
+    /// from the host's own `[telemetry.otel]` layers; never a session's
+    /// table), through which the VCS activity metrics consumer exports when
+    /// `vcs-activity-metrics.export` includes `otlp`
+    /// (`specs/VCS-Activity-Metrics.md` § "Where the series are exported",
+    /// VAM-M2). `None` (the default, and whenever the host configures no
+    /// exporter): nothing is exported.
+    pub vcs_activity_telemetry: Option<ah_otel::TelemetryEmitter>,
+
     /// `[named-starting-points]`: keep the named starting points of enrolled
     /// workspaces prepared and current on this server
     /// (`specs/Named-Starting-Points.md` § "Preparation", "Tracked-ref
@@ -1734,6 +1743,7 @@ impl Default for ServerConfig {
             repository_fetcher: ah_repository_fetcher::FetcherConfig::server(),
             badge_merge_detector: Some(Default::default()),
             vcs_activity_metrics: Some(ah_vcs_activity::EngineSettings::default()),
+            vcs_activity_telemetry: None,
             named_starting_points: None,
             llm_proxy_allow_plain_http: false,
             usage_summary_keep_alive_millis: crate::usage_summary::DEFAULT_KEEP_ALIVE_MILLIS,

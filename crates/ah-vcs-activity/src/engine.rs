@@ -44,7 +44,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ah_config_types::vcs_activity_metrics::VcsActivityMetricsSettings;
+use ah_config_types::vcs_activity_metrics::{
+    ExportSurface, UnresolvedAuthors, VcsActivityMetricsSettings,
+};
 use ah_domain_types::telemetry_badge::BadgeWindow;
 use ah_local_db::{
     Database, MirrorKind, RemoteRecord, RepositoryFetcherStore, VcsActivityCommit, VcsActivityStore,
@@ -52,7 +54,7 @@ use ah_local_db::{
 use ah_repository_fetcher::{GitFailure, GitFailureKind, MirrorReader, RepositoryFetcher};
 use tracing::{debug, warn};
 
-use crate::count::{CommitFacts, CountedRemote, count, counted_date};
+use crate::count::{AuthorPolicy, CommitFacts, CountedRemote, count, counted_date};
 use crate::file_types::{FILE_TYPE_MAP_VERSION, PathAttributes, file_type};
 use crate::hunks::parse_patch;
 use crate::mailmap::Mailmap;
@@ -77,9 +79,11 @@ const WALK_HORIZON: u64 = 91 * DAY;
 /// A cached commit no counted branch tip reached for this long is dropped.
 const UNREACHED_RETENTION: u64 = 7 * DAY;
 
-/// The engine's settings: the `[vcs-activity-metrics]` keys VAM-M1 reads,
-/// over the approved defaults (counting off, every repository, 2000
-/// commits per pass, 5 minutes between passes).
+/// The engine's settings: the `[vcs-activity-metrics]` keys VAM-M1 and
+/// VAM-M2 read, over the approved defaults (counting off, export off, every
+/// repository and author, 2000 commits per pass, 5 minutes between passes,
+/// series re-recorded every 60 s, 20000 series, unresolved authors labelled
+/// by email).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineSettings {
     /// `enabled` (default false).
@@ -92,7 +96,25 @@ pub struct EngineSettings {
     pub max_commits_per_pass: usize,
     /// `min-pass-interval` (default 5 minutes).
     pub min_pass_interval: Duration,
+    /// `export` (default none: nothing leaves the machine).
+    pub export: Vec<ExportSurface>,
+    /// `refresh-interval` (default 60 s).
+    pub refresh_interval: Duration,
+    /// `max-series` (default 20000).
+    pub max_series: usize,
+    /// `unresolved-authors` (default `email`).
+    pub unresolved_authors: UnresolvedAuthors,
+    /// `include-authors` (default `["*"]`).
+    pub include_authors: Vec<String>,
+    /// `exclude-authors` (default none).
+    pub exclude_authors: Vec<String>,
 }
+
+/// The default `max-series` (spec § "Cardinality").
+pub const DEFAULT_MAX_SERIES: usize = 20_000;
+
+/// The default `refresh-interval` (spec § "Freshness").
+pub const DEFAULT_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
 impl Default for EngineSettings {
     fn default() -> Self {
@@ -102,6 +124,12 @@ impl Default for EngineSettings {
             exclude_repos: Vec::new(),
             max_commits_per_pass: 2000,
             min_pass_interval: Duration::from_secs(5 * 60),
+            export: Vec::new(),
+            refresh_interval: DEFAULT_REFRESH_INTERVAL,
+            max_series: DEFAULT_MAX_SERIES,
+            unresolved_authors: UnresolvedAuthors::Email,
+            include_authors: vec!["*".to_string()],
+            exclude_authors: Vec::new(),
         }
     }
 }
@@ -116,6 +144,14 @@ impl EngineSettings {
         for (key, patterns) in [
             ("vcs-activity-metrics.include-repos", &self.include_repos),
             ("vcs-activity-metrics.exclude-repos", &self.exclude_repos),
+            (
+                "vcs-activity-metrics.include-authors",
+                &self.include_authors,
+            ),
+            (
+                "vcs-activity-metrics.exclude-authors",
+                &self.exclude_authors,
+            ),
         ] {
             for pattern in patterns {
                 if let Err(error) = glob::Pattern::new(pattern) {
@@ -137,7 +173,18 @@ impl EngineSettings {
                 .max_commits_per_pass
                 .map_or(self.max_commits_per_pass, |bound| bound as usize),
             min_pass_interval: settings.min_pass_interval.unwrap_or(self.min_pass_interval),
+            export: settings.export.clone().unwrap_or(self.export),
+            refresh_interval: settings.refresh_interval.unwrap_or(self.refresh_interval),
+            max_series: settings.max_series.map_or(self.max_series, |bound| bound as usize),
+            unresolved_authors: settings.unresolved_authors.unwrap_or(self.unresolved_authors),
+            include_authors: settings.include_authors.clone().unwrap_or(self.include_authors),
+            exclude_authors: settings.exclude_authors.clone().unwrap_or(self.exclude_authors),
         }
+    }
+
+    /// Whether the series go to the daemon's OTLP exporter.
+    pub fn exports_otlp(&self) -> bool {
+        self.export.contains(&ExportSurface::Otlp)
     }
 }
 
@@ -187,6 +234,7 @@ pub struct Engine {
     settings: EngineSettings,
     include: Vec<glob::Pattern>,
     exclude: Vec<glob::Pattern>,
+    authors: AuthorPolicy,
     state: tokio::sync::Mutex<EngineState>,
 }
 
@@ -229,12 +277,18 @@ impl Engine {
     ) -> anyhow::Result<Self> {
         let include = compile(&settings.include_repos)?;
         let exclude = compile(&settings.exclude_repos)?;
+        let authors = AuthorPolicy::new(
+            settings.unresolved_authors,
+            &settings.include_authors,
+            &settings.exclude_authors,
+        )?;
         Ok(Self {
             db,
             fetcher,
             settings,
             include,
             exclude,
+            authors,
             state: tokio::sync::Mutex::new(EngineState::default()),
         })
     }
@@ -538,8 +592,11 @@ impl Engine {
                 }
             })
             .collect();
-        let counts = count(now, &remotes, &facts);
+        let counts = count(now, &remotes, &facts, &self.authors);
         let mut report = Report::from_counts(now, &counts);
+        // The series bound (spec § "Cardinality"): whole pairs, least active
+        // first; the report holds what the export surfaces carry.
+        report.apply_series_bound(self.settings.max_series);
         report.pending.insert("backlog".into(), backlog as u64);
         report.pending.insert("blob_unavailable".into(), unavailable);
         report.skipped.insert("future_date".into(), future.len() as u64);
