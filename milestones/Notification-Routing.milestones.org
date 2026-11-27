@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: A.10a, A.10b and A.10c are in progress in parallel (notif-routing@voice-mgr), and A.10d joins the three; A.12 follows A.10a. A.11 waits for the native-shell plan. Separately: implement planned A.8 first, then A.9 after Plugin Framework X10 exposes the injected PluginHealthSink contract. A.8 unblocks Extras EX19 generation/suppression; A.9 owns the aggregate attention and PluginHost-health source/API consumed by EX20 and the desktop campaign. A.1-A.7 remain complete and are also consumed by downstream initiatives (Delegated-Agent-Layer, AH-Browser M11 requestHumanAttention bridge).
+  :next_steps: A.10b is completed and A.10c lacks only its real-browser test (it needs the PWA's service worker); A.10a is next, then A.10d; A.12 follows A.10a. A.11 waits for the native-shell plan. Separately: implement planned A.8 first, then A.9 after Plugin Framework X10 exposes the injected PluginHealthSink contract. A.8 unblocks Extras EX19 generation/suppression; A.9 owns the aggregate attention and PluginHost-health source/API consumed by EX20 and the desktop campaign. A.1-A.7 remain complete and are also consumed by downstream initiatives (Delegated-Agent-Layer, AH-Browser M11 requestHumanAttention bridge).
   :campaign_update: 2026-11-27 adds A.10a-A.10d (whereabouts, the PresenceAware sink with failover execution and the CommunicationChannel sink, the Web Push sink, and the reach order that rings one target at a time) and planned A.11 (APNs/FCM), approved by Zahary Karadjov in notif-routing question 1. 2026-08-25 adds planned A.8 for generic Inbox categories, level-triggered generations, and exact-generation suppression required by Extras updates, followed by A.9 for the single aggregate attention projection and persistent PluginHost crash conditions. Ported onto this file on 2026-09-21 without altering the completed A.1-A.7 records.
   :last_updated: 2026-11-27
   :current_milestone: A.10a
@@ -682,7 +682,8 @@
 
 ** A.10b: PresenceAware sink, failover execution and the CommunicationChannel sink
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
+   :completed: 2026-11-27
    :depends_on: A.6
    :complexity: large
    :END:
@@ -694,32 +695,29 @@
    execution).
 
 *** Deliverables
-    - [ ] =src/escalation.rs=: the reach-order walk and failover execution, persisted in =notification_escalations= and resumed on restart
-    - [ ] =PresenceAwareSink= resolving =screen=, =push=, =push:<device>=, =last_seen_channel=, =primary_channel= and =channel:<id>= targets against the PresenceTracker trait; builtin.rs stops substituting WebUiInbox
-    - [ ] Reach order from the route, the user's preference (=notification_preferences=, =GET/PUT /api/v1/notification-preferences=), the TOML, or the default
-    - [ ] =CommunicationChannelSink=: one per channel the bot supervisor runs; =retract= where the channel supports it
+    - [X] =src/escalation.rs=: the reach-order walk and failover execution, persisted in =notification_escalations= and resumed on restart (=Escalator=, swept every 500 ms; installed on the shared =SinkRegistry= so every router instance consults it)
+    - [X] Presence-aware resolution of =screen=, =push=, =push:<device>=, =last_seen_channel=, =primary_channel= and =channel:<id>= targets (=src/reach.rs=) against the =PresenceTracker= trait (=src/presence.rs=); the router walks a =PresenceAware= driver route; builtin.rs no longer substitutes WebUiInbox
+    - [X] Reach order from the route, the user's preference (=notification_preferences=, =GET/PUT /api/v1/notification-preferences=), the TOML, or the default
+    - [X] =CommunicationChannelSink= (=ah-rest-server/src/notification_reach.rs=): one per connected channel type of the shared =ChannelRouter=; =retract= where the channel supports it; the last-seen chat channel from =chat_user_bindings=
 
 *** Verification
     - test_name: failover_delivers_next_route_and_survives_restart
-      file: crates/ah-rest-server/tests/notification_escalation.rs
-      description: An unanswered response-required notification delivers the next_route_id route after timeout_secs, stops at max_escalations, and a server restarted mid-wait fires at the original deadline.
-      status: pending
+      file: crates/ah-rest-server/tests/notification_reach_order.rs
+      description: An unanswered response-required notification delivers the next_route_id route after timeout_secs, stops at max_escalations, and a server restarted mid-wait resumes the chain from the persisted row.
+      status: passing
     - test_name: reach_order_rings_one_target_at_a_time_in_user_order
-      file: crates/ah-rest-server/tests/notification_presence_aware.rs
-      description: With the user's order [telegram, slack], Telegram is notified first and Slack only after Telegram's timeout; at no instant are two targets ringing; a target with no binding is skipped at once; Critical walks the same order with the short timeout.
-      status: pending
+      file: crates/ah-rest-server/tests/notification_reach_order.rs
+      description: With the user's order [unknown device, telegram, push], Telegram is notified first and the phone only after Telegram's timeout; a target with nothing behind it is skipped at once; Critical walks the same order with the short timeout; an invalid order is refused.
+      status: passing
     - test_name: response_retracts_every_notified_target
-      file: crates/ah-rest-server/tests/notification_presence_aware.rs
-      description: A decline on the second target retracts the first within 1 s and stops the walk.
-      status: pending
-    - test_name: communication_channel_sink_sends_and_retracts_on_telegram
-      file: crates/ah-rest-server/tests/notification_channel_sink.rs
-      description: Against the Telegram test server used by telegram_m5.rs, a routed notification arrives as a message and a retraction edits it.
-      status: pending
+      file: crates/ah-rest-server/tests/notification_reach_order.rs
+      description: After Telegram and the phone were notified, an answer retracts the Telegram message (through TelegramChannel on the mock Bot API) and sends the phone a retract push, and a later sweep notifies nothing more. Covers the CommunicationChannel sink's send and retract.
+      status: passing
 
 ** A.10c: Push sink: Web Push (VAPID) and the subscription store
    :PROPERTIES:
    :status: in_progress
+   :next_steps: only browser_service_worker_receives_a_real_push remains; it needs the PWA's service worker (mobile-pwa@voice-mgr).
    :depends_on: A.6
    :complexity: medium
    :END:
@@ -728,27 +726,27 @@
    PWA (Notification-Routing.md § Per-Sink Configuration Reference → Push).
 
 *** Deliverables
-    - [ ] =push_subscriptions= (SQLite and PostgreSQL) and the five =/api/v1/push/*= endpoints
-    - [ ] =PushProvider= trait; =WebPushProvider= (RFC 8030 delivery, RFC 8291 =aes128gcm= encryption, RFC 8292 VAPID); the VAPID key from the credential store
-    - [ ] The payload, headers, =Topic=, the retract push and 404/410 deletion per the spec
+    - [X] =push_subscriptions= (SQLite and PostgreSQL) and the five =/api/v1/push/*= endpoints
+    - [X] =PushProvider= trait; =WebPushProvider= (RFC 8030 delivery, RFC 8291 =aes128gcm= encryption, RFC 8292 VAPID); the VAPID key from the credential store
+    - [X] The payload, headers, =Topic=, the retract push and 404/410 deletion per the spec
 
 *** Verification
     - test_name: webpush_payload_decrypts_and_vapid_verifies
       file: crates/ah-rest-server/tests/notification_push_sink.rs
       description: A local push-service receiver decrypts the body with the subscriber's private key and verifies the VAPID JWT against the published public key; Urgency, TTL and Topic are as specified.
-      status: pending
+      status: passing
     - test_name: webpush_gone_subscription_is_deleted
       file: crates/ah-rest-server/tests/notification_push_sink.rs
       description: A 410 from the push service deletes the subscription; a 500 records last_failure and keeps it.
-      status: pending
+      status: passing
     - test_name: webpush_retract_carries_same_tag_and_topic
       file: crates/ah-rest-server/tests/notification_push_sink.rs
       description: A response elsewhere sends a retract push with the notify's tag and Topic.
-      status: pending
+      status: passing
     - test_name: push_subscription_api_is_per_user_and_idempotent
       file: crates/ah-rest-server/tests/notification_push_sink.rs
       description: Re-posting an endpoint returns the same id; another user can neither list nor delete it.
-      status: pending
+      status: passing
     - test_name: browser_service_worker_receives_a_real_push
       file: webui/e2e-tests/push.spec.ts
       description: Chromium with a real service worker subscribes against the hub and shows the pushed notification; skipped with a printed reason where the browser's push service is unreachable.

@@ -339,17 +339,17 @@ impl SinkRegistry {
 
 ### Built-in Sinks
 
-| Sink kind                 | Implementation                     | Notes                                                                                                                                                                                                                                                                                     |
-| ------------------------- | ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `CommunicationChannel(*)` | `CommunicationChannelSink` adapter | One Sink per registered `CommunicationChannel`; the adapter calls `channel.send()` and translates `Notification` ↔ `Message`.                                                                                                                                                            |
-| `WebUiInbox`              | `WebUiInboxSink`                   | Writes to the `notifications` table; surfaced by the WebUI notification panel and a new `GET /api/v1/notifications` endpoint.                                                                                                                                                             |
-| `Screen`                  | `ScreenSink`                       | Rings or shows a notification on one live client over `GET /api/v1/notifications/stream`. Only the `PresenceAware` resolver targets it, with a `client_id`. Retraction is an event on the same stream.                                                                                    |
-| `Webhook`                 | `WebhookSink`                      | HMAC-SHA256-signed POST to a configured URL; ack via `X-AH-Delivery-Ack` header or follow-up `/respond`.                                                                                                                                                                                  |
-| `Mqtt`                    | `MqttSink`                         | Publish to a configured topic; ack via configured reply topic.                                                                                                                                                                                                                            |
-| `Push`                    | `PushSink`                         | Pluggable `PushProvider`s. Built in: Web Push (RFC 8030, encrypted per RFC 8291, VAPID per RFC 8292) for the PWA. APNs and FCM providers are planned for the native shell. Subscriptions live in `push_subscriptions` (§ Database Schema). See § Per-Sink Configuration Reference → Push. |
-| `Sms`                     | `SmsSink`                          | Twilio / SNS pluggable provider.                                                                                                                                                                                                                                                          |
-| `PresenceAware`           | `PresenceAwareSink`                | Meta-sink: walks the user's reach order (the screen they are at, their phone, their chat channels), one target at a time, against the `PresenceTracker`. See § Presence-Aware Resolution.                                                                                                 |
-| `AgentSession`            | `AgentSessionSink`                 | Streams newline-delimited events to a coding agent's session monitor (`ah agent monitor`). Availability is whether a monitor is attached, so an unattended session fails over to the operator's channels. See [Agent-Notification-Channel.md](Agent-Notification-Channel.md).             |
+| Sink kind                 | Implementation                     | Notes                                                                                                                                                                                                                                                                                                                                                                  |
+| ------------------------- | ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CommunicationChannel(*)` | `CommunicationChannelSink` adapter | One Sink per connected channel type of the server's shared `ChannelRouter` (sink id `communication_channel:<type>`, e.g. `communication_channel:telegram`); the adapter sends through the channel and retracts through its `retract`. It lives in `ah-rest-server` (`notification_reach.rs`), because this crate does not depend on `ah-core`, where the channels are. |
+| `WebUiInbox`              | `WebUiInboxSink`                   | Writes to the `notifications` table; surfaced by the WebUI notification panel and a new `GET /api/v1/notifications` endpoint.                                                                                                                                                                                                                                          |
+| `Screen`                  | `ScreenSink`                       | Rings or shows a notification on one live client over `GET /api/v1/notifications/stream`. Only the `PresenceAware` resolver targets it, with a `client_id`. Retraction is an event on the same stream.                                                                                                                                                                 |
+| `Webhook`                 | `WebhookSink`                      | HMAC-SHA256-signed POST to a configured URL; ack via `X-AH-Delivery-Ack` header or follow-up `/respond`.                                                                                                                                                                                                                                                               |
+| `Mqtt`                    | `MqttSink`                         | Publish to a configured topic; ack via configured reply topic.                                                                                                                                                                                                                                                                                                         |
+| `Push`                    | `PushSink`                         | Pluggable `PushProvider`s. Built in: Web Push (RFC 8030, encrypted per RFC 8291, VAPID per RFC 8292) for the PWA. APNs and FCM providers are planned for the native shell. Subscriptions live in `push_subscriptions` (§ Database Schema). See § Per-Sink Configuration Reference → Push.                                                                              |
+| `Sms`                     | `SmsSink`                          | Twilio / SNS pluggable provider.                                                                                                                                                                                                                                                                                                                                       |
+| `PresenceAware`           | `PresenceAwareSink`                | Meta-sink: walks the user's reach order (the screen they are at, their phone, their chat channels), one target at a time, against the `PresenceTracker`. See § Presence-Aware Resolution.                                                                                                                                                                              |
+| `AgentSession`            | `AgentSessionSink`                 | Streams newline-delimited events to a coding agent's session monitor (`ah agent monitor`). Availability is whether a monitor is attached, so an unattended session fails over to the operator's channels. See [Agent-Notification-Channel.md](Agent-Notification-Channel.md).                                                                                          |
 
 Exception (proposed): a kind of
 [Agent-Notification-Channel.md § 4](Agent-Notification-Channel.md#4-duties-the-operator-assigned-to-a-responsibility)
@@ -730,7 +730,10 @@ the default `["screen", "push", "last_seen_channel"]`.
 Walking the order:
 
 1. A target with nothing to resolve to (no screen, no push device, no channel
-   binding, an unavailable sink) is skipped at once.
+   binding, an unavailable sink) is skipped at once, and so is one whose sink
+   this notification was already delivered to: a sink is notified once per
+   notification, and stays answerable. `primary_channel` resolves to nothing
+   until a per-user primary-channel preference is stored.
 2. An `expect_response` notification rings the target for its timeout (the
    entry's `timeout_secs`, else the route's `step_timeout_secs`, else
    `failover.timeout_secs`). Without a response it moves to the next target.
@@ -881,13 +884,20 @@ POST   /api/v1/notification-sinks/{sink_id}/test — synthetic deliver-and-retra
 
 ### Push subscriptions
 
-| Method | Path                                   | Body / result                                                                                                                            |
-| ------ | -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| GET    | `/api/v1/push/vapid-public-key`        | `{ "key": "<base64url uncompressed P-256 point>" }`                                                                                      |
-| POST   | `/api/v1/push/subscriptions`           | `{ endpoint, keys: { p256dh, auth }, device_id, device_label, platform }` → `201 { id }`; posting the same endpoint again returns its id |
-| GET    | `/api/v1/push/subscriptions`           | `[{ id, device_id, device_label, platform, created_at, last_success_at }]`, the caller's own                                             |
-| DELETE | `/api/v1/push/subscriptions/{id}`      | `204`                                                                                                                                    |
-| POST   | `/api/v1/push/subscriptions/{id}/test` | sends a test push; `202 { delivery_id }`                                                                                                 |
+| Method | Path                              | Body / result                                                                                                                                                                                     |
+| ------ | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| GET    | `/api/v1/push/vapid-public-key`   | `{ "key": "<base64url uncompressed P-256 point>" }`                                                                                                                                               |
+| POST   | `/api/v1/push/subscriptions`      | `{ endpoint, keys: { p256dh, auth }, device_id, device_label, platform }` → `201 { id }`; posting the same endpoint again returns `200` with its id; an endpoint another user registered is `409` |
+| GET    | `/api/v1/push/subscriptions`      | `[{ id, device_id, device_label, platform, created_at, last_success_at }]`, the caller's own                                                                                                      |
+| DELETE | `/api/v1/push/subscriptions/{id}` | `204`                                                                                                                                                                                             |
+
+The routes act for the authenticated caller. A single-user daemon
+authenticates no user, so there the request names the user, as
+`GET /api/v1/notifications?recipient_user=` does: `user_id` in the `POST`
+body, `?user_id=` otherwise; an authenticated caller naming another user is
+refused. Another user's subscription id is answered `404`. A subscription's
+keys are never returned. The endpoint must be `https`, or `http` on loopback.
+| POST | `/api/v1/push/subscriptions/{id}/test` | sends a test push straight to that subscription; `202 { "status": "accepted" \| "gone" }` (gone: the subscription was deleted) |
 
 ### Notification preferences
 
@@ -897,7 +907,10 @@ PUT    /api/v1/notification-preferences          body: { reach_order: [...] }
 ```
 
 `reach_order` is validated against the targets in § Presence-Aware
-Resolution; an unknown target is a 400.
+Resolution; an unknown target is a 400. `GET` answers
+`{ reach_order, default }`, `default: true` when the user set none (the
+default order is returned). As on the push routes, a single-user daemon
+names the user with `?user_id=`.
 
 ### Notification stream
 
@@ -1409,7 +1422,7 @@ JSON, at most 3072 bytes before encryption:
   "tag": "<notification id>",
   "title": "…",
   "body": "…",
-  "url": "<WebUI path; a call's carries a one-time token>",
+  "url": "<WebUI path: sink_config.url_template with {id}, else /?notification=<id>>",
   "urgency": "low|medium|high|critical",
   "actions": [{ "id": "answer", "title": "Answer" }],
   "badge": 3,
@@ -1419,9 +1432,12 @@ JSON, at most 3072 bytes before encryption:
 
 `kind` is `notify` or `retract`; `actions`, `badge` and `expires_at` are
 optional. HTTP headers ([RFC 8030 § 5](https://www.rfc-editor.org/rfc/rfc8030#section-5)):
-`Urgency: high` and a `TTL` equal to the target's timeout for `UrgentCall` and
-Critical notifications, `Urgency: normal` and `ttl_secs` otherwise; `Topic` is
-the tag, so a push service replaces an undelivered notify with its retract.
+`Urgency: high` and a `TTL` equal to the target's timeout (the route's
+`ttl_secs`, else 45 s) for High and Critical notifications, which include
+every `UrgentCall`, `Urgency: normal` and `ttl_secs` otherwise; `Topic` is
+the notification id without hyphens (RFC 8030 § 5.4 allows at most 32
+characters of the base64url alphabet), so a push service replaces an
+undelivered notify with its retract.
 The body is encrypted with `aes128gcm`
 ([RFC 8291](https://www.rfc-editor.org/rfc/rfc8291)) and the request carries a
 VAPID JWT ([RFC 8292](https://www.rfc-editor.org/rfc/rfc8292)).
