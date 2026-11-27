@@ -1622,6 +1622,52 @@ security_critical_keys! {
         // absent floor: the built-in default (5m) stands.
         AbsentFloor::LowerScopeStands,
         GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] export` (VAM-M2): the surfaces the series
+    /// leave the machine through. A repository must neither send the host's
+    /// per-author counts out (they name private repositories and people)
+    /// nor stop the user's export.
+    VcsActivityMetricsExport => "vcs-activity-metrics.export",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (none) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] refresh-interval`: how often the exported
+    /// series are recorded again. A repository must not make the exporter
+    /// re-send every series at the floor, nor let them go stale.
+    VcsActivityMetricsRefreshInterval => "vcs-activity-metrics.refresh-interval",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (60s) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] max-series`: the series bound. A repository
+    /// must not raise what the user's Prometheus receives.
+    VcsActivityMetricsMaxSeries => "vcs-activity-metrics.max-series",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (20000) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] unresolved-authors`: whether an unknown
+    /// author leaves as an email. A repository must not turn the user's
+    /// `other` or `drop` back into emails.
+    VcsActivityMetricsUnresolvedAuthors => "vcs-activity-metrics.unresolved-authors",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (email) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] include-authors`: the author labels exported.
+    /// A repository must not widen it.
+    VcsActivityMetricsIncludeAuthors => "vcs-activity-metrics.include-authors",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (every author) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] exclude-authors`: the author labels never
+    /// exported. A repository must not empty the user's exclusions.
+    VcsActivityMetricsExcludeAuthors => "vcs-activity-metrics.exclude-authors",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (none) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
     /// `[intents.from-links] session-popup` (`specs/Intents.md` § Open a
     /// session popup, INT-AREQ4's one named exception): whether a
     /// `session/<id>/popup/<popup>` link from the operating system's URL
@@ -3074,8 +3120,8 @@ mod tests {
         // section — Repository-State-Fetcher RSF-M1 stage 4) and 2 badge
         // detector keys (the whole `[badges]` section — badge M6, D7) and 1
         // intents key (`intents.from-links.session-popup` — Intents D3) and
-        // 5 VCS activity metrics keys (the `[vcs-activity-metrics]` keys
-        // VAM-M1 reads).
+        // 11 VCS activity metrics keys (the `[vcs-activity-metrics]` keys
+        // VAM-M1 and VAM-M2 read).
         assert_eq!(
             10 + 3
                 + 5
@@ -3102,10 +3148,10 @@ mod tests {
                 + 14
                 + 2
                 + 1
-                + 5,
-            118
+                + 11,
+            124
         );
-        assert_eq!(SecurityCriticalKey::ALL.len(), 118);
+        assert_eq!(SecurityCriticalKey::ALL.len(), 124);
 
         let mut seen: Vec<&str> = Vec::new();
         for key in SecurityCriticalKey::ALL {
@@ -3917,6 +3963,27 @@ mod tests {
             ),
             (
                 K::VcsActivityMetricsMinPassInterval,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (K::VcsActivityMetricsExport, AbsentFloor::LowerScopeStands),
+            (
+                K::VcsActivityMetricsRefreshInterval,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::VcsActivityMetricsMaxSeries,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::VcsActivityMetricsUnresolvedAuthors,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::VcsActivityMetricsIncludeAuthors,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::VcsActivityMetricsExcludeAuthors,
                 AbsentFloor::LowerScopeStands,
             ),
             // Intents D3: the default `open` is the weaker rung.

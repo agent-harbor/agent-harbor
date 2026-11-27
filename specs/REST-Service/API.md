@@ -3231,7 +3231,16 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   `proposal_executed` (with the tool's result, for a window of `0`),
   `proposal_executing` or `proposal_scheduled` beside `proposal_queued`.
   `GET /api/v1/proposals` gains `?capability=`, `?context=` and
-  `?settled_by=`. See
+  `?settled_by=`. The decide route checks the effect again (built): approving
+  a call the policy now denies is `403` `capability-denied`, with the same
+  `errors`, and sends nothing. A pending proposal, and an approved one no
+  attempt may have sent, is then rejected by the policy: `status` `rejected`,
+  `execution.state` `not_started`, and a `decision` with no `person`, the
+  `note` "denied by policy, revision N" and the `subject`
+  `policy:<policy id>@<revision>` (`policy:default@<revision>` when the
+  workspace has no policy record). An approved call an earlier attempt may
+  have sent stays `ambiguous`, its `reason` naming the capability, and is
+  never sent again. Rejecting is never checked. See
   [Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](../Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls).
 
 #### Capability policy (APR-AREQ7 to APR-AREQ11)

@@ -2742,13 +2742,15 @@ merge-detector-lookback = "30d"
 
 ### `[vcs-activity-metrics]` Section
 
-◐ VAM-M1 (the keys below; the spec's export, author and series-bound keys
-arrive with VAM-M2 to VAM-M4). The settings of the
+◐ VAM-M1 and VAM-M2 (the keys below; the spec's author tables and
+`forge-import` arrive with VAM-M3 and VAM-M4, and are refused as unknown keys
+until then; the VAM-M2 keys were added in VAM-M2, approval pending operator
+review). The settings of the
 [VCS activity metrics](VCS-Activity-Metrics.md#configuration) consumer:
 per-author commits and lines counted from the repository state fetcher's
 mirrors (`EngineSettings` in `ah-vcs-activity`;
 `VcsActivityMetricsConfig` in `ah-config-types`). Counting is off by
-default (decided 2026-11-26, VCS-Activity-Metrics Q10).
+default, and so is export (decided 2026-11-26, VCS-Activity-Metrics Q10).
 
 Every key is `host` scope in the
 [Key scopes](#key-scopes-daemon-wide-and-task-scoped-keys) proposal: the
@@ -2761,24 +2763,36 @@ value in any other layer is ignored and logged with its scope. Every key is
 also [security-critical](#security-critical-keys-and-the-monotonic-policy-floor)
 with the `TrustedScopesOnly` rule.
 
-| Key                                         | Type           | Purpose                                                                                         | Default  |
-| ------------------------------------------- | -------------- | ----------------------------------------------------------------------------------------------- | -------- |
-| `vcs-activity-metrics.enabled`              | bool           | Count at all, the local `ah vcs-activity` report included                                       | `false`  |
-| `vcs-activity-metrics.include-repos`        | array of globs | Repositories counted, by canonical form (`github.com/org/*`)                                    | `["**"]` |
-| `vcs-activity-metrics.exclude-repos`        | array of globs | Repositories never counted                                                                      | `[]`     |
-| `vcs-activity-metrics.max-commits-per-pass` | integer        | Commits a pass reads (1 to 100000); the rest are counted as backlog and read by the next passes | `2000`   |
-| `vcs-activity-metrics.min-pass-interval`    | duration       | Least time between two passes (at least `10s`)                                                  | `5m`     |
+| Key                                         | Type                         | Purpose                                                                                                                                         | Default  |
+| ------------------------------------------- | ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | -------- |
+| `vcs-activity-metrics.enabled`              | bool                         | Count at all, the local `ah vcs-activity` report included                                                                                       | `false`  |
+| `vcs-activity-metrics.include-repos`        | array of globs               | Repositories counted, by canonical form (`github.com/org/*`)                                                                                    | `["**"]` |
+| `vcs-activity-metrics.exclude-repos`        | array of globs               | Repositories never counted                                                                                                                      | `[]`     |
+| `vcs-activity-metrics.max-commits-per-pass` | integer                      | Commits a pass reads (1 to 100000); the rest are counted as backlog and read by the next passes                                                 | `2000`   |
+| `vcs-activity-metrics.min-pass-interval`    | duration                     | Least time between two passes (at least `10s`)                                                                                                  | `5m`     |
+| `vcs-activity-metrics.export`               | array of `otlp`              | Surfaces the series go to: `otlp`, the daemon's `[telemetry.otel]` exporter (`prometheus` refused until the daemon's Prometheus surface exists) | `[]`     |
+| `vcs-activity-metrics.refresh-interval`     | duration                     | How often unchanged exported series are recorded again (at least `5s`, below `5m`)                                                              | `60s`    |
+| `vcs-activity-metrics.max-series`           | integer                      | Per-author series exported (at least 1); past it whole `(repo, author)` pairs are dropped, least active first                                   | `20000`  |
+| `vcs-activity-metrics.unresolved-authors`   | `email` \| `other` \| `drop` | Label of an author no registry entry names                                                                                                      | `email`  |
+| `vcs-activity-metrics.include-authors`      | array of globs               | Author labels exported (`*` matches any character, `/` included)                                                                                | `["*"]`  |
+| `vcs-activity-metrics.exclude-authors`      | array of globs               | Author labels never exported; their changes are still deduplicated against                                                                      | `[]`     |
 
 ```toml
 [vcs-activity-metrics]
 enabled = true
+export = ["otlp"]
 exclude-repos = ["github.com/some-client/*"]
+unresolved-authors = "other"
 ```
 
-- Globs use the repository state fetcher's syntax: `*`, `?` and `[…]` never
-  match a `/`; `**` matches any number of path components. A malformed or
-  empty pattern is refused, not dropped: a dropped exclusion would count
-  what the user excluded.
+- Repository globs use the repository state fetcher's syntax: `*`, `?` and
+  `[…]` never match a `/`; `**` matches any number of path components. Author
+  globs match the label, and their `*` matches any character. A malformed or
+  empty pattern is refused, not dropped: a dropped exclusion would count or
+  export what the user excluded.
+- **Export.** With `export = ["otlp"]` the series go through the daemon's own
+  exporter, from the host's `[telemetry.otel]` table; with no such exporter
+  nothing leaves the machine (logged).
 - **Readers.** The device daemon and `ah server start` read the section from
   their host configuration as above; the standalone `ah-rest-server` reads a
   `[vcs-activity-metrics]` table from its own TOML file (unknown keys

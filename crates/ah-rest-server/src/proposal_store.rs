@@ -31,7 +31,7 @@
 //! from the database.
 
 use ah_extensions::proposal::{
-    ExecutionClaimError, ExecutionState, PROPOSAL_SCHEMA, ProposalRecord, ProposalStatus,
+    Approver, ExecutionClaimError, ExecutionState, PROPOSAL_SCHEMA, ProposalRecord, ProposalStatus,
     is_proposal_id, rfc3339,
 };
 use ah_local_db::{
@@ -294,6 +294,62 @@ impl ProposalStore {
         Err(ProposalStoreError::Contended(id.to_string()))
     }
 }
+
+impl ProposalStore {
+    /// Reject the approved proposal `id`, whose call the executor holding
+    /// `claim` did not send because the capability policy now denies it
+    /// ([`ProposalRecord::reject_unsent`]; APR-AREQ10, "Held steps"), and
+    /// return the proposal as recorded. The claim's effect-log entry is closed
+    /// in the same write, so the log does not show a claim that may still
+    /// send: its outcome is `failed` (the effect did not happen; the log's
+    /// outcomes are `executed`, `failed` and `ambiguous`), and its result
+    /// names [`REJECTED_UNSENT_OUTCOME`], the rejector and the note.
+    ///
+    /// Refused (the proposal unchanged) unless the effect is still claimed
+    /// under `claim`, as [`Self::record_execution`] is; the claim's entry is
+    /// then closed as superseded, as that method closes a late outcome.
+    pub async fn reject_unsent(
+        &self,
+        id: &str,
+        claim: &str,
+        rejector: &Approver,
+        note: &str,
+    ) -> Result<Result<ProposalRecord, ExecutionClaimError>, ProposalStoreError> {
+        let outcome = EffectOutcome {
+            outcome: "failed".to_string(),
+            result: serde_json::json!({
+                "outcome": REJECTED_UNSENT_OUTCOME,
+                "subject": rejector.subject,
+                "note": note,
+            })
+            .to_string(),
+            recorded_at: rfc3339(Utc::now()),
+        };
+        for _ in 0..MAX_SWAP_ATTEMPTS {
+            let (mut record, revision) = self.read(id).await?;
+            if let Err(refused) = record.reject_unsent(claim, rejector, note, Utc::now()) {
+                // The claim is no longer the proposal's (a later approval took
+                // it over after its lease lapsed): its entry is still closed,
+                // superseded, as `record_execution` closes a late outcome, so
+                // the log does not show this unsent claim as one that may
+                // still send.
+                self.rows().record_superseded(id, claim, &outcome).await?;
+                return Ok(Err(refused));
+            }
+            let row = self.to_row(&record, revision + 1)?;
+            match self.rows().record_outcome(&row, revision, claim, &outcome).await? {
+                ProposalOutcomeWrite::Recorded => return Ok(Ok(record)),
+                ProposalOutcomeWrite::Conflict => {}
+            }
+        }
+        Err(ProposalStoreError::Contended(id.to_string()))
+    }
+}
+
+/// What the effect-log result of a claim says when its call was not sent
+/// because the capability policy denied it, and its proposal was rejected
+/// ([`ProposalStore::reject_unsent`]).
+pub const REJECTED_UNSENT_OUTCOME: &str = "rejected_unsent";
 
 /// The effect-log outcome of an execution that ended as `state`.
 fn effect_outcome(state: &ExecutionState) -> Result<EffectOutcome, ProposalStoreError> {
