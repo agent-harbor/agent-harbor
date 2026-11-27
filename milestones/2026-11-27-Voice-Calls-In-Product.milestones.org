@@ -82,7 +82,7 @@
 ** VCP-S1: Apply the call surfaces to WebUI-PRD.md, Agent-Harbor-GUI.md and Voice-Channel.md
    :PROPERTIES:
    :status: in_progress
-   :depends_on: the operator's approval of the exact text (call-surfaces question 1, approved 2026-11-27); ux-home@agent-upgrades' and BPP's agreement
+   :depends_on: the operator's approval of the exact text (call-surfaces question 1, approved 2026-11-27); ux-home@agent-upgrades' review (agent-upgrades agreed in principle 2026-11-27, ux-home reviews after its Storybook fix) and BPP's agreement
    :complexity: small
    :END:
 
@@ -91,7 +91,7 @@
     - [ ] WebUI-Task-Details-Page.md TDP-AREQ21: the "Inbox by voice" toggle (D3 a), agreed by ux-home@agent-upgrades
     - [ ] Agent-Harbor-GUI.md § Incoming Calls, agreed by bg-packaging@voice-mgr (and ux-home for the window)
     - [X] Voice-Channel.md § WebUI And Desktop Voice Surfaces: the three bullets, and the product call engine paragraph and =engine_url= (2026-11-27)
-    - [ ] The =call_verdict= inbox item kind in Inbox-Prioritization.md (D4 a), by the inbox work's owner
+    - [ ] The =call_verdict= inbox item kind in Inbox-Prioritization.md (D4 a; agreed by agent-upgrades), by its owner fm-mgr, asked by voice-mgr
 
 *** Verification
     - test_name: vcp_s1_spec_text_matches_approval
@@ -136,8 +136,8 @@
     - [ ] The ring store (ringing, then exactly one outcome), =GET /voice/rings= and its SSE stream, and the call-request and urgent-call response routes, in =crates/ah-rest-server=
     - [ ] The first response wins; every later response gets =409= with the outcome and the surface that gave it
     - [ ] The ring ends by itself after =ring_timeout_s=, with outcome =unanswered=
+    - [ ] The publishing routes of call requests and urgent calls (=POST /manager/call-requests=, =POST /manager/urgent-calls=), checking an urgent call's reason against the closed list only; the budget, cooldown and proposal path stay VUC-C6's
     - [ ] The response routes accept the session cookie from a service worker's same-origin =fetch=, for the PWA's notification actions (VCP-5)
-    - [ ] The rest-client methods (=js-libs/rest-client=)
 
 *** Verification
     - test_name: vcp_1a_ring_first_response_wins
@@ -150,7 +150,7 @@
       description: A subscriber that connects or reconnects while a call rings receives it first; one that connects after the end does not
       status: pending
     - test_name: vcp_1a_ring_times_out
-      description: A ring nobody answers ends =unanswered= at ring_timeout_s ± 1 s and leaves a call request in the inbox
+      description: A ring nobody answers ends =unanswered= at ring_timeout_s ± 1 s, leaves the ring list, and a late answer gets =409= (what an unanswered call then leaves in the inbox is the end of the chain, VUC-C7)
       status: pending
 
 ** VCP-1b: The hub's bridge to the call engine
@@ -185,10 +185,12 @@
    :END:
 
 *** Deliverables
+    - [ ] Storybook stories first (the operator's rule; agent-upgrades, 2026-11-27): the ring toast, urgent and call request, ringing, answered elsewhere, missed and microphone blocked, in the TaskDetails page stories, before any app code
     - [ ] The ring toast in the app shell (WCALL-AREQ1), from the ring stream, on every page
     - [ ] One ring across tabs and devices (WCALL-AREQ2): one tab per browser plays the tone and shows the system notification
     - [ ] Permissions (WCALL-AREQ3), and Answer from a notification through =/calls/{id}?answer=1=
     - [ ] The product =IncomingCall= in =components/calls/=, its props a superset of the labs component's; the toast wraps it
+    - [ ] The rest-client methods for the rings (=js-libs/rest-client=)
 
 *** Verification
     - test_name: vcp_1c_ring_component_tests
@@ -211,6 +213,7 @@
 *** Deliverables
     - [ ] The call panel (WCALL-AREQ4): state, microphone, activation mode, brief, transcript apart from the assistant's activity, read-back and decisions, Hang up
     - [ ] The product =CallPanel= in =components/calls/=, its props a superset of the labs component's
+    - [ ] Storybook stories first: the call bar above the status bar and the call panel in each call state, in the TaskDetails page stories, before any app code
     - [ ] The call bar: the call continues across in-app navigation
     - [ ] The developer view of per-turn timings, off by default
 
