@@ -7,11 +7,11 @@
 # daemon running, one `ah claude` session around the stand-in agent holds no
 # descriptor on daemon.sqlite or its WAL in its wrapper processes (the outer
 # `ah claude`, the inner `ah claude --no-record` and the command-tree
-# supervisor), nor in the session proxy when the session runs one (the stand-in
-# session does not start the capture proxy on every host: VERBOSE=1 lists what was
-# checked; `llm-api-proxy`'s own `daemon_access` test holds the proxy to the same
-# claim, a read-only connection it closes after 5 s idle). The daemon itself is
-# excluded.
+# supervisor), nor in the session proxy when the session starts one (the stand-in
+# session starts the capture proxy on some hosts and not on others: the last line says
+# which, and VERBOSE=1 lists every process checked; `llm-api-proxy`'s own `daemon_access`
+# test holds the proxy to the same claim, a read-only connection it closes after 5 s
+# idle). The daemon itself is excluded.
 #
 #   descriptors.sh            exit 0: no wrapper process holds the file
 #                             exit 1: one does (each descriptor is printed)
@@ -92,6 +92,7 @@ tmux -L "$sock" new-session -d -s s1 -x 200 -y 50 -c "$run/ws" \
 sleep "$SETTLE"
 status=0
 checked=0
+proxy_checked=0
 for p in $(ls /proc | grep -E '^[0-9]+$'); do
   (tr '\0' '\n' <"/proc/$p/environ" 2>/dev/null | grep -qx "$mark") 2>/dev/null || continue
   cmd=$(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null)
@@ -99,6 +100,7 @@ for p in $(ls /proc | grep -E '^[0-9]+$'); do
   *"daemon serve"* | *stand-in-agent* | "cat "*) continue ;;
   esac
   checked=$((checked + 1))
+  case "$cmd" in *llm-api-proxy*) proxy_checked=$((proxy_checked + 1)) ;; esac
   [ "${VERBOSE:-0}" = 1 ] && echo "checked pid=$p: $(echo "$cmd" | cut -c1-110)"
   for fd in /proc/$p/fd/*; do
     target=$(readlink "$fd" 2>/dev/null) || continue
@@ -114,5 +116,11 @@ if [ "$checked" -eq 0 ]; then
   echo "FAIL no wrapper process of the session was found (did it start? $(head -c 300 "$run/s1.err"))"
   status=1
 fi
-[ "$status" -eq 0 ] && echo "ok: $checked wrapper process(es) hold no descriptor on daemon.sqlite"
+if [ "$status" -eq 0 ]; then
+  if [ "$proxy_checked" -gt 0 ]; then
+    echo "ok: $checked process(es), the session proxy among them, hold no descriptor on daemon.sqlite"
+  else
+    echo "ok: $checked wrapper process(es) hold no descriptor on daemon.sqlite (proxy not started in this session)"
+  fi
+fi
 exit "$status"
