@@ -236,6 +236,328 @@ pub fn mint_manager_jwt_with(
     .map_err(|error| ServerError::Internal(format!("sign the Manager credential: {error}")))
 }
 
+/// The refusal a Manager token gets on a route outside
+/// [`MANAGER_TOKEN_ALLOWLIST`].
+pub const MANAGER_TOKEN_REFUSAL: &str = "a Manager token may not call this route";
+
+/// One route a Manager token may call: `method` (HEAD follows GET), `pattern`
+/// relative to `/api/v1` (`:name` matches one non-empty segment), and why.
+#[derive(Clone, Copy, Debug)]
+pub struct ManagerAllowed {
+    pub method: &'static str,
+    pub pattern: &'static str,
+    pub why: &'static str,
+}
+
+const fn allow(method: &'static str, pattern: &'static str, why: &'static str) -> ManagerAllowed {
+    ManagerAllowed {
+        method,
+        pattern,
+        why,
+    }
+}
+
+/// What a token that carries the Manager claim may call; every other route
+/// answers `403` ([`MANAGER_TOKEN_REFUSAL`]). FM23 step 1b: B38 is "A now, C
+/// later", and this is the interim, Manager-only application of C (a scoped
+/// token, deny by default), keyed on the signed claim. It was proposed by the
+/// driver and told to fm-mgr; the operator has not approved this list. The
+/// general scoped JWT is
+/// `issues/2026-11-26-scoped-jwts-an-optional-scope-claim-enforced-deny-by-default.org`.
+///
+/// The rules the entries follow:
+///
+/// - Reads are `GET` (and `HEAD`) of what `ah session list`, `ah agent status`,
+///   `ah task list`, `ah inbox` and the Manager's own conversations read. Nothing
+///   that returns a secret or a credential is here (credentials, vault, LLM
+///   proxy tokens, enrollment and bootstrap tokens, snapshot-intent tokens,
+///   recording upload auth, webhook secrets), and nothing that returns a
+///   session's content beyond its status and event stream (files, diffs, logs,
+///   LLM traffic, recording, conversation export, shares).
+/// - Server-sent event streams that only read (`/events`, `/inbox/events`)
+///   are allowed. The `/terminal` and `/pty` WebSockets are `GET` upgrades that
+///   type into a session, so they are NOT here.
+/// - Creation is what the ordinary CLI does: `POST /tasks` and `POST /sessions`.
+///   Stopping, pausing, deleting, branching and the rest of the session
+///   controls are not here.
+/// - The act routes are the nine guarded ones of step 1 (the seven session acts
+///   and the two lists the Manager reads to find a pending sudo or domain
+///   decision); the handler then enforces the target's consent
+///   ([`enforce_manager_consent`]).
+///
+/// FM23 step 3 adds `ah inbox answer` and `ah inbox approve` (B32) here, with
+/// their consent guard, when their routes exist: not before.
+pub const MANAGER_TOKEN_ALLOWLIST: &[ManagerAllowed] = &[
+    // Reads for `ah session list` and `ah agent status`.
+    allow("GET", "/sessions", "ah session list"),
+    allow(
+        "GET",
+        "/sessions/resolve",
+        "a handle or id prefix to a session (ah session ...)",
+    ),
+    allow("GET", "/sessions/:id", "one session's record and liveness"),
+    allow(
+        "GET",
+        "/sessions/:id/info",
+        "ah agent status: the session's status and fleet",
+    ),
+    allow(
+        "GET",
+        "/sessions/:id/events",
+        "ah agent status --follow: the session's event stream (SSE, read only)",
+    ),
+    allow(
+        "GET",
+        "/sessions/:id/events/history",
+        "the session's events from a cursor",
+    ),
+    allow(
+        "GET",
+        "/sessions/:id/sudo-approvals",
+        "the pending sudo decisions the Manager may decide within consent",
+    ),
+    allow(
+        "GET",
+        "/sessions/:id/domain-approvals",
+        "the pending domain decisions the Manager may decide within consent",
+    ),
+    // Tasks, the inbox, the fleet.
+    allow("GET", "/tasks", "ah task list"),
+    allow("GET", "/tasks/:id", "one task"),
+    allow("GET", "/tasks/:id/sessions", "a task's sessions"),
+    allow(
+        "GET",
+        "/tasks/:id/events",
+        "a task's event stream (SSE, read only)",
+    ),
+    allow(
+        "GET",
+        "/tasks/:id/feedback",
+        "the feedback requests a task raised",
+    ),
+    allow(
+        "GET",
+        "/tasks/:id/feedback/:fid",
+        "one feedback request (its content routes are not allowed)",
+    ),
+    allow("GET", "/inbox", "ah inbox: the items waiting"),
+    allow(
+        "GET",
+        "/inbox/events",
+        "the inbox's change stream (SSE, read only)",
+    ),
+    allow("GET", "/executors", "where a worker can be placed"),
+    allow("GET", "/executors/summary", "the fleet's executor summary"),
+    allow(
+        "GET",
+        "/executors/fleet-availability",
+        "which executors are available",
+    ),
+    allow("GET", "/agents", "the agents a worker can run"),
+    // Creation the ordinary CLI uses.
+    allow(
+        "POST",
+        "/tasks",
+        "ah task create, ah session new, ah <agent> over AH_API_BASE_URL",
+    ),
+    allow("POST", "/sessions", "ah session new: a session on a task"),
+    // The Manager's own conversation routes (`data_auth::is_session_manager_route`).
+    allow(
+        "GET",
+        "/manager/conversations",
+        "the Manager's conversations",
+    ),
+    allow("POST", "/manager/conversations", "start a conversation"),
+    allow("GET", "/manager/conversations/:id", "one conversation"),
+    allow(
+        "GET",
+        "/manager/conversations/:id/turns",
+        "a conversation's turns",
+    ),
+    allow("POST", "/manager/conversations/:id/turns", "post a turn"),
+    allow(
+        "POST",
+        "/manager/conversations/:id/settle",
+        "settle a conversation",
+    ),
+    allow(
+        "POST",
+        "/manager/conversations/:id/reopen",
+        "reopen a conversation",
+    ),
+    allow(
+        "GET",
+        "/areqs",
+        "the AREQ ledger (refused on a multi-tenant hub: FM25)",
+    ),
+    allow(
+        "GET",
+        "/areqs/:key",
+        "one AREQ (refused on a multi-tenant hub: FM25)",
+    ),
+    allow(
+        "GET",
+        "/active-branches",
+        "the active branches (refused on a multi-tenant hub: FM25)",
+    ),
+    allow(
+        "GET",
+        "/initiatives",
+        "the initiatives (refused on a multi-tenant hub: FM25)",
+    ),
+    // The consent-guarded acts (each handler calls `enforce_manager_consent`).
+    allow("POST", "/sessions/:id/prompt", "guarded: ActKind::Prompt"),
+    allow("POST", "/sessions/:id/input", "guarded: ActKind::Prompt"),
+    allow(
+        "POST",
+        "/sessions/:id/feedback/:request/respond",
+        "guarded: ActKind::AnswerQuestion",
+    ),
+    allow(
+        "POST",
+        "/tasks/:id/feedback/:fid/respond",
+        "guarded: ActKind::AnswerQuestion",
+    ),
+    allow(
+        "POST",
+        "/sessions/:id/permissions/:req_id",
+        "guarded: ActKind::DecidePermission",
+    ),
+    allow(
+        "POST",
+        "/sessions/:id/sudo-approvals/:rid/decision",
+        "guarded: ActKind::DecidePermission",
+    ),
+    allow(
+        "POST",
+        "/sessions/:id/domain-approvals/:rid/decision",
+        "guarded: ActKind::DecidePermission",
+    ),
+];
+
+fn pattern_matches(pattern: &str, segments: &[&str]) -> bool {
+    let mut pattern_segments = pattern.trim_start_matches('/').split('/');
+    let mut path_segments = segments.iter();
+    loop {
+        match (pattern_segments.next(), path_segments.next()) {
+            (None, None) => return true,
+            (Some(want), Some(got)) => {
+                if want.starts_with(':') {
+                    if got.is_empty() {
+                        return false;
+                    }
+                } else if want != *got {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Whether a request authenticated by a Manager token may call `method`
+/// `path` (the full request path, `/api/v1/...`): only the entries of
+/// [`MANAGER_TOKEN_ALLOWLIST`]. Fail closed: a path outside `/api/v1`, an
+/// empty segment (`//`, a trailing `/`), an unknown route and an unknown
+/// method are all `false`. Pure, so a new route is denied until it is listed.
+pub fn manager_token_may_call(method: &axum::http::Method, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/") else {
+        return false;
+    };
+    let method = if method == axum::http::Method::HEAD {
+        "GET"
+    } else {
+        method.as_str()
+    };
+    let segments: Vec<&str> = rest.split('/').collect();
+    MANAGER_TOKEN_ALLOWLIST
+        .iter()
+        .any(|entry| entry.method == method && pattern_matches(entry.pattern, &segments))
+}
+
+/// The refusal for a Manager-token request, or `None` when it may proceed:
+/// outside the allowlist, or an AREQ ledger read on a multi-tenant hub (one
+/// hub-wide ledger with no tenant filter, FM25, as `data_auth` refuses it to
+/// a session token there).
+pub fn manager_token_refusal(
+    method: &axum::http::Method,
+    path: &str,
+    multi_tenant: bool,
+) -> Option<String> {
+    if !manager_token_may_call(method, path) {
+        return Some(MANAGER_TOKEN_REFUSAL.to_string());
+    }
+    if multi_tenant && crate::data_auth::is_areq_ledger_read_route(method, path) {
+        return Some(format!(
+            "{MANAGER_TOKEN_REFUSAL}: the AREQ ledger is one hub-wide ledger that is not \
+             tenant-scoped (FM25), so it cannot be read on a multi-tenant hub"
+        ));
+    }
+    None
+}
+
+/// The largest JSON body [`redact_manager_response`] buffers to scrub.
+const MANAGER_REDACT_LIMIT: usize = 32 * 1024 * 1024;
+
+/// Replace every launch credential field (`apiKey`, `api_key`) of `value`.
+pub fn redact_launch_credentials(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, inner) in map.iter_mut() {
+                if key == "apiKey" || key == "api_key" {
+                    if inner.is_string() {
+                        *inner = serde_json::Value::String("[redacted]".to_string());
+                    }
+                } else {
+                    redact_launch_credentials(inner);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(redact_launch_credentials),
+        _ => {}
+    }
+}
+
+/// The response to a Manager-token request with launch credentials scrubbed:
+/// a JSON body is parsed, [`redact_launch_credentials`] applied and written
+/// back; any other body (an event stream) passes through. A JSON body that
+/// is too large or does not parse is withheld rather than passed unscrubbed.
+pub async fn redact_manager_response(
+    response: axum::response::Response,
+) -> axum::response::Response {
+    use axum::http::header;
+    let is_json = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/json"));
+    if !is_json {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let withheld = || {
+        axum::response::IntoResponse::into_response(ServerError::Internal(
+            "a response for a Manager token could not be scrubbed of launch credentials"
+                .to_string(),
+        ))
+    };
+    let Ok(bytes) = axum::body::to_bytes(body, MANAGER_REDACT_LIMIT).await else {
+        return withheld();
+    };
+    if bytes.is_empty() {
+        return axum::response::Response::from_parts(parts, axum::body::Body::empty());
+    }
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return withheld();
+    };
+    redact_launch_credentials(&mut value);
+    let Ok(scrubbed) = serde_json::to_vec(&value) else {
+        return withheld();
+    };
+    parts.headers.remove(header::CONTENT_LENGTH);
+    axum::response::Response::from_parts(parts, axum::body::Body::from(scrubbed))
+}
+
 /// The route handlers of the routes that act on a session: each is the
 /// ordinary handler behind [`enforce_manager_consent`]. They wrap the ordinary
 /// handlers instead of changing them, so those keep their signatures for their

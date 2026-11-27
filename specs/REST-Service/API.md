@@ -6122,12 +6122,48 @@ reuse the same check):
   some consent. A session with no block, an empty set or `none` takes no Manager act at all, a bare
   `continue` included. The refusal is `403` and names consent.
 
-The token is owner-wide in its tenant until scoped JWTs land
-(`issues/2026-11-26-scoped-jwts-an-optional-scope-claim-enforced-deny-by-default.org`):
-the consent check above bounds what a Manager does to a session it acts on, not what
-else the owner's token can reach. What keeps other processes on the machine from
-reading the token is the sandbox profile the Manager session is configured with
-(B39: the Manager follows the configured sandbox profile like any session).
+The token is owner-scoped in its tenant, but a request authenticated by a token that
+carries the claim is **deny by default** (proposed by the driver and told to fm-mgr,
+approval pending: B38 is "A now, C later", and this is the interim, Manager-only
+application of C, keyed on the signed claim). The tenant middleware, with the claim and
+before any handler, allows it only on an explicit allowlist and answers `403` with
+`a Manager token may not call this route` on every other route, so a route added to the
+router is refused until it is listed. The allowlist
+(`manager_consent::MANAGER_TOKEN_ALLOWLIST`, each entry documented in the code):
+
+- reads (`GET`, and `HEAD`): `GET /sessions`, `/sessions/resolve`, `/sessions/{id}`,
+  `/sessions/{id}/info`, `/sessions/{id}/events` and `/events/history`, the pending
+  `/sessions/{id}/sudo-approvals` and `/domain-approvals`, `GET /tasks`, `/tasks/{id}`,
+  `/tasks/{id}/sessions`, `/tasks/{id}/events`, `/tasks/{id}/feedback` and
+  `/tasks/{id}/feedback/{fid}`, `GET /inbox` and `/inbox/events`, `GET /executors`,
+  `/executors/summary`, `/executors/fleet-availability`, `GET /agents`. The event
+  streams are allowed because they only read;
+- creation as the ordinary CLI does it: `POST /tasks` and `POST /sessions`;
+- the Manager's own conversation routes (`/manager/conversations` and its `{id}`,
+  `turns`, `settle` and `reopen`), and the four AREQ ledger reads, which a multi-tenant hub
+  still refuses (`403`) as for a session token until FM25;
+- the seven consent-guarded acts above (enforced by `enforce_manager_consent` after this
+  gate).
+
+A JSON answer to a Manager token has every `apiKey` and `api_key` field replaced with
+`[redacted]` (an LLM provider key a launch carried is otherwise returned by the session
+reads); an answer that is not JSON (an event stream) is passed as it is.
+
+Not allowed, among everything else: `POST /sessions/{id}/messages`, the `/terminal` and
+`/pty` WebSockets (they type into a session), suggestion approval, stop, pause, resume,
+delete, branch, switch-os, model, continuations, shares and participants,
+`/approval-requests/{id}/decision`, `/areqs/{key}/approve` and `/reject`, conversation
+dispatch and proposal decisions, inbox claim, endpoint-approval decisions, and every read
+that returns a secret or a credential (credentials, vault, LLM proxy tokens, enrollment
+and bootstrap tokens) or a session's content (files, diffs, logs, recording, LLM traffic,
+shares). The `ah inbox answer` and `ah inbox approve` routes (FM23 step 3) join the list
+with their consent check, not before. A token without the claim (the installer's own, an
+API key, a session capability token, the WebUI) is unchanged. General scoped JWTs, for any
+credential, stay the later issue
+(`issues/2026-11-26-scoped-jwts-an-optional-scope-claim-enforced-deny-by-default.org`).
+What keeps other processes on the machine from reading the token is the sandbox profile
+the Manager session is configured with (B39: the Manager follows the configured sandbox
+profile like any session).
 
 ###### `POST /api/v1/areqs/{key}/reject`
 

@@ -1150,9 +1150,16 @@ ordinary routes that act on a session (prompt, typed input, a question's answer,
 decision including the sudo and domain gates; [REST-Service/API.md](REST-Service/API.md) "A Manager's credential and the session's
 consent"): the target's `manager` block (`--auto-answer`, FM-AREQ8) must cover the act, and a
 session with none takes no Manager act, not even `continue`. So the consent boundary no longer
-holds only on the Manager's own side. The token is owner-wide in its tenant until scoped JWTs land
+holds only on the Manager's own side. The token is owner-scoped in its tenant, but a Manager token may
+call only an explicit allowlist of routes and every other route answers `403` (proposed by the
+driver and told to fm-mgr, **approval pending**: B38 is "A now, C later", and this is the interim,
+Manager-only application of C, keyed on the signed claim): the reads `ah session list`,
+`ah agent status`, `ah task list` and `ah inbox` use, `POST /tasks` and `POST /sessions`, the
+Manager's own conversation routes and the consent-guarded acts above; no secret-bearing read, no
+terminal, no stop or delete, no message to a session outside the consent check. General scoped
+JWTs for any credential stay the later issue
 (`issues/2026-11-26-scoped-jwts-an-optional-scope-claim-enforced-deny-by-default.org`); the
-configured sandbox profile (B39) is what keeps other processes from reading it.
+configured sandbox profile (B39) is what keeps other processes from reading the token.
 
 **Instructions.** The Manager's prompts name the commands above, as FM-AREQ49 requires of every
 power (a command without its instructions does not meet it), and the label convention below.
