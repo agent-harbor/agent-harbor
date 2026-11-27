@@ -6165,6 +6165,15 @@ What keeps other processes on the machine from reading the token is the sandbox 
 the Manager session is configured with (B39: the Manager follows the configured sandbox
 profile like any session).
 
+A Manager session receives the token in its environment (FM23 step 2): `AH_JWT` holds it and
+`AH_API_BASE_URL` the server's origin (the CLI appends `/api/v1`). Its lifetime is that of the
+session's capability token, and each launch or relaunch of the session mints a new one (no live
+refresh: the running process's environment is fixed). The token is never part of a session's
+stored launch record, an event, an API answer or a log line. On a real-hosted server the platform
+router (`/api/v1/user/me`, orgs, billing, vault, ...), which is merged outside the tenant
+middleware, answers `403` `a Manager token may not call the platform routes` to a token that
+carries the claim.
+
 ###### `POST /api/v1/areqs/{key}/reject`
 
 Body (optional): `{ "reason"?: string }`. `200 AreqEntry` with

@@ -5552,7 +5552,17 @@ impl DefaultServerDependencies {
                     config.session_listener_addr,
                 )
                 .with_data_access_policy(config.data_access_policy.clone())
-                .with_endpoint_brokers(Arc::clone(&endpoint_brokers)),
+                .with_endpoint_brokers(Arc::clone(&endpoint_brokers))
+                // FM23 (B38): a Manager session also gets a Bearer JWT of its
+                // installer and the server's URL, minted here (the executor
+                // holds no `jwt_secret`), living as long as the session's
+                // capability token.
+                .with_manager_credentials(
+                    crate::manager_consent::ManagerCredentials::for_session_tokens(
+                        &config,
+                        &sdk_tokens,
+                    ),
+                ),
             )
             .with_handoff_feedback_relay(feedback_relay)
             .with_side_effects(Arc::clone(&side_effects));

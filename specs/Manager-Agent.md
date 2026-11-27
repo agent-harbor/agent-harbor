@@ -1161,6 +1161,24 @@ JWTs for any credential stay the later issue
 (`issues/2026-11-26-scoped-jwts-an-optional-scope-claim-enforced-deny-by-default.org`); the
 configured sandbox profile (B39) is what keeps other processes from reading the token.
 
+**How the credential reaches the session** (FM23 step 2, B38; approved 2026-11-26 by operator, relayed
+by fm-mgr). When the executor launches a session whose execution contract was admitted for the launch caller
+`manager`, the server has minted it a Bearer JWT and the executor puts it in the session's
+environment as `AH_JWT`, with the server's origin as `AH_API_BASE_URL`, after the session capability
+variables so no override can substitute them. The executor never holds the signing key: the minting is the server's
+(`manager_consent::ManagerCredentials`). `sub` is the Manager's installer: the user the launch was admitted for,
+else the first owner who talked to the tenant's Manager (recorded by the conversation routes before the
+Manager's session is launched; only a caller whose role is `owner` is recorded, because the token carries the
+owner role and a member must not obtain it by talking to the Manager), else, on a single-user server, its owner; a multi-tenant server with no
+recorded installer mints nothing. `org_id` is the Manager's tenant. The token lives exactly as long as the
+session's capability token (`AH_SESSION_TOKEN`), and every launch of the session, a relaunch after a park or a
+restart included, mints a fresh one: a running process's environment cannot change, so there is no live
+refresh, and the lifetime is the one the session token has. A launch that cannot be given a usable
+credential (no URL a local session reaches the server by, no signing key, no installer) goes without
+`AH_JWT` and logs why; the token is never logged, recorded in a launch record or returned by the API. A
+Manager session placed on a remote executor is not given one yet (the executor builds its own
+environment and does not mint). The real-hosted platform routes refuse a token that carries the claim.
+
 **Instructions.** The Manager's prompts name the commands above, as FM-AREQ49 requires of every
 power (a command without its instructions does not meet it), and the label convention below.
 

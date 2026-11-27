@@ -2456,6 +2456,9 @@ pub struct SessionCapabilities {
     policy: std::sync::Arc<ah_config_types::data_sources::DataAccessPolicy>,
     /// SDS10: the brokers of granted endpoint sources.
     endpoint_brokers: Option<std::sync::Arc<crate::endpoint_brokers::EndpointBrokers>>,
+    /// FM23: what a Manager session's launch gets besides its capability
+    /// token: the credentials of the ordinary CLI.
+    manager_credentials: Option<crate::manager_consent::ManagerCredentials>,
 }
 
 impl std::fmt::Debug for SessionCapabilities {
@@ -2478,7 +2481,23 @@ impl SessionCapabilities {
             session_url: session_listener.map(session_listener_url),
             policy: std::sync::Arc::default(),
             endpoint_brokers: None,
+            manager_credentials: None,
         }
+    }
+
+    /// FM23: give every Manager session this executor launches a Bearer JWT
+    /// and the server's URL ([`crate::manager_consent::ManagerCredentials`]).
+    pub fn with_manager_credentials(
+        mut self,
+        credentials: crate::manager_consent::ManagerCredentials,
+    ) -> Self {
+        self.manager_credentials = Some(credentials);
+        self
+    }
+
+    /// The Manager credentials, when the daemon mints them.
+    pub fn manager_credentials(&self) -> Option<&crate::manager_consent::ManagerCredentials> {
+        self.manager_credentials.as_ref()
     }
 
     /// The data-source policy that decides which granted sources a token may
