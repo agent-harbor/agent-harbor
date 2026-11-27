@@ -463,6 +463,9 @@ pub struct ServerInstall<'a> {
     pub spec: &'a str,
     /// The owner's approval of each part; a part not listed is denied.
     pub approvals: Vec<PartApproval>,
+    /// The organization's package update policy for the Extension, when the
+    /// install states one.
+    pub update_policy: Option<UpdatePolicy>,
     /// The installed store (`$AH_HOME/extensions` in production).
     pub store_root: PathBuf,
     /// The plugin host's plugin directory, when the server runs a host.
@@ -503,6 +506,9 @@ pub async fn install(
 
     let revision = artifact.revision().to_string();
     let mut owner = TrustedGrants::empty(TrustedScope::org_owner_record());
+    if let Some(policy) = request.update_policy {
+        owner = owner.with_package_policy(policy);
+    }
     for approval in &request.approvals {
         let envelope = parts.get(&approval.part).ok_or_else(|| {
             ExtensionInstallError::Invalid(format!(

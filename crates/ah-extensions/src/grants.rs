@@ -889,17 +889,20 @@ pub fn effective_update_policy(
     owner: &TrustedGrants,
     admin: &TrustedGrants,
 ) -> UpdatePolicy {
-    let pick = |view: &TrustedGrants| -> UpdatePolicy {
+    let pick = |view: &TrustedGrants| -> Option<UpdatePolicy> {
         part.filter(|key| key.part_type.is_plugin())
             .and_then(|key| view.plugin_policies.get(key).copied())
             .or(view.package_policy)
-            .unwrap_or_default()
     };
-    let (owner_policy, admin_policy) = (pick(owner), pick(admin));
-    if restrictiveness(admin_policy) < restrictiveness(owner_policy) {
-        admin_policy
-    } else {
-        owner_policy
+    // An owner that states no policy gets the most restrictive default. An
+    // administrator that states none imposes no ceiling, as an absent
+    // administrator record never does (see `GrantRole`).
+    let owner_policy = pick(owner).unwrap_or_default();
+    match pick(admin) {
+        Some(admin_policy) if restrictiveness(admin_policy) < restrictiveness(owner_policy) => {
+            admin_policy
+        }
+        _ => owner_policy,
     }
 }
 

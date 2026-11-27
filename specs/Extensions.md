@@ -575,6 +575,13 @@ granted ([Intents](Intents.md) § Capabilities, "Whose grant"). The plugin host
 runs one plugin per id, so an install whose UI plugin's id another installed
 Extension already uses is refused.
 
+_Known limit (manager, 2026-11-27):_ on hosted PostgreSQL the owner grants
+record's table takes the forced tenant floor with no serving authority, like
+the other tables only a single-tenant server uses, because installing an
+Extension on a multi-tenant server is not offered yet. Until it is, a hosted
+organization has no owner layer, so none of its hosted plugins holds a grant
+(issues/2026-11-27-hosted-postgresql-serves-no-extension-owner-grants-record.org).
+
 ☐ _Proposed, approval pending (2026-11-16, revised 2026-11-24):_ the capability
 a connector's tool entry names (`ledger.read`, `cms.publish.public`,
 `contracts.send`) is not a

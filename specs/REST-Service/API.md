@@ -8728,7 +8728,10 @@ allowed_egress_hosts` name, in the sealed list's order; a static
   `{ partType, partId, approved: [{ name, scope }] }` per part; anything a part
   requests and its approval does not list is denied, and a part not listed is
   denied whole) and `scope` (`user` default, `repo`, `repo-user`: the
-  `[extensions] default` set the Extension joins). The verified artifact is
+  `[extensions] default` set the Extension joins), and `updatePolicy`
+  (`only-manual-update`, the default, `auto-update-only-with-the-same-capabilities`
+  or `auto-update-always`: the organization's package update policy for it).
+  The verified artifact is
   installed by the EX18 transaction into the organization's owner grants record
   ([Extensions](../Extensions.md) § Capability-bearing parts and grants), with
   the organization's `extensions` configuration fragment as the administrator

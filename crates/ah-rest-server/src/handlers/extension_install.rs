@@ -165,6 +165,16 @@ pub async fn install(
     require_org_admin(&principal)?;
     let scope = super::extras::parse_scope(req.scope.as_deref())?;
     let approvals = parse_approvals(req.approvals)?;
+    let update_policy = req
+        .update_policy
+        .as_deref()
+        .map(|policy| {
+            serde_json::from_value::<ah_extensions::UpdatePolicy>(serde_json::Value::String(
+                policy.to_string(),
+            ))
+            .map_err(|_| ServerError::BadRequest(format!("unknown update policy '{policy}'")))
+        })
+        .transpose()?;
     let registry_root = PathBuf::from(&req.marketplace);
     let installed = server_install::install(server_install::ServerInstall {
         db: state.db.clone(),
@@ -173,6 +183,7 @@ pub async fn install(
         registry_root: &registry_root,
         spec: &req.name,
         approvals,
+        update_policy,
         store_root: ah_extensions::extensions_store_root(),
         plugins_dir: crate::plugin_frames::plugin_frames_enabled()
             .then(server_install::host_plugins_dir)
@@ -460,6 +471,7 @@ pub async fn update(
         registry_root: &registry_root,
         spec: &req.name,
         approvals: Vec::new(),
+        update_policy: None,
         store_root: ah_extensions::extensions_store_root(),
         plugins_dir: crate::plugin_frames::plugin_frames_enabled()
             .then(server_install::host_plugins_dir)

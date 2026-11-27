@@ -82,6 +82,8 @@
 
    2026-11-27 (status-bar-m9b): the rename finishes what the Extensions rebranding plan (=2026-09-25-Extensions.milestones.org=, M3 to M6, last touched 2026-10-18, no executor) left open, and touches about 300 files. So the operator's item 2 is two milestones: M9f is the one install path and the retirement of =ah-extra.json= (what M9d's link needs), and M9g is the rename of the routes, the CLI, the code and the specs, doing those items of the rebranding plan and checking them off there as they land. M9d depends on M9f; M9g follows.
 
+   2026-11-27 (manager): the split into M9f and M9g is confirmed. M9g keeps aliases only for the two deployed clients outside this repository, the website's =GET /api/v1/marketplace/extras= and the platform's =/api/v1/catalog/extras=; the spec names each alias's client, and an issue tracks dropping each once its client moves. M9g implements the spec's unfiltered =GET /api/v1/extensions= listing and moves the Workspace Template catalog where the spec puts it (the manager is told if the spec does not say). M9d's end-to-end popup test moves to M9e (status-bar-q2), since opening the popup needs M9e's delivery; M9d closes on its route tests for the owner layer and updates. Hosted PostgreSQL without the owner grants table is acceptable while multi-tenant install is not offered; Extensions.md records it as a known limit, with an issue.
+
    2026-11-26 (manager): M9c is landed (=404a80ea99a4=). M9d moves from nixos-ci-bare-003, still busy with M6b, to status-bar-m9b on nixos-ci-bare-002, which built M9c; its locked commits and pushes run on arch while nixos-ci-bare-002's heavy-build queue is long. The operator's decision of 2026-11-25 governs it: each hosted plugin is tied to its installed Extension's =extensions.<name>.grants= record, grants are approved at install and again when an update widens them (the EX18 update policies), each grant can be revoked on its own, and a plugin's intents stay refused until the link exists for it.
 
    2026-11-17: M15 is reviewed and landed. The operator decided the same day that the =.ahr= replay viewer has the leader and that the attach viewer gets the version popup (LRK-AREQ9, SVSB-AREQ12); M15b, which builds both, runs next on nixos-ci-bare-003.
@@ -1006,13 +1008,13 @@
       vacuity_guard: The granted intent is observed reaching its surface.
       negative_control: The manifest declaring the form without an approved grant is refused.
     - test_name: install approval and updates
-      file: =crates/ah-extensions= tests and the install path's tests
+      file: =crates/ah-extensions= tests (=intent_capabilities=, =installed_update=) and =crates/ah-rest-server/tests/extension_grants_routes.rs= (=an_update_that_widens_the_intents_waits_unless_the_policy_extends_grants=)
       description: Install lists the intent forms and records the approval; a denied optional form is not granted; an update widening the forms stays pending under the two policies and installs under =auto-update-always= within the ceiling.
       status: pending
       vacuity_guard: The recorded grant names exactly the approved atoms.
       negative_control: An approval recorded for another part grants nothing.
     - test_name: the tenant's owner layer and the approval screen
-      file: =crates/ah-rest-server= tests for the approve and revoke routes; the screen's Storybook stories and a WebUI test
+      file: =crates/ah-rest-server/tests/extension_grants_routes.rs= (=an_owners_approval_is_the_owner_layer_within_the_org_ceiling=); the screen's stories (=ExtensionGrants.stories.tsx=) and =webui/app/src/routes/(app)/__tests__/marketplace.install.test.tsx=
       description: An org admin's approval through the route is the owner layer the broker reads; a non-admin's approval is refused and writes nothing; an approval wider than the org's =DbOrg= ceiling grants only the ceiling. The screen lists a fixture plugin's requests with its intent forms, and approve, narrow, deny and revoke-one-grant each change the record the routes return.
       status: pending
       vacuity_guard: The approved grant is observed through the broker, not only the record.
@@ -1020,13 +1022,7 @@
 
     Notes for the reviewer (2026-11-27, status-bar-m9b):
     - Done in this change: the link (deliverable 1), the owner layer (2), install approval and the grants routes and =ah extensions grants= verbs (3), the WebUI approval screen with its stories (4), the core's grant check (5), and updates and per-grant revocation (6: =POST /api/v1/extensions/update=, =PUT /api/v1/extensions/{name}/grants=, =POST .../grants/revoke=, re-resolved by =ah_extensions::regrant_installed=).
-    - =crates/ah-rest-server/tests/plugin_intent_grants.rs= covers "the link and the grant check" with a real verified install and the real broker: granted for the viewed session (=unavailable=, nothing delivers before M9e), =not-granted= for another session, without the viewer, for an unlinked plugin, after revocation, and without an approved grant (negative control); =any= covers every session. The WebUI half is =marketplace.install.test.tsx= (approve, narrow, deny, revoke one grant). Still to come: the route-level approval and update tests named above, and the =ah-tui= end to end, which waits for M9e's delivery.
-    - test_name: end to end from an Extension
-      file: a fixture Extension under =js-libs/plugin-host= tests and an =ah-tui= test with the real host and server
-      description: (Moved from M9c, 2026-11-26. Opening the popup needs M9e's delivery to the session viewer; until it exists a granted intent is =unavailable=, Intents.md § Where the layer runs.) A fixture Extension granted =intent.session.open-popup= opens the cost popup from a widget click and through =ctx.intents.run=, and is refused =intent.account.switch= (=not-granted=, the 10-second notice, nothing changes); an update widening its request stays pending under =only-manual-update= and =auto-update-only-with-the-same-capabilities= as Extensions.md says; the new protocol minor is additive over every recorded minor.
-      status: pending
-      vacuity_guard: The granted click asserts the popup that opened.
-      negative_control: Revoking the grant makes the next click refused.
+    - =crates/ah-rest-server/tests/plugin_intent_grants.rs= covers "the link and the grant check" with a real verified install and the real broker: granted for the viewed session (=unavailable=, nothing delivers before M9e), =not-granted= for another session, without the viewer, for an unlinked plugin, after revocation, and without an approved grant (negative control); =any= covers every session. The WebUI half is =marketplace.install.test.tsx= (approve, narrow, deny, revoke one grant). Still to come: the route-level tests for the owner layer and for updates named above, on which M9d closes; the end-to-end popup test moved to M9e.
 
 ** M9g: Extras renamed Extensions in the routes, the CLI, the code and the specs
    :PROPERTIES:
@@ -1087,6 +1083,12 @@
       status: pending
       vacuity_guard: The confirm path is also exercised and changes what the link names.
       negative_control: Cancel and timeout leave the session's account and the UI unchanged.
+    - test_name: end to end from an Extension
+      file: a fixture Extension under =js-libs/plugin-host= tests and an =ah-tui= test with the real host and server
+      description: (Moved from M9c, 2026-11-26, and from M9d to M9e by the manager, 2026-11-27: opening the popup needs M9e's delivery to the session viewer.) A fixture Extension granted =intent.session.open-popup= opens the cost popup from a widget click and through =ctx.intents.run=, and is refused =intent.account.switch= (=not-granted=, the 10-second notice, nothing changes); an update widening its request stays pending under =only-manual-update= and =auto-update-only-with-the-same-capabilities= as Extensions.md says; the new protocol minor is additive over every recorded minor.
+      status: pending
+      vacuity_guard: The granted click asserts the popup that opened.
+      negative_control: Revoking the grant makes the next click refused.
 
 ** M10: Leader key (LRK-AREQ2)
    :PROPERTIES:

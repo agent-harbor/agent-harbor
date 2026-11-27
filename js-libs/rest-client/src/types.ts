@@ -3000,6 +3000,9 @@ export interface ExtensionInstallRequest {
   approvals: ExtensionPartApproval[];
   /** The scope whose `[extensions] default` set the Extension joins (`user` default). */
   scope?: string;
+  /** `only-manual-update` (default), `auto-update-only-with-the-same-capabilities`
+   *  or `auto-update-always`. */
+  updatePolicy?: string;
 }
 
 /** One part's state after an install. */

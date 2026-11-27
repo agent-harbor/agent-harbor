@@ -11053,6 +11053,11 @@ pub struct ExtensionInstallRequest {
     /// joins: `user` (default), `repo`, or `repo-user`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+    /// The organization's update policy for the Extension:
+    /// `only-manual-update` (the default when absent),
+    /// `auto-update-only-with-the-same-capabilities` or `auto-update-always`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_policy: Option<String>,
 }
 
 /// One part's state after an install.

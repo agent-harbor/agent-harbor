@@ -1,0 +1,36 @@
+#+TITLE: Hosted PostgreSQL serves no Extension owner grants record
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: agent-harbor branch =status-bar-m9b= (milestones M9f and M9d of =2026-11-04-Status-Row-And-Cost-Meter.milestones.org=)
+  :area: =crates/ah-local-db/src/extension_owner_grants.rs=, =crates/ah-migrate/src/lib.rs= (=UNSERVED_TENANT_TABLES=), =crates/ah-rest-server/src/dependencies.rs= (=REAL_HOSTED_UNSERVED_TENANT_TABLES=)
+  :END:
+
+* Observed
+
+  Each organization's owner grants record (=extension_owner_grants=, migration
+  =20261127000200_extension_owner_grants=) holds the install record and the
+  approvals of every Extension the organization installed, and is the owner
+  layer the runtime grant broker reads for that organization's hosted plugins.
+
+  On hosted PostgreSQL the table is listed with the unserved tenant tables: it
+  takes the forced tenant floor and no login has privileges on it. The store
+  (=ExtensionOwnerGrantsStore=) runs plain pool transactions, not signed tenant
+  transactions. So a multi-tenant server cannot install an Extension for an
+  organization, and every intent of a hosted plugin there is =not-granted=.
+
+* Why it is acceptable for now
+
+  Installing an Extension on a multi-tenant server is not offered
+  (Extensions.md: the open marketplace is single-tenant), so no hosted path
+  needs the table yet. The manager accepted the limit on 2026-11-27, and
+  Extensions.md § Capability-bearing parts and grants records it.
+
+* What closes it
+
+  When multi-tenant install is offered: serve the table to the request login in
+  the signed tenant transaction (=SELECT=, =INSERT=, =UPDATE=, under its row
+  policy), move the store to =begin_tenant_tx=, remove it from both unserved
+  lists, and add it to the hosted posture checks and =hosted_rls_boot=.
