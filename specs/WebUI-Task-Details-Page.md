@@ -1094,7 +1094,12 @@ below, which replaced the three groups of the reference design's footer,
 [WebUI-PRD.md → Keyboard Shortcuts Footer](WebUI-PRD.md#keyboard-shortcuts-footer)):
 
 - **Left (global), in this order:** the inbox's bell with the count of waiting
-  items; `⌥] Next in inbox`, disabled when nothing waits;
+  items; `⌥] Next in inbox`, disabled when nothing waits; ☐ **Inbox by voice**
+  with the microphone icon (16 px, the icon set's `mic`), a toggle that starts
+  and ends the inbox voice mode
+  ([WebUI-PRD.md → WCALL-AREQ6](WebUI-PRD.md#wcall-areq6-inbox-by-voice-turns-the-inbox-voice-mode-on-and-off-statusproposed)),
+  disabled when nothing waits, as Next in inbox is (proposed: call-surfaces
+  question 1, D3 (a), approved 2026-11-27; reviewed by ux-home);
   `⌘N New conversation` (it replaces "New task"); `⌘? All shortcuts` (the existing
   shortcut-help key), which opens the list of every shortcut. Ctrl replaces ⌘
   and Alt replaces ⌥ on Linux and Windows. With no waiting item the bell has
@@ -1122,8 +1127,9 @@ below, which replaced the three groups of the reference design's footer,
   ([Inbox-Prioritization.md](Inbox-Prioritization.md#navigation-prev-and-next-beside-the-bell)
   is amended to match); the shortcut registry, the help and the tests name the
   new keys.
-- **Narrow.** As the page narrows, the contextual hints go first, then New
-  conversation, then All shortcuts; the bell and Next in inbox always stay.
+- **Narrow.** As the page narrows, the contextual hints go first, then Inbox by
+  voice, then New conversation, then All shortcuts; the bell and Next in inbox
+  always stay.
   The row never wraps.
 - ☐ Amended (operator, 2026-11-19, later): "The text in the status bar is a bit
   too small for the non-inbox shortcuts. We can try a different more obvious
