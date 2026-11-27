@@ -210,3 +210,37 @@
   hours of Cargo alone against the job's 18-hour =timeout-minutes=. Neither
   removing the nested =repro exec= start-up (72 m) nor anything else in the
   job's own work closes that gap while the guest gets about 1.5 cores.
+
+* The confirming dry run 45857925479 (2026-11-27)
+
+  Re-dispatched with the same inputs (=dry_run=true=, no =republish_tag=)
+  on =agents= @ =1f6ce308000=, which contains =ca835f5c3d5=. Job "Build
+  Windows installers (x64)" (140041254699, =garm-smqn4xjen5fz=, the same
+  4-vCPU guest class on high-mem-server) ran 16:21Z to 04:19Z, 11 h 58 m:
+
+  | Step / phase                              | 45857925479                     |
+  |-------------------------------------------+---------------------------------|
+  | Run actions/checkout                      | 9 m                             |
+  | Set up the Reprobuild dev environment     | 1 h 57 m                        |
+  | Install JS dependencies                   | 41 m                            |
+  | Verify MSVC and Windows SDK tools         | 9 m                             |
+  | MSI step                                  | 8 h 53 m, failed                |
+  | ... recipes before =cargo build=          | 2 h 26 m                        |
+  | ... of which nested =repro exec= start-up | 83 m (26 × median 192 s)        |
+  | ... =cargo build= to the error            | 5 h 40 m (21:50Z → 03:30Z)      |
+  | ... Cargo waiting for running rustc       | 47 m                            |
+  | Crates compiled in its first hour         | 327                             |
+  | =ah-core= / =ah-server= start compiling   | 185 m / 308 m                   |
+
+  It got past =ca835f5c3d5='s =ah-cli= error (=ah-cli= compiled from 263
+  min) and stopped in =ah-server= on the next ungated item, E0432/E0599
+  =ah_process_output= in =crates/ah-server/src/daemon_placement.rs:242=,
+  which =2f6d76c70df= fixed on =agents= while this run was in flight
+  (recorded in
+  issues/2026-11-05-the-only-windows-rust-ci-lane-is-continue-on-error-so-ungated-unix-code-keeps-breaking-the-native-windows-build.org).
+
+  The guest was starved as before: =mcl:win_runner_vm_cpu_cores:rate5m=
+  0.59 to 2.97 cores (median 1.13), vCPU delay ratio 0.29 to 0.79 (median
+  0.67), high-mem-server =node_load1= 65 to 360 (median 175) on 32 cores;
+  guest free memory never fell below 2.4 GiB. The time limit is therefore
+  still unverified, and at this pace still out of reach.
