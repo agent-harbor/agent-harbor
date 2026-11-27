@@ -146,11 +146,18 @@ I_account  = min(max_concurrent_per_account, min over windows w of sessions_w)
   _Decided 2026-11-27 (agent-upgrades; the operator may overrule):_
   `plan-capacity-priors.toml` gives dollars per window, which do not convert
   to a window fraction per session-hour. So until `burn_per_session_w` is
-  measured, the prior is a configuration default, overridable per workspace:
-  `fleet.balance.burn-prior.five_hour` (default `0.10` per session-hour) and
-  `fleet.balance.burn-prior.weekly` (default `0.02`). These are **priors until
-  measured**, not measurements. A window kind with no configured prior has no
-  prior, and the account counts as `unknown`.
+  measured, the prior is a configuration default, set in the host
+  configuration (the user's config file; the daemon reads no workspace layer
+  for it, because one daemon serves every repository on the host and the
+  balance is per organization, not per workspace). The keys are in the
+  top-level `[fleet-balance]` section: `burn-prior.five-hour` (default
+  `0.10` per session-hour) and `burn-prior.weekly` (default `0.02`).
+  `[fleet-balance]` and not `[fleet.balance]`, because `fleet` is already the
+  `[[fleet]]` array of tables ([Configuration.md](../Configuration.md)); the
+  other `fleet.balance.*` keys of this document move to `[fleet-balance]` as
+  they are wired (decided 2026-11-27, agent-upgrades). These are **priors
+  until measured**, not measurements. A window kind with no configured prior
+  has no prior, and the account counts as `unknown`.
 - A window that resets before the horizon ends limits only the time until its
   reset, which is why `resets_in_w` enters the formula. After the reset the
   account's capacity is unbounded until the next window binds.
