@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed (2026-11-27, for the session list: "perf(local-db): the session list's PostgreSQL scope searches the tenant index", HHP-M2 L3; the other statements of SessionStore keep the cast)
   :recorded: 2026-11-26
   :observed_in: agent-harbor agents (87cd04d213 and earlier), on PostgreSQL 16 seeded with the genesis migration's sessions table and indexes; found while working on Hub Hot-Path Performance L4 (keyset pages of GET /api/v1/sessions)
   :area: crates/ah-local-db/src/models.rs (=push_session_list_scope=, =SessionStore::list_filtered_prefix=, =existing_ids=, =list_by_ids=)
@@ -54,3 +54,26 @@
 
   Owner: whoever owns the PostgreSQL path (hub-perf-lead, 2026-11-26);
   agent-upgrades names them.
+
+* Resolution
+
+  2026-11-27, HHP-M2 L3 (hub-perf-quick; reviewed by hub-perf-roster),
+  commit "perf(local-db): the session list's PostgreSQL scope searches the
+  tenant index". =push_session_list_scope= writes =org_id = CAST(? AS uuid)=
+  on PostgreSQL and =(team_id = ? OR team_id IS NULL)= on both databases
+  (=team_id= is text on both), so every statement built on it
+  (=list_filtered_prefix='s count and page, keyset pages included,
+  =existing_ids=, =list_by_ids=) searches an index that leads with
+  =org_id=. The uuid compare also matches a tenant id written in uppercase,
+  which the text compare (PostgreSQL's canonical lowercase text) never did.
+
+  Tests: =models::session_list_index_tests= (=ah-local-db=): on SQLite the
+  query plan of the count and the page, with and without a team, searches
+  an index by =org_id= and scans no table; on PostgreSQL, with sequential
+  scans disabled, the count, the page and a keyset page have an =Index Cond=
+  on =org_id= (the keyset page on =started_at= too), and the old
+  =CAST(org_id AS TEXT)= form has none.
+
+  Not done: the other =CAST(org_id AS TEXT) = ?= statements of
+  =SessionStore= and the other stores that this issue counted; they are
+  outside the session list's hot path and keep the cast.
