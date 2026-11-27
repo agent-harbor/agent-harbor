@@ -133,12 +133,24 @@ Everything else happens behind that surface:
   refuses one that breaks them, naming the requirement. The response gives the chosen
   labels per header: `{ "answers": { "<header>": ["<label>", ...] } }`.
 - **The WebUI** draws the questions as one decision:
-  - An option whose requirement is not met is disabled, not hidden, with the reason ("needs
-    _Scope: Fleet-wide_"). Choosing it offers to make that choice.
+  - An option whose requirement is not met looks unavailable (`aria-disabled`, still
+    focusable) and shows its reason ("needs _Scope: Fleet-wide_") with a **Choose Scope:
+    Fleet-wide** link that makes that choice; choosing the option itself does nothing until
+    then.
+  - A choice whose requirement stops holding, because an earlier choice changed, is cleared,
+    and its question shows "Cleared: needs _Scope: Per run_" with **Undo** until the next
+    change. Submit stays available: the server checks the response anyway.
   - A question none of whose options is available yet is shown once an earlier choice opens
     it, one level deep.
   - Two questions in which every option of the second requires options of the first are
-    drawn as a matrix, rows by columns, with the cells that cannot be chosen greyed out.
+    drawn as a matrix, rows by columns, with the cells that cannot be chosen greyed out. Each
+    cell is one choice of both answers, named "<row label> × <column label>". Arrow keys move
+    between cells and skip the ones that cannot be chosen. The matrix is drawn only when it
+    fits the form's width; otherwise, and always below 600 px, the two questions are asked in
+    order. With `multiSelect` on either question the matrix is not used.
+  - Revealed questions follow `ui.motion` and `ui.motionSpeed`, and the form's height
+    changes use the shared size-change helper
+    ([Design-System.md → Motion](Design-System/Design-System.md#motion)).
   - Each option's description (its implications) and its links show beside it. A
     workspace path opens in the files sidebar
     ([WebUI-Terminal-Links.md → TLINK-AREQ3](WebUI-Terminal-Links.md)).
@@ -158,13 +170,15 @@ Everything else happens behind that surface:
     (<https://research.ucc.ie/en/publications/explanation-in-product-configuration/>).
   - The matrix is a two-dimension morphological box with its inconsistent cells removed
     (<https://www.swemorph.com/ma.html>).
-  - Disable with a reason rather than hide
+  - Mark unavailable with a reason rather than hide
     (<https://smart-interface-design-patterns.com/articles/hidden-vs-disabled/>), and reveal
     follow-up questions one level deep (<https://www.nngroup.com/articles/progressive-disclosure/>,
     <https://design-system.service.gov.uk/components/radios/>).
 - _Observed by:_ server tests of the impossible-option refusal and the response check;
-  component tests and stories of a two-question tree, a matrix with cells that cannot be
-  chosen, and a reframed question with links and citations; a CLI test of the numbered form.
+  component tests and Pages/TaskDetails stories, over stand-ins with no network, of a
+  two-question tree, a matrix with cells that cannot be chosen, an invalidated choice with
+  Undo, the phone-width fallback and a reframed question with links and citations; a CLI test
+  of the numbered form.
 
 ## Rich media attachments (for structured types)
 
