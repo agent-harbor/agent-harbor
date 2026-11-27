@@ -13499,8 +13499,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
 
     // The live relay's footer notice is re-evaluated on this tick, which is
     // also the loop's heartbeat while nothing else happens.
-    let mut relay_tick = tokio::time::interval(crate::live_relay::RELAY_TICK);
+    // RA-M4: the loop's beat is 1 Hz while the terminal holds nothing; the 250 ms
+    // tick that looks for a stall notice runs only while output is held.
+    let mut relay_tick = tokio::time::interval(crate::live_relay::RELAY_BEAT_IDLE);
     relay_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut relay_busy_tick = tokio::time::interval(crate::live_relay::RELAY_TICK);
+    relay_busy_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     // The runway segment's countdown and the hub's account limits
     // (SVSB-AREQ7): a tick asks the hub when its answer is due and redraws
@@ -15600,6 +15604,15 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     // The live relay (`crate::live_relay`): re-evaluate the footer's
                     // relay notice, which also keeps the heartbeat going while the
                     // loop is otherwise idle.
+                    _ = relay_busy_tick.tick(), if live_relay.as_ref().is_some_and(|relay| relay.terminal_busy()) => {
+                        if let (Some(relay), Some((switchable, _, _))) = (live_relay.as_mut(), &mut viewer_setup) {
+                            if let Some(notice) = relay.refresh_notice() {
+                                switchable.native_mut().relay_notice = notice.clone();
+                                switchable.activity_mut().set_relay_notice(notice);
+                                needs_redraw = true;
+                            }
+                        }
+                    }
                     _ = relay_tick.tick(), if live_relay.is_some() => {
                         if let (Some(relay), Some((switchable, _, _))) = (live_relay.as_mut(), &mut viewer_setup) {
                             if let Some(notice) = relay.refresh_notice() {
