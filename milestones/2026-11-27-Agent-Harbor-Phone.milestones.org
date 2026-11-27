@@ -197,25 +197,26 @@
 
 ** PHN-T1: The Android terminal app (P2a)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: PHN-S1
    :complexity: large
    :END:
 
 *** Deliverables
     - [ ] Phone-PWA.md § The Terminal App: the approved paragraph applied; the operator's further points (Kotlin with no WebView in the audio path, a configurable hub, the charger and its alerts) approved
-    - [ ] A Kotlin app: Device Owner admin receiver, the persistent Home activity, Lock Task, stay-on-while-plugged-in, the update window, the battery exemption, =DISALLOW_SAFE_BOOT= and =DISALLOW_FACTORY_RESET=
+    - [x] A Kotlin app: Device Owner admin receiver, the persistent Home activity, Lock Task, stay-on-while-plugged-in, the update window, the battery exemption, =DISALLOW_SAFE_BOOT= and =DISALLOW_FACTORY_RESET=
     - [ ] The microphone foreground service started from the visible Home activity; the VAD, the rolling buffer and the spotter of Voice-Apps § The Trigger Pipeline
     - [ ] Pairing with a hub given by URL (Voice-Apps § Pairing); the hub is configurable
     - [ ] Gap recorded for the hosted hub: =issues/2026-11-27-a-production-hub-session-has-no-specified-way-to-reach-a-home-gpu-voice-cascade-that-must-stay-local.org=
 
 *** Verification
     - test_name: phn_t1_terminal_unit_tests
-      description: JVM unit tests of the boot path (Home activity starts the service; nothing starts it from BOOT_COMPLETED), the policy set the Device Owner applies, and pairing with a configured hub URL
-      status: pending
+      file: apps/android-terminal/core/src/test/kotlin/com/agentharbor/terminal/core/CoreTest.kt
+      description: JVM unit tests of the boot path (Home activity starts the service; nothing starts it from BOOT_COMPLETED), the policy set the Device Owner applies, the hub URL a pairing accepts, the watchdog and the heartbeat
+      status: passing (2026-11-28, 12 tests; Gradle on high-mem-server)
     - test_name: phn_t1_terminal_on_device
       description: On the pilot phone after approval: a reboot returns to the app in Lock Task with the microphone service running, with no human; Home, Recents and the status bar are blocked
-      status: pending
+      status: pending (2026-11-28, Pixel 4 XL: Device Owner set, Lock Task LOCKED, Home resolves to the app, the policies applied, and an unattended reboot returned to the app in Lock Task; the microphone service waits for pairing)
 
 ** PHN-T2: Terminal health, watchdog and power (P2a)
    :PROPERTIES:
@@ -237,15 +238,16 @@
 
 ** PHN-T3: The pilot phone (Pixel 4 XL), prepared over USB (P2a)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: PHN-T1
    :complexity: small
    :END:
 
 *** Deliverables
-    - [ ] The route approved by the operator (mobile-pwa question 4: no factory reset; Device Owner over adb after the accounts are removed)
-    - [ ] The read-only inventory: model, Android version, users, account types, Battery Defender's state
-    - [ ] Provisioned, paired and running for two weeks
+    - [x] The route approved by the operator (mobile-pwa question 4: no factory reset; Device Owner over adb after the accounts are removed)
+    - [x] The read-only inventory: model, Android version, users, account types, Battery Defender's state
+    - [x] Provisioned (2026-11-28): the account-owning apps uninstalled and the Google accounts removed over adb, the operator removed the screen lock, the app installed and made Device Owner
+    - [ ] Paired and running for two weeks
 
 *** Verification
     - test_name: phn_t3_pilot_report
