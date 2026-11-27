@@ -331,7 +331,7 @@
 *** Verification
     - test_name: fifty_wrappers_make_one_hub_connection
       description: Against a fake hub, 50 sessions in remote-proxy mode, idle for 5 minutes, open one long-lived connection (the daemon's), and make at most one account-limits request per 30 s between them.
-      status: passing (=crates/ah-cli/tests/account_limits_daemon_feed.rs=, a real hub and daemon; 320 s on gpu-server-002). The 50 snapshot reads when the 50 subscribe at once are outside its idle window: the relay reads the hub's list once per new subscriber.
+      status: passing (=crates/ah-cli/tests/account_limits_daemon_feed.rs=, a real hub and daemon; 320 s on gpu-server-002). Subscribers arriving together share one snapshot read: the relay's single-flight (=relay.rs=, =subscribers_arriving_together_share_one_snapshot_read=: 50 at once, 1 read; one more after the 5 s reuse window, or after a frame).
     - test_name: a_usage_stream_reconnect_replays_nothing
       description: The fallback stream drops and reconnects; the hub serves only events after the cursor.
       status: passing against a fake hub (=usage_feed.rs=, with =an_older_hubs_replay_is_dropped_on_its_event_ids=); the real hub's remote-proxy usage stream awaits HHP-M3.
