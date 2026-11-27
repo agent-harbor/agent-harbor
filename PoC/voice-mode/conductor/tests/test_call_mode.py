@@ -369,6 +369,9 @@ async def test_vuc_d1_every_let_me_check_is_kept(reply, follow_up, tmp_path):
                  asyncio.create_task(c.brain_loop())]
         await c.answer()
         await until(lambda: any(r.get("done") for r in c.responses.values()), "the opening reply ends")
+        # The opening is heard out before the user speaks: speech over it no longer cuts it
+        # (window 3b), and the user's question would then precede the opening's reply.
+        await until(lambda: not c.player.playing, "the opening has been heard")
         for _ in range(30):
             await c.on_frame(SILENCE)
             await asyncio.sleep(0.01)

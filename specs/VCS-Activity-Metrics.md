@@ -1,21 +1,21 @@
 ---
 title: VCS Activity Metrics
 status: Approved
-last_updated: 2026-11-26
+last_updated: 2026-11-27
 ---
 
 # VCS Activity Metrics
 
-<!-- cspell:words promtool Pipfile pubspec Podfile openpgp gpgsig subpacket signingkey atext partialclonefilter blobless mailmap gitmailmap numstat noreply sshsig textconv linguist promisor PromQL kts mjs cjs mts cts nims nimble mli exs hrl psm tfvars jsonc mdx adoc asciidoc ipynb lockb pyi hxx ipp cxx dockerfile Containerfile pseudonymize -->
+<!-- cspell:words mergetag gpgsm promtool Pipfile pubspec Podfile openpgp gpgsig subpacket signingkey atext partialclonefilter blobless mailmap gitmailmap numstat noreply sshsig textconv linguist promisor PromQL kts mjs cjs mts cts nims nimble mli exs hrl psm tfvars jsonc mdx adoc asciidoc ipynb lockb pyi hxx ipp cxx dockerfile Containerfile pseudonymize -->
 
 > **Status:** Approved 2026-11-26 by operator, relayed by fm-mgr: the
 > operator accepted the recommendation of every open question, Q1 to Q12
 > ([§ Open Questions](#open)), and VAM-AREQ1 to VAM-AREQ9 are
 > `[status:approved]`. ◐ VAM-M1 (the counting engine, deduplication, file
-> types and the local `ah vcs-activity` report) and VAM-M2 (OTLP export, the
+> types and the local `ah vcs-activity` report), VAM-M2 (OTLP export, the
 > series bound, the author label keys, the Grafana dashboard and recording
-> rules) are implemented; the author registry, the forge import and the
-> Prometheus scrape are planned. The
+> rules) and VAM-M3 (the author registry from local features) are
+> implemented; the forge import and the Prometheus scrape are planned. The
 > operator's answers of 2026-11-24 to four design questions are recorded in
 > [§ Decisions](#decisions) as direction ("decided 2026-11-24 by operator").
 >
@@ -64,7 +64,7 @@ message-digest deduplication reused here),
 | This spec and its milestone plan                                | ✓      | VAM-M0    |
 | Counting engine, deduplication, file types, `ah vcs-activity`   | ✓      | VAM-M1    |
 | OTLP export, Grafana dashboard and recording rules              | ✓      | VAM-M2    |
-| Author registry from local features (email, signing keys, etc.) | ☐      | VAM-M3    |
+| Author registry from local features (email, signing keys, etc.) | ✓      | VAM-M3    |
 | Forge import of author features                                 | ☐      | VAM-M4    |
 | Prometheus scrape through the FOBS-M8 surface                   | ☐      | VAM-M5    |
 
@@ -522,6 +522,38 @@ are not features of the author in this version: only the author is
 credited, and a separate `ah_vcs_coauthor_commits` gauge may come later
 ([Q7](#q7), decided 2026-11-26).
 
+As implemented (amended in VAM-M3, approval pending operator review):
+
+- **Reading the signature.** The signature is the commit object's `gpgsig`
+  header (`gpgsig-sha256` in a SHA-256 repository). It is read for a batch
+  of commits with one `git log --pretty=raw --no-show-signature` (and
+  `--no-walk=unsorted`) through `MirrorReader`, since `--pretty=raw` prints
+  the stored headers (<https://git-scm.com/docs/pretty-formats>), and not one
+  `cat-file` per commit. A `mergetag` header's embedded tag signature is the
+  tag's and is not read. `--no-show-signature` keeps a user's
+  `log.showSignature = true` from running a signature program; the patch-id
+  read's shared options (`MIRROR_PATCH_LOG_OPTIONS`) gain it too, because
+  without it that read ran `gpg` on every signed commit for such a user. An
+  X.509 (`gpgsm`) signature yields no feature.
+- **`openpgp_key`.** The value is uppercase hex. A version 6 signature's
+  Issuer Fingerprint is 64 hex; a version 3 signature carries only its key
+  id. Keys match by **key id**: the 16 hex digits a key id is, the last 16 of
+  a v4 fingerprint, the first 16 of a v6 one
+  (<https://www.rfc-editor.org/rfc/rfc9580#section-5.5.4>), so a signature
+  carrying only an issuer key id finds a registered fingerprint, and a
+  registered key id finds a signature's fingerprint. An 8-hex short key id is
+  not accepted as a feature, because it is trivially forged.
+- **`ssh_key`.** The fingerprint is `SHA256:` and the unpadded base64 of the
+  SHA-256 of the public key blob the SSH signature carries, which is what
+  `ssh-keygen -l` prints.
+- **`forge_account`.** A GitLab no-reply address gives `gitlab:<id>` on
+  gitlab.com and `gitlab:<host>:<id>` on another host, since ids of two
+  GitLab instances are unrelated. GitHub's older `<login>@users.noreply.github.com`
+  carries no id and gives no account. The accounts are read from the email
+  both before and after `.mailmap`. The login an address carries is not
+  kept. The `display` column of `vcs_author_features` is for VAM-M4's
+  logins.
+
 **`.mailmap`** is honoured as Git honours it
 (<https://git-scm.com/docs/gitmailmap>): the `.mailmap` blob of the
 repository's default-branch tip, read with `cat-file` and applied by the
@@ -542,6 +574,20 @@ registry per organization is a later spec ([Q8](#q8), decided 2026-11-26):
 - `vcs_author_features`: `(kind, value)` (primary key), `author_key`,
   `source`, `observed_at`; a feature belongs to at most one author.
 
+As implemented (amended in VAM-M3, approval pending operator review): the tables are
+migration `20261127000100_vcs_activity_authors` (SQLite and PostgreSQL). Each
+key leads with `org_id`, which holds the default tenant, as the report's does:
+the registry spans the daemon's organizations. Both tables take the
+**unserved** hosted posture of the commit cache. `vcs_author_features` also
+has a nullable `display` column for a feature's display data (a forge login).
+The tables hold only the **stored** sources, the CLI's rows (and VAM-M4's
+`forge` rows). The configuration and self sources are read from where they
+live, the host files and the user's global Git configuration, each time the
+registry is built: at every pass and in every `ah vcs-activity authors`
+command. They are never copied into the tables, so an edit there takes effect
+at once and leaves no stale row. `author_key` has no foreign key, because a
+CLI row may name a configured author.
+
 Sources, highest precedence first:
 
 1. **Configuration** (`[vcs-activity-metrics.authors.<key>]` with `emails`,
@@ -553,6 +599,36 @@ Sources, highest precedence first:
 3. **CLI**: `ah vcs-activity authors add|link|unlink`.
 4. **Forge import** (VAM-M4, below).
 
+As implemented (amended in VAM-M3, approval pending operator review):
+
+- **Configuration.** Layers merge author by author: a higher file's
+  `authors.<key>` table replaces a lower file's table of the same key whole.
+  A feature that two configured authors name is refused at validation, an
+  OpenPGP key by its key id. Accepted forms are in
+  [Configuration.md](Configuration.md) § "`[vcs-activity-metrics]` Section".
+- **Self.** The values are read with `git config --global --includes --get`
+  (`--type=path` for the key), with the fetcher's Git and environment.
+  "Unless configured otherwise" means that a self feature a configured
+  author already names stays that author's. `user.signingkey` names an SSH
+  key in one of four ways: a `key::` literal, a public key line, the
+  absolute path of a public key file, or the path of a private key whose
+  `.pub` file lies beside it. It names an OpenPGP key as a fingerprint or
+  16-hex key id. A user id (`Name <email>`) names no key without running
+  `gpg`, and a relative path names no file, so neither is a feature.
+- **CLI.** `add [<key>] [--display-name] [--email|--ssh-key|--openpgp-key|--forge-account …]`
+  declares an author and links what it names. Without a key, the key is
+  derived from the first `--email`. A key the configuration declares is
+  refused. `link <key> …` links features to a registered author. A feature
+  the configuration or the self source assigns to another author is refused,
+  because the higher source would win. One the CLI stored for another author
+  moves, and the move is printed. `unlink …` removes the CLI's rows and
+  refuses a feature only a higher source assigns, naming where to change it.
+  `list` prints the registry as a pass builds it, each feature with its
+  source. The writes open the daemon's database directly, opening and
+  migrating it as commands do when no daemon performs the write. The daemon
+  reads the stored rows at its next pass. `list` and `conflicts` open the
+  database read-only.
+
 **Resolution.** A commit's features are looked up in the order `ssh_key`,
 `openpgp_key`, `forge_account`, `email`; the first that belongs to an author
 decides. A key outranks an email because an email is free text in the
@@ -562,10 +638,24 @@ counted in `ah_vcs_activity_identity_conflicts`; `ah vcs-activity authors
 conflicts` lists them. A feature that two sources assign to different authors
 goes to the higher source.
 
+As implemented (amended in VAM-M3, approval pending operator review): the conflict
+count covers every counted commit, each change's representative and each
+merge, whether or not its author is exported. The pass's local report keeps
+the count and lists at most 1,000 of the commits (repository, commit id, the
+two authors and the features that named them). It never exports them.
+`ah vcs-activity authors conflicts` prints them, and also every feature that a
+lower source assigned to another author than a higher source did (a CLI link
+the configuration overrides).
+
 **Label value.** A registered author's label is their `author_key`: 1 to 64
 characters of `[a-z0-9._-]`, chosen by the user (configuration or CLI) or
 derived from the primary email's local part with a numeric suffix on
-collision. An unregistered author is labelled per `unresolved-authors`:
+collision. As implemented (amended in VAM-M3, approval pending operator review): a key
+is derived only when `ah vcs-activity authors add` is given no key, from its
+first `--email`. Every character outside the set becomes `-`, the result is cut
+to 64 characters, and the suffix is `-2`, `-3`, and so on. A registered
+author's key is subject to `include-authors` and `exclude-authors` like any
+label. An unregistered author is labelled per `unresolved-authors`:
 `email` (the default, the normalized email; an email with characters outside
 the RFC 5322 `atext` set, `@` and `.` is labelled `_invalid`), `other` (the
 one label `_unresolved`), or `drop` (not exported). Every label value is at
@@ -787,7 +877,10 @@ and lines per `(file_type, change)`. As implemented (amended in VAM-M1, approval
 cache (`vcs_activity_commits`, migration `20261126001300`) also keeps the
 author name (`%an`), read only to match a `.mailmap` entry that names the
 commit's author (gitmailmap's fourth form) and never counted or exported;
-the signing-key feature waits for VAM-M3. A second table,
+the signing-key feature waits for VAM-M3 (as implemented (amended in VAM-M3, approval pending operator review): migration
+`20261127000100` adds `signing_key_kind` and `signing_key`, and the counting
+rules version is now 2, because attribution goes through the registry; a row
+read under version 1 has no signing key and is read again). A second table,
 `vcs_activity_reports`, keeps the last pass's report (the series, backlog,
 skips and per-remote status), which `ah vcs-activity show` and `status`
 read from the daemon's database read-only, so the local report is exactly
@@ -972,8 +1065,19 @@ the textfile alternative named) until VAM-M5, and a repeated surface counts
 once; the author globs match any character, `/` included (an email's local
 part may hold one), over the label after `unresolved-authors` (so under `other`
 they match `_unresolved`); `forge-import` and the `authors` tables are still
-refused as unknown keys until VAM-M4 and VAM-M3.
-| `vcs-activity-metrics.authors.<key>` | table: `display-name`, `emails`, `openpgp-keys`, `ssh-keys`, `forge-accounts` | none | Authors declared in configuration |
+refused as unknown keys until VAM-M4 and VAM-M3. As implemented in VAM-M3
+(amended in VAM-M3, approval pending operator review): the section also reads the `authors`
+tables, one templated `TrustedScopesOnly` key `vcs-activity-metrics.authors.*`
+read from host files only. The author's fields are `display-name`, `emails`,
+`openpgp-keys`, `ssh-keys` and `forge-accounts`, all optional; an unknown field
+is refused, and so are a malformed value, an invalid author key and a feature
+two configured authors both name. `forge-import` is still refused until
+VAM-M4. The table row the VAM-M0 text gave for the tables, below the
+paragraphs, is:
+
+| Key                                  | Type                                                                          | Default | Purpose                           |
+| ------------------------------------ | ----------------------------------------------------------------------------- | ------- | --------------------------------- |
+| `vcs-activity-metrics.authors.<key>` | table: `display-name`, `emails`, `openpgp-keys`, `ssh-keys`, `forge-accounts` | none    | Authors declared in configuration |
 
 ```toml
 [vcs-activity-metrics]
@@ -1176,17 +1280,22 @@ as the record of what was weighed.
 
 ## Implementation
 
-◐ VAM-M1 and VAM-M2 implemented in this layout; the rest is planned:
+◐ VAM-M1, VAM-M2 and VAM-M3 implemented in this layout; the rest is planned:
 
 - `crates/ah-vcs-activity`: the counting engine (walk, families, changes,
   representatives, windows), the hunk parser, the file-type map, the
   signature and `.mailmap` parsers, the registry resolution, the instruments.
+  As implemented (amended in VAM-M3, approval pending operator review): `identity` holds the
+  signature and no-reply parsers, `registry` the sources and the resolution,
+  and `authors` the CLI source's operations, which `ah-cli` calls.
 - `ah-domain-types`: `fold_message_duplicates` generalized over a trait
   (VAM-M1); `BadgeWindow` reused as is.
 - `ah-repository-fetcher`: `check-attr` added to `MirrorReader`'s read-only
   commands (VAM-M1).
 - `ah-local-db`: the commit cache and the registry tables (SQLite and
-  PostgreSQL migrations, hosted posture like the fetcher's tables).
+  PostgreSQL migrations, hosted posture like the fetcher's tables; as
+  implemented, the unserved posture, amended in VAM-M1 for the cache and in
+  VAM-M3 for the registry, approval pending operator review; `VcsAuthorStore`).
 - `ah-rest-server`: the consumer started beside the badge detector; the
   multi-tenant refusal.
 - `ah-otel`: `service.instance.id` on the resource, a per-producer series
@@ -1196,7 +1305,7 @@ as the record of what was weighed.
 
 ## Key Integration Tests
 
-◐ The VAM-M1 and VAM-M2 tests pass; the rest are planned. Every test uses real Git repositories and local bare remotes
+◐ The VAM-M1, VAM-M2 and VAM-M3 tests pass; the rest are planned. Every test uses real Git repositories and local bare remotes
 (`file://` and plain paths, with `insteadOf` where a test needs a canonical
 form), a real fetcher round, and no network, as the fetcher's own tests do
 ([Repository-State-Fetcher.md § Key Integration Tests](Repository-State-Fetcher.md#key-integration-tests)).
@@ -1224,6 +1333,9 @@ because the tests must run offline and must not depend on a live account.
 | `vam_series_bound_drops_the_least_active_pairs_and_counts_them`        | VAM-M2    | With `max-series` small, whole pairs are dropped in rank order and `series_dropped` equals the missing series.                                                                                         |
 | `vam_recording_rules_dedupe_two_machines`                              | VAM-M2    | `promtool test rules` over two instances' expositions of one repository.                                                                                                                               |
 | `vam_registry_merges_an_authors_features`                              | VAM-M3    | Three emails, an SSH-signed and an OpenPGP-signed commit and a GitHub no-reply address resolve to one configured author; a conflicting feature is counted; `.mailmap` applies.                         |
+| `vam_cli_source_adds_links_and_unlinks_below_the_higher_sources`       | VAM-M3    | Added in VAM-M3: the CLI source's add (a derived key), link, move and unlink, and every request a higher source would override refused.                                                                |
+| `vam_authors_cli_manages_the_registry_below_the_host_configuration`    | VAM-M3    | Added in VAM-M3: `ah vcs-activity authors add, link, unlink, list and conflicts` through the `ah` binary over a private home.                                                                          |
+| `vam_authors_are_read_from_host_files_only`                            | VAM-M3    | Added in VAM-M3: no repository, workspace, database, environment or command-line layer adds an author or claims a feature.                                                                             |
 | `vam_forge_import_adds_login_and_keys`                                 | VAM-M4    | Against the recorded-response server: an unknown email gains its account and keys; rate-limit headers stop the run.                                                                                    |
 | `vam_same_value_through_every_surface`                                 | VAM-M5    | One value through OTLP, `ah daemon metrics` and the Prometheus listener.                                                                                                                               |
 

@@ -1,5 +1,7 @@
 # Configuration Keys Inventory
 
+<!-- cspell:words openpgp -->
+
 This document contains a comprehensive inventory of all configuration keys mentioned across Agent Harbor specifications, organized by subsystem/crate based on Repository-Layout.md.
 
 ## Inventory Methodology
@@ -725,7 +727,7 @@ start` it turns only the detector off (logged with the key).
 `resolve_vcs_activity_metrics`, over the shared machine-wide reader `host_section`); applied to
 `ah_vcs_activity::EngineSettings` by `with_config`, which the REST server's TOML file
 (`[vcs-activity-metrics]`, unknown keys refused) and the daemon's own configuration (`ah-cli`
-`vcs_activity_config`) both use (VAM-M1 and VAM-M2; approval pending)
+`vcs_activity_config`) both use (VAM-M1, VAM-M2 and VAM-M3; approval pending)
 
 Configuration keys (all security-critical, `TrustedScopesOnly`; `host` scope in the Key scopes
 proposal; the daemon and `ah server start` read the section only from the system, managed and user
@@ -750,6 +752,10 @@ files):
   (VAM-M2)
 - `vcs-activity-metrics.exclude-authors` (array of globs, default `[]`) - Author labels never
   exported (VAM-M2)
+- `vcs-activity-metrics.authors.<key>` (table of `display-name`, `emails`, `openpgp-keys`,
+  `ssh-keys`, `forge-accounts`; default none) - Authors of the registry's configuration source,
+  normalized and checked by `VcsActivityAuthorConfig` (`ConfiguredAuthor`); one templated key
+  `vcs-activity-metrics.authors.*`; layers merge author by author (VAM-M3)
   - **Sources** (all keys): Configuration.md §"`[vcs-activity-metrics]` Section",
     VCS-Activity-Metrics.md § "Configuration"
 

@@ -18,9 +18,13 @@ ah-local-db = { workspace = true }
 ah-otel = { workspace = true }
 ah-repository-fetcher = { workspace = true }
 anyhow = { workspace = true }
+# Decoding the armor of a commit's signature and an SSH public key, and the
+# SHA-256 of an SSH key blob that is its fingerprint (VAM-M3).
+base64 = { workspace = true }
 glob = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 
@@ -29,3 +33,4 @@ ah-otel = { workspace = true, features = ["test-support"] }
 ah-process-output = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+toml = { workspace = true }

@@ -729,8 +729,12 @@ integration is still partial (M7, M8, M15, M23 and M52 in
 [the Session Starting Points plan](../milestones/Session-Starting-Points.plan.org)).
 WA3 depends on that integration rather than redefining it.
 
-**Preparing a session subset.** The goal is speed: a session must not pay for copying
-or scanning the repositories it does not use.
+**Preparing a session subset.** A session subset is the workspace a session
+works in when it may see only part of a full workspace baseline: a branch of the
+baseline in which the repositories outside the selection are parked and hidden.
+It is not the session viewer, the UI that shows and steers a running session
+([`ah session view`](CLI/session.md#ah-session-view)). The goal is speed: a
+session must not pay for copying or scanning the repositories it does not use.
 
 1. Prepare a full workspace baseline under its own preparation principal, and
    keep it immutable.
@@ -864,8 +868,16 @@ baseline again, which is cheap by construction. Cleanup respects active referenc
 developer's live checkout or mutate a shared baseline.
 
 Publication is a record, not a path (`crates/ah-session-subset`). Each instance is
-recorded as `preparing`, with the id of the branch it will be, whose cleanup
-obligation is committed before the branch is created; it is rewritten as `published` (atomically) only after parking and
+recorded as `preparing`, with the name of the branch it will be (a `--name`
+unique among live branches, which `ah branch exec`, `ah branch show` and
+`ah branch delete` accept in place of the id), before the branch is created;
+`ah branch create` commits the branch's cleanup obligation before it
+allocates, and the record gains the branch's id once `ah branch create`
+reports it. A crashed preparation's branch is therefore deleted by its id,
+or by its name when the crash came before the id was reported. (An
+`ah branch create --branch-id` names a branch a session's own obligation
+reserved, and a session has one, its workspace; a subset instance is a
+branch of its own.) It is rewritten as `published` (atomically) only after parking and
 verification, and as `ended` at teardown. A preparation holds an exclusive lock on
 its instance while it runs, so cleanup discards exactly the ended instances and the
 `preparing` ones whose lock is free (a crashed preparation). A baseline is released
