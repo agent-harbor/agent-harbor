@@ -16,6 +16,11 @@
 > `--settled-by` filters, and `show` prints the capability, its grant bundle,
 > the condition that selected it and the settlement
 > ([Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](../Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls)).
+> Revised 2026-11-27 to the operator's answers of that day (relayed by
+> fm-mgr), not built: `ah extensions connector-gateway` refuses to start
+> without a non-blank `--session`, and a launch refuses any connector without
+> a session id
+> ([Every connector call has a session](../Department-SaaS-Connectors.md#every-connector-call-has-a-session)).
 
 A write-gated tool of a Department SaaS connector (a Stripe refund, a QuickBooks
 journal entry, a CMS post, a DocuSign envelope) is never run by the agent that

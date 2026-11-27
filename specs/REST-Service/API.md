@@ -3487,7 +3487,17 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   `policy:<policy id>@<revision>` (`policy:default@<revision>` when the
   workspace has no policy record). An approved call an earlier attempt may
   have sent stays `ambiguous`, its `reason` naming the capability, and is
-  never sent again. Rejecting is never checked. See
+  never sent again. Rejecting is never checked. Revised 2026-11-27 to the
+  operator's answers of that day (relayed by fm-mgr), not built: a read's
+  capability is its tool capability, a member of a connector and a family
+  capability; `GET /api/v1/capabilities` gives each read or local entry its
+  `level`, `member_of` and `members`; a workspace policy entry keyed by a
+  family or connector capability takes `exclude` and `admitted`; a held call
+  whose `escalate` conditions the server cannot evaluate routes to the bundle
+  of its strictest candidate, recorded in `capability_selection.candidates`;
+  a held read-tier call runs with the connector's session credentials; and
+  `POST /api/v1/sessions/{id}/connector-calls` takes the gateway's call-log
+  records, at most once a minute, from the session's agent credential. See
   [Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](../Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls).
 
 #### Capability policy (APR-AREQ7 to APR-AREQ11)
@@ -6163,6 +6173,7 @@ updates. Interventions record consent-aware proposed actions; consented
 - `GET /api/v1/voice/notes/proposals`, `POST /api/v1/voice/notes/proposals/{proposalId}/accept`, `POST /api/v1/voice/notes/proposals/{proposalId}/drop`, `PATCH /api/v1/voice/notes/proposals/{proposalId}` — review the proposals; accept returns the committed id as [What OK Commits](../Voice-Dictation-Intents.md#what-ok-commits) says.
 
 _Approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr; the phone proposal, rough notes)._
+
 - `DELETE /api/v1/voice/calls/{callId}` — finalize a persistent call and return final events.
 - `POST /api/v1/manager/call-requests` — publish a call request with its brief and questions; returns a request id ([Voice-Channel.md → The Prepared Call](../Voice-Channel.md#the-prepared-call)).
 - `GET /api/v1/manager/call-requests/{requestId}/brief` — the call brief as a context resource.

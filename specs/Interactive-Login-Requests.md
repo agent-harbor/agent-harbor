@@ -570,7 +570,10 @@ as a use of the grant. Granting a capability, and approving a request whose
 step needs one, requires a person who holds the capability
 ([Organizational-Context.md → Capabilities and grant bundles](Organizational-Context.md#capabilities-and-grant-bundles-proposed)),
 directly, through a grant bundle or through its category, rather than only
-the category.
+the category. A grant of a family or connector capability (a capability set,
+revised 2026-11-27 to the operator's answer of that day, relayed by fm-mgr)
+covers the members the set had when it was granted, which the grant records
+([Capability sets](Department-SaaS-Connectors.md#capability-sets-families-connectors-and-tools)).
 
 ### APR-AREQ5: Payments use a vault payment method the agent never sees `[status:approved]`
 
