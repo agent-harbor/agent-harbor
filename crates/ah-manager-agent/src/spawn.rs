@@ -22,7 +22,9 @@ use std::path::PathBuf;
 
 use ah_config_types::manager::ManagerContextConfig;
 
-use crate::seed::{JournalItem, JournalWindow, Seed, SeedSource, build_seed, render_uncommitted};
+use crate::seed::{
+    JournalItem, JournalWindow, Seed, SeedScope, SeedSource, build_scoped_seed, render_uncommitted,
+};
 use crate::seed_source::{SeedSourceError, read_seed_source, read_standing_state};
 
 /// Where a Manager's sessions are seeded from: its workspace root
@@ -73,12 +75,29 @@ impl ManagerContextSource {
     /// the shared role prompt and a blank line (the assembler's shared
     /// prefix); the seed already holds the role prompt, so that start is
     /// dropped. Any other prompt is kept whole.
+    ///
+    /// The seed is the fleet scope's, holding every entry: what
+    /// [`Self::spawn_scoped`] builds for [`SeedScope::Fleet`].
     pub fn spawn(&self, event: &str) -> Result<ManagerSpawn, SeedSourceError> {
+        self.spawn_scoped(event, &SeedScope::Fleet)
+    }
+
+    /// [`Self::spawn`] for a manager of `scope` (`specs/Manager-Agent.md`
+    /// `FM-AREQ23`; § The seed, "Scoped seeds"): the seed holds the
+    /// committed entries `scope` admits. The event part's uncommitted work
+    /// is not filtered, and [`ManagerSpawn::entries`] still lists every
+    /// entry read, so a fork whose journal moved on, in any scope, is
+    /// retired as `FM-AREQ25` says.
+    pub fn spawn_scoped(
+        &self,
+        event: &str,
+        scope: &SeedScope,
+    ) -> Result<ManagerSpawn, SeedSourceError> {
         let source = read_seed_source(&self.root, &self.context, self.role_prompt.clone())?;
         let standing_state = read_standing_state(&self.root, &self.context)?;
         let event = self.event_prompt(event);
         Ok(ManagerSpawn {
-            seed: build_seed(&source, self.window),
+            seed: build_scoped_seed(&source, self.window, scope)?,
             event_part: render_event_part(
                 standing_state.as_deref(),
                 &render_uncommitted(&source),

@@ -3345,6 +3345,7 @@ dependencies = [
  "ah-running-agent",
  "ah-spend-gate",
  "async-trait",
+ "org-query",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
