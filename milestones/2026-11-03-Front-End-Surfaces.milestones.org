@@ -233,11 +233,16 @@
     - spec: specs/Session-Lifecycle.md
       sections: Every Session on the Lifecycle Feed (FES-M0)
       summary: Records the operator direction of 2026-11-27 (Note 373) verbatim. Adds "Through the local daemon": the daemon journals its fleet index's changes on its own feed, announces a session it holds itself once, and treats relayed sessions as org-level.
-      commits: this commit
+      commits: 230c9f3cf8
       approval: pending (the operator direction itself is the operator's words; the design paragraph is proposed)
     - spec: specs/REST-Service/API.md
       sections: Session Lifecycle Feed
       summary: Adds the optional host field to lifecycle frames, the daemon's use of it for fleet sessions (the catalog name only as a fallback), and the daemon's lookup of an unindexed session id across its connected servers before answering 404.
+      commits: 230c9f3cf8
+      approval: pending
+    - spec: specs/Session-Lifecycle.md
+      sections: Every Session on the Lifecycle Feed (FES-M0)
+      summary: Origins and front-end descriptors (Note 418). originFrontEnd values are origin kinds and descriptor ids name front-ends with presence. One mapping joins them: webui is ah-webui, tui is ah-tui, an extension's origin is its descriptor id, and cli, ah-lite, manager and unknown name none. ah-webui and ah-tui read as webui and tui.
       commits: this commit
       approval: pending
 
@@ -267,6 +272,11 @@
       status: passing 2026-11-27 (home-pc, targeted nextest -p ah-rest-server --test fleet_lifecycle_relay)
       vacuity_guard: Asserts the exact sequence of relayed changes, that the journal was empty before the relay started, and that it holds exactly five changes after.
       negative_control: An id no server holds is still answered 404.
+    - test_name: test_origin_front_end_descriptor_mapping
+      file: crates/ah-domain-types/src/session_origin.rs
+      description: webui and tui map to ah-webui and ah-tui, and those ids read back as webui and tui. An extension's origin is its descriptor id. cli, ah-lite, manager and unknown name no descriptor.
+      status: passing 2026-11-27 (home-pc, targeted nextest -p ah-domain-types --lib session_origin)
+      negative_control: telegram, ah-gui and ah-background stay their own origins, unchanged.
 
 *** Implementation Details
     - 2026-11-26, plan (driver =fes-m2@ctf-proto=). The operator started FES-M2 ahead of FES-M1 ("yes, do all three", 2026-11-26), so FES-M2 does not wait for its =depends_on=. Its last deliverable, the fleet scenario with a direct session, lands with FES-M1.
