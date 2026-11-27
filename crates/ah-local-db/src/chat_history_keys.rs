@@ -916,22 +916,50 @@ fn read_key_file(path: &Path) -> ChatHistoryResult<Option<SymmetricKey>> {
             path.display()
         ))
     })?;
+    key_from_file_bytes(path, &bytes).map(Some)
+}
+
+/// The key a key file's `bytes` hold: 32 raw bytes, or 64 hex characters.
+fn key_from_file_bytes(path: &Path, bytes: &[u8]) -> ChatHistoryResult<SymmetricKey> {
     let mut key = [0u8; KEY_LEN];
     if bytes.len() == KEY_LEN {
-        key.copy_from_slice(&bytes);
-        return Ok(Some(SymmetricKey::from_bytes(key)));
+        key.copy_from_slice(bytes);
+        return Ok(SymmetricKey::from_bytes(key));
     }
-    let decoded = std::str::from_utf8(&bytes).ok().and_then(|text| hex::decode(text.trim()).ok());
+    let decoded = std::str::from_utf8(bytes).ok().and_then(|text| hex::decode(text.trim()).ok());
     match decoded {
         Some(decoded) if decoded.len() == KEY_LEN => {
             key.copy_from_slice(&decoded);
-            Ok(Some(SymmetricKey::from_bytes(key)))
+            Ok(SymmetricKey::from_bytes(key))
         }
         _ => Err(ChatHistoryError::KeyUnavailable(format!(
             "the key file {} is not a {KEY_LEN}-byte key",
             path.display()
         ))),
     }
+}
+
+/// Read the chat history master key from the key file at `path` (32 raw
+/// bytes, or 64 hex characters, as [`CHAT_HISTORY_KEY_FILE_NAME`] holds it),
+/// and nothing else: no OS store is consulted, no key is provisioned, and the
+/// file is not changed (unlike the loader, which tightens a key file's
+/// permissions). For a tool that reads another installation's key, such as
+/// a backup of that installation's `history.sqlite`
+/// (`ah server backup-history-database`), which must never create, replace
+/// or touch a key.
+///
+/// # Errors
+///
+/// [`ChatHistoryError::KeyUnavailable`] when the file is missing, unreadable
+/// or not a key. The message names the file, never the key.
+pub fn read_master_key_file(path: &Path) -> ChatHistoryResult<SymmetricKey> {
+    let bytes = std::fs::read(path).map_err(|err| {
+        ChatHistoryError::KeyUnavailable(format!(
+            "could not read the key file {}: {err}",
+            path.display()
+        ))
+    })?;
+    key_from_file_bytes(path, &bytes)
 }
 
 fn key_from_store_secret(
