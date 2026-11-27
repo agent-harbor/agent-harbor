@@ -109,3 +109,22 @@ Ranked:
 ## 5. Only a live run can settle
 
 Whether the real ChatGPT and Gemini composers take the files as the fixtures model (including the Gemini partial-drop repair); whether the real adapter's typed text is exactly the prompt; the real `-v` output of a real host (formats above are from `ah` against a stand-in host); the Zip64 refusal on a real large archive; ChatGPT's per-file token cap and per-message file count; whether Pro Extended opens a zip.
+
+## Full-suite comparison (added 2026-11-27 08:15 EET)
+
+Branch `feat/ask-real-attachments` at `5931eb3dfd`-era worktree `wt-verify2`, host nixos-ci-bare-002, host load average 20-48 throughout.
+The clean baseline was `origin/agents` at `e1d453c38b`. The baseline run of the full suite timed out in setup (1200 s), so the comparison is on the branch's failing tests only.
+
+| Step                                                                             | Result                                                                                                                          |
+| -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| Branch full `ah-cli` suite (`vlogs2/full-branch.log`)                            | 7384 run: 7110 passed, 272 failed, 2 timed out, 26 skipped (5.6 h)                                                              |
+| Distinct failing tests                                                           | 273, mostly sandbox, browser, remote-proxy, daemon and ACP end-to-end tests                                                     |
+| Failing tests in ask, upload or attachments code                                 | none (name matches: `ah_task_remote_m4`, two `browser_handoff`, one `task::tests`)                                              |
+| The 272 re-run on the clean baseline (`vlogs2/base-fails-rerun.log`)             | 264 failed, 2 timed out, 6 passed: failures are not caused by the branch                                                        |
+| Branch failures that did not fail on the baseline (7)                            | re-run on the branch: 6 passed, 1 failed under load                                                                             |
+| The remaining one, `daemon_reconnect events_ahr_contiguous_after_daemon_restart` | run alone: 3 of 3 pass on the branch, 1 of 1 on the baseline. It failed under load with `timed out waiting for daemon PID file` |
+
+Conclusion: no test fails only on the branch. Every branch failure is either also a baseline failure on this host or a load-dependent timeout that passes when run alone.
+Not established: the 26 skipped tests were not compared, and the baseline's full suite never completed, so tests that pass on the branch but would fail on the baseline are not looked for.
+
+Verifier note: the first branch-only re-run died after 3 h when a `rustc` process stopped (state `T`) for about 3 h and then vanished. The cause was not investigated. A single retry succeeded.
