@@ -22708,6 +22708,16 @@ mod tests {
             let tenant = hub.tenant.clone();
             let state = hub.state.clone();
             async move {
+                // A search while the session index opens is answered `503` by
+                // design (specs/Encrypted-Chat-History-Database.md, "The
+                // migration never blocks the server", step 1); this test is
+                // about what a ready index finds.
+                crate::session_index::index_store_when_ready(
+                    &state,
+                    std::time::Duration::from_secs(60),
+                )
+                .await
+                .expect("the session index opens");
                 let response = search_sessions(
                     Extension(tenant.clone()),
                     Extension(ah_local_db::TeamContext::new(tenant, None)),
