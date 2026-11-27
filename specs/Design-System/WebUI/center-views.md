@@ -14,6 +14,9 @@ views is [instruction-card.md](instruction-card.md); the GUI view is
 (the Conversation History Viewer of the PRD) replaces the three views with
 its header and the same activity feed drawing its turns
 ([activity-feed.md → FEED-41](activity-feed.md)); it has no TUI or LLM view.
+Story: `pages-taskdetails-chat-history--default` (`Pages/TaskDetails/Chat
+history`, over the stand-in history service; in the `states-task-details`
+review group and the page-stories smoke test).
 
 **Implements:**
 
