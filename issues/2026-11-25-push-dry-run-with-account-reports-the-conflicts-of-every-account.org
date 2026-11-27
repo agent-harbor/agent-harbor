@@ -64,5 +64,7 @@
 
 * Related
 
-  - [[file:2026-11-25-push-withholds-a-minted-claude-setup-token-as-a-rotating-login.org][push withholds a minted Claude setup token as a rotating login]]
-    (the same dry-run).
+  - push withholds a minted Claude setup token as a rotating login (the same
+    dry-run; resolved by VP3 of
+    [[file:../milestones/2026-11-25-Vault-Passphrase-Handling.milestones.org][the Vault Passphrase Handling milestones]],
+    its issue file deleted).

@@ -3,8 +3,8 @@
 * Document
   :PROPERTIES:
   :manager: @fleet-proxy
-  :next_steps: The operator approves VP2's CLI/credentials.md amendment (VP2 Spec Changes: the vault_passphrase_source_refused code, passphrase_change_failed for a read failure, the .enc rules); VP3 (adding back a removed account seals it), then VP4
-  :last_updated: 2026-11-26
+  :next_steps: The operator approves VP2's CLI/credentials.md amendment (VP2 Spec Changes: the vault_passphrase_source_refused code, passphrase_change_failed for a read failure, the .enc rules) and VP3's (VP3 Spec Changes: withheld_locked and the locked-vault report); VP3 defect 3 (push --account limits its conflicts), then VP4; the operator decides the locked-vault rule of issues/2026-11-27-vault-account-credentials-says-a-locked-vault-push-withholds-no-account-entry-but-every-other-spec-and-the-code-withhold-them.org
+  :last_updated: 2026-11-27
   :current_milestone: VP3
   :executive_summary: Passphrase prompts stop echoing; a command changes the vault passphrase; the remote LLM proxy's store gets the passphrase from an infra secret; adding back a removed account seals it like any other.
   :END:
@@ -505,18 +505,28 @@
           was locked) drops that pending entry, as the spec already says a
           re-added name does. Seen: =simeon-paunov= was removed 2026-11-08
           with the vault locked; the mint of 2026-11-24 left the entry.
-    - [ ] A Claude setup token minted by =mint --provider claude= (kind
+    - [x] A Claude setup token minted by =mint --provider claude= (kind
           long-lived issued token) is sealed by =push=, not skipped as a
           rotating login. Seen: =push --dry-run --account simeon-paunov=
           reported "not uploaded (rotating logins are never uploaded for
           every device): acct_simeon-paunov_claude"; the account's older
           vault objects from before the removal were still in
-          =vault/objects/=. Find which of the two is the cause.
+          =vault/objects/=. Find which of the two is the cause. (Found:
+          the locked dry-run; and, with a passphrase, a rotating
+          pre-removal object left by a locked mint. Spec conflict found on
+          the way: =issues/2026-11-27-vault-account-credentials-says-a-locked-vault-push-withholds-no-account-entry-but-every-other-spec-and-the-code-withhold-them.org=.)
     - [ ] =push --account <NAME>= limits the push (and its =--dry-run=
           report) to that account. Seen: the same dry-run reported 126
           conflicts across every account, to be resolved last-writer-wins.
           If the spec says otherwise, follow the spec and say so in the
           issue.
+
+*** Spec Changes
+    - spec: specs/CLI/credentials.md
+      sections: ah credentials sync / push / pull (the locked-vault parenthesis of the Q59 paragraph)
+      summary: With a locked vault the report says the withheld objects' kinds are unknown -- withheld_locked true in the JSON report (false when the vault was open), and a text report that names the locked vault and does not call them rotating logins -- in --dry-run and --status as in a real push (defect 2). The spec named only the withheld list, so the wording and the new JSON field were undecided.
+      commits: this commit (VP3 defect 2, branch vault-pass-vp3)
+      approval: pending
 
 *** Verification
     - One test per defect, failing before the fix.
@@ -542,6 +552,30 @@
       file: crates/ah-cli/tests/vault_account_credentials_e2e.rs
       description: Workstation A of a simulated fleet (mock relay, simulated Codex sign-in) stores Codex account work and syncs, so the vault lists it as an account (Q85). =ah credentials --json remove codex:work= with the vault locked reports pending. A device-code =mint --provider codex --account work= with the vault unlocked is attached to the vault's account (the registry entry carries a credential entry of A's), the ledger is gone, and the next unlocked sync leaves acct_work_codex untombstoned with A's key file kept.
       status: passing 2026-11-27 (failed with the =store_attached= drop removed, 2026-11-27: the ledger still listed work/Codex; before the =attached_account= fix the mint itself failed, "Account 'work' last_used time is before created time")
+    - test_name: test_locked_dry_run_says_the_vault_is_locked_not_rotating
+      file: crates/ah-cli/tests/credentials_push_minted_setup_token.rs
+      description: The issue's reproduction on a temporary AH_HOME store (=ah credentials init=, a real in-process =ah-rest-server= relay registered with =ah servers add=): Claude setup token minted and sealed as acct-minted, removed with the vault locked (vault_removal pending; the pre-removal object stays in the vault), and a second setup token minted into the name, once with AH_VAULT_PASSPHRASE and once with the vault locked as on the proxy's store. On each store, =push --dry-run --account acct-minted= with no passphrase source withholds acct_acct-minted_claude and reports =withheld_locked: true= in JSON; the text report names the object and says the vault is locked, and does not say "rotating logins are never uploaded". The same dry-run with AH_VAULT_PASSPHRASE_FILE reports =withheld_locked: false=. No token or passphrase reaches any output.
+      status: passing 2026-11-27 (failed before the fix, 2026-11-27: the locked dry-run's JSON had no withheld_locked, and its text called acct_acct-minted_claude a rotating login)
+      falsifying_mutation: With =preview_withheld= returning the ids alone (the pre-fix code) or =print_report= ignoring =Withheld.locked=, the test fails at "the JSON report says the withheld kinds are unknown" or at "does not call the withheld objects rotating logins" (the pre-fix run is the first mutation).
+      vacuity_guard: The locked dry-run is asserted to withhold the account's object (so the locked branch of the report is the one printed), and the unlocked dry-run on the same store to report the flag false.
+    - test_name: test_setup_token_minted_unlocked_into_a_removed_name_is_pushed
+      file: crates/ah-cli/tests/credentials_push_minted_setup_token.rs
+      description: Candidates 1 and 2, mint with the vault unlocked. After the same reproduction, accounts.toml records acct-minted as long-lived-issued-token, and the sealed acct_acct-minted_claude (opened under the UMK in the test, nothing printed) carries the new token with that kind, over the pre-removal object. =push --dry-run --account= with AH_VAULT_PASSPHRASE_FILE lists the object as pushed and withholds nothing; the real =push --account= withholds nothing and the relay lists the object.
+      status: passing 2026-11-27 (passed before the fix too, 2026-11-27: with a shareable pre-removal object neither candidate is a cause; kept as a guard)
+      falsifying_mutation: Recording the attached or minted Claude token as =rotating-token= (as =attached_account= does for any login it cannot classify) makes the dry-run withhold the object and the test fail at "lists ... as pushed".
+      vacuity_guard: The pre-removal object is asserted present and opened (carrying the first token) before the second mint, so the mint is checked to replace it.
+    - test_name: test_setup_token_minted_locked_into_a_removed_name_is_pushed
+      file: crates/ah-cli/tests/credentials_push_minted_setup_token.rs
+      description: Candidates 1 and 2 with the second mint run with the vault locked, as on the proxy's store: the registry records long-lived-issued-token, the vault still holds only the pre-removal object (the first token, a long-lived issued token too). The dry-run with AH_VAULT_PASSPHRASE_FILE lists it as pushed and withholds nothing; the real push withholds nothing, the relay lists the object, and afterwards the local object carries the new token, so the push sealed it over the pre-removal object before uploading.
+      status: passing 2026-11-27 (passed before the fix too, 2026-11-27: with a shareable pre-removal object neither candidate is a cause; kept as a guard)
+      falsifying_mutation: A reconcile that skips an account whose vault object predates it (as it does for a deletion tombstone with =created <= deleted_at=) leaves the first token sealed and fails at "the push sealed the new token over the pre-removal object".
+      vacuity_guard: The object is asserted to still carry the first token after the locked mint, so the later assertion observes the push's reseal.
+    - test_name: test_setup_token_minted_over_a_rotating_login_is_pushed
+      file: crates/ah-cli/tests/credentials_push_minted_setup_token.rs
+      description: Candidate 2 where the pre-removal object's kind decides. Before the removal acct-minted held a rotating Claude OAuth login (rotating-token), written into the registry and sealed for every device with the real ah_credentials / ah_vault APIs, as add did before Q59. The account is removed with the vault locked (the rotating object stays) and a setup token is minted into the name, once with AH_VAULT_PASSPHRASE and once locked. On each store the registry records long-lived-issued-token; =push --dry-run --account acct-minted= with AH_VAULT_PASSPHRASE_FILE lists acct_acct-minted_claude as pushed and withholds nothing, and =pull --dry-run= shows nothing pushed; the real push withholds nothing, the relay lists the object, and the local object then carries the setup token as long-lived-issued-token. No token, refresh token or passphrase reaches any output.
+      status: passing 2026-11-27 (failed before the fix, 2026-11-27, on the locked-mint store: the dry-run with the passphrase reported =withheld: [acct_acct-minted_claude]=, =withheld_locked: false=, so the text called it a rotating login, while the real push sealed the setup token over it and uploaded it)
+      falsifying_mutation: With =previewed_withheld= returning =withheld_from_upload='s ids unfiltered (no =push_seals_as_shareable= check), the test fails at "the dry-run with the passphrase lists acct_acct-minted_claude as pushed" on the locked-mint store (the pre-fix run is that mutation).
+      vacuity_guard: The rotating object is asserted present after the removal (opened, carrying the refresh token, kind rotating-token), and the real push's reseal is asserted afterwards, so the dry-run is checked against what the push does.
 
 *** Implementation Details
     - Defect 1 (=mint= into a pending removal), recorded as
@@ -591,6 +625,60 @@
       A name re-added through it is still dropped by the =created >
       deleted_at= check of the next unlocked pass, since onboarding creates
       a fresh entry for a removed name.
+    - Defect 2 (a minted setup token reported as a rotating login),
+      recorded as
+      =issues/2026-11-25-push-withholds-a-minted-claude-setup-token-as-a-rotating-login.org=,
+      closed by deleting that file. Cause: candidate 3, a locked vault in
+      the dry-run. =preview_withheld= unlocks only without a prompt, and the
+      proxy's store has no such passphrase source, so the dry-run ran with
+      the vault locked; =withheld_from_upload= then withholds every
+      =acct_*_<agent>= object without opening it (as the spec says), and
+      =print_report= printed them all under "rotating logins are never
+      uploaded for every device", a kind it never read. Candidate 1 is not
+      a cause: the mint records the setup token as =long-lived-issued-token=
+      with the vault locked or unlocked. Candidate 2 is not a cause of the
+      proxy's report, whose dry-run had no passphrase, but in review it was
+      found to produce the same report when the dry-run has one: when the
+      name held a rotating login sealed for every device (before Q59) and
+      the setup token is minted with the vault locked, the vault keeps the
+      rotating object until the next unlocked push. That push reconciles the
+      registry into the vault first, sealing the setup token over it, and
+      uploads it; the dry-run seals nothing, classified the stale object as
+      a rotating login and withheld it (=withheld_locked: false=). The
+      implementer's candidate-2 tests had a setup token as the pre-removal
+      object, so the object's kind could not decide there; an unlocked mint
+      seals over the pre-removal object at once, so only the locked mint
+      shows it. Defect 1's drop of the pending removal changes none of
+      this: the unlocked mint of the reproduction stores the token as a
+      new account through =store_minted_account= (it succeeds, and
+      =authorize_attach= would have refused to attach a shareable
+      credential to the vault's account), so the =store_attached= path is
+      not taken.
+    - Fix: =preview_withheld= returns the =Withheld= the real push already
+      has, with =locked= set when the vault stayed locked, and
+      =print_report= takes it: the JSON report gains =withheld_locked=
+      (=true= or =false=, in =--dry-run=, =--status= and a real push), and
+      a locked report's text names the locked vault, says the kinds are not
+      known, and names =--passphrase=, =AH_VAULT_PASSPHRASE= and
+      =AH_VAULT_PASSPHRASE_FILE=, instead of calling the objects rotating
+      logins. The objects stay withheld (the spec's locked-vault rule).
+    - Fix (candidate 2, review): with the vault unlocked, =preview_withheld=
+      asks =vault_bridge::push_seals_as_shareable= of each object the
+      vault's current copy would withhold. It answers with the reconcile's
+      own decision (the =sealable_payload= step is extracted from
+      =reconcile_registry_into_vault_selected= and shared): an account that
+      is not listed from the vault, retired or held, with a credential file
+      whose login is neither a single-holder login nor a device-bound
+      session, is sealed over the object by the push. Such an object is
+      shown as pushed (in a preview of the push direction), not withheld. The spec needs no change for it:
+      =--dry-run= previews the push's actions.
+    - Spec amendment (defect 2): =specs/CLI/credentials.md= § "ah
+      credentials sync / push / pull", the locked-vault parenthesis of the
+      Q59 paragraph, now adds that the report says so -- =withheld_locked:
+      true= in JSON and a text report that names the locked vault and does
+      not call the withheld objects rotating logins -- in =--dry-run= and
+      =--status= as in a real push. Why: the spec named only the =withheld=
+      list, so the report's wording and the new JSON field were undecided.
 
 ** VP4: The proxy's store seals without a prompt (infra)
    :PROPERTIES:

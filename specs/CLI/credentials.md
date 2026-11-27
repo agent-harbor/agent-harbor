@@ -1735,7 +1735,10 @@ DESCRIPTION
   `import` on the proxy's store take custody of a holdable one. A copy sealed for every device
   before Q59 is never uploaded again (it is listed under `withheld` in the JSON report; with
   a locked vault every object that may be an agent login is withheld, since its kind is known
-  only once opened, while browser profiles and factors still travel)
+  only once opened, while browser profiles and factors still travel; the report then says
+  so -- `withheld_locked: true` in the JSON report (`false` when the vault was open), and a
+  text report that names the locked vault and does not call the withheld objects rotating
+  logins -- in `--dry-run` and `--status` as in a real push)
   and never materialized by `pull` (`refused`, `single_holder_login_not_distributed`, Q60);
   a plain `push` hands it over to the LLM proxy host when there is one. `--include-rotating` never seals
   one for every device: it hands it over to the LLM proxy host (below), and where there is
