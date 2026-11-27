@@ -11,11 +11,11 @@ last_updated: 2026-11-27
 > **Status:** ☐ Planned, not implemented. The model, the trigger pipeline, speaker gating, voice
 > endpoints, Extension packaging with a setup prompt, characters and child audiences were approved
 > 2026-11-27 by Zahary Karadjov (voice-apps question 2, decisions D1–D3, D5–D7, D11, D13–D17;
-> relayed by voice-mgr). Four parts are marked **☐ pending** where they stand: the authority levels
-> and escalation (D10), what the ambient rule does to the desktop's always-on Manager wake (D4) and
-> nested triggers, which wait for his answers to voice-apps question 3; and endpoint health, proposed
-> with mobile-pwa. Where a phone's endpoint mode lives (D9) was decided 2026-11-27 by Zahary
-> Karadjov (mobile-pwa question 2; relayed by voice-mgr). The implementation plan is
+> relayed by voice-mgr). The authority levels (D10), nested triggers (D18) and endpoint health were
+> approved 2026-11-27 by him (voice-apps question 5 answers), and where a phone's endpoint mode lives
+> (D9) the same day (mobile-pwa question 2). Two parts are marked **☐ pending** where they stand:
+> what the ambient rule does to the desktop's always-on Manager wake (D4), and the exception to
+> [Child audiences → g](#child-audiences) for nested triggers (D19). The implementation plan is
 > [2026-11-27-Voice-Apps](../milestones/2026-11-27-Voice-Apps.milestones.org).
 
 ## Summary
@@ -98,7 +98,7 @@ Each workspace's Manager name
 ([Voice Activation → Several Manager names](Voice-Activation.md#several-manager-names)) is that
 workspace's **built-in Manager voice app**: its trigger is the name, of kind `leader`; its mode is
 `dictation`; its profile, prompt and operating mode are the configured Manager's. Voice Activation's naming,
-vetting, say-it check and wake stages stay authoritative for it, unchanged.
+vetting, say-it check and wake stages stay authoritative for it.
 
 There is no concept of several Managers. A voice app that should work the way the Manager works
 declares the `journal` [operating mode](#operating-modes); it holds no Manager role and no Manager
@@ -130,7 +130,7 @@ which rule c forbids.
 
 | Kind     | Where in the utterance                                 | Stages used                                                                                                                | Example                              |
 | -------- | ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ |
-| `leader` | it opens the utterance                                 | [Voice Activation → Wake detection stages](Voice-Activation.md#wake-detection-stages) 1–4, with the onset rule (unchanged) | "Vega, run the tests"                |
+| `leader` | it opens the utterance                                 | [Voice Activation → Wake detection stages](Voice-Activation.md#wake-detection-stages) 1–4, with the onset rule           | "Vega, run the tests"                |
 | `phrase` | anywhere; the trigger word plus a phrase verified around it | stage 1 (the spotter), then the excerpt's transcript and the [verifier](#the-verifier); **no onset rule**              | "добре, започваме играта на пансион" |
 
 A `phrase` trigger may be an ordinary word, because the verifier decides. Voice Activation's vetting
@@ -222,9 +222,35 @@ authority rule assumes that one room means one device or one person.
 
 ### Nested triggers and task switching
 
-☐ **Pending.** What happens when another trigger is spoken while a voice app's session runs (pause,
-duck or continue; how the user returns; each one's authority; the exception, if any, to
-[Child audiences → g](#child-audiences)) is proposed in voice-apps question 3 and not yet approved.
+While a voice app's session runs on an endpoint, the endpoint keeps listening for the other
+triggers that may run there. A second trigger heard during the session is a **nested trigger**:
+
+1. **Only a whole, verified trigger interrupts.** Ordinary speech in the room never does. The
+   session's own speech never fires a trigger: the endpoint runs acoustic echo cancellation on its
+   own playback (on Android phones the platform's echo canceller), and a spotter hit during
+   playback is dropped unless the cancelled signal shows a person spoke.
+2. **The running session pauses at once.** Its speech stops at the end of the current word, its
+   brain stops receiving audio, so it does not hear the aside, and a short sound marks the switch.
+   Spoken output is paused, never ducked under the other voice.
+3. **The other app answers under its own rules and authority.** The paused app lends it nothing and
+   gives it nothing: no transcript and no context. While a child-audience session is paused, the
+   [child-safety output gate](#child-audiences) also applies to the other app's speech on that
+   endpoint.
+4. **A short aside returns by itself.** After the other app's last reply and 8 s without a
+   follow-up, the paused session resumes at a turn boundary, with a one-line recap in its own
+   voice.
+5. **A long aside backgrounds the session.** If the other app opened a call or asked the user
+   something, the session stays paused with its state kept by its brain. It resumes on its trigger
+   or its resume phrase, and ends normally after 10 minutes without either.
+6. **A stop phrase from an allowed speaker stops whatever is speaking,** the session or the other
+   app.
+7. **Explicit modes are separate.** A mode started on a trusted device runs on that device as its
+   own endpoint; the session pauses while it runs there.
+
+☐ **Pending** (D19, voice-apps question 3 § 4.3): whether a parent's verified voice may invoke a
+listed set of apps during a child-audience session. Until it is decided,
+[Child audiences → g](#child-audiences) applies, and no nested trigger is acted on during a
+child-audience session. _Approved 2026-11-27 by Zahary Karadjov (voice-apps question 5 answers; relayed by voice-mgr)._
 
 ## Authority
 
@@ -246,16 +272,28 @@ Every voice input has an **input mode**, recorded with everything it causes:
 
 ### Authority levels and escalation
 
-☐ **Pending** (D10, voice-apps question 3): the levels, what each may do, and how an ambient
-request is raised to explicit. Until they are approved, the only ambient authority this spec grants
-is that of [Child audiences → a](#child-audiences) for apps that declare a child audience; no other
-voice app may start from ambient input.
+| Level | Input | What it may do |
+| --- | --- | --- |
+| **V0** | `ambient`, any voice | start a voice app declared safe for anyone, under that app's own execution profile; nothing in the user's fleet |
+| **V1** | `ambient`, and the [speaker gate](#speaker-gating) matches the user | V0, plus apps restricted to that user's voice; it may **propose** fleet work, which does nothing until the user taps it |
+| **V2** | `explicit` | what the user could do by typing, after the read-back of [Voice Activation → Activation Modes](Voice-Activation.md#activation-modes) |
+
+**Escalation is by a tap only.** A V1 proposal is a card on a trusted device showing exactly what
+would run, where it was heard and whose voice it sounded like, with **Do it** and **Ignore**. Only
+what the card shows runs, as the user's own request. No spoken word raises a level: not "yes", and
+not a spoken PIN, because whoever can speak the trigger in the room can speak those too, and everyone
+in the room hears them. A card goes to **one trusted device at a time**, the one Notification
+Routing's [presence-aware resolution](Notification-Routing.md#presence-aware-resolution) picks, never
+to several at once.
+
+A child-audience app never goes above V0 and makes no proposals
+([Child audiences → a](#child-audiences)). _Approved 2026-11-27 by Zahary Karadjov (voice-apps question 5 answers; relayed by voice-mgr)._
 
 ### The desktop's always-on Manager wake
 
 ☐ **Pending** (D4, voice-apps question 3). Until it is decided,
-[Voice Activation → Always-On Listening](Voice-Activation.md#always-on-listening) applies to it
-unchanged.
+[Voice Activation → Always-On Listening](Voice-Activation.md#always-on-listening) applies to it as
+written there.
 
 ### Audit
 
@@ -325,7 +363,8 @@ voice-mgr)._
 
 ### Health
 
-☐ **Proposed, approval pending** (voice-apps, worded with mobile-pwa, 2026-11-27). An always-on
+_Approved 2026-11-27 by Zahary Karadjov, with the outage grouping and the deaf window added
+(voice-apps question 5 answers; relayed by voice-mgr). Worded with mobile-pwa._ An always-on
 endpoint that stops listening fails silently: nobody in the room can tell a deaf phone from a quiet
 one. The hub therefore watches every paired endpoint and says when one stops working.
 
@@ -338,7 +377,7 @@ endpoint registry keeps each endpoint's last heartbeat and derives its state fro
 | State | When | Raised to the operator |
 | --- | --- | --- |
 | **dead** | 3 heartbeats missed in a row | yes |
-| **deaf** | frames arrive, but their level stays flat (a muted or failed microphone) | yes |
+| **deaf** | frames arrive, but their level stays flat for 5 minutes while the endpoint is listening (a muted or failed microphone) | yes |
 | **not charging** | a device meant to be on its charger reports it is not charging: usually a power cut or an unplugged charger | yes, with the battery's estimated time left |
 | **hot** | temperature above about 45 °C | yes |
 | **listening** | none of the above | no |
@@ -346,8 +385,13 @@ endpoint registry keeps each endpoint's last heartbeat and derives its state fro
 Each raised state is a level-triggered notification in
 [Notification Routing](Notification-Routing.md#level-triggered-condition-mirrored-notifications):
 one item per endpoint and condition (`correlation_id` `endpoint:<device>:<state>`), kept current
-while the condition holds and retracted when it clears. The registry and the states are this
-spec's; the route to the operator is Notification Routing's.
+while the condition holds and retracted when it clears. When two or more endpoints of one home
+become dead within the same 90 s, they are raised as **one** item, "likely a power or network
+outage", listing them (`correlation_id` `endpoint-outage:<home>`), in place of one item each. The
+registry and the states are this spec's; the route to the operator is Notification Routing's.
+
+**On reconnecting,** an endpoint sends the charging states and battery levels it recorded while it
+could not reach the hub, so the registry shows how long it ran on battery and whether it drained.
 
 **Recovery.** An endpoint resumes listening after a reboot or a power loss with nobody touching it,
 and never resumes without its [indicator](#voice-endpoints). An endpoint that cannot listen says so
@@ -464,8 +508,8 @@ f. **A gate before the first session with a child.** No child-audience app runs 
    sessions, and the parent has approved the first session with the child on a trusted device.
 
 g. **The home's other listeners pause.** While a child-audience session runs, every other
-   always-on listener in the home stops acting on triggers. ☐ Whether a parent's explicit nested
-   trigger is an exception is [pending](#nested-triggers-and-task-switching).
+   always-on listener in the home stops acting on triggers. ☐ Whether a parent's voice may invoke
+   listed apps during the session is [pending (D19)](#nested-triggers-and-task-switching).
 
 ## Packaging as Extensions
 

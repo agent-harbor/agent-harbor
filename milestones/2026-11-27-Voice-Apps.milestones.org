@@ -6,7 +6,7 @@
   :manager: @voice-mgr
   :last_updated: 2026-11-27
   :current_milestone: VA-S1
-  :next_steps: Question 2 answered 2026-11-27 (voice-apps-answers-2026-11-27-q2.md): D1-D3, D5-D7, D11, D13-D17 accepted; D8 staged plan approved; D12 start/end phrases as proposed, forms of address from the operator's answers (kept in the Extension's options, not here); D14 (a). VA-S1 applied with the D4/D9/D10 parts and nested triggers marked pending; VA-S2 (onset rule, enrollment) and VA-S3 (non-goals, characters) applied. Waiting: question 3 (D4, D9, D10 redrafted in plain words; nested triggers with prior art; VA-P1's thresholds; where the family plays and the phone checklist). Held for owners via voice-mgr: VA-S4 (Inbound-Agent-Policies, also waits on D10), VA-S5 (Extensions, D7), VA-S6 (Trigger-Bindings). VA-P1 pre-registered, thresholds waiting for approval.
+  :next_steps: 2026-11-28: D23 done (question 4 § 4.2 observed: Kodi's CECActivateSource alone takes over the screen through the TX-RZ50, also out of a TV app). Question 5 answers (2026-11-27) applied to Voice-Apps.md: D10 (a) with tap-only escalation and proposal cards to one device at a time; D18 nested triggers with echo cancellation on the endpoint; Health with the outage grouping and a 5-minute deaf window. Pending: D4 and D19 (question 3). Next: the operator's D22 lock-down with the keymap (voice-apps-d22-keymap.md); seal the TV pairing key into infra; ask voice-mgr to clear VA-S4 (Inbound-Agent-Policies, now unblocked by D10) and VA-S6 with their owners; VA-P1 once its thresholds are approved.
   :executive_summary: Trigger-word voice apps: a verified spoken trigger (a Manager name or a phrase such as "…играта на пансион") starts a dictation or a call under a voice app's execution profile, prompt and authority level; ambient (always-on) input never carries the user's full authority; voice endpoints (phones, TVs as screen and speaker, small boards) pair with the hub; voice apps ship as Extensions with an optional, approved setup prompt. The pilot is Пансион, a pretend classroom in Bulgarian in which the agent speaks three toys in their own voices, built as a real Extension on product surfaces only, with child-audience protections (no fleet authority, data stays home, strictest retention, a content gate, parental gating).
   :END:
 
@@ -160,13 +160,14 @@
 
 ** VA-S9: Nested triggers and task switching (Voice-Apps.md)
    :PROPERTIES:
-   :status: proposed
+   :status: in_progress
    :depends_on: VA-S1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] The design proposed in voice-apps question 3 (prior art, what happens to the running session, returning to it, each one's authority, the child-session exception), applied once approved, together with the D4 and D10 text (D9 was decided separately, 2026-11-27)
+    - [x] The design of voice-apps question 3 § 4.2 (D18, with echo cancellation on the endpoint) and the D10 levels, applied 2026-11-28 after the operator's question 5 answers
+    - [ ] The child-session exception (D19) and the D4 text, once decided
 
 *** Verification
     - test_name: just lint-specs
