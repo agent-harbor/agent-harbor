@@ -5019,13 +5019,15 @@ impl DefaultServerDependencies {
             ah_hub_metrics::register_collector("group_commit", move || {
                 if let Some(db) = db.upgrade() {
                     let totals = db.hwm_commit_breakdown();
-                    ah_hub_metrics::set_group_commit_totals(
-                        totals.commits,
-                        totals.bumps,
-                        totals.acquire,
-                        totals.statements,
-                        totals.commit,
-                    );
+                    ah_hub_metrics::set_group_commit_totals(ah_hub_metrics::GroupCommitTotals {
+                        commits: totals.commits,
+                        bumps: totals.bumps,
+                        fold_batches: totals.works,
+                        acquire: totals.acquire,
+                        statements: totals.statements,
+                        fold: totals.work,
+                        commit: totals.commit,
+                    });
                 }
             });
         }

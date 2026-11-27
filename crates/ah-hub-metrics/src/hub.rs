@@ -62,6 +62,7 @@ pub struct HubMetrics {
     // read at scrape time.
     pub group_commits_total: Family<Counter>,
     pub group_commit_bumps_total: Family<Counter>,
+    pub group_commit_fold_batches_total: Family<Counter>,
     pub group_commit_seconds_total: Family<SecondsCounter>,
     // The runtime.
     pub runtime_watchdog_lateness_seconds: Family<Histogram>,
@@ -190,9 +191,15 @@ impl HubMetrics {
                 &[],
                 Counter::default,
             ),
+            group_commit_fold_batches_total: Family::new(
+                "ah_hub_group_commit_fold_batches_total",
+                "Recording-summary fold batches committed inside the group commits (sharing their fsync).",
+                &[],
+                Counter::default,
+            ),
             group_commit_seconds_total: Family::new(
                 "ah_hub_group_commit_seconds_total",
-                "Seconds the group commits spent, by phase: acquire (a connection), statements (waiting for and holding SQLite's write lock), commit (the fsync).",
+                "Seconds the group commits spent, by phase: acquire (a connection), statements (the bumps: waiting for and holding SQLite's write lock), fold (the fold batches they carried), commit (the fsync).",
                 &["phase"],
                 SecondsCounter::default,
             ),
@@ -314,6 +321,7 @@ impl HubMetrics {
             &self.fold_commit_rows,
             &self.group_commits_total,
             &self.group_commit_bumps_total,
+            &self.group_commit_fold_batches_total,
             &self.group_commit_seconds_total,
             &self.runtime_watchdog_lateness_seconds,
             &self.runtime_stalls_total,

@@ -2696,9 +2696,24 @@ impl Database {
         }
     }
 
-    /// How many appends' high-water-mark bumps the group committer holds
-    /// now: queued, or in the transaction it is committing (0 before its
-    /// first use). Background work that would compete with the appends for
+    /// Run `work`'s statements in the next high-water-mark group commit's
+    /// transaction, after its bumps, and tell `work` the transaction's
+    /// outcome once it committed or failed (HHP-M5: a recording-summary fold
+    /// batch then shares the appends' fsync). Must be called within a Tokio
+    /// runtime; the committer starts on the first call. Gives `work` back when
+    /// the committer's task is gone, so the caller commits it itself.
+    pub fn run_in_group_commit(
+        &self,
+        work: crate::group_commit::GroupWork,
+    ) -> Result<(), crate::group_commit::GroupWork> {
+        self.hwm_committer
+            .get_or_init(|| crate::group_commit::HwmCommitter::spawn(self.pool.clone()))
+            .run_work(work)
+    }
+
+    /// How many appends' high-water-mark bumps and other writers' work items
+    /// ([`Self::run_in_group_commit`]) the group committer holds now: queued,
+    /// or in the transaction it is committing (0 before its first use). Background work that would compete with the appends for
     /// SQLite's one writer (a refold, a fill) waits while this is non-zero
     /// (HHP-M6).
     pub fn group_commit_pending(&self) -> u64 {
