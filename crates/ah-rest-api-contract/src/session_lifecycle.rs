@@ -62,7 +62,10 @@ pub const SESSION_LIFECYCLE_CAUGHT_UP_SSE_EVENT: &str = "caught_up";
 pub enum SessionLifecycleKind {
     /// The server learned of a new session.
     SessionCreated,
-    /// A session's status changed to a non-terminal status.
+    /// A session's status changed to a non-terminal status, or the
+    /// enrolled executor it runs on (`executor`) changed while its status
+    /// stayed the same (`previousStatus` equals `status`): the session was
+    /// placed or routed after it was created.
     SessionStatusChanged,
     /// A session reached a terminal status ([`SessionStatus::is_terminal`]);
     /// `status` says which (completed, failed, cancelled, stopped, ...).

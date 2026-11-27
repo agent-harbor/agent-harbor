@@ -3904,7 +3904,8 @@ impl DatabaseSessionStore {
         // own process) reaches the lifecycle feed when this process sees it.
         if previous_status != refreshed.session.status {
             let team = self.lifecycle_team_scope(session_id).await;
-            self.lifecycle.session_updated(&refreshed.session, Some(&previous_status), team);
+            self.lifecycle
+                .internal_session_updated(&refreshed, Some(&previous_status), team);
         }
         Ok(refreshed)
     }
@@ -3915,6 +3916,22 @@ impl DatabaseSessionStore {
         task_store: &DbTaskStore<'_>,
         org_id: Option<&str>,
     ) -> anyhow::Result<HashMap<String, Session>> {
+        Ok(self
+            .merge_persisted_internal_records_over_cache(records, task_store, org_id)
+            .await?
+            .into_iter()
+            .map(|(session_id, internal)| (session_id, internal.session))
+            .collect())
+    }
+
+    /// [`Self::merge_persisted_records_over_cache`], keeping the whole
+    /// sessions (their Manager settings, for the roster).
+    async fn merge_persisted_internal_records_over_cache(
+        &self,
+        records: Vec<SessionRecord>,
+        task_store: &DbTaskStore<'_>,
+        org_id: Option<&str>,
+    ) -> anyhow::Result<HashMap<String, InternalSession>> {
         let session_ids = records.iter().map(|record| record.id.clone()).collect::<Vec<_>>();
         // Only the listed rows' entries are copied, never the cache.
         let cached_sessions =
@@ -3950,7 +3967,7 @@ impl DatabaseSessionStore {
                 internal.session.org_id = Some(org_id.to_string());
             }
 
-            sessions_map.insert(session_id, internal.session);
+            sessions_map.insert(session_id, internal);
         }
 
         Ok(sessions_map)
@@ -5277,8 +5294,8 @@ impl DatabaseSessionStore {
                     return Err(error);
                 }
                 uncommitted.committed();
-                self.lifecycle.session_created(
-                    &internal_session.session,
+                self.lifecycle.internal_session_created(
+                    &internal_session,
                     Some(owning_team.as_ref().map(|team| team.as_str().to_string())),
                 );
                 self.record_session_git(&internal_session.session).await;
@@ -5350,14 +5367,31 @@ impl SessionStore for DatabaseSessionStore {
             .collect::<HashMap<_, _>>();
         let task_store = self.db_task_store(&tenant);
         let sessions = self
-            .merge_persisted_records_over_cache(records, &task_store, Some(org_id))
+            .merge_persisted_internal_records_over_cache(records, &task_store, Some(org_id))
             .await?;
+        // The owning teams this process does not hold, in one read (after a
+        // restart it holds none; one read per session made the seed cost a
+        // statement per active session).
+        let uncached = {
+            let cached = self.session_team_ids.read().await;
+            sessions.keys().filter(|id| !cached.contains_key(*id)).cloned().collect::<Vec<_>>()
+        };
+        let mut read_teams = if uncached.is_empty() {
+            HashMap::new()
+        } else {
+            session_store.team_scopes(&uncached).await?
+        };
         let mut rows = Vec::with_capacity(sessions.len());
-        for (session_id, session) in sessions {
+        for (session_id, internal) in sessions {
+            let InternalSession {
+                session,
+                manager_request,
+                ..
+            } = internal;
             let cached_team = self.session_team_ids.read().await.get(&session_id).cloned();
             let team = match cached_team {
                 Some(team) => Some(team),
-                None => session_store.team_scope(&session_id).await?,
+                None => read_teams.remove(&session_id),
             };
             rows.push(crate::roster::RosterRowRecord {
                 agent_config: agent_configs
@@ -5366,6 +5400,7 @@ impl SessionStore for DatabaseSessionStore {
                     .unwrap_or(PersistedAgentConfigState::Missing),
                 session,
                 team,
+                manager: manager_request,
             });
         }
         Ok(rows)
@@ -5502,8 +5537,8 @@ impl SessionStore for DatabaseSessionStore {
         match result {
             Ok(()) => {
                 uncommitted.committed();
-                self.lifecycle.session_created(
-                    &session.session,
+                self.lifecycle.internal_session_created(
+                    &session,
                     Some(team.map(|team| team.as_str().to_string())),
                 );
                 self.record_session_git(&session.session).await;
@@ -5553,10 +5588,8 @@ impl SessionStore for DatabaseSessionStore {
         self.broadcasters.write().await.insert(session_id.clone(), tx);
         self.events.write().await.insert(session_id.clone(), session.events.clone());
         self.publish_initial_events_to_topic(&session_id, &session.events).await;
-        self.lifecycle.session_created(
-            &session.session,
-            Some(team.map(|team| team.as_str().to_string())),
-        );
+        self.lifecycle
+            .internal_session_created(&session, Some(team.map(|team| team.as_str().to_string())));
         Ok(())
     }
 
@@ -5968,7 +6001,7 @@ impl SessionStore for DatabaseSessionStore {
         }
         self.wait_state_status_changed(session_id, session.session.status.clone()).await;
         let team = self.lifecycle_team_scope(session_id).await;
-        self.lifecycle.session_updated(&session.session, previous_status.as_ref(), team);
+        self.lifecycle.internal_session_updated(session, previous_status.as_ref(), team);
 
         if previous_status
             .as_ref()

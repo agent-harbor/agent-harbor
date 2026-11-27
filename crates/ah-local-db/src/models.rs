@@ -2217,6 +2217,40 @@ impl SessionStore {
         Ok(scope)
     }
 
+    /// [`Self::team_scope`] of each of `session_ids`, in one statement per
+    /// 500 ids: the owning team of each session with a row in this
+    /// organization (`None`: org-level); an id without a row is left out.
+    /// For a reader of many sessions at once (the roster's seed after a
+    /// restart), which would otherwise read them one at a time.
+    pub async fn team_scopes(
+        &self,
+        session_ids: &[String],
+    ) -> crate::Result<HashMap<String, Option<String>>> {
+        const CHUNK_SIZE: usize = 500;
+
+        let mut tx = self.begin_operation().await?;
+        let mut scopes = HashMap::with_capacity(session_ids.len());
+        let postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        for chunk in session_ids.chunks(CHUNK_SIZE) {
+            let mut sql = "SELECT id, CAST(team_id AS TEXT) AS team_id FROM sessions WHERE "
+                .to_string();
+            push_session_list_scope(&mut sql, None, postgres);
+            sql.push_str(" AND id IN (");
+            sql.push_str(&vec!["?"; chunk.len()].join(", "));
+            sql.push(')');
+            let sql = portable_conn(tx.as_mut(), &sql);
+            let mut query = sqlx::query(&sql).bind(self.tenant.org_id().as_str());
+            for session_id in chunk {
+                query = query.bind(session_id);
+            }
+            for row in query.fetch_all(tx.as_mut()).await? {
+                scopes.insert(row.try_get("id")?, row.try_get("team_id")?);
+            }
+        }
+        tx.commit().await?;
+        Ok(scopes)
+    }
+
     /// Look up the tenant that owns a session ID without returning session data.
     ///
     /// This is intended for already-authorized lifecycle cleanup paths that need

@@ -27,6 +27,7 @@
 //! the journal changed since its last write.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use ah_rest_api_contract::{SessionLifecycleEvent, SessionStatus};
@@ -196,6 +197,44 @@ pub fn read(path: &Path) -> anyhow::Result<Option<JournalSnapshot>> {
         Ok(bytes) => decode(&bytes).map(Some),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
+    }
+}
+
+/// Keep the journal's index of the sessions' executors (Hub Hot-Path
+/// Performance L9) current from now on: the request router reports its
+/// routes, and the placements open at this start are entered. When the
+/// router cannot report every route (a hosted gateway's router reads them
+/// from the database another process writes), the feed keeps looking up the
+/// executor of a record published without one.
+pub async fn index_executors(state: &AppState) {
+    let Some(journal) = state.session_store.session_lifecycle() else {
+        return;
+    };
+    let complete = match state.executor_session_router.as_ref() {
+        None => true,
+        Some(router) => {
+            let routed = journal.clone();
+            router.observe_executor_routes(Arc::new(move |session_id, executor| {
+                routed.executor_routed(session_id, executor);
+            }))
+        }
+    };
+    journal.set_executors_complete(complete);
+    match ah_local_db::HostedExecutorAssignmentStore::new(state.background_db.pool())
+        .list_incomplete()
+        .await
+    {
+        Ok(placements) => journal.seed_placements(
+            placements
+                .into_iter()
+                .map(|placement| (placement.session_id, placement.executor_id)),
+        ),
+        Err(error) => {
+            // The feed then names these sessions' executors from their next
+            // placement or route, and looks them up meanwhile.
+            journal.set_executors_complete(false);
+            tracing::warn!(error = %format!("{error:#}"), "could not read the open executor placements");
+        }
     }
 }
 
