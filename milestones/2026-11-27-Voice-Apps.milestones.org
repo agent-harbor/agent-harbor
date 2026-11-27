@@ -1,0 +1,354 @@
+#+TITLE: Voice Apps Milestones
+
+* Document
+  :PROPERTIES:
+  :status: proposed
+  :manager: @voice-mgr
+  :last_updated: 2026-11-27
+  :current_milestone: VA-S1
+  :next_steps: Waiting for the operator's answers to voice-apps question 1 (D1-D12, relayed by voice-mgr) and the owners' agreements it lists. Nothing is built before the operator approves the spec text by name.
+  :executive_summary: Trigger-word voice apps: a verified spoken trigger (a Manager name or a phrase such as "…играта на пансион") starts a dictation or a call under a voice app's execution profile, prompt and authority level; ambient (always-on) input never carries the user's full authority; voice endpoints (phones, TVs as screen and speaker, small boards) pair with the hub; voice apps ship as Extensions with an optional, approved setup prompt. First prototype: the Пансион family game.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: The operator (2026-11-27): trigger words that enter agent-driven voice apps and games, each leading to a voice session on a particular executor, sandbox/workspace profile and system prompt, some of them calls (talker + brain); a 30 s rolling buffer, transcribed and verified by rules or a prompted agent when a trigger is spotted; ambient vs explicit voice input with restricted authority for always-on microphones; speaker gating for accidental input and parental control; voice endpoints (a webOS TV, old phones); voice apps distributed as marketplace Extensions with a setup prompt an agent carries out.
+  :related_specs: [[file:../specs/Voice-Activation.md][Voice-Activation.md]], [[file:../specs/Voice-Channel.md][Voice-Channel.md]], [[file:../specs/Execution-Profiles.md][Execution-Profiles.md]], [[file:../specs/Inbound-Agent-Policies.md][Inbound-Agent-Policies.md]], [[file:../specs/Trigger-Bindings.md][Trigger-Bindings.md]], [[file:../specs/Extensions.md][Extensions.md]], [[file:../specs/Extensions-Marketplace-WebUI.md][Extensions-Marketplace-WebUI.md]], [[file:../specs/Sensitive-Store-Key-Custody.md][Sensitive-Store-Key-Custody.md]], [[file:../specs/Manager-Agent.md][Manager-Agent.md]]
+  :END:
+
+  The proposal, with every spec text old → new and the decisions, is
+  =~/.local/state/voice-mgr/voice-apps-question-1.md= (2026-11-27, voice-apps@voice-mgr).
+  None of it is approved yet. The new spec is =specs/Voice-Apps.md=; it does
+  not exist until VA-S1.
+
+  Rules for this plan (voice-mgr's standing rules):
+  - Spec first: each S milestone applies text the operator approved by name, in its own commit, after the owning plan's agreement through voice-mgr.
+  - No microphone is opened and nothing is played in automated runs: =say -o= fixtures only (Daria for Bulgarian).
+  - The TV, the phones and the Raspberry Pi are not touched until the operator approves the step and does the device setup himself.
+  - Thresholds are pre-registered here and approved before a run. Medians are reported with p10 and p90, and host modes are stated per figure.
+  - Recordings of the operator's household, his daughter's included, are made only with his explicit consent for that run, and they stay on his devices.
+
+  Parallel tracks: specs (VA-S1 → VA-S2…S7); detection (VA-P1 → VA-P2 → VA-P3); devices (VA-P4, VA-P5 after the operator's setup); gating (VA-P6); prototype (VA-P7 after P1-P6); product (VA-I1…I6 after P7 and the specs).
+
+* Milestones
+** VA-S1: Create Voice-Apps.md
+   :PROPERTIES:
+   :status: proposed
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] =specs/Voice-Apps.md=: voice apps, trigger kinds, the trigger pipeline and rolling buffer, the verifier, ambient and explicit input with levels V0-V2 and escalation, speaker gating, voice endpoints and arbitration, the setup flow (question 1 §§ 2-8)
+
+*** Verification
+    - test_name: just lint-specs
+      description: The spec passes the spec linters; every cross-reference resolves; its status line names the approval
+      status: pending
+
+** VA-S2: Amend Voice-Activation.md (always-on is ambient; onset rule for leader triggers only; household enrollment)
+   :PROPERTIES:
+   :status: proposed
+   :depends_on: VA-S1
+   :complexity: low
+   :END:
+
+*** Deliverables
+    - [ ] Question 1 §§ 9.1-9.3, as decided in D4 and D5, with the Voice-Activation owner's agreement
+
+*** Verification
+    - test_name: just lint-specs
+      description: The amended sections read as approved, and VUC-W1's deliverable is updated to match D4
+      status: pending
+
+** VA-S3: Amend Voice-Channel.md (non-goals)
+   :PROPERTIES:
+   :status: proposed
+   :depends_on: VA-S1
+   :complexity: low
+   :END:
+
+*** Deliverables
+    - [ ] Question 1 §§ 9.3-9.4, as decided in D5 and D6
+
+*** Verification
+    - test_name: just lint-specs
+      description: The non-goals read as approved
+      status: pending
+
+** VA-S4: Amend Inbound-Agent-Policies.md (voice dimensions, voice-ambient and voice-explicit)
+   :PROPERTIES:
+   :status: proposed
+   :depends_on: VA-S1
+   :complexity: low
+   :END:
+
+*** Deliverables
+    - [ ] Question 1 § 9.5, with the Inbound-Agent-Policies owner's agreement
+
+*** Verification
+    - test_name: just lint-specs
+      description: The dimensions and built-in policies read as approved
+      status: pending
+
+** VA-S5: Amend Extensions.md ([[voice_apps]], [setup], the voice-app category)
+   :PROPERTIES:
+   :status: proposed
+   :depends_on: VA-S1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Question 1 § 9.6, as decided in D7, with the Extensions owner's agreement
+
+*** Verification
+    - test_name: just lint-specs
+      description: The manifest fields, the part kind and the setup rule read as approved
+      status: pending
+
+** VA-S6: Amend Trigger-Bindings.md (the voice source)
+   :PROPERTIES:
+   :status: proposed
+   :depends_on: VA-S1
+   :complexity: low
+   :END:
+
+*** Deliverables
+    - [ ] Question 1 § 9.7
+
+*** Verification
+    - test_name: just lint-specs
+      description: The source row reads as approved
+      status: pending
+
+** VA-S7: Spec fixes found by the prototypes
+   :PROPERTIES:
+   :status: proposed
+   :depends_on: VA-P1 VA-P2 VA-P3
+   :complexity: low
+   :END:
+
+*** Deliverables
+    - [ ] Each gap the P milestones find, drafted old → new and approved before it is applied
+
+*** Verification
+    - test_name: just lint-specs
+      description: Every applied change names its approval
+      status: pending
+
+** VA-P1: Bulgarian trigger detection bench
+   :PROPERTIES:
+   :status: proposed
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] A frozen, hashed =say -o= Daria corpus: positives with "пансион" mid-sentence in varied phrasings and speeds; near-misses ("пансионът в Банско", "пансион на море"); neutral household speech; and the same items mixed with TV-like background at several SNRs
+    - [ ] Candidates measured: a sherpa-onnx KWS with a Bulgarian lexicon (only if its models can represent the phones), a small streaming Bulgarian recogniser, and VAD segments sent to the hub's STT (the privacy-cost baseline)
+    - [ ] Recall, false alarms per hour of neutral audio, the latency from the word to the hit, CPU and resident memory on m1-mini (measurement only, no builds there) and on the fleet's rpi2
+
+*** Verification
+    - test_name: PoC/voice-mode/voice-apps/check_p1_results.py
+      description: Recomputes every figure from the stored results; refuses a corpus whose hash differs from the pre-registration
+      threshold: to be pre-registered here and approved by the operator before the run
+      status: pending
+
+** VA-P2: Verifier bench (rules, agent, rules-then-agent)
+   :PROPERTIES:
+   :status: proposed
+   :depends_on: VA-P1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Rules and the verifier prompt for Пансион, drafted from the operator's phrases (D12)
+    - [ ] Accuracy against labels pre-registered in the corpus, with latency p50 and p90 and the cost per verdict, on the P1 transcripts (large-v3 and turbo pinned to =bg=)
+
+*** Verification
+    - test_name: PoC/voice-mode/voice-apps/check_p2_results.py
+      description: Recomputes the confusion matrices and the intervals
+      threshold: to be pre-registered and approved before the run
+      status: pending
+
+** VA-P3: The trigger pipeline on fixtures
+   :PROPERTIES:
+   :status: proposed
+   :depends_on: VA-P1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] An endpoint agent (VAD, 30 s ring buffer in locked memory, spotter, excerpt) fed WAV streams; hub arbitration across two simulated endpoints (the desk and the living room); verifier; counter rows
+
+*** Verification
+    - test_name: voice_apps_p3_buffer_never_on_disk
+      description: Under a file-system monitor, no audio byte from the ring or the excerpt reaches disk on either side; a rejected excerpt leaves only its counter row
+      status: pending
+    - test_name: voice_apps_p3_arbitration
+      description: The same utterance mixed into two streams 0-1.2 s apart yields one candidate and one session
+      status: pending
+
+** VA-P4: The TV as a screen and speaker
+   :PROPERTIES:
+   :status: proposed
+   :depends_on: VA-P3
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] A webOS Developer-Mode web app that shows a voice session's state and plays the hub's TTS; or, if the operator prefers, SSAP plus a hosted page
+
+*** Verification
+    - test_name: manual, operator-run
+      description: The operator enables Developer Mode and approves the install; the page pairs by a code on the TV screen and plays a fixture reply
+      status: pending
+
+*** Outstanding Tasks
+    - [ ] Operator: switch on the TV's Developer Mode (an LG developer account, the Developer Mode app) and approve the install. Port 9922 was closed on 2026-11-27.
+    - [ ] Operator: check the TV's firmware for the October 2026 pre-auth fix (port 3001 is open)
+
+** VA-P5: A phone as a voice endpoint
+   :PROPERTIES:
+   :status: proposed
+   :depends_on: VA-P3
+   :complexity: high
+   :END:
+
+*** Deliverables
+    - [ ] A native Android endpoint app: a microphone foreground service, VAD, the P1 spotter, pairing by code, and a persistent listening indicator (agreed with mobile-pwa@voice-mgr, D9)
+
+*** Verification
+    - test_name: endpoint app instrumentation tests on fixtures
+      description: Fixture audio injected in place of the microphone gives the P3 results; a live microphone only in sessions the operator starts
+      status: pending
+
+*** Outstanding Tasks
+    - [ ] Operator: choose one of the two phones on m3, give its Android version, and approve the install (D8)
+
+** VA-P6: Household speaker gating
+   :PROPERTIES:
+   :status: proposed
+   :depends_on: VA-S1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] =wakeid= with several profiles and the margin rule (question 1 § 6.2), measured on the household's own enrollment and say-it takes
+
+*** Verification
+    - test_name: PoC/voice-mode/wake-and-voice-id report, multi-profile
+      description: Per speaker, false-reject and confusion rates, with the margin's effect
+      threshold: to be pre-registered and approved
+      status: pending
+
+*** Outstanding Tasks
+    - [ ] Operator: approve each recording run by name; his daughter's takes only with his explicit consent, kept on his devices
+
+** VA-P7: First prototype: Пансион
+   :PROPERTIES:
+   :status: proposed
+   :depends_on: VA-P1 VA-P2 VA-P3 VA-P4 VA-P5 VA-P6
+   :complexity: high
+   :END:
+
+*** Deliverables
+    - [ ] The Пансион voice app, as an Extension: the trigger, the verifier, a Bulgarian call (the cascade talker: voice-stt =bg= → an LLM → a packaged Bulgarian TTS), the TV as screen and speaker, and the phone as the microphone
+
+*** Verification
+    - test_name: manual, operator-run
+      description: The operator and his daughter start, play and end the game; the audit rows show each trigger decision
+      status: pending
+
+*** Outstanding Tasks
+    - [ ] Operator: the game's rules and its start and end phrases (D12)
+
+** VA-I1: Endpoint pairing and registry
+   :PROPERTIES:
+   :status: proposed
+   :depends_on: VA-S1 VA-P7
+   :complexity: high
+   :END:
+
+*** Deliverables
+    - [ ] Pairing by a code shown on both screens, a pinned device key, room labels, capabilities, unpairing
+
+*** Verification
+    - test_name: voice_endpoint_pairing_integration
+      description: A real hub and a real endpoint process; an unpaired key is refused; unpairing revokes at once
+      status: pending
+
+** VA-I2: Voice authority levels in the inbound-policy engine
+   :PROPERTIES:
+   :status: proposed
+   :depends_on: VA-S4
+   :complexity: high
+   :END:
+
+*** Deliverables
+    - [ ] =input_mode=, =speaker_state= and =endpoint= dimensions; the =voice-ambient= and =voice-explicit= policies; proposals for ambient requests
+
+*** Verification
+    - test_name: voice_inbound_policy_resolution
+      description: Ambient input never yields task.create or task.steer; a speaker-gate pass never selects a weaker policy than voice-ambient
+      status: pending
+
+** VA-I3: The [[voice_apps]] part and the voice trigger source
+   :PROPERTIES:
+   :status: proposed
+   :depends_on: VA-S5 VA-S6
+   :complexity: high
+   :END:
+
+*** Deliverables
+    - [ ] Validator, install handler and runtime handler; the voice source adapter; the voice caller adapter for Execution Profiles
+
+*** Verification
+    - test_name: voice_app_extension_install_and_trigger
+      description: Installing the fixture Extension registers its triggers; a fixture utterance starts a session under its narrowed profile; disabling stops acceptance
+      status: pending
+
+** VA-I4: [setup]: plan, approval, owned resources, rollback
+   :PROPERTIES:
+   :status: proposed
+   :depends_on: VA-S5
+   :complexity: high
+   :END:
+
+*** Deliverables
+    - [ ] The setup session, the setup plan inbox item, owned-resource recording with before-values, uninstall in reverse order with conflict listing
+
+*** Verification
+    - test_name: extension_setup_plan_roundtrip
+      description: An operation outside the approved plan is refused; uninstall restores every before-value the user did not change since
+      status: pending
+
+** VA-I5: Escalation by a trusted device
+   :PROPERTIES:
+   :status: proposed
+   :depends_on: VA-I2
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] The proposal inbox item and notification (with notif-routing@voice-mgr); one tap creates the request as the user's own; expiry
+
+*** Verification
+    - test_name: voice_proposal_confirmation
+      description: A spoken "yes" on an ambient endpoint changes nothing; a tap on a trusted device creates exactly the shown request
+      status: pending
+
+** VA-I6: The audit trail (=ah voice log=)
+   :PROPERTIES:
+   :status: proposed
+   :depends_on: VA-I2 VA-I3
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Every trigger decision with its endpoint, app, input mode, verdict, gate score and policy version; the WebUI endpoint page
+
+*** Verification
+    - test_name: voice_log_lists_every_decision
+      description: Accepted and rejected triggers both appear; rejected ones carry no audio and no text
+      status: pending

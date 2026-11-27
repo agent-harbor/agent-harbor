@@ -1,0 +1,35 @@
+#+TITLE: The always-on keyword spotter is specified without a language, so non-English names and triggers are unmeasured
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: agent-harbor =agents= 800af2ad17, =specs/Voice-Activation.md= § Wake detection stages
+  :area: specs/Voice-Activation.md; specs/Slint-Tier1-Launcher-PRD.md (Always-On Leader Keyword); PoC/voice-mode/wake-and-voice-id/
+  :END:
+
+* Observed
+
+  Stage 1 says the spotter "accepts any name through its tokenizer, so a
+  name the user types needs no training run". The model it names,
+  sherpa-onnx KWS =gigaspeech-3.3M=, is trained on English (GigaSpeech).
+  Every measurement behind the vetting rules and the suggestion pool is
+  English: the synthetic set's 8 macOS voices and the developer's 41
+  recordings. No spec states that limit. A user who names the Manager in
+  Bulgarian, or speaks to it in Bulgarian, gets a spotter whose behaviour
+  nothing has measured.
+
+* Expected
+
+  Voice-Activation states the languages the specified spotter covers, and
+  says what happens for a name or speech outside them: refused at naming,
+  warned, or a different spotter. Found while drafting voice-apps question 1,
+  whose first app has a Bulgarian trigger (its VA-P1 measures Bulgarian
+  candidates).
+
+* Evidence
+
+  - =specs/Voice-Activation.md=, stage 1 and vetting rule 3 (a lexicon
+    pronunciation added by hand for Kraken and Rackham).
+  - =PoC/voice-mode/wake-and-voice-id/README.md= and =name-selection.md=:
+    every prompt and every voice is English.
