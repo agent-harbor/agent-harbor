@@ -13648,8 +13648,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // The runway segment's countdown and the hub's account limits
     // (SVSB-AREQ7): a tick asks the hub when its answer is due and redraws
     // the row when an answer arrived or the countdown's minute changed.
-    let mut account_tick = tokio::time::interval(std::time::Duration::from_secs(1));
-    account_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // RA-M4b: no timer of its own. The loop sleeps to the model's next look
+    // (the poll's deadline or the countdown's minute) and wakes on an answer.
 
     // Main event loop - handle PTY events, IPC events, and user input. Re-render only
     // when something happened that could have changed what we display.
@@ -13796,6 +13796,13 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 now,
             )
         };
+        // The account row: a floor keeps a model that keeps answering "now"
+        // from spinning the loop.
+        let account_due = viewer_setup.as_ref().and_then(|(s, _, _)| {
+            s.account_next_look()
+                .map(|d| std::time::Instant::now() + d.max(std::time::Duration::from_millis(100)))
+        });
+        let account_answers = viewer_setup.as_ref().map(|(s, _, _)| s.account_answers());
         let fusion_due = session_watcher_active.then(|| {
             fusion_schedule.next_look(
                 std::time::Instant::now(),
@@ -15789,11 +15796,25 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             }
                         }
                     }
-                    _ = account_tick.tick(), if viewer_setup.is_some() => {
+                    _ = async {
+                        match account_due {
+                            Some(at) => tokio::time::sleep_until(at.into()).await,
+                            None => future::pending::<()>().await,
+                        }
+                    }, if viewer_setup.is_some() => {
                         quiet_wake = true;
                         if let Some((switchable, _, _)) = &mut viewer_setup {
                             needs_redraw |= switchable.tick_account();
                         }
+                    }
+                    // An answer or a pushed change: the redraw below takes the flag.
+                    _ = async {
+                        match &account_answers {
+                            Some(answers) => answers.arrived().await,
+                            None => future::pending::<()>().await,
+                        }
+                    }, if viewer_setup.is_some() => {
+                        quiet_wake = true;
                     }
                     // The terminal took everything queued: draw the frame skipped
                     // while it was busy.

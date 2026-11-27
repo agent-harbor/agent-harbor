@@ -570,6 +570,21 @@ impl SessionUsage {
         self.account.tick(self.current_account().is_some(), self.now_ms())
     }
 
+    /// The signal an answer about the account sets ([`AccountModel::answers`]).
+    pub fn account_answers(&self) -> std::sync::Arc<super::account_popup::Changed> {
+        self.account.answers()
+    }
+
+    /// How long until the account row next needs a look without an answer
+    /// waking the loop ([`AccountModel::next_look`]); `None` when nothing is
+    /// timed.
+    pub fn account_next_look(&self) -> Option<std::time::Duration> {
+        self.account.next_look(
+            self.current_account().is_some(),
+            i64::try_from(self.now_ms()).unwrap_or(i64::MAX),
+        )
+    }
+
     /// The operator opened the account popup: ask again, and for the
     /// alternates.
     pub fn open_account(&self) {

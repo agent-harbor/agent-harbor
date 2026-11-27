@@ -1050,6 +1050,19 @@ impl SwitchableSession {
         self.activity.session_usage().tick_account()
     }
 
+    /// The signal the account answers set; the live loop awaits it instead of
+    /// ticking every second (RA-M4b).
+    pub fn account_answers(&self) -> std::sync::Arc<crate::view_model::account_popup::Changed> {
+        self.activity.session_usage().account_answers()
+    }
+
+    /// How long until [`Self::tick_account`] next has something to do on its
+    /// own: the poll's deadline or the countdown's next minute; `None` when
+    /// nothing is timed.
+    pub fn account_next_look(&self) -> Option<std::time::Duration> {
+        self.activity.session_usage().account_next_look()
+    }
+
     /// Close the open status-row popup; the version popup's requests still
     /// awaited are not asked for any more.
     fn close_status_popup(&mut self) {
