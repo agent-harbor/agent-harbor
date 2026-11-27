@@ -60,6 +60,25 @@ pub enum WorkspaceCommands {
     /// then replaces itself with the agent, preserving that process identity.
     #[command(hide = true)]
     RunOwned(WorkspaceRunOwnedArgs),
+    /// Internal: finish a session subset where `ah branch exec` started it
+    /// (WA3b): park, focus, deliver the cache, verify, and report the branch
+    /// path and the parked set as JSON.
+    #[command(hide = true)]
+    FinishSubset(WorkspaceFinishSubsetArgs),
+}
+
+/// Arguments for `ah agent workspace finish-subset`.
+#[derive(Args, Clone)]
+pub struct WorkspaceFinishSubsetArgs {
+    /// The plan the session-subset store wrote
+    /// (`ah_session_subset::FinishSubsetPlan`).
+    #[arg(long)]
+    pub plan: PathBuf,
+    /// The instance's directory, for an instance with no branch (the
+    /// fallback). Without it the instance is `AH_BRANCH_PATH`, where
+    /// `ah branch exec` shows the branch.
+    #[arg(long)]
+    pub root: Option<PathBuf>,
 }
 
 #[derive(Args, Clone)]
@@ -183,7 +202,44 @@ impl WorkspaceArgs {
             WorkspaceCommands::Preserve(args) => args.run().await,
             WorkspaceCommands::Heartbeat(args) => args.run().await,
             WorkspaceCommands::RunOwned(args) => args.run().await,
+            WorkspaceCommands::FinishSubset(args) => args.run(),
         }
+    }
+}
+
+impl WorkspaceFinishSubsetArgs {
+    /// Carry out the plan at the instance and print the report on stdout.
+    ///
+    /// `specs/Workspace-Repositories.md` § "Preparing a session subset",
+    /// step 2: parking, verification and the cache delivery run inside the
+    /// branch, so they see it where every command launched in it does
+    /// (bound to it under interpose).
+    pub fn run(self) -> anyhow::Result<()> {
+        let root = match self.root {
+            Some(root) => root,
+            None => std::env::var_os(ah_session_subset::finish::ENV_BRANCH_PATH)
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "finish-subset runs inside a branch (`ah branch exec`, which sets \
+                         {}) or is given --root",
+                        ah_session_subset::finish::ENV_BRANCH_PATH
+                    )
+                })?,
+        };
+        anyhow::ensure!(
+            root.is_absolute(),
+            "the instance path {} is not absolute",
+            root.display()
+        );
+        let plan = ah_session_subset::FinishSubsetPlan::read(&self.plan)?;
+        let report = ah_session_subset::finish_subset(&root, &plan, |dir, delivery| {
+            ah_named_starting_points::contraction::import_session_cache(dir, delivery)
+                .map_err(|error| error.to_string())
+        })?;
+        crate::rest_cli::write_stdout_line(serde_json::to_string(&report)?)?;
+        Ok(())
     }
 }
 
