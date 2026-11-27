@@ -490,7 +490,7 @@
 
 ** VP3: Adding back a removed account seals it
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: VP0
    :complexity: medium
    :END:
@@ -500,7 +500,7 @@
     first reproduced in a test on a temporary store.
 
 *** Deliverables
-    - [ ] =ah credentials mint= into a name that has a pending removal
+    - [x] =ah credentials mint= into a name that has a pending removal
           (=pending-removals.json=, written by a removal while the vault
           was locked) drops that pending entry, as the spec already says a
           re-added name does. Seen: =simeon-paunov= was removed 2026-11-08
@@ -520,6 +520,77 @@
 
 *** Verification
     - One test per defect, failing before the fix.
+    - test_name: test_mint_into_a_pending_removal_drops_it_with_the_vault_locked
+      file: crates/ah-cli/tests/credentials_pending_removal_readd.rs
+      description: On a temporary AH_HOME store made by =ah credentials init=, Claude setup tokens are minted and sealed as acct-a and acct-b, then each is removed by =ah credentials --json remove= with no passphrase source and a non-terminal stdin, which reports vault_removal pending and lists both in pending-removals.json. =mint --provider claude --account acct-a --from-stdin=, run with the vault still locked, leaves only acct-b/claude in the ledger. No token reaches the output.
+      status: passing 2026-11-27 (failed before the fix, 2026-11-27: the ledger still listed acct-a/claude and acct-b/claude)
+      falsifying_mutation: With the drop_pending_removal call removed from store_minted_account, this test fails at "the re-minted name's pending removal is dropped" (the pre-fix run is that mutation).
+      vacuity_guard: The first mint is checked to have sealed a vault object, and both removals are checked pending in the ledger before the re-mint.
+    - test_name: test_mint_into_a_pending_removal_drops_it_with_the_vault_unlocked
+      file: crates/ah-cli/tests/credentials_pending_removal_readd.rs
+      description: As above with one account, the re-mint run with AH_VAULT_PASSPHRASE set: the ledger is empty and pending-removals.json is gone, so the drop does not wait for the created > deleted_at check of a later unlocked pass.
+      status: passing 2026-11-27 (failed before the fix, 2026-11-27)
+    - test_name: test_add_and_import_into_a_pending_removal_drop_it_with_the_vault_locked
+      file: crates/ah-cli/tests/credentials_pending_removal_readd.rs
+      description: For =add= and then =import= (each on a fresh store): a Claude account "shared" is minted and removed while locked; an xAI API key (XAI_API_KEY) is stored as grok account acct-g with the vault unlocked (sealed, vault_object checked) and removed while locked. Then =add grok acct-g= / =import grok acct-g= and =add grok shared= / =import grok shared= run with the vault locked: the ledger keeps only shared/claude, so the re-added name is dropped and the same name under another agent is kept.
+      status: passing 2026-11-27 (failed before the fix at the =add= pass, 2026-11-27: the ledger still listed acct-g/grok)
+    - test_name: test_accounts_add_into_a_pending_removal_drops_it_with_the_vault_locked
+      file: crates/ah-cli/tests/credentials_pending_removal_readd.rs
+      description: Claude account acct-a is minted (sealed) and removed while locked; =ah accounts add claude --method setup-token --label acct-a --key-stdin= then stores a pasted setup token with the vault still locked, and the ledger is empty. No token reaches the output.
+      status: passing 2026-11-27 (failed with the =accounts.rs= drop removed, 2026-11-27: the ledger still listed acct-a/claude)
+    - test_name: a_mint_into_an_account_the_vault_lists_drops_its_pending_removal
+      file: crates/ah-cli/tests/vault_account_credentials_e2e.rs
+      description: Workstation A of a simulated fleet (mock relay, simulated Codex sign-in) stores Codex account work and syncs, so the vault lists it as an account (Q85). =ah credentials --json remove codex:work= with the vault locked reports pending. A device-code =mint --provider codex --account work= with the vault unlocked is attached to the vault's account (the registry entry carries a credential entry of A's), the ledger is gone, and the next unlocked sync leaves acct_work_codex untombstoned with A's key file kept.
+      status: passing 2026-11-27 (failed with the =store_attached= drop removed, 2026-11-27: the ledger still listed work/Codex; before the =attached_account= fix the mint itself failed, "Account 'work' last_used time is before created time")
+
+*** Implementation Details
+    - Defect 1 (=mint= into a pending removal), recorded as
+      =issues/2026-11-25-a-mint-into-a-name-removed-while-the-vault-was-locked-leaves-the-pending-removal.org=,
+      closed by deleting that file. Cause, confirmed by the tests above
+      failing before the fix: no store path touched =pending-removals.json=.
+      The only code that removed an entry was =apply_pending_removals=, at
+      the start of an unlocked push reconcile or background pass, and it
+      dropped an entry without a tombstone only when the registry's account
+      had =created= later than =deleted_at=. So =mint=, =add= and =import=
+      alike left the entry (the spec's "a name re-added in the meantime
+      drops the pending entry" was implemented for none of them), and on a
+      store never unlocked without a prompt it stayed for good; a name
+      re-minted into an entry that kept its old =created= would have had a
+      tombstone sealed over it at the next unlocked pass.
+    - Fix: =vault_bridge::drop_pending_removal= removes the entry of that
+      name and agent (and the ledger file once it is empty). Every path that
+      stores a re-added account calls it right after the account is in the
+      registry, with or without an unlocked vault: =store_minted_account=
+      (=mint=, =import --from-browser --mint-tokens=, the token mint of
+      =enroll=); =AcquisitionService::store_acquired= (=add=, including a
+      supplied API key); the =import= command, =import opencode= (static
+      logins) and =import --from-browser=; =custody::take_custody= (a login
+      taken into custody on the proxy store by =add=, =import=, =mint= or
+      =import opencode=); =vault_accounts::store_attached= (=add=,
+      =import= or =mint= into an account the vault still lists, decision
+      Q85 -- the case the issue named: a locked removal seals no
+      tombstone, so the vault keeps listing the account); and =ah accounts
+      add= after an onboarded key or a pasted setup token
+      (=ah_credentials::onboarding= does not know the vault). It runs
+      after the store, so a failed store never loses a removal; a failure
+      to rewrite the ledger fails the command with a message saying the
+      account is stored but its removal is still pending (an unreadable ledger is reported the same way, not
+      skipped). The =created > deleted_at= check in =apply_pending_removals=
+      is kept as a second guard. No spec change: the spec already stated
+      the behaviour (Credential-Minting-and-Sync.md § Deleting an account
+      across devices, "A locked vault").
+    - Found while testing the attach path: =attached_account= stamped
+      =last_used= before building the entry, so a mint into an account the
+      vault lists, with no registry entry of it here (removed while the
+      vault was locked), saved an entry whose =last_used= preceded its
+      =created=; the registry then failed validation on every later load
+      ("last_used time is before created time"). The entry is now built
+      first.
+    - Not covered: the REST onboarding endpoint (=ah-rest-server=, through
+      =ah_credentials::onboarding=) cannot reach =vault_bridge= in =ah-cli=.
+      A name re-added through it is still dropped by the =created >
+      deleted_at= check of the next unlocked pass, since onboarding creates
+      a fresh entry for a removed name.
 
 ** VP4: The proxy's store seals without a prompt (infra)
    :PROPERTIES:

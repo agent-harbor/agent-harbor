@@ -1261,6 +1261,45 @@ pub async fn sync_removal(config: &CredentialsConfig, account: &Account) -> Resu
     Ok(outcome)
 }
 
+/// Drop the pending removal of `account_name` under `agent`, if one is
+/// recorded: the operator has just stored that name again (`mint`, `add`,
+/// `import`, or a proxy store taking the login into custody). Every path that
+/// stores a re-added account calls this after the account is in the registry,
+/// with or without an unlocked vault, so no later unlocked pass can seal a
+/// tombstone over the account (`specs/Credential-Minting-and-Sync.md` §
+/// Deleting an account across devices, "A locked vault"). The
+/// `created > deleted_at` check of [`apply_pending_removals`] stays as a second
+/// guard; it alone misses a name re-minted into an entry that kept its old
+/// `created`.
+///
+/// Called after the store and not before it, so a failed store never loses a
+/// removal; an error here is returned so the operator sees that the removal is
+/// still pending although the account was stored. Returns whether an entry
+/// was dropped.
+pub fn drop_pending_removal(
+    config: &CredentialsConfig,
+    account_name: &str,
+    agent: &AgentSoftware,
+) -> Result<bool> {
+    // A ledger that cannot be read (unparseable, unreadable) or rewritten is
+    // reported, never skipped: the account is stored either way, and the
+    // message says the removal may still be sealed over it.
+    let still_pending = || {
+        format!(
+            "{} is stored, but its earlier removal is still pending in {PENDING_REMOVALS_FILE}",
+            account_label(account_name, agent)
+        )
+    };
+    let mut pending = read_pending_removals(config).with_context(still_pending)?;
+    let before = pending.len();
+    pending.retain(|p| !(p.account.name == account_name && p.account.agent == *agent));
+    if pending.len() == before {
+        return Ok(false);
+    }
+    write_pending_removals(config, &pending).with_context(still_pending)?;
+    Ok(true)
+}
+
 /// Seal the removals recorded while the vault was locked. Called with an
 /// unlocked `vault` at the start of a push reconcile and of a background sync
 /// pass. Returns the labels sealed. A removal whose name was re-added since is

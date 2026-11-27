@@ -3688,12 +3688,17 @@ pub fn attached_account(
     authorization: &AttachAuthorization,
     serves: HolderServes,
 ) -> Account {
-    let now = Utc::now();
-    let device = this_host_device_id(config).unwrap_or_default();
+    // The entry first, then `now`: with no registry entry (the operator
+    // removed it while the vault was locked, so no tombstone hides the
+    // vault's account) `Account::new` stamps `created`, and `last_used` (set
+    // to `now` below) must not precede it, or the registry fails validation
+    // on its next load and every command refuses it.
     let mut account = existing
         .registry_entry
         .clone()
         .unwrap_or_else(|| Account::new(existing.name.clone(), existing.agent));
+    let now = Utc::now();
+    let device = this_host_device_id(config).unwrap_or_default();
     account.vault = None;
     account.holder = None;
     account.status = AccountStatus::Active;
@@ -3814,6 +3819,10 @@ pub async fn store_attached(
         .retain(|entry| !(entry.name == account.name && entry.agent == account.agent));
     registry.accounts.push(account.clone());
     save_registry(config, &registry).await.context("save the credential registry")?;
+    // The name is stored again: a removal of it recorded while the vault was
+    // locked must not be sealed over the attached credential. The vault still
+    // lists the account exactly because that removal sealed no tombstone.
+    crate::credentials::vault_bridge::drop_pending_removal(config, &account.name, &account.agent)?;
     drop(lock);
     let recorded = publish_one(config, account, vault_passphrase, None).await?;
     Ok((key_file, recorded))

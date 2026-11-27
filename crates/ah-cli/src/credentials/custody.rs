@@ -283,6 +283,9 @@ pub async fn take_custody(
     let held = custody::commit_custody(config, account, payload, device)
         .await
         .context("store the held login")?;
+    // The name is stored again: a removal of it recorded while the vault was
+    // locked must not be sealed over the held login.
+    crate::credentials::vault_bridge::drop_pending_removal(config, &held.name, &held.agent)?;
     let holder = held.holder.clone().expect("custody writes a holder record");
 
     let credentials_dir = config.storage_dir().context("resolve the credentials directory")?;

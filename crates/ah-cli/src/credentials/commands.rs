@@ -4091,6 +4091,9 @@ async fn import_account(
     // Store in registry
     registry.add_account(account.clone()).await?;
     registry.save().await?;
+    // The name is stored again: a removal of it recorded while the vault was
+    // locked must not be sealed over the imported account.
+    vault_bridge::drop_pending_removal(config, &account.name, &account.agent)?;
 
     // Write credential file
     let kdf = if encrypted {
