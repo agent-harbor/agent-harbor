@@ -13,10 +13,11 @@ manager =fsa-mgr= = =m1-mini:claude:37dcc191=):
 
 | Host              | Queue                                   | Notes                                                                                     |
 |-------------------+-----------------------------------------+-------------------------------------------------------------------------------------------|
-| gpu-server-002    | FSA0 FSA3 FSA4 FSA5 FSA6 FSA10 FSA11 FSA13 FSA10b FSA12 FSA8 FSA9 | platform-neutral Rust; the OSS hub it targets runs on macbook-2012 (on high-mem-server until 2026-11-01) |
+| gpu-server-002    | FSA0 FSA3 FSA4 FSA5 FSA6 FSA10 FSA11 FSA13 (not its memory item) FSA10b FSA12 FSA8 FSA9 | platform-neutral Rust; the OSS hub it targets runs on macbook-2012 (on high-mem-server until 2026-11-01) |
 | nixos-ci-bare-002 | FSA1 FSA2 FSA7 FSA7b                    | import audit and converter fixes against the Linux stores; then resume                    |
 | m4                | FSA2m                                   | macOS-only stores: AntiGravity =.db= conversations, Cursor; launched when FSA1 is completed |
 | eli-pc            | FSA2w                                   | Windows paths and stores; launched by hand (psmux) when FSA1 is completed                  |
+| nixos-ci-bare-003 | FSA13 (memory item only)                | new driver 2026-11-27 (operator rule: a driver per separable line); 125 GiB RAM; coordination partner session-archive@fsa-mgr on gpu-server-002 |
 
 * Introduction
 :PROPERTIES:
@@ -6513,7 +6514,7 @@ its own owners; a shared ledger for replicas (stated limits).
 
 ** FSA13: Hub: import writes never block request handling
 :PROPERTIES:
-:status: completed
+:status: in_progress
 :depends_on: FSA5 FSA6
 :complexity: medium
 :END:
@@ -6551,7 +6552,7 @@ and the hub on macbook-2012 runs the fix (a =NEEDS-OPERATOR= hub upgrade).
   batches or off the request path. Auth reads never wait behind them. If a
   server-side admission limit on imports is needed, Fleet-Session-Archive.md
   §3 "Bulk import" states it. Spec amended first.
-- [X] Memory: the hub's RSS under a backfill stays bounded, with the bound
+- [ ] Memory: the hub's RSS under a backfill stays bounded, with the bound
   stated, or the growth is explained. (Partly: one rebuild in memory at a
   time; the hub's 1.1 GiB growth is not reproduced locally, see below.)
   Measured 2026-11-25 on gpu-server-002 from this host's sessions in a
@@ -6570,7 +6571,10 @@ and the hub on macbook-2012 runs the fix (a =NEEDS-OPERATOR= hub upgrade).
   =M_ARENA_MAX=); the bound, about 500 MiB, is in Fleet-Session-Archive.md
   §4 "Memory while indexing". Not yet run with a release =ah= built from
   this tree (the build was paused for disk); the hub confirms the bound in
-  FSA8's first backfill.
+  FSA8's first backfill. — Reopened 2026-11-27 (fsa-mgr): the bound is not yet shown on a build
+  of this tree, and no test fails without it. Moved to a new driver on
+  nixos-ci-bare-003 (executor table): find what grew, bound it, with a
+  test that fails without the bound.
 - [X] Blind-index growth: rows and bytes per indexed session are measured
   and compared with the spec (Encrypted-Chat-History-Database.md). A
   capacity estimate for the fleet's history (about 65 GB of native stores)
