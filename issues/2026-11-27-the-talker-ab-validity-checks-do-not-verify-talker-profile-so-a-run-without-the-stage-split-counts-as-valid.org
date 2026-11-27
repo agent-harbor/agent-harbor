@@ -1,0 +1,36 @@
+#+TITLE: The talker A/B validity checks do not verify TALKER_PROFILE, so a run without the stage split counts as valid
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: agent-harbor =agents=, =PoC/voice-mode/latency/talker_cpushares_ab.py= (=validity()=)
+  :area: PoC/voice-mode/latency/talker_cpushares_ab.py; PoC/voice-mode/latency/talker_cpushares_ab_prereg.json
+  :END:
+
+* Observed
+
+  The CPU-weight A/B pre-registers the TALKER_PROFILE stage split (llm,
+  tts, token2wav per reply) among what the export records. =validity()=
+  checks the blocks, the arms, cpu-shares, the prompts, the gpu2 lock, the
+  talker's clients and sources, and container restarts, but not that the
+  talker logged profile lines.
+
+  The first-delta re-run (pre-registration =58daf30cf7d=, branch
+  =vuc-chunk=) ran against a talker deployed without =TALKER_PROFILE=1=.
+  The checker exited 0, yet the stage split it was meant to report is
+  empty, so the run cannot separate the top-up's cost from the host's
+  contention. This was the driver's deployment slip; the checker should
+  have refused it.
+
+* Expected
+
+  =validity()= reports a problem when a block's replies carry no
+  =profile= stages, or the talker's =/health= does not show profiling on,
+  whenever the pre-registration lists the stage split.
+
+* Evidence
+
+  - The re-run's results commit =472f4b792ff= on =vuc-chunk=: "The deploy
+    ran without TALKER_PROFILE=1, so the stage split cannot separate the
+    top-up's cost from the host's contention. The checker exits 0."

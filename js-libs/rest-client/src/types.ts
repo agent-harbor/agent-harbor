@@ -1944,6 +1944,28 @@ export interface SessionAccountSwitchedEvent {
   timestamp: number;
 }
 
+/**
+ * The session host's **publication** of the session's prevented-halts count
+ * (`specs/Prevented-Halts-Metric.md` PHM-AREQ1). Matches the Rust
+ * `SessionPreventedHaltsEvent`.
+ *
+ * Derived state, not a source event: the Agent Harbor daemon (or the process
+ * hosting the session) folds the session's qualifying objective events through
+ * `ah_analytics::SessionPreventedHalts` and publishes the resulting number on
+ * the session event stream. The WebUI holds the last `count` it was given and
+ * renders it; it never counts events itself, and there is no second copy of
+ * the selection or dedup rule in TypeScript.
+ *
+ * Being a level and not an increment, the last publication received wins.
+ */
+export interface SessionPreventedHaltsEvent {
+  type: 'prevented_halts';
+  /** Deduplicated prevented-halt episodes attributed to the session. */
+  count: number;
+  /** Unix timestamp of the event whose fold produced this count. */
+  timestamp: number;
+}
+
 export type SessionEvent =
   | StatusEvent
   | LogEvent
@@ -1973,7 +1995,8 @@ export type SessionEvent =
   | WireToolUseEvent
   | WireToolResultEvent
   | LlmUsageEvent
-  | SessionActivityObservationEvent;
+  | SessionActivityObservationEvent
+  | SessionPreventedHaltsEvent;
 
 /**
  * The agent's reasoning as the server publishes it on

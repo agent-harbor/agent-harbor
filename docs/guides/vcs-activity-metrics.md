@@ -1,6 +1,6 @@
 # VCS Activity Metrics in Prometheus and Grafana
 
-<!-- cspell:words promtool numstat mailmap otlp dedup -->
+<!-- cspell:words promtool numstat mailmap otlp dedup openpgp signingkey -->
 
 The Agent Harbor daemon keeps a mirror of every remote of your repositories.
 With **VCS activity metrics** turned on, it counts from those mirrors, for
@@ -47,6 +47,46 @@ Check what the daemon computed, and what it would export, locally:
 ah vcs-activity show --window 30d --by repo,author
 ah vcs-activity show --format json
 ah vcs-activity status
+```
+
+## Authors
+
+One person often commits from several addresses. List the addresses and
+keys that identify a person, and their changes count under one `author`
+label, the key you choose:
+
+```toml
+[vcs-activity-metrics.authors.alice]
+display-name = "Alice"
+emails = ["alice@work.example", "alice@home.example"]
+ssh-keys = ["SHA256:6ETA5mcqxLoF4kKOUNva6H7SW823AcZ12RHaN/D3kKM"]
+openpgp-keys = ["98495F57B1A58A5CEECCCA7379382D0B41C919BA"]
+forge-accounts = ["github:12345"]
+```
+
+- A commit is attributed by its signing key first (SSH, then OpenPGP), then
+  by a forge account read from a GitHub or GitLab no-reply address
+  (`12345+alice@users.noreply.github.com` is `github:12345`), then by its
+  email after the repository's `.mailmap`. A commit whose key and email name
+  two different authors counts for the key's author, and is counted in
+  `ah_vcs_activity_identity_conflicts`.
+- Signatures are read from the commit, not verified: no `gpg` or
+  `ssh-keygen` runs. A key in a commit is a claim, like an email.
+- Your own global `user.email` and `user.signingkey` are the author `self`
+  unless one of your configured authors names them.
+- An author key is 1 to 64 characters of `a-z`, `0-9`, `.`, `_` and `-`.
+  The tables are read from your user file (or the system file) only, never
+  from a repository.
+
+The same registry can be edited from the command line. Configured authors
+win over these:
+
+```sh
+ah vcs-activity authors add bob --display-name Bob --email bob@example.com
+ah vcs-activity authors link bob --ssh-key SHA256:...
+ah vcs-activity authors unlink --email bob@example.com
+ah vcs-activity authors list
+ah vcs-activity authors conflicts
 ```
 
 ## The series
@@ -152,5 +192,6 @@ ah vcs-activity show --format prometheus > /var/lib/node_exporter/ah_vcs.prom.tm
 
 What leaves the machine is aggregate counts under the labels above: never a
 commit id, message, path, branch name or signing key. The `author` label is
-an email unless you set `unresolved-authors = "other"` or `"drop"`. The
+an author key you registered, or an email unless you set
+`unresolved-authors = "other"` or `"drop"`. The
 counts are never part of Agent Harbor's public telemetry badges.

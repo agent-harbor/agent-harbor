@@ -1116,6 +1116,7 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::LlmUsage(_) => "llm_usage",
         SessionEvent::AgentSessionReport(_) => "agent_session_report",
         SessionEvent::LlmUsageTiming(_) => "llm_usage_timing",
+        SessionEvent::PreventedHalts(_) => "prevented_halts",
     }
 }
 
@@ -1277,6 +1278,16 @@ fn account_choice_cli_args(session: &Session) -> anyhow::Result<Vec<String>> {
 /// stored setting that does not parse, or one on a session that also resumes
 /// a branch (which ends the launcher's options itself) is an error: the agent
 /// is not started as some other conversation than the one named.
+/// Whether the execution contract a session launches under was admitted for
+/// the launch caller `manager`: the one test of "this is a Manager session"
+/// that holds whatever labels or settings the request carried.
+fn contract_is_manager_launch(contract: Option<&crate::admission::AdmittedContract>) -> bool {
+    contract.is_some_and(|contract| {
+        contract.stored.caller_kind
+            == ah_rest_api_contract::execution_profiles::LaunchCallerKind::Manager.as_str()
+    })
+}
+
 fn manager_feed_cli_args(
     session: &Session,
     launched_by_manager: bool,
@@ -3063,6 +3074,85 @@ impl TaskExecutor {
         });
         env_vars.extend(entries);
         Ok(())
+    }
+
+    /// The environment [`Self::push_manager_credential_env`] gives session
+    /// `session_id` of `org_id`, read from the session's stored execution
+    /// contract as a launch reads it: a test's window onto what a launch
+    /// would hand the agent.
+    #[cfg(feature = "test-support")]
+    pub async fn manager_credential_env_for_test(
+        &self,
+        org_id: &str,
+        session_id: &str,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        let tenant = ah_local_db::TenantContext::new(
+            ah_local_db::TenantId::new(org_id).map_err(|error| anyhow::anyhow!("{error}"))?,
+        );
+        let task_id = ah_local_db::SessionStore::for_database(self.db.as_ref(), &tenant)
+            .get(session_id)
+            .await?
+            .and_then(|record| record.task_id);
+        let contract =
+            crate::admission::contract_for_launch(&self.db, org_id, session_id, task_id.as_deref())
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let mut env = Vec::new();
+        self.push_manager_credential_env(&mut env, session_id, org_id, contract.as_ref());
+        Ok(env)
+    }
+
+    /// FM23 (B38): the Manager session's credentials for the ordinary CLI,
+    /// `AH_JWT` and `AH_API_BASE_URL`, appended after the session capability
+    /// environment so no override can substitute them. Only a session whose
+    /// execution contract was admitted for the launch caller `manager` gets
+    /// them; any other session's environment is left as it is. A launch that
+    /// cannot be given them (no URL a session reaches the server by, no
+    /// signing key, no installer) goes without and logs why; the credential
+    /// itself is never logged. The credential lives as long as the session's
+    /// capability token and is minted anew by every launch, relaunch
+    /// included.
+    fn push_manager_credential_env(
+        &self,
+        env_vars: &mut Vec<(String, String)>,
+        session_id: &str,
+        org_id: &str,
+        contract: Option<&crate::admission::AdmittedContract>,
+    ) {
+        let Some(credentials) = self
+            .session_capabilities
+            .as_ref()
+            .and_then(|capabilities| capabilities.manager_credentials())
+        else {
+            return;
+        };
+        if !contract_is_manager_launch(contract) {
+            return;
+        }
+        // Whatever the operator's overrides or the launch plan put under these
+        // names is not the Manager's credential.
+        env_vars.retain(|(key, _)| {
+            key != crate::manager_consent::MANAGER_JWT_ENV
+                && key != crate::manager_consent::API_BASE_URL_ENV
+        });
+        let principal = contract.and_then(|contract| contract.stored.principal.as_deref());
+        match credentials.environment(session_id, org_id, principal) {
+            Ok(entries) => {
+                // The session and organization only: the credential is a
+                // secret and is never logged, nor is its payload.
+                info!(
+                    session_id = %session_id,
+                    org_id = %org_id,
+                    "minted Manager session credentials (AH_JWT, AH_API_BASE_URL)"
+                );
+                env_vars.extend(entries);
+            }
+            Err(why) => warn!(
+                session_id = %session_id,
+                org_id = %org_id,
+                "no Manager session credentials: {why}; the session's CLI has no credential"
+            ),
+        }
     }
 
     /// Create a new task executor with command tracing option.
@@ -4865,6 +4955,12 @@ impl TaskExecutor {
             session_id,
             launch_context.contract.as_ref(),
         )?;
+        self.push_manager_credential_env(
+            &mut env_vars,
+            session_id,
+            session.session.org_id.as_deref().unwrap_or(ah_local_db::DEFAULT_TENANT_ID),
+            launch_context.contract.as_ref(),
+        );
         // The relaunch runs in the session's own output mode: a session first
         // launched `--non-interactive` takes the pending turn and exits, as its
         // first launch did. A relaunch with no turn to deliver has nothing to
@@ -6929,6 +7025,16 @@ impl TaskExecutor {
             session_id,
             launch_context.contract.as_ref(),
         )?;
+        self.push_manager_credential_env(
+            &mut env_vars,
+            session_id,
+            internal_session
+                .session
+                .org_id
+                .as_deref()
+                .unwrap_or(ah_local_db::DEFAULT_TENANT_ID),
+            launch_context.contract.as_ref(),
+        );
         // Reporting is a resolved launch fact, even when this SDK session's
         // ledger lives on a different host from its launcher. Scope the
         // snapshot to this id so a nested launch cannot inherit it as its own.
@@ -7322,10 +7428,7 @@ impl TaskExecutor {
 
         // The Manager's baseline conversation (`manager_feed_cli_args`):
         // after every other launcher argument, since it ends them with `--`.
-        let launched_by_manager = launch_context.contract.as_ref().is_some_and(|contract| {
-            contract.stored.caller_kind
-                == ah_rest_api_contract::execution_profiles::LaunchCallerKind::Manager.as_str()
-        });
+        let launched_by_manager = contract_is_manager_launch(launch_context.contract.as_ref());
         extra_cli_args.extend(
             manager_feed_cli_args(
                 &internal_session.session,
@@ -11909,6 +12012,26 @@ async fn ingest_event_frame(
     event: &SessionEvent,
 ) -> bool {
     use ah_local_db::AdmitOutcome;
+    // A derived publication (PHM-AREQ1's prevented-halts level) is not source
+    // data and must never become a durable row, so it is refused here, before
+    // either branch: returning `false` makes the caller release the sequence
+    // number it had assigned, exactly as it does for a dropped frame, so the
+    // cumulative-ack space stays gap-free over the frames that ARE delivered
+    // and the NEXT frame simply takes that number. The ingest helpers refuse
+    // it again on their own (`gateway_event_ingest::is_derived_publication`),
+    // which is what protects every other caller of theirs; this early return
+    // exists so the refusal also gets the sequence bookkeeping right on the
+    // ungated path, whose branch below cannot distinguish an append error from
+    // a refusal.
+    if crate::gateway_event_ingest::is_derived_publication(event) {
+        warn!(
+            session = %session_id,
+            seq,
+            event_kind = session_event_kind(event),
+            "recorder ingest: derived publication not appended (computed state, never durable)"
+        );
+        return false;
+    }
     match gate {
         None => {
             if let Err(e) = crate::gateway_event_ingest::ingest_durably(
@@ -13361,6 +13484,7 @@ pub(crate) fn executor_branch_create(
 ) -> ah_core::branch_ops::BranchCreate {
     ah_core::branch_ops::BranchCreate {
         branch_id: Some(branch_id.to_string()),
+        name: None,
         working_copy: Some(working_copy.to_string()),
         fs_snapshots: fs_snapshots.map(str::to_string),
         cwd: Some(source.to_path_buf()),
