@@ -66,25 +66,30 @@ pub fn cell_modifiers(cell: &vt100::Cell) -> Modifier {
 /// session viewer follows the same rule, `specs/ah-agent-record.md` § 7.2).
 ///
 /// A cell draws its first character, which ratatui lays out over both
-/// columns of a wide cell. A wide cell holding more than one character (a
-/// character the parser made wide with VARIATION SELECTOR-16, or an emoji
-/// cluster: a ZWJ sequence, an emoji with a skin-tone modifier, a flag)
-/// draws them all, which ratatui lays out as one grapheme two columns wide,
-/// when `unicode-width` measures them two columns wide and `in_last_column`
-/// is false: its first character alone can be one column wide (`❤` of
-/// `❤️‍🔥`, a regional indicator). A ZWJ the cluster ends with is left out,
-/// so ratatui does not join the next cell's character to it. A caller whose
-/// parser is wider than the grid the cell was laid out on passes
-/// `in_last_column` for that grid's last column, where the cell was one
-/// column wide. An empty cell, or one starting with a control character,
-/// draws a blank.
+/// columns of a wide cell, or its full grapheme cluster (with any trailing
+/// ZWJ trimmed so ratatui does not join the next cell's character to it)
+/// whenever `unicode-width` agrees with the cell's expected display width
+/// (`2` when `cell.is_wide() && !in_last_column`, else `1`).
+///
+/// That preserves both wide multi-codepoint clusters (VARIATION SELECTOR-16
+/// emoji presentation like `⚠️`, ZWJ sequences like `❤️‍🔥`, skin-tone
+/// modifiers, flags) and narrow width-1 clusters (VARIATION SELECTOR-15 text
+/// presentation like Qwen's `◆\u{fe0e}` headings, or combining diacritical
+/// marks like `e\u{0301}`), while still clamping wide clusters in the last
+/// column (`in_last_column == true`) to their 1-column base glyph. An empty
+/// cell, or one starting with a control character, draws a blank.
 #[must_use]
 pub fn cell_symbol(cell: &vt100::Cell, in_last_column: bool) -> &str {
     let contents = cell.contents();
     match contents.chars().next() {
-        Some(c) if !c.is_control() && cell.is_wide() && contents.len() > c.len_utf8() => {
+        Some(c) if !c.is_control() && contents.len() > c.len_utf8() => {
             let cluster = contents.trim_end_matches('\u{200d}');
-            if !in_last_column && unicode_width::UnicodeWidthStr::width(cluster) == 2 {
+            let expected_width = if cell.is_wide() && !in_last_column {
+                2
+            } else {
+                1
+            };
+            if unicode_width::UnicodeWidthStr::width(cluster) == expected_width {
                 cluster
             } else {
                 &contents[..c.len_utf8()]
@@ -165,4 +170,30 @@ pub fn render_ansi_to_grid(ansi: &[u8], w: u16, h: u16) -> CellGridSnapshot {
         rows.push(line.trim_end().to_string());
     }
     CellGridSnapshot { rows, bold_cells }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cell_symbol_preserves_vs15_and_combining_marks_in_narrow_cells() {
+        let mut parser = vt100::Parser::new(2, 20, 0);
+        parser.process("  \u{25c6}\u{fe0e} Heading\r\ne\u{0301} \u{26a0}\u{fe0f}!".as_bytes());
+        let screen = parser.screen();
+
+        let diamond = screen.cell(0, 2).expect("diamond cell");
+        assert!(!diamond.is_wide());
+        assert_eq!(cell_symbol(diamond, false), "\u{25c6}\u{fe0e}");
+
+        let accented = screen.cell(1, 0).expect("accented cell");
+        assert!(!accented.is_wide());
+        assert_eq!(cell_symbol(accented, false), "e\u{0301}");
+
+        let warning = screen.cell(1, 2).expect("warning cell");
+        assert!(warning.is_wide());
+        assert_eq!(cell_symbol(warning, false), "\u{26a0}\u{fe0f}");
+        // Clamped to its 1-column base glyph when at the last column.
+        assert_eq!(cell_symbol(warning, true), "\u{26a0}");
+    }
 }
