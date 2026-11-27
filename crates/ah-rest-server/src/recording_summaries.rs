@@ -2515,6 +2515,118 @@ mod tests {
         assert_eq!(released.recording_seq, 6);
     }
 
+    /// 25.2 guard (HHP-M6 review): a usage fill folds a session's recording
+    /// from its start again (its row has no usage fold at its position, as
+    /// a list's cost asks for). For a session the startup reconciler marked
+    /// interrupted (its recording's status event and its store row), and
+    /// for one stopped through the store alone, while parked, the fill
+    /// leaves the wait state and the listed status as they were: the row's
+    /// guard refuses every event at or below its mark, so nothing is applied
+    /// twice, and the status is the store's.
+    #[tokio::test]
+    async fn a_usage_fill_keeps_an_ended_sessions_wait_state_and_status() {
+        use ah_rest_api_contract::SessionEvent;
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, maintainer, registry) = maintained(tmp.path()).await;
+        let pool = db.pool();
+        assert!(
+            crate::budget::price_table().is_ok(),
+            "premise: a fill needs prices"
+        );
+        let sessions = ["interrupted", "stopped"];
+        for session_id in sessions {
+            ah_local_db::models::test_insert_minimal_session_row(
+                pool,
+                session_id,
+                ah_local_db::DEFAULT_TENANT_ID,
+            )
+            .await
+            .expect("session row");
+            sqlx::query("UPDATE sessions SET status = 'running' WHERE id = ?")
+                .bind(session_id)
+                .execute(pool)
+                .await
+                .expect("running");
+            for event in [
+                SessionEvent::status(SessionStatus::Running, 1_000),
+                SessionEvent::session_awaiting_input("stop-hook", 2_000),
+            ] {
+                registry.append_event(session_id, &event).expect("append");
+            }
+        }
+        // The reconciler's interruption: its status event, then the row.
+        registry
+            .append_event(
+                "interrupted",
+                &SessionEvent::status(SessionStatus::Interrupted, 3_000),
+            )
+            .expect("interrupted");
+        sqlx::query("UPDATE sessions SET status = 'interrupted' WHERE id = 'interrupted'")
+            .execute(pool)
+            .await
+            .expect("interrupted row");
+        maintainer.settle().await;
+        // A stop the store made, with no recording event.
+        sqlx::query("UPDATE sessions SET status = 'stopped' WHERE id = 'stopped'")
+            .execute(pool)
+            .await
+            .expect("stopped row");
+        crate::wait_state::set_status_now(pool, "stopped", SessionStatus::Stopped)
+            .await
+            .expect("stopped wait state");
+
+        let wait_of = |session_id: &'static str| async move {
+            ah_local_db::SessionWaitStateStore::get(pool, session_id)
+                .await
+                .expect("read")
+                .expect("wait-state row")
+        };
+        let mut before = Vec::new();
+        for session_id in sessions {
+            let summary =
+                RecordingSummaries::get(pool, session_id).await.expect("read").expect("summary");
+            before.push((wait_of(session_id).await, summary));
+        }
+        assert_eq!(before[0].0.status.as_deref(), Some("interrupted"));
+        assert_eq!(before[1].0.status.as_deref(), Some("stopped"));
+
+        // No usage fold at the rows' positions (a build before it, or a
+        // restart that let the ledgers go): a fill folds from the start.
+        sqlx::query("UPDATE recording_summaries SET usage_fold = NULL, usage_window = NULL")
+            .execute(pool)
+            .await
+            .expect("clear usage folds");
+        maintainer.forget_usage_ledgers();
+        for session_id in sessions {
+            // What `Self::fill_usage` does for one session.
+            maintainer.usage_wanted.lock().unwrap().insert(session_id.to_string());
+            maintainer.notify(session_id);
+            maintainer.settle().await;
+            maintainer.usage_wanted.lock().unwrap().remove(session_id);
+        }
+
+        for (session_id, (wait, summary)) in sessions.into_iter().zip(before) {
+            let after =
+                RecordingSummaries::get(pool, session_id).await.expect("read").expect("summary");
+            assert!(
+                after.usage_fold.is_some(),
+                "premise: {session_id}'s fill folded its usage from the start"
+            );
+            let wait_after = wait_of(session_id).await;
+            // Every write raises `version` and `updated_at`: an equal row was
+            // not written.
+            assert_eq!(
+                wait_after, wait,
+                "{session_id}'s wait state is untouched by the fill"
+            );
+            assert_eq!(
+                (after.status.as_deref(), after.status_at.as_deref(), after.folded_offset),
+                (summary.status.as_deref(), summary.status_at.as_deref(), summary.folded_offset),
+                "{session_id}'s listed status"
+            );
+        }
+    }
+
     /// HHP-M5 I10: the rows of the folds that finished decoding while the
     /// fold writer waited commit in one transaction, each session's row its
     /// own (its wait state advanced from its own recording).
