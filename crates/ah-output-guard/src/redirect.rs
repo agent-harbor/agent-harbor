@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::retention::rotated_path;
+use crate::retention::{ActiveLog, rotated_path};
 
 /// Errors that can occur during file redirection.
 #[derive(Debug, Error)]
@@ -92,6 +92,9 @@ pub struct FileRedirect {
     part_limit: Option<usize>,
     /// Bytes in the part being written, including its rotation marker.
     part_bytes: usize,
+    /// Keeps the log out of its own process's budget while it is written
+    /// ([`crate::retention::trim_own_logs`]); `None` for a log outside it.
+    active: Option<ActiveLog>,
 }
 
 /// The smallest part a capped log rotates at, so a rotation marker always
@@ -136,6 +139,7 @@ impl FileRedirect {
             bytes_written: 0,
             part_limit: None,
             part_bytes: 0,
+            active: None,
         })
     }
 
@@ -204,6 +208,12 @@ impl FileRedirect {
 
         self.bytes_written = self.bytes_written.saturating_add(data.len());
         Ok(data.len())
+    }
+
+    /// Protects this log from its process's budget until the redirect is
+    /// finished or dropped.
+    pub(crate) fn mark_active(&mut self) {
+        self.active = Some(ActiveLog::new(self.path.clone()));
     }
 
     fn write_to_part(&mut self, data: &[u8]) -> Result<(), RedirectError> {
