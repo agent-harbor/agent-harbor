@@ -23,7 +23,7 @@ Every authoritative requirement in `specs/Manager-Agent.md` (`FM-AREQ1` through 
 
 - `FM0`: Specification & Prompt Alignment (`FM-AREQ1`..`FM-AREQ31`, Three-Part Manager Context, Fork-to-Distill, Executive Reviews, Competitive Matrix)
 - `FM1`: Workspace Index, Org-Mode Manager Journal Linter & Config (`FM-AREQ12`, `FM-AREQ15`)
-- `FM2`: File-Group Delta Watchers, `--seed-from` Cross-Agent Context Cloning & Notification Routing (`FM-AREQ8`, `FM-AREQ12`)
+- `FM2`: Scoped Manager Seeds (`FM-AREQ23`); `--until-event` and the proxy re-arm (`FM-AREQ14`) wait for spec approval (re-planned 2026-11-27)
 - `FM3`: Two-Tier Persistent Manager (`@fleet-manager` & `@<plan-slug>`), 4-Stage Initiative Pipeline, Cross-Campaign Conflict Detection, Operational Problem Solving & Reorganization (`FM-AREQ1`, `FM-AREQ2`, `FM-AREQ3`, `FM-AREQ4`, `FM-AREQ5`, `FM-AREQ14`, `FM-AREQ19`, `FM-AREQ27`, `FM-AREQ31`)
 - `FM4`: Fork-from-Main-Manager Execution (`--loop smart`), Gate-Then-Nudge Journal Exit Contract & Pre-Teardown Experience Preservation (`FM-AREQ12`, `FM-AREQ13`)
 - `FM5`: `Fork-to-Distill` Operator Statement Capture & Post-Hoc Review Sidebar (`FM-AREQ7`, `FM-AREQ11`, `FM-AREQ12`, `FM-AREQ13`)
@@ -54,7 +54,7 @@ Execution follows the operator's schedule below. The =:depends_on:= properties a
 | Wave | Milestone(s) | Scope |
 |------+--------------+-------|
 | Wave 1 | `FM1` | Consume verified `FM1P`; finish Workspace Index, declarative Org schemas, journal lint, and configuration integration. |
-| Wave 2 | `FM2` | File-group delta watchers, cross-agent context seeding, and notification routing after `FM1`. |
+| Wave 2 | `FM2` | Scoped Manager seeds after `FM1` (re-planned 2026-11-27). |
 | Wave 3 | `FM3` | Two-tier persistent Manager and initiative coordination after `FM2`. |
 | Wave 4 | `FM4` ∥ `FM6` ∥ `FM8` ∥ `FM11` | Execution forks, autonomy, capacity signals, and variants/intake once each milestone's dependencies are complete. |
 | Wave 5 | `FM5` ∥ `FM7` ∥ `FM9` | Distillation, session review/rewind, and inbox/navigation once each milestone's dependencies are complete. |
@@ -87,7 +87,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 - [X] FM0: Specification and Prompt Alignment for Fleet & Campaign Manager
 - [X] FM1P: oq Consumer Compatibility and Display Projections
 - [ ] FM1: Workspace Index, Declarative Org-Mode Manager Journal Schema Enforcer & Config
-- [ ] FM2: File-Group Delta Watchers, Cross-Agent Context Cloning & Notification Routing
+- [ ] FM2: Scoped Manager Seeds
 - [ ] FM3: Two-Tier Persistent Manager, Initiative Pipeline, Conflict Detection & Reorganization
 - [ ] FM4: Fork-from-Main-Manager Execution (--loop smart) & Pre-Teardown Experience Preservation
 - [ ] FM5: Fork-to-Distill Operator Statement Capture & Post-Hoc Review Sidebar
@@ -894,82 +894,119 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - =crates/ah-cli/tests/spec_bootstrap_and_journal_lint.rs= — Real-CLI bootstrap-index and journal/milestone lint coverage
     - =crates/ah-cli/tests/workflow_engine.rs= — =/spec bootstrap-index= router and loop coverage
 
-** FM2: File-Group Delta Watchers, Cross-Agent Context Cloning & Notification Routing
+** FM2: Scoped Manager Seeds
    :PROPERTIES:
    :status: planned
    :depends_on: FM1
-   :complexity: large
+   :complexity: medium
    :END:
 
-   /Superseded in part (operator decision, 2026-11-13; =specs/Manager-Agent.md= =FM-AREQ23=, =FM-AREQ25=): there is no long-lived Manager session to deliver file-group deltas into; a new entry or edit reaches the next spawn's seed (§ The seed). Re-plan against the spawn model before starting. Generalized (operator, 2026-11-18; =FM-AREQ25=): an event is processed by an event fork whose lifetime is set by =manager-event-forking-ttl= and =manager-max-tokens-in-fork=; TTL 0, the default, is one fresh fork per event, so "spawns" above reads "is processed by an event fork" (=FM14=)./
+   /Superseded in part (operator decision, 2026-11-13; =specs/Manager-Agent.md= =FM-AREQ23=, =FM-AREQ25=): there is no long-lived Manager session to deliver file-group deltas into; a new entry or edit reaches the next spawn's seed (§ The seed). Re-plan against the spawn model before starting. Generalized (operator, 2026-11-18; =FM-AREQ25=): an event is processed by an event fork whose lifetime is set by =manager-event-forking-ttl= and =manager-max-tokens-in-fork=; TTL 0, the default, is one fresh fork per event, so "spawns" above reads "is processed by an event fork" (=FM14=). Re-planned on 2026-11-27 (Implementation Notes)./
 
-   Implement the Three-Part Manager Context file watchers and startup hash reconciliation (`manager_journal.entry`, `workspace_index.delta`, `manager_behavior.delta`), extend `ah agent monitor` with `--until-event` and `--scope <all|fleet|campaign:<slug>|repo:<name>>` across both SQLite and the sandbox drain socket, add turn-boundary re-arming in `llm-api-proxy`, and implement cross-agent `--seed-from <session-id|@alias>` context cloning (`FM-AREQ8`, `FM-AREQ12`).
+   Give a focused campaign manager a scoped seed (=specs/Manager-Agent.md= =FM-AREQ23=, § The seed, "Scoped seeds"): the fleet manager's seed holds every journal entry, a focused manager's (=@<plan-slug>=) holds only the entries of its campaign, its governed repositories and the fleet, and spawns of one scope share a prefix. Two monitor items that are not Manager-specific stay here, blocked until their spec text is approved: =ah agent monitor --until-event= and the proxy's re-arm of an expired monitor (=FM-AREQ14=).
+
+*** Implementation Notes (re-plan, 2026-11-27)
+    - Why. FM2 was planned on 2026-10-28 for a long-lived Manager session fed live deltas. The operator retired that session on 2026-11-13 (=FM-AREQ23=, =FM-AREQ25=), and on 2026-11-18 made each event an event fork seeded from the journal (=FM14=). This re-plan keeps only what the spawn and event-fork model still needs from FM2, and names the owner of the rest. It writes no product code.
+    - Start. FM2 started on 2026-11-27, with this re-plan, while two of FM1's release items were still open: publishing the oq release, which needs the operator's release secrets, and the Windows oq package (FM1's =repro.nim= row). fm-mgr judged that neither affects FM2's code. FM2's =:depends_on: FM1= stays, so the implementation still waits for FM1 to complete.
+    - Approved basis. The active deliverable rests on =FM-AREQ23= and § The seed, "Scoped seeds", in =specs/Manager-Agent.md=. =5a40a92b80e= wrote the filter as =ah agent monitor --scope campaign:<plan-slug>,repo:<governed-repos>,fleet= (approved 2026-10-28 by operator, relayed by fm-mgr, with FM0's Manager-Agent.md record). =ee80b7bafe= (2026-11-13) restated it for the seed while recording that day's operator decision; that wording has no Spec Changes record of its own. FM2 changes neither, so neither is a Spec Changes record here.
+    - Original deliverable 1 (three file-group producers, a 200 ms =notify= watcher, SQLite hash and mtime reconciliation at startup, the =manager_journal.entry=, =workspace_index.delta= and =manager_behavior.delta= events): superseded. =FM-AREQ23= says an entry or edit "reaches the Manager in the seed of the next session spawned after it", and =FM-AREQ25='s "A fork whose journal has moved on takes no further event" (operator, 2026-11-19) says "Nothing delivers the missed entries to a live fork; the fresh seed is the only way a fork learns them." Its purpose is met by the seed assembly in =crates/ah-manager-agent= (=seed.rs=, =seed_source.rs=, first landed in =c61bd38251= on 2026-11-14), which reads the workspace root repository's history on every spawn, so an edit made while nothing ran is in the next seed with no reconciliation step. Its tests: =appending_an_item_changes_no_byte_before_it=, =between_restarts_each_seed_extends_the_previous_one= and =uncommitted_work_is_rendered_apart_from_the_seed= (=crates/ah-manager-agent/src/seed_tests.rs=), =as_the_repository_grows_each_seed_starts_with_the_one_before= (=crates/ah-manager-agent/tests/seed_source.rs=). A live fork that missed an entry is retired by =FM14= (=manager_event_fork_retires_when_journal_moves_on=, =crates/ah-rest-server/tests/manager_event_fork_lifetime.rs=). FM21's seeded launch reads the journal through the same =read_seed_source= (=journal_window= in =crates/ah-cli/src/manager_seed_assembly.rs=).
+    - Original deliverable 2, =--scope=: kept as the scoped seed (Deliverables). The filter is the one =ah agent monitor --scope campaign:<plan-slug>,repo:<governed-repos>,fleet= applied, now applied when the seed is assembled. =--until-event=: kept, blocked. Its only spec text is the recommendation under "Open question — a blocking wait instead of a watch" in =specs/Agent-Notification-Channel.md=, which is not approved.
+    - Original deliverable 3, proxy re-arm: kept, blocked, and no longer a need of the event forks. An event fork arms no watches (=specs/Manager-Agent.md= § The seed script, =watches=); the operator's conversation fork does, and today the model re-arms them at the expiry notice. =FM-AREQ14= (approved) wants Agent Harbor to re-arm them. Its mechanism, "Keeping the monitor armed: proxy re-arm after expiry" in =specs/Agent-Notification-Channel.md=, is still "Proposed (2026-10-23)". It keys the re-arm on the end-of-watch notice or a stale presence record. The original deliverable keyed it on a completed =--until-event= result, which is the open question's variant. The =[notifications] monitor-rearm-min-interval= and =monitor-rearm-max= keys it needs are not in =specs/Configuration.md=.
+    - Original deliverable 4, =--seed-from=: handed off. Seeding a session from another session of the same agent is EP11's (=2026-10-06-Enabled-Practices.milestones.org=, deliverable "Seeding", test =e2e_persistent_seed_from_session=), governed by =specs/Persistent-Agents.md= § Seeding a session and =specs/CLI/session.md= (=ah session new --seed-from=). Translating history from one agent to another is Agent Session Supervision's (=specs/Agent-Session-Supervision.md= § 7, the =AgentSessionWriter= registry, =ah session-file convert=, =AhrImportCapability= and its lossy-conversion policy; =Agent-Session-Supervision.milestones.org= M2 completed, M3 in progress). A translator in =crates/ah-agents/src/agent_fork/cross_agent.rs= would be a second converter, which that plan forbids. The original deliverable also contradicted the spec: § Seeding a session says the seeded session's first request is a cache write, not =prompt_cache_preserved: true=, and the command is =ah session new --seed-from=, not =ah task --seed-from=.
+    - Citations corrected. The original plan cited =FM-AREQ8= and =FM-AREQ12=, which are now "Drafted and automatic answers" and "The inbox is navigation"; the requirements FM2 serves are =FM-AREQ23= and, for the re-arm, =FM-AREQ14=. =specs/Session-Forking.md= does not exist. =specs/Agent-Notification-Channel.md= has no "Single-Turn Wake Mode" or "Manager Context File-Group Producers" section; the producers' text is the section marked "Superseded for the Manager".
+    - Design choices for the scoped seed, each checked against the approved text:
+      - Open, needs an operator decision: the window and rolling restart of =plan_journal= are computed over the scoped journal, so another scope's entries do not reset a scope's prefix. No approved text says which journal the window counts. The trigger in § Zero-Compaction Rolling Session Restart, "A spawn whose seed's journal part (parts 5 and 6 …) would exceed =manager-journal-window-tokens=", reads as the scoped part, but it is itself "☐ Proposed, for the operator". Added to Spec Changes record 1.
+      - Open, needs an operator decision: the uncommitted entries of part 7 are filtered by the same scope. =FM-AREQ23= says scoped seeds let focused managers "see only the Manager Journal entries relevant to their campaign or repositories", which favours filtering, but § The seed scopes "the seed", and part 7 is "after the seed and outside the shared prefix". Added to Spec Changes record 1.
+      - Settled by =FM-AREQ25= (=specs/Manager-Agent.md=, "A fork whose journal has moved on takes no further event", operator, 2026-11-19): "When any other fork has appended a journal entry since a live fork's seed, that fork is retired after its current event". The rule names no scope, and § Event forks and their lifetime repeats it as "no other fork has appended an entry since its seed". So =ManagerSpawn::entries= keeps listing every entry read, FM14's check is unchanged, and an out-of-scope entry retires a live focused fork. Exempting out-of-scope entries would be a spec change.
+    - Wiring a scope to a campaign manager's role (its plan slug and governed repositories) is FM3's, and is not done here. So is scoping FM21's =journal_window=, the seeded launch's journal step, which renders entries itself and does not go through =build_seed=.
 
 *** Spec Changes
-    - =specs/Agent-Notification-Channel.md= (`§Manager Context File-Group Producers`, `§Single-Turn Wake Mode`)
-    - =specs/Manager-Agent.md= (`FM-AREQ8`, `FM-AREQ12`, `§Keeping the Cached Prefix Fresh via ah agent monitor`)
-    - =specs/Session-Forking.md= (`§Cross-Agent Context Cloning (--seed-from)`)
+    - spec: specs/Manager-Agent.md
+      sections: The seed: fixed order, append-only (Scoped seeds, "What a focused scope admits")
+      summary: Proposed: a scope filters entries only, deltas reach every seed; a focused scope admits =:SCOPE: fleet=, its =:CAMPAIGN:= and =:REPOS:= naming a governed repository by exact name; the same filter applies to part 7's uncommitted entries; the rolling restart's window counts the scoped journal part; an entry whose drawer fails the journal schema is kept in every scoped seed and reported by =ah lint=, an exception to "holds only" in the approved text.
+      commits: 3d34b9e535
+      approval: pending
+    - spec: specs/Agent-Notification-Channel.md
+      sections: Keeping the monitor armed: proxy re-arm after expiry
+      summary: Existing proposed text (2026-10-23): the proxy re-arms an ended or dead monitor watch at a turn start, keyed on the end-of-watch notice or a stale presence record, with =--since= the last delivered event, at most one re-arm per ended watch, bounded by =[notifications] monitor-rearm-min-interval= (5 minutes) and =monitor-rearm-max= (200). Both keys still need adding to =specs/Configuration.md=.
+      commits: 81c20331c6
+      approval: pending
+    - spec: specs/Agent-Notification-Channel.md
+      sections: Keeping the monitor armed: proxy re-arm after expiry (Open question — a blocking wait instead of a watch)
+      summary: Existing proposed recommendation: add =ah agent monitor --until-event=, a background command that blocks until the next admitted event or batch, prints it and exits, re-armed by the proxy on its completion notice, as the fallback for agents with a notifying background command but no stream watcher.
+      commits: 81c20331c6
+      approval: pending
 
 *** Deliverables
-    - [ ] Extend `crates/ah-notification-routing/src/agent_admission.rs` (`AdmissionClass::MessagesAddressedToThisAgent` or dedicated `AdmissionClass::ManagerArtifactDeltas`, updating `registration_admits_exactly_the_spec_classes_and_kinds`) and `crates/ah-notification-routing/src/agent_session_producers.rs` with three producers backed by both a debounced (200 ms) `notify` watcher in the host session supervisor AND persisted per-file content hashes/mtimes in SQLite (so file edits that occur between single-turn `ah agent monitor --until-event` invocations are reconciled immediately on startup):
-      - `ManagerJournalEntryProducer`: watches `<manager-journal-dir>/`, validates new/updated `.org` files via `ah_domain_types::manager_journal::validate_journal_entry`, and emits `manager_journal.entry` carrying `:SCOPE:`, `:CAMPAIGN:`, `:REPOS:`, `:REFS:`, and the entry body.
-      - `WorkspaceIndexDeltaProducer`: watches `<workspace-index-path>` and emits `workspace_index.delta` with a compact unified diff.
-      - `ManagerBehaviorDeltaProducer`: watches `AGENTS.md`, `.ah/manager/`, and `.ah/autonomy.md` and emits `manager_behavior.delta`.
-    - [ ] Extend `crates/ah-cli/src/agent/monitor.rs` and `crates/ah-notification-routing/src/drain_endpoint.rs` (`DrainOp::Read`) with:
-      - `--until-event`: blocks until at least one matching event arrives (or returns immediately if unread events since `--since <cursor>` already exist), prints the batch + `cursor: <seq>`, and exits `0`.
-      - `--scope <selector>`: accepts `all` (for `@fleet-manager`, matching all scopes) or comma-separated selectors `fleet`, `campaign:<plan-slug>`, `repo:<repo-name>` (for `@<plan-slug>`, matching `:SCOPE: fleet`, `:CAMPAIGN: <plan-slug>`, or `:REPOS:` intersecting `<repo-name>`). Works identically over direct SQLite (`open_session_pool`) and the sandbox Unix drain socket (`run_through_endpoint`).
-    - [ ] Extend `MonitorBootstrapSpec` in `crates/ah-domain-types/src/monitor_bootstrap.rs` and `MonitorBootstrap` in `crates/llm-api-proxy/src/monitor_bootstrap.rs` with `MonitorRearmPolicy` (`min_interval`, `max_rearms`, `until_event_cursor`): re-inject `toolu_agentharbor_monitor_rearm_<n>` on subsequent proxy requests **only** when the transcript's last `ah agent monitor --until-event` `tool_use` already has its matching `tool_result` and no tool call is in flight.
-    - [ ] Implement `--seed-from <session-id|@alias>` across `crates/ah-cli/src/common_agent_flags.rs`, `crates/ah-agents/src/agent_fork/mod.rs`, and `crates/ah-core/src/session_forker.rs`:
-      - Same-agent, same-model: native transcript fork preserving the upstream prompt cache (`prompt_cache_preserved = true`).
-      - Different agent or model: translate the source session's canonical `SessionEvent` timeline into the target agent's native session format (`crates/ah-agents/src/agent_fork/cross_agent.rs` (new)) and emit a `SessionSeeded` event with `source_session_id`, `source_agent`, `target_agent`, and `prompt_cache_preserved: false`.
+    - [ ] Scoped seed assembly in =crates/ah-manager-agent=: a seed scope (new, in =seed.rs=) that =build_seed= and =ManagerContextSource::spawn= (=spawn.rs=) take. The fleet scope holds every entry. A focused scope is a plan slug and a set of governed repository names, and admits an entry with =:SCOPE: fleet=, a =:CAMPAIGN:= equal to the slug, or a =:REPOS:= that names a governed repository exactly. Entries are classified with =ah_domain_types::manager_journal::validate_journal_entry=. The filter applies to the committed journal before =plan_journal=; Workspace Index and Behavior File deltas are never filtered. Spawns of one scope share a prefix (=FM-AREQ23=; § The seed, "Scoped seeds"; Implementation Notes, "Approved basis").
+      - [ ] The choices only Spec Changes record 1 proposes: the uncommitted entries of part 7 filtered by the same scope; =plan_journal='s window and rolling restart computed over the scoped journal; an entry whose drawer fails the journal schema kept in every scope. Blocked until Spec Changes record 1 is approved.
+    - [ ] =ah agent monitor --until-event=, over direct SQLite and the sandbox drain socket (=crates/ah-cli/src/agent/monitor.rs=, =DrainOp::Read= in =crates/ah-notification-routing/src/drain_endpoint.rs=): block until the next admitted event or batch, print it, and exit. Blocked until Spec Changes record 3 is approved. Not Manager-specific; fm-mgr may move it to an Agent Notification Channel milestone.
+    - [ ] Proxy re-arm of an expired monitor (=FM-AREQ14=), in =crates/llm-api-proxy/src/monitor_bootstrap.rs= and =crates/ah-domain-types/src/monitor_bootstrap.rs=, as "Keeping the monitor armed" specifies, and the two =[notifications]= keys in =specs/Configuration.md= and =crates/config-core=. Blocked until Spec Changes record 2 is approved. Not Manager-specific; fm-mgr may move it to an Agent Notification Channel milestone.
+    - /Superseded (2026-11-13; =FM-AREQ23=, =FM-AREQ25=):/ the three file-group producers with a =notify= watcher and SQLite reconciliation at startup. The seed assembly and FM14's retirement of a fork whose journal moved on deliver their purpose (Implementation Notes).
+    - /Handed off (2026-11-27):/ =--seed-from=. Same-agent seeding is EP11's (=2026-10-06-Enabled-Practices.milestones.org=); cross-agent history translation is Agent Session Supervision's (=Agent-Session-Supervision.milestones.org=, =AhrImportCapability=). Implementation Notes has the detail.
 
 *** Verification
-    - test_name: test_file_group_producers_and_startup_hash_reconciliation
-      file: crates/ah-notification-routing/src/agent_session_producers.rs
-      description: Unit test verifying that creating a valid `.ah/manager-journal/2026/10/2026-10-28T12-00-00Z-m1.org` emits `manager_journal.entry`, modifying `.ah/workspace-index.md` emits `workspace_index.delta`, and modifying a file while the watcher is stopped still emits the delta event on startup hash reconciliation.
+    - test_name: a_scoped_seed_holds_its_campaign_its_repos_and_fleet_entries
+      file: crates/ah-manager-agent/src/seed_tests.rs
+      description: A journal with entries for =:SCOPE: fleet=, campaign =auth=, campaign =billing=, =:REPOS: api= and =:REPOS: webui=, and one index delta. The seed of the focused scope (=auth=, governed repository =api=) holds the fleet, =auth= and =api= entries in journal order, and the delta, and nothing of =billing= or =webui=.
       status: pending
-      falsifying_mutation: Skipping startup hash comparison against SQLite state drops edits made while `--until-event` was exited
-      negative_control: Writing an invalid `.org` file without `:REFS:` emits a lint warning and does NOT emit `manager_journal.entry`
-    - test_name: test_monitor_until_event_and_scope_filtering_sqlite_and_drain_socket
-      file: crates/ah-cli/src/agent/monitor.rs
-      description: Integration test verifying `ah agent monitor --until-event --scope campaign:auth,repo:api,fleet` receives `fleet`, `campaign:auth`, and `repo:api` entries while filtering out `campaign:billing` and `repo:webui` entries across both direct SQLite and Unix drain-socket paths, whereas `--scope all` receives all entries.
+      vacuity_guard: Asserts each admitted entry's text is present and the exact count of entries rendered
+      negative_control: The =campaign:billing= and =repo:webui= entries are absent, and a =:REPOS: api-gateway= entry is absent (no prefix match)
+      falsifying_mutation: Admitting every entry, or matching =:REPOS:= by prefix, fails the absence assertions
+    - test_name: the_fleet_scope_holds_every_entry
+      file: crates/ah-manager-agent/src/seed_tests.rs
+      description: On the same journal, the fleet scope's seed is byte-identical to the seed built with no scope.
       status: pending
-      vacuity_guard: Asserts exact event count and cursor advancement on both transport paths
-    - test_name: test_monitor_bootstrap_rearms_only_after_completed_until_event_tool_result
-      file: crates/llm-api-proxy/src/monitor_bootstrap.rs
-      description: Unit test verifying `MonitorBootstrap` re-arms `toolu_agentharbor_monitor_rearm_1` after the previous `--until-event` tool_use has a matching tool_result, respects `min_interval` and `max_rearms`, and does NOT inject mid-turn while another tool call is pending.
+      falsifying_mutation: Applying any focused filter to the fleet scope drops an entry and breaks byte identity
+    - test_name: spawns_of_one_scope_share_a_prefix
+      file: crates/ah-manager-agent/src/seed_tests.rs
+      description: Appending an entry of another campaign leaves the focused scope's seed byte-identical; appending one of its own campaign extends it, starting with the previous seed byte for byte.
       status: pending
-      negative_control: A request carrying an unresolved tool_use or within min_interval receives zero synthetic monitor tool calls
-    - test_name: test_cross_agent_seed_from_timeline_translation
-      file: crates/ah-agents/src/agent_fork/cross_agent.rs
-      description: Unit test verifying a multi-turn Claude session timeline is translated into Codex and Gemini native session formats with system context, tool summaries, and assistant turns preserved.
+      vacuity_guard: The second append does change the seed (its length grows)
+      falsifying_mutation: Admitting the other campaign's entry into the focused seed breaks the byte identity; once Spec Changes record 1 is approved, computing the window over the unscoped journal, with a window the other campaign's entry crosses, restarts the focused prefix and fails the shared-prefix assertion
+    - test_name: a_scoped_seed_from_history_grows_only_with_its_own_entries
+      file: crates/ah-manager-agent/tests/seed_source.rs
+      description: In a real git repository, commits add fleet, =auth= and =billing= entries in turn. Each successive =auth=-scoped seed read with =read_seed_source= starts with the one before; a =billing= commit leaves it unchanged.
       status: pending
-      falsifying_mutation: Dropping tool-result turns from the translator fails the turn-count and content assertions
-    - test_name: e2e_seed_from_same_and_cross_agent
-      file: tests/e2e-tests/acp-client-runs-scenario/tests/agent_fork.rs
-      description: Higher-layer E2E test extending `tests/e2e-tests/acp-client-runs-scenario/tests/agent_fork.rs` verifying `ah task --seed-from <id>` clones context both within the same agent (`prompt_cache_preserved: true`) and across different agent types (`prompt_cache_preserved: false`).
+      negative_control: The fleet-scoped seed of the same history grows at every commit
+    - test_name: an_entry_the_schema_refuses_is_kept_in_every_scope
+      file: crates/ah-manager-agent/src/seed_tests.rs
+      description: Blocked on Spec Changes record 1. An entry with no =:SCOPE:= (refused by the journal schema) is in the seed of every focused scope and of the fleet scope.
       status: pending
-      allowed_mocks: LLM API Proxy scenario mock for the LLM only
+      falsifying_mutation: Dropping an entry the schema refuses fails the presence assertion
+    - test_name: monitor_until_event_returns_the_next_batch_over_sqlite_and_the_drain_socket
+      file: crates/ah-cli/tests/agent_monitor.rs
+      description: Blocked on Spec Changes record 3. =ah agent monitor --until-event= started with nothing pending blocks, prints the next admitted event when it arrives, and exits 0; with events already pending after =--since= it prints them and exits at once. Both over direct SQLite and over the drain socket.
+      status: pending
+      vacuity_guard: Asserts the exact events printed and the exit code on both transports
+      negative_control: An event not admitted for the session does not end the wait
+    - test_name: proxy_rearms_an_ended_watch_at_a_turn_start_within_its_bounds
+      file: crates/llm-api-proxy/tests/monitor_bootstrap.rs
+      description: Blocked on Spec Changes record 2. After the end-of-watch notice for a =toolu_agentharbor_monitor_= watch, or a stale presence record, the next request that starts a turn gets a synthetic =toolu_agentharbor_monitor_rearm_<n>= call with =--since= the last delivered event; no second re-arm within =monitor-rearm-min-interval= and none past =monitor-rearm-max=.
+      status: pending
+      negative_control: A request that continues a tool loop (its last user turn carries another =tool_result=) gets no synthetic call, and the re-arm waits for the next turn start
+    - Superseded: =test_file_group_producers_and_startup_hash_reconciliation= (=crates/ah-notification-routing/src/agent_session_producers.rs=), with original deliverable 1. The seed assembly's tests and FM14's =manager_event_fork_retires_when_journal_moves_on= cover its purpose (Implementation Notes).
+    - Replaced: =test_monitor_until_event_and_scope_filtering_sqlite_and_drain_socket=. Its scope half is now the scoped-seed tests above; its =--until-event= half is =monitor_until_event_returns_the_next_batch_over_sqlite_and_the_drain_socket=.
+    - Replaced: =test_monitor_bootstrap_rearms_only_after_completed_until_event_tool_result=, by =proxy_rearms_an_ended_watch_at_a_turn_start_within_its_bounds=, which keys the re-arm as the spec text does.
+    - Handed off: =test_cross_agent_seed_from_timeline_translation= (to Agent Session Supervision, whose M2 tests cover conversion through =AhrImportCapability=) and =e2e_seed_from_same_and_cross_agent= (same-agent seeding to EP11's =e2e_persistent_seed_from_session=).
 
 *** Modules to Study & Entry Points
-    - =crates/ah-notification-routing/src/agent_admission.rs= & =agent_session_producers.rs= — Notification admission classes and producers
-    - =crates/ah-notification-routing/src/drain_endpoint.rs= — Sandbox Unix socket drain endpoint
-    - =crates/ah-cli/src/agent/monitor.rs= — `ah agent monitor` CLI
-    - =crates/ah-domain-types/src/monitor_bootstrap.rs= & =crates/llm-api-proxy/src/monitor_bootstrap.rs= — Proxy monitor bootstrap and re-arming
-    - =crates/ah-agents/src/agent_fork/mod.rs= & =crates/ah-core/src/session_forker.rs= — Session forking and seeding
+    - =crates/ah-manager-agent/src/seed.rs= — =SeedSource=, =JournalItem=, =plan_journal=, =build_seed=, =render_uncommitted=: the seed in its fixed order and the rolling restart
+    - =crates/ah-manager-agent/src/seed_source.rs= — =read_seed_source=: the journal read from the workspace root repository's history
+    - =crates/ah-manager-agent/src/spawn.rs= — =ManagerContextSource::spawn=, =ManagerSpawn::entries=: where a spawn gets its seed
+    - =crates/ah-domain-types/src/manager_journal.rs= — =validate_journal_entry=, =ManagerJournalEntry= (=scope=, =campaign=, =repos=)
+    - =crates/ah-cli/src/agent/monitor.rs= and =crates/ah-notification-routing/src/drain_endpoint.rs= — =ah agent monitor= over SQLite and the drain socket (blocked items)
+    - =crates/llm-api-proxy/src/monitor_bootstrap.rs= — the first-response monitor bootstrap the re-arm extends (blocked item)
 
 *** Key Source Files
-    - =crates/ah-notification-routing/src/agent_admission.rs=
-    - =crates/ah-notification-routing/src/agent_session_producers.rs=
-    - =crates/ah-notification-routing/src/drain_endpoint.rs=
+    - =crates/ah-manager-agent/src/seed.rs=
+    - =crates/ah-manager-agent/src/spawn.rs=
+    - =crates/ah-manager-agent/src/seed_tests.rs=
+    - =crates/ah-manager-agent/tests/seed_source.rs=
     - =crates/ah-cli/src/agent/monitor.rs=
+    - =crates/ah-notification-routing/src/drain_endpoint.rs=
     - =crates/ah-domain-types/src/monitor_bootstrap.rs=
     - =crates/llm-api-proxy/src/monitor_bootstrap.rs=
-    - =crates/ah-cli/src/common_agent_flags.rs=
-    - =crates/ah-agents/src/agent_fork/mod.rs=
-    - =crates/ah-agents/src/agent_fork/cross_agent.rs= (new)
-    - =crates/ah-core/src/session_forker.rs=
-    - =tests/e2e-tests/acp-client-runs-scenario/tests/agent_fork.rs=
 
 ** FM3: Two-Tier Persistent Manager, Initiative Pipeline, Conflict Detection & Reorganization
    :PROPERTIES:
@@ -1525,6 +1562,8 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 
    Implement `--shared-context-fork` Variant Sweeps for `ah review` and `ah implement` (`FM-AREQ9`), multi-agent/model task variants (`ah task --variants <N> --agent <a1,a2> --model <m1,m2>`, `FM-AREQ10`), Day-1 Engineering Starter Packs (`ah-lib/templates/starter-packs/`, `FM-AREQ26`), `ah connect <service>` (`FM-AREQ27`), and GitHub/Linear issue assignment, label triggers, and progress write-back (`FM-AREQ28`).
 
+   Note (2026-11-27, FM2 re-plan): the =seedFrom= / =--seed-from= this milestone's =--shared-context-fork= relies on is no longer FM2's. Same-agent seeding is EP11's (=2026-10-06-Enabled-Practices.milestones.org=, =ah session new --seed-from=); seeding across agents or models goes through Agent Session Supervision's =AhrImportCapability= (=Agent-Session-Supervision.milestones.org=). =:depends_on: FM2= no longer brings it, so the =--shared-context-fork= rows also wait for EP11's "Seeding" deliverable.
+
 *** Spec Changes
     - =specs/CLI/review.md= (`--shared-context-fork` in `COMMON REVIEW OPTIONS` and `ah review milestone`)
     - =specs/Manager-Agent.md= (`FM-AREQ9`, `FM-AREQ10`, `FM-AREQ26`, `FM-AREQ27`, `FM-AREQ28`)
@@ -1609,6 +1648,8 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
    :END:
 
    /Superseded in part (operator decision, 2026-11-13; =specs/Manager-Agent.md= =FM-AREQ23=, =FM-AREQ25=): probes 2 and 3 assume forks of a warm canonical Manager and monitor deltas into it. Under the spawn model the simulator and scenario mode prove only the seed logic, on the captured requests and never on cache-read tokens; the provider's cache is proven by the real-mode probe and by the live per-spawn Manager cache-hit ratio from the proxy usage feed (§ Verifying the cached prefix). Re-plan against the spawn model before starting. Generalized (operator, 2026-11-18; =FM-AREQ25=): an event is processed by an event fork whose lifetime is set by =manager-event-forking-ttl= and =manager-max-tokens-in-fork=; TTL 0, the default, is one fresh fork per event, so "spawns" above reads "is processed by an event fork" (=FM14=)./
+
+   Note (2026-11-27, FM2 re-plan): probe 2's =--seed-from= path is EP11's now (=2026-10-06-Enabled-Practices.milestones.org=), and probe 3's =--until-event= turn and =workspace_index.delta= event are not built by FM2: the deltas are superseded by the seed, and =--until-event= waits for spec approval (FM2, Spec Changes record 3).
 
    Build a repeatable, dual-mode empirical prompt-cache validation harness (`scripts/probe_prompt_cache_expectations.py` and `just probe-prompt-cache-expectations`, following `scripts/probe_account_cache_affinity.py`) that runs deterministically against `llm-api-proxy`'s virtual-clock cache simulator in CI (`--mode simulator`) and can be re-run on demand or on a periodic schedule with real provider accounts (`--mode real --confirm-real-spend`) to verify that upstream LLM caching behaviors across all surfaces in `crates/ah-llm-cost/data/cache-surfaces.toml` still match our architectural expectations (`FM-AREQ8`, `FM-AREQ9`, `FM-AREQ12`).
 

@@ -22108,6 +22108,7 @@ pub(crate) fn cli_launcher_branch_create(
 ) -> ah_core::branch_ops::BranchCreate {
     ah_core::branch_ops::BranchCreate {
         branch_id: None,
+        name: None,
         working_copy: (working_copy != WorkingCopyMode::Isolated)
             .then(|| working_copy.as_str().to_string()),
         fs_snapshots: (fs_snapshots != FsSnapshotsType::Auto)

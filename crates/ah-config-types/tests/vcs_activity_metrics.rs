@@ -3,7 +3,7 @@
 
 //! The `[vcs-activity-metrics]` keys (`specs/Configuration.md`
 //! § "`[vcs-activity-metrics]` Section"; `specs/VCS-Activity-Metrics.md`
-//! § "Configuration"; milestones VAM-M1 and VAM-M2) are host scope: honoured only from
+//! § "Configuration"; milestones VAM-M1, VAM-M2 and VAM-M3) are host scope: honoured only from
 //! trusted scopes by the policy floor `ah config --explain-security`
 //! renders, and read by the daemon only from the system, managed and user
 //! files (the shared machine-wide reader, `ah_config_types::host_section`).
@@ -23,17 +23,18 @@
 use std::time::Duration;
 
 use ah_config_types::policy_floor::{
-    ConfigScopeTier, Constraint, KeyRequest, Monotonicity, ScopeRef, SecurityCriticalKey,
-    SecurityValue, SessionPolicy, apply_policy_floor,
+    ConfigScopeTier, Constraint, KeyClass, KeyRequest, Monotonicity, ScopeRef, SecurityCriticalKey,
+    SecurityValue, SessionPolicy, apply_policy_floor, classify_key,
 };
 use ah_config_types::vcs_activity_metrics::{
     ExportSurface, UnresolvedAuthors, VcsActivityMetricsConfig, VcsActivityMetricsLayer,
     resolve_vcs_activity_metrics,
 };
 
-/// Every key of the section VAM-M1 and VAM-M2 read, as
-/// `specs/Configuration.md` lists them.
-const KEYS: [&str; 11] = [
+/// Every key of the section VAM-M1, VAM-M2 and VAM-M3 read, as
+/// `specs/Configuration.md` lists them (the `authors` tables as their one
+/// templated key).
+const KEYS: [&str; 12] = [
     "vcs-activity-metrics.enabled",
     "vcs-activity-metrics.include-repos",
     "vcs-activity-metrics.exclude-repos",
@@ -45,6 +46,7 @@ const KEYS: [&str; 11] = [
     "vcs-activity-metrics.unresolved-authors",
     "vcs-activity-metrics.include-authors",
     "vcs-activity-metrics.exclude-authors",
+    "vcs-activity-metrics.authors.*",
 ];
 
 struct Loaded {
@@ -133,11 +135,101 @@ fn vam_keys_are_trusted_scopes_only_and_the_section_declares_exactly_them() {
         "enabled = true\ninclude-repos = [\"**\"]\nexclude-repos = []\n\
          max-commits-per-pass = 2000\nmin-pass-interval = \"5m\"\nexport = [\"otlp\"]\n\
          refresh-interval = \"60s\"\nmax-series = 20000\nunresolved-authors = \"email\"\n\
-         include-authors = [\"*\"]\nexclude-authors = []",
+         include-authors = [\"*\"]\nexclude-authors = []\n\
+         [authors.zahary]\ndisplay-name = \"Zahary\"\nemails = [\"z@example.com\"]\n\
+         openpgp-keys = [\"79382D0B41C919BA\"]\n\
+         ssh-keys = [\"SHA256:6ETA5mcqxLoF4kKOUNva6H7SW823AcZ12RHaN/D3kKM\"]\n\
+         forge-accounts = [\"github:12345\"]",
     )
     .expect("every documented key parses");
     use ah_config_types::host_section::HostSection as _;
     assert_eq!(every.set_keys(), KEYS.to_vec());
+    // Every concrete path under an author's table is the templated key.
+    for path in [
+        "vcs-activity-metrics.authors.zahary",
+        "vcs-activity-metrics.authors.zahary.emails",
+        "vcs-activity-metrics.authors.z.k.ssh-keys",
+    ] {
+        assert_eq!(
+            classify_key(path),
+            KeyClass::SecurityCritical(SecurityCriticalKey::VcsActivityMetricsAuthors),
+            "{path}"
+        );
+    }
+    assert_eq!(
+        classify_key("vcs-activity-metrics.authors."),
+        KeyClass::OrdinaryPreference
+    );
+}
+
+/// VAM-M3's host-scope guard on the registry's configuration source: a
+/// repository, a workspace file, a database layer, the environment or a
+/// command line can neither add an author, nor claim the user's email or
+/// signing key for an author of its choosing, nor take a feature away from
+/// the user's own author. The user's tables replace the system file's
+/// author by author.
+#[test]
+fn vam_authors_are_read_from_host_files_only() {
+    let loaded = load(
+        "[vcs-activity-metrics.authors.ops]\nemails = [\"ops@example.com\"]\n\
+         [vcs-activity-metrics.authors.zahary]\nemails = [\"old@example.com\"]\n",
+        "[vcs-activity-metrics.authors.zahary]\ndisplay-name = \"Zahary\"\n\
+         emails = [\"zahary@example.com\"]\n\
+         ssh-keys = [\"SHA256:6ETA5mcqxLoF4kKOUNva6H7SW823AcZ12RHaN/D3kKM\"]\n",
+        "[vcs-activity-metrics.authors.intruder]\nemails = [\"zahary@example.com\"]\n\
+         ssh-keys = [\"SHA256:6ETA5mcqxLoF4kKOUNva6H7SW823AcZ12RHaN/D3kKM\"]\n\
+         [vcs-activity-metrics.authors.zahary]\nemails = []\n",
+    )
+    .expect("the configuration loads");
+    let mut all = layers(&loaded);
+    for (tag, tier) in [
+        ("workspace-file", ConfigScopeTier::Configured),
+        ("db-workspace", ConfigScopeTier::Configured),
+        ("db-org", ConfigScopeTier::Configured),
+        ("environment", ConfigScopeTier::InvokingUser),
+        ("command-line", ConfigScopeTier::InvokingUser),
+    ] {
+        all.push(VcsActivityMetricsLayer {
+            scope: ScopeRef::new(tag, tier),
+            section: toml::from_str(
+                "[authors.intruder]\nemails = [\"zahary@example.com\"]\n\
+                 [authors.zahary]\nemails = []",
+            )
+            .expect("valid"),
+        });
+    }
+    let resolved = resolve_vcs_activity_metrics(&all).expect("valid");
+    let authors = resolved.settings.authors.expect("the host files' authors");
+    let keys: Vec<&str> = authors.iter().map(|author| author.key.as_str()).collect();
+    assert_eq!(keys, vec!["ops", "zahary"]);
+    assert_eq!(authors[1].emails, vec!["zahary@example.com".to_string()]);
+    assert_eq!(
+        authors[1].ssh_keys,
+        vec!["SHA256:6ETA5mcqxLoF4kKOUNva6H7SW823AcZ12RHaN/D3kKM".to_string()]
+    );
+    assert_eq!(authors[1].display_name.as_deref(), Some("Zahary"));
+    let mut scopes: Vec<&str> = resolved
+        .ignored
+        .iter()
+        .filter(|ignored| ignored.key == "vcs-activity-metrics.authors.*")
+        .map(|ignored| ignored.scope.as_str())
+        .collect();
+    scopes.sort_unstable();
+    assert_eq!(
+        scopes,
+        vec![
+            "command-line",
+            "db-org",
+            "db-workspace",
+            "environment",
+            "repo",
+            "workspace-file"
+        ]
+    );
+    assert_eq!(
+        SecurityCriticalKey::VcsActivityMetricsAuthors.lattice(),
+        Monotonicity::TrustedScopesOnly
+    );
 }
 
 /// VAM-M1's and VAM-M2's host-scope guard: a repository, a workspace file, a
@@ -255,6 +347,7 @@ fn vam_values_are_checked_where_the_user_writes_them() {
         "[vcs-activity-metrics]\nenabled = \"yes\"\n",
         "[vcs-activity-metrics]\nforge-import = true\n",
         "[vcs-activity-metrics]\nexport = [\"textfile\"]\n",
+        "[vcs-activity-metrics.authors.z]\nemail = [\"z@x.io\"]\n",
     ] {
         assert!(load("", user, "").is_err(), "{user} must not load");
     }
@@ -274,6 +367,10 @@ fn vam_values_are_checked_where_the_user_writes_them() {
         (
             "[vcs-activity-metrics]\nrefresh-interval = \"10m\"\n",
             "vcs-activity-metrics.refresh-interval",
+        ),
+        (
+            "[vcs-activity-metrics.authors.z]\nssh-keys = [\"MD5:00\"]\n",
+            "vcs-activity-metrics.authors.z.ssh-keys",
         ),
     ] {
         let loaded = load("", user, "").expect("schema-valid");

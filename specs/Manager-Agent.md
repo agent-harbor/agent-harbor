@@ -2331,6 +2331,18 @@ governed repositories, or fleet-wide announcements (`:SCOPE: fleet`), the filter
 `ah agent monitor --scope campaign:<plan-slug>,repo:<governed-repos>,fleet` applied
 before. Spawns of the same scope share a prefix; spawns of different scopes do not.
 
+☐ Proposed (2026-11-27), not approved. **What a focused scope admits.** A scope
+filters journal entries only; Workspace Index and Behavior File deltas reach every
+seed. A focused scope admits an entry whose `:SCOPE:` is `fleet`, whose `:CAMPAIGN:`
+equals the plan slug, or whose `:REPOS:` names one of the governed repositories.
+Repository names match exactly: no case folding, no prefix and no path. The same
+filter applies to the uncommitted entries of part 7, and the rolling restart's
+window (§ Zero-Compaction Rolling Session Restart) counts the scoped journal part,
+so another scope's entries never restart a scope's prefix. An entry whose drawer
+fails the journal schema is kept in every scoped seed, an exception to "holds
+only" above: a scope filter never hides an entry it cannot read, and `ah lint`
+reports the entry.
+
 _Superseded (operator decision, 2026-11-13): live delta delivery into the canonical
 Manager session by an automatically started `ah agent monitor` command
 (`[MANAGER-JOURNAL-ENTRY]` turns, index and behavior diff hunks). The deltas now reach

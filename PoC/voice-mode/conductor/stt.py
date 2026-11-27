@@ -109,10 +109,11 @@ class HttpSTT:
 class LocalSTT:
     """MLX Whisper on one worker thread (MLX binds its stream to a thread)."""
 
-    def __init__(self, model="small"):
+    def __init__(self, model="small", language="en"):
         from concurrent.futures import ThreadPoolExecutor
 
         self.model = LOCAL_MODELS.get(model, model)
+        self.language = language
         self.name = f"mlx-whisper {self.model}"
         self._pool = ThreadPoolExecutor(max_workers=1)
 
@@ -120,7 +121,7 @@ class LocalSTT:
         import mlx_whisper
 
         audio = np.frombuffer(pcm16, dtype=np.int16).astype(np.float32) / 32768.0
-        result = mlx_whisper.transcribe(audio, path_or_hf_repo=self.model, language="en",
+        result = mlx_whisper.transcribe(audio, path_or_hf_repo=self.model, language=self.language,
                                         condition_on_previous_text=False, initial_prompt=prompt or None)
         return (result.get("text") or "").strip()
 
@@ -147,22 +148,23 @@ def _answers(url, timeout=1.0):
     return False
 
 
-def make_stt(spec, model=None):
+def make_stt(spec, model=None, language="en"):
+    """The STT for `spec`; `language`: the language it is pinned to (a Bulgarian call: "bg")."""
     if spec == "none":
         return None
     if spec == "auto":
         url = os.environ.get("VOICE_STT_URL")
         if url:
-            return HttpSTT(url, model)
+            return HttpSTT(url, model, language=language)
         if _answers(DEFAULT_SPEECH_URL):
-            return HttpSTT(DEFAULT_SPEECH_URL, model)
-        return LocalSTT(model or "small")
+            return HttpSTT(DEFAULT_SPEECH_URL, model, language=language)
+        return LocalSTT(model or "small", language=language)
     if spec == "local" or spec.startswith("local:"):
-        return LocalSTT(spec.partition(":")[2] or model or "small")
+        return LocalSTT(spec.partition(":")[2] or model or "small", language=language)
     if spec == "openai":
-        return HttpSTT("https://api.openai.com/v1", model or "gpt-4o-mini-transcribe")
+        return HttpSTT("https://api.openai.com/v1", model or "gpt-4o-mini-transcribe", language=language)
     if spec.startswith(("http://", "https://")):
-        return HttpSTT(spec, model)
+        return HttpSTT(spec, model, language=language)
     raise SystemExit(f"--stt: expected a URL, local[:model], openai, auto or none, got {spec!r}")
 
 

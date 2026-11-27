@@ -136,8 +136,8 @@ database's data does, are in § Runtime Selection of TLS Mode and Database (Appl
 #### Backups of the PostgreSQL profile
 
 _Added 2026-11-26 (M6; J, approved 2026-11-26 by operator, relayed by fm-mgr; the earlier text only
-said that "pgBackRest keeps the backups"). Only the encryption choice below is a technical decision
-of the implementer that awaits the operator's review._ In PostgreSQL mode, and only then (the units
+said that "pgBackRest keeps the backups"). The encryption choice below is approved 2026-11-27 by
+operator, relayed by fm-mgr._ In PostgreSQL mode, and only then (the units
 are gated on the `db-postgresql` selection marker, so in SQLite mode none of them exists as a running
 unit and `postgresql/pgbackrest/` is never created), the appliance keeps its backups with
 [pgBackRest](https://pgbackrest.org/):
@@ -159,7 +159,8 @@ unit and `postgresql/pgbackrest/` is never created), the appliance keeps its bac
 - **Encryption.** The repository is not encrypted by pgBackRest (the module's option is set to
   `false` on the appliance): an appliance has no operator-held secret at first boot, and a
   passphrase stored beside the repository on the same volume would add nothing. At-rest protection
-  is the cloud volume's. An operator who wants it sets the module's `backup.encryption` options.
+  is the cloud volume's. An operator who wants it sets the module's `backup.encryption` options. Revisit when a
+  copy-off-volume feature is specified.
 - **Restore.** `sudo ah-hub-pgbackrest <pgbackrest arguments>` runs pgBackRest as `postgres` in the
   view of the volume the units use. `sudo ah-hub-pgbackrest --stanza=agent-harbor info` lists the
   backups. To inspect a backup without touching the live cluster, restore into a fresh directory
@@ -332,8 +333,8 @@ must supply its own address. TLS-ALPN-01 is not offered (amended M2; reworded 20
 appliance's `lego` unit, which is configured for HTTP-01 only, and NixOS's ACME path validate by
 HTTP-01 only.
 
-_Amended 2026-11-23 (M6; approved 2026-11-23 by operator, relayed by fm-mgr; the wording is the
-implementer's reading of the approval and awaits the operator's review):_ on the appliance image the
+_Amended 2026-11-23 (M6; approved 2026-11-23 by operator, relayed by fm-mgr; the wording, `lego` from
+the hub module's own unit, confirmed as written: approved 2026-11-27 by operator, relayed by fm-mgr):_ on the appliance image the
 certificate is issued by `lego`, the ACME client, run from the hub module's own unit with the domain
 and the email of the recorded choice, not by NixOS's `security.acme` module. That module's domain,
 virtual host and certificate paths are evaluated into the Nix store at build time, while on the image

@@ -659,6 +659,27 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         filter_fragments: &["package(tui-testing)", "binary(mouse_primitives_test)"],
     },
     CoveredPtySource {
+        // Private real-tmux terminal oracle and raw byte-stream replay helper
+        // used by screen-parity tests across the workspace.
+        path: "crates/tui-testing/src/tmux_oracle.rs",
+        filter_fragments: &["package(tui-testing)", "binary(tmux_oracle_test)"],
+    },
+    CoveredPtySource {
+        // Integration tests for `tui_testing::tmux_oracle` driving private tmux
+        // servers with owner watchdogs.
+        path: "crates/tui-testing/tests/tmux_oracle_test.rs",
+        filter_fragments: &["package(tui-testing)", "binary(tmux_oracle_test)"],
+    },
+    CoveredPtySource {
+        // Multi-agent real-terminal screen-parity suite: runs each third-party
+        // coding agent directly in tmux and under `ah agent record` in tmux.
+        path: "tests/e2e-tests/acp-client-runs-scenario/tests/screen_parity_matrix.rs",
+        filter_fragments: &[
+            "package(acp-client-runs-scenario)",
+            "binary(screen_parity_matrix)",
+        ],
+    },
+    CoveredPtySource {
         path: "crates/ah-recorder/src/passthrough_recorder.rs",
         filter_fragments: &[
             "package(ah-recorder) & test(/^(passthrough_recorder|pty_utils)::tests::/)",

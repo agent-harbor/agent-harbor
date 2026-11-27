@@ -357,6 +357,15 @@ pub(crate) mod local {
             .fs_snapshots
             .or_else(crate::continuous_snapshots::configured_fs_snapshots)
             .unwrap_or(FsSnapshotsType::Auto);
+        // A6: AgentHarborFS interpose on Windows needs the long-lived
+        // interpose daemon (WA3d); until then a capture there fails closed,
+        // as `ah branch create` does, before any host is started. A session
+        // subset takes the fallback with this reason (Q6).
+        if let Some(refusal) =
+            crate::rest_branch_cmd::windows_interpose_refusal(Some(requested), cfg!(windows))
+        {
+            bail!("{refusal}");
+        }
         let kind = match (branch_kind, requested) {
             (Some(kind), FsSnapshotsType::Auto) => kind,
             _ => {
@@ -372,8 +381,25 @@ pub(crate) mod local {
         if matches!(kind, SnapshotProviderKind::Disable) {
             bail!("filesystem snapshots are disabled (`fs-snapshots = disable`)");
         }
-        let fs_provider = ah_fs_snapshots::provider_for_kind(&path, kind)
-            .with_context(|| format!("select a snapshot provider for {}", path.display()))?;
+        // A selector that names an AgentHarborFS transport is honoured, as
+        // `ah branch create` honours it: the kind alone would take the
+        // platform's default transport (FUSE on Linux), and an interpose
+        // capture of a plain directory needs a session of the interpose
+        // transport (WA3b, a session subset's baseline).
+        let fs_provider: Box<dyn ah_fs_snapshots::FsSnapshotProvider> = match (&kind, requested) {
+            (SnapshotProviderKind::AgentHarborFs, FsSnapshotsType::AgentHarborFsInterpose) => {
+                Box::new(ah_fs_snapshots::AgentHarborFsProvider::with_mode(
+                    ah_fs_snapshots::AgentHarborFsMode::Interpose,
+                ))
+            }
+            (SnapshotProviderKind::AgentHarborFs, FsSnapshotsType::AgentHarborFsFskit) => {
+                Box::new(ah_fs_snapshots::AgentHarborFsProvider::with_mode(
+                    ah_fs_snapshots::AgentHarborFsMode::FSKit,
+                ))
+            }
+            _ => ah_fs_snapshots::provider_for_kind(&path, kind.clone())
+                .with_context(|| format!("select a snapshot provider for {}", path.display()))?,
+        };
         let kind = fs_provider.kind();
         let (db, tenant) = open_store().await?;
         let provider = HostFsStartingPointProvider::persistent(fs_provider, &db, &tenant);
