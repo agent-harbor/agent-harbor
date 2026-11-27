@@ -76,6 +76,9 @@ struct Bump {
 /// clone of the pool and ends when the last handle is dropped.
 pub(crate) struct HwmCommitter {
     requests: mpsc::UnboundedSender<Bump>,
+    /// Bumps handed over and not yet answered: queued, or in the transaction
+    /// committing now ([`Self::pending`]).
+    pending: Arc<AtomicU64>,
     commits: Arc<AtomicU64>,
     times: Arc<CommitTimes>,
 }
@@ -123,14 +126,17 @@ impl HwmCommitter {
         let (requests, receiver) = mpsc::unbounded_channel();
         let commits = Arc::new(AtomicU64::new(0));
         let times = Arc::new(CommitTimes::default());
+        let pending = Arc::new(AtomicU64::new(0));
         tokio::spawn(run(
             pool,
             receiver,
             Arc::clone(&commits),
             Arc::clone(&times),
+            Arc::clone(&pending),
         ));
         Self {
             requests,
+            pending,
             commits,
             times,
         }
@@ -146,16 +152,24 @@ impl HwmCommitter {
         seq: i64,
     ) -> Option<crate::Result<()>> {
         let (done, answer) = oneshot::channel();
-        self.requests
-            .send(Bump {
-                session_id: session_id.to_string(),
-                events_ahr_path: events_ahr_path.to_string(),
-                seq,
-                done,
-            })
-            .ok()?;
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        let sent = self.requests.send(Bump {
+            session_id: session_id.to_string(),
+            events_ahr_path: events_ahr_path.to_string(),
+            seq,
+            done,
+        });
+        if sent.is_err() {
+            self.pending.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
         let answer = answer.await.ok()?;
         Some(answer.map_err(crate::Error::generic))
+    }
+
+    /// Bumps handed to the committer and not yet answered.
+    pub(crate) fn pending(&self) -> u64 {
+        self.pending.load(Ordering::SeqCst)
     }
 
     /// The transactions this committer has committed (the group-commit
@@ -183,6 +197,7 @@ async fn run(
     mut receiver: mpsc::UnboundedReceiver<Bump>,
     commits: Arc<AtomicU64>,
     times: Arc<CommitTimes>,
+    pending: Arc<AtomicU64>,
 ) {
     while let Some(first) = receiver.recv().await {
         // Everything that queued while the previous commit ran joins this one.
@@ -214,10 +229,13 @@ async fn run(
             sessions = highest.len(),
             "recordings_index high-water marks committed as one group"
         );
+        // What this group took in: all of it answered below.
+        let requested = group.len() as u64;
         for bump in group {
             // A waiter that gave up (its request was cancelled) is fine.
             let _ = bump.done.send(result.clone());
         }
+        pending.fetch_sub(requested, Ordering::SeqCst);
     }
 }
 
@@ -311,6 +329,41 @@ mod tests {
             // The bumps of session k are k+1, k+11, ..., k+91.
             assert_eq!(row.acknowledged_seq, session + 91, "s{session}");
         }
+    }
+
+    /// HHP-M6: `group_commit_pending` counts the bumps the committer holds,
+    /// queued or committing (one while a bump waits for a connection, with
+    /// every pool connection held), and none once they are answered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_pending_bumps_are_counted_until_answered() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open_file_db(dir.path()).await;
+        let store = RecordingsIndexStore::new(db.pool());
+        store.ensure_row("held", "events.ahr").await.expect("row");
+        assert_eq!(db.group_commit_pending(), 0, "nothing before the first bump");
+        let max = db.pool().options().get_max_connections();
+        let mut held = Vec::new();
+        for _ in 0..max {
+            held.push(db.pool().acquire().await.expect("connection"));
+        }
+        let bump = tokio::spawn({
+            let db = db.clone();
+            async move { db.bump_acknowledged_seq_grouped("held", "events.ahr", 4).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while db.group_commit_pending() != 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the bump is pending while it waits for a connection");
+        drop(held);
+        bump.await.expect("join").expect("bump");
+        assert_eq!(db.group_commit_pending(), 0, "nothing pending once answered");
+        assert_eq!(
+            store.get("held").await.expect("get").expect("row").acknowledged_seq,
+            4
+        );
     }
 
     /// A lone bump is committed at once, not held for a group.

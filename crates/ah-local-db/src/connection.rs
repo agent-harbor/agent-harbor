@@ -2696,6 +2696,15 @@ impl Database {
         }
     }
 
+    /// How many appends' high-water-mark bumps the group committer holds
+    /// now: queued, or in the transaction it is committing (0 before its
+    /// first use). Background work that would compete with the appends for
+    /// SQLite's one writer (a refold, a fill) waits while this is non-zero
+    /// (HHP-M6).
+    pub fn group_commit_pending(&self) -> u64 {
+        self.hwm_committer.get().map_or(0, crate::group_commit::HwmCommitter::pending)
+    }
+
     /// The transactions the high-water-mark group committer has committed:
     /// 0 before its first use.
     pub fn hwm_group_commits(&self) -> u64 {
