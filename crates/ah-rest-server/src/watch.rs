@@ -297,8 +297,12 @@ impl WatchStreamer {
         if let Some(facts) = (self.reader)().await {
             self.facts = facts;
         }
+        // Only a stream with a subscription request to price asks for the
+        // estimates (see `handlers::usage_summary::start_state`).
         if let Some(source) = &self.plan_source {
-            self.state.set_plan_estimates(source());
+            if self.state.has_subscription_requests() {
+                self.state.set_plan_estimates(source());
+            }
         }
         let summary = self.state.summary(&self.session_id, now_ms(), self.price_table);
         self.last_check = Instant::now();

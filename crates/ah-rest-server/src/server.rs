@@ -1029,17 +1029,23 @@ impl Server {
         // browser preflights are handled before auth requirements.
         // The order is: request ID -> tracing -> compression -> CORS -> data-endpoint auth -> tenant -> rate limiting -> SDK auth.
         //
-        // The stack is two `ServiceBuilder`s, applied by two `Router::layer`
-        // calls below (`auth_layers` first, so `http_layers` wraps it and the
-        // order above holds), not one. `Router::layer` boxes each route's
-        // service, so splitting it here bounds the stack the layering takes:
-        // in an unoptimized build every nested `Layer::layer` frame holds the
-        // service built so far by value, and the auth layers carry three
-        // copies of `AppState`. As one builder, layering the routes took about
-        // 1 MiB of the caller's stack, enough to push every in-process server
-        // start under `#[tokio::test]` to the edge of its 2 MiB test thread
+        // The three middlewares that read the server's state share one
+        // `Arc<AppState>` instead of each holding a copy of `AppState`. In an
+        // unoptimized build every nested `Layer::layer` frame of the routes'
+        // layering, and every middleware future of a request, holds the
+        // service (or its state) by value, so three by-value copies of an
+        // `AppState` of well over a hundred fields cost the caller's stack
+        // several times over: layering the routes took about 1 MiB of it,
+        // enough to push in-process server starts under `#[tokio::test]` to
+        // the edge of their 2 MiB test thread
         // (issues/2026-11-21-rest-task-harness-tests-overflow-their-stack-in-the-servers-router-layering.org).
-        let http_layers = ServiceBuilder::new()
+        // Splitting the stack into two `Router::layer` calls instead also cut
+        // the layering, but boxed each route once more and so made every
+        // request a few KiB deeper, which is what task creation, within
+        // 8 KiB of the same limit, cannot afford
+        // (issues/2026-11-19-a-debug-builds-task-creation-request-runs-within-8-kib-of-a-2-mib-stack.org).
+        let middleware_state = std::sync::Arc::new(state.clone());
+        let middleware_stack = ServiceBuilder::new()
             .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
             .layer(PropagateRequestIdLayer::x_request_id())
             // The request span records the method and the path only, never
@@ -1077,8 +1083,7 @@ impl Server {
                             axum::http::HeaderName::from_static("x-csrf-token"),
                         ])
                 }
-            });
-        let auth_layers = ServiceBuilder::new()
+            })
             // SDS5: data endpoints (`/api/v1/chat-history/*`) never take the
             // tenant middleware's unauthenticated tenant-zero path. This layer
             // authenticates their callers (session capability token, UI
@@ -1087,7 +1092,7 @@ impl Server {
             // refuses a session capability token on every other route. See
             // `crate::data_auth`.
             .layer(axum::middleware::from_fn_with_state(
-                state.clone(),
+                std::sync::Arc::clone(&middleware_state),
                 crate::data_auth::data_endpoint_auth_middleware,
             ))
             // Tenant middleware resolves TenantContext/TeamContext for every
@@ -1115,7 +1120,7 @@ impl Server {
             // SDK auth middleware: when an AhSdkToken is present, validate its
             // task scope and reject any endpoint outside the SDK allowlist.
             .layer(axum::middleware::from_fn_with_state(
-                state.clone(),
+                std::sync::Arc::clone(&middleware_state),
                 crate::sdk_auth::sdk_auth_middleware,
             ))
             // Every genuine by-id session resource is team-owned. Run this
@@ -1123,7 +1128,7 @@ impl Server {
             // and before handlers (including SSE and WebSocket upgrades), so
             // selected-team ownership is a transport-independent invariant.
             .layer(axum::middleware::from_fn_with_state(
-                state.clone(),
+                std::sync::Arc::clone(&middleware_state),
                 handlers::sessions::session_team_scope_middleware,
             ));
 
@@ -3789,8 +3794,7 @@ impl Server {
         if let Some(nr_router) = nr_router_opt {
             app = app.merge(nr_router);
         }
-        // `http_layers` last, so it is the outer one (see where both are built).
-        let mut app = app.layer(auth_layers).layer(http_layers);
+        let mut app = app.layer(middleware_stack);
 
         // Request-scoped, same-origin noVNC reverse proxy. Sits at the bare
         // `/novnc/{request_id}/...` path (NOT under `/api/v1`) so the WebUI login

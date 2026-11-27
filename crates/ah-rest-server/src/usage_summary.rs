@@ -107,6 +107,16 @@ impl UsageSummaryState {
         self.plans = plans;
     }
 
+    /// Whether some request folded so far was served on a subscription plan,
+    /// the only kind whose real cost needs the plan-cost estimates
+    /// ([`RealCostBasis::of`]).
+    pub fn has_subscription_requests(&self) -> bool {
+        self.ledger
+            .records()
+            .iter()
+            .any(|record| RealCostBasis::of(record) == RealCostBasis::PlanWithoutEstimate)
+    }
+
     /// Whether the session reached a terminal status.
     pub fn ended(&self) -> bool {
         self.ended
@@ -380,7 +390,12 @@ mod tests {
             ..Default::default()
         });
         let mut state = UsageSummaryState::new();
+        assert!(!state.has_subscription_requests(), "nothing folded yet");
         state.fold(&event);
+        assert!(
+            state.has_subscription_requests(),
+            "a record with the plan's window headers was served on a plan"
+        );
         let before = state.summary("s", 2, &table).cost;
         assert_eq!(
             (

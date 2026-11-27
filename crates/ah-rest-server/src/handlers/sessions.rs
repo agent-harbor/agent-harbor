@@ -519,7 +519,7 @@ pub(crate) fn usage_bound_to_caller(
 /// EventSource, terminal WebSocket upgrades, raw/download responses and future
 /// `/sessions/:id/...` resources cannot accidentally bypass the same check.
 pub(crate) async fn session_team_scope_middleware(
-    State(state): State<AppState>,
+    State(state): State<std::sync::Arc<AppState>>,
     matched_path: Result<MatchedPath, MatchedPathRejection>,
     path_params: Result<RawPathParams, RawPathParamsRejection>,
     req: axum::extract::Request,

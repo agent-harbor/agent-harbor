@@ -8,7 +8,7 @@
   :observed_in: agent-harbor =origin/agents= =9146825c79= (nine tests), debug build, Linux x86_64 (nixos-ci-bare-003, load 50-95)
   :area: =crates/ah-rest-server/tests/account_limits_api.rs= (the in-process server started by =start_server_full= on the test's runtime); =crates/ah-rest-server/src/server.rs= (=Server::build_app=)
   :spec: AGENTS.md "Testing your changes" (a crate's package tests pass on the default test-thread stack)
-  :resolved_by: milestone M6b of milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org (=build_app= layers the routes with two =Router::layer= calls)
+  :resolved_by: milestone M6b of milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org (=build_app='s state-reading middlewares share one =Arc<AppState>=)
   :END:
 
 * Observed
@@ -55,19 +55,24 @@
 
 * Resolution
 
-  =build_app= builds the middleware as two =ServiceBuilder=s, the HTTP layers
-  (request id, tracing, compression, CORS) and the auth layers (data-endpoint
-  auth, tenant, rate limit, SDK auth, session team scope), applied as
-  =app.layer(auth_layers).layer(http_layers)=: the same order, since the
-  later layer is the outer one. =Router::layer= boxes each route's service,
-  so no frame holds the whole stack any more. No test's stack was raised.
+  The three middlewares of the stack that read the server's state
+  (=data_endpoint_auth_middleware=, =sdk_auth_middleware=,
+  =session_team_scope_middleware=) take =State<Arc<AppState>>= and share one
+  =Arc=, so the layered service holds three pointers instead of three
+  =AppState=s. The layer order and the single =Router::layer= are unchanged.
+  No test's stack was raised.
 
-  On the M6b tree (nixos-ci-bare-003, 2026-11-24): the
-  =account_limits_api= binary 33/33 on the default stack, the ten above
-  among them. The standings test passes with =RUST_MIN_STACK= at 1.75 MiB
-  and overflows at 1.5 MiB, so it now runs with 256-512 KiB to spare. Under
-  gdb at 1.5 MiB the overflow is again inside the layering of =build_app=,
-  whose share there is 460 KiB (965 KiB before); the frames below it are
-  unchanged. Shrinking those (=build_app='s 410 KiB frame of route
-  registrations, the server start's) is the remaining work of the 2026-11-21
-  issue.
+  Splitting the stack into two =Router::layer= calls also cut the layering,
+  but it boxes every route once more, which makes each request a few KiB
+  deeper: on =12309fb9cc= with only that split, nine tests that pass there
+  (=complete_rest_m10_session_branching=, =complete_rest_m11_session_files=,
+  =complete_rest_m17_feedback= and =complete_rest_m19_sdk= task-creation
+  paths) overflow, the request-side limit of
+  issues/2026-11-19-a-debug-builds-task-creation-request-runs-within-8-kib-of-a-2-mib-stack.org.
+  The shared =Arc= shrinks both the layering and the middleware futures a
+  request polls.
+
+  On the M6b tree (nixos-ci-bare-003, 2026-11-25): the =account_limits_api=
+  binary 33/33 on the default stack, the ten above among them, and those nine
+  task-creation tests 9/9. The standings test passes with =RUST_MIN_STACK= at
+  1.25 MiB and overflows at 1 MiB (on =9146825c79= it needed 2.1 MiB).

@@ -723,7 +723,7 @@ pub fn sdk_base_url_for_config(config: &crate::config::ServerConfig) -> Option<S
 
 /// Middleware that constrains `Authorization: AhSdkToken ...` requests.
 pub async fn sdk_auth_middleware(
-    State(state): State<AppState>,
+    State(state): State<std::sync::Arc<AppState>>,
     mut req: Request,
     next: Next,
 ) -> Response {
