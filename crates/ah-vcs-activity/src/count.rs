@@ -22,16 +22,24 @@
 //!    labelled after deduplication, so an author whose label is not exported
 //!    (`unresolved-authors = "drop"`, `include-authors`, `exclude-authors`)
 //!    is still deduplicated against and never moves a change to another
-//!    author; `unresolved-authors = "other"` folds every unknown author of a
-//!    repository into the one label `_unresolved`.
+//!    author. The representative's features (its signing key, the forge
+//!    accounts of its no-reply addresses, its email after `.mailmap`) are
+//!    resolved through the author registry ([`crate::registry`], VAM-M3): a
+//!    registered author is labelled by its author key, an unregistered one
+//!    per `unresolved-authors` (`"other"` folds every unknown author of a
+//!    repository into the one label `_unresolved`). A counted commit whose
+//!    features name two authors is an identity conflict.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use ah_config_types::vcs_activity_metrics::UnresolvedAuthors;
 use ah_domain_types::telemetry_badge::{BadgeWindow, MessageFoldRow, message_duplicate_groups};
 
+use crate::identity::SigningKey;
 use crate::mailmap::Mailmap;
-use crate::report::{ChangeKind, LineCounts};
+use crate::registry::{CommitFeatures, Registry};
+use crate::report::{ChangeKind, IdentityConflict, LineCounts};
 
 /// Seconds in a day.
 const DAY: u64 = 86_400;
@@ -77,6 +85,8 @@ pub struct CommitFacts {
     pub lines: LineCounts,
     /// `diff_too_large` when the commit is counted without lines.
     pub skipped: Option<String>,
+    /// The signing key parsed from the commit's signature, if signed.
+    pub signing_key: Option<SigningKey>,
 }
 
 /// The counts of one pass, before rendering.
@@ -90,9 +100,19 @@ pub struct Counts {
     pub merges: BTreeMap<(String, String, BadgeWindow), u64>,
     /// Changes counted without lines because their diff was too large.
     pub diff_too_large: u64,
+    /// Counted commits (changes' representatives and merges) whose features
+    /// named two authors (`ah_vcs_activity_identity_conflicts`).
+    pub identity_conflicts: u64,
+    /// Those commits, at most [`MAX_LISTED_CONFLICTS`] of them.
+    pub conflicts: Vec<IdentityConflict>,
 }
 
-/// The label of an author with no registry entry (VAM-M1 has no registry):
+/// The most identity conflicts a pass lists (the count is exact): enough to
+/// find the features to fix, bounded so a misconfigured registry cannot
+/// grow the stored report without end.
+pub const MAX_LISTED_CONFLICTS: usize = 1000;
+
+/// The label of an author with no registry entry:
 /// the normalized email (trimmed, lowercased) when it is made of RFC 5322
 /// `atext` characters, `@` and `.` and at most 254 bytes, else `_invalid`
 /// (`specs/VCS-Activity-Metrics.md` § "Label value";
@@ -123,15 +143,15 @@ const AUTHOR_GLOB_MATCH: glob::MatchOptions = glob::MatchOptions {
     require_literal_leading_dot: false,
 };
 
-/// Which author labels a pass exports (`unresolved-authors`,
-/// `include-authors`, `exclude-authors`; spec § "Label value" and
-/// § "Privacy and export controls"). VAM-M1 and VAM-M2 have no registry, so
-/// every author is unresolved.
+/// Which author labels a pass exports (the author registry,
+/// `unresolved-authors`, `include-authors`, `exclude-authors`; spec
+/// § "Label value" and § "Privacy and export controls").
 #[derive(Debug, Clone)]
 pub struct AuthorPolicy {
     unresolved: UnresolvedAuthors,
     include: Vec<glob::Pattern>,
     exclude: Vec<glob::Pattern>,
+    registry: Arc<Registry>,
 }
 
 impl Default for AuthorPolicy {
@@ -141,6 +161,7 @@ impl Default for AuthorPolicy {
             unresolved: UnresolvedAuthors::Email,
             include: Vec::new(),
             exclude: Vec::new(),
+            registry: Arc::default(),
         }
     }
 }
@@ -165,18 +186,40 @@ impl AuthorPolicy {
             unresolved,
             include: compile(include)?,
             exclude: compile(exclude)?,
+            registry: Arc::default(),
         })
     }
 
-    /// The exported label of an author whose (mailmapped) email is
-    /// `email`, or `None` when the author is not exported. `include-authors`
-    /// and `exclude-authors` match the label (`_unresolved` under `other`);
-    /// an empty include list includes everyone, as `["*"]` does.
+    /// This policy resolving authors through `registry`.
+    pub fn with_registry(mut self, registry: Arc<Registry>) -> Self {
+        self.registry = registry;
+        self
+    }
+
+    /// The registry authors are resolved through.
+    pub fn registry(&self) -> &Registry {
+        &self.registry
+    }
+
+    /// The exported label of an unregistered author whose (mailmapped)
+    /// email is `email`, or `None` when the author is not exported
+    /// ([`Self::label_of`] with no registered author).
     pub fn label(&self, email: &str) -> Option<String> {
-        let label = match self.unresolved {
-            UnresolvedAuthors::Email => author_label(email),
-            UnresolvedAuthors::Other => UNRESOLVED_LABEL.to_string(),
-            UnresolvedAuthors::Drop => return None,
+        self.label_of(None, email)
+    }
+
+    /// The exported label of an author: `registered` (its author key) when
+    /// the registry resolved it, else per `unresolved-authors` from its
+    /// (mailmapped) `email`; `None` when the author is not exported.
+    /// `include-authors` and `exclude-authors` match the label (an author
+    /// key, an email, or `_unresolved` under `other`); an empty include list
+    /// includes everyone, as `["*"]` does.
+    pub fn label_of(&self, registered: Option<&str>, email: &str) -> Option<String> {
+        let label = match (registered, self.unresolved) {
+            (Some(key), _) => key.to_string(),
+            (None, UnresolvedAuthors::Email) => author_label(email),
+            (None, UnresolvedAuthors::Other) => UNRESOLVED_LABEL.to_string(),
+            (None, UnresolvedAuthors::Drop) => return None,
         };
         let included = self.include.is_empty()
             || self.include.iter().any(|p| p.matches_with(&label, AUTHOR_GLOB_MATCH));
@@ -323,9 +366,34 @@ pub fn count(
             .min_by(|a, b| remotes[*a].repo.cmp(&remotes[*b].repo))
             .unwrap_or(0)
     };
-    let label_of = |facts: &CommitFacts, remote: usize| -> Option<String> {
+    // The label of a counted commit's author, resolved from its features
+    // (the email after the counted remote's `.mailmap`); a conflict is
+    // counted, and listed while the list has room.
+    let mut identity_conflicts = 0u64;
+    let mut conflicts: Vec<IdentityConflict> = Vec::new();
+    let mut label_of = |facts: &CommitFacts, remote: usize| -> Option<String> {
         let email = remotes[remote].mailmap.email(&facts.author_name, &facts.author_email);
-        authors.label(&email)
+        let features = CommitFeatures::new(&facts.author_email, &email, facts.signing_key.clone());
+        let resolution = authors.registry().resolve(&features);
+        if let (Some((author, kind)), Some((other, other_kind))) =
+            (&resolution.author, &resolution.conflict)
+        {
+            identity_conflicts += 1;
+            if conflicts.len() < MAX_LISTED_CONFLICTS {
+                conflicts.push(IdentityConflict {
+                    repo: remotes[remote].repo.clone(),
+                    commit_id: facts.commit_id.clone(),
+                    author: author.clone(),
+                    decided_by: kind.as_str().to_string(),
+                    other_author: other.clone(),
+                    other_feature: other_kind.as_str().to_string(),
+                });
+            }
+        }
+        authors.label_of(
+            resolution.author.as_ref().map(|(key, _)| key.as_str()),
+            &email,
+        )
     };
 
     let mut counts = Counts::default();
@@ -429,6 +497,8 @@ pub fn count(
             pairs.insert((repo, author));
         }
     }
+    counts.identity_conflicts = identity_conflicts;
+    counts.conflicts = conflicts;
     // Zeros: every active pair has all three windows; every line series of
     // a pair has all three windows.
     for (repo, author) in &pairs {

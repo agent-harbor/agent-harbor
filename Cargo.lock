@@ -5348,11 +5348,14 @@ dependencies = [
  "ah-process-output",
  "ah-repository-fetcher",
  "anyhow",
+ "base64 0.22.1",
  "glob",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
+ "toml 0.8.2",
  "tracing",
 ]
 
