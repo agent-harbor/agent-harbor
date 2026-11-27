@@ -183,7 +183,19 @@ async def tv_state(host: str) -> dict:
         power = await c.get_power_state()
         app = await c.get_current_app()
         inputs = await c.get_inputs()
-        return {"power": power, "app": app,
+        # The model and webOS version, read-only (D22 step 6 and call-surfaces Q2-D2 need them).
+        # Only named fields are kept: system info also carries the serial number and software
+        # info the MAC address (device_id), which identify the household's set and stay out of
+        # the log.
+        sysinfo = await c.get_system_info() or {}
+        swinfo = await c.get_software_info() or {}
+        tv_info = {
+            "modelName": sysinfo.get("modelName"),
+            "firmwareVersion": f"{sysinfo.get('major_ver', '')}.{sysinfo.get('minor_ver', '')}".strip("."),
+            **{k: swinfo.get(k) for k in ("product_name", "model_name", "sw_type", "major_ver",
+                                          "minor_ver", "country", "language_code")},
+        }
+        return {"power": power, "app": app, "info": tv_info,
                 "inputs": [{"id": i.get("id"), "label": i.get("label"), "appId": i.get("appId"),
                             "connected": i.get("connected")} for i in (inputs or [])]}
     finally:
