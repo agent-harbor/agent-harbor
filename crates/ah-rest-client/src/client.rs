@@ -2915,6 +2915,23 @@ impl RestClient {
         SessionEventStream::connect_after(self, session_id, after).await
     }
 
+    /// `GET /api/v1/sessions/{id}/events?from=<id>&kinds=<kinds>`: the
+    /// session's events after the one with SSE id `from`, only the `kinds`
+    /// named, each with its id ([`SessionEventStream::connect_resuming`]; a
+    /// hub that predates the cursor or the filter ignores them).
+    pub async fn stream_session_events_resuming(
+        &self,
+        session_id: &str,
+        from: Option<&str>,
+        kinds: &[&str],
+    ) -> RestClientResult<crate::sse::IdentifiedSessionEventStream> {
+        Ok(
+            SessionEventStream::connect_resuming(self, session_id, from, kinds)
+                .await?
+                .identified(),
+        )
+    }
+
     /// Append a batch of length-prefixed AHR record frames to the
     /// upstream session recording (M10).
     pub async fn recording_append(

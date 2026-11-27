@@ -54,7 +54,7 @@
    | RA-M1a    | The daemon batches its own writes       | =ra-daemon-writer@agent-upgrades=           | when HHP-M5's committer is on =agents=       | M1b, M2, M4, M5, M6          | =arch:hub-perf-ingest@agent-upgrades= (the committer's API and any generalization) |
    | RA-M1b    | Other processes stop writing the DB     | =ra-db-routing@agent-upgrades=              | at once                                      | M1a, M2, M4, M5, M6          | ra-daemon-writer (the daemon routes it calls); sds3 owners (the DB key) |
    | RA-M2     | Cheap short-lived =ah=                  | =ra-cli-start@agent-upgrades=               | at once                                      | everything                   | the leak-sweeper owner                                                |
-   | RA-M3     | Hub traffic through the daemon          | =ra-hub-relay@agent-upgrades=               | after RA-M1a                                 | M2, M4, M5, M6               | =high-mem-server:hub-perf-lead@agent-upgrades= (HHP-M3/M4: the hub's cursor and usage filter) |
+   | RA-M3     | Hub traffic through the daemon          | =ra-cli-start= (2026-11-27; ra-hub-relay never started) | after RA-M1a                                 | M2, M4, M5, M6               | =high-mem-server:hub-perf-lead@agent-upgrades= (HHP-M3/M4: the hub's cursor and usage filter) |
    | RA-M4     | The idle session wakes on events        | =ra-idle-floor@agent-upgrades=              | at once                                      | everything                   | =ingest-watch@ah-idle-cpu= (R3 is theirs; the same files, =record.rs=) |
    | RA-M5     | A quiet proxy                           | =ra-proxy-quiet@agent-upgrades=             | at once                                      | everything                   | the credential-broker owners (TPWI)                                   |
    | RA-M6     | No hidden process-table walks           | =ra-cli-start= (reassigned 2026-11-26)      | after RA-M5                                  | everything                   | —                                                                     |
@@ -319,17 +319,22 @@
 
 *** Deliverables
     - [ ] The account popup subscribes to the daemon's account-limits stream (=account_limits/relay.rs=, one upstream per query) instead of polling the hub every 30 s (=account_popup.rs:47=). Without a daemon, or when the daemon has no relay for the vouching hub, it polls every 5 minutes.
+      Fallback to the hub only when no daemon is reachable, the relay's origin is =local_only=, or its hub is not this launch's hub. A 429 or 503 from the daemon is not "no relay": the wrapper backs off (honouring =Retry-After=) and asks the daemon again (ruling, 2026-11-27).
+      The account picker's alternates and the account switch stay direct hub calls: they run only when the operator opens the picker or confirms a switch, so they add no idle traffic.
+      Feed landed (=crates/ah-cli/src/agent/remote_llm_proxy/daemon_account_source.rs=): the popup's reads are answered from the relay's stream and never reach the hub while it is live. Open: the model's pacing on RA-M11 (no timed poll while the feed is live, 5 minutes on the hub fallback; =AccountModel::answers()=, =next_look()= for RA-M4).
     - [ ] Usage records reach the wrapper from one daemon subscription per hub, carrying a cursor; no wrapper holds a stream to the hub (=usage_feed.rs:139-185=).
     - [ ] The fallback stream to the hub carries a cursor and asks for usage events only, so a reconnect replays nothing (the hub side is HHP-M3, hub-perf-roster).
-    - [ ] The proxy's traffic report rides a kept-alive connection (=traffic_report.rs:353=, =relay.rs:1793=).
+      Client side done: =from== the last event id and =kinds=llm_usage=; a replay from a hub that ignores them is dropped on (event id, request id). Open on the hub (HHP-M3): the remote-proxy usage frames (=proxy_usage_only_sse=) carry no id and ignore the cursor, so those records are still replayed and only the recorder's ledger removes them.
+    - [X] The proxy's traffic report rides a kept-alive connection (=traffic_report.rs:353=, =relay.rs:1793=).
+      Done by RA-M10 (fd1167b00d5e, =llm-api-proxy/src/remote/relay.rs=, =tests/relay_traffic_report.rs=).
 
 *** Verification
     - test_name: fifty_wrappers_make_one_hub_connection
       description: Against a fake hub, 50 sessions in remote-proxy mode, idle for 5 minutes, open one long-lived connection (the daemon's), and make at most one account-limits request per 30 s between them.
-      status: pending
+      status: passing (=crates/ah-cli/tests/account_limits_daemon_feed.rs=, a real hub and daemon; 320 s on gpu-server-002). The 50 snapshot reads when the 50 subscribe at once are outside its idle window: the relay reads the hub's list once per new subscriber.
     - test_name: a_usage_stream_reconnect_replays_nothing
       description: The fallback stream drops and reconnects; the hub serves only events after the cursor.
-      status: pending
+      status: passing against a fake hub (=usage_feed.rs=, with =an_older_hubs_replay_is_dropped_on_its_event_ids=); the real hub's remote-proxy usage stream awaits HHP-M3.
     - production: =ss= on a fleet host shows no wrapper connection to the hub.
 
 ** RA-M4: An idle session wakes only on events
