@@ -616,7 +616,11 @@ mod tests {
             N + 1,
             totals.commits
         );
-        assert_eq!((totals.works, totals.works_alone), (N as u64, 0), "every fold rode");
+        assert_eq!(
+            (totals.works, totals.works_alone),
+            (N as u64, 0),
+            "every fold rode"
+        );
         let store = RecordingsIndexStore::new(db.pool());
         assert_eq!(
             store.get("folded").await.expect("get").expect("row").acknowledged_seq,
@@ -635,7 +639,10 @@ mod tests {
         assert!(db.run_in_group_commit(fold_work(3, told)).is_ok());
         assert_eq!(outcome.await.expect("told"), Ok(()));
         let waited = started.elapsed();
-        assert!(waited >= super::FOLD_RIDE_MAX_WAIT, "it waited for a bump: {waited:?}");
+        assert!(
+            waited >= super::FOLD_RIDE_MAX_WAIT,
+            "it waited for a bump: {waited:?}"
+        );
         assert!(
             waited < super::FOLD_RIDE_MAX_WAIT + std::time::Duration::from_secs(5),
             "then committed: {waited:?}"
@@ -678,7 +685,10 @@ mod tests {
         );
         assert_eq!(outcome.await.expect("told"), Ok(()));
         let totals = db.hwm_commit_breakdown();
-        assert_eq!((totals.commits, totals.works, totals.works_alone), (1, 1, 0));
+        assert_eq!(
+            (totals.commits, totals.works, totals.works_alone),
+            (1, 1, 0)
+        );
     }
 
     /// A full batch of folds (MAX_WORK) commits at once, without waiting out
@@ -705,7 +715,11 @@ mod tests {
         );
         let totals = db.hwm_commit_breakdown();
         assert_eq!(totals.works, super::MAX_WORK as u64);
-        assert_eq!(totals.works_alone, super::MAX_WORK as u64, "no bump to ride");
+        assert_eq!(
+            totals.works_alone,
+            super::MAX_WORK as u64,
+            "no bump to ride"
+        );
     }
 
     /// HHP-M6: `group_commit_pending` counts the bumps the committer holds,
