@@ -478,16 +478,15 @@ pub fn start(state: &AppState) -> bool {
                 return;
             };
             // HHP-M1: timed as `summary_fold`, logged when over 1 s.
-            if let Err(error) =
-                ah_hub_metrics::time_job(
-                    ah_hub_metrics::Job::SummaryFold,
-                    // Its acquires are the backfill's (HHP-M6).
-                    ah_hub_metrics::in_background(
-                        ah_hub_metrics::Job::StartupBackfill,
-                        current.backfill(),
-                    ),
-                )
-                .await
+            if let Err(error) = ah_hub_metrics::time_job(
+                ah_hub_metrics::Job::SummaryFold,
+                // Its acquires are the backfill's (HHP-M6).
+                ah_hub_metrics::in_background(
+                    ah_hub_metrics::Job::StartupBackfill,
+                    current.backfill(),
+                ),
+            )
+            .await
             {
                 warn!("comparing the recordings with their summaries failed: {error:#}");
             }

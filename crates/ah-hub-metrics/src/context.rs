@@ -438,10 +438,18 @@ mod tests {
         let fill = crate::Job::UsageFill.as_str();
         let backfill = crate::Job::StartupBackfill.as_str();
         let fold = crate::Job::SummaryFold.as_str();
-        let before = (series(fill), series(backfill), series(fold), series(UNATTRIBUTED));
+        let before = (
+            series(fill),
+            series(backfill),
+            series(fold),
+            series(UNATTRIBUTED),
+        );
         in_background(crate::Job::UsageFill, async {
             record_pool_acquire("test_holder", Duration::from_millis(1));
-            assert_eq!(current().expect("a context").name.as_ref(), "job usage_fill");
+            assert_eq!(
+                current().expect("a context").name.as_ref(),
+                "job usage_fill"
+            );
         })
         .await;
         time_job(crate::Job::SummaryFold, async {
@@ -453,7 +461,12 @@ mod tests {
         })
         .await;
         assert_eq!(
-            (series(fill), series(backfill), series(fold), series(UNATTRIBUTED)),
+            (
+                series(fill),
+                series(backfill),
+                series(fold),
+                series(UNATTRIBUTED)
+            ),
             (before.0 + 1, before.1 + 1, before.2 + 1, before.3),
             "each acquire under its own job, none unattributed"
         );

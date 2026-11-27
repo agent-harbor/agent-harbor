@@ -6769,15 +6769,19 @@ fn spawn_recordings_index_backfill(
     recordings_dir: PathBuf,
 ) -> tokio::task::JoinHandle<()> {
     // HHP-M6: its acquires are labelled `startup_backfill`.
-    tokio::spawn(ah_hub_metrics::in_background(ah_hub_metrics::Job::StartupBackfill, async move {
-        if let Err(err) = backfill_recordings_index_from_events_ahr(&db, &recordings_dir).await {
-            tracing::warn!(
-                path = %recordings_dir.display(),
-                error = %err,
-                "background recordings_index backfill failed"
-            );
-        }
-    }))
+    tokio::spawn(ah_hub_metrics::in_background(
+        ah_hub_metrics::Job::StartupBackfill,
+        async move {
+            if let Err(err) = backfill_recordings_index_from_events_ahr(&db, &recordings_dir).await
+            {
+                tracing::warn!(
+                    path = %recordings_dir.display(),
+                    error = %err,
+                    "background recordings_index backfill failed"
+                );
+            }
+        },
+    ))
 }
 
 const RECORDINGS_INDEX_BACKFILL_YIELD_EVERY: usize = 32;

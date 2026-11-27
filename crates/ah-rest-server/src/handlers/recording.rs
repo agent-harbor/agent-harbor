@@ -1588,7 +1588,9 @@ mod tests {
             .expect("session row");
         {
             let mut conn = db.pool().acquire().await.expect("connection");
-            RecordingGenerations::start(&mut conn, &org_id, "s-first").await.expect("generation");
+            RecordingGenerations::start(&mut conn, &org_id, "s-first")
+                .await
+                .expect("generation");
         }
         assert!(
             !std::ptr::eq(db.read_pool(), db.pool()),
