@@ -13689,6 +13689,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             None => future::pending::<()>().await,
                         }
                     } => {
+                        // The recorder's own flush of what an earlier wake appended.
+                        quiet_wake = true;
                         if let Err(error) = session.flush_recording_if_due() {
                             error!(%error, "Failed to flush due AHR recording block");
                         }
@@ -14498,6 +14500,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             future::pending().await
                         }
                     } => {
+                        // The recorder's own observations (a checkpoint heartbeat's, the
+                        // state feed's) come back through this stream: not an input.
+                        if matches!(&live_view_event, Some(SessionEvent::SessionActivityObservation(_))) {
+                            quiet_wake = true;
+                        }
                         match live_view_event {
                             Some(event) => {
                                 if let Some((switchable, _, _)) = &mut viewer_setup {
