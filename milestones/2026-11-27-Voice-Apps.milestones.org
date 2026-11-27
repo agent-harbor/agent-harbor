@@ -32,6 +32,8 @@
 
   The operator's answers to question 2 (2026-11-27) add: the Пансион Extension is private, installed only on his fleet, kept publish-ready in shape but not published (publishing would be a separate campaign); a voice app names its agent and LLM provider for every leg, and Пансион uses only the home GPU inference through the Bulgarian cascade, the brain included; the family's names and forms of address live in the Extension's options, never in this repository.
 
+  Question 4's answers (2026-11-27): no new hardware for now; endpoints are the operator's existing phones, one per room (the toys' room, the kitchen, the bedrooms; Voice-Apps.md § Rooms); D21 (a), screen takeover by eISCP, Kodi's CECActivateSource, then SSAP switchInput with Wake-on-LAN; D22, the operator locks Kodi down himself, keeping his phone remote (question 5 § 2); D23, a watched living-room session, approved for 2026-11-27 (runbook voice-apps-d23-runbook.md, tool PoC/voice-mode/voice-apps/living-room/d23.py). The phone's terminal mode is mobile-pwa's (Phone-PWA.md); the endpoint contract stays here, a split proposed to mobile-pwa through voice-mgr.
+
   Parallel tracks: specs (VA-S1 → VA-S2…S8); detection (VA-P1 → VA-P2 → VA-P3); gating (VA-P6); the pilot's benches (VA-P8 voices, VA-P9 child safety, VA-P10 turn-taking); product (VA-I1…I9); the pilot (VA-X1 → VA-X2 → VA-X3).
 
 * Milestones
