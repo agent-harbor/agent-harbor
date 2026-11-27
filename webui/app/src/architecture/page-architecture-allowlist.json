@@ -34,7 +34,6 @@
     "components/task-details/VoicePanel.stories.tsx",
     "components/task-details/cards/PlanCard.stories.tsx",
     "components/task-feed/TaskFeedHeader.stories.tsx",
-    "components/task-feed/draft/DraftTaskCard.stories.tsx",
     "components/task-feed/draft/DraftTaskCardView.stories.tsx",
     "components/task-feed/draft/SpecSuggestionsPanel.stories.tsx",
     "components/task-feed/session/SessionCard.stories.tsx",

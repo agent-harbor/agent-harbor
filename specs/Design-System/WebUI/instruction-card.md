@@ -1,4 +1,4 @@
-<!-- cspell:words AREQ AREQs Codex composer's ux-home contextwindowindicator drafttaskcard drafttaskcardview instructionscard launchoptionsmodal modelsdropdown recognisable savestatus taskdetails taskfeed voicepanel insturction -->
+<!-- cspell:words AREQ AREQs Codex composer's ux-home contextwindowindicator drafttaskcardview instructionscard launchoptionsmodal modelsdropdown recognisable savestatus taskdetails taskfeed voicepanel insturction -->
 
 # The instruction card — design brief
 
@@ -360,7 +360,7 @@ recorded (TDP-AREQ24, SVSB segments): `[ <model> | <spend> <rate> ◔ ]`
   saved — Retry"), ≥ 11 px (today 9 px), the error with a retry action;
   "saving" never pulses under reduced motion.
 - **CARD-39 Draft card (dashboard, new-task page)**
-  (`components-drafttaskcard--*`, `components-drafttaskcardview--*`,
+  (`components-drafttaskcardview--*`,
   `task-details-instructionscard--{new-task-page,task-feed-*}`): the agent
   selector (`ModelsDropdown`) shows selected agents as chips with −/+/×
   and per-agent counts, a consistent height empty or full, arena modes at
@@ -513,8 +513,7 @@ Component stories at 1280 × dark, light:
 
 - `task-details-instructionscard--{autocomplete-files,autocomplete-workflows,autocomplete-shell-commands,autocomplete-session-files,autocomplete-session-commands,autocomplete-loading,autocomplete-empty,autocomplete-unavailable,autocomplete-ghost,send-and-stay}`
 - `task-details-instructionscard--{session-idle,session-with-text,session-processing,submitting,unconfirmed,confirmed,disabled,fork-mode,long-text,with-validation-errors,save-unsaved,save-saving,save-saved,save-error,context-low,context-medium,context-high,full-featured-session,new-task-page,task-feed-empty,task-feed-ready,task-feed-multi-model,task-feed-arena-mode,full-featured-task-feed,with-remove-button}`
-- `components-drafttaskcard--{empty-draft,draft-focused,draft-with-prompt-and-agents,draft-with-multiple-agents,draft-with-long-prompt,draft-saving,draft-saved,draft-with-validation-errors,draft-in-edit-mode}`
-- `components-drafttaskcardview--{empty-draft,with-prompt,fully-configured,multiple-models,arena-mode,with-options-open,submitting,save-status-unsaved,save-status-saving,save-status-saved,save-status-error}`
+- `components-drafttaskcardview--{empty-draft,with-prompt,fully-configured,multiple-models,arena-mode,with-options-open,submitting,save-status-unsaved,save-status-saving,save-status-saved,save-status-error,with-validation-errors,long-prompt,selected}` (the one story file of `DraftTaskCardView`; `Components/DraftTaskCard`, a second file of the same component, was merged into it 2026-11-27)
 - `components-taskfeed-draft-savestatus--{unsaved,saving,saved,save-error}`
 - `task-details-voicepanel--{idle,listening,thinking,with-transcript}`
 - `common-modelsdropdown--{default,empty,single-model,multiple-models,arena-mode,compact,compact-arena}`

@@ -740,7 +740,7 @@ describe('M17: Storybook Build and Visual Testing', () => {
       //
       // Key components that should have stories:
       // - SessionCard (task-feed/session/SessionCard.stories.tsx)
-      // - DraftTaskCard (task-feed/draft/DraftTaskCard.stories.tsx)
+      // - DraftTaskCardView (task-feed/draft/DraftTaskCardView.stories.tsx)
       // - Activity cards (ThoughtCard, RanCard, EditedCard, etc.)
       // - HeroCard
       // - InstructionsCard
