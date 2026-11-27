@@ -371,7 +371,10 @@ must ask first.
   ([Session-Viewer-Status-Bar.md § Popups](Session-Viewer-Status-Bar.md#popups))
   in the session viewer that shows the session; with none, opens the session's
   task page in the app with the matching panel of the WebUI parity design
-  (WPAR-AREQ1 to WPAR-AREQ4).
+  (WPAR-AREQ1 to WPAR-AREQ4). The task page's `?panel=` parameter names
+  `cost`, `context` or `account`. The WebUI has no `version` popup, so a
+  `version` link with no live viewer opens the task page with no popup: that
+  is this link's defined fallback, and no popup is added for it.
 - **Capability.** `intent.session.open-popup`, scope `sessions`: `viewed`
   (only the session the widget's viewer shows, the session the plugin was
   told in `contribution/open`) or `any` (any session of the tenant the
