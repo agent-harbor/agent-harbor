@@ -1567,31 +1567,44 @@ sessions. Then I can interact with the top bar to switch the currently displayed
   reframed question
   ([Manager-Agent.md → FM-AREQ55](Manager-Agent.md#fm-areq55-the-manager-answers-reframes-or-passes-on-a-sub-agents-question-as-the-answering-modes-allow))
   the form also shows the original agent's question in its header, collapsed to its text and
-  options, so both are on screen, with **Ask the agent's question instead**.
+  options, so both are on screen, with **Ask the agent's question instead** as a secondary
+  button.
 - **The Manager beside the asker.** For a reframed question, the live-agents pill
   ([WebUI-PRD.md → Session Breadcrumbs](WebUI-PRD.md)) draws the Manager's event fork as a
-  purple `MG` glyph joined to the asking session's glyph in one bordered pair, with the
-  tooltip "Manager, asking for <session>". Clicking either glyph switches the central column's
-  transcript (feed, terminal or LLM view) to that session, and the Instructions Card follows
-  it. The asking agent's terminal is that session's TUI view (TDP-AREQ11). Under the form the
+  purple `MG` glyph directly before the asking session's glyph, the two on one shared tinted
+  fill (the Manager group's tint, with no border of their own), with the tooltip "Manager,
+  asking for <session>". Clicking either glyph switches the central column's transcript
+  (feed, terminal or LLM view) to that session, and the Instructions Card follows it. The
+  glyph whose transcript is shown has the selected fill; both glyphs are toggle buttons
+  (`aria-pressed`), reachable by Tab, named "Show the Manager's transcript" and "Show
+  <session>'s transcript". The asking agent's terminal is that session's TUI view (TDP-AREQ11). Under the form the
   asking agent's transcript is shown first (operator, 2026-11-27).
 - **Composing.** While the Manager composes a reframed question, the original item's row shows
   "Manager composing" with a stop button, and the operator can answer the original meanwhile.
+  The indicator, like the revealed follow-up questions below, follows `ui.motion` and
+  `ui.motionSpeed`, and the form's height changes use the shared size-change helper
+  ([Design-System.md → Motion](Design-System/Design-System.md#motion)).
 - **What the Manager did.** The item shows "Answered by the Manager", "Reframed by the
   Manager", "Passed on by the Manager" or "Proposal by the Manager", and "Answered in the
-  agent's terminal" when the operator answered an owned original in its session. A passed-on
-  item shows the Manager's note as one line above the agent's question, and **Send draft**
-  when it has a proposal.
+  agent's terminal" when the operator answered an owned original in its session, each drawn
+  as one chip with the `MG` glyph in the Design System's chip style. A passed-on item shows the
+  Manager's note as one line of plain secondary text above the agent's question (no border and
+  no left rule), and **Send draft** when it has a proposal.
 - **Async feedback requests.** For an `async_feedback` item the form is shown without the
   asking session's transcript: its agent has likely moved on (operator, 2026-11-27). Under the
   form the central column shows the Manager's transcript when a Manager reframed the request,
   and the request's own question and attachments otherwise.
 - **Related options** ([Agent-Feedback.md → Related options](Agent-Feedback.md#related-options))
-  are drawn in the form: unmet options disabled with their reason, follow-up questions
-  revealed one level deep, and a matrix where two questions are chosen together.
+  are drawn in the form: unmet options unavailable with their reason and a link that makes the
+  needed choice, a choice that loses its requirement cleared with **Undo**, follow-up questions
+  revealed one level deep, and a matrix where two questions are chosen together and it fits.
 - _Observed by:_ component tests that Next opens the form with focus in it and that the
-  paired glyphs switch the transcript; stories of a reframed blocking question, a reframed
-  async request, a passed-on item with a proposal, and the composing state.
+  paired glyphs switch the transcript and show which is selected; the Pages/TaskDetails
+  stories, over stand-ins with no network, of a reframed blocking question, a reframed async
+  request, a passed-on item with a proposal, the composing state, and the related-options
+  cases (a two-question tree, a matrix with cells that cannot be chosen, an invalidated choice
+  with Undo, and the phone-width fallback), listed in
+  [Design-System/WebUI/feedback.md → Review groups and captures](Design-System/WebUI/feedback.md#9-review-groups-and-captures).
 
 ## The contraction record
 

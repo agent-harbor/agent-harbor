@@ -440,6 +440,12 @@ agent adds them; names proposed):
   `…--question-disclaimer-refused` — FB-12.
 - `pages-taskdetails-questions--question-annotated` — three marks with
   comments — FB-14.
+- The Manager's questions (TDP-AREQ26,
+  [Agent-Feedback.md → Related options](../../Agent-Feedback.md#related-options); names
+  proposed): `pages-taskdetails-questions--reframed-blocking-question`,
+  `…--reframed-async-request`, `…--passed-on-with-proposal`, `…--manager-composing`,
+  `…--related-options-tree`, `…--related-options-matrix`,
+  `…--related-options-cleared-undo` and `…--related-options-phone-width` (at 390 px).
 - `pages-taskdetails-questions--question-withdrawn-while-open` — FB-15.
 - `pages-taskdetails--feedback-answered-in-feed` — the "You" row of an
   answered question in the feed — FB-20/21.
