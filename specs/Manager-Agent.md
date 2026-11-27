@@ -2331,7 +2331,8 @@ governed repositories, or fleet-wide announcements (`:SCOPE: fleet`), the filter
 `ah agent monitor --scope campaign:<plan-slug>,repo:<governed-repos>,fleet` applied
 before. Spawns of the same scope share a prefix; spawns of different scopes do not.
 
-☐ Proposed (2026-11-27), not approved. **What a focused scope admits.** A scope
+**What a focused scope admits** (approved by the operator 2026-11-27, relayed by fm-mgr;
+implemented in `crates/ah-manager-agent/src/seed.rs` and `spawn.rs`, FM2). A scope
 filters journal entries only; Workspace Index and Behavior File deltas reach every
 seed. A focused scope admits an entry whose `:SCOPE:` is `fleet`, whose `:CAMPAIGN:`
 equals the plan slug, or whose `:REPOS:` names one of the governed repositories.

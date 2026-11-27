@@ -620,17 +620,31 @@ fn the_fleet_scope_holds_every_entry() {
 fn spawns_of_one_scope_share_a_prefix() {
     let scope = focused("auth", &["api"]);
     let mut journal = mixed_journal();
-    let before = scoped(&source(journal.clone()), &scope);
+    // The whole mixed journal fills the window, so the other campaign's entry
+    // takes the unscoped journal past it; the focused journal, with its own
+    // entry below, stays well inside.
+    let window = window(
+        bytes_to_tokens(journal.iter().map(item_bytes).sum()),
+        bytes_to_tokens(item_bytes(&journal[0])),
+    );
+    let scoped = |source: &SeedSource| {
+        build_scoped_seed(source, window, &scope).expect("the scope classifies")
+    };
+    let before = scoped(&source(journal.clone()));
 
     journal.push(campaign_entry(7, "billing"));
-    let other = scoped(&source(journal.clone()), &scope);
+    let other = scoped(&source(journal.clone()));
     assert_eq!(
         other.text, before.text,
         "another campaign's entry moved the focused seed"
     );
 
     journal.push(campaign_entry(8, "auth"));
-    let own = scoped(&source(journal), &scope);
+    let own = scoped(&source(journal));
+    assert_eq!(
+        own.plan.restarts, 0,
+        "the focused journal stays in the window"
+    );
     assert!(
         own.text.starts_with(&other.text),
         "the focused seed after its own entry does not start with the one before"
@@ -650,23 +664,17 @@ fn refused_entry(n: usize) -> JournalItem {
     ))
 }
 
-/// Interim behaviour, pinned until Spec Changes record 1 of the FM2 plan
-/// (`milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org`) is
-/// approved: the approved text says a focused seed "holds only the entries
-/// matching" its scope, and an entry the schema refuses gives it nothing to
-/// match on, so a focused scope leaves it out; the fleet scope keeps every
-/// entry. Record 1 proposes keeping such an entry in every scope; its
-/// approval flips [`FOCUSED_SCOPE_ADMITS_SCHEMA_REFUSED_ENTRIES`] and
-/// replaces this test with the plan's
-/// `an_entry_the_schema_refuses_is_kept_in_every_scope`.
+/// Spec Changes record 1 of the FM2 plan (approved by the operator
+/// 2026-11-27; `specs/Manager-Agent.md` § The seed, "What a focused scope
+/// admits"): "An entry whose drawer fails the journal schema is kept in every
+/// scoped seed", so a scope filter never hides an entry it cannot read.
 #[test]
-fn a_focused_scope_does_not_admit_an_entry_the_schema_refuses_until_record_1() {
+fn an_entry_the_schema_refuses_is_kept_in_every_scope() {
     let refused = refused_entry(9);
     let JournalItem::Entry(refused_file) = &refused else {
         unreachable!("an entry");
     };
-    // Vacuity guard: the shipped schema does refuse it, though its drawer
-    // names the campaign and the repository below.
+    // Vacuity guard: the shipped schema does refuse it.
     let schema = manager_journal::load_schema(
         &AhLib::embedded()
             .load_path(manager_journal::SCHEMA_ASSET)
@@ -677,21 +685,84 @@ fn a_focused_scope_does_not_admit_an_entry_the_schema_refuses_until_record_1() {
         manager_journal::validate_journal_entry(&refused_file.text, &schema).expect("evaluates");
     assert_eq!(verdict.entry, None, "{:?}", verdict.validation.diagnostics);
 
-    let source = source(vec![campaign_entry(1, "auth"), refused]);
-    for scope in [focused("auth", &["api"]), focused("billing", &[])] {
+    let source = source(vec![
+        campaign_entry(1, "auth"),
+        refused,
+        campaign_entry(2, "billing"),
+    ]);
+    // `billing` governs no repository and its drawer names neither: only the
+    // schema-refused rule keeps the entry there.
+    for scope in [
+        focused("auth", &["api"]),
+        focused("billing", &[]),
+        SeedScope::Fleet,
+    ] {
         let seed = scoped(&source, &scope);
         assert!(
-            !seed.text.contains("refused entry"),
-            "a focused scope admitted a refused entry:\n{}",
+            rendered_entries(&seed).contains(&"2026/11/2026-11-27T00-00-09Z-refused.org"),
+            "a scope dropped the refused entry:\n{}",
             seed.text
         );
+        assert!(seed.text.contains("The refused entry's second line.\n"));
     }
+    // Negative control: the scope still filters the entries it can read.
     let auth = scoped(&source, &focused("auth", &["api"]));
     assert!(auth.text.contains("campaign-auth"), "{}", auth.text);
-    assert!(
-        scoped(&source, &SeedScope::Fleet).text.contains("refused entry"),
-        "the fleet scope keeps every entry"
+    assert!(!auth.text.contains("campaign-billing"), "{}", auth.text);
+}
+
+/// § The seed, "What a focused scope admits" (Spec Changes record 1,
+/// approved 2026-11-27): "the rolling restart's window counts the scoped
+/// journal part, so another scope's entries never restart a scope's prefix".
+#[test]
+fn another_scopes_entries_never_restart_a_focused_prefix() {
+    let scope = focused("auth", &["api"]);
+    let mut journal = vec![fleet_entry(1, "fleet"), campaign_entry(2, "auth")];
+    let per = item_bytes(&campaign_entry(10, "billing"));
+    // Room for the two entries and about four more, nowhere near fourteen.
+    let window = window(
+        bytes_to_tokens(journal.iter().map(item_bytes).sum::<usize>() + 4 * per),
+        bytes_to_tokens(2 * per),
     );
+    let build = |journal: &[JournalItem]| {
+        build_scoped_seed(&source(journal.to_vec()), window, &scope).expect("the scope classifies")
+    };
+    let before = build(&journal);
+    assert_eq!(before.plan.restarts, 0);
+
+    for n in 10..22 {
+        journal.push(campaign_entry(n, "billing"));
+        let seed = build(&journal);
+        assert_eq!(
+            seed.text, before.text,
+            "billing entry {n} moved the auth seed"
+        );
+        assert_eq!(seed.plan, before.plan, "billing entry {n} moved the plan");
+    }
+    // Vacuity guard: the unscoped journal did cross the window.
+    assert!(
+        plan_journal(&journal, window).restarts > 0,
+        "the billing entries never crossed the window"
+    );
+
+    // Its own entries past the window do restart it.
+    let mut previous = before;
+    let mut restarted = false;
+    for n in 30..40 {
+        journal.push(campaign_entry(n, "auth"));
+        let seed = build(&journal);
+        if seed.plan.restarts > previous.plan.restarts {
+            assert!(
+                !seed.text.starts_with(&previous.text),
+                "a restart kept the old prefix"
+            );
+            restarted = true;
+            break;
+        }
+        assert!(seed.text.starts_with(&previous.text) && seed.text.len() > previous.text.len());
+        previous = seed;
+    }
+    assert!(restarted, "the auth entries never restarted the auth seed");
 }
 
 /// A schema that cannot be evaluated is a configuration fault: a focused

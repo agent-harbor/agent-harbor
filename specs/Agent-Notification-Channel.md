@@ -1490,7 +1490,9 @@ router fails over, and a replacement monitor may attach later with `--since`.
 
 #### ☐ Keeping the monitor armed: proxy re-arm after expiry
 
-Proposed (2026-10-23). The bootstrap arms the monitor once, but a watch can end
+Proposed 2026-10-23; approved by the operator 2026-11-27 (relayed by fm-mgr), except
+the open question at the end of this section, which is still pending. Not built yet
+(FM2). The bootstrap arms the monitor once, but a watch can end
 while the session goes on. Claude Code's bounded `Monitor` variant
 (`tengu_breezy_crescent`, on by default) strips `persistent` and ends the watch at
 its timeout — 30 minutes at most, 10 in the `--print` runs observed — and a

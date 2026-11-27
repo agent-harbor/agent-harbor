@@ -30,7 +30,9 @@
 //! A seed is built for a **scope** ([`SeedScope`], `FM-AREQ23`; § The seed,
 //! "Scoped seeds"): the fleet manager's seed holds every entry, a focused
 //! campaign manager's only the entries of its campaign, its governed
-//! repositories and the fleet ([`build_scoped_seed`]).
+//! repositories and the fleet ([`build_scoped_seed`]), and the same filter
+//! applies to the uncommitted entries of part 7
+//! ([`render_scoped_uncommitted`]).
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -104,7 +106,8 @@ pub struct SeedSource {
     /// The working tree's uncommitted work: new entries by file name, then
     /// each edited index or Behavior File as one diff against the last
     /// commit. Not append-only, so it is not part of the seed; the caller
-    /// puts [`render_uncommitted`] after it (part 7).
+    /// puts [`render_uncommitted`] (or, for a focused scope,
+    /// [`render_scoped_uncommitted`]) after it (part 7).
     pub uncommitted: Vec<JournalItem>,
 }
 
@@ -306,9 +309,10 @@ pub fn plan_journal(journal: &[JournalItem], window: JournalWindow) -> JournalPl
 /// Which journal entries a seed holds (`specs/Manager-Agent.md`
 /// `FM-AREQ23`; § The seed: fixed order, append-only, "Scoped seeds").
 ///
-/// A scope filters the committed journal's entries only: the Workspace
-/// Index and Behavior File deltas reach every seed, and the uncommitted work
-/// of part 7 is not filtered.
+/// A scope filters journal entries only, the committed journal's and the
+/// uncommitted ones of part 7 alike: the Workspace Index and Behavior File
+/// deltas reach every seed (§ The seed, "What a focused scope admits",
+/// approved by the operator 2026-11-27).
 #[derive(Debug, Clone, Default)]
 pub enum SeedScope {
     /// The fleet manager's: every entry.
@@ -408,8 +412,9 @@ impl FocusedScope {
             || entry.repos.iter().any(|repo| self.governed_repos.contains(repo))
     }
 
-    /// The items of `journal` the scope's seed is planned and rendered
-    /// from: every delta, and the entries the scope admits, in order.
+    /// The items of `journal` the scope keeps: every delta, and the entries
+    /// the scope admits, in order. Applied to the committed journal before
+    /// [`plan_journal`] and to part 7's uncommitted work alike.
     fn journal(&self, journal: &[JournalItem]) -> Result<Vec<JournalItem>, SeedScopeError> {
         let mut admitted = Vec::with_capacity(journal.len());
         for item in journal {
@@ -425,21 +430,17 @@ impl FocusedScope {
     }
 }
 
-/// Whether a focused scope admits a committed entry whose drawer the entry
-/// schema refuses, so that no `:SCOPE:`, `:CAMPAIGN:` or `:REPOS:` of it
-/// can be read. The fleet scope keeps every entry whatever this says.
+/// Whether a focused scope admits an entry whose drawer the entry schema
+/// refuses, so that no `:SCOPE:`, `:CAMPAIGN:` or `:REPOS:` of it can be
+/// read. The fleet scope keeps every entry whatever this says.
 ///
-/// `false` for now: the approved text (`specs/Manager-Agent.md` § The seed,
-/// "Scoped seeds") says a focused seed "holds only the entries matching"
-/// its scope, and a refused entry gives it nothing to match. Spec Changes
-/// record 1 of the FM2 plan
-/// (`milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org`,
-/// pending) proposes keeping such an entry in every scoped seed, so that a
-/// scope never hides an entry it cannot read (`ah lint` reports it). Its
-/// approval flips this to `true`, and the test pinning it
-/// (`a_focused_scope_does_not_admit_an_entry_the_schema_refuses_until_record_1`)
-/// becomes the plan's `an_entry_the_schema_refuses_is_kept_in_every_scope`.
-const FOCUSED_SCOPE_ADMITS_SCHEMA_REFUSED_ENTRIES: bool = false;
+/// `true`: "An entry whose drawer fails the journal schema is kept in every
+/// scoped seed, an exception to 'holds only' above: a scope filter never
+/// hides an entry it cannot read, and `ah lint` reports the entry"
+/// (`specs/Manager-Agent.md` § The seed, "What a focused scope admits";
+/// FM2 Spec Changes record 1, approved by the operator 2026-11-27). Pinned
+/// by `an_entry_the_schema_refuses_is_kept_in_every_scope`.
+const FOCUSED_SCOPE_ADMITS_SCHEMA_REFUSED_ENTRIES: bool = true;
 
 /// Renders `source`'s seed with the journal replayed through
 /// [`plan_journal`]: the fleet scope's seed, holding every entry.
@@ -450,17 +451,16 @@ pub fn build_seed(source: &SeedSource, window: JournalWindow) -> Seed {
 /// Renders `source`'s seed for `scope`. The fleet scope's is
 /// [`build_seed`]'s, byte for byte. A focused scope's filters the committed
 /// journal before [`plan_journal`] replays it: the entries it does not
-/// admit leave, every delta stays. The uncommitted work
-/// ([`render_uncommitted`]) is not the seed's and is not filtered here.
+/// admit leave, every delta stays. The uncommitted work is not the seed's;
+/// [`render_scoped_uncommitted`] filters it by the same scope.
 ///
 /// [`plan_journal`] itself is unchanged; because it replays the filtered
 /// journal, a focused scope's window and rolling restart count that scope's
-/// entries and every delta. That follows from the approved text: a focused
-/// seed "holds only the entries matching" its scope, and "Spawns of the same
-/// scope share a prefix" (§ The seed, "Scoped seeds"), so another scope's
-/// entries must not restart it; the FM2 plan's deliverable places the
-/// filter here, and FM2 Spec Changes record 1 states the rule. No test
-/// pins the window yet.
+/// entries and every delta: "the rolling restart's window ... counts the
+/// scoped journal part, so another scope's entries never restart a scope's
+/// prefix" (§ The seed, "What a focused scope admits"; approved by the
+/// operator 2026-11-27). Pinned by
+/// `another_scopes_entries_never_restart_a_focused_prefix`.
 ///
 /// Fails only when a focused scope's schema cannot be evaluated over an
 /// entry, a configuration fault.
@@ -535,13 +535,42 @@ fn render_seed_with_items(
 /// The working tree's uncommitted work as the event part renders it, after
 /// the seed (part 7); empty when there is none. Rendered like journal items,
 /// under its own heading so the session can tell it from the seed.
+///
+/// Every uncommitted entry is rendered: the fleet scope's part 7. A focused
+/// manager's is [`render_scoped_uncommitted`]'s.
 pub fn render_uncommitted(source: &SeedSource) -> String {
+    render_uncommitted_items(&source.uncommitted)
+}
+
+/// [`render_uncommitted`] for a manager of `scope`: "The same filter applies
+/// to the uncommitted entries of part 7" (`specs/Manager-Agent.md` § The
+/// seed, "What a focused scope admits"; approved by the operator
+/// 2026-11-27). A focused scope keeps the uncommitted entries it admits and
+/// every uncommitted edit; the fleet scope's is [`render_uncommitted`]'s,
+/// byte for byte.
+///
+/// Fails only when a focused scope's schema cannot be evaluated over an
+/// entry, as [`build_scoped_seed`] does.
+pub fn render_scoped_uncommitted(
+    source: &SeedSource,
+    scope: &SeedScope,
+) -> Result<String, SeedScopeError> {
+    match scope {
+        SeedScope::Fleet => Ok(render_uncommitted(source)),
+        SeedScope::Focused(focused) => Ok(render_uncommitted_items(
+            &focused.journal(&source.uncommitted)?,
+        )),
+    }
+}
+
+/// `items` under the uncommitted work's heading; empty when there are none.
+fn render_uncommitted_items(items: &[JournalItem]) -> String {
     let mut out = String::new();
-    if source.uncommitted.is_empty() {
+    if items.is_empty() {
         return out;
     }
     out.push_str("# Uncommitted Manager context\n\n");
-    for item in &source.uncommitted {
+    for item in items {
         render_item(&mut out, item);
     }
     out

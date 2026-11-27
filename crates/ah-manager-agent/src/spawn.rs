@@ -23,7 +23,8 @@ use std::path::PathBuf;
 use ah_config_types::manager::ManagerContextConfig;
 
 use crate::seed::{
-    JournalItem, JournalWindow, Seed, SeedScope, SeedSource, build_scoped_seed, render_uncommitted,
+    JournalItem, JournalWindow, Seed, SeedScope, SeedSource, build_scoped_seed,
+    render_scoped_uncommitted,
 };
 use crate::seed_source::{SeedSourceError, read_seed_source, read_standing_state};
 
@@ -83,11 +84,12 @@ impl ManagerContextSource {
     }
 
     /// [`Self::spawn`] for a manager of `scope` (`specs/Manager-Agent.md`
-    /// `FM-AREQ23`; § The seed, "Scoped seeds"): the seed holds the
-    /// committed entries `scope` admits. The event part's uncommitted work
-    /// is not filtered, and [`ManagerSpawn::entries`] still lists every
-    /// entry read, so a fork whose journal moved on, in any scope, is
-    /// retired as `FM-AREQ25` says.
+    /// `FM-AREQ23`; § The seed, "Scoped seeds" and "What a focused scope
+    /// admits"): the seed holds the committed entries `scope` admits, and
+    /// the event part the uncommitted entries it admits, with every edit
+    /// ([`render_scoped_uncommitted`]). [`ManagerSpawn::entries`] still
+    /// lists every entry read, so a fork whose journal moved on, in any
+    /// scope, is retired as `FM-AREQ25` says.
     pub fn spawn_scoped(
         &self,
         event: &str,
@@ -100,7 +102,7 @@ impl ManagerContextSource {
             seed: build_scoped_seed(&source, self.window, scope)?,
             event_part: render_event_part(
                 standing_state.as_deref(),
-                &render_uncommitted(&source),
+                &render_scoped_uncommitted(&source, scope)?,
                 event,
             ),
             entries: entry_paths(&source),
@@ -168,7 +170,8 @@ fn entry_paths(source: &SeedSource) -> BTreeSet<String> {
 }
 
 /// The event part (part 7): the standing state under its own heading when
-/// there is one, then `uncommitted` (as [`render_uncommitted`] renders it),
+/// there is one, then `uncommitted` (as [`crate::seed::render_uncommitted`]
+/// or [`render_scoped_uncommitted`] renders it),
 /// then the event's prompt, then the journal duty ([`JOURNAL_DUTY`]).
 pub fn render_event_part(standing_state: Option<&str>, uncommitted: &str, event: &str) -> String {
     let mut out = String::new();
