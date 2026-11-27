@@ -2985,6 +2985,15 @@ under load. The tables read as follows:
 - **Across the host, an idle session now costs 0.10 CPU-s/min and 42
   wakeups/s, down from 0.17 and 105.** The outer wrapper's 37 wakeups/s are
   the largest remaining part (R3 and R6 below, RA-M4).
+- **Since RA-M1b and RA-M7b, only the daemon writes `daemon.sqlite` while it
+  answers.** Wrappers and proxies hold no writable pool, run no migration and
+  hold no descriptor at idle; they write the file themselves only when no
+  daemon answers, or when an older daemon declines as version skew. Not
+  closed: a wrapper or a proxy still opens the file for the instant of a read
+  (presence, the injection queue, the cached limit windows, the wait gate). The
+  plan's RA-M7b entry
+  (`milestones/2026-11-25-Single-Instance-Work.milestones.org`) names that
+  residual and what closes it.
 
 The milestones' own readings are in their entries in the plan: RA-M2 and
 RA-M8 for launches, RA-M6 (a liveness check, 29.5 ms to 16 µs on a host with

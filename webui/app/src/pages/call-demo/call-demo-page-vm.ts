@@ -18,6 +18,7 @@ import type {
   CallDemoPhase,
   CallDemoRing,
   CallDemoTalker,
+  CallDemoTalkerChoice,
   CallDemoWarming,
 } from '~/lib/voice/call-demo-client';
 import type { CallPanelEntry, CallPanelTiming } from '~/components/call/CallPanel';
@@ -43,6 +44,12 @@ export function createCallDemoPageVM(makeClient: CallDemoClientFactory) {
   const [talkerInCall, setTalkerInCall] = createSignal<CallDemoTalker>('minicpm');
   const [kind, setKind] = createSignal<CallDemoKind>('urgent');
   const [talker, setTalker] = createSignal<CallDemoTalker>('minicpm');
+  // The talkers the server offers (its hello); the built-in two until it says.
+  const [talkers, setTalkers] = createSignal<CallDemoTalkerChoice[]>([
+    { id: 'minicpm', label: 'MiniCPM-o speech-to-speech' },
+    { id: 'cascade', label: 'Cascaded (Whisper → Qwen → Kokoro)' },
+  ]);
+  const [talkerLabel, setTalkerLabel] = createSignal('');
   const [delay, setDelay] = createSignal(0);
   // An inbox call (a server started with --brief-dirs): how many briefs it goes
   // through, the arm chosen for the next call, and the item being discussed.
@@ -55,6 +62,7 @@ export function createCallDemoPageVM(makeClient: CallDemoClientFactory) {
       case 'hello':
         if (event.pages) setPagesOpen(event.pages);
         setItemsAvailable(event.items ?? 0);
+        if (event.talkers?.length) setTalkers(event.talkers);
         break;
       case 'item': {
         const { type: _type, brief: itemBrief, ...current } = event;
@@ -80,6 +88,9 @@ export function createCallDemoPageVM(makeClient: CallDemoClientFactory) {
         setRing(event);
         setBrief(event.brief);
         setTalkerInCall(event.talker);
+        setTalkerLabel(
+          event.talker_label ?? talkers().find(t => t.id === event.talker)?.label ?? event.talker,
+        );
         setEntries([]);
         setBrain([]);
         setItem(null);
@@ -155,6 +166,8 @@ export function createCallDemoPageVM(makeClient: CallDemoClientFactory) {
     setKind,
     talker,
     setTalker,
+    talkers,
+    talkerLabel,
     delay,
     setDelay,
     itemsAvailable,

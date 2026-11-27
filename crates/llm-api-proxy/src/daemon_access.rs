@@ -77,7 +77,10 @@ impl ProxyQueueForwarder {
 impl QueueWriteForwarder for ProxyQueueForwarder {
     async fn forward(&self, write: QueueWrite) -> Result<QueueWriteReply, ForwardUnavailable> {
         match self.daemon.forward(write.clone()).await {
-            // A daemon that declines as version skew (another database, an older
+            // `falls_back_to_direct_write` is the list of version matters (`NotAdmitted`
+            // included: the daemon's allowlist of event kinds does not know this kind, a
+            // build disagreement, not a decision about this peer; the gate's refusal is
+            // `Failed`). A daemon that declines as version skew (another database, an older
             // protocol, an allowlist that disagrees) did not perform the write: the
             // queue would write directly on its read-only pool and fail, so the
             // fallback is made here, as every other viewer's is. A refusal that is not

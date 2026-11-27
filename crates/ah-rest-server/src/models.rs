@@ -2070,6 +2070,7 @@ impl SessionStore for InMemorySessionStore {
                     description: None,
                     handle: None,
                     withheld: Vec::new(),
+                    manager: None,
                     links: SessionLinks {
                         self_link: format!("/api/v1/sessions/{}", session_id),
                         events: format!("/api/v1/sessions/{}/events", session_id),
@@ -3824,6 +3825,7 @@ impl DatabaseSessionStore {
                 description: persisted.description.clone(),
                 handle: None,
                 withheld: persisted.withheld.clone(),
+                manager: None,
                 links: SessionLinks {
                     self_link: format!("/api/v1/sessions/{}", session_id),
                     events: format!("/api/v1/sessions/{}/events", session_id),
@@ -5221,6 +5223,7 @@ impl DatabaseSessionStore {
                         description: None,
                         handle: None,
                         withheld: Vec::new(),
+                        manager: None,
                         links: SessionLinks {
                             self_link: format!("/api/v1/sessions/{}", session_id),
                             events: format!("/api/v1/sessions/{}/events", session_id),
@@ -9677,6 +9680,7 @@ mod tests {
                 description: None,
                 handle: None,
                 withheld: Vec::new(),
+                manager: None,
                 links: SessionLinks {
                     self_link: format!("/api/v1/sessions/{session_id}"),
                     events: format!("/api/v1/sessions/{session_id}/events"),

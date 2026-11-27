@@ -37,6 +37,7 @@ pub mod llm_proxy;
 pub mod llm_traffic_chunks;
 pub mod llm_traffic_sources;
 pub mod login_mailboxes;
+pub mod manager_decision;
 pub mod named_starting_points;
 pub mod org;
 pub mod person_passkeys;
@@ -103,6 +104,7 @@ pub use login_mailboxes::{
     OpenPendingLoginResponse, PendingLoginSummary, PositiveProbeRecord, TakePendingLoginResponse,
     login_mailbox_problem,
 };
+pub use manager_decision::*;
 pub use named_starting_points::*;
 pub use person_passkeys::*;
 pub use proposals::{
@@ -254,6 +256,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionProxyRateLimitAbsorbedEvent,
             SessionDispatcherRestartedEvent,
             SessionAntiHaltingResumeConfirmedEvent,
+            SessionPreventedHaltsEvent,
             SessionLeadershipMigratedEvent,
             SessionWaitingForRateLimitResetEvent,
             SessionRateLimitWaitCompletedEvent,

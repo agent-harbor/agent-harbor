@@ -169,3 +169,87 @@ fn test_a_session_hold_lapses_and_is_released_by_its_holder() {
         "a lapsed hold is pruned"
     );
 }
+
+fn delivered_answer(
+    item: &str,
+    operation: &str,
+) -> ah_rest_api_contract::ManagerDecisionDeliveryResponse {
+    ah_rest_api_contract::ManagerDecisionDeliveryResponse {
+        session_id: "s".into(),
+        item_id: item.into(),
+        operation_id: operation.into(),
+        outcome: ah_rest_api_contract::ManagerDecisionOutcome::Delivered,
+        reason: None,
+    }
+}
+
+/// FM25 S3 (`specs/REST-Service/API.md` § Deliver a Manager decision, "At
+/// most once" and "An item already answered"). A retry of a delivered
+/// decision by its claimant is answered as it was; once an item is answered,
+/// every further decision for it is refused, under any operation id and for
+/// any claimant (the same operation id from another claimant included),
+/// until the item leaves the inbox. A delivery that ended without
+/// delivering frees the item; one in progress holds it.
+#[test]
+fn test_an_answered_item_refuses_every_further_decision_until_it_leaves() {
+    let claims = InboxClaims::default();
+    let ledger = claims.decisions();
+    let item = format!("s@{NOW}");
+    let first = DecisionFor {
+        session_id: "s",
+        operation_id: "op-1",
+        item_id: &item,
+        request_id: Some("toolu_1"),
+        claimant: "evaluation-scheduler:a",
+    };
+    assert_eq!(ledger.begin(&first), DecisionBegun::Fresh);
+    let second = DecisionFor {
+        operation_id: "op-2",
+        claimant: "evaluation-scheduler:b",
+        ..first
+    };
+    assert_eq!(
+        ledger.begin(&second),
+        DecisionBegun::ItemInFlight,
+        "a delivery in progress holds the item"
+    );
+    ledger.delivered(&first, delivered_answer(&item, "op-1"));
+    assert!(ledger.answered(&item, Some("toolu_1")));
+
+    assert_eq!(
+        ledger.begin(&first),
+        DecisionBegun::Delivered(delivered_answer(&item, "op-1")),
+        "the claimant's retry is answered as it was"
+    );
+    assert_eq!(ledger.begin(&second), DecisionBegun::Answered);
+    let same_operation_other_claimant = DecisionFor {
+        claimant: "evaluation-scheduler:b",
+        ..first
+    };
+    assert_eq!(
+        ledger.begin(&same_operation_other_claimant),
+        DecisionBegun::Answered
+    );
+    let another_request = DecisionFor {
+        operation_id: "op-3",
+        request_id: Some("toolu_2"),
+        ..second
+    };
+    assert_eq!(
+        ledger.begin(&another_request),
+        DecisionBegun::Fresh,
+        "another wait of the session is another item"
+    );
+    ledger.abandon(&another_request);
+    assert!(
+        !ledger.answered(&item, Some("toolu_2")),
+        "abandoned, it frees the item"
+    );
+
+    claims.end(&item);
+    assert!(
+        !ledger.answered(&item, Some("toolu_1")),
+        "the item left the inbox"
+    );
+    assert_eq!(ledger.begin(&second), DecisionBegun::Fresh);
+}
