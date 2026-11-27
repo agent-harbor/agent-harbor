@@ -256,6 +256,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionProxyRateLimitAbsorbedEvent,
             SessionDispatcherRestartedEvent,
             SessionAntiHaltingResumeConfirmedEvent,
+            SessionPreventedHaltsEvent,
             SessionLeadershipMigratedEvent,
             SessionWaitingForRateLimitResetEvent,
             SessionRateLimitWaitCompletedEvent,
