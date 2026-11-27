@@ -89,7 +89,7 @@
 *** Deliverables
     - [ ] WebUI-PRD.md § Incoming Calls (WCALL-AREQ1 to WCALL-AREQ8), agreed by ux-home@agent-upgrades
     - [ ] WebUI-Task-Details-Page.md TDP-AREQ21: the "Inbox by voice" toggle (D3 a), agreed by ux-home@agent-upgrades
-    - [ ] Agent-Harbor-GUI.md § Incoming Calls, agreed by bg-packaging@voice-mgr (and ux-home for the window)
+    - [X] Agent-Harbor-GUI.md § Incoming Calls, agreed by bg-packaging@voice-mgr (2026-11-27; applied)
     - [X] Voice-Channel.md § WebUI And Desktop Voice Surfaces: the three bullets, and the product call engine paragraph and =engine_url= (2026-11-27)
     - [ ] The =call_verdict= inbox item kind in Inbox-Prioritization.md (D4 a; agreed by agent-upgrades), by its owner fm-mgr, asked by voice-mgr
 
@@ -267,10 +267,11 @@
     - [ ] The daemon relays the hub's ring stream, the call's events and its media socket (as M15's terminal bridge relays terminals)
     - [ ] The native notification, the window brought to the front on Answer, the microphone permission (Agent-Harbor-GUI § Incoming Calls)
     - [ ] The tray's "in a call" state, in Tier 1 (which owns the icon)
+    - [ ] BPP's P1 (2026-11-27): =com.apple.security.device.audio-input= in the hardened-runtime entitlements (electron-builder =mac.entitlements= and =entitlementsInherit=) and =NSMicrophoneUsageDescription= in the Info.plist (=mac.extendInfo=), in BPP's files, with a packaging test asserting both keys in the built =.app=; and =ah system check-macos-install= (PKG-AREQ8/9) verifying the entitlement
 
 *** Verification
     - test_name: vcp_1g_app_call_tests
-      description: The notifier over a scripted ring stream: one notification per ring, removed on its end; Answer from the notification focuses the window and answers; the permission handler grants the microphone only to the WebUI's origin
+      description: (BPP's P2: through the injected fetch, never depending on the OS showing the actions, which need the signed, notarised app) The notifier over a scripted ring stream: one notification per ring, removed on its end; Answer from the notification focuses the window and answers; the permission handler grants the microphone only to the WebUI's origin
       status: pending
 
 ** VCP-1h: The labs page on the product components
