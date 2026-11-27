@@ -603,9 +603,9 @@ in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inb
   the typical manager review and reframing as the standard blocking questions that the
   harnesses support. If the feedback requests ends up reaching the operator, the
   difference in the operator UI is that it is now pointless to display the agent session
-  as it's likely moved on to other things." A request created without a `sessionId` is
-  the open question Q10 of the plan
-  ([2026-11-27-AH-Manager-Questions.milestones.org](../milestones/2026-11-27-AH-Manager-Questions.milestones.org)).
+  as it's likely moved on to other things." Every feedback request names its session
+  (operator, 2026-11-27;
+  [Agent-Feedback.md → Create the request](Agent-Feedback.md#1-create-the-request)).
   ☐ An item the Manager owns while its reframed question is open is not listed; the
   reframed question takes its place, with its priority and entry time
   ([Manager-Agent.md → A sub-agent's question](Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-areq55)).

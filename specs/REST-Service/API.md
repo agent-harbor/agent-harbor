@@ -4588,7 +4588,10 @@ A feedback request flows through four stages:
   - `timeout` _(optional, default 24h)_: ISO-8601 duration or shorthand
     (`24h`, `30m`). After expiry the server moves the request to
     `expired` and emits a `feedback_expired` SSE event.
-  - `sessionId` _(optional)_: the session that created the request. Used
+  - `sessionId` _(required; ☐ proposed, operator 2026-11-27, not built: a
+    request without it is refused with `400`)_: the session that created the
+    request. Every feedback request names its session, so an async request is an
+    inbox item of that session. Used
     by the loop driver to route the response back via the system-message
     channel.
   - `context` _(optional)_: free-form JSON the WebUI uses for grouping

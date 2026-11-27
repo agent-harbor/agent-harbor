@@ -3307,9 +3307,9 @@ descriptions, and the one optional way to relate options, `requires`
 2. **Each option's implications** in its description: what it commits the product to, which
    specs it changes, what it makes harder later, whether it is reversible; and the
    recommended option with its reason when the Manager has one.
-3. **Links** to specs, milestones and issues as `path#heading` or `path:line`; they open on
-   click in the files sidebar
-   ([WebUI-Terminal-Links.md → TLINK-AREQ3](WebUI-Terminal-Links.md)).
+3. **Links** to specs, milestones and issues as `path#heading` or `path:line`; a click
+   opens the file read-only at that line in the files sidebar
+   ([WebUI-Terminal-Links.md → TLINK-AREQ3](WebUI-Terminal-Links.md); operator, 2026-11-27).
 4. **Citations**: the URLs of the online sources that informed the options without
    settling them, each with what it showed.
 5. **`reframes`**: the original item, its session and its request. The server stamps it
