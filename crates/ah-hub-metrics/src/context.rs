@@ -317,6 +317,17 @@ impl<F: Future> Future for Instrumented<F> {
     }
 }
 
+/// `future` run in a context of its own named for `job` ("job <name>"), so
+/// its pooled-connection acquires are labelled `workload=<name>` and its
+/// whole-history reads are counted under its name; unlike [`time_job`] it
+/// records no job duration, for work that loops for the server's life (a
+/// queue's worker) or runs per event (HHP-M6). An inner context wins over an
+/// outer one while its future is polled.
+pub fn in_background<F: Future>(job: Job, future: F) -> Instrumented<F> {
+    let context = TaskContext::new(job.as_str(), format!("job {}", job.as_str()));
+    Instrumented::new(future, context, "job")
+}
+
 /// Whether a job's result counts as a success.
 pub trait JobResult {
     fn outcome(&self) -> Outcome;
@@ -351,7 +362,9 @@ where
     F: Future,
     F::Output: JobResult,
 {
-    let context = TaskContext::new(UNATTRIBUTED, format!("job {}", job.as_str()));
+    // Its database work is labelled with the job (HHP-M6: the holders of the
+    // main pool after a restart were all `unattributed`).
+    let context = TaskContext::new(job.as_str(), format!("job {}", job.as_str()));
     let started = Instant::now();
     let output = Instrumented::new(future, Arc::clone(&context), "job").await;
     record_job(
@@ -408,6 +421,43 @@ mod tests {
             .unwrap();
         assert_eq!(other.count(), 1);
         assert!(current().is_none(), "the context ends with the poll");
+    }
+
+    /// HHP-M6: the holders of the pool are named. An acquire made inside
+    /// `in_background` is labelled with its job, one inside `time_job` with
+    /// that job (no longer `unattributed`), and an inner context wins over an
+    /// outer one while its future is polled.
+    #[tokio::test]
+    async fn background_work_is_attributed_to_its_job() {
+        let series = |workload: &str| {
+            hub()
+                .db_pool_acquire_duration_seconds
+                .get(&["test_holder", workload])
+                .map_or(0, |histogram| histogram.count())
+        };
+        let fill = crate::Job::UsageFill.as_str();
+        let backfill = crate::Job::StartupBackfill.as_str();
+        let fold = crate::Job::SummaryFold.as_str();
+        let before = (series(fill), series(backfill), series(fold), series(UNATTRIBUTED));
+        in_background(crate::Job::UsageFill, async {
+            record_pool_acquire("test_holder", Duration::from_millis(1));
+            assert_eq!(current().expect("a context").name.as_ref(), "job usage_fill");
+        })
+        .await;
+        time_job(crate::Job::SummaryFold, async {
+            record_pool_acquire("test_holder", Duration::from_millis(1));
+            in_background(crate::Job::StartupBackfill, async {
+                record_pool_acquire("test_holder", Duration::from_millis(1));
+            })
+            .await;
+        })
+        .await;
+        assert_eq!(
+            (series(fill), series(backfill), series(fold), series(UNATTRIBUTED)),
+            (before.0 + 1, before.1 + 1, before.2 + 1, before.3),
+            "each acquire under its own job, none unattributed"
+        );
+        assert!(current().is_none(), "the contexts end with their polls");
     }
 
     #[test]
