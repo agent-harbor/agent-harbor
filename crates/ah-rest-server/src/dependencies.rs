@@ -6332,6 +6332,10 @@ impl DefaultServerDependencies {
         // resyncing. Boxed: a debug build's start-up frame is near the 2 MiB
         // stack limit (`issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org`).
         Box::pin(crate::session_lifecycle_persist::restore(&state)).await;
+        // Its records name each session's executor when they are published
+        // (L9): the router reports its routes from now on, and the open
+        // placements are entered.
+        Box::pin(crate::session_lifecycle_persist::index_executors(&state)).await;
         // The roster of active sessions (HHP-M3): the sessions active before
         // this start, entered once (a task that ends when it has); it answers
         // the running list from then on.

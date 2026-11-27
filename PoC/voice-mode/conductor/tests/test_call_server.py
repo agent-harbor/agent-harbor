@@ -429,6 +429,33 @@ async def test_vuc_d1_the_model_is_kept_warm_while_a_page_is_open():
         assert len(calls) == n
 
 
+async def test_the_page_is_offered_the_configured_talkers_and_may_stage_any_of_them(tmp_path):
+    # VMP's Bulgarian cascades (2026-11-27): the page offers whatever talkers the
+    # server is configured with, and the parts factory gets the chosen id.
+    import json as _json
+
+    from talker_choices import load_choices
+
+    path = tmp_path / "talkers.json"
+    path.write_text(_json.dumps([{"id": "cascade-bg-piper", "label": "Cascade (bg, Piper)", "kind": "cascade"}]))
+    async with Server("subset") as talker, Harness(talker, talkers=load_choices(path)) as h:
+        page = await h.http.ws_connect(h.server.make_url("/call-demo/ws"))
+        hello = await page.receive_json(timeout=5)
+        assert hello["talkers"] == [{"id": "minicpm", "label": "MiniCPM-o speech-to-speech"},
+                                    {"id": "cascade", "label": "Cascaded (Whisper → Qwen → Kokoro)"},
+                                    {"id": "cascade-bg-piper", "label": "Cascade (bg, Piper)"}]
+        await page.send_json({"type": "stage", "kind": "urgent", "talker": "cascade-bg-bgtts"})
+        assert "talker must be one of" in (await next_json(page, "error"))["message"]
+        await page.send_json({"type": "stage", "kind": "urgent", "talker": "cascade-bg-piper"})
+        ring = await next_json(page, "ring")
+        assert ring["talker"] == "cascade-bg-piper" and ring["talker_label"] == "Cascade (bg, Piper)"
+        await page.send_json({"type": "answer", "call_id": ring["call_id"]})
+        await next_json(page, "state")
+        assert h.talkers_asked == ["cascade-bg-piper"]
+        await page.send_json({"type": "hangup"})
+        await page.close()
+
+
 async def test_vuc_d1_page_gone_ends_the_call_and_frees_the_talker():
     async with Server("subset") as talker, Harness(talker) as h:
         page = await h.page()

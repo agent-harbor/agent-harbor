@@ -725,7 +725,7 @@ start` it turns only the detector off (logged with the key).
 `resolve_vcs_activity_metrics`, over the shared machine-wide reader `host_section`); applied to
 `ah_vcs_activity::EngineSettings` by `with_config`, which the REST server's TOML file
 (`[vcs-activity-metrics]`, unknown keys refused) and the daemon's own configuration (`ah-cli`
-`vcs_activity_config`) both use (VAM-M1; approval pending)
+`vcs_activity_config`) both use (VAM-M1 and VAM-M2; approval pending)
 
 Configuration keys (all security-critical, `TrustedScopesOnly`; `host` scope in the Key scopes
 proposal; the daemon and `ah server start` read the section only from the system, managed and user
@@ -738,6 +738,18 @@ files):
   reads
 - `vcs-activity-metrics.min-pass-interval` (duration, default `5m`, at least `10s`) - Least time
   between passes
+- `vcs-activity-metrics.export` (array of `otlp`, default `[]`; `prometheus` refused until VAM-M5)
+  - Surfaces the series go to (VAM-M2)
+- `vcs-activity-metrics.refresh-interval` (duration, default `60s`, at least `5s`, below `5m`) -
+  Re-recording interval of unchanged exported series (VAM-M2)
+- `vcs-activity-metrics.max-series` (integer at least 1, default `20000`) - Per-author series
+  exported (VAM-M2)
+- `vcs-activity-metrics.unresolved-authors` (`email` | `other` | `drop`, default `email`) - Label of
+  an author no registry entry names (VAM-M2)
+- `vcs-activity-metrics.include-authors` (array of globs, default `["*"]`) - Author labels exported
+  (VAM-M2)
+- `vcs-activity-metrics.exclude-authors` (array of globs, default `[]`) - Author labels never
+  exported (VAM-M2)
   - **Sources** (all keys): Configuration.md §"`[vcs-activity-metrics]` Section",
     VCS-Activity-Metrics.md § "Configuration"
 

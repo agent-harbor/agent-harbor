@@ -1816,6 +1816,7 @@ async fn record_vm_session_state(
                     description: None,
                     handle: None,
                     withheld: Vec::new(),
+                    manager: None,
                     links: SessionLinks {
                         self_link: format!("/api/v1/sessions/{session_id}"),
                         events: format!("/api/v1/sessions/{session_id}/events"),

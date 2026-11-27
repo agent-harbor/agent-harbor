@@ -161,10 +161,32 @@ def find_session(sessions: list[Session], window: str) -> Session:
     raise SessionError(f"no session at {window} in the harvest report")
 
 
+def pick_question(session: Session, wanted: str | None) -> SessionQuestion:
+    """The question named by its id (HA-Q1) or its header ("Withdrawal", any case); the first one by default."""
+    if not wanted:
+        return session.questions[0]
+    for q in session.questions:
+        if q.id == wanted or q.header.strip().lower() == wanted.strip().lower():
+            return q
+    raise SessionError(f"{session.window} does not wait on {wanted}")
+
+
+# Code-like terms, for a question that names no id (2026-11-27: "Tick source",
+# "Withdrawal"): code spans, command-line flags and snake_case names.
+_CODE_SPAN = re.compile(r"`([^`]{2,80})`")
+_FLAG = re.compile(r"(?<![\w-])--[a-z][a-z0-9-]{2,}")
+_SNAKE = re.compile(r"\b[a-z][a-z0-9]*_[a-z0-9_]+\b")
+
+
 def identifiers(q: SessionQuestion) -> list[str]:
-    """The ids a question names, its own first, each once, in order."""
-    found = ([q.id] if q.id else []) + _ID.findall(q.text) + [i for o in q.options for i in _ID.findall(o.description)]
-    return list(dict.fromkeys(found))
+    """The ids and code-like terms a question names, its own id first, each once, in order."""
+    texts = [q.text] + [f"{o.label} {o.description}" for o in q.options]
+    found = [q.id] if q.id else []
+    for text in texts:
+        found += _ID.findall(text)
+    for text in texts:
+        found += _CODE_SPAN.findall(text) + _FLAG.findall(text) + _SNAKE.findall(text)
+    return list(dict.fromkeys(t.strip() for t in found if t and t.strip()))
 
 
 def _sections(lines: list[str]):
@@ -185,13 +207,16 @@ def _sections(lines: list[str]):
         yield title, level, start, own_end
 
 
-def spec_context(root: Path, ids: list[str], max_chars: int = 24_000) -> list[Excerpt]:
+def spec_context(root: Path, ids: list[str], max_chars: int = 24_000, ignore_case: bool = False,
+                 prefix: bool = False) -> list[Excerpt]:
     """The sections of the snapshot's text files that name any of `ids`.
 
     Ranked: a section whose heading names the first id (the question itself)
     first, then by how many of the ids it names; kept until `max_chars`."""
     root = Path(root)
-    patterns = [re.compile(rf"\b{re.escape(i)}\b") for i in ids]
+    flags = re.IGNORECASE if ignore_case else 0
+    tail = "" if prefix else r"(?![\w-])"
+    patterns = [re.compile(rf"(?<![\w-]){re.escape(i)}{tail}", flags) for i in ids]
     found: list[tuple[tuple, Excerpt]] = []
     for path in sorted(p for p in root.rglob("*") if p.is_file() and p.suffix in TEXT_SUFFIXES):
         try:
@@ -232,6 +257,11 @@ def situation(session: Session, question: SessionQuestion, snap: Snapshot, *, ki
     qid = question.id or question.header
     others = [q for q in session.questions if q is not question]
     excerpts = spec_context(snap.root, identifiers(question), max_chars=max_chars)
+    if not excerpts:
+        # No id or code term is in the snapshot: the header's own words (a stem, so
+        # "Withdrawal" finds "withdrawn"), case-insensitively, as the last resort.
+        words = [w.lower()[:7] for w in re.findall(r"[A-Za-z]{5,}", question.header)]
+        excerpts = spec_context(snap.root, words, max_chars=max_chars, ignore_case=True, prefix=True)
     owner = f"{session.window} {session.name}" + (f"@{session.manager}" if session.manager else "")
     record = {
         "id": f"{session.name}-{qid}",
@@ -298,7 +328,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--harvest", required=True, help="a saved `fleet-campaign harvest` report")
     ap.add_argument("--session", required=True, help="host:session:window of the waiting session")
-    ap.add_argument("--question", help="the question's id (default: the first it waits on)")
+    ap.add_argument("--question", help="the question's id or header (default: the first it waits on)")
     ap.add_argument("--snapshot", required=True, help="the extracted read-only snapshot of its workspace")
     ap.add_argument("--repo", required=True)
     ap.add_argument("--revision", required=True)
@@ -313,11 +343,7 @@ def main(argv=None) -> int:
     opts = ap.parse_args(argv)
 
     session = find_session(parse_harvest(Path(opts.harvest).read_text()), opts.session)
-    question = session.questions[0]
-    if opts.question:
-        question = next((q for q in session.questions if q.id == opts.question), None)
-        if question is None:
-            raise SessionError(f"{session.window} does not wait on {opts.question}")
+    question = pick_question(session, opts.question)
     snap = Snapshot(root=Path(opts.snapshot), repo=opts.repo, revision=opts.revision, taken_at=opts.taken_at,
                     workspace=opts.workspace, branch=opts.branch)
     record = situation(session, question, snap, kind=opts.kind, max_chars=opts.max_context)

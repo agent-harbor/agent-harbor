@@ -1021,6 +1021,11 @@ pub async fn place_session(
     tx.commit()
         .await
         .map_err(|err| persist_failed("hosted session placement", err.to_string()))?;
+    // Before the session is published below, so its first lifecycle record
+    // names the executor (Hub Hot-Path Performance L9).
+    if let Some(journal) = state.session_store.session_lifecycle() {
+        journal.executor_placed(&session_id, &executor_id);
+    }
 
     if let Err(err) = state
         .session_store

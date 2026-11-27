@@ -214,7 +214,13 @@ impl FeedHandle {
                 }
                 match ah_local_db::Database::open_sqlite_path_with_migration_lock_wait(
                     &lazy.path,
-                    &ah_local_db::PoolConfig::default(),
+                    // RA-M7b: opened for a mirrored line or a wait-gate read,
+                    // and let go when idle.
+                    &ah_local_db::PoolConfig {
+                        min_connections: 0,
+                        idle_timeout: Some(5),
+                        ..ah_local_db::PoolConfig::default()
+                    },
                     ah_local_db::MigrationLockWait::AtMost(
                         crate::run_sessions::launch_database_lock_wait(),
                     ),

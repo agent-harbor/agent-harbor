@@ -952,6 +952,16 @@ pub fn presents_agent_credential(headers: &HeaderMap) -> bool {
     )
 }
 
+/// Whether the request presents a person's UI credential: an `AhUiToken`
+/// or the WebUI's session cookie. A page does not act as a Manager's
+/// scheduler, so the routes reserved to one refuse it
+/// (`specs/REST-Service/API.md` § Deliver a Manager decision, "Who may
+/// call").
+pub fn presents_ui_credential(headers: &HeaderMap) -> bool {
+    matches!(presented_credential(headers), Presented::UiToken(_))
+        || ui_session_cookie(headers).is_some()
+}
+
 /// Classify the `Authorization` header as `<scheme> <credential>`.
 ///
 /// A scheme without a credential (`AhSdkToken` alone) is malformed, not that
