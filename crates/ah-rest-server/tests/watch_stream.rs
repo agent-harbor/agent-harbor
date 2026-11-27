@@ -441,8 +441,9 @@ async fn a_card_follows_its_session_without_loading_history() {
     let auth = Env::auth(&env.alice_key);
     let session = env.create_session("alice").await;
     env.append_usage(&session, &[record("req_f8_1", 60_000)]).await;
-    // A question loads history elsewhere in the server (not for a card):
-    // count it on a session with no card open, the control.
+    // A session's first live event loads its history elsewhere in the
+    // server (the cache-warmth tracker's hydration, not a card): count it
+    // on a session with no card open, whose first event is the question.
     let control = env.create_session("alice").await;
     let question = || {
         ah_rest_api_contract::SessionEvent::agent_question(
