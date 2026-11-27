@@ -6302,8 +6302,8 @@ _Serves: `RAR-AREQ3`, `RAR-AREQ4`, `RAR-AREQ5`_
 
 When a task starts in a multi-repository workspace, it is typically received first by a
 [Manager session](Manager-Agent.md), which may reduce the set of repositories in the workspace
-(via sub-session `repositories` grants or execution-profile session views; see
-[Workspace-Repositories.md §Full workspace starting points and session views](Workspace-Repositories.md#full-workspace-starting-points-and-session-views))
+(via sub-session `repositories` grants or execution-profile session subsets; see
+[Workspace-Repositories.md §Full workspace starting points and session subsets](Workspace-Repositories.md#full-workspace-starting-points-and-session-subsets))
 so implementation agents see only the repositories relevant to their work while excluded
 repositories are parked in `<session-root>/.ah-parked/<repo-id>` and hidden by the sandbox.
 

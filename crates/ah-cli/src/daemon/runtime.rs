@@ -2362,6 +2362,13 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             // for the device daemon and `ah server start` alike (one set of
             // defaults); `None`, the detector off, when it is refused.
             badge_merge_detector: crate::badges_config::configured_detector_settings(),
+            // VAM-M1: the `[vcs-activity-metrics]` section of the same host
+            // files (counting off by default); `None`, the consumer off, when
+            // it is refused.
+            vcs_activity_metrics: crate::vcs_activity_config::configured_settings(),
+            // VAM-M2: the daemon's host emitter, through which the consumer
+            // exports when `export = ["otlp"]` (never a session's table).
+            vcs_activity_telemetry: daemon_telemetry.emitter(),
             ..ah_rest_server::ServerConfig::default()
         }
         .with_auth_env_fallbacks(env_jwt_secret.clone(), env_api_key.clone())
@@ -3772,6 +3779,11 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // writer"). Opened lazily, on the first request.
     let queue_writer = super::queue_writer::DaemonQueueWriter::new(&opened_daemon_database())
         .into_control_writer();
+    // RA-M1b S2: wrappers' writes of the session registry arrive as
+    // `SessionWrite` requests and are performed here, so the daemon is the
+    // file's only writer. Opened lazily, on the first request that needs it.
+    let session_writer = super::session_writer::DaemonSessionWriter::new(&opened_daemon_database())
+        .into_control_writer();
     // Session-Sharing M12: serve the M13e2 `OpenSessionSocketTunnel` RPC on the
     // control socket so `ah session view --remote-via-daemon` can tunnel to a
     // local recorder's session socket. The resolver maps
@@ -3802,6 +3814,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 let fleet = fleet_reconciler.clone();
                 let fleet_status = fleet_status.clone();
                 let queue_writer = queue_writer.clone();
+                let session_writer = session_writer.clone();
                 let upstream = upstream_for_control.clone();
                 let desktop = desktop_service_for_loop.clone();
                 let dashboards = dashboards_for_loop.clone();
@@ -3817,6 +3830,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                         .with_desktop_service(desktop)
                         .with_fleet_status(Some(fleet_status))
                         .with_queue_writer(Some(queue_writer))
+                        .with_session_writer(Some(session_writer))
                         .with_dashboards(Some(dashboards));
                 async move {
                     if let Err(err) = ah_server::rpc::server::serve_daemon_control_socket(
@@ -4006,6 +4020,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             );
         }
         shutdown_uploader = uploader.clone();
+        // Where the upload state of each session is kept, for the marks of the
+        // sessions a server has not accepted yet (below).
+        let upstream_recordings_dir = recordings_dir.clone();
         let aggregator =
             ah_server::recorder::RecordingAggregator::with_uploader_and_recordings_index(
                 recordings_dir,
@@ -4062,6 +4079,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 pid_file_path.clone(),
                 Arc::clone(&recheck),
                 aggregator.upgrade_frames(),
+                upstream_recordings_dir.clone(),
             ));
             // The `eager` agent policy (`specs/Live-Upgrades.md` § Policy): the
             // runner of a session with an upgrade pending is asked to prepare
@@ -5128,8 +5146,9 @@ fn autostart_self_heal_targets_this_daemon(
 /// `interrupted` (a lost execution nobody decided:
 /// `specs/Session-Activity-States.md` § A stop or a lost execution does not
 /// end a session), before REST is served, except those whose recording under
-/// `recordings_dir` still awaits its recorder and those in
-/// `live_runner_sessions`, whose runner lives
+/// `recordings_dir` still awaits its recorder, those in
+/// `live_runner_sessions`, whose runner lives, and the direct sessions other
+/// machines registered here, which their origins decide
 /// (`ah_server::session_adoption::interrupt_persisted_running_sessions`),
 /// logging each one it marks
 /// (`specs/Auto-Daemonization.md` § AHR streaming upstream, "Logged events").

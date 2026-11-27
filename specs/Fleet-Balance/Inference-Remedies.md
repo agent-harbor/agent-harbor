@@ -99,7 +99,7 @@ person confirms they have read them before the purchase request opens.
 
 ## Acquisition open or capped
 
-_Amended 2026-11-25 (☐ proposed,
+_Amended 2026-11-25 (✓ approved by the operator 2026-11-26, "Yes, approve both",
 [FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted))._
 The operator: "the operators can just obtain more subscriptions (unless they
 have set a hard budget/limit on that in their workspace policy I guess)".

@@ -1,0 +1,105 @@
+#+TITLE: Three relative links in agent-harbor specs point at files that do not exist at the stated path
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-26
+  :observed_in: agent-harbor @ b181cd3352
+  :area: specs/Long-Horizon-Task-Execution.md, specs/Workspace-Templates.md
+  :severity: medium
+  :END:
+
+* Observed
+
+  Measured on a fresh shallow clone of =origin/agents= at =b181cd3352=. Three
+  relative links resolve to no file:
+
+  - =specs/Long-Horizon-Task-Execution.md:1572=:
+    =[ACP.extensions.md](../ACP.extensions.md)=. From =specs/= that is
+    =<repo root>/ACP.extensions.md=. The file is =specs/ACP.extensions.md=, so
+    the link has one =../= too many.
+  - =specs/Workspace-Templates.md:111=:
+    =[FS Snapshots](FS-Snapshots/Architecture.md)=. =specs/FS-Snapshots/=
+    holds =FS-Snapshots-Overview.md=, =Git-Based-Snapshots.md= and
+    =milestone_*.md=; there is no =Architecture.md=.
+  - =specs/Workspace-Templates.md:113=:
+    =[Review Agents](Code-Review-Agents/Architecture.md)=.
+    =specs/Code-Review-Agents/= holds =Code-Review-Agents-Overview.md= and
+    the reviewer specs; there is no =Architecture.md=.
+
+  The same three were found by the Spec Review Campaign's checker on the
+  =dev= snapshot =d99fdcbdc6= (at lines 1562, 111 and 113). History: the
+  =ACP.extensions.md= link was written by =401c94800c= (2026-09-19,
+  "refactor(specs): restructure specs directory, consolidate milestones, and
+  move research to docs"); =git log --all -- specs/FS-Snapshots/Architecture.md
+  specs/Code-Review-Agents/Architecture.md= on the full-history clone prints
+  nothing, so neither =Architecture.md= has ever existed at that path.
+
+* Expected
+
+  Each link's visible text names the document it promises: "documented in
+  [ACP.extensions.md]" (=specs/Long-Horizon-Task-Execution.md:1572=, "The
+  =_ah/branch_create= method (documented in ...)"), "copy-on-write sandboxes
+  ([FS Snapshots](...))" and "cross-vendor [Review Agents](...)"
+  (=specs/Workspace-Templates.md:111-113=). A relative link is a promise that
+  the path opens that document. The specs do not say which of the two
+  Overview files the =Architecture.md= links meant. Not specified. Proposed:
+  =../ACP.extensions.md= becomes =ACP.extensions.md=; the other two point at
+  =FS-Snapshots/FS-Snapshots-Overview.md= and
+  =Code-Review-Agents/Code-Review-Agents-Overview.md=, to be confirmed by the
+  spec owner.
+
+* Evidence
+
+  Measured, two ways.
+
+  1. The Spec Review Campaign's checker on snapshot =d99fdcbdc6= (the tool
+     is on the campaign branch, not on =agents=):
+
+     #+begin_example
+     $ cd milestones/2026-11-25-Spec-Review-Campaign.data
+     $ python3 -I tools/spec_lint.py run --snapshot --unstable agents \
+         --master master-table-v2.json --check link-file --status candidate \
+         --repo ~/ah/dev/agent-harbor --cluster long-horizon-and-task-orchestration \
+         --cluster workspaces-and-execution-profiles
+     HIGH link-file [candidate] .../specs/Long-Horizon-Task-Execution.md:1562 @d99fdcbdc6: link target '../ACP.extensions.md' does not exist
+     HIGH link-file [candidate] .../specs/Workspace-Templates.md:111 @d99fdcbdc6: link target 'FS-Snapshots/Architecture.md' does not exist
+     HIGH link-file [candidate] .../specs/Workspace-Templates.md:113 @d99fdcbdc6: link target 'Code-Review-Agents/Architecture.md' does not exist
+     #+end_example
+
+  2. At =agents= (=b181cd3352=), from the repository root:
+
+     #+begin_example
+     $ cd specs; for p in ../ACP.extensions.md FS-Snapshots/Architecture.md Code-Review-Agents/Architecture.md; do if [ -e "$p" ]; then echo "exists   $p"; else echo "MISSING  $p"; fi; done
+     MISSING  ../ACP.extensions.md
+     MISSING  FS-Snapshots/Architecture.md
+     MISSING  Code-Review-Agents/Architecture.md
+     $ ls ACP.extensions.md FS-Snapshots/FS-Snapshots-Overview.md Code-Review-Agents/Code-Review-Agents-Overview.md
+     ACP.extensions.md
+     Code-Review-Agents/Code-Review-Agents-Overview.md
+     FS-Snapshots/FS-Snapshots-Overview.md
+     #+end_example
+
+     Note that =specs/Public= is a symlink to =.=, so =specs/Public/x= and
+     =specs/x= are the same file; that does not rescue any of the three.
+
+* Suggested direction
+
+  Edit the three links as proposed above. If a real =Architecture.md= was
+  planned for either directory, the spec owner may prefer to write it; the
+  links are then correct and the files missing, which is a different fix.
+
+* Related
+
+  - The anchor record filed the same day,
+    =issues/2026-11-26-twelve-spec-links-into-credentials-management-and-the-editor-prds-use-heading-anchors-github-does-not-generate.org=,
+    comes from the same measurement run.
+  - =issues/2026-10-14-spec-link-check-recurses-through-the-public-symlink.org=:
+    the repository's own link check, unusable on =specs/= for now.
+  - Searched before filing: =grep -il= over =issues/= at =b181cd3352= for
+    =Workspace-Templates= (one hit about practices, one about milestone
+    records: other defects), =ACP.extensions= (a TUI gutter issue naming
+    the file in passing), =FS-Snapshots/Architecture= and
+    =Code-Review-Agents/Architecture= (none), and
+    =git log origin/agents -i -S= over =issues/= (live and deleted, full
+    history at =1f6ce30800=) for the same terms: no record of these links.

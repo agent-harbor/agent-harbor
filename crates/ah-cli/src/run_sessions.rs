@@ -61,6 +61,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::session_write::{
+    LaunchWire, SessionOp, SessionWriteReply, SessionWriteRoute, Unavailable,
+};
 use ah_core::db::DatabaseManager;
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_local_db::{
@@ -82,7 +85,7 @@ const STATUS_RUNNING: &str = "running";
 /// One value rather than a name and a flag, because `--replace` means nothing
 /// without a name (clap refuses it alone) and carrying them apart along the
 /// launch route would let a caller drop one of the two.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RequestedName {
     /// The name, already checked against the SH-AREQ2 grammar.
     pub name: ah_domain_types::session_handle::SessionName,
@@ -105,7 +108,15 @@ pub fn reviewer_child_session_id(run_id: &str, reviewer: &str) -> String {
 
 /// Handle on the caller's session database, for one review run.
 pub struct RunSessions {
-    db: DatabaseManager,
+    /// The pool this handle writes on when it writes the file itself. Empty
+    /// while a daemon performs the writes (RA-M1b S2): the handle then holds no
+    /// descriptor on `daemon.sqlite`. Opened, with few connections that close
+    /// when idle, by the first write the daemon could not take
+    /// ([`Self::routed`]).
+    db: tokio::sync::OnceCell<DatabaseManager>,
+    /// The daemon that performs this handle's writes, when one ran when the
+    /// handle opened. `None`: this handle writes the file itself.
+    route: Option<SessionWriteRoute>,
     /// The database file `db` is open on, so a later handle on the same run
     /// can be opened on the same file ([`Self::database_path`]).
     database_path: PathBuf,
@@ -191,6 +202,12 @@ pub struct LaunchRunDescriptor<'a> {
     /// it back and the evaluation scheduler enforces it. `None` (no consent)
     /// stores nothing: the Manager drafts only.
     pub manager: Option<&'a ah_rest_api_contract::ManagerRequest>,
+    /// The front-end the run was started from (`specs/Session-Lifecycle.md`
+    /// FES-AREQ10): `cli` for a command typed in a terminal, unless
+    /// `AH_ORIGIN_FRONT_END` names another
+    /// ([`crate::origin_front_end::from_environment`]). Stored on the row and sent with
+    /// the session's registrations, so every server reports it.
+    pub origin_front_end: ah_domain_types::OriginFrontEnd,
 }
 
 /// How long a launch waits for another process's migration of the daemon
@@ -326,7 +343,7 @@ pub(crate) fn launch_database_lock_wait() -> std::time::Duration {
 /// How a run ended without reaching an outcome of its own: the two dormant
 /// statuses of `specs/Session-Activity-States.md` § A stop or a lost
 /// execution does not end a session (NI-OD5).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DormantEnd {
     /// Somebody decided the run stops (a stop signal the launch received):
     /// `stopped`.
@@ -367,6 +384,17 @@ impl RunSessions {
                 return None;
             }
         };
+        // RA-M1b S2: while a daemon runs it owns the file, creates and migrates
+        // it, and performs this run's writes. This handle then opens nothing.
+        let route = SessionWriteRoute::for_database(&path);
+        match route.probe(run_id).await {
+            Ok(()) => return Some(Self::with_parts(None, &path, run_id, Some(route))),
+            Err(Unavailable(reason)) => debug!(
+                component = "ah-cli",
+                operation = "run_sessions",
+                "no daemon performs session writes ({reason}); writing the registry directly"
+            ),
+        }
         if let Some(parent) = path.parent() {
             if let Err(error) = std::fs::create_dir_all(parent) {
                 Self::complain(format_args!(
@@ -380,21 +408,8 @@ impl RunSessions {
         let url = format!("sqlite:{}", path.display());
         // Bounded: the run goes on without its row rather than wait on another
         // process's migration (`launch_database_lock_wait`).
-        match DatabaseManager::with_path_and_migration_lock_wait(
-            &url,
-            ah_local_db::MigrationLockWait::AtMost(launch_database_lock_wait()),
-        )
-        .await
-        {
-            Ok(db) => Some(Self {
-                db,
-                database_path: path.clone(),
-                run_id: run_id.to_string(),
-                reviewers: std::sync::Mutex::new(Vec::new()),
-                lock_timed_out_at: std::sync::Mutex::new(None),
-                pending_baselines: std::sync::Mutex::default(),
-                launch_baseline_wait: None,
-            }),
+        match open_direct_pool(&path).await {
+            Ok(db) => Some(Self::with_parts(Some(db), &path, run_id, None)),
             Err(error) => {
                 Self::complain(format_args!(
                     "could not open the session database at {url}, so this run registers no \
@@ -416,21 +431,20 @@ impl RunSessions {
         let url = format!("sqlite:{}", path.display());
         // Bounded like [`Self::open`]: this is also how a run's end settles an
         // unrecorded launch's row, which must not wait out the pool's 60 s.
+        // RA-M1b S2: a daemon that owns this file performs the writes; a
+        // daemon that owns another file (a test's) declines, and this handle
+        // writes the file it was given.
+        let route = SessionWriteRoute::for_database(path);
+        if route.probe(run_id).await.is_ok() {
+            return Some(Self::with_parts(None, path, run_id, Some(route)));
+        }
         match DatabaseManager::with_path_and_migration_lock_wait(
             &url,
             ah_local_db::MigrationLockWait::AtMost(launch_database_lock_wait()),
         )
         .await
         {
-            Ok(db) => Some(Self {
-                db,
-                database_path: path.to_path_buf(),
-                run_id: run_id.to_string(),
-                reviewers: std::sync::Mutex::new(Vec::new()),
-                lock_timed_out_at: std::sync::Mutex::new(None),
-                pending_baselines: std::sync::Mutex::default(),
-                launch_baseline_wait: None,
-            }),
+            Ok(db) => Some(Self::with_parts(Some(db), path, run_id, None)),
             Err(error) => {
                 Self::complain(format_args!(
                     "could not open the session database at {url}: {error:#}"
@@ -461,7 +475,29 @@ impl RunSessions {
     /// state no registrar writes (an unreadable one).
     #[cfg(test)]
     pub(crate) fn database_for_tests(&self) -> &DatabaseManager {
-        &self.db
+        self.db()
+    }
+
+    /// Register the run as a session whose id is the run id: through the
+    /// daemon while one runs, else directly ([`Self::register_run_direct`],
+    /// which documents the registration).
+    pub async fn register_run(
+        &self,
+        summary: &str,
+        repo_root: &Path,
+        agent: AgentSoftware,
+        reviewers: &[String],
+    ) {
+        let op = SessionOp::RegisterRun {
+            summary: summary.to_string(),
+            repo_root: repo_root.to_path_buf(),
+            agent,
+            reviewers: reviewers.to_vec(),
+        };
+        match self.routed(op).await {
+            Some(reply) => Self::settle("register the run", reply),
+            None => self.register_run_direct(summary, repo_root, agent, reviewers).await,
+        }
     }
 
     /// Register the run as a session whose id is the run id.
@@ -469,7 +505,7 @@ impl RunSessions {
     /// Called before any reviewer is launched — and, on the detached path,
     /// before the launching process returns — so the id printed in the spawn
     /// announcement resolves from the moment it is printed.
-    pub async fn register_run(
+    pub(crate) async fn register_run_direct(
         &self,
         summary: &str,
         repo_root: &Path,
@@ -487,6 +523,7 @@ impl RunSessions {
             workers: reviewers,
             // `ah review` takes no `--priority`; its run starts at the default.
             priority: ah_domain_types::SessionPriority::default(),
+            origin_front_end: crate::origin_front_end::from_environment(),
             description: None,
             name: None,
             manager: None,
@@ -517,6 +554,20 @@ impl RunSessions {
         }
     }
 
+    /// [`Self::try_register_launch_direct`] through the daemon while one runs.
+    pub async fn try_register_launch(
+        &self,
+        descriptor: &LaunchRunDescriptor<'_>,
+    ) -> anyhow::Result<()> {
+        let op = SessionOp::TryRegisterLaunch {
+            descriptor: LaunchWire::from(descriptor),
+        };
+        match self.routed(op).await {
+            Some(reply) => Self::settle_result(reply),
+            None => self.try_register_launch_direct(descriptor).await,
+        }
+    }
+
     /// [`Self::register_launch`] for a launch that must not start when its
     /// session cannot have the name it asked for (`--name`;
     /// `specs/Session-Handles.md` SH-AREQ5).
@@ -528,7 +579,7 @@ impl RunSessions {
     /// holder) and records nothing — checked first, before the task row is
     /// written, and again by the store in the row's own transaction, which is
     /// what decides a race between two launches asking for one name.
-    pub async fn try_register_launch(
+    pub(crate) async fn try_register_launch_direct(
         &self,
         descriptor: &LaunchRunDescriptor<'_>,
     ) -> anyhow::Result<()> {
@@ -557,7 +608,7 @@ impl RunSessions {
         // it `ah session show` renders the run's prompt as "Unknown task".
         let task_id = TaskId::from_string(self.run_id.clone());
         let tenant = TenantContext::default();
-        let tasks = TaskStore::new(self.db.database().pool(), &tenant);
+        let tasks = TaskStore::new(self.db().database().pool(), &tenant);
         // Asked for first, because a **detached** run registers twice: once in
         // the launcher, so the id it prints resolves before it returns, and
         // again in the child, which re-runs the same registration. `create` is
@@ -611,6 +662,7 @@ impl RunSessions {
             agent_config: agent.and_then(agent_config_json),
             runtime_config: Some(runtime_config.to_string()),
             priority: descriptor.priority,
+            origin_front_end: descriptor.origin_front_end.clone(),
             ..blank_record(&self.run_id)
         };
         if let Err(error) = self.write_session_with(&record, "the run's parent session", true).await
@@ -661,7 +713,7 @@ impl RunSessions {
                 chatgpt_username: None,
                 codex_workspace: None,
             };
-            if let Err(error) = self.db.create_task_record(&launch).await {
+            if let Err(error) = self.db().create_task_record(&launch).await {
                 self.write_failed(
                     "record the review run's launch parameters",
                     &format_args!("{error:#}"),
@@ -669,6 +721,26 @@ impl RunSessions {
             }
         }
         Ok(())
+    }
+
+    /// [`Self::register_reviewers_direct`] through the daemon while one runs.
+    pub async fn register_reviewers(
+        &self,
+        reviewers: &[String],
+        workspace: &Path,
+        agent: AgentSoftware,
+    ) {
+        // The handle keeps the child set, and sends it with every request.
+        self.remember_reviewers(reviewers);
+        let op = SessionOp::RegisterReviewers {
+            reviewers: reviewers.to_vec(),
+            workspace: workspace.to_path_buf(),
+            agent,
+        };
+        match self.routed(op).await {
+            Some(reply) => Self::settle("register the reviewers", reply),
+            None => self.register_reviewers_direct(reviewers, workspace, agent).await,
+        }
     }
 
     /// Register every reviewer of a run as a child of it.
@@ -700,7 +772,7 @@ impl RunSessions {
     /// before any reviewer is launched — the same upsert, with the real
     /// workspace and console log. One method writes a reviewer row; two
     /// callers supply what they know.
-    pub async fn register_reviewers(
+    pub(crate) async fn register_reviewers_direct(
         &self,
         reviewers: &[String],
         workspace: &Path,
@@ -739,8 +811,28 @@ impl RunSessions {
         }
     }
 
-    /// Register one reviewer as a child of the run, with the parent recorded.
+    /// [`Self::register_reviewer_direct`] through the daemon while one runs.
     pub async fn register_reviewer(
+        &self,
+        reviewer: &str,
+        workspace: &Path,
+        console_log: Option<&Path>,
+        agent: AgentSoftware,
+    ) {
+        let op = SessionOp::RegisterReviewer {
+            reviewer: reviewer.to_string(),
+            workspace: workspace.to_path_buf(),
+            console_log: console_log.map(Path::to_path_buf),
+            agent,
+        };
+        match self.routed(op).await {
+            Some(reply) => Self::settle("register a reviewer", reply),
+            None => self.register_reviewer_direct(reviewer, workspace, console_log, agent).await,
+        }
+    }
+
+    /// Register one reviewer as a child of the run, with the parent recorded.
+    pub(crate) async fn register_reviewer_direct(
         &self,
         reviewer: &str,
         workspace: &Path,
@@ -799,6 +891,18 @@ impl RunSessions {
         SpawnParentage::of_spawner(self.run_id.clone())
     }
 
+    /// [`Self::set_reviewer_state_direct`] through the daemon while one runs.
+    pub async fn set_reviewer_state(&self, reviewer: &str, state: ChildSessionStatus) {
+        let op = SessionOp::SetReviewerState {
+            reviewer: reviewer.to_string(),
+            state: state.into(),
+        };
+        match self.routed(op).await {
+            Some(reply) => Self::settle("record a reviewer's state", reply),
+            None => self.set_reviewer_state_direct(reviewer, state).await,
+        }
+    }
+
     /// Write one reviewer's child row from the state the fan-out derived for
     /// it ([`ChildSessionStatus`]).
     ///
@@ -837,7 +941,11 @@ impl RunSessions {
     /// just released this child's resources, and the teardown is the only thing
     /// that knows it did. A guard there would mean the row could not be
     /// corrected by the one caller entitled to correct it.
-    pub async fn set_reviewer_state(&self, reviewer: &str, state: ChildSessionStatus) {
+    pub(crate) async fn set_reviewer_state_direct(
+        &self,
+        reviewer: &str,
+        state: ChildSessionStatus,
+    ) {
         let child_id = reviewer_child_session_id(&self.run_id, reviewer);
         match state {
             // The row already says `running` from registration. Writing it
@@ -853,6 +961,18 @@ impl RunSessions {
         }
     }
 
+    /// [`Self::finish_reviewer_direct`] through the daemon while one runs.
+    pub async fn finish_reviewer(&self, reviewer: &str, outcome: TerminalOutcome) {
+        let op = SessionOp::FinishReviewer {
+            reviewer: reviewer.to_string(),
+            outcome: outcome.into(),
+        };
+        match self.routed(op).await {
+            Some(reply) => Self::settle("finish a reviewer", reply),
+            None => self.finish_reviewer_direct(reviewer, outcome).await,
+        }
+    }
+
     /// Mark one reviewer's child session terminal **with its outcome**, which
     /// also asserts that nothing of that child's is still held.
     ///
@@ -865,7 +985,7 @@ impl RunSessions {
     /// clone as well as about the agent. Before that point the child has
     /// already said what it honestly can, through
     /// [`Self::reviewer_work_ended`].
-    pub async fn finish_reviewer(&self, reviewer: &str, outcome: TerminalOutcome) {
+    pub(crate) async fn finish_reviewer_direct(&self, reviewer: &str, outcome: TerminalOutcome) {
         self.set_reviewer_state(reviewer, ChildSessionStatus::Released(outcome)).await;
     }
 
@@ -900,8 +1020,19 @@ impl RunSessions {
         self.set_status(child_id, STATUS_FINISHED, true).await;
     }
 
-    /// [`Self::mark_work_ended`] for a reviewer named by its role.
+    /// [`Self::reviewer_work_ended_direct`] through the daemon while one runs.
     pub async fn reviewer_work_ended(&self, reviewer: &str) {
+        let op = SessionOp::ReviewerWorkEnded {
+            reviewer: reviewer.to_string(),
+        };
+        match self.routed(op).await {
+            Some(reply) => Self::settle("record a reviewer's end of work", reply),
+            None => self.reviewer_work_ended_direct(reviewer).await,
+        }
+    }
+
+    /// [`Self::mark_work_ended`] for a reviewer named by its role.
+    pub(crate) async fn reviewer_work_ended_direct(&self, reviewer: &str) {
         self.set_reviewer_state(reviewer, ChildSessionStatus::Finished).await;
     }
 
@@ -914,6 +1045,28 @@ impl RunSessions {
     /// orphan nothing can reach: the parent row was the only thing naming it.
     pub async fn finish_run(&self, outcome: TerminalOutcome, children_released: bool) {
         self.finish_run_with_phases(outcome, children_released, &[]).await;
+    }
+
+    /// [`Self::finish_run_with_phases_direct`] through the daemon while one
+    /// runs.
+    pub async fn finish_run_with_phases(
+        &self,
+        outcome: TerminalOutcome,
+        children_released: bool,
+        pending_phases: &[&str],
+    ) {
+        let op = SessionOp::FinishRun {
+            outcome: outcome.into(),
+            children_released,
+            pending_phases: pending_phases.iter().map(|phase| (*phase).to_string()).collect(),
+        };
+        match self.routed(op).await {
+            Some(reply) => Self::settle("record the run's end", reply),
+            None => {
+                self.finish_run_with_phases_direct(outcome, children_released, pending_phases)
+                    .await;
+            }
+        }
     }
 
     /// [`Self::finish_run`] for a run that has **phases of its own**, which may
@@ -947,7 +1100,7 @@ impl RunSessions {
     /// "only when the whole run is finished" a property of the write rather
     /// than a property of where the call happens to sit, and the call site
     /// moves every time a phase is added.
-    pub async fn finish_run_with_phases(
+    pub(crate) async fn finish_run_with_phases_direct(
         &self,
         outcome: TerminalOutcome,
         children_released: bool,
@@ -1030,10 +1183,18 @@ impl RunSessions {
         self.end_run_dormant(DormantEnd::Stopped).await;
     }
 
+    /// [`Self::end_run_dormant_direct`] through the daemon while one runs.
+    pub async fn end_run_dormant(&self, end: DormantEnd) {
+        match self.routed(SessionOp::EndRunDormant { end }).await {
+            Some(reply) => Self::settle("record the run's dormant end", reply),
+            None => self.end_run_dormant_direct(end).await,
+        }
+    }
+
     /// End the run without an outcome of its own, in the dormant status
     /// `end` names ([`DormantEnd`]). Its children are settled first, as for
     /// [`Self::finish_run`] with released resources.
-    pub async fn end_run_dormant(&self, end: DormantEnd) {
+    pub(crate) async fn end_run_dormant_direct(&self, end: DormantEnd) {
         self.settle_unfinished_reviewers(true).await;
         self.set_status(&self.run_id.clone(), end.status(), true).await;
     }
@@ -1115,16 +1276,32 @@ impl RunSessions {
         }
     }
 
+    /// [`Self::spawned_by_direct`] through the daemon while one runs.
+    pub async fn spawned_by(&self) -> Vec<String> {
+        match self.routed(SessionOp::SpawnedBy).await {
+            Some(SessionWriteReply::Strings { values }) => values,
+            Some(other) => {
+                debug!(
+                    component = "ah-cli",
+                    operation = "run_sessions",
+                    "spawned_by: {other:?}"
+                );
+                Vec::new()
+            }
+            None => self.spawned_by_direct().await,
+        }
+    }
+
     /// The sessions the run's row records as its spawners
     /// (`parent_session_ids`), empty when it records none or cannot be read.
     ///
     /// The fact `specs/Sub-Session-Reporting.md` § "Which launches are
     /// sub-session launches" makes a session a sub-session.
-    pub async fn spawned_by(&self) -> Vec<String> {
+    pub(crate) async fn spawned_by_direct(&self) -> Vec<String> {
         let Ok(tenant) = self.session_tenant(&self.run_id.clone()).await else {
             return Vec::new();
         };
-        let sessions = ah_local_db::SessionStore::new(self.db.database().pool(), &tenant);
+        let sessions = ah_local_db::SessionStore::new(self.db().database().pool(), &tenant);
         match sessions.get(&self.run_id).await {
             Ok(Some(record)) => {
                 ah_local_db::SpawnParentage::decode(record.parent_session_ids.as_deref())
@@ -1135,9 +1312,41 @@ impl RunSessions {
         }
     }
 
-    /// The run's own session `status`, or `None` when it cannot be read.
+    /// [`Self::run_status_direct`] through the daemon while one runs.
     pub async fn run_status(&self) -> Option<String> {
+        match self.routed(SessionOp::RunStatus).await {
+            Some(SessionWriteReply::Status { value }) => value,
+            Some(other) => {
+                debug!(
+                    component = "ah-cli",
+                    operation = "run_sessions",
+                    "run_status: {other:?}"
+                );
+                None
+            }
+            None => self.run_status_direct().await,
+        }
+    }
+
+    /// The run's own session `status`, or `None` when it cannot be read.
+    pub(crate) async fn run_status_direct(&self) -> Option<String> {
         self.current_status(&self.run_id.clone()).await
+    }
+
+    /// [`Self::run_priority_direct`] through the daemon while one runs.
+    pub async fn run_priority(&self) -> anyhow::Result<Option<ah_domain_types::SessionPriority>> {
+        match self.routed(SessionOp::RunPriority).await {
+            Some(SessionWriteReply::Priority { value, error: None }) => Ok(value),
+            Some(SessionWriteReply::Priority {
+                error: Some(message),
+                ..
+            })
+            | Some(SessionWriteReply::Failed { message }) => Err(anyhow::anyhow!(message)),
+            Some(other) => Err(anyhow::anyhow!(
+                "the daemon answered run_priority with {other:?}"
+            )),
+            None => self.run_priority_direct().await,
+        }
     }
 
     /// The level stored on the run's own session row: `Ok(None)` when the run
@@ -1147,16 +1356,18 @@ impl RunSessions {
     /// caller registers the row when it is absent, and that registration is a
     /// full upsert: reading a failed lookup as "absent" would overwrite a row
     /// that exists (`crate::session_priority::settle_unrecorded_launch_priority`).
-    pub async fn run_priority(&self) -> anyhow::Result<Option<ah_domain_types::SessionPriority>> {
+    pub(crate) async fn run_priority_direct(
+        &self,
+    ) -> anyhow::Result<Option<ah_domain_types::SessionPriority>> {
         let tenant = self.session_tenant(&self.run_id).await?;
-        let sessions = ah_local_db::SessionStore::new(self.db.database().pool(), &tenant);
+        let sessions = ah_local_db::SessionStore::new(self.db().database().pool(), &tenant);
         Ok(sessions.get(&self.run_id).await?.map(|record| record.priority))
     }
 
     async fn session_tenant(&self, session_id: &str) -> anyhow::Result<TenantContext> {
         Ok(
             match ah_local_db::SessionStore::tenant_id_for_session(
-                self.db.database().pool(),
+                self.db().database().pool(),
                 session_id,
             )
             .await?
@@ -1174,21 +1385,29 @@ impl RunSessions {
     /// guess, and must not fail the review for it.
     async fn current_status(&self, session_id: &str) -> Option<String> {
         let tenant = self.session_tenant(session_id).await.ok()?;
-        let sessions = ah_local_db::SessionStore::new(self.db.database().pool(), &tenant);
+        let sessions = ah_local_db::SessionStore::new(self.db().database().pool(), &tenant);
         match sessions.get(session_id).await {
             Ok(Some(record)) => Some(record.status),
             _ => None,
         }
     }
 
+    /// [`Self::record_owner_pid_direct`] through the daemon while one runs.
+    pub async fn record_owner_pid(&self, pid: u32) {
+        match self.routed(SessionOp::RecordOwnerPid { pid }).await {
+            Some(reply) => Self::settle("record the owner pid", reply),
+            None => self.record_owner_pid_direct(pid).await,
+        }
+    }
+
     /// Record the pid of the process that owns the run, so an operator reading
     /// the session row can find the detached process the run is living in.
-    pub async fn record_owner_pid(&self, pid: u32) {
+    pub(crate) async fn record_owner_pid_direct(&self, pid: u32) {
         if self.writes_suspended("recording the detached run's owner pid") {
             return;
         }
         let tenant = TenantContext::default();
-        let sessions = ah_local_db::SessionStore::new(self.db.database().pool(), &tenant);
+        let sessions = ah_local_db::SessionStore::new(self.db().database().pool(), &tenant);
         let Ok(Some(mut record)) = sessions.get(&self.run_id).await else {
             return;
         };
@@ -1198,6 +1417,24 @@ impl RunSessions {
                 "record the detached run's owner pid",
                 &format_args!("{error:#}"),
             );
+        }
+    }
+
+    /// [`Self::record_workspace_direct`] through the daemon while one runs.
+    pub async fn record_workspace(
+        &self,
+        provider: &str,
+        mount_path: &Path,
+        bound_clone: Option<(&Path, &str)>,
+    ) {
+        let op = SessionOp::RecordWorkspace {
+            provider: provider.to_string(),
+            mount_path: mount_path.to_path_buf(),
+            bound_clone: bound_clone.map(|(path, name)| (path.to_path_buf(), name.to_string())),
+        };
+        match self.routed(op).await {
+            Some(reply) => Self::settle("record the workspace", reply),
+            None => self.record_workspace_direct(provider, mount_path, bound_clone).await,
         }
     }
 
@@ -1217,7 +1454,7 @@ impl RunSessions {
     /// `runtime_config` `workspace` object here, preserving every other key the
     /// launch already wrote. `in_place` is recorded only for a genuinely
     /// in-place working copy; anything else records its real provider.
-    pub async fn record_workspace(
+    pub(crate) async fn record_workspace_direct(
         &self,
         provider: &str,
         mount_path: &Path,
@@ -1236,7 +1473,7 @@ impl RunSessions {
                 return;
             }
         };
-        let sessions = ah_local_db::SessionStore::new(self.db.database().pool(), &tenant);
+        let sessions = ah_local_db::SessionStore::new(self.db().database().pool(), &tenant);
         let Ok(Some(mut record)) = sessions.get(&self.run_id).await else {
             return;
         };
@@ -1316,7 +1553,7 @@ impl RunSessions {
         if self.writes_suspended(what) {
             return Ok(());
         }
-        if let Err(error) = self.db.create_session(record).await {
+        if let Err(error) = self.db().create_session(record).await {
             match error {
                 ah_core::Error::Database(held @ ah_local_db::Error::SessionNameHeld { .. }) => {
                     return Err(held.into());
@@ -1343,7 +1580,7 @@ impl RunSessions {
             }
         };
         if let Some(workspace) = record.workspace_path.as_deref() {
-            let store = ah_local_db::SessionStore::new(self.db.database().pool(), &tenant);
+            let store = ah_local_db::SessionStore::new(self.db().database().pool(), &tenant);
             // The agent starts after this returns. A launch that ends its
             // session through this handle waits only up to the launch wait,
             // so a workspace of hundreds of repositories is captured while
@@ -1408,17 +1645,33 @@ impl RunSessions {
         let Some(sessions) = Self::open(session_id).await else {
             return Ok(());
         };
-        // The scope a launcher's row is claimed in, read from the same keys
-        // `run_runtime_config` writes (a launcher's row names no host of its
-        // own, so the scope is this host's).
-        let mut runtime_config = serde_json::Map::new();
-        insert_requested_name(&mut runtime_config, requested);
-        sessions
-            .refuse_a_held_name(
-                &serde_json::Value::Object(runtime_config).to_string(),
-                requested,
-            )
-            .await
+        sessions.refuse_a_held_name_for_launch(requested).await
+    }
+
+    /// [`Self::refuse_a_held_launch_name`]'s check, through the daemon while
+    /// one runs.
+    pub(crate) async fn refuse_a_held_name_for_launch(
+        &self,
+        requested: &RequestedName,
+    ) -> anyhow::Result<()> {
+        let op = SessionOp::RefuseAHeldName {
+            requested: requested.clone(),
+        };
+        match self.routed(op).await {
+            Some(reply) => Self::settle_result(reply),
+            None => {
+                // The scope a launcher's row is claimed in, read from the same
+                // keys `run_runtime_config` writes (a launcher's row names no
+                // host of its own, so the scope is this host's).
+                let mut runtime_config = serde_json::Map::new();
+                insert_requested_name(&mut runtime_config, requested);
+                self.refuse_a_held_name(
+                    &serde_json::Value::Object(runtime_config).to_string(),
+                    requested,
+                )
+                .await
+            }
+        }
     }
 
     /// Refuse `requested` when a live session of the scope this launch's
@@ -1446,7 +1699,7 @@ impl RunSessions {
         // a superseded session's later writes off the name), and refusing it
         // now would fail a launch that is already running.
         let tenant = TenantContext::default();
-        if let Ok(Some(_)) = ah_local_db::SessionStore::new(self.db.database().pool(), &tenant)
+        if let Ok(Some(_)) = ah_local_db::SessionStore::new(self.db().database().pool(), &tenant)
             .get(&self.run_id)
             .await
         {
@@ -1454,7 +1707,7 @@ impl RunSessions {
         }
         let request =
             ah_local_db::session_handles::HandleRequest::from_runtime_config(Some(runtime_config));
-        let holder = match self.db.database().pool().acquire().await {
+        let holder = match self.db().database().pool().acquire().await {
             Ok(mut conn) => {
                 ah_local_db::session_handles::SessionHandles::live_holder(
                     &mut conn,
@@ -1496,7 +1749,7 @@ impl RunSessions {
         events: Vec<ah_rest_api_contract::SessionEvent>,
     ) {
         let log = ah_local_db::SessionEventStore::for_database(
-            self.db.database(),
+            self.db().database(),
             tenant.org_id().as_str(),
         );
         for event in events {
@@ -1624,12 +1877,24 @@ impl RunSessions {
         let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{message}\n"));
     }
 
+    /// [`Self::finish_launch_baseline_direct`] through the daemon while one
+    /// runs.
+    pub async fn finish_launch_baseline(&self, session_id: &str) {
+        let op = SessionOp::FinishLaunchBaseline {
+            session_id: session_id.to_string(),
+        };
+        match self.routed(op).await {
+            Some(reply) => Self::settle("finish the launch baseline", reply),
+            None => self.finish_launch_baseline_direct(session_id).await,
+        }
+    }
+
     /// For a session whose terminal status someone else wrote (an operator's
     /// `ah session stop`), which this handle therefore leaves as it is: finish
     /// the launch baseline this handle is still capturing, if any, and record
     /// the end against it. The daemon's own attempt at the end found the
     /// baseline still capturing and recorded nothing.
-    pub async fn finish_launch_baseline(&self, session_id: &str) {
+    pub(crate) async fn finish_launch_baseline_direct(&self, session_id: &str) {
         let pending = self
             .pending_baselines
             .lock()
@@ -1645,7 +1910,7 @@ impl RunSessions {
                 return;
             }
         };
-        let store = ah_local_db::SessionStore::new(self.db.database().pool(), &tenant);
+        let store = ah_local_db::SessionStore::new(self.db().database().pool(), &tenant);
         self.freeze_git_inspection(&tenant, &store, session_id).await;
     }
 
@@ -1660,7 +1925,7 @@ impl RunSessions {
                 return;
             }
         };
-        let store = ah_local_db::SessionStore::new(self.db.database().pool(), &tenant);
+        let store = ah_local_db::SessionStore::new(self.db().database().pool(), &tenant);
         if ended {
             self.freeze_git_inspection(&tenant, &store, session_id).await;
         }
@@ -1688,11 +1953,23 @@ impl RunSessions {
         }
     }
 
+    /// [`Self::reconcile_parent_task_direct`] through the daemon while one
+    /// runs.
+    pub async fn reconcile_parent_task(&self, session_id: &str) {
+        let op = SessionOp::ReconcileParentTask {
+            session_id: session_id.to_string(),
+        };
+        match self.routed(op).await {
+            Some(reply) => Self::settle("settle the parent task", reply),
+            None => self.reconcile_parent_task_direct(session_id).await,
+        }
+    }
+
     /// Reconcile even when an operator already wrote the terminal session
     /// status, so preserving that status does not leave its task pending.
-    pub async fn reconcile_parent_task(&self, session_id: &str) {
+    pub(crate) async fn reconcile_parent_task_direct(&self, session_id: &str) {
         if let Err(error) = ah_rest_server::executor::reconcile_parent_task_after_session_terminal(
-            self.db.database(),
+            self.db().database(),
             session_id,
         )
         .await
@@ -2018,6 +2295,7 @@ pub(crate) fn blank_record(id: &str) -> SessionRecord {
         effective_allowed_accounts: None,
         history_exposed_repositories: Vec::new(),
         priority: Default::default(),
+        origin_front_end: Default::default(),
         governing_data_sources: Vec::new(),
     }
 }
@@ -2030,6 +2308,172 @@ pub(crate) fn blank_record(id: &str) -> SessionRecord {
 /// this window the child owns its own terminal state and reports it through the
 /// run's report and `session.finished`.
 pub const DETACHED_CHILD_GRACE: Duration = Duration::from_millis(250);
+
+/// The pool a handle writes on when no daemon performs its writes: at most two
+/// connections (the held-name check holds one while it reads on another), none
+/// kept while idle, so a wrapper that needed the file once does not hold it
+/// for the rest of its life (RA-M1b S2).
+async fn open_direct_pool(path: &Path) -> Result<DatabaseManager, String> {
+    let url = format!("sqlite:{}", path.display());
+    let config = ah_local_db::PoolConfig {
+        min_connections: 0,
+        max_connections: 2,
+        idle_timeout: Some(5),
+        ..ah_local_db::PoolConfig::default()
+    };
+    // Bounded: the run goes on without its row rather than wait on another
+    // process's migration (`launch_database_lock_wait`).
+    ah_local_db::Database::open_with_migration_lock_wait(
+        &url,
+        &config,
+        ah_local_db::MigrationLockWait::AtMost(launch_database_lock_wait()),
+    )
+    .await
+    .map(DatabaseManager::with_database)
+    .map_err(|error| format!("{error:#}"))
+}
+
+impl From<&LaunchRunDescriptor<'_>> for LaunchWire {
+    fn from(descriptor: &LaunchRunDescriptor<'_>) -> Self {
+        Self {
+            unit: descriptor.unit.to_string(),
+            role: descriptor.role.to_string(),
+            worker_noun: descriptor.worker_noun.to_string(),
+            prompt: descriptor.prompt.clone(),
+            workspace_path: descriptor.workspace_path.to_path_buf(),
+            workspace_provider: descriptor.workspace_provider.map(str::to_string),
+            agent: descriptor.agent,
+            workers: descriptor.workers.to_vec(),
+            priority: descriptor.priority,
+            origin_front_end: descriptor.origin_front_end.clone(),
+            description: descriptor.description.map(str::to_string),
+            name: descriptor.name.cloned(),
+            manager: descriptor.manager.cloned(),
+        }
+    }
+}
+
+impl RunSessions {
+    /// A handle over `db` (or over nothing, while a daemon performs the
+    /// writes: `route`).
+    fn with_parts(
+        db: Option<DatabaseManager>,
+        path: &Path,
+        run_id: &str,
+        route: Option<SessionWriteRoute>,
+    ) -> Self {
+        Self {
+            db: tokio::sync::OnceCell::new_with(db),
+            route,
+            database_path: path.to_path_buf(),
+            run_id: run_id.to_string(),
+            reviewers: std::sync::Mutex::new(Vec::new()),
+            lock_timed_out_at: std::sync::Mutex::new(None),
+            pending_baselines: std::sync::Mutex::default(),
+            launch_baseline_wait: None,
+        }
+    }
+
+    /// The daemon's own copy of a run: `db` is the daemon's pool and nothing
+    /// is routed (the daemon is the file's writer).
+    pub(crate) fn from_manager(db: DatabaseManager, path: &Path, run_id: &str) -> Self {
+        Self::with_parts(Some(db), path, run_id, None)
+    }
+
+    /// Whether a launch's Git baseline is still being captured for a session
+    /// of this run, which the daemon must keep the run's state for.
+    pub(crate) fn has_pending_baselines(&self) -> bool {
+        !self
+            .pending_baselines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    }
+
+    /// The pool this handle writes on. Present whenever a `_direct` method
+    /// runs: [`Self::routed`] opens it before it says "do it yourself", and a
+    /// handle built over a database has it from the start.
+    fn db(&self) -> &DatabaseManager {
+        self.db.get().expect("a direct write runs only after `routed` opened the pool")
+    }
+
+    /// Try to have the daemon perform `op`. `Some(reply)`: the daemon did, or
+    /// the file cannot be opened here either (a failure, which the caller
+    /// reports as the direct path always did). `None`: no daemon performs it
+    /// and the pool is open, so the caller writes the file itself.
+    async fn routed(&self, op: SessionOp) -> Option<SessionWriteReply> {
+        if let Some(route) = &self.route {
+            let reviewers = self.reviewers.lock().map(|known| (*known).clone()).unwrap_or_default();
+            let wait = self
+                .launch_baseline_wait
+                .map(|wait| u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
+            match route.call(&self.run_id, &reviewers, wait, op).await {
+                Ok(SessionWriteReply::Unsupported { message }) => debug!(
+                    component = "ah-cli",
+                    operation = "run_sessions",
+                    "the daemon declined the registry write ({message}); writing it directly"
+                ),
+                Ok(reply) => return Some(reply),
+                Err(Unavailable(reason)) => debug!(
+                    component = "ah-cli",
+                    operation = "run_sessions",
+                    "the daemon is unavailable for the registry write ({reason}); writing it \
+                     directly"
+                ),
+            }
+        }
+        match self.db.get_or_try_init(|| open_direct_pool(&self.database_path)).await {
+            Ok(_) => None,
+            Err(message) => Some(SessionWriteReply::Failed {
+                message: format!(
+                    "could not open the session database at {}: {message}",
+                    self.database_path.display()
+                ),
+            }),
+        }
+    }
+
+    /// Report a reply to an operation that returns nothing, as the direct path
+    /// reports its own failures.
+    fn settle(what: &str, reply: SessionWriteReply) {
+        match reply {
+            SessionWriteReply::Done => {}
+            SessionWriteReply::Failed { message } | SessionWriteReply::Unsupported { message } => {
+                Self::complain(format_args!("could not {what}: {message}"));
+            }
+            SessionWriteReply::NameHeld {
+                name,
+                holder_session_id,
+            } => Self::complain(format_args!(
+                "could not {what}: session name {name} is held by {holder_session_id}"
+            )),
+            other => debug!(
+                component = "ah-cli",
+                operation = "run_sessions",
+                "unexpected reply to {what}: {other:?}"
+            ),
+        }
+    }
+
+    /// A reply to an operation that returns a `Result`.
+    fn settle_result(reply: SessionWriteReply) -> anyhow::Result<()> {
+        match reply {
+            SessionWriteReply::Done => Ok(()),
+            SessionWriteReply::NameHeld {
+                name,
+                holder_session_id,
+            } => Err(ah_local_db::Error::SessionNameHeld {
+                name,
+                holder_session_id,
+            }
+            .into()),
+            SessionWriteReply::Failed { message } | SessionWriteReply::Unsupported { message } => {
+                Err(anyhow::anyhow!(message))
+            }
+            other => Err(anyhow::anyhow!("the daemon answered with {other:?}")),
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -2115,7 +2559,7 @@ mod tests {
         let runs = RunSessions::with_database_path(&path, run_id).await.unwrap();
         runs.register_run("model test", directory.path(), AgentSoftware::Acp, &[]).await;
         let tenant = TenantContext::default();
-        ah_local_db::SessionStore::new(runs.db.database().pool(), &tenant)
+        ah_local_db::SessionStore::new(runs.db().database().pool(), &tenant)
             .update_selected_model(run_id, "explicit-account-model")
             .await
             .unwrap();
@@ -2282,7 +2726,7 @@ mod tests {
         )
         .await;
         let tenant = TenantContext::default();
-        let store = ah_local_db::SessionStore::new(runs.db.database().pool(), &tenant);
+        let store = ah_local_db::SessionStore::new(runs.db().database().pool(), &tenant);
         let row = store.get(run_id).await.unwrap().unwrap();
         let cfg: serde_json::Value =
             serde_json::from_str(row.runtime_config.as_deref().unwrap()).unwrap();
@@ -2371,20 +2815,20 @@ mod tests {
         sqlx::query("UPDATE sessions SET org_id = ? WHERE id = ?")
             .bind(&org)
             .bind(&id)
-            .execute(runs.db.database().pool())
+            .execute(runs.db().database().pool())
             .await
             .unwrap();
         std::fs::write(workspace.join("added"), "tenant content\n").unwrap();
         runs.set_status(&id, "completed", true).await;
         let tenant = TenantContext::new(ah_local_db::TenantId::new(&org).unwrap());
-        let record = ah_local_db::SessionStore::new(runs.db.database().pool(), &tenant)
+        let record = ah_local_db::SessionStore::new(runs.db().database().pool(), &tenant)
             .get(&id)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(record.status, "completed");
         use ah_local_db::session_git_state::Store;
-        let saved = ah_local_db::SessionStore::new(runs.db.database().pool(), &tenant)
+        let saved = ah_local_db::SessionStore::new(runs.db().database().pool(), &tenant)
             .inspection_load(&id)
             .await
             .unwrap()
@@ -2468,6 +2912,7 @@ mod tests {
             agent: Some(AgentSoftware::Claude),
             workers: &[],
             priority: ah_domain_types::SessionPriority::default(),
+            origin_front_end: ah_domain_types::OriginFrontEnd::Cli,
             description: None,
             name: None,
             manager: None,
@@ -2476,7 +2921,7 @@ mod tests {
         let registered_in = started.elapsed();
         use ah_local_db::session_git_state::Store;
         let store =
-            ah_local_db::SessionStore::new(runs.db.database().pool(), &TenantContext::default());
+            ah_local_db::SessionStore::new(runs.db().database().pool(), &TenantContext::default());
         let marker = store.inspection_load(&id).await.unwrap().unwrap_or_default();
         assert!(
             marker.contains("\"pending_owner\""),
@@ -2587,6 +3032,7 @@ mod tests {
             agent: Some(AgentSoftware::Claude),
             workers: &[],
             priority: ah_domain_types::SessionPriority::default(),
+            origin_front_end: ah_domain_types::OriginFrontEnd::Cli,
             description: None,
             name: None,
             manager: None,
@@ -2594,7 +3040,7 @@ mod tests {
         .await;
         use ah_local_db::session_git_state::Store;
         let store =
-            ah_local_db::SessionStore::new(runs.db.database().pool(), &TenantContext::default());
+            ah_local_db::SessionStore::new(runs.db().database().pool(), &TenantContext::default());
         let marker = store.inspection_load(&id).await.unwrap().unwrap_or_default();
         assert!(
             marker.contains("\"pending_owner\""),
@@ -2688,6 +3134,7 @@ mod tests {
             agent: Some(AgentSoftware::Claude),
             workers: &[],
             priority: ah_domain_types::SessionPriority::default(),
+            origin_front_end: ah_domain_types::OriginFrontEnd::Cli,
             description: None,
             name: None,
             manager: None,
@@ -2711,7 +3158,7 @@ mod tests {
         runs.set_status(&id, "completed", true).await;
         use ah_local_db::session_git_state::Store;
         let saved =
-            ah_local_db::SessionStore::new(runs.db.database().pool(), &TenantContext::default())
+            ah_local_db::SessionStore::new(runs.db().database().pool(), &TenantContext::default())
                 .inspection_load(&id)
                 .await
                 .unwrap()
@@ -3335,6 +3782,7 @@ mod tests {
             agent: Some(AgentSoftware::Claude),
             workers: &[],
             priority: ah_domain_types::SessionPriority::default(),
+            origin_front_end: ah_domain_types::OriginFrontEnd::Cli,
             description: None,
             name: Some(requested),
             manager: None,
@@ -3414,7 +3862,7 @@ mod tests {
         );
         let tenant = TenantContext::default();
         assert!(
-            ah_local_db::SessionStore::new(loser.db.database().pool(), &tenant)
+            ah_local_db::SessionStore::new(loser.database_for_tests().database().pool(), &tenant)
                 .get(loser_id)
                 .await
                 .expect("read the sessions table")
@@ -3461,7 +3909,7 @@ mod tests {
             .await
             .expect("an already registered launch is not refused when it registers again");
 
-        let mut conn = first.db.database().pool().acquire().await.expect("connection");
+        let mut conn = first.db().database().pool().acquire().await.expect("connection");
         let current = ah_local_db::session_handles::SessionHandles::current_for(
             &mut conn,
             TenantContext::default().org_id().as_str(),
@@ -3513,5 +3961,64 @@ mod daemon_wait_tests {
     #[test]
     fn the_launch_waits_for_the_daemon_far_less_than_the_discovery_timeout() {
         assert!(super::LAUNCH_DAEMON_WAIT < Duration::from_secs(120));
+    }
+}
+
+/// RA-M1b S2: a handle whose daemon is gone writes the registry itself.
+///
+/// @tag integration
+/// @spec specs/Auto-Daemonization.md
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+
+    /// A session registers when the daemon is down: the handle was routed, the
+    /// daemon is not there, so it opens a pool of its own at that moment and
+    /// writes the row (which the daemon then finds when it starts).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_session_registers_when_the_daemon_is_down() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("daemon.sqlite");
+        let route = SessionWriteRoute::new(&path, dir.path().join("no-such-daemon.pid"));
+        let runs = RunSessions::with_parts(None, &path, "run-daemon-down", Some(route));
+        assert!(
+            runs.db.get().is_none(),
+            "a routed handle holds no pool before it needs one"
+        );
+
+        runs.register_run("daemon down", dir.path(), AgentSoftware::Acp, &[]).await;
+
+        assert!(
+            runs.db.get().is_some(),
+            "the fallback pool opens for the write"
+        );
+        let db =
+            ah_local_db::Database::open_sqlite_path(&path, &ah_local_db::PoolConfig::default())
+                .await
+                .expect("reopen the file");
+        let tenant = TenantContext::default();
+        let row = ah_local_db::SessionStore::new(db.pool(), &tenant)
+            .get("run-daemon-down")
+            .await
+            .expect("read the row");
+        assert!(
+            row.is_some(),
+            "the session was registered through the fallback pool"
+        );
+    }
+
+    /// A handle over a file of its own writes it directly: a daemon that owns
+    /// another file (a test's, a supervisor's) declines, and the pool opens at
+    /// once.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_handle_over_its_own_database_writes_it_directly() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("daemon.sqlite");
+        let runs = RunSessions::with_database_path(&path, "run-direct").await.expect("a handle");
+        assert!(runs.db.get().is_some());
+        runs.register_run("direct", dir.path(), AgentSoftware::Acp, &[]).await;
+        assert_eq!(runs.run_status().await.as_deref(), Some("running"));
     }
 }

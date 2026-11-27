@@ -291,6 +291,104 @@ or withdrawn. Unknown attribution must not claim a system or human delivery and
 must not count as a Manager-prevented halt. Recorder question lifecycle events use
 Unix milliseconds so question and resume events within one second retain their order.
 
+## Every Session on the Lifecycle Feed (FES-M0)
+
+> **Status:** ✓ Requirements approved by the operator, 2026-11-26 (FES-AREQ9,
+> FES-AREQ10, and the answers to the two open questions below). Not
+> implemented yet: FES-M2 of
+> `milestones/2026-11-03-Front-End-Surfaces.milestones.org` builds it.
+>
+> OPERATOR DIRECTION (2026-11-26, Note 349): FES-AREQ9 and FES-AREQ10
+> approved; `session_removed` is emitted at server deletion; `manager` is its
+> own `originFrontEnd` value.
+
+### FES-AREQ9: Every session appears live to every front-end, direct sessions included
+
+✓ Approved (operator, 2026-11-26). A session started through any Agent Harbor surface, direct launches
+(`ah claude`, `ai --ah-lite`) included, appears to every front-end that follows
+the server's sessions as soon as the server learns of it, shows its status as
+it changes, and disappears when it is deleted. Why: the operator follows all
+running work from whichever front-end is in front of them; a session that only
+its own terminal knows about is invisible work. Observed: with the WebUI open,
+starting `ai --ah-lite` in a terminal adds the session to the WebUI's list
+within one registration round trip, without a reload.
+
+### FES-AREQ10: A session shows the front-end it was started from
+
+✓ Approved (operator, 2026-11-26). Every session records the front-end it was started from, and any
+front-end can show it beside the session. Why: the operator tells apart work
+they started at the desk, from a phone or by a Manager, and a front-end decides
+which sessions to open on its own by where they came from. Observed: a session
+started from the TUI is labelled `tui` in the WebUI's list and on its tab in
+another front-end.
+
+### Design
+
+**Direct sessions on the feed.** `register_direct_session`
+(`crates/ah-rest-server/src/handlers/direct_sessions.rs`) publishes
+`session_created` to the store's `SessionLifecycleJournal` on a session's first
+registration, and `update_registered` publishes `session_status_changed` (or
+`session_completed` for a final status) when a re-registration changes the
+status. Both write to the journal directly, never through the session store's
+lifecycle write: that write records a status event of the server's own in the
+session's recording, and a direct session's recording is its origin's, record
+for record, so such an event would take a sequence number the origin's next
+upload needs. A re-registration with an unchanged status publishes nothing.
+Serves: FES-AREQ9.
+
+**Removal.** A direct session is removed by the deletion that exists today:
+deleting it removes its `sessions` row and records the deletion for its origin
+to acknowledge (`ah-local-db` `deleted_direct_sessions`). The server publishes
+`session_removed` when it deletes the row, not when the origin acknowledges:
+front-ends follow the server's list, which no longer has the session. Serves:
+FES-AREQ9.
+
+**The originating front-end.** A session carries `originFrontEnd`, set once when
+the session is created and never changed: `cli` (an `ah` launcher in a
+terminal, including `ah claude`), `ah-lite` (`ai --ah-lite`), `webui`, `tui`, `manager` (a session a Manager agent launched, whatever launcher it used),
+or a front-end id an extension contributes (front-end descriptors, FES-M0). It
+is stored on the session row, returned on every row of `GET /api/v1/sessions`
+and in every `lifecycle` frame of `GET /api/v1/session-lifecycle/events`
+([REST-Service/API.md § Session Lifecycle Feed](REST-Service/API.md#session-lifecycle-feed-federated-remote-daemon-m2)).
+A session recorded before the field existed reads `unknown`; a front-end shows
+no label for it rather than guessing. Serves: FES-AREQ10.
+
+_Amendment (FES-M2, proposed by the FES-M2 driver 2026-11-26, awaiting the
+operator's approval):_ how a session learns its origin.
+
+- **Spelling.** A built-in value as above, or an extension's front-end id: 1
+  to 64 lower-case ASCII letters, digits, `-`, `_` or `.`, starting with a
+  letter or a digit. A built-in name always means the built-in front-end. A
+  request naming a malformed value is refused; a stored value that
+  does not parse reads `unknown`.
+- **Who names it.** The request that creates the session: `originFrontEnd` on
+  `POST /api/v1/tasks`, `POST /api/v1/sessions` and `PUT
+/api/v1/sessions/{id}/direct` (only the first registration's is kept). A
+  request naming none records the origin of the session `parentSessionId`
+  names (a child, branch, fork or continuation records its parent's), else
+  `unknown`. The WebUI's client names `webui`, the TUI `tui`, and the
+  sessions the Manager host launches `manager`.
+- **The launchers.** An `ah` launcher (`ah <agent>`, `ah session new`, `ah
+task`, `ah exec`) records the value of `AH_ORIGIN_FRONT_END`, else `cli`,
+  and sends it with the session's direct registrations. `ai --ah-lite` sets
+  `AH_ORIGIN_FRONT_END=ah-lite`. The launcher takes the variable out of its
+  agent's environment, so a session the agent starts records `cli`, not the
+  front-end that started the agent. The exception is `manager`, which stays:
+  the server puts it in the agent environment of a session the Manager host
+  launched, and `ah manager run` and the Manager's ACP host set it, so every
+  worker a Manager starts, with any launcher, records `manager`.
+- **The launcher app.** The `ah-background` launcher (Slint) names
+  `ah-background`, in the extension-id form, rather than a new built-in value.
+  This is a provisional manager decision (Note 368, 2026-11-26, under
+  ACI-AREQ4), awaiting the operator's approval.
+
+**Decisions (operator, 2026-11-26).**
+
+1. `session_removed` is emitted when the server deletes the row, not when the
+   origin acknowledges the deletion.
+2. A session a Manager launched reads `manager`, its own `originFrontEnd`
+   value, not `cli`.
+
 ## Relationship to Other Specs
 
 - [`RunningAgent.md`](RunningAgent.md) — the live handle a `Session` optionally holds.

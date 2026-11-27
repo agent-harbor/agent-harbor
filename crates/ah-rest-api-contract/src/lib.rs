@@ -29,6 +29,7 @@ pub mod endpoint;
 pub mod error;
 pub mod execution_profiles;
 pub mod fleet;
+pub mod fleet_balance;
 pub mod fleet_servers;
 pub mod inbox_events;
 pub mod link_map;
@@ -36,6 +37,7 @@ pub mod llm_proxy;
 pub mod llm_traffic_chunks;
 pub mod llm_traffic_sources;
 pub mod login_mailboxes;
+pub mod manager_decision;
 pub mod named_starting_points;
 pub mod org;
 pub mod person_passkeys;
@@ -102,12 +104,14 @@ pub use login_mailboxes::{
     OpenPendingLoginResponse, PendingLoginSummary, PositiveProbeRecord, TakePendingLoginResponse,
     login_mailbox_problem,
 };
+pub use manager_decision::*;
 pub use named_starting_points::*;
 pub use person_passkeys::*;
 pub use proposals::{
-    CreateProposalRequest, CreateProposalResponse, DecideProposalRequest, Proposal,
-    ProposalDecisionInfo, ProposalEscalation, ProposalExecution, ProposalExecutionReceipt,
-    ProposalListResponse, ProposalRoutedLevel, ProposalRouting, ProposalStatus,
+    CreateProposalRequest, CreateProposalResponse, DENIED_CAPABILITY_MEMBER, DENIED_KEY_MEMBER,
+    DecideProposalRequest, POLICY_REVISION_MEMBER, Proposal, ProposalDecisionInfo,
+    ProposalEscalation, ProposalExecution, ProposalExecutionReceipt, ProposalListResponse,
+    ProposalRoutedLevel, ProposalRouting, ProposalStatus, problem_policy_revision,
 };
 pub use recording::*;
 pub use session_handles::*;

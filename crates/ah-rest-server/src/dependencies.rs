@@ -133,7 +133,7 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// the owner policy that also admits the tenant's coding sessions
 /// (`owner_user_id = '' OR owner_user_id = current_user_id()`,
 /// [`ah_local_db::hosted_history_owner_predicate_of`]).
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 31] = [
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 32] = [
     ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_accounts", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_backfill_cursors", "DELETE,INSERT,SELECT,UPDATE", ""),
@@ -159,6 +159,7 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 31] = [
     ("execution_profile_bindings", "INSERT,SELECT", ""),
     ("execution_profile_revisions", "INSERT,SELECT", ""),
     ("fs_snapshots", "DELETE,INSERT,SELECT", "USAGE"),
+    ("history_index_segments", "DELETE,INSERT,SELECT", ""),
     ("history_index_words", "DELETE,INSERT,SELECT", ""),
     ("history_sync_cursors", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("image_gc_reconciliation_runs", "SELECT", ""),
@@ -236,12 +237,15 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// (`20261126000100_cloud_session_watch`), which only `ah cloud watch` keeps
 /// in a device's own database, and the recorded workspace circuit-breaker states
 /// (`20261123000100_workspace_breaker_states`), which the dispatch gate
-/// writes beside the spend ledger and no hosted path reads or writes yet. The
+/// writes beside the spend ledger and no hosted path reads or writes yet, and
+/// the VCS activity metrics' commit cache and last report
+/// (`20261126001300_vcs_activity_metrics`), which only a single-tenant daemon
+/// or server keeps (a multi-tenant server refuses to run the consumer). The
 /// feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 45] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 47] = [
     "agents",
     "runtimes",
     "operations",
@@ -287,6 +291,8 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 45] = [
     "email_thread_replies",
     "session_wait_state",
     "workspace_breaker_states",
+    "vcs_activity_commits",
+    "vcs_activity_reports",
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and
@@ -5001,6 +5007,25 @@ impl DefaultServerDependencies {
         // X3); `wal_autocheckpoint` only bounds it should this fall behind.
         // Nothing on PostgreSQL or in-memory SQLite.
         let _wal_checkpointer = db.spawn_wal_checkpointer(HUB_WAL_CHECKPOINT_INTERVAL);
+        // HHP-M5: the appends' group commits, totals since start, read at
+        // each scrape: how many appends a commit carries, and where its time
+        // goes (the write lock against the fsync). Weak: the collector never
+        // keeps a closed database alive.
+        {
+            let db = Arc::downgrade(&db);
+            ah_hub_metrics::register_collector("group_commit", move || {
+                if let Some(db) = db.upgrade() {
+                    let totals = db.hwm_commit_breakdown();
+                    ah_hub_metrics::set_group_commit_totals(
+                        totals.commits,
+                        totals.bumps,
+                        totals.acquire,
+                        totals.statements,
+                        totals.commit,
+                    );
+                }
+            });
+        }
         if real_hosted {
             let names = config
                 .hosted_pg_names
@@ -5252,6 +5277,10 @@ impl DefaultServerDependencies {
                 notification_awaiters.clone(),
             );
             let _handle = reaper.spawn(ah_notification_routing::DEFAULT_REAPER_INTERVAL);
+            // RA-M7a: queue writes the daemon did not make wake their
+            // sessions' waiting monitors. Runs for the process's lifetime.
+            let _watch =
+                crate::session_queue::spawn_foreign_queue_write_watch(store.pool().clone());
         }
 
         // Create AHR event writer registry if recordings directory is configured
@@ -5394,6 +5423,15 @@ impl DefaultServerDependencies {
                 }
             });
             background_abort_handles.push(projection_recovery.abort_handle());
+        }
+
+        // HHP-M4 F5: topics of ended sessions are evicted a while after they
+        // end (`ActiveSessionConfig::linger_after_end`). A serving hub only:
+        // read-only dependencies start no tasks (their callers drop the
+        // handles), and a short-lived reader's topics end with it.
+        if let Some(topics) = session_store.active_sessions().filter(|_| start_executor) {
+            let eviction = topics.spawn_eviction(crate::active_session::EVICTION_INTERVAL);
+            background_abort_handles.push(eviction.abort_handle());
         }
 
         let session_store_trait: Arc<dyn SessionStore> = session_store.clone();
@@ -5866,6 +5904,13 @@ impl DefaultServerDependencies {
             builder.build()
         };
         cache_warmth.watch_store(&session_store_trait);
+        // HHP-M4 F7: one router hands each warmth update to its session's
+        // topic, so a follower wakes for its own session's updates only.
+        // A serving hub only, as the eviction above.
+        if let Some(topics) = session_store_trait.active_sessions().filter(|_| start_executor) {
+            let router = topics.spawn_warmth_router(cache_warmth.subscribe());
+            background_abort_handles.push(router.abort_handle());
+        }
         // What each session waits on, for the inbox (Inbox Prioritization M4).
         let inbox = crate::inbox::InboxTracker::new(config.inbox.clone());
         // A single-user server's inbox reads each session's persisted wait
@@ -5962,6 +6007,7 @@ impl DefaultServerDependencies {
             server_port: None,
             ahr_event_writers,
             tray_metrics: None,
+            fleet_balance: None,
             multi_server_tray: None,
             servers_catalog_observer: None,
             task_context_files: Arc::new(crate::state::TaskContextFileRegistry::new()),
@@ -6276,6 +6322,10 @@ impl DefaultServerDependencies {
         // resyncing. Boxed: a debug build's start-up frame is near the 2 MiB
         // stack limit (`issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org`).
         Box::pin(crate::session_lifecycle_persist::restore(&state)).await;
+        // Its records name each session's executor when they are published
+        // (L9): the router reports its routes from now on, and the open
+        // placements are entered.
+        Box::pin(crate::session_lifecycle_persist::index_executors(&state)).await;
         // The roster of active sessions (HHP-M3): the sessions active before
         // this start, entered once (a task that ends when it has); it answers
         // the running list from then on.

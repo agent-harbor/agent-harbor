@@ -60,12 +60,25 @@ impl InboxClaim {
     }
 }
 
-/// The server's claims, keyed by inbox item id. Cloning shares them.
+/// The server's claims, keyed by inbox item id, and beside them the Manager
+/// decisions it delivered ([`DeliveredDecisions`]). Cloning shares them.
+///
+/// It is held by value in `ServerConfig`, and so in every copy of the
+/// server's state a debug build keeps on the stack while the router is
+/// layered: what it shares stays behind one pointer, so that a record added
+/// here does not grow those copies (issues
+/// `2026-11-21-rest-task-harness-tests-overflow-their-stack-in-the-servers-router-layering.org`).
 #[derive(Debug, Clone)]
 pub struct InboxClaims {
-    claims: Arc<Mutex<HashMap<String, InboxClaim>>>,
+    shared: Arc<Shared>,
     /// How long a claim lasts (`manager.claim-lifetime`).
     lifetime: Duration,
+}
+
+#[derive(Debug, Default)]
+struct Shared {
+    claims: Mutex<HashMap<String, InboxClaim>>,
+    decisions: DeliveredDecisions,
 }
 
 impl Default for InboxClaims {
@@ -78,7 +91,7 @@ impl InboxClaims {
     /// No claims yet, each lasting `lifetime` once taken.
     pub fn with_lifetime(lifetime: Duration) -> Self {
         Self {
-            claims: Arc::default(),
+            shared: Arc::default(),
             lifetime,
         }
     }
@@ -91,7 +104,12 @@ impl InboxClaims {
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, InboxClaim>> {
         // A claim map is valid after any panic that poisoned it: every
         // operation leaves it whole.
-        self.claims.lock().unwrap_or_else(|poison| poison.into_inner())
+        self.shared.claims.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// The Manager decisions this server delivered, beside its claims.
+    pub fn decisions(&self) -> &DeliveredDecisions {
+        &self.shared.decisions
     }
 
     /// Claim `item_id` for `claimant` at `now_ms`. Returns the claim when
@@ -168,9 +186,11 @@ impl InboxClaims {
     }
 
     /// End the claim on `item_id`, whoever holds it: the item left the
-    /// inbox (it was answered or ended), which ends its claim.
+    /// inbox (it was answered or ended), which ends its claim, and the record
+    /// that it was answered ([`DeliveredDecisions::forget_item`]).
     pub fn end(&self, item_id: &str) {
         self.lock().remove(item_id);
+        self.shared.decisions.forget_item(item_id);
     }
 
     fn lifetime_ms(&self) -> u64 {
@@ -193,6 +213,218 @@ pub(crate) fn item_session(item_id: &str) -> Option<&str> {
 /// No item id has it: an item id has its wait's start after the `@`.
 fn session_key(session_id: &str) -> String {
     format!("{session_id}@")
+}
+
+/// How many delivered Manager decisions, and how many answered items,
+/// [`DeliveredDecisions`] remembers.
+const DELIVERED_DECISIONS_KEPT: usize = 4096;
+
+/// The Manager decisions this server delivered (`specs/REST-Service/API.md`
+/// § Deliver a Manager decision, "At most once" and "An item already
+/// answered"), kept beside the claims ([`InboxClaims::decisions`]):
+///
+/// - by operation id, so a retried delivery is carried out at most once
+///   and answered as it was;
+/// - by item (its id and `requestId`), so an item this server delivered a
+///   decision for, from the route or from its own scheduler, is not
+///   answered a second time while it is still listed. A native agent's
+///   question is listed until its recorder reports the session resumed;
+///   in that window the claim is released and another scheduler may take
+///   it, and only this record keeps its decision from answering the
+///   question again. The record goes when the item leaves the inbox
+///   ([`Self::forget_item`]).
+///
+/// Kept in memory, as the claims are: a decision is delivered only under a
+/// claim this server holds, and a restart ends every claim, so a retry that
+/// reaches a restarted server is refused `claim_not_held` rather than
+/// delivered again. The newest [`DELIVERED_DECISIONS_KEPT`] of each are
+/// kept.
+#[derive(Debug, Default)]
+pub struct DeliveredDecisions {
+    inner: Mutex<DeliveredInner>,
+}
+
+/// An item a decision answers: its id and the request it is parked on.
+type ItemKey = (String, Option<String>);
+
+#[derive(Debug, Default)]
+struct DeliveredInner {
+    /// `(session, operation)` → what it is.
+    entries: HashMap<(String, String), DecisionEntry>,
+    /// Delivered entries, oldest first, for eviction.
+    order: std::collections::VecDeque<(String, String)>,
+    /// The items a decision is being delivered to or was delivered to.
+    items: HashMap<ItemKey, ItemEntry>,
+    /// Answered items, oldest first, for eviction.
+    item_order: std::collections::VecDeque<ItemKey>,
+}
+
+#[derive(Debug)]
+enum DecisionEntry {
+    /// Being carried out, for this item.
+    InFlight(String),
+    /// Delivered for this claimant, answered so.
+    Delivered {
+        claimant: String,
+        answer: ah_rest_api_contract::ManagerDecisionDeliveryResponse,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ItemEntry {
+    /// A decision is being delivered to it under this operation id.
+    Delivering(String),
+    /// A decision was delivered to it.
+    Answered,
+}
+
+/// The decision a delivery carries out, as [`DeliveredDecisions`] keys it.
+#[derive(Debug, Clone, Copy)]
+pub struct DecisionFor<'a> {
+    pub session_id: &'a str,
+    pub operation_id: &'a str,
+    pub item_id: &'a str,
+    pub request_id: Option<&'a str>,
+    pub claimant: &'a str,
+}
+
+impl DecisionFor<'_> {
+    fn key(&self) -> (String, String) {
+        (self.session_id.to_string(), self.operation_id.to_string())
+    }
+
+    fn item(&self) -> ItemKey {
+        item_key(self.item_id, self.request_id)
+    }
+}
+
+fn item_key(item_id: &str, request_id: Option<&str>) -> ItemKey {
+    (item_id.to_string(), request_id.map(str::to_string))
+}
+
+/// What [`DeliveredDecisions::begin`] found for a delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecisionBegun {
+    /// Not seen: the caller carries it out and reports how it ended
+    /// ([`DeliveredDecisions::delivered`] or [`DeliveredDecisions::abandon`]).
+    Fresh,
+    /// Already delivered for the same claimant: its answer, to answer again.
+    Delivered(ah_rest_api_contract::ManagerDecisionDeliveryResponse),
+    /// Being carried out by another request now.
+    InFlight,
+    /// The id names a delivery for another item.
+    Reused,
+    /// The item was answered already, by this delivery for another claimant
+    /// or by another delivery: nothing more is delivered to it.
+    Answered,
+    /// Another delivery to the item is being carried out now.
+    ItemInFlight,
+}
+
+impl DeliveredDecisions {
+    fn lock(&self) -> std::sync::MutexGuard<'_, DeliveredInner> {
+        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Start the delivery `decision`, unless it was delivered or is being
+    /// delivered, or its item was answered or is being answered.
+    pub fn begin(&self, decision: &DecisionFor<'_>) -> DecisionBegun {
+        let key = decision.key();
+        let item = decision.item();
+        let mut inner = self.lock();
+        match inner.entries.get(&key) {
+            Some(DecisionEntry::Delivered { claimant, answer })
+                if answer.item_id == decision.item_id =>
+            {
+                return if claimant == decision.claimant {
+                    DecisionBegun::Delivered(answer.clone())
+                } else {
+                    DecisionBegun::Answered
+                };
+            }
+            Some(DecisionEntry::InFlight(item)) if item == decision.item_id => {
+                return DecisionBegun::InFlight;
+            }
+            Some(_) => return DecisionBegun::Reused,
+            None => {}
+        }
+        match inner.items.get(&item) {
+            Some(ItemEntry::Answered) => return DecisionBegun::Answered,
+            Some(ItemEntry::Delivering(_)) => return DecisionBegun::ItemInFlight,
+            None => {}
+        }
+        inner.entries.insert(key, DecisionEntry::InFlight(decision.item_id.to_string()));
+        inner.items.insert(
+            item,
+            ItemEntry::Delivering(decision.operation_id.to_string()),
+        );
+        DecisionBegun::Fresh
+    }
+
+    /// The delivery `decision` was delivered and answered `answer`: its item
+    /// is answered.
+    pub fn delivered(
+        &self,
+        decision: &DecisionFor<'_>,
+        answer: ah_rest_api_contract::ManagerDecisionDeliveryResponse,
+    ) {
+        let key = decision.key();
+        let item = decision.item();
+        let mut inner = self.lock();
+        inner.entries.insert(
+            key.clone(),
+            DecisionEntry::Delivered {
+                claimant: decision.claimant.to_string(),
+                answer,
+            },
+        );
+        inner.order.push_back(key);
+        while inner.order.len() > DELIVERED_DECISIONS_KEPT {
+            if let Some(oldest) = inner.order.pop_front() {
+                inner.entries.remove(&oldest);
+            }
+        }
+        inner.items.insert(item.clone(), ItemEntry::Answered);
+        inner.item_order.push_back(item);
+        while inner.item_order.len() > DELIVERED_DECISIONS_KEPT {
+            if let Some(oldest) = inner.item_order.pop_front() {
+                if inner.items.get(&oldest) == Some(&ItemEntry::Answered) {
+                    inner.items.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    /// The delivery `decision` ended without delivering anything (it was
+    /// refused, deferred or failed): a later request under the id is a new
+    /// attempt, and its item may be answered by another.
+    pub fn abandon(&self, decision: &DecisionFor<'_>) {
+        let key = decision.key();
+        let item = decision.item();
+        let mut inner = self.lock();
+        if matches!(inner.entries.get(&key), Some(DecisionEntry::InFlight(_))) {
+            inner.entries.remove(&key);
+        }
+        if inner.items.get(&item) == Some(&ItemEntry::Delivering(decision.operation_id.to_string()))
+        {
+            inner.items.remove(&item);
+        }
+    }
+
+    /// Whether a decision was delivered to the item `item_id` parked on
+    /// `request_id`, or is being delivered to it now.
+    pub fn answered(&self, item_id: &str, request_id: Option<&str>) -> bool {
+        self.lock().items.contains_key(&item_key(item_id, request_id))
+    }
+
+    /// The item `item_id` left the inbox: the record that it was answered
+    /// goes (a later wait has another id or another request). A delivery to
+    /// it in progress is left to end.
+    pub fn forget_item(&self, item_id: &str) {
+        self.lock().items.retain(|(item, _), entry| {
+            item != item_id || matches!(entry, ItemEntry::Delivering(_))
+        });
+    }
 }
 
 #[cfg(test)]

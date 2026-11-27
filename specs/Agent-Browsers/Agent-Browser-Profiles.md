@@ -214,8 +214,12 @@ the migration is idempotent.
 #### Site modes
 
 `siteModes` says, per site, what an agent driving this profile may do there.
-It is written by the operator (by editing `metadata.json`); Agent Harbor reads
-it and never rewrites it.
+It is written by the operator (by editing `metadata.json`). Agent Harbor reads
+it and changes it in one case only: enabling an Extension that declares site
+packs adds a rule for each of a pack's declared domains that no entry covers,
+carrying the pack as its `source`, and disabling the Extension removes exactly
+the entries carrying that source ([Extensions.md § Bundled packs (SP4)](../Extensions.md#bundled-packs-sp4),
+SITE-AREQ4). It never changes or removes an entry without that source.
 
 ```json
 "siteModes": {
@@ -223,7 +227,8 @@ it and never rewrites it.
   "sites": [
     { "site": "shop.example", "mode": "read-only" },
     { "site": "forum.shop.example", "mode": "agent" },
-    { "site": "auction.example.net", "mode": "operator-only", "note": "terms forbid agents" }
+    { "site": "auction.example.net", "mode": "operator-only", "note": "terms forbid agents" },
+    { "site": "market.example", "mode": "operator-only", "source": "site-pack:market-tools/market" }
   ]
 }
 ```
@@ -241,8 +246,16 @@ Fields:
 - `default` (string, optional): the mode of every host no entry covers.
   Absent: `agent`. An operator who wants agents to only read everywhere except
   named sites sets `"default": "read-only"`.
-- `sites` (array, optional): entries `{ "site": <host>, "mode": <mode> }`.
-  Unknown keys in an entry (such as `note`) are ignored.
+- `sites` (array, optional): entries `{ "site": <host>, "mode": <mode> }`,
+  with an optional `source`. Unknown keys in an entry (such as `note`) are
+  ignored.
+- `source` (string, optional, 1 to 200 characters, no control character): who
+  wrote the entry and why, when it was not the operator by hand.
+  `site-pack:<extension>/<pack>` is an entry enabling that site pack wrote,
+  its mode the pack's declared default mode for one of its domains (the
+  "stated reason" of SITE-AREQ4). It never changes what the entry matches or
+  allows; the normalized form keeps it, and the Electron host re-validates it
+  (`tests/fixtures/browser-site-modes/vectors.json`).
 
 How `site` is matched:
 

@@ -2182,11 +2182,86 @@ task operations). _(Amended in M3: decision A.)_
 > with a tool error saying that holding reads is not built yet, never
 > forwarded. A gateway without a session id keeps today's behaviour for
 > read-tier tools (forwarded, logged with no revision); whether it should be
-> refused instead is open question 13. Not built: holding a read
-> (`POST /api/v1/proposals` still answers `422` for a read-tier tool, open
-> question 4), the gateway's own refusal of a `denied` write-gated call, policy
-> settlement of `write_gated` calls and the `proposals.policy-settlement`
-> answers, credential withholding, escalation and bundle resolution in
+> refused instead is open question 13. Slice 4, built the same way, adds
+> the `denied` effect of a `write_gated` call. `POST /api/v1/proposals`
+> re-reads the rule from the server's Extension store, selects the
+> capability with `select_capability`, resolves `(capability, write_gated)`
+> in the `session` context as the session's effective policy does, and
+> refuses a `denied` call with `403` `capability-denied`, holding nothing.
+> The problem's `errors` name the capability (`capability`), the key (`key`)
+> and the policy revision (`policy_revision`, the spelling of the `201`
+> answer's own field). The server resolves no `json` option from a trusted
+> scope yet, so it cannot tell whether an `escalate` condition matches. It
+> resolves the rule's capability and every `escalate` capability, and the
+> call takes the strictest effect (§ The manifest rule). The gateway refuses a write-gated call
+> whose rule's own capability its copy makes `denied`, naming the capability
+> and the key, sends nothing, and hides the tool from `tools/list` as it
+> hides a denied read. It does not evaluate `escalate`, which the server's
+> check covers. A gateway with no copy still sends write-gated calls to the
+> server, and the revision of a refusal also makes it read the policy
+> again. An `unattended` write is still held for a person. Slice 5, built
+> the same way, runs slice 4's check again at the two points where a held
+> call can still be sent, with the rule re-read from the server's Extension
+> store and the same candidates and strictest effect:
+>
+> - **Before a person's approval takes effect.** When the effect is now
+>   `denied`, the approval does not take effect. The proposal is rejected
+>   with the note "denied by policy, revision N" (APR-AREQ10), recorded with
+>   no person and the subject `policy:<policy id>@<revision>`, or
+>   `policy:default@<revision>` when the workspace has no policy record.
+>   That `default` spelling is the implementer's choice and awaits
+>   confirmation. The decider gets `403` `capability-denied` naming the
+>   capability, the key and the revision. A rejection is not checked, so a
+>   person may always reject.
+> - **Before the executor sends an approved call.** The check runs after the
+>   approval has claimed the call and before the server sends it. The server
+>   sends it to the integration action or to the connector's stdio server,
+>   which its own `ah extensions connector-call` starts and which cannot
+>   reach the policy, so the check is in the server. When the effect is now
+>   `denied`, nothing is sent and the decider gets `403`
+>   `capability-denied`. A call no earlier attempt may have sent is a step
+>   not yet run (APR-AREQ10), so the approved proposal is rejected with the
+>   same note and subject as above, its execution `not_started`, and a later
+>   loosening does not run it. A call an earlier attempt may have sent is
+>   not a step not yet run. That is any earlier claim in the proposal's
+>   effect log that never closed, or that closed as anything but a
+>   `failed` nothing reached, even when a later claim left the record
+>   `failed` and retryable. Its execution is recorded as `ambiguous`, with
+>   a reason naming the capability, the key and the revision, and it is
+>   never sent again. When
+>   the policy cannot be read at this point, nothing is sent either: a call
+>   no attempt may have sent is recorded as `failed`, retryable, with a
+>   `dispatch_failed` receipt saying why, and the decider gets the error.
+>
+> A proposal whose connector, or whose tool as a write-gated tool, the
+> store no longer holds is refused before anything is claimed. This also
+> holds before every retry of an approved proposal, so an approved,
+> retryable proposal whose connector or rule was removed is stuck: each
+> approval gets `404` or `422`, and a person cannot reject an approved
+> proposal. That is the fail-closed consequence of judging no call without
+> its rule.
+>
+> Known gap: when the policy rejects an approved call that was never sent,
+> the rejection replaces the person's approval in the record's single
+> `decision`, so the authoritative store no longer holds who approved it or
+> with which credential (`decision.credential`). The effect log's entries
+> name no approver. The approval survives only in the artifact's decision
+> section and in the audit events (`approved_by` on
+> `connector_approved_call_rejected_by_policy`, and the would-be approver
+> and credential on `connector_proposal_rejected_by_policy` for a pending
+> proposal). Not built:
+> the policy's decision record of APR-AREQ9 (`decision.kind = policy` and
+> `decision.policy`, which a rejection by the policy records only through its
+> subject and note), holding a read (`POST /api/v1/proposals` still answers `422` for a
+> read-tier tool, open question 4), policy settlement of `write_gated` calls
+> and the `proposals.policy-settlement` answers, routing a proposal to the
+> bundle of an escalated capability (it still routes to the bundle of the
+> rule's own, open question 14), the re-routing of re-selection (a
+> different selection re-routed to the new capability's chain with reason
+> `capability_reselected`, which needs trusted option values), the re-check
+> when a settled call's cancel window ends, rejecting a pending proposal
+> when a tightening is written rather than when a person next approves it,
+> credential withholding, escalation and bundle resolution in
 > `ah-org-context`, and the server's collection of the call log (open
 > question 7). Until a human approves it,
 > [Approval Proposals](#approval-proposals) stands as written, and
@@ -2485,7 +2560,11 @@ stricter capability when the call targets an object the operator listed:
   agent cannot write: the user or organization scope, or the team scope of a
   hosted deployment.
 - `capability` must refine the rule's `capability`, directly or through a chain
-  of `refines`, so a condition can only make a call stricter.
+  of `refines`. A refinement inherits the stricter effect of the capability it
+  refines only when it has no admin entry of its own (APR-AREQ7), and an
+  organization cap on a capability names that capability alone. So an admin
+  can make a refinement looser than the rule's capability, and a condition
+  does not by itself make a call stricter.
 
 The server evaluates the entries in order, and the first that matches selects
 its capability; if none matches, the rule's applies. An entry matches when the
@@ -2493,9 +2572,18 @@ field's value is a string in the option's list, or an array of strings any of
 which is in it. It also matches when the field is missing, `null` or neither,
 and when the option has no trusted value or one that is not an array of
 strings. An argument the server cannot read, or a list it cannot trust,
-therefore selects the stricter capability: an operator who has not configured
-`legal_folder_ids` gets every Google Docs suggestion under `docs.suggest.legal`
-(decision O's option (c)).
+therefore selects the condition's capability: an operator who has not
+configured `legal_folder_ids` gets every Google Docs suggestion under
+`docs.suggest.legal` (decision O's option (c)).
+
+**While the server has no trusted option values**, it cannot tell whether a
+condition matches, so it does not select. It resolves the effect of the rule's
+capability and of every `escalate` capability, and the call takes the
+strictest: `denied`, then `approval`, then `unattended`. A refusal names the
+capability and the key that produced `denied`. Taking the condition's
+capability alone would let an entry that loosens the refinement, or a cap on
+the rule's capability only, hold a call that the rule's capability denies.
+Once trusted option values exist, `select_capability` decides as above.
 
 The agent can neither choose nor dodge the selection:
 
@@ -2560,7 +2648,16 @@ its own Extension store, selects the capability and resolves the effect:
   (APR-AREQ9 item 4), as today.
 - `denied`: refused with `403` `capability-denied`, and no proposal is held.
   The gateway already refuses it from its copy; this is the server's own
-  check.
+  check. The gateway judges only the rule's own capability: when its copy
+  makes that capability `denied`, the gateway refuses the call with an MCP
+  tool error naming the capability and the key, sends nothing, and removes
+  the tool from `tools/list`, as for a denied read. A capability that an
+  `escalate` condition could select is judged by the server alone: while it
+  has no trusted option values, the call takes the strictest effect of the
+  rule's capability and every `escalate` capability, so a call that the
+  gateway refuses is one that the server refuses too. The problem's
+  `errors` name the capability (`capability`), the key (`key`) and the policy
+  revision (`policy_revision`).
 
 **The answer to the gateway.** A client whose `AH-Api-Revision` lists the server
 capability `proposals.policy-settlement` gets one of:
@@ -3002,6 +3099,18 @@ webhooks under `approve-all` (APR-AREQ8 holds their dispatch).
       tools is refused today;
     - (c) refuse only when the deployment's default preset would not run its
       read-tier tools `unattended`.
+14. **The bundle an escalated call routes to while the server has no
+    trusted option values.** The server cannot tell whether an `escalate`
+    condition matches, so it does not select a capability, and nothing
+    settles which capability's chain and bundle the held call routes to. A
+    `docs.suggest.legal` call still goes to `publication.approve`, the
+    bundle of the rule's own `docs.suggest`, not to `legal.approve`.
+    Options:
+    - (a) route to the bundle of the rule's own capability, as today;
+    - (b) route to the bundle of every candidate capability, so a person of
+      each must approve;
+    - (c) route to the bundle of the candidate whose effect is strictest,
+      the rule's own when they are equally strict.
 
 ### Inconsistencies found in the existing specs and manifests
 

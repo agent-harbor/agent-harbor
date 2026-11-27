@@ -5,7 +5,7 @@
     "_generator": {
       "name": "bicep",
       "version": "0.36",
-      "templateHash": "1537338984275542733"
+      "templateHash": "3249753178154747610"
     },
     "description": "Agent Harbor OSS fleet hub on Azure: one VM from the Community Gallery image, a static public IP, a network security group (TCP 22 from sshCidr, TCP 80 and 443, UDP 9443) and a retained data disk mounted at /var/lib/ah."
   },
@@ -150,7 +150,7 @@
         "postgresql"
       ],
       "metadata": {
-        "description": "AH_DATABASE_BACKEND: the hub's database, sqlite or postgresql. PostgreSQL needs an instance with at least 8 GiB of RAM (the default settings); on a smaller instance PostgreSQL and the hub fail to start."
+        "description": "AH_DATABASE_BACKEND: the hub's database, sqlite or postgresql. PostgreSQL needs an instance with at least 8 GiB of RAM (the default settings); on a smaller instance the boot-time selection refuses PostgreSQL and the hub does not start (the refusal is on the serial console)."
       }
     }
   },

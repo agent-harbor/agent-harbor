@@ -79,6 +79,11 @@ pub struct RosterFacts {
     pub(crate) row: RosterRow,
     /// The session's folded recording summary, when it has a listable one.
     pub(crate) recording: Option<Arc<RosterRecording>>,
+    /// The session's Manager settings as its row stores them
+    /// (`InternalSession::manager_request`, `specs/Manager-Agent.md`
+    /// FM-AREQ8), kept current by the same writes as the row: what
+    /// `InboxItem.manager` is filled from, with no read per inbox poll.
+    pub(crate) manager: Option<Arc<ah_rest_api_contract::ManagerRequest>>,
     /// Incremented by every feed: the row check ([`check_rows`]) applies a
     /// row it read only when no feed wrote the topic since.
     pub(crate) generation: u64,
@@ -179,6 +184,18 @@ pub struct RosterRowRecord {
     pub session: Session,
     pub(crate) agent_config: PersistedAgentConfigState,
     pub team: TeamScope,
+    /// The row's Manager settings ([`RosterFacts::manager`]).
+    pub manager: Option<ah_rest_api_contract::ManagerRequest>,
+}
+
+/// What a write tells the roster of the session's Manager settings.
+#[derive(Debug, Clone, Copy)]
+pub enum ManagerWrite<'a> {
+    /// The writer holds only the public session: the settings stay as the
+    /// roster knows them.
+    Unknown,
+    /// The writer holds the whole session: these are its settings.
+    Known(Option<&'a ah_rest_api_contract::ManagerRequest>),
 }
 
 /// Every status, for the seed's per-status reads and the filter check. A
@@ -300,10 +317,22 @@ fn update_facts(topics: &ActiveSessions, session_id: &str, change: impl Fn(&mut 
 
 /// The store wrote `session` (created, updated, refreshed or published a
 /// status), owned by `team` when the store said so.
-pub fn session_written(topics: &ActiveSessions, session: &Session, team: &TeamScope) {
+pub fn session_written(
+    topics: &ActiveSessions,
+    session: &Session,
+    team: &TeamScope,
+    manager: ManagerWrite<'_>,
+) {
     topics.roster.note_write(&session.id);
     let row = Arc::new(session.clone());
+    let manager = match manager {
+        ManagerWrite::Unknown => None,
+        ManagerWrite::Known(manager) => Some(manager.cloned().map(Arc::new)),
+    };
     update_facts(topics, &session.id, |facts| {
+        if let Some(manager) = &manager {
+            facts.manager = manager.clone();
+        }
         // A session written in this process carries the agent the request
         // path chose: its configuration is authoritative, as a cache-only
         // session's is in the store path.
@@ -332,6 +361,25 @@ pub fn priority_changed(
             Arc::make_mut(session).priority = priority;
         }
     });
+}
+
+/// The owning team the roster holds for `session_id` (read with its row),
+/// `None` when it holds none: what a lifecycle record carries when the store
+/// that wrote it could not state the team.
+pub fn team_of(topics: &ActiveSessions, session_id: &str) -> TeamScope {
+    topics.get(session_id).and_then(|topic| topic.meta().roster.team.clone())
+}
+
+/// The Manager settings the roster holds for `session_id`
+/// ([`RosterFacts::manager`]); `None` when it holds the session without
+/// settings, or does not hold it. What an inbox item's `manager`
+/// (`specs/Manager-Agent.md` FM25) is filled from, with no read of the
+/// session per poll.
+pub fn manager_of(
+    topics: &ActiveSessions,
+    session_id: &str,
+) -> Option<Arc<ah_rest_api_contract::ManagerRequest>> {
+    topics.get(session_id).and_then(|topic| topic.meta().roster.manager.clone())
 }
 
 /// The store deleted the session.
@@ -368,9 +416,11 @@ fn rows_resolved(topics: &ActiveSessions, asked: &[String], rows: Vec<RosterRowR
             continue;
         }
         let row = Arc::new(record.session);
+        let manager = record.manager.map(Arc::new);
         update_facts(topics, &row.id.clone(), |facts| {
             // A write fed since the read is newer than the row read: keep it.
-            if !matches!(facts.row, RosterRow::Present { .. }) {
+            let written = matches!(facts.row, RosterRow::Present { .. });
+            if !written {
                 facts.row = RosterRow::Present {
                     session: Arc::clone(&row),
                     agent_config: record.agent_config,
@@ -378,6 +428,12 @@ fn rows_resolved(topics: &ActiveSessions, asked: &[String], rows: Vec<RosterRowR
             }
             if facts.team.is_none() {
                 facts.team = record.team.clone();
+            }
+            // The row's settings, unless a write of the whole session gave
+            // newer ones; a write that held only the public session left
+            // them unknown, and the row fills them.
+            if !written || facts.manager.is_none() {
+                facts.manager = manager.clone();
             }
         });
     }

@@ -301,6 +301,7 @@ fn stdout_of(output: &std::process::Output) -> String {
 fn task_request(workspace: &Path) -> CreateTaskRequest {
     CreateTaskRequest {
         priority: None,
+        origin_front_end: None,
         execution_profile: None,
         budget: None,
         org_id: None,

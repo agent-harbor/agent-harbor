@@ -344,6 +344,18 @@ pub enum Request {
     /// Added at the END of the union so existing variant selectors are
     /// byte-stable.
     BranchEndpoint((Vec<u8>, BranchEndpointRequest)),
+    /// `snapshot.delete { snapshot } -> { snapshot, bytes_reclaimed }`:
+    /// delete a snapshot and reclaim what only it held
+    /// (`specs/AgentHarborFS/AgentHarborFS-Control-Messages.md`
+    /// § Operations). Refused with `EBUSY` while a live branch was made from
+    /// the snapshot; an orphan snapshot (its source branch deleted) is
+    /// deleted the same way once its last dependent is gone. Deleting a
+    /// snapshot the server does not hold succeeds and reclaims nothing.
+    ///
+    /// Added at the END of the union so existing variant selectors are
+    /// byte-stable (§ Versioning): an older server answers it as an unknown
+    /// request, never as another operation.
+    SnapshotDelete((Vec<u8>, SnapshotDeleteRequest)),
 }
 
 /// Response union - operation-specific success responses or errors
@@ -571,6 +583,8 @@ pub enum Response {
     /// Reply to a version-2 [`Request::SnapshotList`]: the snapshots with
     /// their source branch and orphan flag. Appended like the above.
     SnapshotListWithGenesis(SnapshotListWithGenesisResponse),
+    /// Reply to [`Request::SnapshotDelete`]. Appended like the above.
+    SnapshotDelete(SnapshotDeleteResponse),
 }
 
 /// Error response
@@ -813,6 +827,23 @@ pub struct BranchDeleteResponse {
     /// Branch ID that was deleted
     pub branch: Vec<u8>,
     /// Number of bytes reclaimed
+    pub bytes_reclaimed: u64,
+}
+
+/// `snapshot.delete` request payload: the snapshot to delete.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct SnapshotDeleteRequest {
+    /// Snapshot id, as `snapshot.create` and `snapshot.list` report it.
+    pub snapshot: Vec<u8>,
+}
+
+/// `snapshot.delete` response payload.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct SnapshotDeleteResponse {
+    /// The snapshot id the request named.
+    pub snapshot: Vec<u8>,
+    /// Bytes of content reclaimed (0 for a snapshot the server did not hold,
+    /// or whose content another snapshot or branch still references).
     pub bytes_reclaimed: u64,
 }
 
@@ -3661,6 +3692,16 @@ impl Request {
 
     /// [`Request::BranchEndpoint`]: open (or look up) the scoped endpoint of
     /// `branch`.
+    /// [`Request::SnapshotDelete`] of `snapshot`.
+    pub fn snapshot_delete(snapshot: String) -> Self {
+        Self::SnapshotDelete((
+            b"1".to_vec(),
+            SnapshotDeleteRequest {
+                snapshot: snapshot.into_bytes(),
+            },
+        ))
+    }
+
     pub fn branch_endpoint(branch: String) -> Self {
         Self::BranchEndpoint((
             b"1".to_vec(),
@@ -4230,6 +4271,14 @@ impl Response {
     }
 
     /// [`Response::BranchEndpoint`]: the scoped endpoint of `branch`.
+    /// Successful [`Response::SnapshotDelete`].
+    pub fn snapshot_delete(snapshot: Vec<u8>, bytes_reclaimed: u64) -> Self {
+        Self::SnapshotDelete(SnapshotDeleteResponse {
+            snapshot,
+            bytes_reclaimed,
+        })
+    }
+
     pub fn branch_endpoint(branch: Vec<u8>, path: Vec<u8>) -> Self {
         Self::BranchEndpoint(BranchEndpointResponse { branch, path })
     }

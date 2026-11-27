@@ -103,7 +103,7 @@ silence, so a hold of 800 ms ends on pauses of about 650 ms.
 
 ## The model fallback (VUC-R4)
 
-<!-- cspell:ignore Qdrant pgvector -->
+<!-- cspell:ignore Qdrant pgvector GBNF -->
 
 The fallback of
 [Voice-Read-Back.md § Answering a Read-Back](../../../specs/Voice-Read-Back.md#answering-a-read-back)
@@ -111,8 +111,9 @@ for answers no pattern matches, milestone VUC-R4.
 
 - `fallback.py`: `answer(transcript, readback, config, client)` runs R3's
   parser and, only on `NoMatch`, asks gpu-server-001's llama.cpp
-  (Qwen3.6-35B-A3B; temperature 0, seed 1234, thinking off, a JSON schema)
-  through `../brief/llm.py`. The model answers `confirm`, `cancel`,
+  (Qwen3.6-35B-A3B; temperature 0, seed 1234, thinking off; the reply
+  constrained to compact JSON by a GBNF grammar in prompt revision 4, by the
+  JSON schema in revision 3) through `../brief/llm.py`. The model answers `confirm`, `cancel`,
   `correction` (a few `{old, new}` edits, applied to the read-back text) or
   `ask`. Every doubt is `ask`, never `confirm`: a failed call, a reply cut
   short, a reply that is not the schema's, or edits that do not apply.
@@ -122,20 +123,25 @@ for answers no pattern matches, milestone VUC-R4.
   set of development answers; and the pre-registered scoring and threshold.
   [corpus/r4-manifest.json](corpus/r4-manifest.json) freezes them with the
   prompt and its sha256, and was committed before any call on the held-out
-  answers.
+  answers. Prompt revision 4 has its own
+  [corpus/r4-rev4-manifest.json](corpus/r4-rev4-manifest.json), which
+  differs only in the prompt
+  ([corpus/r4-rev4.md](corpus/r4-rev4.md): what changed and why).
 - `r4_bench.py`: `dev` sends development answers only (at most 5 calls per
-  prompt revision, 3 revisions; a ledger in `~/vuc-work.noindex/r4/`);
-  `run` is the measured run from m4, under the gpu-server-001 lock.
+  prompt revision, 3 revisions and the approved 4th; ledgers in
+  `~/vuc-work.noindex/r4/` and `~/vuc-work.noindex/r4b/`); `run` is the
+  measured run from m4 with revision 4, under the gpu-server-001 lock.
 - `check_r4_results.py`: re-decodes every stored model reply, re-scores it,
   recomputes the summary, and verifies the corpus against the
-  pre-registration commit (exit 0: PASS; 2: valid, FAIL; 1: invalid).
+  pre-registration commit of the export's own prompt revision (exit 0:
+  PASS; 2: valid, FAIL; 1: invalid).
 
 Threshold (approved 2026-11-25 by Zahary Karadjov): at least 80 %
 interpreted right, at most 15 % asked about, 0 wrong commits (a non-OK taken
 as OK), and latency p90 at most 1.5 s.
 
 ```sh
-python3 r4_corpus.py --check
+python3 r4_corpus.py --check            # revision 4; --revision rev3 for the first run's
 python3 r4_bench.py run --prereg-commit <sha> --export results/<date>-m4-r4-fallback
 python3 check_r4_results.py results/<date>-m4-r4-fallback.json
 ```
@@ -147,6 +153,13 @@ median 0.93 s (p10 0.73, p90 1.96): **FAIL** on latency alone
 gpu-server-001's load was 121-140 during the run, and the server's own time
 per call had a median of 0.78 s; the reply's pretty-printed JSON about
 doubles the tokens generated.
+
+**Result, prompt revision 4 (2026-11-26, m4):** compact JSON. 39 of 40
+interpreted right (97.5 %), 1 asked about (2.5 %), 0 wrong commits, latency
+median 0.70 s (p10 0.49, p90 1.10): **PASS**
+([results/2026-11-26-m4-r4-fallback-rev4.md](results/2026-11-26-m4-r4-fallback-rev4.md)).
+gpu-server-001's load was 127-130, and llama.cpp reused no cached prompt
+(`cache_n` 0).
 
 ## Read-back latency (VUC-R1)
 

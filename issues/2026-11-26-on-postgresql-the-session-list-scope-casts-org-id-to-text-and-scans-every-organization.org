@@ -1,0 +1,56 @@
+#+TITLE: On PostgreSQL, the session list's scope casts org_id to text and scans every organization's sessions
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-26
+  :observed_in: agent-harbor agents (87cd04d213 and earlier), on PostgreSQL 16 seeded with the genesis migration's sessions table and indexes; found while working on Hub Hot-Path Performance L4 (keyset pages of GET /api/v1/sessions)
+  :area: crates/ah-local-db/src/models.rs (=push_session_list_scope=, =SessionStore::list_filtered_prefix=, =existing_ids=, =list_by_ids=)
+  :spec: specs/REST-Service/API.md § Hot-path performance architecture ("History queries are indexed, paginated, and kept off the hot paths")
+  :END:
+
+* Observed
+
+  The session list scopes its statements with =CAST(org_id AS TEXT) = ?=.
+  =org_id= is a =uuid= on PostgreSQL, so the planner cannot use
+  =idx_sessions_tenant_started (org_id, started_at DESC)= or any other index
+  that leads with =org_id=. It reads every organization's rows and sorts the
+  organization's.
+
+  On SQLite the same text, with =org_id= stored as text, made every page a
+  =SCAN sessions= plus =USE TEMP B-TREE FOR ORDER BY=. L4 changes the SQLite
+  form to =org_id = ?=, an index search. PostgreSQL keeps the cast until
+  this issue is fixed.
+
+  =EXPLAIN (ANALYZE, BUFFERS)= on a throwaway PostgreSQL 16, with the
+  genesis =sessions= table, its primary key and =idx_sessions_tenant=,
+  =idx_sessions_tenant_started=, =idx_sessions_team=,
+  =idx_sessions_tenant_status= and =idx_sessions_id_org_delivery=, holding
+  40,000 rows in two organizations interleaved in =started_at= (=ANALYZE=d):
+
+  | Statement (one organization, 20,000 rows)                        | Plan                                                         | Time      |
+  |------------------------------------------------------------------+--------------------------------------------------------------+-----------|
+  | rows, =CAST(org_id AS TEXT) = ?=, =ORDER BY started_at DESC, id DESC LIMIT 50= | Seq Scan on sessions (40,000 rows, 20,000 removed by the filter), then a sort | 36.3 ms   |
+  | count, =CAST(org_id AS TEXT) = ?=                                | Seq Scan on sessions                                          | 4.3 ms    |
+  | rows, =org_id = CAST(? AS uuid)=                                  | Index Scan using idx_sessions_tenant_started, Incremental Sort on the =id= tie, 51 rows read | 0.057 ms  |
+  | count, =org_id = CAST(? AS uuid)=                                 | Bitmap Index Scan on idx_sessions_tenant_status              | 2.0 ms    |
+
+  The keyset condition must be written so its =started_at= bound is an
+  index condition. With =(started_at < ? OR (started_at = ? AND id < ?))=,
+  PostgreSQL keeps it as a filter over the index scan and read 13,520 rows
+  for a page deep in the list (2.2 ms). =started_at <= ? AND (started_at < ?
+  OR id < ?)= bounds the scan on both databases; L4 uses that form.
+
+* Proposed fix
+
+  On PostgreSQL, compare the column with the bound value cast to the
+  column's type, =org_id = CAST(? AS uuid)=, as the session insert already
+  does (=tenant_id_expression=), in =push_session_list_scope= and the other
+  statements of =SessionStore= that scope by =CAST(org_id AS TEXT) = ?=
+  (134 occurrences in =crates/ah-local-db/src= on 2026-11-26, not all on
+  tables with an =org_id= index). An organization id that is not a valid
+  UUID then fails the statement instead of matching nothing. Tenant ids
+  are validated UUIDs (=TenantId::new=), so that would be a bug elsewhere.
+
+  Owner: whoever owns the PostgreSQL path (hub-perf-lead, 2026-11-26);
+  agent-upgrades names them.

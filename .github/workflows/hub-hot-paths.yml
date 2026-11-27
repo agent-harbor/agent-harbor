@@ -45,7 +45,10 @@ jobs:
     # `bare-metal` and `x86-64-v3`: timing-sensitive, and the same hosts every
     # time, since each keeps its own baseline.
     runs-on: [self-hosted, linux, x64, x86-64-v3, bare-metal]
-    timeout-minutes: 75
+    # The release build alone took over 72 min on a busy gpu-server-002
+    # (run 45824245300 was cancelled by the old 75 min limit while building).
+    # The measurement itself has its own limit below.
+    timeout-minutes: 180
 
     steps:
       - name: Generate token for internal submodules
@@ -83,6 +86,9 @@ jobs:
         run: just hub-hot-paths-build
 
       - name: Run the harness and gate against this host's baseline
+        # The seed and three 60 s repeats take about 15 min; a hung harness
+        # stops here, and the reports are still uploaded.
+        timeout-minutes: 60
         # Report-only unless HUB_PERF_GATE=enforce: ci.sh then exits 0 on a
         # regression, and this also keeps a harness failure from failing it.
         continue-on-error: ${{ vars.HUB_PERF_GATE != 'enforce' }}

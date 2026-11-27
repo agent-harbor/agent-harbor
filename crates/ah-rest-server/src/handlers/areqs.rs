@@ -173,7 +173,23 @@ async fn decide(
     let (prepared, ledger) = state
         .config
         .areq_ledger
-        .write(move |_, input| writes::decide(input, &card, decision, &by, Utc::now()))
+        .write(move |root, input| {
+            let now = Utc::now();
+            let prepared = writes::decide(input, &card, decision, &by, now)?;
+            // The journal entry the Manager's next fork reads (§ Approving,
+            // rewording and rejecting: "Each action appends a journal
+            // entry"). A failure is logged: the write itself stands.
+            let slug = format!("areq-{}-{}", prepared.kind.as_str(), prepared.id);
+            if let Err(error) = ah_areq_ledger::journal::append_entry(
+                root,
+                &prepared.journal_entry(),
+                &slug,
+                now,
+            ) {
+                tracing::warn!(key = %card, %error, "the journal entry for this AREQ write was not written");
+            }
+            Ok(prepared)
+        })
         .await?;
     tracing::info!(key = %key, branch = %prepared.branch, target = %prepared.target, "AREQ write prepared");
     after_write(&ledger, &key)

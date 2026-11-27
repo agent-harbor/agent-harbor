@@ -174,6 +174,8 @@ pub use messages::{
     Response,
     SnapshotCreateRequest,
     SnapshotCreateResponse,
+    SnapshotDeleteRequest,
+    SnapshotDeleteResponse,
     SnapshotExportReleaseRequest,
     SnapshotExportReleaseResponse,
     SnapshotExportRequest,

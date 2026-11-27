@@ -224,9 +224,8 @@ pub(crate) fn with_stream_anchor(payload: String, anchor: u64) -> String {
     }
 }
 
-/// The stream anchor a stored payload keeps, if any. (Read by the history
-/// reader of HHP-M4's SSE resume, next; until then only by the tests.)
-#[cfg(test)]
+/// The stream anchor a stored payload keeps, if any (read by the history
+/// reader of a producer-numbered session, `handlers::topic_event_stream`).
 pub(crate) fn stream_anchor_of(payload: &str) -> Option<u64> {
     serde_json::from_str::<serde_json::Value>(payload)
         .ok()?
@@ -1071,21 +1070,88 @@ pub(crate) async fn creation_priority<S: SessionStore + ?Sized>(
     if let Some(priority) = request.priority {
         return Ok(priority);
     }
-    let Some(parent_id) = request.parent_session_id.as_deref() else {
-        return Ok(ah_domain_types::SessionPriority::default());
+    Ok(
+        creation_parent(store, request.parent_session_id.as_deref(), "priority")
+            .await?
+            .map(|parent| parent.session.priority)
+            .unwrap_or_default(),
+    )
+}
+
+/// The front-end a session created from `request` records as its origin
+/// (`specs/Session-Lifecycle.md` § Every Session on the Lifecycle Feed,
+/// FES-AREQ10).
+///
+/// The request's own value wins: each client names itself (`cli`, `webui`,
+/// `tui`, `manager`, ...). Without one, a session started by another session
+/// (`parentSessionId`) records its parent's origin, as it inherits its
+/// priority ([`creation_priority`]); any other reads `unknown`, never a
+/// guess.
+pub(crate) async fn creation_origin_front_end<S: SessionStore + ?Sized>(
+    store: &S,
+    request: &CreateTaskRequest,
+) -> anyhow::Result<ah_domain_types::OriginFrontEnd> {
+    origin_front_end_of(
+        store,
+        request.origin_front_end.as_ref(),
+        request.parent_session_id.as_deref(),
+    )
+    .await
+}
+
+/// [`creation_origin_front_end`] for any creation request: `requested`, the
+/// value the request names, else the origin of the session `parent_id`
+/// names, else `unknown`.
+pub(crate) async fn origin_front_end_of<S: SessionStore + ?Sized>(
+    store: &S,
+    requested: Option<&ah_domain_types::OriginFrontEnd>,
+    parent_id: Option<&str>,
+) -> anyhow::Result<ah_domain_types::OriginFrontEnd> {
+    if let Some(origin) = requested {
+        return Ok(origin.clone());
+    }
+    Ok(creation_parent(store, parent_id, "origin front-end")
+        .await?
+        .map(|parent| parent.session.origin_front_end)
+        .unwrap_or_default())
+}
+
+/// The parent session a creation request names (`parentSessionId`), for what
+/// a child inherits at creation (`what`, for the log). A parent that cannot be found
+/// is not an error here: the request's other uses of `parentSessionId`
+/// decide that, and a session must not fail to start over what it inherits.
+/// A store that cannot be read is an error.
+async fn creation_parent<S: SessionStore + ?Sized>(
+    store: &S,
+    parent_id: Option<&str>,
+    what: &str,
+) -> anyhow::Result<Option<InternalSession>> {
+    let Some(parent_id) = parent_id else {
+        return Ok(None);
     };
     let parent = store.get_session(parent_id).await.map_err(|error| {
-        anyhow::anyhow!("failed to read parent session {parent_id} for its priority: {error:#}")
+        anyhow::anyhow!("failed to read parent session {parent_id} for its {what}: {error:#}")
     })?;
-    Ok(
-        parent.map(|parent| parent.session.priority).unwrap_or_else(|| {
-            warn!(
-                parent_session_id = %parent_id,
-                "parent session not found while resolving a child's priority; using normal"
-            );
-            ah_domain_types::SessionPriority::default()
-        }),
-    )
+    if parent.is_none() {
+        warn!(
+            parent_session_id = %parent_id,
+            "parent session not found while resolving a child's {what}; using the default"
+        );
+    }
+    Ok(parent)
+}
+
+/// The keyset cursor of a list request, already validated by the handler
+/// (`crate::session_list_cursor::requested`).
+fn list_cursor(
+    filters: &FilterQuery,
+) -> anyhow::Result<Option<crate::session_list_cursor::Cursor>> {
+    filters
+        .after
+        .as_deref()
+        .map(crate::session_list_cursor::Cursor::decode)
+        .transpose()
+        .map_err(|error| anyhow::anyhow!("{error}"))
 }
 
 pub(crate) fn sort_sessions_newest_first(sessions: &mut [Session]) {
@@ -1466,6 +1532,9 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
             self.list_sessions_for_team(filters, org_id, team, allow_unscoped).await?;
         sort_sessions_newest_first(&mut sessions);
         let total = sessions.len();
+        if let Some(cursor) = list_cursor(filters)? {
+            sessions.retain(|session| cursor.precedes(session));
+        }
         if let Some(prefix_limit) = prefix_limit {
             sessions.truncate(prefix_limit);
         }
@@ -1647,6 +1716,17 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
         _event: SessionEvent,
     ) -> anyhow::Result<()> {
         Ok(())
+    }
+
+    /// The topic a follower of `session_id` reads (HHP-M4), entered if the
+    /// session has none yet, with its numbering fixed as the publish path
+    /// fixes it. `None` for a store that keeps no topics, or a session it does
+    /// not hold.
+    async fn follower_topic(
+        &self,
+        session_id: &str,
+    ) -> Option<Arc<crate::active_session::ActiveSession>> {
+        self.active_sessions()?.get(session_id)
     }
 
     /// [`SessionStore::publish_session_event`] for an uploaded event its
@@ -1905,6 +1985,7 @@ impl SessionStore for InMemorySessionStore {
         let now = Utc::now();
         let now_ms = now.timestamp_millis() as u64;
         let priority = creation_priority(self, request).await?;
+        let origin_front_end = creation_origin_front_end(self, request).await?;
 
         for agent_config in &request.agents {
             // Create multiple sessions based on agent count
@@ -1989,12 +2070,14 @@ impl SessionStore for InMemorySessionStore {
                     description: None,
                     handle: None,
                     withheld: Vec::new(),
+                    manager: None,
                     links: SessionLinks {
                         self_link: format!("/api/v1/sessions/{}", session_id),
                         events: format!("/api/v1/sessions/{}/events", session_id),
                         logs: format!("/api/v1/sessions/{}/logs", session_id),
                     },
                     priority,
+                    origin_front_end: origin_front_end.clone(),
                     allowed_tools: request.allowed_tools.clone(),
                 };
 
@@ -2517,6 +2600,90 @@ fn map_log_level(level: LogLevel) -> SessionLogLevel {
     }
 }
 
+/// How many ended sessions [`SessionCache`] keeps (Hub Hot-Path Performance
+/// L4). Every session that has not ended stays; past this many ended ones,
+/// the one updated longest ago is dropped when another is inserted. The
+/// cache then holds at most the sessions that have not ended plus this many,
+/// whatever the history: before, every session created or listed since the
+/// hub started stayed, with its events and logs.
+pub(crate) const ENDED_SESSIONS_CACHED: usize = 256;
+
+/// The database store's cache of sessions: the fields the `sessions` row does
+/// not hold (the workspace's snapshot provider and mount path, the task's
+/// output and logs), and the sessions created but not yet written (the
+/// create race). Bounded by [`ENDED_SESSIONS_CACHED`].
+///
+/// A session dropped from it has ended and its row is written, so it is read
+/// from the row, as every session is after a hub restart. Reads borrow the
+/// map; inserting is the only way it grows.
+#[derive(Default)]
+pub(crate) struct SessionCache {
+    map: HashMap<String, InternalSession>,
+}
+
+impl std::ops::Deref for SessionCache {
+    type Target = HashMap<String, InternalSession>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl SessionCache {
+    pub(crate) fn insert(
+        &mut self,
+        session_id: String,
+        session: InternalSession,
+    ) -> Option<InternalSession> {
+        let previous = self.map.insert(session_id, session);
+        self.drop_ended_beyond_bound();
+        previous
+    }
+
+    /// The entry of `session_id`, to change in place. A status set through
+    /// it to an ended one counts toward the bound from the next insert.
+    pub(crate) fn get_mut(&mut self, session_id: &str) -> Option<&mut InternalSession> {
+        self.map.get_mut(session_id)
+    }
+
+    pub(crate) fn remove(&mut self, session_id: &str) -> Option<InternalSession> {
+        self.map.remove(session_id)
+    }
+
+    /// Drop the ended sessions updated longest ago, past
+    /// [`ENDED_SESSIONS_CACHED`]. One pass over the cache, which this keeps
+    /// at the sessions that have not ended plus the bound.
+    fn drop_ended_beyond_bound(&mut self) {
+        let ended = self.map.values().filter(|cached| cached.session.status.is_terminal()).count();
+        if ended <= ENDED_SESSIONS_CACHED {
+            return;
+        }
+        let mut by_age = self
+            .map
+            .iter()
+            .filter(|(_, cached)| cached.session.status.is_terminal())
+            .map(|(session_id, cached)| (cached.session.updated_at, session_id.clone()))
+            .collect::<Vec<_>>();
+        by_age.sort_unstable();
+        for (_, session_id) in by_age.into_iter().take(ended - ENDED_SESSIONS_CACHED) {
+            self.map.remove(&session_id);
+        }
+    }
+
+    /// Copies of the cached entries of `session_ids`, and of no other.
+    pub(crate) fn copies_of<'a>(
+        &self,
+        session_ids: impl IntoIterator<Item = &'a str>,
+    ) -> HashMap<String, InternalSession> {
+        session_ids
+            .into_iter()
+            .filter_map(|session_id| {
+                self.map.get(session_id).map(|cached| (session_id.to_string(), cached.clone()))
+            })
+            .collect()
+    }
+}
+
 /// Database-backed session store implementation
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SessionDatabaseAccess {
@@ -2566,7 +2733,7 @@ pub struct DatabaseSessionStore {
     /// The database schema doesn't store all Session fields (like working_copy_mode/snapshot_provider).
     /// This cache preserves the original values from session creation so that get_session returns
     /// the correct configuration rather than hardcoded defaults.
-    sessions: Arc<tokio::sync::RwLock<HashMap<String, InternalSession>>>,
+    sessions: Arc<tokio::sync::RwLock<SessionCache>>,
     /// Sessions [`SessionStore::delete_session`] removed in this process.
     ///
     /// The executor keeps writing lifecycle updates for a session after the
@@ -2693,7 +2860,7 @@ struct UncommittedSessionCache {
     /// Where the row would be, for the dropped-insert check; `None` when the
     /// insert cannot name its tenant (it then fails before writing a row).
     rows: Option<DbSessionStore>,
-    sessions: Arc<tokio::sync::RwLock<HashMap<String, InternalSession>>>,
+    sessions: Arc<tokio::sync::RwLock<SessionCache>>,
     deleted_sessions: Arc<tokio::sync::RwLock<HashSet<String>>>,
     session_task_ids: Arc<tokio::sync::RwLock<HashMap<String, String>>>,
     session_team_ids: Arc<tokio::sync::RwLock<HashMap<String, Option<String>>>>,
@@ -2933,7 +3100,7 @@ impl DatabaseSessionStore {
             broadcasters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             active_sessions: Arc::new(crate::active_session::ActiveSessions::default()),
             observed_timelines: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-            sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            sessions: Arc::new(tokio::sync::RwLock::new(SessionCache::default())),
             deleted_sessions: Arc::new(tokio::sync::RwLock::new(HashSet::new())),
             session_task_ids: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             session_team_ids: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -2999,7 +3166,7 @@ impl DatabaseSessionStore {
             broadcasters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             active_sessions: Arc::new(crate::active_session::ActiveSessions::default()),
             observed_timelines: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-            sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            sessions: Arc::new(tokio::sync::RwLock::new(SessionCache::default())),
             deleted_sessions: Arc::new(tokio::sync::RwLock::new(HashSet::new())),
             session_task_ids: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             session_team_ids: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -3474,6 +3641,7 @@ impl DatabaseSessionStore {
             effective_allowed_accounts: None,
             history_exposed_repositories: Vec::new(),
             priority: session.session.priority,
+            origin_front_end: session.session.origin_front_end.clone(),
             governing_data_sources: Vec::new(),
         })
     }
@@ -3657,12 +3825,14 @@ impl DatabaseSessionStore {
                 description: persisted.description.clone(),
                 handle: None,
                 withheld: persisted.withheld.clone(),
+                manager: None,
                 links: SessionLinks {
                     self_link: format!("/api/v1/sessions/{}", session_id),
                     events: format!("/api/v1/sessions/{}/events", session_id),
                     logs: format!("/api/v1/sessions/{}/logs", session_id),
                 },
                 priority: record.priority,
+                origin_front_end: record.origin_front_end.clone(),
                 allowed_tools: persisted.allowed_tools.clone(),
             },
             logs: vec![],            // TODO: Implement log storage
@@ -3804,7 +3974,8 @@ impl DatabaseSessionStore {
         // own process) reaches the lifecycle feed when this process sees it.
         if previous_status != refreshed.session.status {
             let team = self.lifecycle_team_scope(session_id).await;
-            self.lifecycle.session_updated(&refreshed.session, Some(&previous_status), team);
+            self.lifecycle
+                .internal_session_updated(&refreshed, Some(&previous_status), team);
         }
         Ok(refreshed)
     }
@@ -3815,8 +3986,26 @@ impl DatabaseSessionStore {
         task_store: &DbTaskStore<'_>,
         org_id: Option<&str>,
     ) -> anyhow::Result<HashMap<String, Session>> {
-        let cached_sessions = self.sessions.read().await.clone();
+        Ok(self
+            .merge_persisted_internal_records_over_cache(records, task_store, org_id)
+            .await?
+            .into_iter()
+            .map(|(session_id, internal)| (session_id, internal.session))
+            .collect())
+    }
+
+    /// [`Self::merge_persisted_records_over_cache`], keeping the whole
+    /// sessions (their Manager settings, for the roster).
+    async fn merge_persisted_internal_records_over_cache(
+        &self,
+        records: Vec<SessionRecord>,
+        task_store: &DbTaskStore<'_>,
+        org_id: Option<&str>,
+    ) -> anyhow::Result<HashMap<String, InternalSession>> {
         let session_ids = records.iter().map(|record| record.id.clone()).collect::<Vec<_>>();
+        // Only the listed rows' entries are copied, never the cache.
+        let cached_sessions =
+            self.sessions.read().await.copies_of(session_ids.iter().map(String::as_str));
         let task_records = task_store.list_by_sessions(&session_ids).await?;
         // Every row's handle in one lookup (Session-Handles.md SH-AREQ6).
         let handle_tenant = Self::tenant_context_for_optional_tenant_id(org_id)?;
@@ -3827,17 +4016,18 @@ impl DatabaseSessionStore {
         )
         .await?;
 
+        // A list reads the cache and never writes it (Hub Hot-Path
+        // Performance L4): it used to cache every row it listed, which grew
+        // the cache to the whole history and took its write lock per list. A
+        // session not cached is read from its row, here and by `get_session`.
+        let mut cached_sessions = cached_sessions;
         let mut sessions_map = HashMap::new();
-        let mut refreshed_cache = HashMap::new();
         for record in records {
             let session_id = record.id.clone();
             let task_record = task_records.get(&session_id).cloned();
-            let has_launch_params = task_record.is_some();
             let mut persisted = Self::record_to_internal_session(record, task_record);
             persisted.session.handle = handles.remove(&session_id);
-            let cached = cached_sessions.get(&session_id).cloned();
-            let was_cached = cached.is_some();
-            let mut internal = if let Some(cached) = cached {
+            let mut internal = if let Some(cached) = cached_sessions.remove(&session_id) {
                 Self::merge_cached_session_with_persisted(cached, persisted)
             } else {
                 persisted
@@ -3847,19 +4037,7 @@ impl DatabaseSessionStore {
                 internal.session.org_id = Some(org_id.to_string());
             }
 
-            sessions_map.insert(session_id.clone(), internal.session.clone());
-            // A row read without its launch parameters has no prompt and no
-            // labels yet. Caching it would pin that empty task: a later merge
-            // keeps the cached task info, so every later read on this replica
-            // — the executor's included — would keep seeing the session
-            // unlabelled after its parameters became visible.
-            if was_cached || has_launch_params {
-                refreshed_cache.insert(session_id, internal);
-            }
-        }
-
-        if !refreshed_cache.is_empty() {
-            self.sessions.write().await.extend(refreshed_cache);
+            sessions_map.insert(session_id, internal);
         }
 
         Ok(sessions_map)
@@ -3927,8 +4105,27 @@ impl DatabaseSessionStore {
         )
     }
 
+    /// A copy of every cached session, for the readers of the whole list;
+    /// a page copies only its own ([`SessionCache::copies_of`]).
     async fn cached_sessions_by_id(&self) -> HashMap<String, InternalSession> {
-        self.sessions.read().await.clone()
+        self.sessions.read().await.map.clone()
+    }
+
+    /// The sessions cached and not yet written to the database (the create
+    /// race), of the organization: the cached ids are checked against the
+    /// organization's rows, and only the unwritten ones copied.
+    async fn cache_only_sessions(
+        &self,
+        tenant: &TenantContext,
+    ) -> anyhow::Result<HashMap<String, InternalSession>> {
+        let cached_ids = self.sessions.read().await.keys().cloned().collect::<Vec<_>>();
+        // Classify against every persisted row in the organization, not just
+        // the rows a team sees: a row owned by team A is absent from team B's
+        // scoped query by design, and treating that absence as "cache only"
+        // would re-add team A's warm entry after the scoped query left it out.
+        let persisted = self.db_session_store(tenant).existing_ids(&cached_ids).await?;
+        let unwritten = cached_ids.iter().filter(|session_id| !persisted.contains(*session_id));
+        Ok(self.sessions.read().await.copies_of(unwritten.map(String::as_str)))
     }
 
     pub(crate) fn apply_session_filters(sessions: &mut Vec<Session>, filters: &FilterQuery) {
@@ -4153,12 +4350,25 @@ impl DatabaseSessionStore {
         let topic = match self.active_sessions.get(session_id) {
             Some(topic) => topic,
             None => {
-                let session = self
-                    .sessions
-                    .read()
-                    .await
-                    .get(session_id)
-                    .map(|cached| cached.session.clone())?;
+                let cached =
+                    self.sessions.read().await.get(session_id).map(|cached| cached.session.clone());
+                // A session written without caching it (a direct registration,
+                // `PUT /sessions/:id/direct`) is read from its row once: its
+                // uploads must reach a topic before any follower reads it.
+                let session = match cached {
+                    Some(session) => session,
+                    None => match self.get_session(session_id).await {
+                        Ok(Some(internal)) => internal.session,
+                        Ok(None) => return None,
+                        Err(error) => {
+                            debug!(
+                                session_id,
+                                "no topic for a session whose row cannot be read: {error:#}"
+                            );
+                            return None;
+                        }
+                    },
+                };
                 // Unsequenced: the first publish sequences it.
                 self.active_sessions.get_or_enter(session_id, || {
                     (ActiveSessionMeta::new(session), SEQ_UNKNOWN)
@@ -4198,6 +4408,22 @@ impl DatabaseSessionStore {
             }
         })
         .await
+    }
+
+    /// An upload's delivery to the live broadcasters and its registered
+    /// parents (what `publish_session_event` and `publish_session_event_at`
+    /// both do after their topic step).
+    async fn broadcast_upload(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
+        // The upload is in the recording already (recording upload writes it
+        // before it publishes): a follower tailing the recording reads it now.
+        if let Some(topic) = self.active_sessions.get(session_id) {
+            topic.notify_recorded();
+        }
+        self.broadcast_session_event_only(session_id, event.clone()).await;
+        if !matches!(event, SessionEvent::SubAgent(_)) {
+            self.project_into_registered_parents(session_id, &event).await?;
+        }
+        Ok(())
     }
 
     async fn event_append_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -4267,6 +4493,9 @@ impl DatabaseSessionStore {
         let stored_size = self.persist_event_to_sqlite_anchored(session_id, &event, anchor).await?;
 
         self.write_event_to_ahr_and_index(session_id, &event, event_idx).await;
+        if let Some(topic) = &topic {
+            topic.notify_recorded();
+        }
 
         if let (Some(topic), None) = (&topic, anchor) {
             let size_hint = stored_size.unwrap_or_else(|| encoded_len(&event));
@@ -4893,6 +5122,7 @@ impl DatabaseSessionStore {
         let mut session_ids = Vec::new();
         let owning_team = team.cloned();
         let priority = creation_priority(self, request).await?;
+        let origin_front_end = creation_origin_front_end(self, request).await?;
 
         for agent_config in &request.agents {
             for instance in 0..agent_config.count {
@@ -4993,12 +5223,14 @@ impl DatabaseSessionStore {
                         description: None,
                         handle: None,
                         withheld: Vec::new(),
+                        manager: None,
                         links: SessionLinks {
                             self_link: format!("/api/v1/sessions/{}", session_id),
                             events: format!("/api/v1/sessions/{}/events", session_id),
                             logs: format!("/api/v1/sessions/{}/logs", session_id),
                         },
                         priority,
+                        origin_front_end: origin_front_end.clone(),
                         allowed_tools: request.allowed_tools.clone(),
                     },
                     logs: vec![],
@@ -5126,6 +5358,7 @@ impl DatabaseSessionStore {
                         effective_allowed_accounts: None,
                         history_exposed_repositories: Vec::new(),
                         priority,
+                        origin_front_end: origin_front_end.clone(),
                         governing_data_sources: Vec::new(),
                     };
                     let task_launch_params = TaskLaunchParamsRecord {
@@ -5167,8 +5400,8 @@ impl DatabaseSessionStore {
                     return Err(error);
                 }
                 uncommitted.committed();
-                self.lifecycle.session_created(
-                    &internal_session.session,
+                self.lifecycle.internal_session_created(
+                    &internal_session,
                     Some(owning_team.as_ref().map(|team| team.as_str().to_string())),
                 );
                 self.record_session_git(&internal_session.session).await;
@@ -5240,14 +5473,31 @@ impl SessionStore for DatabaseSessionStore {
             .collect::<HashMap<_, _>>();
         let task_store = self.db_task_store(&tenant);
         let sessions = self
-            .merge_persisted_records_over_cache(records, &task_store, Some(org_id))
+            .merge_persisted_internal_records_over_cache(records, &task_store, Some(org_id))
             .await?;
+        // The owning teams this process does not hold, in one read (after a
+        // restart it holds none; one read per session made the seed cost a
+        // statement per active session).
+        let uncached = {
+            let cached = self.session_team_ids.read().await;
+            sessions.keys().filter(|id| !cached.contains_key(*id)).cloned().collect::<Vec<_>>()
+        };
+        let mut read_teams = if uncached.is_empty() {
+            HashMap::new()
+        } else {
+            session_store.team_scopes(&uncached).await?
+        };
         let mut rows = Vec::with_capacity(sessions.len());
-        for (session_id, session) in sessions {
+        for (session_id, internal) in sessions {
+            let InternalSession {
+                session,
+                manager_request,
+                ..
+            } = internal;
             let cached_team = self.session_team_ids.read().await.get(&session_id).cloned();
             let team = match cached_team {
                 Some(team) => Some(team),
-                None => session_store.team_scope(&session_id).await?,
+                None => read_teams.remove(&session_id),
             };
             rows.push(crate::roster::RosterRowRecord {
                 agent_config: agent_configs
@@ -5256,6 +5506,7 @@ impl SessionStore for DatabaseSessionStore {
                     .unwrap_or(PersistedAgentConfigState::Missing),
                 session,
                 team,
+                manager: manager_request,
             });
         }
         Ok(rows)
@@ -5392,8 +5643,8 @@ impl SessionStore for DatabaseSessionStore {
         match result {
             Ok(()) => {
                 uncommitted.committed();
-                self.lifecycle.session_created(
-                    &session.session,
+                self.lifecycle.internal_session_created(
+                    &session,
                     Some(team.map(|team| team.as_str().to_string())),
                 );
                 self.record_session_git(&session.session).await;
@@ -5443,10 +5694,8 @@ impl SessionStore for DatabaseSessionStore {
         self.broadcasters.write().await.insert(session_id.clone(), tx);
         self.events.write().await.insert(session_id.clone(), session.events.clone());
         self.publish_initial_events_to_topic(&session_id, &session.events).await;
-        self.lifecycle.session_created(
-            &session.session,
-            Some(team.map(|team| team.as_str().to_string())),
-        );
+        self.lifecycle
+            .internal_session_created(&session, Some(team.map(|team| team.as_str().to_string())));
         Ok(())
     }
 
@@ -5858,7 +6107,7 @@ impl SessionStore for DatabaseSessionStore {
         }
         self.wait_state_status_changed(session_id, session.session.status.clone()).await;
         let team = self.lifecycle_team_scope(session_id).await;
-        self.lifecycle.session_updated(&session.session, previous_status.as_ref(), team);
+        self.lifecycle.internal_session_updated(session, previous_status.as_ref(), team);
 
         if previous_status
             .as_ref()
@@ -5929,10 +6178,27 @@ impl SessionStore for DatabaseSessionStore {
     }
 
     async fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {
+        // The last state of a session this store has not cached (a direct
+        // session, whose registrations write only its row; any session after
+        // a restart), read before it is deleted, so `session_removed`
+        // carries it, its origin included (FES-AREQ9, FES-AREQ10). Without
+        // it the journal announces only a session it published itself. A
+        // failed read only leaves the removal to the fallback.
+        let persisted_last = if self.sessions.read().await.contains_key(session_id) {
+            None
+        } else {
+            self.get_session(session_id).await.unwrap_or_else(|error| {
+                debug!(
+                    session_id = %session_id,
+                    "reading a deleted session's last state failed: {error:#}"
+                );
+                None
+            })
+        };
         let removed_session = {
             let mut sessions = self.sessions.write().await;
             self.deleted_sessions.write().await.insert(session_id.to_string());
-            sessions.remove(session_id)
+            sessions.remove(session_id).or(persisted_last)
         };
         self.session_task_ids.write().await.remove(session_id);
         let removed_team = self.session_team_ids.write().await.remove(session_id);
@@ -6037,16 +6303,7 @@ impl SessionStore for DatabaseSessionStore {
         let active_team = team.and_then(|t| ah_local_db::TeamId::new(t).ok());
         let session_store = self.db_session_store(&tenant).with_team(active_team);
         let task_store = self.db_task_store(&tenant);
-        let cached_sessions = self.cached_sessions_by_id().await;
-        let cached_ids = cached_sessions.keys().cloned().collect::<Vec<_>>();
-        // A persisted row outside the selected team is absent from the scoped
-        // query by design. Classify against the whole organization before
-        // merging so a warm cache copy cannot be mistaken for cache-only.
-        let persisted_cached_ids = self.db_session_store(&tenant).existing_ids(&cached_ids).await?;
-        let mut cache_only_sessions = cached_sessions
-            .into_iter()
-            .filter(|(session_id, _)| !persisted_cached_ids.contains(session_id))
-            .collect::<HashMap<_, _>>();
+        let mut cache_only_sessions = self.cache_only_sessions(&tenant).await?;
         if let Some(task_id) = filters.task_id.as_deref() {
             let cache_only_task_ids = self.session_task_ids.read().await;
             cache_only_sessions.retain(|session_id, _| {
@@ -6120,13 +6377,8 @@ impl SessionStore for DatabaseSessionStore {
         let active_team = team.and_then(|t| ah_local_db::TeamId::new(t).ok());
         let session_store = self.db_session_store(&tenant).with_team(active_team);
         let task_store = self.db_task_store(&tenant);
-        let wanted = session_ids.iter().map(String::as_str).collect::<HashSet<_>>();
-        let cached_sessions = self
-            .cached_sessions_by_id()
-            .await
-            .into_iter()
-            .filter(|(session_id, _)| wanted.contains(session_id.as_str()))
-            .collect::<HashMap<_, _>>();
+        let cached_sessions =
+            self.sessions.read().await.copies_of(session_ids.iter().map(String::as_str));
         let cached_ids = cached_sessions.keys().cloned().collect::<Vec<_>>();
         let persisted_cached_ids = self.db_session_store(&tenant).existing_ids(&cached_ids).await?;
         let cache_only_sessions = cached_sessions
@@ -6180,19 +6432,8 @@ impl SessionStore for DatabaseSessionStore {
         let active_team = team.and_then(|team| ah_local_db::TeamId::new(team).ok());
         let session_store = self.db_session_store(&tenant).with_team(active_team);
         let task_store = self.db_task_store(&tenant);
-        let cached_sessions = self.cached_sessions_by_id().await;
         let cached_team_scopes = self.session_team_ids.read().await.clone();
-        let cached_ids = cached_sessions.keys().cloned().collect::<Vec<_>>();
-        // Classify the create-race cache against every persisted row in the
-        // organization, not just rows visible to the newly selected team. A
-        // row owned by team A is absent from team B's scoped existence query by
-        // design; treating that absence as "cache only" would re-add team A's
-        // warm entry after the correctly scoped SQL query filtered it out.
-        let persisted_cached_ids = self.db_session_store(&tenant).existing_ids(&cached_ids).await?;
-        let cache_only_sessions = cached_sessions
-            .into_iter()
-            .filter(|(session_id, _)| !persisted_cached_ids.contains(session_id))
-            .collect::<HashMap<_, _>>();
+        let cache_only_sessions = self.cache_only_sessions(&tenant).await?;
         let cache_only_task_ids = self.session_task_ids.read().await;
         let cache_only_sessions = if let Some(task_id) = filters.task_id.as_deref() {
             cache_only_sessions
@@ -6218,6 +6459,10 @@ impl SessionStore for DatabaseSessionStore {
         // Handle, manager and parent are evaluated in SQL too, so a filtered
         // page costs its matches, not the table.
         crate::session_list_filters::store_filter(filters, &mut db_filter);
+        // A keyset page reads the index from the cursor on; the count is the
+        // whole list's.
+        let cursor = list_cursor(filters)?;
+        db_filter.after = cursor.as_ref().map(crate::session_list_cursor::Cursor::store_key);
         let persisted_limit = filters.agent.is_none().then_some(prefix_limit).flatten();
         let page = session_store.list_filtered_prefix(&db_filter, persisted_limit).await?;
         let page_record_ids =
@@ -6257,6 +6502,11 @@ impl SessionStore for DatabaseSessionStore {
                 sessions.iter().map(|session| session.id.as_str()),
             )
         };
+        // The sessions only in memory are cut at the cursor as the rows were,
+        // after they are counted.
+        if let Some(cursor) = cursor.as_ref() {
+            sessions.retain(|session| cursor.precedes(session));
+        }
         if let Some(prefix_limit) = prefix_limit {
             sessions.truncate(prefix_limit);
         }
@@ -6337,7 +6587,11 @@ impl SessionStore for DatabaseSessionStore {
         // cannot invert the writer's lock order or retain either guard while
         // evaluating task bindings.
         let cached_team_scopes = self.session_team_ids.read().await.clone();
-        let cached = self.sessions.read().await.clone();
+        let cached = self
+            .sessions
+            .read()
+            .await
+            .copies_of(candidates.iter().map(|(session_id, _)| session_id.as_str()));
         let mut by_task = HashMap::<String, HashSet<String>>::new();
         for (session_id, task_id) in candidates {
             let durable_binding_matches = durable
@@ -6578,13 +6832,17 @@ impl SessionStore for DatabaseSessionStore {
         session_id: &str,
         event: SessionEvent,
     ) -> anyhow::Result<()> {
-        self.broadcast_session_event_only(session_id, event.clone()).await;
-
-        if !matches!(event, SessionEvent::SubAgent(_)) {
-            self.project_into_registered_parents(session_id, &event).await?;
+        // HHP-M4: an upload without its number (a recorded session's, or a
+        // direct one's from an uploader that does not pass it) cannot take a
+        // place in the topic's order: its followers are served from history
+        // and the broadcasters from now on. Numbered uploads come through
+        // `publish_session_event_at`.
+        // Entered from the row if need be: its legacy-stream followers wait
+        // on it to read the recording at once ([`Self::broadcast_upload`]).
+        if let Some(topic) = self.session_topic(session_id, None).await {
+            topic.serve_from_history(crate::active_session::HistoryOnlyReason::SourceChanged);
         }
-
-        Ok(())
+        self.broadcast_upload(session_id, event).await
     }
 
     /// HHP-M4: an uploaded event goes to its session's producer-numbered
@@ -6593,6 +6851,15 @@ impl SessionStore for DatabaseSessionStore {
     /// sends it. A gap or a store-numbered topic turns the topic history-only
     /// ([`crate::active_session::HistoryOnlyReason`]); the event still
     /// reaches the broadcasters.
+    async fn follower_topic(
+        &self,
+        session_id: &str,
+    ) -> Option<Arc<crate::active_session::ActiveSession>> {
+        // Unsequenced when entered here: the follower reads the history, and
+        // the first publish sequences the topic.
+        self.session_topic(session_id, None).await
+    }
+
     async fn publish_session_event_at(
         &self,
         session_id: &str,
@@ -6602,7 +6869,7 @@ impl SessionStore for DatabaseSessionStore {
         if let Some(topic) = self.session_topic(session_id, None).await {
             topic.publish_producer(seq, event.clone(), encoded_len(&event));
         }
-        self.publish_session_event(session_id, event).await
+        self.broadcast_upload(session_id, event).await
     }
 
     async fn project_persisted_delivery_event(
@@ -7592,6 +7859,7 @@ mod tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            origin_front_end: None,
             allowed_tools: None,
         }
     }
@@ -7666,11 +7934,53 @@ mod tests {
         Ok(())
     }
 
-    /// HHP-M4: an upload that skips a number turns the direct session's topic
-    /// history-only; the event still reaches the live broadcaster.
+    /// HHP-M4 (the wake): every store write that reaches the recording, an
+    /// upload or the hub's own event, signals the session's topic at once,
+    /// so a follower on the legacy recording tail never waits for its poll.
+    /// The poll stays only for writers outside the store.
     #[tokio::test]
-    async fn a_gap_in_a_direct_sessions_uploads_turns_its_topic_history_only() -> anyhow::Result<()>
-    {
+    async fn every_recording_write_through_the_store_signals_the_topic_at_once()
+    -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = recording_store(tmp.path()).await?;
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+        // A session the store has not cached, with no topic yet: the upload
+        // enters one from the row.
+        store.active_sessions.remove(&session_id);
+        store.sessions.write().await.remove(&session_id);
+        let upload = SessionEvent::log(SessionLogLevel::Info, "uploaded".into(), None, 1);
+        store.publish_session_event(&session_id, upload).await?;
+        let topic = store.active_sessions().and_then(|t| t.get(&session_id)).expect("entered");
+        let mut recorded = topic.watch_recorded();
+        assert!(
+            recorded.borrow_and_update().wrapping_add(0) > 0,
+            "the upload signalled"
+        );
+
+        let quick = std::time::Duration::from_millis(20);
+        store
+            .publish_session_event(
+                &session_id,
+                SessionEvent::log(SessionLogLevel::Info, "again".into(), None, 2),
+            )
+            .await?;
+        tokio::time::timeout(quick, recorded.changed()).await??;
+        store
+            .push_event(
+                &session_id,
+                SessionEvent::log(SessionLogLevel::Info, "from the hub".into(), None, 3),
+            )
+            .await?;
+        tokio::time::timeout(quick, recorded.changed()).await??;
+        Ok(())
+    }
+
+    /// HHP-M4 2b.1: an uploader that numbers every frame (PTY data too) has
+    /// gaps in its agent events' numbers; they are published to the topic,
+    /// which stays producer-numbered, and still reach the broadcaster.
+    #[tokio::test]
+    async fn uploads_numbered_with_gaps_stay_on_a_direct_sessions_topic() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
         let store = recording_store(tmp.path()).await?;
         let session_id =
@@ -7685,15 +7995,95 @@ mod tests {
         store.publish_session_event_at(&session_id, 1, upload(1)).await?;
         store.publish_session_event_at(&session_id, 3, upload(3)).await?;
         let topic = store.active_sessions().and_then(|t| t.get(&session_id)).expect("topic");
-        assert_eq!(
-            topic.history_only(),
-            Some(crate::active_session::HistoryOnlyReason::Gap)
-        );
+        assert_eq!(topic.history_only(), None);
+        let ids: Vec<String> =
+            topic.subscribe(None).backlog.iter().map(|e| e.id().to_string()).collect();
+        assert_eq!(ids, ["1", "3"]);
         for n in [1, 3] {
             let received =
                 tokio::time::timeout(std::time::Duration::from_secs(5), live.recv()).await??;
             assert_eq!(received, upload(n));
         }
+        Ok(())
+    }
+
+    /// HHP-M4 2b.1 (the harness floor): one uploaded event reaches a follower
+    /// of a direct session's topic within 20 ms, and no topic turns
+    /// history-only on the way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_upload_reaches_a_topic_follower_within_20_ms() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = recording_store(tmp.path()).await?;
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+        as_direct_session(&store, &session_id).await;
+        let history_only = || {
+            ["gap", "source_changed", "producer_restarted"]
+                .iter()
+                .map(|reason| {
+                    ah_hub_metrics::hub()
+                        .topic_history_only_total
+                        .get(&[reason])
+                        .map_or(0, |counter| counter.get())
+                })
+                .sum::<u64>()
+        };
+        let before = history_only();
+        // Numbered as the harness numbers them: every frame takes a number.
+        store
+            .publish_session_event_at(
+                &session_id,
+                4,
+                SessionEvent::log(SessionLogLevel::Info, "first".into(), None, 1),
+            )
+            .await?;
+        let topic = store.follower_topic(&session_id).await.expect("the follower's topic");
+        let mut follower = topic.subscribe(topic.last_id());
+        let started = std::time::Instant::now();
+        store
+            .publish_session_event_at(
+                &session_id,
+                9,
+                SessionEvent::log(SessionLogLevel::Info, "hpb:1".into(), None, 2),
+            )
+            .await?;
+        let delivered =
+            tokio::time::timeout(std::time::Duration::from_secs(5), follower.recv()).await?;
+        let elapsed = started.elapsed();
+        match delivered {
+            Some(crate::active_session::Delivery::Event(event)) => {
+                assert_eq!(event.id().to_string(), "9");
+            }
+            other => panic!("expected the upload, got {other:?}"),
+        }
+        assert!(
+            elapsed < std::time::Duration::from_millis(20),
+            "took {elapsed:?}"
+        );
+        assert_eq!(history_only(), before, "no topic turned history-only");
+        Ok(())
+    }
+
+    /// HHP-M4: a session the store has not cached (a direct registration
+    /// writes only its row) still enters its topic on its first upload, from
+    /// its row, so uploads reach followers before anyone reads the session.
+    #[tokio::test]
+    async fn an_upload_for_an_uncached_session_enters_its_topic_from_the_row() -> anyhow::Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let store = recording_store(tmp.path()).await?;
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+        let topics = store.active_sessions().expect("the database store has topics");
+        topics.remove(&session_id);
+        store.sessions.write().await.remove(&session_id);
+
+        let upload = SessionEvent::log(SessionLogLevel::Info, "uploaded".into(), None, 1);
+        store.publish_session_event_at(&session_id, 1, upload).await?;
+        assert!(
+            topics.get(&session_id).is_some(),
+            "the upload entered the session's topic"
+        );
         Ok(())
     }
 
@@ -8687,6 +9077,74 @@ mod tests {
         Ok(())
     }
 
+    /// Hub Hot-Path Performance L4: the cache holds the sessions that have
+    /// not ended plus at most `ENDED_SESSIONS_CACHED` ended ones, while
+    /// sessions are created, ended and listed; a dropped session is read
+    /// from its row; the sessions that have not ended are never dropped.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_session_cache_never_exceeds_its_bound() -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let tenant = TenantContext::default();
+        let mut running = Vec::new();
+        let mut ended = Vec::new();
+        let bound = |running: usize| running + ENDED_SESSIONS_CACHED;
+        for index in 0..(ENDED_SESSIONS_CACHED * 4) {
+            let mut request = test_request(None);
+            request.prompt = format!("session {index:04}");
+            let session_id = store.create_session(&request).await?.remove(0);
+            if index % 50 == 0 {
+                let mut session = store.get_session(&session_id).await?.expect("created");
+                session.session.status = SessionStatus::Running;
+                store.update_session(&session_id, &session).await?;
+                running.push(session_id);
+            } else {
+                let mut session = store.get_session(&session_id).await?.expect("created");
+                session.session.status = SessionStatus::Completed;
+                store.update_session(&session_id, &session).await?;
+                ended.push(session_id);
+            }
+            if index % 64 == 0 {
+                store
+                    .list_session_prefix_for_team(
+                        &FilterQuery::default(),
+                        tenant.org_id().as_str(),
+                        None,
+                        false,
+                        Some(50),
+                    )
+                    .await?;
+            }
+            let cached = store.sessions.read().await.len();
+            assert!(
+                cached <= bound(running.len()) + 1,
+                "after {index}: {cached} cached, {} running",
+                running.len()
+            );
+        }
+        let cache = store.sessions.read().await;
+        assert!(
+            cache.len() <= bound(running.len()),
+            "{} cached",
+            cache.len()
+        );
+        assert!(
+            running.iter().all(|session_id| cache.contains_key(session_id)),
+            "a session that has not ended stays cached"
+        );
+        let oldest_ended = ended.first().expect("ended sessions").clone();
+        assert!(
+            !cache.contains_key(&oldest_ended),
+            "the oldest ended session is dropped"
+        );
+        drop(cache);
+        let read = store.get_session(&oldest_ended).await?.expect("read from its row");
+        assert_eq!(read.session.status, SessionStatus::Completed);
+        assert_eq!(read.session.task.prompt, "session 0001");
+        Ok(())
+    }
+
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn database_store_session_prefix_decodes_only_requested_persisted_rows()
@@ -8715,16 +9173,9 @@ mod tests {
 
         assert_eq!(snapshot.total, 120);
         assert_eq!(snapshot.sessions.len(), 3);
-        let cached = fresh_store.sessions.read().await;
-        assert_eq!(
-            cached.len(),
-            3,
-            "off-page persisted rows must not be decoded into the live cache"
-        );
-        assert_eq!(
-            cached.keys().collect::<HashSet<_>>(),
-            snapshot.sessions.iter().map(|session| &session.id).collect::<HashSet<_>>(),
-            "only the SQL-bounded prefix should be merged into cache"
+        assert!(
+            fresh_store.sessions.read().await.is_empty(),
+            "a list reads the cache and never fills it (Hub Hot-Path Performance L4)"
         );
         Ok(())
     }
@@ -9229,12 +9680,14 @@ mod tests {
                 description: None,
                 handle: None,
                 withheld: Vec::new(),
+                manager: None,
                 links: SessionLinks {
                     self_link: format!("/api/v1/sessions/{session_id}"),
                     events: format!("/api/v1/sessions/{session_id}/events"),
                     logs: format!("/api/v1/sessions/{session_id}/logs"),
                 },
                 priority: Default::default(),
+                origin_front_end: Default::default(),
                 allowed_tools: None,
             },
             logs: Vec::new(),
