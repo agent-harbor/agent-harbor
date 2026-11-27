@@ -1,6 +1,6 @@
 ## Agent Harbor REST Service — Purpose and Specification
 
-<!-- cspell:words unenroll underutilization readbacks shuold prefilter autoc -->
+<!-- cspell:words unenroll underutilization readbacks shuold prefilter autoc WCALL -->
 <!-- cspell:ignore Awork -->
 
 ### Purpose
@@ -6160,9 +6160,11 @@ updates. Interventions record consent-aware proposed actions; consented
 - `GET /api/v1/voice/notes/{noteId}/audio` — the note's audio, while it is kept.
 - `DELETE /api/v1/voice/notes/{noteId}` — delete a note and its audio.
 - `POST /api/v1/voice/notes/distil` — `{ note_ids? }`, distil the unreviewed (or the named) notes; returns `202 { request_id }` ([Voice Dictation Intents](../Voice-Dictation-Intents.md#distilling-notes)).
+- `POST /api/v1/voice/notes/proposals` — the Manager hands over the proposals of a distil request: `{ request_id, proposals: [{ intent, note_ids, rationale }] }` ([Manager-Agent.md → Distilling voice notes](../Manager-Agent.md#distilling-voice-notes); ☐ proposed, approval pending, 2026-11-27).
 - `GET /api/v1/voice/notes/proposals`, `POST /api/v1/voice/notes/proposals/{proposalId}/accept`, `POST /api/v1/voice/notes/proposals/{proposalId}/drop`, `PATCH /api/v1/voice/notes/proposals/{proposalId}` — review the proposals; accept returns the committed id as [What OK Commits](../Voice-Dictation-Intents.md#what-ok-commits) says.
 
 _Approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr; the phone proposal, rough notes)._
+
 - `DELETE /api/v1/voice/calls/{callId}` — finalize a persistent call and return final events.
 - `POST /api/v1/manager/call-requests` — publish a call request with its brief and questions; returns a request id ([Voice-Channel.md → The Prepared Call](../Voice-Channel.md#the-prepared-call)).
 - `GET /api/v1/manager/call-requests/{requestId}/brief` — the call brief as a context resource.
