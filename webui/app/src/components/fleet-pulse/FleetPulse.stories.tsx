@@ -322,6 +322,16 @@ export const DialogResizes: Story = {
     const top0 = top();
     const h0 = height();
     const node = await body.findByTestId('fleet-node-changes');
+    // A viewport too short for the dialog to grow (it is at its 85 % cap):
+    // nothing animates, the body scrolls.
+    if (h0 >= canvasElement.ownerDocument.defaultView!.innerHeight * 0.85 - 1) {
+      node.click();
+      await nextFrame();
+      await nextFrame();
+      await expect(sizeAnimations(panel)).toHaveLength(0);
+      await expect(Math.abs(height() - h0)).toBeLessThan(1);
+      return;
+    }
     await userEvent.click(node);
     await waitFor(() => expect(sizeAnimations(panel)).toHaveLength(1));
     await waitFor(() => expect(sizeAnimations(panel)).toHaveLength(0));
@@ -363,7 +373,9 @@ export const DialogResizesReducedMotion: Story = {
     node.click();
     await nextFrame();
     await expect(sizeAnimations(panel)).toHaveLength(0);
-    await expect(panel.getBoundingClientRect().height).toBeGreaterThan(h0);
+    // At once to its new height (unless the dialog is already at its 85 % cap).
+    const capped = h0 >= canvasElement.ownerDocument.defaultView!.innerHeight * 0.85 - 1;
+    if (!capped) await expect(panel.getBoundingClientRect().height).toBeGreaterThan(h0);
     await expect(panel.getBoundingClientRect().top).toBeLessThanOrEqual(top0 + 0.5);
     node.click();
     await nextFrame();
