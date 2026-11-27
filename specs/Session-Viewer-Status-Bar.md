@@ -549,8 +549,13 @@ Label details:
   and works out no rate or runway itself (approved by the operator on
   2026-11-20). The session's account is the one that
   served its latest request (the usage record's `account`), looked up in
-  `GET /api/v1/account-limits`, which the viewer reads again every 30 seconds
-  and when the account popup opens. `<duration>` is the served `exhausts_at`
+  `GET /api/v1/account-limits`, which the viewer reads about every 30 seconds
+  and when the account popup opens. A host runs a viewer per session, so the
+  reads are paced (RA-M11): the first is drawn within the first 30 seconds,
+  each later wait is 30 seconds ±20 %, drawn again every time, and while the
+  hub fails (a `5xx` or `429`, or no answer) the waits grow up to 2 minutes
+  and are never sooner than its `Retry-After`. Opening the popup reads at
+  once. `<duration>` is the served `exhausts_at`
   of the account's `binding` window less the viewer's clock; with no binding
   window, or with a hub that serves no runway, `<duration>` is the time to the
   account's nearest reset ahead of its account-wide 5-hour and weekly windows;

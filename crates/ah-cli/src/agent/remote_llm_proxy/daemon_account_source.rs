@@ -42,7 +42,9 @@ use ah_rest_api_contract::{
     AccountPickerItems, AccountSwitchRequest, AccountSwitchResponse,
 };
 use ah_rest_client::AccountSwitchClientError;
-use ah_tui::view_model::account_popup::{AccountSource, AccountSourceError, RestAccountSource};
+use ah_tui::view_model::account_popup::{
+    AccountSource, AccountSourceError, RestAccountSource, SourceState,
+};
 use futures_util::StreamExt as _;
 use futures_util::future::BoxFuture;
 use tokio::sync::watch;
@@ -249,32 +251,39 @@ pub trait FeedPacing: Send + 'static {
     fn no_relay(&mut self) -> Duration;
 }
 
-/// Doubling backoff, 1 s to 2 min, with `Retry-After` honoured on top.
-#[derive(Debug, Default)]
+/// The fleet's stream pacing ([`ah_rest_client::herd::StreamPacer`], RA-M11):
+/// an overloaded daemon is asked again after a full-jitter backoff from 1 s
+/// up to a minute, never sooner than its `Retry-After`; a stream that ends
+/// is reopened after 0-30 s (longer while it keeps ending without a frame),
+/// so the wrappers of a restarted daemon come back spread out.
+#[derive(Debug)]
 pub struct DefaultFeedPacing {
-    step: Option<Duration>,
+    pacer: ah_rest_client::herd::StreamPacer,
+    rng: rand::rngs::StdRng,
 }
 
-impl DefaultFeedPacing {
-    fn next_step(&mut self) -> Duration {
-        let step = self.step.map_or(Duration::from_secs(1), |s| {
-            (s * 2).min(Duration::from_secs(120))
-        });
-        self.step = Some(step);
-        step
+impl Default for DefaultFeedPacing {
+    fn default() -> Self {
+        Self {
+            pacer: ah_rest_client::herd::StreamPacer::new(),
+            rng: <rand::rngs::StdRng as rand::SeedableRng>::from_entropy(),
+        }
     }
 }
 
 impl FeedPacing for DefaultFeedPacing {
     fn overloaded(&mut self, retry_after: Option<Duration>) -> Duration {
-        let step = self.next_step();
-        retry_after.map_or(step, |r| r.max(step))
+        self.pacer.failed(
+            ah_rest_client::herd::HubFailure::Failing,
+            retry_after,
+            &mut self.rng,
+        )
     }
     fn dropped(&mut self) -> Duration {
-        self.next_step()
+        self.pacer.ended(&mut self.rng)
     }
     fn progressed(&mut self) {
-        self.step = None;
+        self.pacer.progressed();
     }
     fn no_relay(&mut self) -> Duration {
         NO_RELAY_RECHECK
@@ -318,12 +327,8 @@ async fn read_relay(
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS
         || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
     {
-        let retry_after = response
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map(Duration::from_secs);
+        // Delta-seconds or an HTTP-date, bounded (RA-M11's reading).
+        let retry_after = ah_rest_client::herd::retry_after_header(response.headers());
         return Ended::Overloaded(retry_after);
     }
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
@@ -639,6 +644,43 @@ impl AccountSource for DaemonAccountSource {
         request: AccountSwitchRequest,
     ) -> BoxFuture<'static, Result<AccountSwitchResponse, AccountSwitchClientError>> {
         self.fallback.switch(request)
+    }
+
+    /// The feed's state now, then each change, as the model reads it: fed
+    /// (no poll) while the relay serves or is being retried, polled only
+    /// without a relay. The stream ends when the feed does.
+    fn live(&self) -> Option<futures_util::stream::BoxStream<'static, SourceState>> {
+        let changes = self.state.clone();
+        Some(Box::pin(futures_util::stream::unfold(
+            (changes, true),
+            |(mut changes, first)| async move {
+                if !first && changes.changed().await.is_err() {
+                    return None;
+                }
+                let state = source_state(&changes.borrow_and_update());
+                Some((state, (changes, false)))
+            },
+        )))
+    }
+
+    /// The hub fallback's pace (RA-M3): every 5 minutes, where a wrapper
+    /// polled every 30 s.
+    fn poll_interval(&self) -> Option<Duration> {
+        Some(FALLBACK_POLL_INTERVAL)
+    }
+}
+
+/// The interval of the hub fallback's poll ([`DaemonAccountSource`]).
+pub const FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+/// The model's reading of the feed's state: an overloaded or reconnecting
+/// relay is still the source (the ruling of 2026-11-27: never the hub).
+fn source_state(state: &FeedState) -> SourceState {
+    match state {
+        FeedState::Live(list) => SourceState::Pushed(Some(Arc::new(list.clone()))),
+        FeedState::Retrying(last) => SourceState::Pushed(last.clone().map(Arc::new)),
+        FeedState::Starting => SourceState::Pushed(None),
+        FeedState::NoRelay(_) => SourceState::Poll,
     }
 }
 
