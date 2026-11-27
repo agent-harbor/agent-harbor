@@ -60,7 +60,7 @@ use ah_local_db::{RecordingSummaries, RecordingSummaryRecord};
 use ah_rest_api_contract::SessionStatus;
 use ah_rest_api_contract::types::SessionActivity;
 use chrono::{DateTime, SecondsFormat, Utc};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::ahr_events::{self, SessionEventsTail, TailBlock, TailPosition};
 use crate::handlers::sessions::LegacySessionEventSummary;
@@ -601,6 +601,10 @@ impl RecordingSummaryMaintainer {
     /// connection while a recording is decoded: the fold reads its row, then
     /// decodes, then writes in one short transaction.
     async fn fill_usage(maintainer: std::sync::Weak<Self>, dropped: Arc<tokio::sync::Notify>) {
+        // Fills made since the queue was last empty: logged when it empties
+        // again, so a run can tell its fills are done (HHP-M6 restart pairs).
+        let mut filled = 0_u64;
+        let mut filling_since: Option<Instant> = None;
         loop {
             let Some(current) = maintainer.upgrade() else {
                 return;
@@ -623,6 +627,17 @@ impl RecordingSummaryMaintainer {
                 next
             };
             let Some(session_id) = next else {
+                if filled > 0 {
+                    info!(
+                        filled,
+                        elapsed_ms = filling_since.map_or(0, |since| {
+                            u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+                        }),
+                        "the usage fills are done: the fill queue is empty"
+                    );
+                    filled = 0;
+                    filling_since = None;
+                }
                 // Waits without holding the maintainer, so that dropping it
                 // ends this task.
                 let wake = Arc::clone(&current.usage_fill_wake);
@@ -641,6 +656,8 @@ impl RecordingSummaryMaintainer {
                 .unwrap_or_else(|poison| poison.into_inner())
                 .insert(session_id.clone());
             let started = Instant::now();
+            filling_since.get_or_insert(started);
+            filled += 1;
             current.notify(&session_id);
             while current
                 .folding
