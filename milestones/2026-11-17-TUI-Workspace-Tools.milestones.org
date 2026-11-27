@@ -6,7 +6,7 @@
   :last_updated: 2026-11-27
   :current_milestone: M0
   :executive_summary: Task window runs only the session TUI; terminal, changes viewer and editor open from leader t/g/e. Spec landed and approved; code not started.
-  :manager: @tui-workspace-tools
+  :manager: @ah-fleet-mgmt
   :END:
 
 * Introduction
