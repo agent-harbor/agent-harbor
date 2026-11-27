@@ -6,7 +6,7 @@ last_updated: 2026-11-27
 
 # Phone PWA
 
-<!-- cspell:words WebAPK VAPID CallKit PushKit CallStyle -->
+<!-- cspell:words WebAPK VAPID CallKit PushKit CallStyle geolocation -->
 
 > **Status:** ☐ Planned. Plan: [Agent Harbor Phone](../milestones/2026-11-27-Agent-Harbor-Phone.milestones.org).
 
@@ -36,14 +36,14 @@ the native shell ([The Native Shell](#the-native-shell-p2)).
 
 ## Platforms
 
-|                                 | Android (Chrome)                          | iOS / iPadOS (Safari)                                                                      |
-| ------------------------------- | ----------------------------------------- | ------------------------------------------------------------------------------------------ |
-| Install                         | Chrome's install prompt, or menu → Install app | Share → Add to Home Screen (no prompt; the WebUI shows a guide)                       |
-| Push                            | Yes, with the app closed                  | Only when installed, iOS 16.4+; permission only from a user action                         |
-| Notification actions            | Yes (Answer, Decline)                     | No: a tap opens the target                                                                 |
-| Icon shortcut "New voice note"  | Manifest `shortcuts` (long-press the icon) | None: the capture page is one tap inside the app; an iOS Shortcut can open its URL        |
-| Audio during a call             | In the foreground                         | In the foreground; it stops when the screen locks or the app leaves the foreground         |
-| Badge                           | Badging API                               | Badging API (installed only)                                                               |
+|                                | Android (Chrome)                               | iOS / iPadOS (Safari)                                                              |
+| ------------------------------ | ---------------------------------------------- | ---------------------------------------------------------------------------------- |
+| Install                        | Chrome's install prompt, or menu → Install app | Share → Add to Home Screen (no prompt; the WebUI shows a guide)                    |
+| Push                           | Yes, with the app closed                       | Only when installed, iOS 16.4+; permission only from a user action                 |
+| Notification actions           | Yes (Answer, Decline)                          | No: a tap opens the target                                                         |
+| Icon shortcut "New voice note" | Manifest `shortcuts` (long-press the icon)     | None: the capture page is one tap inside the app; an iOS Shortcut can open its URL |
+| Audio during a call            | In the foreground                              | In the foreground; it stops when the screen locks or the app leaves the foreground |
+| Badge                          | Badging API                                    | Badging API (installed only)                                                       |
 
 Sources: [WebKit, Web Push for Web Apps on iOS and iPadOS](https://webkit.org/blog/13878/web-push-for-web-apps-on-ios-and-ipados/);
 [MDN, Web app manifest `shortcuts`](https://developer.mozilla.org/en-US/docs/Web/Manifest/Reference/shortcuts);
@@ -57,6 +57,23 @@ sign-in all belong to it. So the hub has **one** name that phones use both at ho
 with a certificate the phone's stock browser trusts without installing a root. A second name for
 the same hub is a second app to the phone. The origin is configured once (`[webui] public_origin`)
 and the manifest's `start_url`, `scope` and `id` are relative to it.
+
+Which origin a phone uses:
+
+- **Hosted users:** the production hub's origin, `https://agent-harbor.com`. No user gets a name
+  of their own. The hosted WebUI is served through the hosted platform's front door rather than by
+  `ah-rest-server`, and it serves the same manifest, service worker and headers.
+- **A self-hosted hub:** the hub's operator brings one public name with a publicly trusted
+  certificate (for example from ACME), and sets it as `[webui] public_origin`.
+- **Fallback:** a certificate from a private root (the hub's internal CA, or a home-network
+  development root) works only on phones where that root was installed by hand. Whether Chrome
+  installs the app and whether push works with such a root is unverified.
+- **Development:** `localhost-app.agent-harbor.com`, which resolves to the loopback address, for
+  a phone connected to the developer's machine, and `dev-app.agent-harbor.com` for a development
+  hub on the local network. They follow the environment-prefix naming of production names, and
+  they are never offered to users.
+
+_Which origin a phone uses: approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr; "end users use the production hub", the proposed name becomes a development origin)._
 
 ## The Manifest
 
