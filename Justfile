@@ -7458,6 +7458,64 @@ smoke-tpwi-local-lane-with-negative-control:
     @echo "=== positive arm: the lane is started here, the check must pass ==="
     @bash "{{root-dir}}/scripts/tpwi-local-lane-smoke.sh" --expect-up
 
+# TPWI M30's browser row: a REAL Chromium completes a relay WebSocket upgrade
+# against the running local lane, through the workspace's real development TLS
+# edge, with the chain verified against the org development root CA — no
+# `--ignore-certificate-errors` and no `ignoreHTTPSErrors`.
+#
+# What the row adds over `smoke-tpwi-local-lane`, whose probes are loopback over
+# plain HTTP: the `Origin` the relay contract compares for exact equality is a
+# header a browser GENERATES and a page cannot choose, the 101 has to survive
+# nginx's upgrade proxying, and `ConnectInfo<SocketAddr>` has to reach the
+# handler (`admit` refuses an unknown peer before anything else). One positive
+# arm and FOUR negative controls — a wrong path, no subprotocol offered, and the
+# canonical and callback origins — all in the one test, because a lone "the
+# socket opened" is satisfied by a permissive proxy.
+#
+# TWO SERVICES MUST ALREADY BE UP, and the test FAILS (never skips) naming the
+# command for each:
+#
+#   (cd ../../infra && REPRO_ENVIRONMENT=development repro up --activity edge)
+#   just start-tpwi-local-lane
+#
+# The edge comes from the infra checkout because nginx is not in this
+# repository's dev shell. The lane must be the committed recipe's build: it
+# carries `--features dev-origin-retarget`, without which the binary refuses to
+# serve before opening any socket.
+#
+# THE EDGE COMMAND ABOVE DID NOT WORK ON gpu-server-002 ON 2026-11-27, and the
+# workaround is recorded here because the next reader will hit it. `repro up
+# --activity edge` never gets past `preparing the environment`: its
+# provider-compile action spins in user space indefinitely (three invocations
+# observed, two of them 6.5 and 6.2 CPU-hours deep, 8 voluntary context
+# switches in seven hours, no artifact written). Filed as
+# `reprobuild-pm/issues/2026-11-27-the-dev-env-provider-compile-spins-in-user-space-forever-so-repro-up-never-starts-its-activity.md`.
+# Until that is fixed, start the edge from the PACKAGED launcher with the route
+# members taken out of the dev-env artifact a previous run produced -- which is
+# what infra's own `tests/integration-real/dev-edge-routes-what-it-declares.sh`
+# does, so the members are reprobuild's and not hand-typed:
+#
+#   cd ../../infra
+#   EDGE=$(nix build --no-link --print-out-paths "path:$PWD#dev-edge")
+#   mapfile -t M < <(strings .repro/dev-env/edge/dev-env.rbde \
+#     | grep -o 'scripts/dev-edge.sh.*' | head -1 | sed 's/^.*--routes//' \
+#     | sed 's/--[a-z].*$//' | sed 's/\(vhost|\|route|\)/\n&/g' \
+#     | grep -E '^(vhost|route)\|')
+#   mkdir -p /tmp/edge/edge-session /tmp/edge/state && cd /tmp/edge
+#   DEV_EDGE_STATE_HOME=/tmp/edge/state "$EDGE/bin/dev-edge" \
+#     --identity com.metacraft-labs.dev-edge --environment development \
+#     --https-port 8443 --cert-root /etc/mcl-dev-certs \
+#     --session-dir edge-session --routes "${M[@]}"
+#
+# It is a workaround and depends on an artifact a previous partially-successful
+# run left behind, so it is not available from a clean `.repro`.
+test-tpwi-m30-browser-relay-upgrade:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "{{root-dir}}/webui/e2e-tests"
+    "{{root-dir}}/scripts/xvfb-run-test.sh" \
+        node ../../node_modules/playwright/cli.js test --config=tpwi-m30/playwright.config.ts
+
 # ----------------------------------------------------------------------------
 # TPWI M29 Phase C1: a scenario task end to end, nothing mocked but the LLM
 # ----------------------------------------------------------------------------
