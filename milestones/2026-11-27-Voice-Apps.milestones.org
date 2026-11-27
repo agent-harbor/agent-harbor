@@ -98,13 +98,13 @@
 
 ** VA-S5: Amend Extensions.md ([[voice_apps]], [setup], the voice-app category)
    :PROPERTIES:
-   :status: proposed
+   :status: completed
    :depends_on: VA-S1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Question 1 § 9.6, as decided in D7, with the Extensions owner's agreement
+    - [x] Question 2 § 9.6 with D7 (a): a general =[setup]= in Extensions.md, citing ah-acq-gaps-mgr's five conditions (APR-AREQ2/6/7-10, SITE-AREQ2-4, SP4; reply of 2026-11-27); =[[voice_apps]]= and the =voice-app= category; applied 2026-11-27
 
 *** Verification
     - test_name: just lint-specs
