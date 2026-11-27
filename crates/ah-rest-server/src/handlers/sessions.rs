@@ -3666,6 +3666,7 @@ fn legacy_internal_session_from_summary_and_recorders(
             description: None,
             handle: None,
             withheld: Vec::new(),
+            manager: None,
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{session_id}"),
                 events: format!("/api/v1/sessions/{session_id}/events"),
@@ -5122,6 +5123,7 @@ pub async fn create_session(
             description: None,
             handle: None,
             withheld: Vec::new(),
+            manager: None,
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{}", session_id),
                 events: format!("/api/v1/sessions/{}/events", session_id),
@@ -6391,6 +6393,15 @@ pub async fn session_view(
         &internal_session.session.status,
         stored.as_ref().map(|stored| &stored.session.status),
     );
+    // Its `manager` block, the row's copy first: whoever registered the
+    // session writes it to the row (`models::merge_cached_session_with_persisted`).
+    // Another server's evaluation scheduler reads the session's consent and
+    // timing from here when it evaluates its item (`specs/Manager-Agent.md`
+    // § The evaluation scheduler, "Sessions on other servers").
+    internal_session.session.manager = stored
+        .as_ref()
+        .and_then(|stored| stored.manager_request.clone())
+        .or(internal_session.manager_request);
     let view = SessionView::new(internal_session.session).with_terminal_status_persisted(persisted);
     Ok(match origin {
         Some(origin) => view.with_origin(origin),
@@ -6873,6 +6884,7 @@ async fn create_hosted_session_branch(
         description: None,
         handle: None,
         withheld: Vec::new(),
+        manager: None,
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{}", child_session_id),
             events: format!("/api/v1/sessions/{}/events", child_session_id),
@@ -7418,6 +7430,7 @@ async fn create_session_branch_from_request(
         description: None,
         handle: None,
         withheld: Vec::new(),
+        manager: None,
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{}", child_session_id),
             events: format!("/api/v1/sessions/{}/events", child_session_id),
@@ -11366,7 +11379,7 @@ pub async fn resume_session(
     Ok(())
 }
 
-fn validate_delivery_operation_id(operation_id: &str) -> ServerResult<()> {
+pub(crate) fn validate_delivery_operation_id(operation_id: &str) -> ServerResult<()> {
     if operation_id.is_empty()
         || operation_id.len() > 128
         || !operation_id
@@ -11474,7 +11487,10 @@ fn prompt_delivery_error_has_reportable_operation(
 ///
 /// A direct session is delivered by its origin, over the origin's reverse
 /// stream, and the origin's answer is relayed ([`relay_direct_session_prompt`]);
-/// every other session is delivered here ([`deliver_admitted_prompt`]).
+/// a session of one of the daemon's connected servers is delivered by that
+/// server, and its answer relayed (`specs/REST-Service/API.md` § Send Prompt
+/// to Existing Session, "a fleet session on a daemon"); every other session
+/// is delivered here ([`deliver_admitted_prompt`]).
 pub async fn prompt_session(
     Extension(tenant_ctx): Extension<TenantContext>,
     Extension(principal): Extension<crate::middleware::tenant::RequestPrincipal>,
@@ -11482,8 +11498,22 @@ pub async fn prompt_session(
     Path(session_id): Path<String>,
     Json(payload): Json<SessionPromptRequest>,
 ) -> ServerResult<Response> {
+    // The body is checked first, so an invalid one is refused here for a
+    // fleet session too; a session this server does not hold is looked up
+    // in its fleet, as for a priority change.
     let (session, participant) =
-        admit_prompt(&state, &tenant_ctx, &principal, &session_id, &payload).await?;
+        match admit_prompt(&state, &tenant_ctx, &principal, &session_id, &payload).await {
+            Ok(admitted) => admitted,
+            Err(ServerError::SessionNotFound(missing)) => {
+                let Some((upstream, entry)) = fleet_session_of(&state, &session_id) else {
+                    return Err(ServerError::SessionNotFound(missing));
+                };
+                let answer =
+                    upstream.prompt_session(&entry.server, &entry.session_id, &payload).await?;
+                return Ok(Json(answer).into_response());
+            }
+            Err(error) => return Err(error),
+        };
     if let Some(direct) =
         crate::handlers::direct_sessions::direct_session(&state, &tenant_ctx, &session_id).await?
     {
@@ -18093,6 +18123,7 @@ mod tests {
             description: None,
             handle: None,
             withheld: Vec::new(),
+            manager: None,
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{id}"),
                 events: format!("/api/v1/sessions/{id}/events"),

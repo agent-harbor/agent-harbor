@@ -2349,25 +2349,52 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 
 *** Spec Changes
     - =specs/Manager-Agent.md= (approval: pending): FM-AREQ2 "Wherever the
-      sessions run" and § The evaluation scheduler (which Manager evaluates a
-      fleet item, its claim on the owning server, the per-server claimant,
-      delivery to the owning server).
-    - =specs/Inbox-Prioritization.md= § A fleet's inbox through the local
-      daemon: the item's owning server, request id and manager block; local
-      sessions are not repeated from the hub.
-    - =specs/REST-Service/API.md=: the Manager-decision route, the fleet route
-      of Send Prompt, the daemon-channel request kind.
+      sessions run" and § The evaluation scheduler, "Sessions on other
+      servers" (which Manager evaluates a fleet item, its claim on the owning
+      server, the per-server claimant, what the owner supplies, delivery to
+      the owning server, consent), with the "Which boundary", "Delivering to
+      the same wait" and "Its claim" bullets of "How it is built". S1b
+      (approval: pending) adds, under "Sessions on other servers": the claim
+      on another server as a lease (renewed, lapsing on its own; what a
+      degraded server's kept claim means), the claimant as a server instance
+      id (not the device id), who may claim and deliver on another server
+      (a server's fleet-connection credential; agent and UI credentials
+      refused; what a hub's relay forwards to the origin), one item id on
+      every server, and two schedulers on one item.
+    - =specs/Inbox-Prioritization.md= (approval: pending) § A fleet's inbox
+      through the local daemon: the item's owning server, request id, manager
+      block and manager role; local sessions are not repeated from the hub;
+      the scheduler reads the merged inbox; a degraded server's items keep
+      their claims. S1b: the item id's start is the origin's; a degraded
+      server's kept claim is the scheduler's record, not a claim past its
+      =expiresAt=.
+    - =specs/REST-Service/API.md= (approval: pending): § Deliver a Manager
+      decision (new), the inbox item's new fields, § Claim an inbox item (the
+      owning server, the per-server claimant, the relay to a direct session's
+      origin), the fleet route of § Send Prompt to Existing Session, and the
+      daemon-channel request kinds =managerDecision=, =claimItem= and
+      =releaseClaim=. S1b: § Claim an inbox item gains the lease, the
+      instance-id claimant, the origin's item ids and "Who may claim" (with
+      an open choice for the operator: any REST credential that sees the
+      item, or a credential only a server holds); § Deliver a Manager
+      decision gains "Who may call", the relay's caller identity and "Two
+      schedulers, one answer"; the =managerDecision=, =claimItem= and
+      =releaseClaim= kinds say whom the origin answers them for.
 
 *** Deliverables
-    - [ ] S1 Spec changes above, approval pending; fm-mgr told.
-    - [ ] S2 The scheduler reads the merged fleet inbox: items carry their
+    - [X] S1 Spec changes above, approval pending; fm-mgr told.
+    - [X] S1b Spec follow-up, approval pending: authorization of the claim
+      and decision routes across servers (agent-upgrades' review), the claim
+      as a lease, the server-instance claimant, item identity, and the race
+      of two schedulers on one item.
+    - [X] S2 The scheduler reads the merged fleet inbox: items carry their
       owning server, request id and manager block; the server's own sessions
       win over the hub's copy; a degraded server's items keep their claims;
       history, consent, timing and =still_waiting= of a remote item come from
       its owner; the claim is taken on the owning server; the claimant is a
       per-server key (a struct, extendable to a tenant), and
       =InboxClaims::hold_session= with the session as claimant keeps working.
-    - [ ] S3 Delivery through the substrate: =POST
+    - [X] S3 Delivery through the substrate: =POST
       /api/v1/sessions/{id}/manager-decision= on the owner checks the claim,
       re-checks the wait and the session's own consent, and delivers; for a
       direct session the hub relays it down the daemon channel to its origin;
@@ -2377,37 +2404,115 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       does not assume the Manager session runs on the scheduler's host. The
       evaluation runs where the Manager runs (a seeded Manager's forks stay on
       its pinned executor); only the decision crosses the substrate, and the
-      owner never re-runs the Manager.
+      owner never re-runs the Manager. The route and the relay refuse a
+      session capability token, an SDK token and a UI credential. When two
+      schedulers (a daemon's and the hub's) race for one item, one claim
+      succeeds, the loser's decision is refused =409 claim_not_held=, and the
+      session gets one answer
+      (=e2e_two_schedulers_race_for_one_item_and_the_session_gets_one_answer=);
+      an item the owner delivered a decision for is not answered again
+      while it stays listed (=409 no_longer_waiting=,
+      =e2e_a_second_scheduler_cannot_answer_an_item_already_delivered=).
+    - [X] S3b The claim relay (moved forward from S5, 2026-11-26): a claim
+      on a direct session's item, its renewal and its release, posted to
+      the hub, are relayed down the origin's reverse stream (=claimItem=,
+      =releaseClaim=) and taken in the origin's own claims, the origin's
+      answer relayed unchanged; the hub keeps no claim of its own for the
+      item, and answers =503 origin_unreachable= / =origin_no_answer= when
+      the origin cannot be reached. The origin takes a relayed claim only
+      for a session it sends that hub. The hub's own scheduler claims a
+      direct session's item at its origin the same way and delivers its
+      decision there, so the hub's and the origin's schedulers never both
+      decide; a daemon's scheduler claiming the item on the hub holds it at
+      the origin, whose check of the relayed decision then finds the claim
+      held.
     - [ ] S4 The process e2e, a real hub and two daemons: B runs a
       deterministic agent that asks a question in its TUI with consent; the
       Manager's scheduler on A answers; B's PTY receives the answer. A session
       without consent is left to the operator. Needs FM24 on agents.
     - [ ] S5 The hub variant: the Manager on the hub answers B's directly
-      started, streamed-up session; a claim on a direct session's item is
-      taken at its origin, so the hub's and B's schedulers never both decide.
+      started, streamed-up session, as a process e2e (the claim relay it
+      needs is S3b).
 
 *** Verification
     - test_name: e2e_a_daemons_scheduler_claims_a_hub_item_on_the_hub
       file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
       description: S2. A scheduler on server A, whose fleet upstream is server B, evaluates B's waiting item from A's merged inbox, takes the claim on B under A's claimant, and reads B's history and manager block.
-      status: pending
+      status: passing
       allowed_mocks: ScriptedManagerLlm for the Manager's LLM; in-process RestHarness servers
       negative_control: an item B holds claimed by another claimant is passed over; A's own session is not evaluated twice.
     - test_name: e2e_a_daemons_manager_answers_a_native_question_of_a_fleet_session
       file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
       description: S3. A's scheduler answers B's native-TUI question; B's task controller receives the ManagerQuestionAnswer frame and the item leaves B's inbox.
-      status: pending
+      status: passing
       allowed_mocks: ScriptedManagerLlm; TestTaskController for B's recorder
       negative_control: the owner refuses a decision whose claim it does not hold, and defers one its session did not consent to.
+    - test_name: e2e_two_schedulers_race_for_one_item_and_the_session_gets_one_answer
+      file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
+      description: S3. Two schedulers (a daemon's and the hub's) evaluate one waiting item of the hub; only one claim on it succeeds; the session's task controller receives exactly one ManagerQuestionAnswer.
+      status: passing
+      allowed_mocks: ScriptedManagerLlm for both Managers; TestTaskController for the owner's recorder; in-process RestHarness servers
+      negative_control: the loser's decision is refused with 409 claim_not_held
+    - test_name: e2e_a_second_scheduler_cannot_answer_an_item_already_delivered
+      file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
+      description: S3. After the owner delivered a daemon scheduler's answer to a native-TUI question, and before the recorder reports the session resumed (the item still listed, its claim released), a second scheduler claims the item; its decision, under the wait's operation id, its own or none, is refused 409 no_longer_waiting, and the session's task controller receives exactly one ManagerQuestionAnswer.
+      status: passing
+      allowed_mocks: ScriptedManagerLlm for the daemon's Manager; TestTaskController for the owner's recorder; in-process RestHarness servers
+      negative_control: the red run on the S3 tree delivered the second decision (200 delivered)
     - test_name: a_prompt_to_a_fleet_session_reaches_its_server
       file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
       description: S3. POST /sessions/{id}/prompt on a daemon for a session on another server reaches that server.
-      status: pending
+      status: passing
       allowed_mocks: in-process RestHarness servers
     - test_name: a_manager_decision_down_the_reverse_stream_is_delivered_only_for_a_session_sent_there
       file: crates/ah-server/tests/direct_upstream_m20.rs
       description: S3. The origin delivers a relayed Manager decision for a session it registered with the hub, and refuses one for a session it did not.
-      status: pending
+      status: passing
+    - test_name: the_manager_decision_route_refuses_an_agent_session_token
+      file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
+      description: S3. An agent session's capability token is refused 403 on POST /api/v1/sessions/{id}/manager-decision, though the claim is held; the same decision from a REST caller is delivered. The UI and SDK credentials are refused by the same check (handlers::manager_decision unit test agent_and_ui_credentials_are_refused_and_rest_credentials_are_not).
+      status: passing
+      allowed_mocks: TestTaskController for the owner's recorder; in-process RestHarness server
+    - test_name: the_manager_decision_route_refuses_ui_and_sdk_credentials
+      file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
+      description: S3. An AhUiToken, the WebUI's session cookie and a valid SDK token are each refused 403 on POST /api/v1/sessions/{id}/manager-decision, though the claim is held, and nothing is delivered; the same decision from a REST caller is delivered.
+      status: passing
+      allowed_mocks: TestTaskController for the owner's recorder; in-process RestHarness server
+      negative_control: with the handler's caller check skipped (review mutation), the UI token's decision was delivered (200 delivered); the data-access layer refuses only the session token on this route
+    - test_name: e2e_a_decision_refused_claim_not_held_is_retried_not_counted_delivered
+      file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
+      description: S3. The daemon's claim on the hub is taken by another claimant between its check before delivery and the delivery (the test's fleet connection does that once); the hub refuses 409 claim_not_held and delivers nothing; the daemon's scheduler does not count it delivered and evaluates the item again no sooner than EVALUATION_RETRY, and that decision is delivered once.
+      status: passing
+      allowed_mocks: ScriptedManagerLlm; TestTaskController for the hub's recorder; in-process RestHarness servers; the test's FleetUpstream stand-in injects the claim takeover
+      negative_control: with the scheduler mapping claim_not_held to Delivered (review mutation), the Manager was never asked again
+    - test_name: the_hub_claims_a_direct_sessions_item_at_its_origin
+      file: crates/ah-server/tests/direct_upstream_m20.rs
+      description: S3b. A claim posted to a real hub for an item of a direct session is taken in the origin daemon's own InboxClaims (AppStateLocalSessions over the origin's REST state, the real DirectUpstream reverse stream); a second claimant gets the origin's 409 naming the holder; a renewal moves the origin's expiresAt; a release is relayed and frees only the named claimant's claim; the hub keeps no claim; with the reverse stream down a claim, a renewal and a release are answered 503 origin_unreachable and nothing changes at the origin.
+      status: passing
+      allowed_mocks: TestTaskController for the origin's recorder; in-process servers built from the production dependencies
+      negative_control: the red run on the S3 tree took the claim on the hub (the origin held none); review mutations: the hub claiming locally instead of relaying, the hub keeping a claim beside the relayed one, and the origin ending every claimant's claim on a release each fail it
+    - test_name: a_claim_down_the_reverse_stream_is_taken_only_for_a_session_sent_there
+      file: crates/ah-server/tests/direct_upstream_m20.rs
+      description: S3b. The hub lists a second waiting session under the origin's device, uploaded by an isolated daemon of that machine that holds no reverse stream; a claim and a release the hub relays for it are answered 404 session_not_found and the origin's claims do not change, though the origin's own inbox lists the item; the session sent there is claimed.
+      status: passing
+      allowed_mocks: TestTaskController for the origin's recorder
+      negative_control: the red run on the S3 tree answered the claim 200 (taken on the hub); review mutation: the origin skipping its sent_to check fails it
+    - test_name: e2e_a_daemons_manager_answers_a_direct_session_through_the_hub
+      file: crates/ah-server/tests/direct_upstream_m20.rs
+      description: S3b. A's scheduler, whose fleet is the hub over the daemon's connection pool (UpstreamBroker), evaluates an item of B's direct session listed on the hub from B's upload; its claim on the hub is held at B (none on the hub); its Manager's decision goes to the hub and down B's reverse stream; B's recorder receives the answer exactly once, nothing is delivered on the hub or A, B's claim is released, and the scripted Manager is asked once over more than 60 s of simulated time.
+      status: passing
+      allowed_mocks: ScriptedManagerLlm behind a gate for A's Manager; TestTaskController for the recorders; one ManualWarmthClock for the three servers
+      negative_control: the red run on the S3 tree held no claim at B while A's Manager decided (the claim was taken on the hub); review mutations: the hub claiming locally instead of relaying, or keeping a claim beside the relayed one, each fail it
+    - test_name: e2e_the_hubs_manager_answers_a_direct_session_at_its_origin
+      file: crates/ah-server/tests/direct_upstream_m20.rs
+      description: S3b. The hub's own scheduler claims its direct session's item at B and delivers its decision down B's reverse stream; B's recorder receives the answer exactly once, the hub holds no claim and delivers nothing itself, and the Manager is asked once over more than 60 s of simulated time.
+      status: passing
+      allowed_mocks: ScriptedManagerLlm behind a gate for the hub's Manager; TestTaskController for the recorders
+      negative_control: the red run on the S3 tree held no claim at B while the hub's Manager decided (the scheduler claimed on the hub); review mutations: the scheduler treating the direct session as its own (claiming on the hub), or also claiming on the hub beside the origin, each fail it
+    - test_name: the_claim_requests_round_trip_with_the_spec_field_names
+      file: crates/ah-rest-server/src/daemon_channel.rs
+      description: S3b. The claimItem and releaseClaim request kinds serialize with the spec's field names, round-trip, name their session and get the short claim answer timeout.
+      status: passing
     - test_name: a_manager_on_one_daemon_answers_a_native_question_on_another_through_the_hub
       file: crates/ah-cli/tests/fleet_manager_substrate_fm25.rs
       description: S4. Real ah server hub, daemons A and B; B's consenting direct session asks a question in its TUI; A's Manager answers; B's agent receives the answer keystrokes.
@@ -2426,6 +2531,194 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - crates/ah-rest-server/src/fleet_upstream.rs, crates/ah-server/src/fleet_tasks.rs - the fleet upstream and its connection-pool implementation
     - crates/ah-rest-server/src/daemon_channel.rs, crates/ah-server/src/direct_upstream.rs - the hub-to-origin relay
     - crates/ah-rest-server/src/session_delivery.rs - delivering a decision
+
+*** Implementation Details
+    - S2 (2026-11-24, mgr-substrate): the scheduler reads
+      =inbox::scheduler_inbox_items= (this server's default inbox plus each
+      connected server's =FleetUpstream::inbox=, 5 s each). Items carry
+      =server= and the session's =manager= block (=WaitingItem=); the wire
+      =InboxItem= gained =requestId=, =manager= and =managerRole=, filled by
+      =wire_item= (the blocks read in one batched
+      =SessionStore::manager_requests= per organization, so the 5k-session
+      inbox read stays in its budget). A fleet item whose session this server
+      holds (=existing_session_ids_for_team=) is dropped, in the merged HTTP
+      inbox too; an id already listed is kept once (local first, servers by
+      name).
+      A degraded server's items keep their timer, claim and record, and are
+      not fired until it is read again; after a restart, a record of a
+      non-local session is kept while any server is degraded. The daemon
+      re-reads its fleet every 15 s.
+    - For a remote item the claim is taken on the owner
+      (=FleetUpstream::claim_item=, =release_item_claim=; the rest client's
+      =claim_inbox_item= treats =409= as =InboxClaimOutcome::Held=). It is a
+      lease: renewed halfway to each lapse while the Manager decides, and
+      asked for again just before delivery; the wait for the Manager is this
+      server's own =manager.claim-lifetime=. History is the owner's
+      =events/history= (=session_history=), consent and timing are
+      =item.manager=, =still_waiting= reads the owner's inbox (id, kind,
+      =requestId=). The Manager turn is admitted against this server's caps.
+      Only this scheduler's own claim is released on the owner.
+    - Claimant: =SchedulerClaimant= (a struct naming the server; a tenant
+      can be added as a further segment), wire =evaluation-scheduler:<id>=.
+      The id is a fresh UUID per server process, not the host device id,
+      which a hub and a daemon on one host under one user share. The spec
+      said "device id"; S1b amends it to "server instance id".
+    - Delivery to a remote owner was S3: in S2 a decided remote item ended
+      as =EvaluationOutcome::RemoteDeliveryUnavailable= (nothing delivered,
+      the point used up as for a deferral), never delivered locally. S3
+      replaced it with the delivery below.
+    - S3 (2026-11-25, mgr-substrate): =POST
+      /api/v1/sessions/{id}/manager-decision= (=handlers::manager_decision=;
+      contract =ah_rest_api_contract::manager_decision=:
+      =ManagerDecisionDelivery=, =ManagerDecisionAction= (the Manager's
+      =ManagerAction= wire form, mirrored because the contract crate cannot
+      depend on =ah-manager-agent=), =ManagerDecisionDeliveryResponse=,
+      =ManagerDecisionRefusal=). The route refuses an agent credential and a
+      UI credential (=data_auth::presents_ui_credential=) with =403=, checks
+      the body (=400=) and the session (=404=), and relays a direct
+      session's decision down its origin's reverse stream
+      (=DaemonChannelRequest::ManagerDecision=,
+      =DaemonChannels::request_manager_decision=), relaying the origin's
+      status and body, or =503 origin_unreachable= / =origin_no_answer=
+      with the operation id. Otherwise (and on the origin,
+      =manager_decision_here=, which never relays) the owner checks, in
+      order: an operation id already delivered answers as it did and
+      delivers nothing (=inbox_claims::DeliveredDecisions=, in memory like
+      the claims: a restart ends the claims, so a retry after one is refused
+      =claim_not_held=), while one in delivery, or reused for another item,
+      is a plain =409=; an item already answered (below) is =409
+      no_longer_waiting=; the claim is held by =claimant= (=409
+      claim_not_held=, the live claim named); the caller's inbox lists the
+      item with the same id, session, kind and =requestId= and a status that
+      does not end the wait (=409 no_longer_waiting=); the session's own
+      stored =manager= block, through =consent_boundary_from_categories=,
+      =for_gate= and =deadline_step=, permits the action (=200 deferred
+      not_consented=; a non-answer for a session held on its question is
+      =deferred held_on_question=). Then it rebuilds the =DecisionPoint=
+      from its own item and calls =session_delivery::deliver_manager_decision=.
+      It never runs the Manager.
+    - An item already answered (follow-up, 2026-11-25): a native-TUI
+      question's wait ends only when the recorder reports the session
+      resumed, so after a delivery the item stays listed with its claim
+      released, and a second scheduler could claim it and have a second
+      decision delivered. =DeliveredDecisions= (kept inside =InboxClaims=,
+      =InboxClaims::decisions=) records each item it delivered to by item
+      id and =requestId=: =begin= answers =Answered= for any further
+      decision, whatever its operation id or claimant (a retry under the
+      same operation id answers as it did only for the claimant that sent
+      it; the wait's own operation id is the same for every scheduler), and
+      =ItemInFlight= while another delivery to the item runs. The owner's
+      own scheduler records its local deliveries there too and does not
+      evaluate an answered item. The record goes when the item leaves the
+      inbox (=InboxClaims::end=, or a decision that finds it unlisted), the
+      newest 4096 kept. Red: =e2e_a_second_scheduler_cannot_answer_an_item_already_delivered=
+      got =200 delivered= for the second scheduler's decision. Review fix
+      (2026-11-25): a decision refused =no_longer_waiting= clears the record
+      only when no item of that id is listed any more; one naming another
+      request of a listed item had cleared it, and a following decision for
+      the parked request was delivered a second time (the same test, its
+      "another request" step).
+    - Stack (follow-up, 2026-11-25): S3 pushed 14 =ah-rest-server= tests
+      that passed on HEAD on the 2 MiB debug test thread over it (e.g.
+      =badge_forge_webhook test_forge_webhook_confirms_ah_attributed_pr_and_drops_external_prs=
+      needed between 2093056 and 2099200 bytes, by a =RUST_MIN_STACK=
+      bisection). Under gdb the overflow is in =Server::build_app='s
+      =Router::layer= (the class of issue 2026-11-21): each unoptimized
+      =Layer::layer= frame (about 59 KiB, a dozen deep) holds the middleware
+      stack by value, which holds =AppState= and its =ServerConfig= several
+      times over, so a field added to =ServerConfig= grows the stack by its
+      size times every copy, and =build_app='s own 417 KiB frame of route
+      builder temporaries sits under it. S3 had added
+      =ServerConfig::manager_decisions=: it now lives behind =InboxClaims='s
+      one =Arc= (=InboxClaims::decisions=), so =ServerConfig= is HEAD's size
+      again (each layer frame shrank 80 bytes); that alone left
+      =chat_matrix_thread_fetch= about 1 KiB over. The routes are now
+      assembled out of line (=Server::build_routes=, =#[inline(never)]=),
+      so their frame is gone before the router is layered: the two tests
+      now need 1824 and 1832 KiB, and all 14 pass on the default stack.
+    - On the origin, =direct_upstream.rs= answers =managerDecision= only for a
+      session it sends that server (=sent_to=, as =prompt=; =404
+      session_not_found= otherwise) through =LocalSessions::manager_decision=.
+    - =FleetUpstream= gained =deliver_manager_decision= and =prompt_session=,
+      implemented by =UpstreamBroker= over the pooled =fleet_client= and the
+      rest client's new =deliver_manager_decision= (=200= and =409= are
+      answers, =ManagerDecisionAnswer=) and existing =prompt_session=.
+    - The scheduler sends a decided remote item's action to the owner
+      (=ManagerItemEvaluator::deliver_on=, replacing
+      =RemoteDeliveryUnavailable=): =delivered= is =Delivered=, =deferred= is
+      =Deferred=, a =409= or an unreachable owner is =NotEvaluated= (retried
+      no sooner than =EVALUATION_RETRY=). Its operation id is the wait's own
+      (a UUIDv5 of the item id, kind and request id), so a decision sent
+      again for one wait after a lost answer is delivered at most once. Only
+      the decision is sent; nothing assumes where the Manager session ran.
+    - A daemon's =POST /sessions/{id}/prompt= for a session it does not hold
+      but its fleet index lists goes to that server's prompt route
+      (=FleetUpstream::prompt_session=), after the body is checked; the
+      server's answer, or refusal, is relayed.
+    - Until S3b (below), a scheduler's claim on a direct session's item was
+      taken on the hub, while the origin checks its own claims: such a
+      relayed decision was refused =claim_not_held= by the origin, and the
+      scheduler retried the item every =EVALUATION_RETRY=, asking its
+      Manager again each time.
+    - S3b (2026-11-26, mgr-substrate; the claim relay, moved forward from
+      S5): =DaemonChannelRequest::ClaimItem= / =ReleaseClaim= (=sessionId=,
+      =itemId=, =claimant=; the route takes no other lease field, the lease
+      is the origin's own =manager.claim-lifetime=), sent by
+      =DaemonChannels::request_claim_item= / =request_release_claim= with
+      the short =DAEMON_CLAIM_ANSWER_TIMEOUT= (4 s, under the scheduler's
+      5 s claim timeout). On the hub, =handlers::inbox::claim_inbox_item= and
+      =release_inbox_item_claim= find the waiting item's session in the
+      caller's inbox (the hub authorizes the caller before it relays); for a
+      direct session they relay and answer the origin's status and body
+      unchanged (=204= as =204=), or =503 origin_unreachable= /
+      =origin_no_answer=; the hub's own =InboxClaims= is not touched. On the
+      origin, =direct_upstream.rs= answers both kinds only for a session it
+      sends that server (=sent_to=, through =prompt_for_server=; =404
+      session_not_found= otherwise), through =LocalSessions::claim_item= /
+      =release_claim=, which =AppStateLocalSessions= serves with
+      =handlers::inbox::claim_inbox_item_here= /
+      =release_inbox_item_claim_here=: the local route's semantics (lease,
+      renewal by the same claimant, =409= with the holder, release only of
+      the named claimant's claim) on the origin's own claims, for an item of
+      that session waiting in its inbox, never relayed again. The evaluation
+      scheduler resolves where an item is claimed (=RemoteSite=: a connected
+      server, or, for a session in this server's direct-session table, its
+      origin) and claims, renews, re-checks before delivery, releases and
+      delivers there; for an origin through the daemon channel
+      (=claimItem=, =releaseClaim=, =managerDecision=), its history, consent
+      and wait still read from this server's uploaded copy. So the hub's own
+      scheduler claims a direct session's item at its origin, and a
+      daemon's scheduler claiming the item on the hub holds it at the
+      origin, where its relayed decision now finds the claim held. Red run:
+      behavioural, the four ah-server tests on the S3 tree (the claim was
+      taken on the hub, the origin held none; the not-sent session's claim
+      answered =200=). Spec precision (approval pending, 2026-11-26):
+      a renewal or release the hub cannot relay is answered =503= and
+      changes nothing at the origin, where the claim lapses on its own; a
+      relayed request without an answer is =503 origin_no_answer=; the hub's
+      own scheduler claims at the origin too.
+    - Tests: =fleet_manager_substrate_rest.rs= (the native question answered
+      across servers, the owner's claim, wait and consent refusals, the
+      at-most-once retry, the agent token refused, the fleet prompt, the
+      two-scheduler race), =direct_upstream_m20.rs= (the relay only for a
+      session sent there), the daemon-channel and contract round trips and
+      =handlers::manager_decision= unit tests. Red run: behavioural (the
+      route answered =404=, the scheduler delivered nothing, the daemon's
+      prompt answered =404=, the origin did not answer).
+    - Item identity: a direct session's item id on the hub is the origin's
+      (=wait_state_ingest.rs::a_direct_sessions_item_id_on_the_hub_is_its_origins=);
+      the fold takes the event's own timestamp, so nothing needed fixing.
+    - Tests: =fleet_manager_substrate_rest.rs= (the claim on the hub, the
+      item the hub holds claimed and the daemon's own session, the lease
+      renewal, a claim taken over (only its own released), a degraded
+      hub), =inbox_fleet_merge_rest.rs::e2e_daemon_inbox_serves_its_own_direct_session_once=,
+      and the =inbox_tests.rs= / =evaluation_scheduler_tests.rs= unit tests.
+      The red run was compile-level; the review turned each of these
+      falsifying mutations red: claiming locally, dropping the local-wins
+      filter (and the id dedupe), the HTTP merge's filter, releasing another
+      claimant's claim (route and scheduler), consent or history from the
+      local row, no renewal, evaluating a degraded server's item, delivering
+      a remote decision locally.
 
 ** FM26: The Conversation Router, "Send to … Instead" and the Start Page Setting
    :PROPERTIES:

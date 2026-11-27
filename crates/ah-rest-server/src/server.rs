@@ -1154,6 +1154,128 @@ impl Server {
             handlers::sessions::session_team_scope_middleware,
         );
 
+        // The routes are assembled out of line: the builder temporaries of
+        // their hundreds of routes make a frame of several hundred KiB in a
+        // debug build, which must not stay on the stack while the router is
+        // layered below, as deep as a test thread's 2 MiB allows (issues
+        // `2026-11-21-rest-task-harness-tests-overflow-their-stack-in-the-servers-router-layering.org`).
+        let (app, webui_state, novnc_state) = Self::build_routes(state, config, hosted_cell);
+        // Applied one layer per `Router::layer`, innermost first, which is the
+        // order a single `ServiceBuilder` of the same layers would give. A
+        // `ServiceBuilder` layers each route through nested `Stack::layer`
+        // frames that each hold the whole layered service by value; in a debug
+        // build their sum overflowed a 2 MiB test thread
+        // (issues/2026-11-21-rest-task-harness-tests-overflow-their-stack-in-the-servers-router-layering.org).
+        // `Router::layer` boxes each route back into a `Route` after every
+        // call, so each frame holds one layer over a boxed service.
+        let mut app = app
+            .layer(session_team_scope)
+            .layer(sdk_auth)
+            .layer(rate_limit)
+            .layer(tenant)
+            .layer(data_endpoint_auth)
+            .layer(cors)
+            .layer(compression)
+            .layer(trace)
+            .layer(request_metrics)
+            .layer(propagate_request_id)
+            .layer(set_request_id);
+
+        // Request-scoped, same-origin noVNC reverse proxy. Sits at the bare
+        // `/novnc/{request_id}/...` path (NOT under `/api/v1`) so the WebUI login
+        // card iframe and its VNC WebSocket are same-origin and pass the WebUI
+        // CSP. It resolves the live upstream noVNC bind from the request's own
+        // surface-registry entry at request time (enforcing the request
+        // `owner`, and for an approval request's surface the person credential
+        // of APR-AREQ6, which is why it carries the state), so it is merged here —
+        // after `with_state(state)` and crucially BEFORE the WebUI SPA fallback
+        // so `/novnc/*` is handled by the proxy rather than swallowed by the
+        // SPA's catch-all. Since M6 there is no global remote-view fallthrough.
+        // See `crate::handlers::novnc_proxy`.
+        let novnc = crate::handlers::novnc_proxy::router(novnc_state).layer(
+            axum::middleware::from_fn_with_state(
+                create_tenant_layer(novnc_tenant_config),
+                tenant_middleware,
+            ),
+        );
+        app = app.merge(novnc);
+
+        // When webui serving is enabled, merge the static asset router as a
+        // fallback so the API routes (/api/v1/...) always take precedence.
+        // The webui router is stateless (Router<()>), so we merge it after
+        // converting the main router to Router<()> via `with_state`.
+        if config.enable_webui {
+            let webui = crate::webui_assets::webui_router();
+            if hosted_cell.is_some() {
+                // The real hosted app is wrapped by `front_door_layer` below.
+                // Do not also apply the OSS readiness harness middleware here:
+                // that middleware validates a different, in-memory
+                // `__Host-ah_hosted_session` cookie and would reject every real
+                // PostgreSQL-backed `__Host-ah_session` user before the CSR
+                // bundle could load.
+                app = app.merge(webui);
+            } else {
+                app = app.merge(webui.layer(axum::middleware::from_fn_with_state(
+                    webui_state.clone(),
+                    handlers::hosted_platform::hosted_webui_access_middleware,
+                )));
+            }
+        }
+
+        // Session-Handles.md SH-AREQ7: every `/api/v1/sessions/{id}/…` route
+        // takes a handle or an id prefix where it takes a session id. The
+        // reference is resolved before routing, so the layer wraps the whole
+        // application as its fallback service: a route's `{id}` capture is
+        // fixed once the router has matched it. Single-user servers only (see
+        // `resolve_session_path_reference`).
+        if !matches!(config.deployment_mode, crate::DeploymentMode::MultiTenant) {
+            let resolver = axum::middleware::from_fn_with_state(
+                webui_state.clone(),
+                crate::session_handles::resolve_session_path_reference,
+            );
+            app = Router::new().fallback_service(tower::Layer::layer(&resolver, app));
+        }
+
+        // REAL-HOSTED surface: merge the DB-backed `platform_router` (from the
+        // forced-RLS hosted serving cell) onto the assembled app, then wrap the
+        // WHOLE app with the M15-G1 front-door layer. The platform router's
+        // request handlers run over the request-role serving pool the cell opened
+        // (NOT the server's own pool), so forced-RLS genuinely binds; its routes
+        // (auth/orgs/team/executors/usage/billing/sso/vault) do NOT collide with
+        // the agent-execution / enrollment / vm-session routes already mounted (see
+        // the route-collision audit in this file's module docs / the integration
+        // test). A public `/healthz` is added BEFORE the merge so the front-door
+        // layer (which treats it as public) never bounces an ingress liveness probe.
+        if let Some(cell) = hosted_cell {
+            app = app.route("/healthz", get(real_hosted_healthz));
+            app = app.merge(cell.router.clone());
+
+            // The front-door layer enforces the normative Worker-Contract behaviors
+            // on the DEPLOYABLE origin (audit finding M15-G1): alias hosts
+            // `308`-redirect to the canonical origin, an unauthenticated `/api/*`
+            // request gets JSON `401`, and a logged-out app-route browser
+            // navigation is redirected to the marketing site with a SIGNED
+            // return-target. The return-target signing key is DERIVED from the JWT
+            // secret (validated non-empty above) via the front-door KDF, so no
+            // separate secret needs provisioning.
+            let front_door = hosted_front_door_config(config);
+            app = ah_platform_api::front_door::front_door_layer(front_door, app);
+        }
+
+        app
+    }
+
+    /// The application's routes, with the state applied and before the
+    /// middleware stack ([`Self::build_app`]), and the two handles of the
+    /// state the routes merged after the stack take (the WebUI's and the
+    /// noVNC proxy's). Out of line, so its frame is gone before the router
+    /// is layered.
+    #[inline(never)]
+    fn build_routes(
+        state: AppState,
+        config: &ServerConfig,
+        hosted_cell: Option<&ah_platform_api::hosted_cell::HostedCell>,
+    ) -> (Router, AppState, AppState) {
         // API routes
         let api_routes = Router::new()
             // Health and status endpoints
@@ -2240,6 +2362,9 @@ impl Server {
                 "/sessions/:id/viewing",
                 put(handlers::inbox::put_session_viewing),
             )
+            // A Manager decision made on another server
+            // (specs/REST-Service/API.md § Deliver a Manager decision).
+            .merge(manager_decision_routes())
             .route(
                 "/sessions/:id/pause",
                 post(handlers::sessions::pause_session),
@@ -3883,109 +4008,7 @@ impl Server {
         if let Some(nr_router) = nr_router_opt {
             app = app.merge(nr_router);
         }
-        // Applied one layer per `Router::layer`, innermost first, which is the
-        // order a single `ServiceBuilder` of the same layers would give. A
-        // `ServiceBuilder` layers each route through nested `Stack::layer`
-        // frames that each hold the whole layered service by value; in a debug
-        // build their sum overflowed a 2 MiB test thread
-        // (issues/2026-11-21-rest-task-harness-tests-overflow-their-stack-in-the-servers-router-layering.org).
-        // `Router::layer` boxes each route back into a `Route` after every
-        // call, so each frame holds one layer over a boxed service.
-        let mut app = app
-            .layer(session_team_scope)
-            .layer(sdk_auth)
-            .layer(rate_limit)
-            .layer(tenant)
-            .layer(data_endpoint_auth)
-            .layer(cors)
-            .layer(compression)
-            .layer(trace)
-            .layer(request_metrics)
-            .layer(propagate_request_id)
-            .layer(set_request_id);
-
-        // Request-scoped, same-origin noVNC reverse proxy. Sits at the bare
-        // `/novnc/{request_id}/...` path (NOT under `/api/v1`) so the WebUI login
-        // card iframe and its VNC WebSocket are same-origin and pass the WebUI
-        // CSP. It resolves the live upstream noVNC bind from the request's own
-        // surface-registry entry at request time (enforcing the request
-        // `owner`, and for an approval request's surface the person credential
-        // of APR-AREQ6, which is why it carries the state), so it is merged here —
-        // after `with_state(state)` and crucially BEFORE the WebUI SPA fallback
-        // so `/novnc/*` is handled by the proxy rather than swallowed by the
-        // SPA's catch-all. Since M6 there is no global remote-view fallthrough.
-        // See `crate::handlers::novnc_proxy`.
-        let novnc = crate::handlers::novnc_proxy::router(novnc_state).layer(
-            axum::middleware::from_fn_with_state(
-                create_tenant_layer(novnc_tenant_config),
-                tenant_middleware,
-            ),
-        );
-        app = app.merge(novnc);
-
-        // When webui serving is enabled, merge the static asset router as a
-        // fallback so the API routes (/api/v1/...) always take precedence.
-        // The webui router is stateless (Router<()>), so we merge it after
-        // converting the main router to Router<()> via `with_state`.
-        if config.enable_webui {
-            let webui = crate::webui_assets::webui_router();
-            if hosted_cell.is_some() {
-                // The real hosted app is wrapped by `front_door_layer` below.
-                // Do not also apply the OSS readiness harness middleware here:
-                // that middleware validates a different, in-memory
-                // `__Host-ah_hosted_session` cookie and would reject every real
-                // PostgreSQL-backed `__Host-ah_session` user before the CSR
-                // bundle could load.
-                app = app.merge(webui);
-            } else {
-                app = app.merge(webui.layer(axum::middleware::from_fn_with_state(
-                    webui_state.clone(),
-                    handlers::hosted_platform::hosted_webui_access_middleware,
-                )));
-            }
-        }
-
-        // Session-Handles.md SH-AREQ7: every `/api/v1/sessions/{id}/…` route
-        // takes a handle or an id prefix where it takes a session id. The
-        // reference is resolved before routing, so the layer wraps the whole
-        // application as its fallback service: a route's `{id}` capture is
-        // fixed once the router has matched it. Single-user servers only (see
-        // `resolve_session_path_reference`).
-        if !matches!(config.deployment_mode, crate::DeploymentMode::MultiTenant) {
-            let resolver = axum::middleware::from_fn_with_state(
-                webui_state.clone(),
-                crate::session_handles::resolve_session_path_reference,
-            );
-            app = Router::new().fallback_service(tower::Layer::layer(&resolver, app));
-        }
-
-        // REAL-HOSTED surface: merge the DB-backed `platform_router` (from the
-        // forced-RLS hosted serving cell) onto the assembled app, then wrap the
-        // WHOLE app with the M15-G1 front-door layer. The platform router's
-        // request handlers run over the request-role serving pool the cell opened
-        // (NOT the server's own pool), so forced-RLS genuinely binds; its routes
-        // (auth/orgs/team/executors/usage/billing/sso/vault) do NOT collide with
-        // the agent-execution / enrollment / vm-session routes already mounted (see
-        // the route-collision audit in this file's module docs / the integration
-        // test). A public `/healthz` is added BEFORE the merge so the front-door
-        // layer (which treats it as public) never bounces an ingress liveness probe.
-        if let Some(cell) = hosted_cell {
-            app = app.route("/healthz", get(real_hosted_healthz));
-            app = app.merge(cell.router.clone());
-
-            // The front-door layer enforces the normative Worker-Contract behaviors
-            // on the DEPLOYABLE origin (audit finding M15-G1): alias hosts
-            // `308`-redirect to the canonical origin, an unauthenticated `/api/*`
-            // request gets JSON `401`, and a logged-out app-route browser
-            // navigation is redirected to the marketing site with a SIGNED
-            // return-target. The return-target signing key is DERIVED from the JWT
-            // secret (validated non-empty above) via the front-door KDF, so no
-            // separate secret needs provisioning.
-            let front_door = hosted_front_door_config(config);
-            app = ah_platform_api::front_door::front_door_layer(front_door, app);
-        }
-
-        app
+        (app, webui_state, novnc_state)
     }
 
     /// Report every REST request to `observer`, from its arrival until its
@@ -5087,6 +5110,20 @@ fn usage_summary_routes() -> Router<AppState> {
             get(handlers::usage_summary::get_usage_summary),
         )
         .route("/sessions/:id/watch", get(handlers::watch::watch_session))
+}
+
+/// The Manager decision route, relative to `/api/v1`
+/// (`specs/REST-Service/API.md` § Deliver a Manager decision): a decision a
+/// Manager's scheduler on another server made about one of this server's
+/// sessions. Built in a function of its own, like [`account_switch_routes`],
+/// so its router temporaries do not enlarge `build_app`'s frame, which debug
+/// builds keep close to a test thread's stack size.
+#[inline(never)]
+fn manager_decision_routes() -> Router<AppState> {
+    Router::new().route(
+        "/sessions/:id/manager-decision",
+        post(handlers::manager_decision::deliver_manager_decision),
+    )
 }
 
 /// The operator-initiated account switch, relative to `/api/v1`

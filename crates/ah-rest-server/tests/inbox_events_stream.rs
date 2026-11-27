@@ -364,3 +364,116 @@ async fn the_inbox_stream_takes_the_inbox_credentials_and_notifies_on_one_connec
         "an executor-only change sends no inbox frame"
     );
 }
+
+/// HHP-M3 (`specs/REST-Service/API.md` § The inbox stream; § Claim an inbox
+/// item). A claim taken on this server's own item, its renewal and its
+/// release each wake the inbox stream at once: a `changed` frame for the
+/// claim, naming the item, well within the stream's 30 s re-read without a
+/// signal.
+///
+/// @spec specs/REST-Service/API.md#inbox-stream
+#[tokio::test]
+async fn a_claim_taken_renewed_and_released_here_wakes_the_inbox_stream() {
+    let mut log = TestLog::new("a_claim_wakes_the_inbox_stream");
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("bind addr"),
+        deployment_mode: DeploymentMode::SingleUser,
+        acp: AcpConfig {
+            enabled: false,
+            bind_addr: "127.0.0.1:0".parse().expect("acp addr"),
+            ..AcpConfig::default()
+        },
+        ..ServerConfig::default()
+    };
+    let harness = RestHarness::start_with_config(Arc::new(TestTaskController::new()), config).await;
+    let client = reqwest::Client::new();
+    let url = |path: &str| format!("{}/api/v1{path}", harness.rest_url);
+    let mut frames = Frames::new(client.get(url("/inbox/events")).send().await.expect("stream"));
+    assert_eq!(frames.next(Duration::from_secs(10)).await.event, "resync");
+
+    let session_id = harness
+        .session_store
+        .create_session(&RestHarness::sample_task_request())
+        .await
+        .expect("create a session")
+        .into_iter()
+        .next()
+        .expect("a session");
+    let mut session = harness
+        .session_store
+        .get_session(&session_id)
+        .await
+        .expect("read")
+        .expect("the session");
+    session.session.status = SessionStatus::Running;
+    harness
+        .session_store
+        .update_session(&session_id, &session)
+        .await
+        .expect("run it");
+    harness
+        .session_store
+        .add_session_event(&session_id, question("Which branch?"))
+        .await
+        .expect("the question");
+    let item = loop {
+        let frame = frames.next(Duration::from_secs(40)).await;
+        log.line(format!("frame: {} {}", frame.event, frame.data));
+        if let Some(item) = frame.data["entered"].as_array().and_then(|items| items.first()) {
+            break item.as_str().expect("an item id").to_string();
+        }
+    };
+
+    let claim = |claimant: &'static str| {
+        client
+            .post(url(&format!("/inbox/items/{item}/claim")))
+            .json(&serde_json::json!({ "claimant": claimant }))
+            .send()
+    };
+    let release = |claimant: &'static str| {
+        client
+            .delete(url(&format!("/inbox/items/{item}/claim")))
+            .query(&[("claimant", claimant)])
+            .send()
+    };
+
+    assert_eq!(
+        claim("evaluation-scheduler:one").await.expect("claim").status(),
+        200
+    );
+    claim_frame(&mut frames, &mut log, &item, "the claim").await;
+    // A renewal moves the lease, which the stream reports as a claim change.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(
+        claim("evaluation-scheduler:one").await.expect("renew").status(),
+        200
+    );
+    claim_frame(&mut frames, &mut log, &item, "the renewal").await;
+    assert_eq!(
+        release("evaluation-scheduler:one").await.expect("release").status(),
+        204
+    );
+    claim_frame(&mut frames, &mut log, &item, "the release").await;
+}
+
+/// The first `changed` frame naming `item`'s claim, for `reason: claim`,
+/// within 10 s (the stream re-reads without a signal only after 30 s).
+async fn claim_frame(frames: &mut Frames, log: &mut TestLog, item: &str, what: &str) {
+    let until = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let left = until.saturating_duration_since(tokio::time::Instant::now());
+        let frame = frames.next(left).await;
+        log.line(format!("{what}: {} {}", frame.event, frame.data));
+        let names_item = frame.data["claims"]
+            .as_array()
+            .is_some_and(|claims| claims.iter().any(|claimed| claimed == item));
+        if frame.event == "changed" && names_item {
+            assert!(
+                frame.data["reasons"].as_array().expect("reasons").iter().any(|r| r == "claim"),
+                "{what}: the frame says why: {}",
+                frame.data
+            );
+            return;
+        }
+    }
+}

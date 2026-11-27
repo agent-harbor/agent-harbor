@@ -16213,6 +16213,24 @@
           "kind": {
             "$ref": "#/components/schemas/InboxItemKind"
           },
+          "manager": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ManagerRequest",
+                "description": "The session's `manager` block (`--auto-answer`,\n`--auto-answer-timing`), when it has one."
+              }
+            ]
+          },
+          "managerRole": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The `ah.manager.role` label of a Manager's own session."
+          },
           "position": {
             "type": "integer",
             "format": "int32",
@@ -16229,6 +16247,13 @@
               "null"
             ],
             "description": "The question's text, for a blocked question."
+          },
+          "requestId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The request the agent parked under, when it named one: the feedback\nrequest an answer to the item resolves (not an LLM request id). A\nManager's scheduler on another server reads it, and so this and the\ntwo fields below (`specs/Inbox-Prioritization.md` § \"A fleet's inbox\nthrough the local daemon\")."
           },
           "server": {
             "type": [
@@ -23300,6 +23325,17 @@
                   {
                     "$ref": "#/components/schemas/LlmProviderConfig",
                     "description": "LLM provider configuration for agent execution.\n\nWhen set, the executor uses this to configure agent environment variables:\n- OpenCode/Codex: `OPENAI_BASE_URL`, `OPENAI_API_KEY`/`CODEX_API_KEY`\n- Claude Code: `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`\n- Goose: `OPENAI_HOST`, `OPENAI_API_KEY`"
+                  }
+                ]
+              },
+              "manager": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/ManagerRequest",
+                    "description": "The session's `manager` block (its consent to the Manager and its\ntiming mode), as its own server stores it: present on a single\nsession (`GET /api/v1/sessions/{id}`) whose task stored one, absent\non a list item and on every other answer. Another server's evaluation\nscheduler reads it from here when it evaluates the session's item\n(`specs/Manager-Agent.md` § The evaluation scheduler, \"Sessions on\nother servers\")."
                   }
                 ]
               },

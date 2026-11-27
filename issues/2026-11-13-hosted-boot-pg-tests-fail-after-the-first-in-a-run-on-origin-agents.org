@@ -53,3 +53,30 @@
   =issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org=).
   The run used the =repro-workspace= dev shell under the command-trace shim.
 
+
+* Additional evidence, 2026-11-24 (based on 8ef86f79ff0, nixos-ci-bare-003)
+
+  Still failing on Linux x86_64 (nixos-ci-bare-003), debug build, in a full
+  =just test-rust-package ah-rest-server= run of the =mgr-substrate= branch
+  (based on =origin/agents= 8ef86f79ff0, with FM25 S2 uncommitted), and in a
+  rerun of only the failed tests on that tree and on a clean worktree without
+  those changes: 80 tests, failing in all three runs.
+
+  - =hosted_boot_pg=, 47 tests, at their migration step:
+    "prepare the product catalog and platform roles: PlatformMigration" (32,
+    e.g. =hosted_byo_acp_session_new_binds_the_callers_org_and_is_placed=,
+    panicking at =hosted_boot_pg.rs:10485=), "product/platform one-shot
+    preparation must succeed: PlatformMigration" (9), "full-current one-shot
+    must create product schema + prepare platform: PlatformMigration" (2),
+    "prepare additive product catalog and platform roles:
+    PlatformMigration" (2), "prepare product catalog and authoritative
+    platform security layer: PlatformMigration" (1), "prepare product
+    catalog and authoritative restricted-role policy: PlatformMigration" (1).
+  - =hosted_rls_boot=, 33 tests: "one-shot product + platform migration:
+    PlatformMigration".
+
+  The same runs had about 237 debug-build stack overflows (SIGABRT) across
+  the package, the first of them early in the run (test 4 of 354 in the
+  rerun, =account_limits_api=), so these runs cannot tell the cascade this
+  issue describes from a failure of each test on its own. Not investigated
+  further.
