@@ -1,0 +1,34 @@
+#+TITLE: The interpose supervisor's unit tests time out on macOS under the test runner
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: agent-harbor =origin/agents= @ =60378c3a4e0= (unpatched) and with the WA3b slice-9 diff, m3 (macOS 26.5.1, arm64), =just test-rust-package-focused ah-fs-snapshots-daemon --lib -E 'test(/interpose_manager/)'=
+  :area: =crates/ah-fs-snapshots-daemon/src/interpose_manager.rs= (=platform::tests=, the stub-daemon tests)
+  :owner: =milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org= WA3b (the supervisor's macOS cells; the 2026-11-26 slice-7 entries record them passing on m3)
+  :severity: medium (seven supervisor tests are red on macOS under the runner, so they cannot show a macOS regression)
+  :END:
+
+* Observed
+
+  Under =just test-rust-package-focused= on m3 the seven
+  =interpose_manager::platform::tests= cells that mount the stub daemon
+  (=mount_and_unmount_stub_daemon=, =mount_respects_socket_hint=,
+  =a_second_session_leaves_the_first_running=, ...) fail with
+  =ReadyTimeout(10s)= after 10-12 s each: 0 of 7 pass with the slice-9 diff,
+  and 0 or 2 of 7 on unpatched =origin/agents= (two runs, the same session).
+  The same test binary run directly (=--exact ... mount_and_unmount_stub_daemon=)
+  passes in 5.5-10.7 s, also with a long =TMPDIR= like the runner's.
+
+* Expected
+
+  A unit test of the supervisor passes or fails the same way under the
+  runner and run directly. =wait_until_ready= gives the stub 10 s; the stub
+  only creates its socket file.
+
+* Next step
+
+  Capture the stub's stderr and the supervisor's log under the runner (the
+  supervisor logs "failed to spawn" and restarts at =warn!=), and time the
+  spawn: the direct runs are already close to the 10 s limit.

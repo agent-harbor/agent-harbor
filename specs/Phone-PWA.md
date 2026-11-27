@@ -1,0 +1,169 @@
+---
+title: Phone PWA
+status: Draft
+last_updated: 2026-11-27
+---
+
+# Phone PWA
+
+<!-- cspell:words WebAPK VAPID CallKit PushKit CallStyle -->
+
+> **Status:** ☐ Planned. Plan: [Agent Harbor Phone](../milestones/2026-11-27-Agent-Harbor-Phone.milestones.org).
+
+_Approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr, from the phone proposal of the
+same day)._
+
+## Summary
+
+The hub's WebUI is installable on a phone as a progressive web app: a Home Screen icon that
+opens the WebUI full-screen, receives push notifications, opens an incoming call when the user
+taps it, and records rough voice notes in one tap. It needs no app store and no developer
+account. Ringing a locked phone, the iOS Action Button and the Android Quick Settings tile need
+the native shell ([The Native Shell](#the-native-shell-p2)).
+
+## Goals
+
+- One WebUI on every device: the PWA is the hub's WebUI, not a second app.
+- Notifications and calls reach the phone when the app is closed.
+- A voice note is at most two taps from the Home Screen and never waits for an answer.
+
+## Non-Goals
+
+- Call behaviour and the call surfaces: [Voice-Channel.md](Voice-Channel.md), and
+  [WebUI-PRD.md](WebUI-PRD.md) § Incoming Calls.
+- Which sink a notification takes: [Notification-Routing.md](Notification-Routing.md).
+- Offline use of tasks and sessions: the service worker caches only the app shell.
+
+## Platforms
+
+|                                 | Android (Chrome)                          | iOS / iPadOS (Safari)                                                                      |
+| ------------------------------- | ----------------------------------------- | ------------------------------------------------------------------------------------------ |
+| Install                         | Chrome's install prompt, or menu → Install app | Share → Add to Home Screen (no prompt; the WebUI shows a guide)                       |
+| Push                            | Yes, with the app closed                  | Only when installed, iOS 16.4+; permission only from a user action                         |
+| Notification actions            | Yes (Answer, Decline)                     | No: a tap opens the target                                                                 |
+| Icon shortcut "New voice note"  | Manifest `shortcuts` (long-press the icon) | None: the capture page is one tap inside the app; an iOS Shortcut can open its URL        |
+| Audio during a call             | In the foreground                         | In the foreground; it stops when the screen locks or the app leaves the foreground         |
+| Badge                           | Badging API                               | Badging API (installed only)                                                               |
+
+Sources: [WebKit, Web Push for Web Apps on iOS and iPadOS](https://webkit.org/blog/13878/web-push-for-web-apps-on-ios-and-ipados/);
+[MDN, Web app manifest `shortcuts`](https://developer.mozilla.org/en-US/docs/Web/Manifest/Reference/shortcuts);
+[web.dev, WebAPKs on Android](https://web.dev/articles/webapks);
+[WebKit bug 198277](https://bugs.webkit.org/show_bug.cgi?id=198277) (audio in a backgrounded standalone web app).
+
+## The Origin
+
+The PWA is bound to one HTTPS origin: its install, service worker, push subscription and
+sign-in all belong to it. So the hub has **one** name that phones use both at home and away,
+with a certificate the phone's stock browser trusts without installing a root. A second name for
+the same hub is a second app to the phone. The origin is configured once (`[webui] public_origin`)
+and the manifest's `start_url`, `scope` and `id` are relative to it.
+
+## The Manifest
+
+Served at `/manifest.webmanifest` (`application/manifest+json`) and linked from `index.html`:
+
+- `id` and `start_url` `/`, `scope` `/`, `display` `standalone`, `name` "Agent Harbor",
+  `short_name` "Harbor", and `theme_color` / `background_color` from the brand tokens;
+- icons at 192 and 512 px, `any` and `maskable`, plus a 180 px `apple-touch-icon`, generated from
+  the app-icon master;
+- `shortcuts`: "New voice note" → `/notes/new?source=shortcut`, and "Inbox" → `/inbox`.
+
+Reference: [W3C, Web Application Manifest](https://www.w3.org/TR/appmanifest/).
+
+## The Service Worker
+
+One worker at `/sw.js` (scope `/`, served `Cache-Control: no-cache`, `Service-Worker-Allowed: /`):
+
+- **Cache:** the app shell only (the CSR bundle's hashed assets and `index.html`), versioned by
+  the bundle hash. It never caches an `/api/` response. A new bundle activates on the next launch.
+- **Push:** shows each push ([Push](#push)), and closes a shown notification on a retract.
+- **Click:** focuses an open window of the app or opens one at the push's `url`.
+- **Notes:** uploads queued notes when the network returns ([Voice Notes on the Phone](#voice-notes-on-the-phone)).
+
+Reference: [W3C, Service Workers](https://www.w3.org/TR/service-workers/).
+
+## Push
+
+Delivered by Notification-Routing's Push sink over Web Push
+([RFC 8030](https://www.rfc-editor.org/rfc/rfc8030), encrypted per
+[RFC 8291](https://www.rfc-editor.org/rfc/rfc8291), authenticated per
+[RFC 8292](https://www.rfc-editor.org/rfc/rfc8292) VAPID). The PWA:
+
+1. asks for notification permission only from the user's action in Settings → Notifications →
+   "This device" (never on load);
+2. subscribes with the hub's VAPID public key and registers the subscription with a device label
+   the user can edit;
+3. lists the user's devices in Settings, each removable, with "Send a test notification".
+
+A push carries `{v, kind, id, tag, title, body, url, actions?, badge?}`, where `kind` is
+`notification`, `call` or `retract`. A push never carries secrets or session content beyond
+`title` and `body`, which are written for a lock screen. A retract closes the notification with
+the same `tag`, which is how a call answered elsewhere stops showing on the phone.
+
+## Calls on the Phone
+
+- A call reaches the PWA as a `call` push: "Agent Harbor is calling: <situation>". Answer and
+  Decline are actions on Android; on iOS a tap opens the call page.
+- The call page is WebUI-PRD § Incoming Calls' ring and in-call panel, laid out full-screen
+  below 584 px with touch targets of at least 44 px. The microphone is asked on the first Answer.
+- The phone is "reachable" for routing while it has a live subscription
+  ([Voice-Channel.md](Voice-Channel.md) § Whereabouts).
+- The PWA can't ring a locked phone and its audio stops in the background on iOS. The call page
+  says so on a phone, and the call shows "reconnecting" when the app returns. A locked-phone ring
+  is the native shell's.
+
+## Voice Notes on the Phone
+
+`/notes/new` is the rough-note capture surface of
+[Communication-Channels.md](Communication-Channels.md#rough-notes):
+
+- Opened from the shortcut, it is ready to record; one tap starts and one tap stops (a second
+  design, hold-to-record, is a setting). It shows the elapsed time and a level meter.
+- On stop it shows "Noted" and vibrates briefly where the platform allows. Nothing is read back.
+- The audio is uploaded at once. Offline, it waits in the browser's storage (IndexedDB) and is
+  uploaded by the service worker or the next launch; the phone deletes its copy when the hub
+  acknowledges it. A note is never lost by closing the app.
+- The microphone opens only while recording, on the user's tap.
+
+## Sign-In
+
+An installed app on iOS has its own storage, separate from Safari, so the user signs in once
+inside it. Sign-in on a phone defaults "Keep me signed in" to on. Opening from a notification is
+a same-origin navigation, so the `SameSite=Strict` cookie is sent.
+
+## Security
+
+- `Permissions-Policy: camera=(), microphone=(self), geolocation=()`: the hub's own pages may ask
+  for the microphone; embedded frames may not.
+- The push subscription endpoints take the same cookie and same-origin checks as every other
+  cookie-authenticated write.
+
+## Testing
+
+- Playwright projects with mobile emulation: Chromium as "Pixel 7" and WebKit as "iPhone 13".
+- Pushes are delivered to the real service worker through CDP `ServiceWorker.deliverPushMessage`.
+  The sink's encryption is checked against a local RFC 8030 endpoint.
+- The microphone is Chromium's fake capture fed with a `say -o` WAV.
+- Real phones verify what emulation can't: the vendor push path, the install, and iOS audio when
+  the screen locks.
+
+## The Native Shell (P2)
+
+A later phase wraps the same WebUI in Capacitor. It adds:
+
+- CallKit with PushKit on iOS, and Core-Telecom with a CallStyle notification and a full-screen
+  intent on Android, so a call rings a locked phone;
+- an App Intent (Action Button, Shortcuts) and an Android Quick Settings tile for a voice note;
+- background audio for a call in progress.
+
+The shell loads the hub origin, and its native parts call the same REST endpoints. It needs an
+Apple Developer Program membership (push, PushKit, TestFlight), a Play Console account and a
+Firebase project for FCM, which are the operator's to open.
+
+## Cross-References
+
+- [Communication-Channels.md](Communication-Channels.md#rough-notes) — rough notes.
+- [Voice-Dictation-Intents.md](Voice-Dictation-Intents.md#distilling-notes) — distilling notes.
+- [Notification-Routing.md](Notification-Routing.md) — the Push sink.
+- [Voice-Channel.md](Voice-Channel.md) — calls.
+- [REST-Service/API.md](REST-Service/API.md) § Voice Input, TTS, and Calls — the notes endpoints.

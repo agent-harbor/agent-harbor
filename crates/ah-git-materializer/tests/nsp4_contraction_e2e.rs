@@ -72,8 +72,9 @@ use ah_project_materializer::{
 };
 use ah_repo::test_helpers::multi_repo::WorkspaceFixture;
 use ah_rest_api_contract::ContractContraction;
+use ah_rest_server::subset_operations::AhSubsetOperations;
 use ah_session_subset::{
-    CowProvider, ExecutorPlacement, PublishedSessionSubset, SelectionIsolation, ZfsDaemonProvider,
+    ExecutorPlacement, PublishedSessionSubset, SelectionIsolation, SubsetOperations,
 };
 use ah_starting_point::local_image_adapter::{OciLayerSource, OciLayoutImageBuilder};
 use serde_json::json;
@@ -163,6 +164,35 @@ fn zfs_test_environment(log: &mut TestLog) -> (PathBuf, DaemonClient) {
     (mountpoint, client)
 }
 
+/// The production session-subset operations (WA3b): this checkout's `ah`,
+/// which reaches the test snapshots daemon the test runner selected
+/// (`ah snapshot create`, `ah branch create --from-snapshot`, `ah branch
+/// exec`, `ah branch delete`, `ah snapshot delete`).
+fn subset_operations() -> Arc<dyn SubsetOperations> {
+    Arc::new(AhSubsetOperations::new(
+        ah_test_paths::require_workspace_binary("ah"),
+    ))
+}
+
+/// The ZFS objects `views` owns through `ah`: each instance branch's clone
+/// (`…-ah_branch_<id>`) and each baseline's snapshot (`<dataset>@<name>`).
+fn zfs_objects_of(views: &ah_session_subset::SessionSubsetStore) -> Vec<String> {
+    let mut objects: Vec<String> = views
+        .instances()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|record| record.branch_id.map(|id| format!("ah_branch_{id}")))
+        .collect();
+    objects.extend(
+        views
+            .baselines()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|b| b.snapshot_native),
+    );
+    objects
+}
+
 fn zfs_names_containing(needle: &str) -> Vec<String> {
     let output = std::process::Command::new("zfs")
         .args(["list", "-H", "-t", "filesystem,snapshot", "-o", "name"])
@@ -212,7 +242,6 @@ struct Ws {
     /// log, fresh stores.
     work: tempfile::TempDir,
     dirs: PreparerDirs,
-    client: DaemonClient,
     tenant: String,
     /// A token unique to this run, part of every marker.
     token: String,
@@ -266,7 +295,7 @@ fn workspace(log: &mut TestLog) -> Ws {
 /// declared in the workspace's membership.
 fn workspace_with_dependencies(log: &mut TestLog, dependencies: &[(&str, &str)]) -> Ws {
     assert!(ah_repo::test_helpers::git_available(), "git is required");
-    let (mountpoint, client) = zfs_test_environment(log);
+    let (mountpoint, _client) = zfs_test_environment(log);
     let mut builder = WorkspaceFixture::builder();
     for member in MEMBERS {
         builder = builder.member(member);
@@ -325,7 +354,6 @@ fn workspace_with_dependencies(log: &mut TestLog, dependencies: &[(&str, &str)])
         zfs,
         work,
         dirs,
-        client,
         tenant: format!("org-nsp4-{}", std::process::id()),
         token,
     }
@@ -363,9 +391,7 @@ fn materializer(dirs: &PreparerDirs) -> ProjectMaterializerPreparer {
 fn preparer(ws: &Ws, mode: CacheMode) -> Preparer {
     let state = PreparationState::open(ws.state_dir()).expect("state");
     let backend = shipped_backend(&state, mode).expect("backend");
-    let owner = std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "ah-local".into());
-    let provider: Arc<dyn CowProvider> =
-        Arc::new(ZfsDaemonProvider::new(ws.client.clone(), owner, 3600));
+    let provider = subset_operations();
     let views = ah_session_subset::SessionSubsetStore::new(state.subsets_dir(), Some(provider))
         .expect("views");
     Preparer::new(
@@ -466,6 +492,7 @@ fn teardown(preparer: &Preparer, log: &mut TestLog) {
         }
     }
     let baselines: Vec<String> = views.baselines().unwrap().into_iter().map(|b| b.id).collect();
+    let objects = zfs_objects_of(views);
     let report = views.cleanup(&baselines).unwrap();
     log.line(format!("teardown: {report:?}"));
     assert_eq!(
@@ -473,8 +500,8 @@ fn teardown(preparer: &Preparer, log: &mut TestLog) {
         baselines.len(),
         "{report:?}"
     );
-    for id in &baselines {
-        let leftovers = zfs_names_containing(&format!("ah_wa3_{id}"));
+    for object in &objects {
+        let leftovers = zfs_names_containing(object);
         assert!(leftovers.is_empty(), "left behind: {leftovers:?}");
     }
 }
@@ -547,7 +574,13 @@ fn scan_locations(
     let snapshot = ws
         .mountpoint
         .join(".zfs/snapshot")
-        .join(format!("ah_wa3_{}", baseline.id))
+        .join(
+            baseline
+                .snapshot_native
+                .as_deref()
+                .and_then(|name| name.split('@').nth(1))
+                .expect("a ZFS snapshot"),
+        )
         .join(relative);
     // The publication's baseline (the full one) is the developer's copy of
     // the excluded repository on every path.
@@ -1502,8 +1535,11 @@ async fn cut_dependency_case(mode: CacheMode, recipe: &str, expected_path: fn(&C
         records_before,
         "no new artifact record"
     );
-    let clones = zfs_names_containing(&format!("ah_wa3_{session_id}"));
-    assert!(clones.is_empty(), "no clone: {clones:?}");
+    let instances = preparer.views().instances().unwrap();
+    assert!(
+        instances.iter().all(|record| record.session_id != session_id),
+        "no instance, so no branch: {instances:?}"
+    );
 
     // Negative control: removing the independent beta starts a session on
     // the path of the mode.

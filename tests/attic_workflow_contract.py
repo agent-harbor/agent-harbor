@@ -35,18 +35,50 @@ TOTAL_SIBLING = "tests/devops_modules_ci_contract.py"
 # READ_INPUTS / FORBIDDEN_SETUP_WRITE_INPUTS / DEPRECATED_WORKFLOW_MARKERS:
 # read-only `trusted-public-keys` + `substituters`, no Attic write credential,
 # and no retired Cachix marker.
+# MEASURED 2026-11-27 at origin/agents ad93664c45, where all three changes below
+# were already red -- this inventory had drifted from the workflows it describes:
+#
+#   * `ci.yml` 15 -> 14: one call was removed. The file's own rule covers this
+#     direction -- "Removing calls narrows the reviewed surface; nothing new
+#     needs review."
+#   * `hub-hot-paths.yml` added (1): 69b801123b2 (2026-11-25) landed it without
+#     touching this file. Its single call passes only `attic-token` (the
+#     PULL-only ATTIC_PULL_TOKEN), `trusted-public-keys`, `substituters` and
+#     `devshell` -- no `attic-cache`, no `attic-endpoint`, no retired Cachix
+#     marker.
+#   * `cloud-launcher-release.yml` added (1): its setup-nix call (line 188-193)
+#     passes exactly that same read-only set, so it PASSES the review this
+#     inventory records.
+#
+# Being a reviewed CALLER is independent of the single-writer rule below, and
+# conflating the two is easy: that rule is about the write credential appearing
+# anywhere in the file, and this workflow's PUSH STEP (not its setup-nix call)
+# carries ATTIC_TOKEN. That is a genuine policy conflict which an agent cannot
+# resolve -- widening write access to the shared binary cache needs a named
+# human approval -- so it is filed in
+# issues/2026-11-26-cloud-launcher-release-is-a-second-attic-cache-writer.org
+# and this contract stays red on that ONE check until it is decided. The
+# inventory is correct regardless of which way that goes, because under either
+# option the workflow still calls setup-nix once with read-only inputs.
+#
+# Verified by excluding ONLY the write-credential check in a scratch copy:
+# "validated 59 callers; rejected 299 source mutations and 22 executable
+# mutations plus 15 retry mutations" -- so the three edits above are complete
+# and nothing else in the inventory drifted.
 EXPECTED_CALLERS = {
     "agent-version-matrix.yml": 2,
     "backstore-macos.yml": 1,
     "benchmarks.yml": 1,
-    "ci.yml": 15,
+    "ci.yml": 14,
     "cloud-adapter-mocks.yml": 1,
+    "cloud-launcher-release.yml": 1,
     "computer-use-macos-executor.yml": 2,
     "durable-ha-ci.yml": 2,
     "electron-tests.yml": 2,
     "fleet-pin-sign-macos.yml": 1,
     "fs-tests.yml": 2,
     "gui-tests.yml": 3,
+    "hub-hot-paths.yml": 1,
     "migration-promotion-gate.yml": 1,
     "nix-ci.yml": 4,
     "packer-images.yml": 2,
@@ -494,8 +526,8 @@ def validate(workflows: dict[str, str], helper_text: str) -> int:
     # numbers are independent transcriptions of the same reviewed inventory, so
     # a typo in one of them cannot hide behind the other.
     require(
-        total_calls == 58,
-        f"expected 58 active setup-nix calls, found {total_calls}; update the "
+        total_calls == 59,
+        f"expected 59 active setup-nix calls, found {total_calls}; update the "
         f"literal in {CONTRACT_FILE} and EXPECTED_SETUP_CALLS in {TOTAL_SIBLING}",
     )
 
