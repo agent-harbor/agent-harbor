@@ -125,6 +125,14 @@ pub struct SessionLifecycleEvent {
     #[serde(default)]
     #[cfg_attr(feature = "utoipa", schema(value_type = String, example = "cli"))]
     pub origin_front_end: ah_domain_types::OriginFrontEnd,
+    /// The machine the session runs on ([`crate::Session`]'s
+    /// `workspace.host`), when known: what a direct registration names, or
+    /// the daemon's own device name for a session it runs. Lets a federated
+    /// daemon show where a fleet session runs, not only which server lists
+    /// it (FES-AREQ10; `specs/Session-Lifecycle.md` § Every Session on the
+    /// Lifecycle Feed, "Through the local daemon").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     /// When the server recorded the change.
     pub at: DateTime<Utc>,
 }
@@ -151,6 +159,7 @@ impl SessionLifecycleEvent {
             ended_at: session.ended_at,
             executor: None,
             origin_front_end: session.origin_front_end.clone(),
+            host: session.workspace.host.clone(),
             at,
         }
     }
@@ -304,6 +313,7 @@ mod tests {
             ended_at: None,
             executor: Some("exec-1".to_string()),
             origin_front_end: ah_domain_types::OriginFrontEnd::AhLite,
+            host: None,
             at: DateTime::<Utc>::from_timestamp(1_700_000_000, 0).expect("timestamp"),
         };
         let json = serde_json::to_value(&event).expect("serialize");

@@ -685,6 +685,17 @@ pub(crate) async fn session_team_scope_middleware(
             return gone;
         }
     }
+    // FES-AREQ9 (operator direction, 2026-11-27): on the workstation's daemon,
+    // reading a session its fleet index does not list yet (the index lags its
+    // servers) is let through to `get_session`, which asks each connected
+    // server and still answers `404` when none holds it
+    // (`fleet_sessions::unindexed_fleet_session`). Only that read: every other
+    // route keeps refusing a session it cannot place.
+    let authorized = authorized
+        || (req.method() == axum::http::Method::GET
+            && matched_path.as_str() == ORDINARY_SESSION_ROUTE
+            && session_row_exists(&state, &tenant_ctx, &session_id).await.ok() == Some(false)
+            && crate::handlers::fleet_sessions::upstream(&state).is_some());
     if !authorized {
         tracing::warn!(
             target: "ah_audit",
@@ -5360,6 +5371,9 @@ pub async fn list_sessions(
         .filter(|session_id| !local_fleet_ids.contains(*session_id))
         .cloned()
         .collect::<HashSet<_>>();
+    // FES-AREQ10: on the daemon, its own sessions name this machine as their
+    // host, as the fleet sessions appended next name theirs.
+    crate::handlers::fleet_sessions::stamp_local_host(&state, filtered_sessions.iter_mut());
     let appended_fleet = crate::handlers::fleet_sessions::append_fleet_sessions(
         &state,
         &filters,
@@ -6249,6 +6263,16 @@ pub async fn session_view(
                         .await;
                 return Ok(SessionView::new(session));
             }
+            if let Some(upstream) = crate::handlers::fleet_sessions::upstream(&state) {
+                if let Some(session) = crate::handlers::fleet_sessions::unindexed_fleet_session(
+                    upstream.as_ref(),
+                    &session_id,
+                )
+                .await
+                {
+                    return Ok(SessionView::new(session));
+                }
+            }
             return Err(ServerError::SessionNotFound(missing));
         }
         Err(error) => return Err(error),
@@ -6349,6 +6373,10 @@ pub async fn session_view(
     let persisted = terminal_status_is_persisted(
         &internal_session.session.status,
         stored.as_ref().map(|stored| &stored.session.status),
+    );
+    crate::handlers::fleet_sessions::stamp_local_host(
+        &state,
+        std::iter::once(&mut internal_session.session),
     );
     let view = SessionView::new(internal_session.session).with_terminal_status_persisted(persisted);
     Ok(match origin {

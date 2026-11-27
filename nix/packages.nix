@@ -1040,6 +1040,51 @@
         };
       };
 
+      # The mock REST server (`crates/ah-rest-server/src/bin/mock_server.rs`)
+      # as a package of its own (FES-M1 of
+      # milestones/2026-11-03-Front-End-Surfaces.milestones.org), so a
+      # front-end repository's tests run it, fleet scenarios included
+      # (specs/Scenario-Format.md § Fleet scenarios), without building Agent
+      # Harbor: `nix build github:agent-harbor/agent-harbor#ah-mock-server`.
+      ah-mock-server = workspaceRustPlatform.buildRustPackage {
+        pname = "agent-harbor-mock-server";
+        version = agentHarborVersion;
+        src = rustWorkspaceSource;
+        cargoLock = workspaceCargoLock;
+        # As `ah-binary-unwrapped`: the server's dependency graph is the CLI's.
+        nativeBuildInputs = [
+          pkgs.gitMinimal
+          pkgs.pkg-config
+        ];
+        buildInputs = [
+          pkgs.openssl
+          pkgs.zlib
+          pkgs.onnxruntime
+        ]
+        ++ pkgs.lib.optionals isLinux [
+          pkgs.libseccomp
+          pkgs.alsa-lib
+        ];
+        env = {
+          ORT_LIB_LOCATION = "${pkgs.onnxruntime}/lib";
+          ORT_PREFER_DYNAMIC_LINK = "1";
+        }
+        // devChannelEnv
+        // onnxruntimeDarwinRpathEnv;
+        cargoBuildFlags = [
+          "--package"
+          "ah-rest-server"
+          "--bin"
+          "mock_server"
+        ];
+        doCheck = false;
+        meta = with pkgs.lib; {
+          description = "Agent Harbor mock REST server, which plays scenario and fleet-scenario files";
+          license = licenses.agpl3Only;
+          mainProgram = "mock_server";
+        };
+      };
+
       linuxBackground = import ./linux-background.nix {
         inherit pkgs lib;
         binaryBase = ah-binary-unwrapped;
@@ -3466,6 +3511,8 @@
         # (aarch64-darwin) below.
         ah = ah-binary;
         inherit ah-release;
+        # FES-M1: the mock REST server, for front-end repositories' tests.
+        inherit ah-mock-server;
         ah-fs-snapshot-daemon = ah-fs-snapshot-daemon-binary;
         # SC31: in-VM AgentHarborFS control-plane daemon, baked into Layer-2
         # base images alongside `ah` so an in-VM agent process can be

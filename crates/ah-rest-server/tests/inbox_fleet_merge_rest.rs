@@ -112,6 +112,7 @@ impl FleetUpstream for OneServer {
                 updated_at: None,
                 ended_at: None,
                 origin_front_end: Default::default(),
+                host: None,
             })
             .collect()
     }

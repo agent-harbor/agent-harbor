@@ -105,6 +105,9 @@ pub struct FleetSession {
     /// The front-end the session was started from (FES-AREQ10), as its
     /// server reported it; `unknown` from a server that predates it.
     pub origin_front_end: ah_domain_types::OriginFrontEnd,
+    /// The machine it runs on (its `workspace.host`), when its server knows
+    /// it; `server` names only the server that lists it.
+    pub host: Option<String>,
 }
 
 /// A change of the daemon's index of fleet sessions.

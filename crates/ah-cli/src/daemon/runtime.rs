@@ -3696,7 +3696,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     let mut upstream = ah_server::upstream::UpstreamBroker::start(server_pool.clone());
     // Federated-Remote-Daemon M3: route session commands — local when this
     // daemon's REST store holds the session, else to its connected server.
-    if let Some(store) = local_session_store {
+    if let Some(store) = local_session_store.clone() {
         upstream = upstream.with_local_sessions(Arc::new(
             ah_server::session_router::StoreSessionLookup(store),
         ));
@@ -3708,6 +3708,16 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // Self-Hosted-Fleet M14: and serve the connected servers to the REST API,
     // so the local WebUI launches on the fleet through this daemon.
     fleet_upstream.install(Arc::new(upstream.clone()));
+    // FES-M2: and put the fleet's sessions on this daemon's own lifecycle
+    // feed, with their front-ends, so a surface following the local daemon
+    // sees the federated fleet appear, change and go (OPERATOR DECISION, Note
+    // 373: the local daemon must be properly federated).
+    let fleet_lifecycle_relay = local_session_store.and_then(|store| {
+        ah_rest_server::fleet_lifecycle_relay::spawn_fleet_lifecycle_relay(
+            store,
+            Arc::new(upstream.clone()),
+        )
+    });
 
     let control_pre = pre_iter.next().expect("control_sock pre-bound listener must be present");
     let task_manager_for_loop = task_manager.clone();
@@ -4687,6 +4697,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // The elevated streams and the lifecycle feeds ride those connections;
     // stop them first.
     watchdog.phase("upstream-shutdown");
+    if let Some(relay) = fleet_lifecycle_relay {
+        relay.abort();
+    }
     upstream.shutdown();
     // Self-Hosted-Fleet M20: its workers ride the pool's connections; stop them
     // first. What they still owe is on disk and paid by the next daemon.

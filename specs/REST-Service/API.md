@@ -3766,6 +3766,28 @@ refused. Absent, the session records the origin of its `parentSessionId`, else
 object, `session_removed` included; a client reading a server that predates it
 treats a missing field as `unknown`.
 
+_Amendment (FES-M2, proposed by the FES-M2 driver 2026-11-27, awaiting the
+operator's approval; serves the operator direction of 2026-11-27 that the
+local daemon be properly federated):_
+
+- **`host`.** A `lifecycle` frame carries `host` (optional string): the
+  machine the session runs on, as its `workspace.host` names it. That is the
+  host a direct registration names, or, on the workstation's daemon, the
+  daemon's own device name for a session it runs. It is absent when the
+  server does not know it. A daemon keeps it in its index of remote
+  sessions, and lists a fleet session with that host, falling back to the
+  server's catalog name only when the server named none.
+- **Fleet sessions on the daemon's feed.** The daemon's own feed carries the
+  sessions of its fleet index, as
+  [Session-Lifecycle.md § Every Session on the Lifecycle Feed](../Session-Lifecycle.md#every-session-on-the-lifecycle-feed-fes-m0)
+  ("Through the local daemon") describes.
+- **Lookup fallback.** On the daemon, `GET /api/v1/sessions/{id}` of an id
+  that neither it nor its fleet index holds asks each online connected
+  server in turn, by name, waiting 5 s for each. The first server that
+  answers the session is taken to hold it, and the daemon answers with that
+  server's view plus the server's `agentHarbor.server` label. When no server
+  answers, the daemon answers `404`.
+
 #### Session Recording Upstream (M10)
 
 Lets a recording-producing process stream Agent Harbor Recording

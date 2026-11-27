@@ -4579,6 +4579,7 @@ dependencies = [
 name = "ah-scenario-format"
 version = "0.6.17"
 dependencies = [
+ "ah-domain-types",
  "pretty_assertions",
  "serde",
  "serde_json",

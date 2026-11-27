@@ -196,7 +196,8 @@ impl Feed {
                     } else {
                         self.scope.executor_of(&record.event.session_id).await
                     };
-                    return Some(lifecycle_frame(&self.journal, &record, executor));
+                    let host = crate::handlers::fleet_sessions::local_host(&self.scope.state);
+                    return Some(lifecycle_frame(&self.journal, &record, executor, host));
                 }
                 continue;
             }
@@ -244,9 +245,15 @@ fn lifecycle_frame(
     journal: &SessionLifecycleJournal,
     record: &LifecycleRecord,
     executor: Option<String>,
+    local_host: Option<String>,
 ) -> Event {
     let mut event = record.event.clone();
     event.executor = executor;
+    // On the workstation's daemon, a change without a host is one of its own
+    // sessions, which runs here (a relayed fleet session always names one).
+    if event.host.is_none() {
+        event.host = local_host;
+    }
     json_frame(SESSION_LIFECYCLE_SSE_EVENT, &event).id(journal.cursor(record.seq))
 }
 

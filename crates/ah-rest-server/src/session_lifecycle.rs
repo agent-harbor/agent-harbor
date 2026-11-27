@@ -346,6 +346,7 @@ impl SessionLifecycleJournal {
                     // still has the row, so this fallback (a session it no
                     // longer holds) has no origin to report.
                     origin_front_end: Default::default(),
+                    host: None,
                     at,
                 }
             }
