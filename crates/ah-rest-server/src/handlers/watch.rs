@@ -159,9 +159,9 @@ fn facts_reader(
 ///   once the roster feeds the wait-state writes into it.
 /// - An ended session whose topic still lingers is read once from it: its
 ///   figures are final. No topic is entered for a card: a session with none
-///   (ended and evicted, or not entered yet) keeps the folding stream.
-///   TODO(HHP-M4 F8): read an evicted ended session's card once from its row
-///   reconciled with its recording summary, as the list does, instead.
+///   (not entered yet after a restart, or ended and evicted) is read from its
+///   row, wait row and usage fold instead ([`row_card`], HHP-M6), never from
+///   its history.
 ///
 /// A session whose usage a remote proxy holds, one with no row, and a hub
 /// without the maintainer or the topics keep the folding stream.
@@ -178,7 +178,10 @@ async fn topic_card(
         return None;
     }
     state.ahr_event_writers.as_ref()?.recording_summaries()?;
-    let topic = state.session_store.active_sessions()?.get(session_id)?;
+    let topics = state.session_store.active_sessions()?;
+    let Some(topic) = topics.get(session_id) else {
+        return row_card(state, tenant_ctx, session_id, show_real_cost, topics).await;
+    };
     if topic.meta().ended.is_some() {
         let card = read_topic_card(state, &topic, session_id, None).await;
         let reader: CardReader = Box::new(move |_| {
@@ -208,6 +211,130 @@ async fn topic_card(
         Box::pin(async move {
             let known = (!wait).then(|| *awaits_input.lock().unwrap_or_else(|p| p.into_inner()));
             let card = read_topic_card(&state, &topic, &session_id, known).await;
+            *awaits_input.lock().unwrap_or_else(|p| p.into_inner()) = card.awaits_input;
+            card
+        })
+    });
+    Some(CardStreamer::new(
+        session_id,
+        show_real_cost,
+        reader,
+        Some(changes),
+    ))
+}
+
+/// A card for a session with no topic (HHP-M6): right after a restart,
+/// before the roster's seed or the session's first event enters its topic,
+/// or an ended session whose topic was evicted. It opens from what the store
+/// keeps without the history: the session's row and wait row
+/// ([`facts_reader`]) and its usage fold
+/// ([`crate::recording_summaries::usage_fold_of`]), the card figures a
+/// folding stream would compute, with no history read. An ended session's
+/// card is final. An active one's is read again every
+/// [`crate::usage_summary::SUMMARY_INTERVAL`] (row reads only) until its
+/// topic exists, then follows the topic as [`topic_card`] does.
+async fn row_card(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    show_real_cost: bool,
+    topics: std::sync::Arc<crate::active_session::ActiveSessions>,
+) -> Option<CardStreamer> {
+    let facts = facts_reader(state, tenant_ctx, session_id, true)().await?;
+    let cost = crate::recording_summaries::usage_fold_of(state, session_id)
+        .await
+        .list_cost(false);
+    let ended = facts.status.as_ref().is_some_and(|status| status.is_terminal());
+    if ended {
+        let card = ah_rest_api_contract::SessionWatchCard {
+            status: facts.status,
+            awaits_input: facts.awaits_input,
+            cost,
+        };
+        let reader: CardReader = Box::new(move |_| {
+            let card = card.clone();
+            Box::pin(async move { card })
+        });
+        return Some(CardStreamer::new(session_id, show_real_cost, reader, None));
+    }
+    // Woken every interval until the topic exists, then by its metadata.
+    enum Wake {
+        Polling,
+        Topic(
+            tokio_stream::wrappers::WatchStream<
+                std::sync::Arc<crate::active_session::ActiveSessionMeta>,
+            >,
+            u64,
+        ),
+    }
+    let wake_topics = std::sync::Arc::clone(&topics);
+    let wake_id = session_id.to_string();
+    let changes: CardChanges = stream::unfold(Wake::Polling, move |wake| {
+        let topics = std::sync::Arc::clone(&wake_topics);
+        let id = wake_id.clone();
+        async move {
+            match wake {
+                Wake::Polling => {
+                    tokio::time::sleep(crate::usage_summary::SUMMARY_INTERVAL).await;
+                    let next = match topics.get(&id) {
+                        Some(topic) => Wake::Topic(
+                            tokio_stream::wrappers::WatchStream::from_changes(topic.watch_meta()),
+                            topic.meta().roster.generation,
+                        ),
+                        None => Wake::Polling,
+                    };
+                    Some((true, next))
+                }
+                Wake::Topic(mut metas, generation) => {
+                    let meta = metas.next().await?;
+                    let fed = meta.roster.generation != generation;
+                    let generation = meta.roster.generation;
+                    Some((fed, Wake::Topic(metas, generation)))
+                }
+            }
+        }
+    })
+    .boxed();
+    let state = state.clone();
+    let tenant_ctx = tenant_ctx.clone();
+    let id = session_id.to_string();
+    let first = std::sync::Mutex::new(Some(ah_rest_api_contract::SessionWatchCard {
+        status: facts.status,
+        awaits_input: facts.awaits_input,
+        cost,
+    }));
+    let awaits_input = std::sync::Arc::new(std::sync::Mutex::new(false));
+    let reader: CardReader = Box::new(move |wait| {
+        let opened = first.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let state = state.clone();
+        let tenant_ctx = tenant_ctx.clone();
+        let topics = std::sync::Arc::clone(&topics);
+        let awaits_input = std::sync::Arc::clone(&awaits_input);
+        let session_id = id.clone();
+        Box::pin(async move {
+            let card = match opened {
+                // The snapshot: what the card was opened with.
+                Some(card) => card,
+                None => match topics.get(&session_id) {
+                    Some(topic) => {
+                        let known = (!wait)
+                            .then(|| *awaits_input.lock().unwrap_or_else(|p| p.into_inner()));
+                        read_topic_card(&state, &topic, &session_id, known).await
+                    }
+                    None => {
+                        let facts = facts_reader(&state, &tenant_ctx, &session_id, true)()
+                            .await
+                            .unwrap_or_default();
+                        ah_rest_api_contract::SessionWatchCard {
+                            status: facts.status,
+                            awaits_input: facts.awaits_input,
+                            cost: crate::recording_summaries::usage_fold_of(&state, &session_id)
+                                .await
+                                .list_cost(false),
+                        }
+                    }
+                },
+            };
             *awaits_input.lock().unwrap_or_else(|p| p.into_inner()) = card.awaits_input;
             card
         })
