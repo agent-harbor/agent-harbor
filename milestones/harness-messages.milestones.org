@@ -2,11 +2,17 @@
 * Document
 :PROPERTIES:
 :status: active
-:manager: harness-mgr
-:last_updated: 2026-11-27
+:manager: @harness-mgr
+:last_updated: 2026-11-28
+:current_milestone: HMSG2
+:next_steps: HMSG2 (one harness element per event), then HMSG3, HMSG4, HMSG5, HMSG6 and the HMSG8 plan.
 :END:
 
 * Introduction
+:PROPERTIES:
+:initiative_goals: Agent Harbor's harness messages are explained once in a tier-specific system prompt and delivered as one short element per event; the stall warning is neither withdrawn twice nor raised while commands run; Claude Code 2.1.322 uses its Monitor; upstream agent releases are kept up automatically.
+:related_specs: [[file:../specs/Agent-Notification-Channel.md][Agent-Notification-Channel.md]], [[file:../specs/Agent-Capability-Model.md][Agent-Capability-Model.md]]
+:END:
 A session on m1-mini (Claude Code 2.1.322, =ah claude=) received three Agent Harbor proxy notes with no system prompt explaining them, each wrapped in ~90 words of header and footer, one of them a false stall warning and one a duplicate withdrawal. The operator's decisions are authoritative requirements in agent-harbor (=agents= =ccf0f8d5c3e=):
 - =specs/Agent-Notification-Channel.md= ANC-AREQ4 (tier-specific notification section in an =ah-lib= system prompt for every launch, =--role= or not), ANC-AREQ5 (=<harness-<severity>>= one-line elements, no =ahnote= wrapper), ANC-AREQ6 (bootstrap line "I'll enable all agent-harbor notifications.");
 - =specs/Agent-Capability-Model.md= ACM-AREQ1 (each new upstream agent release detected, tested and adapted automatically, or reported).
@@ -29,11 +35,11 @@ Specs follow =ah-lib/guides/Spec-Driven-Development.md= and agent-harbor =specs/
 * Milestones
 ** HMSG1: The bootstrap's line
 :PROPERTIES:
-:status: pending
+:status: completed
 :executor: harness-messages
 :END:
 *** Deliverables
-- [ ] ANC-AREQ6: the synthetic monitor-launch turn's text is exactly =I'll enable all agent-harbor notifications.= on every wire; spec § "Proxy first-response monitor bootstrap" updated to match.
+- [x] ANC-AREQ6: the synthetic monitor-launch turn's text is exactly =I'll enable all agent-harbor notifications.= on every wire; spec § "Proxy first-response monitor bootstrap" updated to match.
 *** Verification
 :PROPERTIES:
 :verification:
@@ -41,10 +47,46 @@ Specs follow =ah-lib/guides/Spec-Driven-Development.md= and agent-harbor =specs/
   description: the bootstrap tests assert the new text on every wire, and fail on the old text
   evidence: test names and the landing sha in this file
 :END:
+- test_name: test_proxy_first_response_bootstraps_ah_agent_monitor
+  file: crates/llm-api-proxy/tests/monitor_bootstrap.rs
+  description: the transparent-capture MITM's synthetic turn carries exactly the ANC-AREQ6 text over SSE on HTTP/1.1 and HTTP/2 and as JSON, asserted against a literal in the test, not the code's constant
+  status: passing 2026-11-27
+  falsifying_mutation: with the earlier constant the test fails, left "I'm working in Agent Harbor, so I must launch the event notification monitor.", right "I'll enable all agent-harbor notifications."
+- test_name: test_managed_proxy_session_is_bootstrapped
+  file: crates/llm-api-proxy/tests/monitor_bootstrap.rs
+  description: the managed proxy's synthetic turn (SSE) carries the same text, through the shared assert_bootstrap_turn
+  status: passing 2026-11-27
+- test_name: test_deferred_monitor_is_bootstrapped
+  file: crates/llm-api-proxy/tests/monitor_bootstrap.rs
+  description: with Monitor deferred behind tool search, the synthetic turn carries the same text
+  status: passing 2026-11-27
+- test_name: test_side_requests_are_not_hijacked
+  file: crates/llm-api-proxy/tests/monitor_bootstrap.rs
+  description: with the session's title and quota side requests sent alongside it and forwarded, the main loop's synthetic turn carries the same text
+  status: passing 2026-11-27
+- test_name: test_a_turn_synthesized_by_an_earlier_release_is_folded_the_same_way
+  file: crates/llm-api-proxy/tests/monitor_bootstrap.rs
+  description: a resumed conversation whose synthetic turn has the earlier text is folded to the same provider request as one with the current text, and the earlier text never reaches the provider
+  status: passing 2026-11-27
+  falsifying_mutation: without the earlier-text match in the fold, the earlier text reaches the provider as an assistant turn and the test fails
+*** Spec Changes
+- spec: specs/Agent-Notification-Channel.md
+  sections: Proxy first-response monitor bootstrap; What the provider is sent: the fold
+  summary: The synthetic turn's text is ANC-AREQ6's, answered only on the Anthropic Messages endpoint (SSE over HTTP/1.1 or HTTP/2, or JSON); the fold also removes the text an earlier release gave the turn, so a conversation resumed across the upgrade is folded to the same request.
+  commits: (this commit)
+  approval: approved 2026-11-27 by operator (relayed by agents ccf0f8d5c3e, ANC-AREQ6)
+*** Implementation Details
+- =BOOTSTRAP_ASSISTANT_TEXT= (=crates/ah-domain-types/src/monitor_bootstrap.rs=) is the one place the text is produced; the proxy's SSE and JSON synthesis both read it. The earlier text moves to =EARLIER_BOOTSTRAP_ASSISTANT_TEXTS=, and =is_bootstrap_assistant_text= is what the fold's =is_bootstrap_text= now matches, because the fold keyed the text block on its exact string: without it, a conversation resumed across the upgrade would send the provider the earlier text as model output.
+- The bootstrap tests assert against an independent literal of the ANC-AREQ6 text, not the constant, so changing the constant alone cannot keep them green.
+*** Key Source Files
+- =crates/ah-domain-types/src/monitor_bootstrap.rs=: the text, the earlier texts and their matcher.
+- =crates/llm-api-proxy/src/monitor_bootstrap.rs=: the fold removes current and earlier texts.
+- =crates/llm-api-proxy/tests/monitor_bootstrap.rs=: the wire assertions and the resumed-conversation fold test.
+- =ah-lib/skills/agentic-development/Notifications.md=: the text as agents are told it.
 
 ** HMSG2: One harness element per event
 :PROPERTIES:
-:status: pending
+:status: planned
 :executor: harness-messages
 :depends_on: HMSG1
 :END:
@@ -62,7 +104,7 @@ Specs follow =ah-lib/guides/Spec-Driven-Development.md= and agent-harbor =specs/
 
 ** HMSG3: The tier-specific session prompt
 :PROPERTIES:
-:status: pending
+:status: planned
 :executor: harness-messages
 :depends_on: HMSG2
 :END:
@@ -80,25 +122,39 @@ Specs follow =ah-lib/guides/Spec-Driven-Development.md= and agent-harbor =specs/
 
 ** HMSG4: One withdrawal per entry
 :PROPERTIES:
-:status: pending
+:status: planned
 :executor: harness-messages
 :depends_on: HMSG2
 :END:
 *** Deliverables
 - [ ] Fix =issues/2026-11-27-a-thinking-stall-warning-is-withdrawn-twice.org=: RED test reproducing two retractions of one =thinking.stall= entry, fix, issue closed.
+*** Verification
+:PROPERTIES:
+:verification:
+  type: shell
+  description: the RED test fails on the unfixed code with two retractions of one =thinking.stall= entry and passes after the fix with one
+  evidence: test name, its RED and GREEN output, landing sha
+:END:
 
 ** HMSG5: Commands count as progress
 :PROPERTIES:
-:status: pending
+:status: planned
 :executor: harness-messages
 :depends_on: HMSG2
 :END:
 *** Deliverables
 - [ ] Fix =issues/2026-11-27-thinking-stall-fires-while-the-agent-runs-a-command-every-minute.org=: RED test with a session that runs a command each minute and writes no file, no =thinking.stall=; a session that runs nothing still gets one; issue closed.
+*** Verification
+:PROPERTIES:
+:verification:
+  type: shell
+  description: the RED test fails on the unfixed code with a =thinking.stall= for a session that runs a command each minute, and passes after the fix; a session that runs nothing still gets one
+  evidence: test names, their RED and GREEN output, landing sha
+:END:
 
 ** HMSG6: Claude Code 2.1.322 uses the monitor
 :PROPERTIES:
-:status: pending
+:status: planned
 :executor: harness-messages
 :depends_on: HMSG3
 :END:
@@ -114,7 +170,7 @@ Specs follow =ah-lib/guides/Spec-Driven-Development.md= and agent-harbor =specs/
 
 ** HMSG7: The operator's personal launcher leaves the specs
 :PROPERTIES:
-:status: pending
+:status: planned
 :executor: harness-messages
 :END:
 *** Deliverables
@@ -129,12 +185,19 @@ Specs follow =ah-lib/guides/Spec-Driven-Development.md= and agent-harbor =specs/
 
 ** HMSG8: Plan for the release upkeep process (review point)
 :PROPERTIES:
-:status: pending
+:status: planned
 :executor: harness-messages
 :depends_on: HMSG6
 :END:
 *** Deliverables
 - [ ] For ACM-AREQ1: a plan against Agent-Capability-Model.md § "Automated Capability-Model Upkeep CI Workflow" and what exists today (release watching, the real-agent matrices, capability verification such as HMSG6's, credential-switch measurements), as milestones for a follow-up campaign. Stop at the plan with =HMSG8 PLAN READY= and wait for the manager; implementation is not part of this campaign.
+*** Verification
+:PROPERTIES:
+:verification:
+  type: shell
+  description: the follow-up campaign's milestones file lints with =ah lint= and is landed on =agents=
+  evidence: the plan's path and landing sha
+:END:
 
 * Manager log
 - 2026-11-27: plan written by the session on m1-mini that received the notes.

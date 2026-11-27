@@ -77,9 +77,9 @@ proxy (a request-capture or managed-proxy launch), the proxy starts the monitor
 for you before your first turn: it has your harness run `ah agent monitor`, bound
 to your session, under the `Monitor` tool. A note marked `[Agent Harbor]` in your
 first user turn names the command and the harness's answer. The transcript shows
-the launch as a turn beginning "I'm working in Agent Harbor, so I must launch the
-event notification monitor." Agent Harbor wrote that turn; the model did not. Do
-not start a second monitor: two readers show you every event twice. If the harness
+the launch as a turn beginning "I'll enable all agent-harbor notifications."
+Agent Harbor wrote that turn; the model did not. Do not start a second monitor:
+two readers show you every event twice. If the harness
 reports that monitor stopped while your session is still running (a bounded watch
 expires after at most 30 minutes), start it again with the same command plus
 `--since <the last event id you received>`.

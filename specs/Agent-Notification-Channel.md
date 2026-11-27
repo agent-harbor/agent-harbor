@@ -1258,9 +1258,10 @@ and a one-shot launch must end after its answer
    announced as deferred behind tool search.
 2. **Return a synthetic monitor-launch turn**: Instead of forwarding Request #1
    to the upstream LLM provider, the proxy returns a synthetic assistant
-   response in the provider's wire format — an SSE stream when the request
-   streams, a JSON message otherwise:
-   - Assistant text: `"I'm working in Agent Harbor, so I must launch the event notification monitor."`
+   response in the provider's wire format. The bootstrap answers only the
+   Anthropic Messages endpoint, with an SSE stream when the request streams
+   (over HTTP/1.1 or HTTP/2) and a JSON message otherwise:
+   - Assistant text: `I'll enable all agent-harbor notifications.` (ANC-AREQ6)
    - Tool use: the agent harness's background stream-watching tool invoking
      `ah agent monitor`.
 3. **The agent harness starts `ah agent monitor` and sends Request #2**: The
@@ -1413,10 +1414,13 @@ The fold is a pure function of the request, keyed by the reserved tool-use id
 prefix `toolu_agentharbor_monitor_`. It yields the same bytes on every request,
 so the provider's prompt cache and thinking-block binding see an append-only
 history. It holds across a proxy restart or a resumed conversation, and every
-proxy path applies it, bootstrapped or not. A conversation replayed **directly**
-to the provider, bypassing the proxy, presents the unfolded turn. On models that
-bind thinking blocks to their conversation prefix, that replay fails the
-provider's prefix check.
+proxy path applies it, bootstrapped or not. Beside the synthetic tool call it
+removes the synthetic turn's assistant text, the current one or one an earlier
+release gave the turn, so a conversation resumed across an upgrade is folded to
+the same request. A conversation replayed **directly** to the provider,
+bypassing the proxy, presents the unfolded turn. On models that bind thinking
+blocks to their conversation prefix, that replay fails the provider's prefix
+check.
 
 **Never indistinguishable from provider output.** The synthetic response carries
 `x-agent-harbor-synthesized: monitor-bootstrap`, and its message id starts
