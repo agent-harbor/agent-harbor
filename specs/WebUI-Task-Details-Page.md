@@ -1099,7 +1099,8 @@ below, which replaced the three groups of the reference design's footer,
   and ends the inbox voice mode
   ([WebUI-PRD.md → WCALL-AREQ6](WebUI-PRD.md#wcall-areq6-inbox-by-voice-turns-the-inbox-voice-mode-on-and-off-statusproposed)),
   disabled when nothing waits, as Next in inbox is (proposed: call-surfaces
-  question 1, D3 (a), approved 2026-11-27; reviewed by ux-home);
+  question 1, D3 (a), approved 2026-11-27 by Zahary Karadjov; reviewed by
+  ux-home);
   `⌘N New conversation` (it replaces "New task"); `⌘? All shortcuts` (the existing
   shortcut-help key), which opens the list of every shortcut. Ctrl replaces ⌘
   and Alt replaces ⌥ on Linux and Windows. With no waiting item the bell has
