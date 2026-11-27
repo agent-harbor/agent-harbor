@@ -75,6 +75,7 @@ pub mod prompt_snapshots;
 pub mod quarantine;
 pub mod rate_limit_parking;
 pub mod recording_generations;
+pub mod recording_event_checkpoints;
 pub mod recording_summaries;
 pub mod repository_fetcher;
 pub mod resource_intents;
@@ -495,6 +496,7 @@ pub use imported_sessions::{
 };
 pub use manager_item_evaluations::{ManagerItemEvaluationRecord, ManagerItemEvaluations};
 pub use recording_generations::RecordingGenerations;
+pub use recording_event_checkpoints::{RecordingEventCheckpoint, RecordingEventCheckpoints};
 pub use recording_summaries::{
     RecordingSummaries, RecordingSummaryPosition, RecordingSummaryRecord, RecordingUsageFold,
 };

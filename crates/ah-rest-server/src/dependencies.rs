@@ -216,8 +216,9 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// yet, and the session handles
 /// (`20261107000300_session_handles`), which only SQLite stores claim until
 /// Session-Handles milestone M7, and the recording summaries
-/// (`20261111000100_recording_summaries`), which only a single-user server
-/// keeps, and the Manager's evaluation records
+/// (`20261111000100_recording_summaries`) with their event checkpoints
+/// (`20261127000300_recording_event_checkpoints`), which only a single-user
+/// server keeps, and the Manager's evaluation records
 /// (`20261112000100_manager_item_evaluations`), which only a server with a
 /// Manager installed keeps (no real-hosted server installs one yet), the
 /// messages agents sent from an agent mailbox
@@ -246,7 +247,7 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 49] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 50] = [
     "agents",
     "runtimes",
     "operations",
@@ -282,6 +283,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 49] = [
     "spend_budget_overrides",
     "session_handles",
     "recording_summaries",
+    "recording_event_checkpoints",
     "manager_item_evaluations",
     "email_agent_messages",
     "email_outbound_messages",

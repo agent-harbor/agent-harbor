@@ -791,6 +791,10 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// listing sessions from their recordings, keeps:
 ///
 /// * `recording_summaries`: each recording's fold and where it stopped.
+/// * `recording_event_checkpoints`: where in each recording a reader
+///   resuming after an event index starts decoding (migration
+///   `20261127000300_recording_event_checkpoints`), written with the
+///   summaries.
 ///
 /// The Manager's evaluation records (Manager-Agent.md § The evaluation
 /// scheduler, "Across a restart"; migration
@@ -869,7 +873,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 49] = [
+const UNSERVED_TENANT_TABLES: [&str; 50] = [
     "agents",
     "runtimes",
     "operations",
@@ -905,6 +909,7 @@ const UNSERVED_TENANT_TABLES: [&str; 49] = [
     "spend_budget_overrides",
     "session_handles",
     "recording_summaries",
+    "recording_event_checkpoints",
     "manager_item_evaluations",
     "email_agent_messages",
     "email_outbound_messages",

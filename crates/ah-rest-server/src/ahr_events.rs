@@ -2050,6 +2050,13 @@ impl SessionEventsTail {
     ///
     /// Blocking: decoding is proportional to the bytes appended.
     pub fn read_new_blocks(&mut self, mut visit: impl FnMut(TailBlock)) -> Result<()> {
+        self.read_new_blocks_at(|block, _| visit(block))
+    }
+
+    /// [`Self::read_new_blocks`], with each block's offset in the file (0
+    /// with [`TailBlock::Restart`]): where a reader may start decoding to
+    /// read that block and the ones after it (HHP-M6 checkpoints).
+    pub fn read_new_blocks_at(&mut self, mut visit: impl FnMut(TailBlock, u64)) -> Result<()> {
         let mut reopened = false;
         let current = match FileIdentity::of(&self.path) {
             Ok(identity) => identity,
@@ -2153,7 +2160,7 @@ impl SessionEventsTail {
         &mut self,
         file: &File,
         len: u64,
-        visit: &mut impl FnMut(TailBlock),
+        visit: &mut impl FnMut(TailBlock, u64),
     ) -> Result<()> {
         let mut handle: &File = file;
         if self.offset > 0
@@ -2190,7 +2197,8 @@ impl SessionEventsTail {
                         #[cfg(test)]
                         self.test_hooks.blocks.fetch_add(1, Ordering::SeqCst);
                         blocks += 1;
-                        visit(TailBlock::Block(block_events));
+                        // The end of the block before, where this one starts.
+                        visit(TailBlock::Block(block_events), self.offset);
                         self.offset = start + consumed.get();
                     }
                     Ok(None) => break None,
@@ -2261,7 +2269,7 @@ impl SessionEventsTail {
         &mut self,
         file: Option<File>,
         identity: Option<FileIdentity>,
-        visit: &mut impl FnMut(TailBlock),
+        visit: &mut impl FnMut(TailBlock, u64),
     ) {
         self.file = file;
         self.identity = identity;
@@ -2271,12 +2279,12 @@ impl SessionEventsTail {
     }
 
     /// Read the same file again from its start.
-    fn rewind(&mut self, visit: &mut impl FnMut(TailBlock)) {
+    fn rewind(&mut self, visit: &mut impl FnMut(TailBlock, u64)) {
         self.boundary.clear();
         self.offset = 0;
         self.stalled = None;
         self.event_count = 0;
-        visit(TailBlock::Restart);
+        visit(TailBlock::Restart, 0);
     }
 }
 
@@ -2667,6 +2675,162 @@ fn next_event_index_after(events_ahr_path: &Path, offset: u64, next: u32) -> Res
             )
         }),
     }
+}
+
+/// What [`read_session_events_after`] read (HHP-M6).
+#[derive(Debug, Default)]
+pub struct EventsAfter {
+    /// The session events whose record index is above the cursor, in file
+    /// order, with their index: at most the limit asked for.
+    pub events: Vec<(u32, SessionEvent)>,
+    /// How many session-event records were decoded to find them: the cost
+    /// of the read, whatever it returns.
+    pub decoded: usize,
+    /// Whether events above the cursor follow the last one returned.
+    pub more: bool,
+    /// Where decoding started: a checkpoint's offset, or 0.
+    pub start: u64,
+}
+
+/// The session events of `events_ahr_path` whose record `event_idx` is above
+/// `after` (all of them for `None`), at most `limit`, decoded from the block
+/// at `start` (a checkpoint's offset,
+/// [`ah_local_db::RecordingEventCheckpoints::before`], or 0).
+///
+/// Records are read in file order. The hub's own mirrored events can carry
+/// an index at or below a producer's events before them (they take the
+/// hub's count); those at or below `after` are skipped like any other. A
+/// block still being written ends the read. A missing file has no events.
+///
+/// Blocking: decoding is proportional to the bytes from `start` to the
+/// last event returned.
+pub fn read_session_events_after(
+    events_ahr_path: &Path,
+    start: u64,
+    after: Option<u32>,
+    limit: usize,
+) -> Result<EventsAfter> {
+    let mut read = EventsAfter {
+        start,
+        ..EventsAfter::default()
+    };
+    let mut file = match File::open(events_ahr_path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(read),
+        Err(error) => {
+            return Err(anyhow::Error::new(error)
+                .context(format!("opening {}", events_ahr_path.display())));
+        }
+    };
+    let len = file
+        .metadata()
+        .with_context(|| format!("statting {}", events_ahr_path.display()))?
+        .len();
+    file.seek(SeekFrom::Start(start))
+        .with_context(|| format!("seeking {} to {start}", events_ahr_path.display()))?;
+    let consumed = Rc::new(Cell::new(0));
+    let mut reader = AhrReader::from_reader(CountingReader {
+        inner: BufReader::new(file),
+        consumed: Rc::clone(&consumed),
+    });
+    loop {
+        let block_events = match reader.read_next_block() {
+            Ok(Some(block_events)) => block_events,
+            Ok(None) => break,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::UnexpectedEof
+                    && start + consumed.get() >= len =>
+            {
+                break;
+            }
+            Err(error) => {
+                return Err(anyhow::Error::new(error).context(format!(
+                    "reading {} from {start}",
+                    events_ahr_path.display()
+                )));
+            }
+        };
+        let mut full = false;
+        let events = &mut read.events;
+        let decoded = visit_block_session_events(
+            events_ahr_path,
+            block_events,
+            &mut |event_idx, event| {
+                if after.is_some_and(|after| event_idx <= after) {
+                    return;
+                }
+                if events.len() < limit {
+                    events.push((event_idx, event));
+                } else {
+                    full = true;
+                }
+            },
+        );
+        read.decoded += decoded;
+        if full {
+            read.more = true;
+            break;
+        }
+    }
+    Ok(read)
+}
+
+/// [`read_session_events_after`] for `session_id`'s recording under
+/// `recordings_dir`, from the checkpoint before `after` that the
+/// recording-summary maintainer stored for the file as it is now
+/// (`ah_local_db::RecordingEventCheckpoints`), looked up on the read pool.
+/// Without one, or when the read from it fails (a file rewritten in place
+/// since it was folded), the recording is read from its start. Runs the
+/// decoding on the blocking pool.
+pub async fn session_events_after(
+    db: &ah_local_db::Database,
+    recordings_dir: &Path,
+    session_id: &str,
+    after: Option<u32>,
+    limit: usize,
+) -> Result<EventsAfter> {
+    let path = events_ahr_path(recordings_dir, session_id);
+    let start = match after {
+        None => 0,
+        Some(after) => {
+            let identity = {
+                let path = path.clone();
+                tokio::task::spawn_blocking(move || file_identity_key(&path)).await?
+            };
+            match identity {
+                Ok(identity) => ah_local_db::RecordingEventCheckpoints::before(
+                    db.read_pool(),
+                    session_id,
+                    &identity,
+                    i64::from(after),
+                )
+                .await
+                .map_or_else(
+                    |error| {
+                        debug!(session_id, error = %error, "no recording checkpoint read");
+                        0
+                    },
+                    |checkpoint| checkpoint.map_or(0, |checkpoint| checkpoint.block_off),
+                ),
+                Err(_) => 0,
+            }
+        }
+    };
+    tokio::task::spawn_blocking(move || {
+        match read_session_events_after(&path, start, after, limit) {
+            Err(error) if start > 0 => {
+                debug!(
+                    path = %path.display(),
+                    start,
+                    error = %error,
+                    "reading a recording from its checkpoint failed; reading it from its start"
+                );
+                read_session_events_after(&path, 0, after, limit)
+            }
+            read => read,
+        }
+    })
+    .await?
 }
 
 pub fn count_agent_events(events_ahr_path: &Path) -> Result<usize> {
