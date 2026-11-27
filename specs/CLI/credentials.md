@@ -1528,9 +1528,11 @@ DESCRIPTION
   location). Everything on the store the current passphrase protects is re-wrapped under the
   new one: the vault key (`vault/umk.json`), this device's keys (`vault/this-device.json`),
   the 2FA factors (`keys/<account>/two-factor/*.enc`) and the registry credentials encrypted
-  at rest under the current passphrase (`keys/**/*.enc`). The vault key itself, the sealed
-  objects, the vault's identity, the other unlock methods (os-keychain, tpm, passkey), the
-  recovery kit and the server are not changed, and nothing is uploaded.
+  at rest under the current passphrase (`keys/**/*.enc`: regular files; a symbolic link is
+  neither followed nor rewritten). Each `.enc` file keeps its Argon2id cost with a fresh
+  salt. The vault key itself, the sealed objects, the vault's identity, the other unlock
+  methods (os-keychain, tpm, passkey), the recovery kit and the server are not changed, and
+  nothing is uploaded.
 
   The change is this device's only. Every other device of the vault, and any copy of this
   store's `vault/umk.json` on another host, keeps its own passphrase and keeps working with
@@ -1615,6 +1617,9 @@ ERRORS (exit 1; the message starts with the code; nothing was changed)
                                    (`vault/pending-enrollment.json`); finish the
                                    enrollment (`device enroll`) first.
   passphrase_change_in_progress    Another `passphrase change` holds the store's lock.
+  vault_passphrase_source_refused  The systemd credential agent-harbor.vault-passphrase is
+                                   refused (a symlink, readable by group or others, another
+                                   user's) or empty (step 2 of the VAULT UNLOCK ORDER).
   no_vault_passphrase_provided     No current passphrase: no source supplied one and stdin
                                    gave an empty line or end-of-input.
   wrong_current_passphrase         The current passphrase does not open the store.
@@ -1629,9 +1634,10 @@ ERRORS (exit 1; the message starts with the code; nothing was changed)
   new_passphrase_stdin_is_terminal --new-passphrase-stdin with a terminal on stdin.
   stdin_needed_twice               --new-passphrase-stdin while the current passphrase would
                                    also be read from stdin.
-  passphrase_change_failed         Writing failed (the message names the file and the
-                                   error); the change was rolled back and the current
-                                   passphrase still opens the store.
+  passphrase_change_failed         Reading the store or writing failed (the message names
+                                   the file and the error); nothing was written, or the
+                                   change was rolled back, and the current passphrase still
+                                   opens the store.
 
 EXIT STATUS
   0  changed, or unchanged
@@ -2113,10 +2119,12 @@ DESCRIPTION
 
 ## Planned Changes
 
-- ☐ **Vault passphrase change (CRED-AREQ12):**
-  [ah credentials passphrase change](#ah-credentials-passphrase-change) is specified and not yet
-  implemented; there is no passphrase-change command today
-  ([`milestones/2026-11-25-Vault-Passphrase-Handling.milestones.org`](../../milestones/2026-11-25-Vault-Passphrase-Handling.milestones.org),
+- ✓ **Vault passphrase change (CRED-AREQ12):**
+  [ah credentials passphrase change](#ah-credentials-passphrase-change) is implemented
+  ([`passphrase_change.rs`](../../crates/ah-cli/src/credentials/passphrase_change.rs); the staged
+  change, recorded in a journal, and its recovery in
+  [`ah-vault`](../../crates/ah-vault/src/passphrase_change.rs);
+  [`milestones/2026-11-25-Vault-Passphrase-Handling.milestones.org`](../../milestones/2026-11-25-Vault-Passphrase-Handling.milestones.org),
   VP2). The no-echo [Secret prompts](#secret-prompts) (CRED-AREQ11) are implemented (VP1,
   [`ah-secret-prompt`](../../crates/ah-secret-prompt/src/lib.rs)).
 - ☐ **Safari in `ah credentials scan --browsers`:** parse `Cookies.binarycookies` (needs Full

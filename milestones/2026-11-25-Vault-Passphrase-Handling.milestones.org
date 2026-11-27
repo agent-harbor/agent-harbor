@@ -3,9 +3,9 @@
 * Document
   :PROPERTIES:
   :manager: @fleet-proxy
-  :next_steps: VP2 (ah credentials passphrase change), then VP3, VP4
-  :last_updated: 2026-11-25
-  :current_milestone: VP2
+  :next_steps: The operator approves VP2's CLI/credentials.md amendment (VP2 Spec Changes: the vault_passphrase_source_refused code, passphrase_change_failed for a read failure, the .enc rules); VP3 (adding back a removed account seals it), then VP4
+  :last_updated: 2026-11-26
+  :current_milestone: VP3
   :executive_summary: Passphrase prompts stop echoing; a command changes the vault passphrase; the remote LLM proxy's store gets the passphrase from an infra secret; adding back a removed account seals it like any other.
   :END:
 
@@ -298,7 +298,7 @@
 
 ** VP2: A command changes the vault passphrase
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: VP1
    :complexity: medium
    :END:
@@ -307,19 +307,186 @@
     The passphrase-change AREQ and CLI section of VP0.
 
 *** Deliverables
-    - [ ] The command as specified, with =--json= output if the CLI
+    - [x] The command as specified, with =--json= output if the CLI
           section asks for it.
-    - [ ] The old passphrase no longer unlocks this store; the new one does;
+    - [x] The old passphrase no longer unlocks this store; the new one does;
           the vault's identity (=ed25519_public=) and every sealed object are
           unchanged and still open.
 
+*** Spec Changes
+    - spec: specs/CLI/credentials.md
+      sections: ah credentials passphrase change (DESCRIPTION; ERRORS); Planned Changes
+      summary: New error code vault_passphrase_source_refused for a systemd credential agent-harbor.vault-passphrase that is refused (symlink, readable by others, another user's) or empty, which the ERRORS table had no code for (the VAULT UNLOCK ORDER makes it an error); passphrase_change_failed also covers a failure to read the store before anything is written (it said "Writing failed"); the .enc files re-encrypted are regular files (a symbolic link is neither followed nor rewritten), each keeping its Argon2id cost with a fresh salt (the spec was silent on both). The Planned Changes entry marks the command implemented.
+      commits: this commit (VP2, branch vault-pass-vp2)
+      approval: pending
+    - spec: specs/Credential-Automation.md
+      sections: Implementation Status
+      summary: The vault passphrase row records CRED-AREQ12 as implemented (VP2); CRED-AREQ13 is still planned.
+      commits: this commit (VP2, branch vault-pass-vp2)
+      approval: editorial
+
 *** Verification
-    - Tests on a temporary =AH_HOME=: change, then unlock with the new
-      passphrase and open a sealed object; the old passphrase is refused;
-      a wrong current passphrase changes nothing; an interrupted write
-      (simulated failure before the rename) leaves the old passphrase
-      working; the new passphrase from a file and from stdin.
-    - The 2FA factor store (if VP0 includes it) opens with the new passphrase.
+    - test_name: a_changed_passphrase_opens_everything_and_the_old_one_nothing
+      file: crates/ah-cli/tests/credentials_passphrase_change.rs
+      description: On a temporary AH_HOME store made by =ah credentials init=, with a Claude setup token minted and sealed, a TOTP factor (=2fa add-totp=) and two accounts encrypted with =encrypt= (one under the vault passphrase, one under another), =passphrase change --passphrase OLD --new-passphrase-file F --json= exits 0 and reports changed, current_source flag, new_source file, rewrapped (vault_key, device_keys, 1 factor, 1 encrypted credential), the other account's .enc in left_unchanged (other_passphrase), stale_source null; afterwards =ah credentials unlock= opens with the new passphrase and refuses the old; the sealed object, the factor and the encrypted credential open with the new passphrase and not the old; the other .enc is byte for byte as before and opens with its own; ed25519_public and every file under vault/objects/ are byte for byte unchanged; no .passphrase-* file or journal is left; =ah credentials decrypt --passphrase NEW= opens the credential.
+      status: passing 2026-11-26
+      falsifying_mutation: With the .enc items dropped from the commit (the vault's items still re-wrapped), this test fails at the factor opening with the new passphrase (run 2026-11-26).
+      vacuity_guard: Controls before the change (the old passphrase opens the objects, the factor and the credential); the snapshot of vault/objects/ is checked non-empty; umk.json, this-device.json, the factor and the .enc are checked rewritten.
+    - test_name: the_same_passphrase_is_unchanged
+      file: crates/ah-cli/tests/credentials_passphrase_change.rs
+      description: A new passphrase equal to the current one (from stdin) reports unchanged with zero counts and exits 0; every wrapped item is byte for byte as before (a re-wrap would have a fresh salt).
+      status: passing 2026-11-26
+    - test_name: a_refused_change_changes_nothing
+      file: crates/ah-cli/tests/credentials_passphrase_change.rs
+      description: Exit 1 and the error code for a wrong current passphrase (flag; AH_VAULT_PASSPHRASE with the right one on stdin, which is not read; stdin), no current passphrase, an empty new passphrase (empty file, empty line, end-of-input), an unreadable --new-passphrase-file, no terminal and no new-passphrase flag (new_passphrase_required), stdin needed for both passphrases (stdin_needed_twice), a pending enrollment (a real sealed pending-enrollment.json, left untouched), and a store without a vault; exit 2 for both new-passphrase flags and for a --new-passphrase argument. After each, every wrapped item and sealed object is byte for byte as before, nothing of a change is left, the old passphrase unlocks and the new one does not; no passphrase is printed.
+      status: passing 2026-11-26
+      allowed_mocks: vault/pending-enrollment.json is written by the test with the real ah_vault types (generate_device, new_enrollment_request, PendingDeviceEnrollment::seal), because posting a real one needs a server's enrollment relay; the refusal depends only on the file's presence.
+    - test_name: a_mismatched_confirmation_changes_nothing
+      file: crates/ah-cli/tests/credentials_passphrase_change.rs
+      description: On a pseudo-terminal, two different answers at "New vault passphrase: " and "Repeat the new vault passphrase: " give new_passphrase_mismatch (exit 1); neither answer is shown, echo is on afterwards, and the store is byte for byte as before with the old passphrase working.
+      status: passing 2026-11-26
+    - test_name: a_failed_change_is_rolled_back_before_the_commit_and_finished_after_it
+      file: crates/ah-cli/tests/credentials_passphrase_change.rs
+      description: AH_TEST_PASSPHRASE_CHANGE_FAULT=fail:<stage> at locked, prepared (journal written), staging (one item staged), renaming (umk.json renamed aside): passphrase_change_failed, exit 1, the command rolled back (byte for byte, no leftovers, old passphrase only). At committed: exit 0, status changed, a warning, the committed journal and .passphrase-old files left; the next =ah credentials unlock= opens with the new passphrase and removes them; the old one is refused.
+      status: passing 2026-11-26
+      falsifying_mutation: With recover_interrupted_change returning Nothing at once (no reader recovers; the command's own recovery at its start kept), this test fails at "the next command ... has removed what the change left" (run 2026-11-26, together with the four kill tests, the concurrency test and the post-commit check of the failure test).
+      allowed_mocks: The failure is injected by a debug-build-only hook (AH_TEST_PASSPHRASE_CHANGE_FAULT, compiled out of a release build) and goes through the same rollback path as a write error.
+    - test_name: a_change_killed_after_the_prepared_journal_is_rolled_back
+      file: crates/ah-cli/tests/credentials_passphrase_change.rs
+      description: The change paused (pause:prepared) and killed with SIGKILL; the journal is left; the next =ah credentials unlock --passphrase OLD= rolls back and unlocks; byte for byte as before, no leftovers, the new passphrase refused, the factor opens with the old passphrase only.
+      status: passing 2026-11-26
+      falsifying_mutation: With recover_interrupted_change returning Nothing at once (no reader recovers; the command's own recovery at its start kept), this test fails (run 2026-11-26, together with the four kill tests, the concurrency test and the post-commit check of the failure test).
+      allowed_mocks: The pause is the debug-build-only hook; the kill is a real SIGKILL of the ah process the test spawned.
+    - test_name: a_change_killed_mid_staging_is_rolled_back
+      file: crates/ah-cli/tests/credentials_passphrase_change.rs
+      description: Killed with one item staged; the first reader is the 2FA factor store (VaultTwoFactorStore::open_secret), which rolls back before it reads; then as above.
+      status: passing 2026-11-26
+      falsifying_mutation: With recover_interrupted_change returning Nothing at once (no reader recovers; the command's own recovery at its start kept), this test fails (run 2026-11-26, together with the four kill tests, the concurrency test and the post-commit check of the failure test).
+    - test_name: a_change_killed_mid_rename_is_rolled_back
+      file: crates/ah-cli/tests/credentials_passphrase_change.rs
+      description: Killed with umk.json renamed to umk.json.passphrase-old (absent from its name, checked); the first reader is the registry's credential reader (read_account_credentials of the encrypted account), which rolls back before it reads; then as above.
+      status: passing 2026-11-26
+      falsifying_mutation: With recover_interrupted_change returning Nothing at once (no reader recovers; the command's own recovery at its start kept), this test fails (run 2026-11-26, together with the four kill tests, the concurrency test and the post-commit check of the failure test).
+    - test_name: a_change_killed_after_the_commit_is_finished
+      file: crates/ah-cli/tests/credentials_passphrase_change.rs
+      description: Killed after the committed journal; the next =ah credentials unlock --passphrase NEW= finishes the change; no leftovers; the objects, the factor and the encrypted credential open with the new passphrase; the old one is refused.
+      status: passing 2026-11-26
+      falsifying_mutation: With recover_interrupted_change returning Nothing at once (no reader recovers; the command's own recovery at its start kept), this test fails (run 2026-11-26, together with the four kill tests, the concurrency test and the post-commit check of the failure test).
+    - test_name: a_running_change_refuses_a_second_and_makes_a_reader_wait
+      file: crates/ah-cli/tests/credentials_passphrase_change.rs
+      description: While a change holds the lock (paused at locked), a second change is refused with passphrase_change_in_progress (exit 1); with a change paused after its prepared journal, =ah credentials unlock= is still running 2.5 s later (it waits for the lock); when the change is killed the reader rolls it back and unlocks with the old passphrase; byte for byte as before.
+      status: passing 2026-11-26
+      falsifying_mutation: With recover_interrupted_change returning Nothing at once (no reader recovers; the command's own recovery at its start kept), this test fails at "a reader that finds the journal waits" (run 2026-11-26, together with the four kill tests, the concurrency test and the post-commit check of the failure test).
+    - test_name: the_new_passphrase_from_stdin
+      file: crates/ah-cli/tests/credentials_passphrase_change.rs
+      description: --new-passphrase-stdin takes the first line of stdin (a second line is ignored); new_source stdin; the new passphrase unlocks and opens the factor, the old one is refused.
+      status: passing 2026-11-26
+      falsifying_mutation: With the .enc items dropped from the commit (the vault's items still re-wrapped), this test fails at the factor opening with the new passphrase (run 2026-11-26).
+    - test_name: a_kept_source_of_the_current_passphrase_is_reported_stale
+      file: crates/ah-cli/tests/credentials_passphrase_change.rs
+      description: The current passphrase from AH_VAULT_PASSPHRASE_FILE: current_source and stale_source AH_VAULT_PASSPHRASE_FILE, a warning on stderr, the file never written, the store is the one AH_HOME names, and afterwards the stale file fails the unlock (an error, stdin with the new passphrase not read). From AH_VAULT_PASSPHRASE: both AH_VAULT_PASSPHRASE. A missing AH_VAULT_PASSPHRASE_FILE falls through to stdin (current_source stdin, no stale source). Under AH_HOME the default file under HOME, holding the right passphrase, is not read (no_vault_passphrase_provided, nothing changed).
+      status: passing 2026-11-26
+    - test_name: passphrases_typed_on_a_terminal_are_not_echoed_and_change_it
+      file: crates/ah-cli/tests/credentials_passphrase_change.rs
+      description: On a pseudo-terminal the current passphrase at "Vault passphrase: " and the new one at both prompts: none is shown on the terminal or stdout, ECHO is off at each of the three prompts and on afterwards, current_source and new_source are prompt, and the new passphrase unlocks while the old one is refused.
+      status: passing 2026-11-26
+    - test_name: stdin_on_a_terminal_is_refused_and_a_file_with_a_typed_current_works
+      file: crates/ah-cli/tests/credentials_passphrase_change.rs
+      description: --new-passphrase-stdin with a terminal on stdin is new_passphrase_stdin_is_terminal (exit 1, nothing changed); the proxy store's re-wrap (Remote-LLM-Proxy-Held-Login-Custody.md § The store's passphrase), --new-passphrase-file with the current passphrase typed and AH_VAULT_PASSPHRASE_FILE unset, succeeds without showing it.
+      status: passing 2026-11-26
+    - test_name: a_failure_before_the_commit_is_rolled_back
+      file: crates/ah-vault/src/passphrase_change.rs
+      description: ChangeLock::commit with a failure injected at prepared, staging and renaming rolls back: every item byte for byte as before, no .passphrase-* file or journal.
+      status: passing 2026-11-26
+      falsifying_mutation: Without the in-process rollback on failure (rollback replaced by Ok), this test fails; the other ten passphrase_change tests pass (run 2026-11-26).
+    - test_name: a_change_stopped_at_any_stage_is_recovered_by_the_next_reader
+      file: crates/ah-vault/src/passphrase_change.rs
+      description: A change that stops dead at each stage (its thread unwinds out of the hook, so neither the rollback nor the clean-up runs, and the lock is released) leaves its journal; recover_interrupted_change rolls back before the commit and finishes after it, and a second recovery finds nothing.
+      status: passing 2026-11-26
+      falsifying_mutation: With a prepared journal finished instead of rolled back, this test and opening_the_vault_rolls_back_a_change_stopped_mid_rename fail (run 2026-11-26).
+    - test_name: a_failure_after_the_commit_is_finished_by_the_next_reader
+      file: crates/ah-vault/src/passphrase_change.rs
+      description: A failure after the commit is a cleanup warning; the items hold the new contents and the next reader removes the leftovers.
+      status: passing 2026-11-26
+    - test_name: a_recovery_is_safe_to_repeat
+      file: crates/ah-vault/src/passphrase_change.rs
+      description: A recovery interrupted itself (a .passphrase-old already removed) completes when repeated.
+      status: passing 2026-11-26
+    - test_name: the_lock_refuses_a_second_change_and_the_changing_process_does_not_recover_itself
+      file: crates/ah-vault/src/passphrase_change.rs
+      description: While a change holds the lock, try_acquire on another handle is refused, and recover_interrupted_change in the changing process skips its own work in progress.
+      status: passing 2026-11-26
+    - test_name: a_journal_naming_a_path_outside_the_store_is_refused
+      file: crates/ah-vault/src/passphrase_change.rs
+      description: A journal naming ../victim, an absolute path or an empty path is an error, and the file outside the store is not touched.
+      status: passing 2026-11-26
+    - test_name: a_stray_passphrase_old_file_refuses_the_change_before_anything_is_written
+      file: crates/ah-vault/src/passphrase_change.rs
+      description: An item with a .passphrase-old beside it that no journal names refuses ChangeLock::commit before the journal or any staged file is written; with a failure injected at prepared, the item and the stray file are byte for byte as before (the rollback would otherwise have renamed the stray file over the item, losing its only copy).
+      status: passing 2026-11-26
+      falsifying_mutation: With the refusal removed, this test fails: the item holds the stray file's contents (review, run 2026-11-26).
+    - test_name: a_failure_after_the_committed_journal_is_written_finishes_the_change
+      file: crates/ah-vault/src/passphrase_change.rs
+      description: A failure of steps 2-5 found with the journal already committed on disk (its rename succeeded, the directory flush failed) finishes the change with a warning instead of rolling it back: the items keep their new contents and nothing is left. Rolling back under a committed journal, interrupted part way, would let the next reader finish it with some items under each passphrase.
+      status: passing 2026-11-26
+      falsifying_mutation: With the failure path rolling back unconditionally (as it did before the review), this test fails: the items hold the old contents (review, run 2026-11-26).
+    - test_name: the_vault_items_rewrap_to_the_new_passphrase_only
+      file: crates/ah-vault/src/passphrase_change.rs
+      description: Vault::passphrase_change_items through a real commit: the new passphrase unlocks, opens this device's keypair (opens_as_this_device) and the sealed object; the old one opens neither; the identity keys, the Secret Key, the Argon2id cost and the sealed object are unchanged and the salt is fresh; a wrong current passphrase is a Crypto error.
+      status: passing 2026-11-26
+      falsifying_mutation: With the old Argon2id salt kept instead of a fresh one, this test fails at "a fresh salt" (run 2026-11-26).
+    - test_name: opening_the_vault_rolls_back_a_change_stopped_mid_rename
+      file: crates/ah-vault/src/passphrase_change.rs
+      description: Vault::open recovers a change stopped while umk.json is renamed aside, and the old passphrase unlocks.
+      status: passing 2026-11-26
+      falsifying_mutation: With Vault::open not recovering (the readers still do), this test fails (run 2026-11-26).
+    - test_name: the_plan_reencrypts_what_the_current_passphrase_opens_and_lists_the_rest
+      file: crates/ah-credentials/src/passphrase_change.rs
+      description: plan_reencryption re-encrypts the factor, the account credential and an executor-scoped credential the current passphrase opens (counted by kind, cost kept, the new passphrase opens them and the old does not), lists one under another passphrase and one that is not an envelope, ignores .json files, sidecars and a symlink, and writes nothing.
+      status: passing 2026-11-26
+    - test_name: the_source_names_the_variable_that_supplied_the_passphrase
+      file: crates/ah-vault/src/environment.rs
+      description: passphrase_from_environment_with_source names AH_VAULT_PASSPHRASE when it supplies the passphrase, the file otherwise, and none when neither does.
+      status: passing 2026-11-26
+    - test_name: just test-rust-package-focused ah-vault
+      file: Justfile
+      description: The ah-vault crate's tests.
+      status: passing 2026-11-26
+    - test_name: just test-rust-package-focused cargo-test-catalog --test nextest_resource_config_tests -E test(detected_pty_test_sources_are_accounted_for_by_resource_group)
+      file: Justfile
+      description: The PTY resource guard with the new PTY test binary credentials_passphrase_change in the host-interactive-e2e group of both nextest profiles and in COVERED_PTY_SOURCES. The new source is not reported; the guard still fails on two other sources, crates/ah-cli/tests/drive_join_from_link.rs and crates/ah-recorder/src/pty_wait.rs, exactly as on the clean base f670aac3e9 (the second is issues/2026-11-25-the-pty-resource-guard-fails-on-agents-because-the-recorders-pty-wait-tests-are-unaccounted.org).
+      status: failing 2026-11-26; pre-existing, the same two unrelated sources on the clean base
+
+*** Implementation Details
+    - Three layers. =ah-vault= owns the all-or-nothing replacement (=passphrase_change.rs=: =ChangeLock=, the journal, =commit=, =recover_interrupted_change=) and the vault's own re-wrap (=Vault::passphrase_change_items=: =umk.json= through =WrappedVault::with_new_passphrase=, fresh 16-byte salt, Secret Key, cost, UMK and the UMK-wrapped identity keys kept; =this-device.json= through =ThisDevice::with_new_root_unlock_key=). =ah-credentials= finds and re-encrypts the =.enc= files (=passphrase_change::plan_reencryption=, =crypto::reencrypt_credential_data=, keeping each envelope's Argon2id cost with a fresh salt) and guards its readers. =ah-cli= is the command (=credentials/passphrase_change.rs=): sources, refusals, report. Nothing is written until =ChangeLock::commit= gets every item's new content, so every refusal precedes any write, as the spec requires.
+    - =ah-credentials= now depends on =ah-vault= (it was a dev-dependency), for the recovery guard; the change lock is =std::fs::File::lock= (=flock= on Unix, =LockFileEx= on Windows), not =fs2=, because a new =ah-vault= dependency would also change =platform/Cargo.lock= (the platform workspace builds =ah-vault=) (review fix). No new external crate.
+    - The procedure is the spec's six steps. Step 1 in the command: =ChangeLock::try_acquire= first (an OS lock on =vault/passphrase-change.lock=, =std::fs::File::try_lock=), so a second change is refused (=passphrase_change_in_progress=) rather than left waiting in =Vault::open='s recovery; then =ChangeLock::recover= finishes or rolls back what an earlier process left; then =vault_not_initialized=, =enrollment_pending=, the new-passphrase source checks that need nothing read (=new_passphrase_stdin_is_terminal=, =new_passphrase_required=), the current passphrase (checked to open =umk.json= and =this-device.json=), and only then the new passphrase. Steps 2-6 in =ChangeLock::commit=: journal =prepared= (temp file, fsync, rename, directory fsync), =<file>.passphrase-new= created =O_EXCL= with mode 0600 and fsynced, each original renamed to =.passphrase-old= then the staged file renamed in, the parent directories fsynced, journal =committed= (the commit), then the =.passphrase-old= files and the journal removed. A failure (or the test hook's error) before the commit runs the =prepared= rollback in the same process; one after it becomes =Committed::cleanup_warning=, printed as a warning with status =changed=. The failure path follows the journal on disk (=settle_failed_change=): when the commit's journal write renamed the journal into place and then failed to flush the directory, the journal already says =committed= and the change is finished, not rolled back (review fix). Before the journal is written, an item with a =.passphrase-old= no journal names refuses the change, since the rollback would rename that file over the item (review fix).
+    - Recovery is called from =Vault::open= (best effort there, since =open= cannot fail; =read_wrapped= and =read_this_device= call it again and return its error), from =VaultTwoFactorStore::decrypt_payload=, and from =storage::read_account_credentials= / =read_scoped_credential= for encrypted files. Without a journal it is one =lstat=. With one it takes the lock blocking (so a reader waits for a change in its write phase; the prompts happen before the journal exists, so a reader never waits on a person) and re-reads the journal. Journal paths are relative to the credentials directory and must be plain relative paths, so a damaged journal cannot make the recovery rename or remove files outside the store.
+    - A process does not recover its own change: the stores whose lock it holds are kept in a process-wide set, and the recovery skips them (otherwise the changer's =Vault::open= would wait for its own lock on a second descriptor, or undo its own change). Documented in the module.
+    - Current passphrase: =--passphrase=; =AH_VAULT_PASSPHRASE= or the =AH_VAULT_PASSPHRASE_FILE= file (=ah_vault::passphrase_from_environment_with_source=, new, which says which one, for =current_source= and =stale_source=; a missing or empty file supplies nothing); the systemd credential (=vault_unlock::systemd_credential_passphrase=, factored out of =unlock_with_systemd_credential= so both apply the same refusal rules); the default file only without =AH_HOME= (=vault_unlock::default_passphrase_file=, now =pub(crate)=), skipped when it does not open the store; then the prompt =Vault passphrase: = (=stdin_needed_twice= first when the new one is read from stdin). A wrong one from steps 1-2 or the prompt is =wrong_current_passphrase=. The OS keystore is not used.
+    - New passphrase: =--new-passphrase-file= (trailing line terminators removed; unreadable or non-UTF-8 is =new_passphrase_unreadable=, naming the path and the error kind), =--new-passphrase-stdin= (=ah_secret_prompt::read_secret= with =PipedPrompt::Hide=: one line, terminator removed), or the two no-echo prompts through =ah-secret-prompt=. The two flags conflict in clap (exit 2). There is no option or variable that takes the new passphrase.
+    - =unchanged= is decided before anything is computed: nothing is staged and no salt changes. =other_devices= is the roster less this device. =stale_source= is set only for a changed passphrase whose source keeps it (AH_VAULT_PASSPHRASE, its file, the systemd credential, the default file).
+    - =.enc= discovery walks =keys/= without following symlinks; =two-factor/= files are factors, the rest encrypted credentials. A file the current passphrase does not open (another passphrase, or not an envelope) is =left_unchanged= with reason =other_passphrase=, as the spec words it ("the =.enc= files the current passphrase does not open").
+    - Test seam: =AH_TEST_PASSPHRASE_CHANGE_FAULT= (=fail:<stage>= or =pause:<stage>=, with =AH_TEST_PASSPHRASE_CHANGE_PAUSED= naming a marker file), read only under =cfg(debug_assertions)=, as the repository's other =AH_TEST_*= seams (=sandbox.rs=). Stages: =locked=, =prepared=, =staging= (first item staged), =renaming= (first original renamed aside, the staged file not yet in), =committed=. The hook is a parameter of =ChangeLock::commit=, so =ah-vault= reads no environment; its own tests pass closures.
+    - Spec amendments (Spec Changes): =vault_passphrase_source_refused= (a refused or empty systemd credential had no code), =passphrase_change_failed= also for a read failure before anything is written, and the =.enc= rules (regular files, symlinks not followed; cost kept, fresh salt).
+    - Not done here: the command does not check that a running daemon is stopped (the spec asks the operator to restart it, and the text output says so).
+    - The CLI tests carry their own copy of VP1's pseudo-terminal harness (=Store::on_pty=, trimmed): moving it to =tests/common/= would change VP1's file and the PTY guard's per-source accounting, which was out of this milestone's scope.
+    - Regressions (2026-11-26, =MemoryMax=24G=, =-j 8=, the dev shell's fresh per-worktree target directory): =ah-vault= 122 of 122 passed. =ah-credentials= 870 of 877 passed; the 7 failures (=types::tests::test_usage_record_schema_round_trip=: no =node_modules/tsx= in a fresh worktree; the six =enrollment_m17= tests: Chromium's zygote aborts at launch) fail the same way on the clean base f670aac3e9. =ah-cli= lib plus the 17 credentials, accounts and vault test binaries (4824 tests, =--test-threads 4=): 4812 passed, 9 failed, 3 timed out. Eight are on the known pre-existing list (=daemon::runtime …resolve_daemon_remote_server…=, =credential_shim::m1_prime…=, =attach_chrome …palette…=, =native_session_replay…grok…=, =task::tests::integration_test_agent_start_fs_snapshots=, =vm::recipe …layer4…=, =credentials_status= =e2e_credentials_status_table…=, =credentials_email_forwarding= =test_email_forwarding_cli_setup_receive_revoke=). =vault_account_credentials_e2e= =the_deployment_migrates_without_a_sign_in_and_ends_in_the_verified_state= and the three =task::tests::integration_test_codex_*= timeouts needed the =llm-api-proxy= binary, which a focused run does not build (=just build-rust-test-binaries=): with it built, the e2e and =integration_test_codex_sandbox= pass, and =integration_test_codex_in_place= and =integration_test_codex_git_isolation= first failed (the mock Codex's shell command did not create its file, host load average about 100); run again alone, with the =ah= binary built, both pass on this tree (2 of 2) as on the clean base f670aac3e9 (2 of 2), so the failure was the host's, not the change's. Clippy (=-p ah-vault -p ah-credentials -p ah-cli -p cargo-test-catalog --all-targets -- -D warnings=) and =cargo fmt --check= pass.
+
+*** Key Source Files
+    - crates/ah-vault/src/passphrase_change.rs - The change lock, the two-state journal, ChangeLock::commit (stage, swap, commit, clean up, roll back on failure) and recover_interrupted_change.
+    - crates/ah-vault/src/vault.rs - Vault::open and the readers of umk.json and this-device.json recover first; passphrase_opens_store; passphrase_change_items.
+    - crates/ah-vault/src/umk.rs - WrappedVault::with_new_passphrase: the UMK re-wrapped under a fresh salt, Secret Key and cost kept.
+    - crates/ah-vault/src/device.rs - ThisDevice::with_new_root_unlock_key.
+    - crates/ah-vault/src/environment.rs - passphrase_from_environment_with_source.
+    - crates/ah-credentials/src/passphrase_change.rs - The .enc files under keys/, their re-encryption plan, and the recovery guard of the registry's readers.
+    - crates/ah-credentials/src/crypto.rs - reencrypt_credential_data.
+    - crates/ah-credentials/src/storage.rs, crates/ah-credentials/src/two_factor.rs - The recovery before an encrypted credential or a factor is read.
+    - crates/ah-cli/src/credentials/passphrase_change.rs - The command: refusals, the current passphrase by steps 1-3 and 5, the new passphrase, the report, the debug-only fault hook.
+    - crates/ah-cli/src/credentials/commands.rs - The =passphrase change= subcommand.
+    - crates/ah-cli/src/credentials/vault_unlock.rs - systemd_credential_passphrase and default_passphrase_file shared with the command.
+    - crates/ah-cli/tests/credentials_passphrase_change.rs - The tests against the real =ah= binary.
+    - .config/nextest.toml, crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs - The new PTY binary in the PTY pool.
 
 ** VP3: Adding back a removed account seals it
    :PROPERTIES:

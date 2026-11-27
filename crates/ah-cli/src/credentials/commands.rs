@@ -473,6 +473,11 @@ pub enum CredentialCommands {
     },
     /// Lock the vault session (zeroize the cached UMK + keys) (M5).
     Lock,
+    /// The vault passphrase of this device (CRED-AREQ12).
+    Passphrase {
+        #[command(subcommand)]
+        command: PassphraseCommands,
+    },
     /// Zero-knowledge account recovery: Emergency Kit, Shamir social-recovery
     /// shards, and opt-in organizational escrow (M11). Every path is another
     /// parallel wrapping of the UMK — the server never decrypts.
@@ -1023,6 +1028,40 @@ pub enum UnlockMethodCommands {
         /// Vault passphrase to unlock for the re-wrap.
         #[arg(long)]
         passphrase: Option<String>,
+    },
+}
+
+/// `ah credentials passphrase …` — the vault passphrase of this device
+/// (CRED-AREQ12, `specs/CLI/credentials.md` § ah credentials passphrase change).
+#[derive(Debug, Clone, Subcommand)]
+pub enum PassphraseCommands {
+    /// Change the passphrase that protects this device's copy of the vault.
+    ///
+    /// Re-wraps everything on this store the current passphrase protects (the
+    /// vault key, this device's keys, the 2FA factors and the credentials
+    /// encrypted under it) under the new one, all or nothing. The vault's
+    /// contents, its other unlock methods, the server and the other devices
+    /// are not changed. The new passphrase is typed twice without echo, or
+    /// read from a file or stdin; never from an argument. Never writes a
+    /// passphrase source: one that supplied the current passphrase is
+    /// reported as stale.
+    Change {
+        /// The current passphrase (step 1 of the VAULT UNLOCK ORDER; else
+        /// AH_VAULT_PASSPHRASE, AH_VAULT_PASSPHRASE_FILE, the systemd
+        /// credential, the default file without AH_HOME, then the prompt).
+        #[arg(long)]
+        passphrase: Option<String>,
+        /// Read the new passphrase from this file (trailing line terminators
+        /// removed).
+        #[arg(long, value_name = "PATH", conflicts_with = "new_passphrase_stdin")]
+        new_passphrase_file: Option<PathBuf>,
+        /// Read the new passphrase from the first line of stdin (refused on a
+        /// terminal).
+        #[arg(long)]
+        new_passphrase_stdin: bool,
+        /// Print the report as JSON (also accepted before the subcommand).
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1918,6 +1957,25 @@ impl CredentialsArgs {
                 self.json,
             ),
             CredentialCommands::Lock => run_lock_command(&credentials_config, self.json),
+            CredentialCommands::Passphrase {
+                command:
+                    PassphraseCommands::Change {
+                        passphrase,
+                        new_passphrase_file,
+                        new_passphrase_stdin,
+                        json,
+                    },
+            } => {
+                use crate::credentials::passphrase_change::{
+                    NewPassphraseFrom, run_passphrase_change,
+                };
+                let new_from = match (new_passphrase_file, new_passphrase_stdin) {
+                    (Some(path), _) => NewPassphraseFrom::File(path),
+                    (None, true) => NewPassphraseFrom::Stdin,
+                    (None, false) => NewPassphraseFrom::Prompt,
+                };
+                run_passphrase_change(&credentials_config, passphrase, new_from, self.json || json)
+            }
             CredentialCommands::Recovery { command } => {
                 run_recovery_command(&credentials_config, command, self.json)
             }
