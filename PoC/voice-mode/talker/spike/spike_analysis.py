@@ -271,7 +271,7 @@ def markdown(doc: dict) -> str:
     lines = [
         "# MiniCPM-o speech-decoder (TTS) serving spike: results",
         "",
-        "<!-- cspell:ignore prereg cudagraph -->",
+        "<!-- cspell:ignore minicpm prereg cudagraph -->",
         "",
         f"Pre-registration: `{doc['prereg']['path']}` at commit `{doc['prereg']['commit']}` "
         f"(sha256 `{doc['prereg']['sha256'][:16]}`). Host: {doc.get('host')}; started {doc.get('started')}, "
