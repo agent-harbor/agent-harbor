@@ -77,6 +77,19 @@ impl ProxyQueueForwarder {
 impl QueueWriteForwarder for ProxyQueueForwarder {
     async fn forward(&self, write: QueueWrite) -> Result<QueueWriteReply, ForwardUnavailable> {
         match self.daemon.forward(write.clone()).await {
+            // A daemon that declines as version skew (another database, an older
+            // protocol, an allowlist that disagrees) did not perform the write: the
+            // queue would write directly on its read-only pool and fail, so the
+            // fallback is made here, as every other viewer's is. A refusal that is not
+            // skew (the gate's, a daemon failure) is the answer and is returned.
+            Ok(QueueWriteReply::Refused { kind, message }) if kind.falls_back_to_direct_write() => {
+                tracing::debug!(
+                    component = "llm-api-proxy",
+                    operation = "daemon_access",
+                    ?kind,
+                    "the daemon declined this write ({message}); writing the queue directly"
+                );
+            }
             Ok(reply) => return Ok(reply),
             Err(unavailable) => tracing::debug!(
                 component = "llm-api-proxy",
@@ -122,6 +135,7 @@ mod tests {
     enum Daemon {
         Absent,
         Answering(Arc<AtomicUsize>),
+        Refusing(RefusalKind),
     }
 
     #[async_trait::async_trait]
@@ -133,6 +147,10 @@ mod tests {
                     calls.fetch_add(1, Ordering::SeqCst);
                     Ok(QueueWriteReply::Advanced { moved: true })
                 }
+                Self::Refusing(kind) => Ok(QueueWriteReply::Refused {
+                    kind: *kind,
+                    message: format!("scripted {kind:?}"),
+                }),
             }
         }
     }
@@ -178,6 +196,50 @@ mod tests {
             alone.fallback.get().is_some(),
             "the fallback pool was opened"
         );
+    }
+
+    /// RA-M7b (S4a's rule): the proxy writes the file itself only when the daemon did
+    /// not perform the write for a reason that means "write it yourself": none reached,
+    /// or a decline as version skew. A daemon that answers and refuses (the gate's
+    /// typed failure, a failed write) is the answer: no writable pool is opened.
+    #[tokio::test]
+    async fn a_refusal_from_a_daemon_that_answers_opens_no_writable_pool() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon.sqlite");
+        NotificationStore::open_at_url(&format!("sqlite:{}", path.display()))
+            .await
+            .expect("a migrated store");
+        for kind in [
+            RefusalKind::Failed,
+            RefusalKind::ReservedSource,
+            RefusalKind::UnknownEvent,
+        ] {
+            let forwarder = ProxyQueueForwarder::new(Arc::new(Daemon::Refusing(kind)), &path);
+            let reply = forwarder.forward(advance()).await.expect("a reply");
+            assert!(
+                matches!(reply, QueueWriteReply::Refused { kind: got, .. } if got == kind),
+                "{kind:?}: {reply:?}"
+            );
+            assert!(
+                forwarder.fallback.get().is_none(),
+                "{kind:?} opened a writable pool"
+            );
+        }
+        for kind in [
+            RefusalKind::WrongDatabase,
+            RefusalKind::UnsupportedVersion,
+            RefusalKind::Unsupported,
+            RefusalKind::NotAdmitted,
+            RefusalKind::Unavailable,
+        ] {
+            let forwarder = ProxyQueueForwarder::new(Arc::new(Daemon::Refusing(kind)), &path);
+            let reply = forwarder.forward(advance()).await.expect("a reply");
+            assert!(
+                matches!(reply, QueueWriteReply::Advanced { .. }),
+                "{kind:?} (skew) falls back to a direct write: {reply:?}"
+            );
+            assert!(forwarder.fallback.get().is_some(), "{kind:?}");
+        }
     }
 
     /// The proxy's read pool reads, never writes, and never creates the file.
