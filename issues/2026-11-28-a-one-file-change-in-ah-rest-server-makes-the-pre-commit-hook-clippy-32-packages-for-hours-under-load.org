@@ -1,0 +1,56 @@
+#+TITLE: A one-file change in ah-rest-server makes the pre-commit hook clippy 32 packages, for hours under load
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-28
+  :observed_in: agent-harbor =mobile-pwa= at =f9deb288eb= plus a staged change to =crates/ah-rest-server/src/webui_assets.rs= only (no =Cargo.toml= or =Cargo.lock= change); high-mem-server, a fresh clone with a cold target directory; =git commit= run as =flock ~/.promote-heavy-2.lock systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 nice -n 10 env CARGO_BUILD_JOBS=8 nix develop -c git commit=
+  :area: =.pre-commit-config.yaml= hook =clippy=, =scripts/hooks/clippy-scope.py= (the package selection)
+  :severity: medium (a small change to a widely depended-on crate holds a shared host's heavy-build lock for hours)
+  :END:
+
+* Observed
+
+  The commit stages one file, =crates/ah-rest-server/src/webui_assets.rs=
+  (a response header and two static paths, with their unit tests). The
+  =pre-commit= =clippy= hook ran
+
+  =cargo clippy --locked -p acp-client-runs-scenario -p agent-activity-integration -p agent-matrix-stuck-commands -p ah-account-… (32 =-p= packages in all) … --no-deps -- -D warnings=
+
+  so it selected =ah-rest-server= and the packages that can reach it. The lock
+  was taken at about 23:40; at 01:10 cargo was still compiling (live =rustc=
+  and =clippy-driver= children, each at a few per cent of a core, on a host at
+  load 200 or more). The run was left to finish.
+
+  The selection is the reverse-dependency closure, which is what a change to a
+  library crate implies when its public API may have changed. Here only a
+  private function and a private constant changed, but the hook cannot see
+  that.
+
+* Expected
+
+  - A change confined to a crate's private items is checked in that crate
+    (its =--all-targets=), or the reverse-dependency check is left to the
+    pre-push gate, which for a registered branch already defers the
+    whole-workspace lint to the landing queue's merged batch.
+  - Whatever the hook selects, a run that will take long says so: it prints
+    what it selected and why (the count of packages and the changed crate that
+    pulled them in) and is bounded in time, failing with a message that names
+    the remedy, instead of holding a shared host lock silently.
+
+* Evidence
+
+  - The hook's command line, read from =/proc/<pid>/cmdline= at 01:10 on
+    2026-11-28: 32 =-p= packages, starting with the three named above.
+  - The staged diff: one file, =crates/ah-rest-server/src/webui_assets.rs=.
+
+* Related
+
+  - inference-node's issue, recorded the same day, where adding a workspace
+    crate made the same hook check the whole workspace, over six hours with no
+    progress or time bound:
+    =issues/2026-11-27-adding-a-workspace-crate-makes-the-commit-hook-check-the-whole-workspace-which-ran-over-six-hours-with-no-progress-or-time-bound.org=
+    (on the =inference-node= branch, not yet landed). Both share the second
+    half of "Expected": progress and a time bound.
+  - Running heavy hooks under =nice= on a loaded host starves them further;
+    the sessions that hit this now start heavy hook runs without =nice=.
