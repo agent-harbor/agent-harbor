@@ -1,0 +1,67 @@
+#+TITLE: Two =ah-rest-server= library tests fail on =agents=: the Manager launch test misses =AH_ORIGIN_FRONT_END=, and the spawn audit finds two new unscrubbed spawns
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: agent-harbor =agents= @ =bd7c8d8948= merged into branch =fm2= (=d58ed9d38b=), on nixos-ci-bare-002; =fm2= changes nothing under =crates/ah-rest-server=
+  :area: =crates/ah-rest-server/src/manager_acp_launch.rs= (test =the_process_gets_the_servers_agent_environment=), =crates/ah-rest-server/src/spawn_audit.rs= (=UNSCRUBBED=), =crates/ah-rest-server/src/manager_fresh_spawn.rs=, =crates/ah-rest-server/src/subset_operations.rs=
+  :END:
+
+* Observed
+
+  =just test-rust-package-focused ah-rest-server --lib
+  the_process_gets_the_servers_agent_environment
+  every_server_spawn_is_scrubbed_or_explained= fails (rc 100): 2 run, 0
+  passed, 2 failed.
+
+  1. The Manager launch test:
+
+     #+begin_example
+     panicked at crates/ah-rest-server/src/manager_acp_launch.rs:372:9:
+     assertion `left == right` failed
+       left: [("AH_HOME", "/srv/ah-home"), ("AH_ORIGIN_FRONT_END", "manager")]
+      right: [("AH_HOME", "/srv/ah-home")]
+     #+end_example
+
+     =a2d157a482= ("feat(sessions): record each session's originating
+     front-end (FES-M2)") added =manager_origin_env=
+     (=manager_acp_launch.rs:175-197=), which sets
+     =AH_ORIGIN_FRONT_END=manager= on the Manager process. The test still
+     expects the server's overrides alone.
+
+  2. The spawn audit:
+
+     #+begin_example
+     panicked at crates/ah-rest-server/src/spawn_audit.rs:571:9:
+     scrub these spawns (ah_core::server_secrets) or list them in UNSCRUBBED with the reason: [
+         "ah-rest-server/src/manager_fresh_spawn.rs:99 in fn for_tenant",
+         "ah-rest-server/src/subset_operations.rs:90 in fn command",
+     ]
+     #+end_example
+
+     =manager_fresh_spawn.rs:99= (=git init= of a tenant's Manager journal)
+     arrived with =10a26efea5= ("feat(manager): the server adopts a baseline
+     seeded by ah manager tui"). =subset_operations.rs:90= (the =ah=
+     subprocess of the session-subset operations) arrived with =38fa3b691c=
+     ("feat(session-subset): compose snapshot, branch and exec ops (WA3b)").
+     Neither uses =ah_core::server_secrets= or has an =UNSCRUBBED= entry.
+
+* Expected
+
+  - The launch test's own doc comment says the process gets "the server's
+    agent environment overrides, as every agent the executor launches
+    does". The FES-M2 origin variable is intended, so the test should
+    expect it, not the code drop it.
+  - The spawn audit's rule (its module documentation and the assertion
+    message): every process the server starts either runs with the
+    server's secrets scrubbed (=ah_core::server_secrets=) or is listed in
+    =UNSCRUBBED= with the reason. This is the same rule as
+    =issues/2026-11-19-the-rest-servers-spawn-audit-fails-on-agents-because-the-changes-sidebars-branch-git-runner-is-neither-scrubbed-nor-listed.org=,
+    which names a different spawn (=branch_git.rs=).
+
+* Found while
+
+  Re-running the =ah-rest-server= tests that call the Manager seed code,
+  for FM2-S1 (scoped Manager seeds, =crates/ah-manager-agent=). FM2 does not
+  touch either file, and both failures reproduce on the merged =agents= tip.
