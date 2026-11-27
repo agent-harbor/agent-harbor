@@ -9,7 +9,8 @@
     ".obsidian/**",
     "vendor/acp-rust-sdk/**",
     "third_party/**",
-    "fixtures/metacraft-branching-policy/**"
+    "fixtures/metacraft-branching-policy/**",
+    "PoC/voice-mode/talker/integ/results/*.md"
   ],
   "words": [
     "\"fa\\xE7ade\"",
