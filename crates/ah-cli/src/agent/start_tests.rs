@@ -8289,6 +8289,7 @@ async fn test_mcp_config_tilde_expansion() {
         attach: false,
         attach_split: None,
         role: None,
+        labels: Vec::new(),
         prompt_snapshot: None,
         resolved_prompt: Default::default(),
         output_format: OutputFormat::Text,
@@ -8446,6 +8447,7 @@ async fn test_mcp_config_absolute_path() {
         attach: false,
         attach_split: None,
         role: None,
+        labels: Vec::new(),
         prompt_snapshot: None,
         resolved_prompt: Default::default(),
         output_format: OutputFormat::Text,
@@ -12233,6 +12235,7 @@ fn vm_orch_test_args(
         attach: false,
         attach_split: None,
         role: None,
+        labels: Vec::new(),
         prompt_snapshot: None,
         resolved_prompt: Default::default(),
         output_format: OutputFormat::Text,
@@ -12555,6 +12558,63 @@ fn direct_remote_preserves_working_copy_isolation() {
             &format!("mode={mode:?} wire={:?}", request.working_copy_mode),
         );
         assert_eq!(request.working_copy_mode.as_deref(), Some(wire_mode));
+    }
+}
+
+/// FM23: `--label k=v` is carried on the task request of a server launch, and
+/// a launch on this machine refuses it instead of dropping it.
+#[test]
+#[serial_test::parallel(env)]
+fn launch_labels_ride_the_direct_remote_request_and_local_launches_refuse_them() {
+    let mut args = vm_orch_test_args("local", "auto", "auto");
+    args.labels = vec![
+        "ah.conversation=conv-9".to_string(),
+        "campaign=fm23".to_string(),
+    ];
+    args.server = Some("http://127.0.0.1:1".to_string());
+    let request = args.build_direct_remote_task_request().unwrap();
+    assert_eq!(
+        request.labels.get("ah.conversation").map(String::as_str),
+        Some("conv-9")
+    );
+    assert_eq!(
+        request.labels.get("campaign").map(String::as_str),
+        Some("fm23")
+    );
+
+    args.labels = vec!["no-equals".to_string()];
+    let error = args.build_direct_remote_task_request().unwrap_err().to_string();
+    assert!(error.contains("k=v"), "{error}");
+    for bad in [
+        "=v",
+        "a b=c",
+        "ah.manager.role=x",
+        "ah.workspace.id=1",
+        "AH.Launch.slot=1",
+        "agentHarbor.budget=1",
+    ] {
+        args.labels = vec![bad.to_string()];
+        let error = args.build_direct_remote_task_request().unwrap_err().to_string();
+        assert!(
+            error.contains(bad.split('=').next().unwrap()) || error.contains("k=v"),
+            "{bad}: {error}"
+        );
+    }
+    args.labels = vec!["a=1".to_string(), "a=2".to_string()];
+    assert!(
+        args.build_direct_remote_task_request().is_err(),
+        "conflicting duplicate"
+    );
+
+    // No server named: nothing could carry the label.
+    args.labels = vec!["a=b".to_string()];
+    args.server = None;
+    if args.direct_remote_base_url().is_none() {
+        let error = args.validate_args().unwrap_err().to_string();
+        assert!(
+            error.contains("--label") && error.contains("server"),
+            "{error}"
+        );
     }
 }
 
