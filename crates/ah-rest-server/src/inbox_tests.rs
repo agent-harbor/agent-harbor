@@ -1178,6 +1178,9 @@ fn wire(id: &str, priority: SessionPriority, boost_until: Option<u64>, entered: 
         cache_warmth: None,
         budget: None,
         server: None,
+        request_id: None,
+        manager: None,
+        manager_role: None,
     }
 }
 
@@ -2228,6 +2231,170 @@ async fn test_wait_state_backfill_progress_and_no_lost_live_event() {
         .collect::<Vec<_>>();
     expected.sort();
     assert_eq!(listed, expected);
+}
+
+// ---------------------------------------------------------------------------
+// What the evaluation scheduler reads (FM25 S2)
+
+/// A local waiting item of session `session`, as the scheduler reads it.
+fn local_item(session: &str, entered: u64) -> WaitingItem {
+    WaitingItem {
+        id: format!("{session}@{}", at(entered)),
+        session_id: session.to_string(),
+        kind: Kind::EndedTurn,
+        entered_at: time(entered),
+        question: None,
+        request_id: None,
+        status: SessionStatus::Running,
+        warmth: None,
+        manager_role: None,
+        server: None,
+        manager: None,
+    }
+}
+
+/// A served item of session `session` on a connected server.
+fn fleet_item(session: &str, entered: u64) -> InboxItem {
+    let mut item = wire(session, SessionPriority::Normal, None, entered);
+    item.id = format!("{session}@{}", at(entered));
+    item.session.status = SessionStatus::Running;
+    item
+}
+
+/// Every item the scheduler reads names its owning server: none for its own
+/// server's, the catalog name for a connected server's. A connected server's
+/// item carries what the scheduler evaluates it with: its kind, question,
+/// request, the session's `manager` block when the server serves it (it may
+/// not: the scheduler then reads it from the server when it evaluates), its
+/// Manager role, and the session's status.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Inbox-Prioritization.md#a-fleets-inbox-through-the-local-daemon
+#[test]
+fn scheduler_items_carry_their_server() {
+    let mut question = fleet_item("hub-session", 5);
+    question.kind = InboxItemKind::BlockedQuestion;
+    question.question = Some("Which branch?".into());
+    question.request_id = Some("toolu_01".into());
+    question.manager = Some(ah_rest_api_contract::ManagerRequest {
+        auto_answer: vec![ah_domain_types::AutoAnswerCategory::Questions],
+        auto_answer_timing: Some(ah_domain_types::AutoAnswerTiming::Earliest),
+        ..Default::default()
+    });
+    question.manager_role = Some("manager".into());
+    question.session.status = SessionStatus::Running;
+    let read = scheduler_inbox(
+        vec![local_item("own", 1)],
+        time(10),
+        vec![("hub".into(), Ok(served(vec![question.clone()], None)))],
+        &std::collections::HashSet::new(),
+    );
+    assert_eq!(read.read_at, time(10));
+    assert!(read.degraded.is_empty());
+    let servers: Vec<_> = read
+        .items
+        .iter()
+        .map(|item| (item.session_id.as_str(), item.server.as_deref()))
+        .collect();
+    assert_eq!(servers, [("own", None), ("hub-session", Some("hub"))]);
+    let remote = &read.items[1];
+    assert_eq!(remote.id, question.id);
+    assert_eq!(remote.kind, Kind::BlockedQuestion);
+    assert_eq!(remote.entered_at, time(5));
+    assert_eq!(remote.question.as_deref(), Some("Which branch?"));
+    assert_eq!(remote.request_id.as_deref(), Some("toolu_01"));
+    assert_eq!(remote.manager, question.manager);
+    assert_eq!(remote.manager_role.as_deref(), Some("manager"));
+    assert_eq!(remote.status, SessionStatus::Running);
+}
+
+/// A session this server holds itself is its own item, not the hub's copy:
+/// the hub lists a direct session this server registered under the same item
+/// id, and only the local item is read. Two connected servers listing the
+/// same item give it once, the first by name.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Inbox-Prioritization.md#a-fleets-inbox-through-the-local-daemon
+#[test]
+fn scheduler_items_leave_out_fleet_items_of_local_sessions() {
+    let local: std::collections::HashSet<String> =
+        ["own".to_string(), "own-not-waiting".to_string()].into_iter().collect();
+    let read = scheduler_inbox(
+        vec![local_item("own", 1)],
+        time(10),
+        vec![
+            (
+                "hub".into(),
+                Ok(served(
+                    vec![
+                        fleet_item("own", 1),
+                        // Not waiting on this server yet: still its own.
+                        fleet_item("own-not-waiting", 2),
+                        fleet_item("shared", 3),
+                        fleet_item("hub-only", 4),
+                    ],
+                    None,
+                )),
+            ),
+            (
+                "another".into(),
+                Ok(served(vec![fleet_item("shared", 3)], None)),
+            ),
+        ],
+        &local,
+    );
+    let items: Vec<_> = read
+        .items
+        .iter()
+        .map(|item| (item.session_id.as_str(), item.server.as_deref()))
+        .collect();
+    assert_eq!(
+        items,
+        [
+            ("own", None),
+            ("shared", Some("another")),
+            ("hub-only", Some("hub"))
+        ]
+    );
+}
+
+/// The items of a server that could not be read have not left the inbox:
+/// the read names it degraded, and its items keep their claims and
+/// evaluation records. An item that a read server, or this server, no
+/// longer lists has left.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Inbox-Prioritization.md#a-fleets-inbox-through-the-local-daemon
+#[test]
+fn a_degraded_server_keeps_its_items_claims() {
+    let read = scheduler_inbox(
+        vec![local_item("own", 1)],
+        time(10),
+        vec![
+            (
+                "hub".into(),
+                Err("its inbox did not answer within 5 s".into()),
+            ),
+            (
+                "another".into(),
+                Ok(served(vec![fleet_item("listed", 3)], None)),
+            ),
+        ],
+        &std::collections::HashSet::new(),
+    );
+    assert_eq!(read.degraded, ["hub"]);
+    let hub_item = format!("hub-session@{}", at(2));
+    assert!(
+        !read.has_left(&hub_item, Some("hub")),
+        "an item of a degraded server has not left"
+    );
+    assert!(read.has_left(&format!("gone@{}", at(4)), Some("another")));
+    assert!(!read.has_left(&format!("listed@{}", at(3)), Some("another")));
+    assert!(read.has_left(&format!("answered@{}", at(1)), None));
+    assert!(!read.has_left(&format!("own@{}", at(1)), None));
 }
 
 /// M16, third review gap 3: a restart after which statuses were written

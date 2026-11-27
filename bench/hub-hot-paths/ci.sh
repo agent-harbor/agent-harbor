@@ -93,6 +93,10 @@ fi
 # one whose followers take the live fan-out path.
 common=(--scale 0.05 --upload-shape "${AH_HUB_PERF_UPLOAD_SHAPE:-daemon}" "${extra[@]}")
 
+# The host's CPU frequency policy, before the runs: the gate refuses a
+# baseline measured under a different one.
+python3 -I "$here/ci_gate.py" snapshot-cpu-policy "$work/cpu-policy.json"
+
 echo "seeding (scale 0.05) in $work; gate mode: $mode; pinning: ${pin[*]:-none}" >&2
 "$here/run.sh" --work "$work" --keep "${bins[@]}" "${pin[@]}" -- "${common[@]}" --seed-only
 
@@ -107,13 +111,14 @@ summary=()
 
 status=0
 python3 -I "$here/ci_gate.py" --baseline-dir "$baselines" --host "$host" --mode "$mode" "${update[@]}" "${summary[@]}" \
+  --cpu-policy "$work/cpu-policy.json" \
   "$work"/report-*.json | tee "$work/gate.txt" || status=$?
 
 # Kept for the CI artifact when AH_HUB_PERF_REPORTS_DIR is set: the reports,
 # the gate's table, the hub's log and the baseline gated against.
 if [[ -n ${AH_HUB_PERF_REPORTS_DIR:-} ]]; then
   mkdir -p "$AH_HUB_PERF_REPORTS_DIR"
-  cp "$work"/report-*.json "$work/gate.txt" "$work"/hub.stderr.log "$AH_HUB_PERF_REPORTS_DIR"/ 2>/dev/null || true
+  cp "$work"/report-*.json "$work/gate.txt" "$work/cpu-policy.json" "$work"/hub.stderr.log "$AH_HUB_PERF_REPORTS_DIR"/ 2>/dev/null || true
   cp "$baselines/$host.json" "$AH_HUB_PERF_REPORTS_DIR/baseline.json" 2>/dev/null || true
 fi
 exit "$status"

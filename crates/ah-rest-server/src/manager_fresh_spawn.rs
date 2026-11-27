@@ -743,6 +743,13 @@ async fn install_for(state: &AppState, tenant: &str) -> anyhow::Result<()> {
                     spawn.feed_state.clone(),
                     config.manager_account.clone(),
                 )?;
+                // The default organization's Manager forks a baseline seeded
+                // by `ah manager tui` once one is registered (FM21).
+                let baseline = if tenant == ah_local_db::DEFAULT_TENANT_ID {
+                    baseline.with_adopted(config.manager_adopted.clone())
+                } else {
+                    baseline
+                };
                 mechanisms =
                     mechanisms.with(agent, Mechanism::ProxyFedBaseline, Arc::new(baseline));
             }

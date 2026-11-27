@@ -789,6 +789,32 @@ pub struct LabelledSession {
 pub(crate) const TERMINAL_SESSION_STATUSES: &str =
     "'stopped', 'completed', 'failed', 'cancelled', 'finished', 'reclaimed', 'interrupted'";
 
+/// The branches the server's live sessions work on: the distinct, non-empty
+/// `branch` of the launch parameters of every session whose row has not
+/// ended, in name order. The AREQ ledger counts each as an active branch
+/// while a session works on it (`specs/Manager-Agent.md` `FM-AREQ43`: a
+/// branch is active "while at least one milestones file declares it […], or
+/// while a live session works on it"). Read on the server's own (local)
+/// database, which the ledger runs beside.
+pub async fn live_session_branches(database: &crate::Database) -> crate::Result<Vec<String>> {
+    let mut conn = database.pool().acquire().await?;
+    let sql = portable_conn(
+        &mut conn,
+        &format!(
+            "SELECT DISTINCT l.branch AS branch \
+             FROM sessions s \
+             JOIN task_launch_params l ON l.session_id = s.id \
+             WHERE l.branch IS NOT NULL AND l.branch <> '' \
+               AND s.status NOT IN ({TERMINAL_SESSION_STATUSES}) \
+             ORDER BY l.branch"
+        ),
+    );
+    let rows = sqlx::query(&sql).fetch_all(&mut *conn).await?;
+    rows.iter()
+        .map(|row| row.try_get::<String, _>("branch").map_err(Into::into))
+        .collect()
+}
+
 impl<'a> TaskOperationSweepReader<'a> {
     /// A reader over the background database.
     pub fn new(database: &'a crate::Database) -> Self {
@@ -1368,6 +1394,45 @@ mod tests {
         duplicate.status = "running".into();
         store.insert(&duplicate, 10).await.unwrap();
         assert!(reader.find_past_pending(&org, "op_a").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn live_session_branches_are_the_distinct_branches_of_sessions_not_ended() {
+        let db = seeded(&["t1"]).await;
+        let org = crate::tenant::DEFAULT_TENANT_ID;
+        for (id, status, branch) in [
+            ("s-ux", "running", Some("manager-ux")),
+            ("s-ux-2", "queued", Some("manager-ux")),
+            ("s-fix", "running", Some("hotfix")),
+            ("s-ended", "completed", Some("old-work")),
+            ("s-none", "running", None),
+            ("s-empty", "running", Some("")),
+        ] {
+            sqlx::query(
+                "INSERT INTO sessions (id, task_id, org_id, status, started_at) \
+                 VALUES (?, 't1', ?, ?, 't0')",
+            )
+            .bind(id)
+            .bind(org)
+            .bind(status)
+            .execute(db.pool())
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO task_launch_params (org_id, session_id, prompt, branch, \
+                   browser_automation) VALUES (?, ?, 'p', ?, 1)",
+            )
+            .bind(org)
+            .bind(id)
+            .bind(branch)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            live_session_branches(&db).await.unwrap(),
+            vec!["hotfix".to_string(), "manager-ux".to_string()]
+        );
     }
 
     #[tokio::test]

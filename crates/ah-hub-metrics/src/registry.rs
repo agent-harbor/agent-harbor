@@ -31,6 +31,36 @@ impl Counter {
     }
 }
 
+/// A monotonically increasing amount with a fraction, such as cumulative
+/// seconds (stored as `f64` bits), rendered as a `counter`: `rate()` and
+/// counter resets then work on it.
+#[derive(Debug, Default)]
+pub struct SecondsCounter(AtomicU64);
+
+impl SecondsCounter {
+    /// Add `amount`; a negative or not-a-number amount is ignored, so the
+    /// value never decreases.
+    pub fn add(&self, amount: f64) {
+        if amount.is_nan() || amount <= 0.0 {
+            return;
+        }
+        let _ = self.0.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |bits| {
+            Some((f64::from_bits(bits) + amount).to_bits())
+        });
+    }
+
+    /// Raise the value to `total` if it is below it.
+    pub fn raise_to(&self, total: f64) {
+        let _ = self.0.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |bits| {
+            (total > f64::from_bits(bits)).then(|| total.to_bits())
+        });
+    }
+
+    pub fn get(&self) -> f64 {
+        f64::from_bits(self.0.load(Ordering::Relaxed))
+    }
+}
+
 /// A value that goes up and down (stored as `f64` bits).
 #[derive(Debug, Default)]
 pub struct Gauge(AtomicU64);
@@ -125,6 +155,13 @@ impl Metric for Counter {
     const TYPE: &'static str = "counter";
     fn render(&self, out: &mut String, name: &str, labels: &str) {
         let _ = writeln!(out, "{name}{} {}", braces(labels), self.get());
+    }
+}
+
+impl Metric for SecondsCounter {
+    const TYPE: &'static str = "counter";
+    fn render(&self, out: &mut String, name: &str, labels: &str) {
+        let _ = writeln!(out, "{name}{} {}", braces(labels), format_value(self.get()));
     }
 }
 
@@ -364,5 +401,25 @@ mod tests {
         gauge.render(&mut out);
         empty.render(&mut out);
         assert_eq!(out, "# HELP g help\n# TYPE g gauge\ng 2.5\n");
+    }
+
+    /// Cumulative seconds render as a counter and never decrease: raised to a
+    /// lower total, or given a negative amount, the value stays.
+    #[test]
+    fn a_seconds_counter_only_grows_and_renders_as_a_counter() {
+        let seconds = Family::new("s_seconds_total", "help", &[], SecondsCounter::default);
+        let series = seconds.with(&[]);
+        series.raise_to(1.5);
+        series.raise_to(1.0);
+        series.add(-3.0);
+        series.add(f64::NAN);
+        series.add(0.25);
+        assert_eq!(series.get(), 1.75);
+        let mut out = String::new();
+        seconds.render(&mut out);
+        assert_eq!(
+            out,
+            "# HELP s_seconds_total help\n# TYPE s_seconds_total counter\ns_seconds_total 1.75\n"
+        );
     }
 }

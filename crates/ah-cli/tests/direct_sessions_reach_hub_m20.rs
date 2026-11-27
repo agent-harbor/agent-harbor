@@ -1671,6 +1671,123 @@ async fn sessions_reach_every_hub_across_outages_and_restarts() -> Result<()> {
     Ok(())
 }
 
+/// When each of `session_ids` was last registered with `hub`
+/// (`direct_sessions.updated_at`, which every accepted registration sets), in
+/// the order given. `None` for one the hub holds no row of.
+async fn registered_at(hub: &Hub, session_ids: &[&str]) -> Result<Vec<Option<String>>> {
+    use sqlx::Row as _;
+    let pool = oss_hub_harness::server_db(&hub.db_path).await?;
+    let mut times = Vec::new();
+    for id in session_ids {
+        let row = sqlx::query("SELECT updated_at FROM direct_sessions WHERE session_id = ?")
+            .bind(*id)
+            .fetch_optional(&pool)
+            .await
+            .with_context(|| format!("read the hub's registration of {id}"))?;
+        times.push(row.map(|row| row.try_get::<String, _>("updated_at")).transpose()?);
+    }
+    pool.close().await;
+    Ok(times)
+}
+
+/// A hub restart while direct sessions run stops none of them: the starting
+/// hub leaves their rows `running` (it never marks them stale), each origin
+/// registers its sessions again on its new connection, and the sessions go on
+/// working through the hub until they end (operator decision of 2026-11-26,
+/// specs/Auto-Daemonization.md § Foreground reconnection, "Adoption", step 1;
+/// issue
+/// `2026-11-27-a-hub-restart-interrupts-every-live-direct-session-until-its-origin-registers-it-again`).
+///
+/// Fails if the hub's start interrupts a direct session's row: the start then
+/// logs `daemon_startup_session_marked_stale` for it, however soon its origin
+/// registers it `running` again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hub_restart_stops_no_live_direct_session_and_each_is_registered_again() -> Result<()> {
+    let mut log = TestLog::create(SUITE, "hub_restart_keeps_direct_sessions")?;
+    let tmp = tempfile::Builder::new().prefix("ah-m20-").tempdir_in("/tmp")?;
+    let hub = Hub::new(tmp.path().join("hub"), "m20r")?;
+    let mut hub_process = hub.start(&[], &mut log, "hub first").await?;
+    let host = Machine::new(tmp.path(), "host", &mut log)?;
+    host.add_server("hub", &hub, &mut log)?;
+
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let (id, _) = host.launch_detached(&mut log)?;
+        wait_for_hub(
+            &hub,
+            &format!("/api/v1/sessions/{id}"),
+            "the hub has the live session",
+            DEADLINE,
+            &mut log,
+            |body| body["status"].as_str() == Some("running"),
+        )
+        .await?;
+        ids.push(id);
+    }
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let before = registered_at(&hub, &ids).await?;
+    log.record(format!("registered before the restart: {before:?}"));
+
+    hub_process.stop();
+    let mut hub_process = hub.start(&[], &mut log, "hub restarted").await?;
+    // The restarted hub's own log (`Hub::start_with_env` names it after the
+    // phase's first two words).
+    let stem = log
+        .path()
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let restart_log = log.path().with_file_name(format!("{stem}-server-hub-restarted.log"));
+    let started = std::fs::read_to_string(&restart_log)
+        .with_context(|| format!("read {}", restart_log.display()))?;
+    for id in &ids {
+        let marked: Vec<&str> = started
+            .lines()
+            .filter(|line| {
+                line.contains("daemon_startup_session_marked_stale") && line.contains(id)
+            })
+            .collect();
+        ensure!(
+            marked.is_empty(),
+            "the hub's start interrupted the live direct session {id}: {marked:?}; {}",
+            log.context()
+        );
+    }
+
+    // Each origin registers its sessions again on the new connection.
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        let now = registered_at(&hub, &ids).await?;
+        if now.iter().zip(&before).all(|(now, before)| now.is_some() && now != before) {
+            log.record(format!("registered again after the restart: {now:?}"));
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "not every live session was registered again after the hub restart: before {before:?}, now {now:?}; {}",
+            log.context()
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    for id in &ids {
+        let body = hub_get(&hub, &format!("/api/v1/sessions/{id}"))
+            .await
+            .with_context(|| format!("the restarted hub knows {id}; {}", log.context()))?;
+        ensure!(
+            body["status"].as_str() == Some("running")
+                && body["ended_at"].is_null()
+                && body["endedAt"].is_null(),
+            "{id} reads running with no end on the restarted hub: {body}; {}",
+            log.context()
+        );
+    }
+
+    // They go on working, and the hub learns how they end.
+    end_sessions(&host, &hub, &ids, &mut log).await?;
+    hub_process.stop();
+    Ok(())
+}
+
 /// A session that ran and ended while the hub was down, on a daemon that
 /// then stopped, reaches the hub through the next daemon: what was owed is on
 /// disk (AD-AREQ2, AD-AREQ3 across a daemon restart).

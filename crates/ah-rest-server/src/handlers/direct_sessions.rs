@@ -710,12 +710,12 @@ async fn publish_lifecycle(
     {
         // The team scope is left to the feed, which asks the store.
         Ok(Some(internal)) => match &previous {
-            None => journal.session_created(&internal.session, None),
+            None => journal.internal_session_created(&internal, None),
             // Not even handed to the journal: one it records as published
             // would make it drop the creation of a registration racing this
             // one that has not published yet.
             Some(Some(previous)) if *previous == internal.session.status => {}
-            Some(previous) => journal.session_updated(&internal.session, previous.as_ref(), None),
+            Some(previous) => journal.internal_session_updated(&internal, previous.as_ref(), None),
         },
         Ok(None) => {}
         Err(error) => warn!(

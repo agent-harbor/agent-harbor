@@ -132,3 +132,22 @@
   - issues/2026-10-25-ah-cli-launch-wait-uses-libc-types-on-windows-where-libc-is-not-a-dependency.org
   - issues/2026-10-25-ah-tui-session-safety-uses-unix-sockets-ungated-and-breaks-the-windows-build.org
   - issues/2026-10-25-the-guiassert-desktop-session-calls-an-artifacts-dir-helper-that-does-not-exist-on-windows.org
+
+* Three release dry runs in a row lost to it (2026-11-27)
+
+  Each of these Windows x64 release jobs ran for 12 to 16 hours and then
+  stopped on one ungated Unix-only item; each fix landed only after the
+  dry run had found the item:
+
+  | Dry run (=agents= head)       | Error                                                                                                                         | Fixed by      |
+  |-------------------------------+-------------------------------------------------------------------------------------------------------------------------------+---------------|
+  | 45646594613 (=121a64da9d5=)   | E0433 =ah_server::exec_handover= (=#[cfg(unix)]=) used in =crates/ah-cli/src/daemon/runtime.rs:1336=                          | =ca835f5c3d5= |
+  | 45768959783 (=653be5ea0d3=)   | E0432 / E0599 =ah_process_output= (a =cfg(unix)= dependency) in =crates/ah-server/src/daemon_placement.rs:242=                 | =2f6d76c70df= |
+  | 45857925479 (=1f6ce308000=)   | the same as 45768959783: dispatched on 2026-11-26 16:21Z, before =2f6d76c70df= reached =agents=; failed at 03:30Z after 5 h 40 m of =cargo build= | =2f6d76c70df= |
+
+  The Linux cross check this issue's 2026-11-20 sibling used
+  (=cargo check --target x86_64-pc-windows-gnu=) would have caught each
+  one in minutes. The release dry run is the only Windows compile that
+  =agents= sees, and on high-mem-server's starved guests it reaches the
+  =ah-server= and =ah-cli= crates only 5 to 10 hours in
+  (issues/2026-11-16-the-release-dry-runs-linux-packages-and-windows-x64-jobs-ran-past-their-18-hour-limit.org).

@@ -2,7 +2,7 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-# Nextest setup script — build `ah-session-view`'s `abort_points_probe`
+# Nextest setup script — build `ah-session-subset`'s `abort_points_probe`
 # example (a program linking the preparer crate) twice, in the
 # `release-check` profile (the release configuration; see the root
 # `Cargo.toml`) and in the dev profile (the test build), and hand both paths
@@ -31,7 +31,7 @@ build() {
   local profile=$1 assertions=$2 opt=$3 var=$4
   local log="$log_dir/abort-points-probe-$profile-$$.log"
   local status=0
-  cargo build --locked -p ah-session-view --example abort_points_probe --profile "$profile" \
+  cargo build --locked -p ah-session-subset --example abort_points_probe --profile "$profile" \
     --message-format=json-render-diagnostics >"$log.json" 2>"$log" || status=$?
   if [[ $status -ne 0 ]]; then
     echo "ERROR: cargo build --profile $profile of abort_points_probe failed (exit $status)." >&2
