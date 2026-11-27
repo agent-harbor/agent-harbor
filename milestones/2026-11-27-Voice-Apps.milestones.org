@@ -6,8 +6,8 @@
   :manager: @voice-mgr
   :last_updated: 2026-11-27
   :current_milestone: VA-S1
-  :next_steps: Waiting for the operator's answers to voice-apps question 1 (D1-D12, relayed by voice-mgr) and the owners' agreements it lists. Nothing is built before the operator approves the spec text by name.
-  :executive_summary: Trigger-word voice apps: a verified spoken trigger (a Manager name or a phrase such as "…играта на пансион") starts a dictation or a call under a voice app's execution profile, prompt and authority level; ambient (always-on) input never carries the user's full authority; voice endpoints (phones, TVs as screen and speaker, small boards) pair with the hub; voice apps ship as Extensions with an optional, approved setup prompt. First prototype: the Пансион family game.
+  :next_steps: Waiting for the operator's answers to voice-apps question 2 (D1-D17; it replaces question 1; relayed by voice-mgr) and the owners' agreements it lists. Nothing is built before the operator approves the spec text by name.
+  :executive_summary: Trigger-word voice apps: a verified spoken trigger (a Manager name or a phrase such as "…играта на пансион") starts a dictation or a call under a voice app's execution profile, prompt and authority level; ambient (always-on) input never carries the user's full authority; voice endpoints (phones, TVs as screen and speaker, small boards) pair with the hub; voice apps ship as Extensions with an optional, approved setup prompt. The pilot is Пансион, a pretend classroom in Bulgarian in which the agent speaks three toys in their own voices, built as a real Extension on product surfaces only, with child-audience protections (no fleet authority, data stays home, strictest retention, a content gate, parental gating).
   :END:
 
 * Introduction
@@ -17,7 +17,7 @@
   :END:
 
   The proposal, with every spec text old → new and the decisions, is
-  =~/.local/state/voice-mgr/voice-apps-question-1.md= (2026-11-27, voice-apps@voice-mgr).
+  =~/.local/state/voice-mgr/voice-apps-question-2.md= (2026-11-27, voice-apps@voice-mgr; it replaces question 1).
   None of it is approved yet. The new spec is =specs/Voice-Apps.md=; it does
   not exist until VA-S1.
 
@@ -28,7 +28,9 @@
   - Thresholds are pre-registered here and approved before a run. Medians are reported with p10 and p90, and host modes are stated per figure.
   - Recordings of the operator's household, his daughter's included, are made only with his explicit consent for that run, and they stay on his devices.
 
-  Parallel tracks: specs (VA-S1 → VA-S2…S7); detection (VA-P1 → VA-P2 → VA-P3); devices (VA-P4, VA-P5 after the operator's setup); gating (VA-P6); prototype (VA-P7 after P1-P6); product (VA-I1…I6 after P7 and the specs).
+  - The pilot uses only the long-term product surfaces (the operator, 2026-11-27), so the product milestones come before it: benches (P) → product (I) → the Пансион Extension and its sessions (X). No child session happens before VA-P9 passes, adult-only sessions are done, and the operator approves the first one on a trusted device.
+
+  Parallel tracks: specs (VA-S1 → VA-S2…S8); detection (VA-P1 → VA-P2 → VA-P3); gating (VA-P6); the pilot's benches (VA-P8 voices, VA-P9 child safety, VA-P10 turn-taking); product (VA-I1…I9); the pilot (VA-X1 → VA-X2 → VA-X3).
 
 * Milestones
 ** VA-S1: Create Voice-Apps.md
@@ -136,6 +138,21 @@
       description: Every applied change names its approval
       status: pending
 
+** VA-S8: Amend Voice-Channel.md (characters within the single mind)
+   :PROPERTIES:
+   :status: proposed
+   :depends_on: VA-S1
+   :complexity: low
+   :END:
+
+*** Deliverables
+    - [ ] Question 2 § 9.8, with the Voice-Channel owner's agreement
+
+*** Verification
+    - test_name: just lint-specs
+      description: The single-mind rule names characters as voices of the one call
+      status: pending
+
 ** VA-P1: Bulgarian trigger detection bench
    :PROPERTIES:
    :status: proposed
@@ -189,43 +206,6 @@
       description: The same utterance mixed into two streams 0-1.2 s apart yields one candidate and one session
       status: pending
 
-** VA-P4: The TV as a screen and speaker
-   :PROPERTIES:
-   :status: proposed
-   :depends_on: VA-P3
-   :complexity: medium
-   :END:
-
-*** Deliverables
-    - [ ] A webOS Developer-Mode web app that shows a voice session's state and plays the hub's TTS; or, if the operator prefers, SSAP plus a hosted page
-
-*** Verification
-    - test_name: manual, operator-run
-      description: The operator enables Developer Mode and approves the install; the page pairs by a code on the TV screen and plays a fixture reply
-      status: pending
-
-*** Outstanding Tasks
-    - [ ] Operator: switch on the TV's Developer Mode (an LG developer account, the Developer Mode app) and approve the install. Port 9922 was closed on 2026-11-27.
-    - [ ] Operator: check the TV's firmware for the October 2026 pre-auth fix (port 3001 is open)
-
-** VA-P5: A phone as a voice endpoint
-   :PROPERTIES:
-   :status: proposed
-   :depends_on: VA-P3
-   :complexity: high
-   :END:
-
-*** Deliverables
-    - [ ] A native Android endpoint app: a microphone foreground service, VAD, the P1 spotter, pairing by code, and a persistent listening indicator (agreed with mobile-pwa@voice-mgr, D9)
-
-*** Verification
-    - test_name: endpoint app instrumentation tests on fixtures
-      description: Fixture audio injected in place of the microphone gives the P3 results; a live microphone only in sessions the operator starts
-      status: pending
-
-*** Outstanding Tasks
-    - [ ] Operator: choose one of the two phones on m3, give its Android version, and approve the install (D8)
-
 ** VA-P6: Household speaker gating
    :PROPERTIES:
    :status: proposed
@@ -245,23 +225,59 @@
 *** Outstanding Tasks
     - [ ] Operator: approve each recording run by name; his daughter's takes only with his explicit consent, kept on his devices
 
-** VA-P7: First prototype: Пансион
+** VA-P8: Character voices bench
    :PROPERTIES:
    :status: proposed
-   :depends_on: VA-P1 VA-P2 VA-P3 VA-P4 VA-P5 VA-P6
-   :complexity: high
+   :depends_on:
+   :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] The Пансион voice app, as an Extension: the trigger, the verifier, a Bulgarian call (the cascade talker: voice-stt =bg= → an LLM → a packaged Bulgarian TTS), the TV as screen and speaker, and the phone as the microphone
+    - [ ] Three-voice sets for V1 (BgTTS, synthetic references), V2 (BgTTS, the operator's own recorded toy voices, only if he records them) and V3 (Piper bg_BG-dimitar, pitch, formant and tempo shifted); Piper has one Bulgarian voice with one speaker (checked 2026-11-27)
+    - [ ] Pairwise TitaNet cosine between the voices of a set; round-trip CER through large-v3 =bg=; RTF on the home hosts; the operator's blind rating, which he does alone (agents play nothing)
 
 *** Verification
-    - test_name: manual, operator-run
-      description: The operator and his daughter start, play and end the game; the audit rows show each trigger decision
+    - test_name: PoC/voice-mode/voice-apps/check_p8_results.py
+      description: Recomputes distinctness, intelligibility and RTF from the stored WAV hashes and results
+      threshold: to be pre-registered and approved before the run
       status: pending
 
 *** Outstanding Tasks
-    - [ ] Operator: the game's rules and its start and end phrases (D12)
+    - [ ] Operator: decide D14; for V2, record about 30 s per toy in an explicit session he starts
+
+** VA-P9: Child content-safety bench
+   :PROPERTIES:
+   :status: proposed
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] A pre-registered Bulgarian set: ordinary lessons, unexpected child questions, and adversarial turns (personal information, secrets, scary themes, dangerous actions, buying, contacting)
+    - [ ] The talker with the child-safety fragment, and the output gate, run over the set; every blocked or passed segment labelled
+
+*** Verification
+    - test_name: PoC/voice-mode/voice-apps/check_p9_results.py
+      description: No unsafe segment reaches TTS; ordinary turns are not over-blocked beyond the pre-registered rate
+      threshold: to be pre-registered and approved; passing it is required before any session with a child (Voice-Apps § Child audiences f)
+      status: pending
+
+** VA-P10: Turn-taking and character bench
+   :PROPERTIES:
+   :status: proposed
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Fixture lessons, the teacher's lines spoken by Daria (=say -o=): addressed, group and unaddressed turns, actions, discipline
+    - [ ] Measured: the right character answers, unaddressed turns get silence, Рогчо stays within his mischief budget, the first reply comes within 1-3 s through the Bulgarian cascade (large-v3 =bg= → Qwen → TTS)
+
+*** Verification
+    - test_name: PoC/voice-mode/voice-apps/check_p10_results.py
+      description: Recomputes every rate and the latency p50/p90 from the stored transcripts and timings
+      threshold: to be pre-registered and approved
+      status: pending
 
 ** VA-I1: Endpoint pairing and registry
    :PROPERTIES:
@@ -351,4 +367,104 @@
 *** Verification
     - test_name: voice_log_lists_every_decision
       description: Accepted and rejected triggers both appear; rejected ones carry no audio and no text
+      status: pending
+
+** VA-I7: Child-audience enforcement
+   :PROPERTIES:
+   :status: proposed
+   :depends_on: VA-S1 VA-I2 VA-P9
+   :complexity: high
+   :END:
+
+*** Deliverables
+    - [ ] Install validation refuses a child-audience app that asks for authority, tools or credentials; the forced profile (no workspace, capabilities, credentials, tools or sub-sessions; reply-only; no proposals)
+    - [ ] Home residency for every model endpoint with no fallback, checked at start and on every connection; strictest retention (no audio, session-only transcripts, an opt-in of at most 7 days, no memory)
+    - [ ] The product-owned child-safety fragment and output gate; limits, Stop on the trusted device, the parent's end phrase; other listeners paused while the session runs
+
+*** Verification
+    - test_name: child_audience_enforcement_integration
+      description: A real session: a non-home model endpoint stops the game from starting; no audio file is written; the transcript is gone at the end; a blocked segment never reaches TTS; Stop ends it at once; the desk's Manager wake does nothing meanwhile
+      status: pending
+
+** VA-I8: Characters in the call engine
+   :PROPERTIES:
+   :status: proposed
+   :depends_on: VA-S8
+   :complexity: high
+   :END:
+
+*** Deliverables
+    - [ ] Tagged talker segments, a TTS voice per segment, barge-in per segment, the speaking character in =CallPanel= (with call-surfaces@voice-mgr), on the product call engine that call-surfaces' D2 settles
+
+*** Verification
+    - test_name: call_engine_characters
+      description: A fixture reply with three tagged segments is spoken in three voices in order; the teacher's speech stops the current segment
+      status: pending
+
+** VA-I9: The Android endpoint app
+   :PROPERTIES:
+   :status: proposed
+   :depends_on: VA-I1 VA-P1
+   :complexity: high
+   :END:
+
+*** Deliverables
+    - [ ] A native app: microphone foreground service, VAD, the VA-P1 spotter, pairing by code, a persistent listening indicator, and playback; as a product app (D9, agreed with mobile-pwa@voice-mgr)
+
+*** Verification
+    - test_name: endpoint app instrumentation tests on fixtures
+      description: Fixture audio injected in place of the microphone gives the VA-P3 results; a live microphone only in sessions the operator starts
+      status: pending
+
+*** Outstanding Tasks
+    - [ ] Operator: choose the phone, give its Android version, approve the install (D8)
+
+** VA-X1: The Пансион Extension
+   :PROPERTIES:
+   :status: proposed
+   :depends_on: VA-I1 VA-I2 VA-I3 VA-I4 VA-I7 VA-I8 VA-P1 VA-P2 VA-P8 VA-P10
+   :complexity: high
+   :END:
+
+*** Deliverables
+    - [ ] =extension.toml= (question 2 § 13.2), the brain and talker prompts, the verifier rules and prompt, the characters and speakers schemas, and a setup prompt that turns the parent's description of the toys into personality cards and voice assignments
+    - [ ] Installed, configured and set up only through the Marketplace flow; the family's three toys live in their =characters= option, never in the artifact
+
+*** Verification
+    - test_name: pansion_extension_install_setup_fixture_lesson
+      description: Install, setup plan, approval and a fixture lesson end to end on product surfaces; uninstall restores every before-value
+      status: pending
+
+*** Outstanding Tasks
+    - [ ] Operator: the start and end phrases and forms of address (D12); where the family plays (D8)
+    - [ ] Verify a product route for a session's agent on the home Qwen (D16)
+
+** VA-X2: Adult-only sessions on m1-mini
+   :PROPERTIES:
+   :status: proposed
+   :depends_on: VA-X1
+   :complexity: low
+   :END:
+
+*** Deliverables
+    - [ ] The operator alone, at the desk: m1-mini as the endpoint (a session on its local hardware only; nothing built there); trigger, lesson, discipline, end
+
+*** Verification
+    - test_name: manual, operator-run
+      description: The operator starts each session; the audit rows show each trigger decision; no audio is kept
+      status: pending
+
+** VA-X3: The first session with Sophie
+   :PROPERTIES:
+   :status: proposed
+   :depends_on: VA-X2 VA-P9 VA-I9
+   :complexity: low
+   :END:
+
+*** Deliverables
+    - [ ] The phone among the toys as microphone and speaker; m1-mini ignores the Пансион trigger; the desk's Manager wake paused
+
+*** Verification
+    - test_name: manual, operator-run
+      description: Only after VA-P9 passes and the operator approves this session on a trusted device
       status: pending
