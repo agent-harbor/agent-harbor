@@ -721,3 +721,12 @@ Entry format:
 - Category: tool-defect (test harness cleanup), environment
 - Project-agnostic? yes: long-lived helpers started by tests need a parent that reaps them
 - Follow-up: branch suite still running; baseline to be compared on the failing tests only
+
+## 2026-11-27 m4 out of process slots: the manager's shell and monitors died for about 90 minutes
+
+- Where: the manager host m4 (reboot at about 14:25 EET); tool calls from about 13:35 to 15:20.
+- What happened: the zahary user had used all 8000 per-user process slots, so no shell command ran (not even `echo`), and the monitor checks could not run. Cause given by the operator's helper session: about 470 background tasks in 28 sessions that never finished. After the reboot the manager window kept its name, its cron monitor was present, and nothing in this campaign was lost (all work was committed or on other hosts).
+- Expected: a campaign session that depends on a monitor learns quickly that its tool is dead, and background tasks end when their work is done.
+- Category: environment
+- Project-agnostic? yes: a fleet manager needs a liveness signal that does not depend on the manager's own shell, and every session must stop finished background tasks.
+- Follow-up: no long-lived polling loops from this session; monitor checks stay short one-shot commands. The campaign's long jobs run on nixos-ci-bare-002, not m4.
