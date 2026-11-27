@@ -625,7 +625,6 @@ pub struct Preparer {
     pub(crate) backend: Box<dyn CacheBackend>,
     pub(crate) views: SessionSubsetStore,
     pub(crate) tenant: String,
-    pub(crate) session_backends: Option<Box<dyn SessionCacheBackends>>,
 }
 
 /// Opens a backend over a session's own cache store
@@ -656,9 +655,8 @@ impl Preparer {
     /// state are registered with `views` as private paths, hidden from every
     /// hosted (`enforced`) session: they hold every repository of the
     /// workspace and everything built from them. A session's cache store is
-    /// opened with the shipped backend of the backend's mode
-    /// ([`Self::with_session_backends`] replaces it for a backend from
-    /// another project).
+    /// opened with the shipped backend of the backend's mode, inside the
+    /// session's branch (`crate::contraction::import_session_cache`).
     pub fn new(
         state: PreparationState,
         materializer: ProjectMaterializerPreparer,
@@ -675,15 +673,7 @@ impl Preparer {
             backend,
             views,
             tenant: tenant.into(),
-            session_backends: None,
         }
-    }
-
-    /// Open sessions' cache stores with `backends` instead of the shipped
-    /// backend of the preparer's mode.
-    pub fn with_session_backends(mut self, backends: Box<dyn SessionCacheBackends>) -> Self {
-        self.session_backends = Some(backends);
-        self
     }
 
     /// The tenant it prepares for.

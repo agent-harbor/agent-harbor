@@ -1220,9 +1220,18 @@ mod platform {
                     .arg("--branch-view")
                     .arg(&view);
             }
+            // macOS: the same store, with no branch view (there is no FUSE
+            // mount to bind; everything reaches the core through the shim).
+            // A scratch `HostFs` core served interposed content from one
+            // path-mirrored upper that every branch of the session shared,
+            // so a write in one branch showed in its siblings and in a
+            // branch made from an earlier snapshot
+            // (`AgentHarborFS-Persistence.md` § The interpose transport,
+            // item 6 and "Order of work" step 3;
+            // issues/2026-11-26-macos-interpose-branches-leak-between-siblings-and-a-nested-ah-crashes-under-the-shim.org).
             None => {
                 cmd.arg("--backstore-mode")
-                    .arg("HostFs")
+                    .arg("Persistent")
                     .arg("--backstore-root")
                     .arg(&runtime.backstore_root);
             }
@@ -1473,8 +1482,9 @@ if [[ "$(uname -s)" == Linux ]]; then
     echo "expected --backstore-mode Persistent with a --branch-view directory, got '$backstore_mode' '$branch_view'" >&2
     exit 42
   fi
-elif [[ "$backstore_mode" != "HostFs" ]]; then
-  echo "expected --backstore-mode HostFs, got '$backstore_mode'" >&2
+elif [[ "$backstore_mode" != "Persistent" || -n "$branch_view" ]]; then
+  # macOS: a store of its own and no branch view (no FUSE mount there).
+  echo "expected --backstore-mode Persistent without --branch-view, got '$backstore_mode' '$branch_view'" >&2
   exit 42
 fi
 if [[ -z "$backstore_root" || ! -d "$backstore_root" ]]; then

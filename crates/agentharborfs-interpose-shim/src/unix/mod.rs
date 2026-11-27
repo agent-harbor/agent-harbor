@@ -6754,6 +6754,66 @@ mod interpose {
         }
     }
 
+    /// Interposed `readdir_r` function.
+    ///
+    /// Rust's `std::fs::ReadDir` iterates with `readdir_r` on macOS
+    /// (<https://github.com/rust-lang/rust/blob/master/library/std/src/sys/fs/unix.rs>),
+    /// and libc's body reads the `DIR` struct directly. Handed one of the
+    /// shim's [`AgentHarborFsDirHandle`]s by the `opendir` hook, it read
+    /// the wrapper as a libc `DIR` and faulted, which killed every Rust
+    /// program that listed a directory of a bound branch (a nested `ah`
+    /// under `ah branch exec` died of `SIGSEGV` in `_readdir_unlocked`;
+    /// issues/2026-11-26-macos-interpose-branches-leak-between-siblings-and-a-nested-ah-crashes-under-the-shim.org).
+    /// POSIX: on success it returns 0 and sets `*result` to `entry`, or to
+    /// null at the end of the directory; on failure it returns the error
+    /// number (<https://pubs.opengroup.org/onlinepubs/9699919799/functions/readdir_r.html>).
+    stackable_hooks::hook! {
+        unsafe fn readdir_r(dirp: *mut libc::DIR, entry: *mut libc::dirent, result: *mut *mut libc::dirent) -> c_int => my_readdir_r {
+            let dir = match unsafe { dir_handle_from_ptr(dirp) } {
+                Some(d) => d,
+                None => return stackable_hooks::call_next!(dirp, entry, result),
+            };
+            if entry.is_null() || result.is_null() {
+                return libc::EINVAL;
+            }
+            if !dir.fetched {
+                match send_dir_read_request(dir.fscore_handle) {
+                    Ok(entries) => {
+                        log_message(&format!(
+                            "readdir_r: cached {} entries for handle {}",
+                            entries.len(),
+                            dir.fscore_handle
+                        ));
+                        dir.entries = entries;
+                        dir.fetched = true;
+                    }
+                    Err(err) => {
+                        if is_inherited_fd_error(&err) {
+                            return stackable_hooks::call_next!(dirp, entry, result);
+                        }
+                        log_message(&format!("readdir_r failed: {err}"));
+                        unsafe { *result = std::ptr::null_mut() };
+                        return daemon_error_to_errno(&err);
+                    }
+                }
+            }
+            while dir.position < dir.entries.len() {
+                let pos = dir.position;
+                let daemon_entry = dir.entries[pos].clone();
+                dir.position += 1;
+                // SAFETY: the caller's `entry` is a `struct dirent` it owns.
+                let slot = unsafe { &mut *entry };
+                if fill_dirent_from_daemon_entry(slot, &daemon_entry, pos).is_err() {
+                    continue;
+                }
+                unsafe { *result = entry };
+                return 0;
+            }
+            unsafe { *result = std::ptr::null_mut() };
+            0
+        }
+    }
+
     /// Interposed `dirfd` function.
     ///
     /// glibc's body literally `return dirp->fd;`. With our heap

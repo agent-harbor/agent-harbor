@@ -1,0 +1,31 @@
+#+TITLE: test_inbox_call times out on every item on m4, on unmodified agents
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: agent-harbor =agents= at =0ecb7c2b7a1=, =PoC/voice-mode/conductor/tests/test_inbox_call.py=
+  :area: PoC/voice-mode/conductor (the inbox call, a0b827d43df)
+  :END:
+
+* Observed
+
+  =test_a_call_goes_through_every_item_in_the_order_it_records=, in both
+  arms (=long=, =reset=), fails at =test_inbox_call.py:143=: every item
+  reports "no reply", and the turns time out ("the reply never finished").
+  It fails the same way with the bgcascade changes and on unmodified
+  =agents=. The other 81 conductor tests pass.
+
+  It ran in a fresh venv (Python 3.13, the conductor's requirements), because
+  m4 has no conductor venv and no =uv= to build it from =uv.lock=, and m4's
+  load was about 13. So it may be dependency drift or a timing margin, not a
+  code defect; that is not yet established.
+
+* Expected
+
+  The test passes on =agents= in the conductor's locked environment, or the
+  test states the environment and timing it needs.
+
+* Evidence
+
+  - =~/vuc-work.noindex/bgc/pytest-inbox-head.log= on m4.
