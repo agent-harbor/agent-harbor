@@ -2131,6 +2131,16 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       summary: The Manager-session claim, and the server-side consent rule on prompt, input, question answers (session and task scoped) and permission decisions: the claimed session must be a Manager session of the caller's organization (=403= otherwise), the target must consent (=403= naming consent; no block, no act, =continue= included); a token without the claim is unchanged; owner-wide in the tenant until scoped JWTs land (=issues/2026-11-26-scoped-jwts-an-optional-scope-claim-enforced-deny-by-default.org=).
       commits: pending
       approval: approved 2026-11-26 by operator (relayed by fm-mgr)
+    - spec: specs/REST-Service/API.md
+      sections: A Manager's credential and the session's consent (the allowlist)
+      summary: Step 1b, proposed by the driver and told to fm-mgr, NOT approved by the operator: a request authenticated by a token that carries the Manager claim may call only an explicit allowlist (=manager_consent::MANAGER_TOKEN_ALLOWLIST=: reads for =ah session list=, =ah agent status=, tasks, the inbox, executors; =POST /tasks= and =POST /sessions=; the Manager conversation routes; the seven consent-guarded acts) and every other route answers =403= =a Manager token may not call this route=, WebSocket terminal and pty and every secret-bearing read included. A token without the claim is unchanged. The interim, Manager-only application of C (B38 "A now, C later"), keyed on the signed claim; general scoped JWTs stay the later issue.
+      commits: pending
+      approval: pending
+    - spec: specs/Manager-Agent.md
+      sections: FM-AREQ52 (the token's reach)
+      summary: Step 1b, same status as the entry above: the Manager's token is owner-scoped in its tenant but may call only the allowlisted routes (a one-paragraph change to the FM-AREQ52 text step 1 added).
+      commits: pending
+      approval: pending
     - spec: specs/Manager-Agent.md
       sections: FM-AREQ53; Manager Conversations
       summary: Proposed (gap 2): a worker started from a conversation carries =ah.conversation=<id>=, and its ended turn becomes a turn in that conversation so the Manager learns the result.
@@ -2153,6 +2163,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - [ ] The Manager prompts (=ah-lib/agents/Manager-Agent.md=, =manager/Conversation-Kickoff.md=) name =ah session new=, =ah <agent>= and =ah task create= (and =ah session prompt= / =ah session stop=) and the label convention; =manager_prompt_commands.rs= keeps checking them against the clap tree.
     - [ ] The label: a worker started from a conversation carries =ah.conversation=<id>=. =ah task create --labels= takes it today; for =ah session new= and =ah <agent>= the FM23 worker-to-conversation spec decides (a =--label k=v= flag, or the daemon applying it from the session env) and the prompts promise only what it says.
     - [X] Step 1 of 3 (2026-11-26; B38 and the server-side consent rule, approved 2026-11-26 by operator, relayed by fm-mgr): the Manager-session claim =ah_manager_session= on the JWT (=auth::KeyBoundClaims=, read by =AuthConfig::manager_session_claim= only from a token that validated, exposed to handlers as =manager_consent::ManagerCaller=), the server-side minting function =manager_consent::mint_manager_jwt=, and the consent check =manager_consent::enforce_manager_consent= (one function, an =ActKind= enum) on prompt, typed input, question answers (session and task scoped) and permission decisions (the agent permission route and the sudo and domain approval gates). Not covered, reported in the review of 2026-11-26: =POST /sessions/{id}/messages=, the =/terminal= and =/pty= sockets, suggestion approval, session stop/pause/resume/delete/branch, =/approval-requests/{id}/decision=, =/areqs/{key}/approve|reject= and the endpoint-approval gate; an owner-wide Manager token still reaches them until scoped JWTs land. Tests in =crates/ah-rest-server/tests/manager_consent_routes.rs= (Verification below). Not done, steps 2-3: minting at spawn and the env (the Manager session does not get this token yet), and the =ah inbox answer|approve= routes (they call the same check).
+    - [X] Step 1b of 3 (2026-11-27; proposed by the driver and told to fm-mgr, NOT approved by the operator; the interim, Manager-only application of C under B38 "A now, C later"): a request authenticated by a token that carries the Manager claim is deny by default. =manager_consent::manager_token_may_call(method, path)= (pure, default false) is checked in =tenant_middleware= right where =ManagerCaller= is set, before any handler, so a route added later is refused until it is listed in =MANAGER_TOKEN_ALLOWLIST= (each entry documented). It closes the bypass the step 1 review found (=/messages=, =/terminal=, =/pty=, suggestions, stop/pause/resume/delete/branch/switch-os/model/continuations, shares and participants, =/approval-requests/{id}/decision=, =/areqs/{key}/approve|reject=, conversation dispatches, proposals, inbox claim, endpoint approvals) and every secret-bearing read, without wrapping each route. On a multi-tenant hub the AREQ ledger reads stay refused as in B40. A token without the claim is unchanged. A JSON answer to a Manager token has =apiKey=/=api_key= fields scrubbed (=manager_consent::redact_manager_response=; the review found =GET /sessions= and =GET /sessions/{id}= returned a launch's LLM provider key). Not covered, reported: =GET /executors/{id}/features= (needed by =ah <agent> --account --executor=) is not allowlisted; =ah task create= and =ah agent status= do not read =AH_API_BASE_URL=/=AH_JWT= (a separate step); =POST /sessions= and =POST /tasks= let the Manager launch a worker with its own consent block and sandbox choice. =ah inbox answer|approve= (step 3) are added to the allowlist with their routes, not before. Tests in =crates/ah-rest-server/tests/manager_token_scope.rs= (Verification below).
     - [ ] Proposed, not started until approved: a worker's ended turn becomes a turn in its conversation (=FM-AREQ53=), and =ah inbox answer|route|approve= (=FM-AREQ54=).
 
 *** Verification
@@ -2210,6 +2221,42 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       status: passed 2026-11-26
       allowed_mocks: the in-process multi-tenant hub with a Manager configured; no agent runs (the task controller is a test double); the Manager's token is minted with the production minting function
       falsifying_mutation: treating a missing block as consenting to continue turns it red (checked 2026-11-26).
+    - test_name: a_manager_token_is_refused_on_every_session_acting_route_outside_the_allowlist
+      file: crates/ah-rest-server/tests/manager_token_scope.rs
+      description: A token minted by =mint_manager_jwt_with= gets =403= =a Manager token may not call this route= on 29 routes that act on a session or decide without the consent check (messages, the terminal and pty sockets, suggestion approval, stop, pause, resume, delete, branch, switch-os, model, continuations, shares, participants, endpoint approvals, approval-request decisions, AREQ approve and reject, conversation dispatches, proposals, inbox claim, task stop and delete); the installer's ordinary token on the same table is never refused by this rule.
+      status: passed 2026-11-27
+      allowed_mocks: the in-process multi-tenant hub with a Manager configured; no agent runs (the task controller is a test double)
+      falsifying_mutation: allowing everything, adding =/sessions/:id/messages= to the allowlist, and applying the rule to every token (the installer half) each turn it red (checked 2026-11-27).
+    - test_name: a_manager_token_can_use_what_the_ordinary_cli_needs
+      file: crates/ah-rest-server/tests/manager_token_scope.rs
+      description: With the Manager's token, listing sessions, reading one and its info, listing tasks, one task, the inbox, executors and the Manager's conversations answer 2xx, =POST /tasks= creates a task and a conversation can be started; none is refused by the rule.
+      status: passed 2026-11-27
+      allowed_mocks: the in-process multi-tenant hub with a Manager configured; no agent runs
+      falsifying_mutation: making =manager_token_may_call= always false turns it red (checked by the reviewer 2026-11-27; the implementer had not run it).
+    - test_name: secret_bearing_reads_are_refused_for_the_manager_token
+      file: crates/ah-rest-server/tests/manager_token_scope.rs
+      description: GET of credentials (list, one, browser session, 2FA), LLM proxy tokens and registration, vault objects and enrollments, connector credential status, login enrollment, step-up and a workspace's configuration get =403= with the Manager's token and reach their handler for the installer.
+      status: passed 2026-11-27
+      allowed_mocks: the in-process multi-tenant hub with a Manager configured
+      falsifying_mutation: the allow-all mutation (the function returns true) turns it red (checked 2026-11-27); allowing every GET specifically was not run.
+    - test_name: a_route_added_to_the_router_is_denied_until_allowlisted
+      file: crates/ah-rest-server/tests/manager_token_scope.rs
+      description: Pure-function tests: unknown routes, other methods, malformed paths (empty segments, trailing slash, extra segments, outside =/api/v1=), the sockets and secret reads are denied; the allowlist equals a pinned list; every entry is a route literal of =server.rs= and is allowed by the function, HEAD following GET. The router exposes no route table, so the staleness check reads =server.rs=.
+      status: passed 2026-11-27
+      allowed_mocks: none
+      falsifying_mutation: defaulting the function to true turns it red (checked 2026-11-27).
+    - test_name: odd_spellings_of_a_path_do_not_widen_the_allowlist
+      file: crates/ah-rest-server/tests/manager_token_scope.rs
+      description: Pure-function test: case changes, percent-encoded segments, dot segments, a trailing slash, a semicolon parameter, extra segments and other methods on an allowed path are all denied.
+      status: passed 2026-11-27
+      allowed_mocks: none
+      falsifying_mutation: none run; it is a regression pin for the whole-segment matching of =pattern_matches=.
+    - test_name: the_allowed_reads_do_not_return_a_launch_credential
+      file: crates/ah-rest-server/tests/manager_token_scope.rs
+      description: A task launched with an LLM provider key (=llmProvider.apiKey=): the allowed reads (sessions list, one session, info, events history, tasks, the inbox) answer the Manager's token with the key scrubbed. Found by the reviewer: =GET /sessions= and =GET /sessions/{id}= returned the key before =manager_consent::redact_manager_response= (JSON bodies of a Manager-token request have =apiKey= and =api_key= replaced).
+      status: passed 2026-11-27
+      allowed_mocks: the in-process multi-tenant hub with a Manager configured; no agent runs
+      falsifying_mutation: the test was red before the scrubbing existed (2026-11-27); disabling the scrubbing again is checked by the reviewer (2026-11-27).
     - test_name: ah_session_new_and_ah_task_create_work_from_inside_a_manager_session
       file: crates/ah-cli/tests/manager_session_starts_worker.rs
       description: With the env a Manager session is given, run against a harness server, =ah task create= submits a task and =ah session new --detach= starts a session, each listed afterwards under the Manager's owner; the session listener's earlier 403 on =POST /api/v1/tasks= is not the path used.
