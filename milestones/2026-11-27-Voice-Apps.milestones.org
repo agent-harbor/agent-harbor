@@ -6,7 +6,7 @@
   :manager: @voice-mgr
   :last_updated: 2026-11-27
   :current_milestone: VA-S1
-  :next_steps: 2026-11-28: D23 done (question 4 § 4.2 observed: Kodi's CECActivateSource alone takes over the screen through the TX-RZ50, also out of a TV app). Question 5 answers (2026-11-27) applied to Voice-Apps.md: D10 (a) with tap-only escalation and proposal cards to one device at a time; D18 nested triggers with echo cancellation on the endpoint; Health with the outage grouping and a 5-minute deaf window. Pending: D4 and D19 (question 3). Next: the operator's D22 lock-down with the keymap (voice-apps-d22-keymap.md); seal the TV pairing key into infra; ask voice-mgr to clear VA-S4 (Inbound-Agent-Policies, now unblocked by D10) and VA-S6 with their owners; VA-P1 once its thresholds are approved.
+  :next_steps: 2026-11-28: D23 done (question 4 § 4.2 observed: Kodi's CECActivateSource alone takes over the screen through the TX-RZ50, also out of a TV app). Question 5 answers (2026-11-27) applied to Voice-Apps.md: D10 (a) with tap-only escalation and proposal cards to one device at a time; D18 nested triggers with echo cancellation on the endpoint; Health with the outage grouping and a 5-minute deaf window. Pending: D4 and D19 (question 3). Next: the operator's D22 lock-down with the keymap (voice-apps-d22-keymap.md); seal the TV pairing key into infra; ask voice-mgr to clear VA-S4 (Inbound-Agent-Policies, now unblocked by D10) and VA-S6 with their owners; VA-P1 once its thresholds are approved. Microphones (question 6, 2026-11-28): the RØDE NT-USB Mini is tried on the living-room Pi (the operator runs arecord -l; the result decides the Pi endpoint, echo cancellation a later step); recordings are made on the phones; the Hollyland LARK is not used.
   :executive_summary: Trigger-word voice apps: a verified spoken trigger (a Manager name or a phrase such as "…играта на пансион") starts a dictation or a call under a voice app's execution profile, prompt and authority level; ambient (always-on) input never carries the user's full authority; voice endpoints (phones, TVs as screen and speaker, small boards) pair with the hub; voice apps ship as Extensions with an optional, approved setup prompt. The pilot is Пансион, a pretend classroom in Bulgarian in which the agent speaks three toys in their own voices, built as a real Extension on product surfaces only, with child-audience protections (no fleet authority, data stays home, strictest retention, a content gate, parental gating).
   :END:
 
@@ -236,7 +236,7 @@
    :END:
 
 *** Deliverables
-    - [ ] =wakeid= with several profiles and the margin rule (question 1 § 6.2), measured on the household's own enrollment and say-it takes
+    - [ ] =wakeid= with several profiles and the margin rule (question 1 § 6.2), measured on the household's own enrollment and say-it takes, recorded on the endpoint phones that will hear them (operator, 2026-11-28)
 
 *** Verification
     - test_name: PoC/voice-mode/wake-and-voice-id report, multi-profile
@@ -265,7 +265,7 @@
       status: pending
 
 *** Outstanding Tasks
-    - [ ] Operator: decide D14; for V2, record about 30 s per toy in an explicit session he starts
+    - [ ] Operator: for V2, record about 30 s per toy in an explicit session he starts, on the phone that will hear the game (the toy-room phone), not a desk microphone (operator, 2026-11-28)
 
 ** VA-P9: Child content-safety bench
    :PROPERTIES:

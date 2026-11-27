@@ -434,7 +434,17 @@ Rooms never decide authority or identity: rooms that share open air hear each ot
   connected microphone, and that WebRTC capture is limited to contracted partner apps
   ([LG developer forum, 2024](https://forum.webostv.developer.lge.com/t/audio-user-input/6711);
   [2025](https://forum.webostv.developer.lge.com/t/webrtc-getusermedia-webos-24/27587)). A
-  Developer-Mode web app can show a session and play the hub's audio.
+  Developer-Mode web app can show a session and play the hub's audio. Without any app on the TV, a
+  paired controller can show a short **toast** over whatever is on screen: observed over an HDMI
+  input, Netflix and YouTube on an LG OLED65C21LA (2022), 2026-11-28.
+- **Displays behind an AV receiver** (a Pi, the receiver and a TV in a chain) are brought on screen
+  by the endpoint's own HDMI-CEC Active Source, sent through the media centre that holds the CEC
+  adapter (Kodi's `CECActivateSource`): the receiver and the TV both follow it, even out of a TV
+  app. The receiver's network control (Onkyo eISCP) and the TV's input switch (webOS SSAP) are the
+  fallbacks. Returning to the previous source sets the receiver's input explicitly, because after a
+  TV input switch the receiver follows CEC and may pick the endpoint again. A takeover only selects
+  inputs; it never changes a device's settings. _D21 (a) approved 2026-11-27 by Zahary Karadjov
+  (voice-apps question 4 answers); observed in the watched session of 2026-11-28 (D23)._
 
 ## Characters
 
