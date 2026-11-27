@@ -279,6 +279,64 @@ pub fn registration(launch: &SeededLaunch, workspace: &Path) -> serde_json::Valu
     })
 }
 
+/// Registers S with the running local daemon (`POST
+/// /api/v1/manager/baseline`), whose Manager then forks it at events. The
+/// route admits only a human UI credential, so the call carries a GUI token
+/// bound to this command's control-socket connection, which the daemon mints
+/// only for a peer that attests unsandboxed and revokes when the connection
+/// closes. Returns the daemon's answer.
+///
+/// # Errors
+///
+/// No daemon runs, no credential could be had, or the daemon refused.
+pub async fn register_with_local_daemon(body: &serde_json::Value) -> Result<serde_json::Value> {
+    let pid_file_path = crate::daemon::resolve_active_pid_file_path();
+    let pid = match crate::daemon::read_pid_file_opt(&pid_file_path) {
+        Ok(Some(pid)) if crate::daemon::is_pid_alive(pid.pid) => pid,
+        _ => anyhow::bail!("no Agent Harbor daemon is running"),
+    };
+    let rest = pid
+        .rest
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("the running daemon serves no REST endpoint"))?;
+    let base = crate::daemon::local_rest_base_url_from_pid_endpoint(&pid_file_path, rest)?;
+    let mut control: ah_ipc::BoxedIpcStream = Box::new(
+        ah_ipc::connect(&pid.control_sock)
+            .await
+            .context("connecting to the daemon's control socket")?,
+    );
+    let token = zeroize::Zeroizing::new(
+        ah_server::rpc::client::request_ui_credential_on_stream(
+            &mut control,
+            ah_core::control_plane_wire::UI_CREDENTIAL_CONNECTION_GUI_TOKEN,
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("obtaining a UI credential from the daemon: {error}"))?,
+    );
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("building the HTTP client")?;
+    let response = http
+        .post(format!(
+            "{}/api/v1/manager/baseline",
+            base.trim_end_matches('/')
+        ))
+        .header("Authorization", format!("AhUiToken {}", token.as_str()))
+        .json(body)
+        .send()
+        .await
+        .context("calling the daemon")?;
+    let status = response.status();
+    let reply: serde_json::Value = response.json().await.unwrap_or(serde_json::Value::Null);
+    // The token is revoked with the connection, once the call is answered.
+    drop(control);
+    if !status.is_success() {
+        anyhow::bail!("the daemon answered {status}: {reply}");
+    }
+    Ok(reply)
+}
+
 /// Writes the system prompt file, starts S and waits for it, and checks its
 /// ledger: `Ok` only once S has handed off.
 ///

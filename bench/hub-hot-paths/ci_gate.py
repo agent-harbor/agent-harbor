@@ -40,7 +40,10 @@ a lucky run never becomes the reference.
 A baseline is only compared with runs of the same workload (the report's
 `workload`: scale, upload shape, client counts...). When they differ, no path
 is gated and nothing is stored; the gate says what changed and asks for a
-re-baselining.
+re-baselining. The same holds for the host's CPU frequency policy (governor,
+turbo, energy preference, frequency limits; `--cpu-policy`, written before
+the runs by `ci_gate.py snapshot-cpu-policy OUT`): clocks that differ make
+p99s that differ. Current frequencies are recorded but not compared.
 
 `--mode report` (the default until HPA-AREQ3 is approved) records the
 verdict and prints a `REGRESSION:` line but exits 0; `--mode enforce` (CI:
@@ -48,7 +51,8 @@ HUB_PERF_GATE=enforce) fails the build. `--summary FILE` appends the table
 as Markdown (e.g. to $GITHUB_STEP_SUMMARY).
 
 Usage:
-  ci_gate.py --baseline-dir DIR [--host NAME] [--update] [--mode report|enforce]
+  ci_gate.py snapshot-cpu-policy OUT.json
+  ci_gate.py --baseline-dir DIR [--cpu-policy FILE] [--host NAME] [--update] [--mode report|enforce]
              [--summary FILE] REPORT.json...
 """
 
@@ -250,11 +254,67 @@ def workload_changes(baseline: dict | None, workload: dict | None) -> list[str]:
     return [f"{k}: {before.get(k, '-')} -> {workload.get(k, '-')}" for k in keys if before.get(k) != workload.get(k)]
 
 
-def baseline_document(current: dict[str, PathSummary], reports: list[dict], commit: str) -> dict:
+# The CPU frequency policy keys a baseline is compared on; `cur_khz` is
+# recorded alongside but not compared, since it moves from moment to moment.
+CPU_POLICY_KEYS = ("driver", "governor", "turbo", "energy_preference", "min_khz", "max_khz")
+
+
+def snapshot_cpu_policy(sysfs: Path = Path("/sys/devices/system/cpu")) -> dict:
+    """The host's CPU frequency policy over all CPUs that have cpufreq. A key
+    whose CPUs disagree holds the sorted distinct values joined by ","."""
+
+    def read(path: Path) -> str | None:
+        try:
+            return path.read_text().strip()
+        except OSError:
+            return None
+
+    per_cpu: dict[str, set[str]] = {k: set() for k in ("driver", "governor", "energy_preference", "min_khz", "max_khz")}
+    cur: list[int] = []
+    for freq in sorted(sysfs.glob("cpu[0-9]*/cpufreq")):
+        for key, name in (
+            ("driver", "scaling_driver"),
+            ("governor", "scaling_governor"),
+            ("energy_preference", "energy_performance_preference"),
+            ("min_khz", "scaling_min_freq"),
+            ("max_khz", "scaling_max_freq"),
+        ):
+            value = read(freq / name)
+            if value is not None:
+                per_cpu[key].add(value)
+        value = read(freq / "scaling_cur_freq")
+        if value and value.isdigit():
+            cur.append(int(value))
+    policy: dict = {k: ",".join(sorted(v)) or None for k, v in per_cpu.items()}
+    no_turbo = read(sysfs / "intel_pstate" / "no_turbo")
+    boost = read(sysfs / "cpufreq" / "boost")
+    policy["turbo"] = "off" if no_turbo == "1" or boost == "0" else ("on" if no_turbo or boost else None)
+    policy["cur_khz"] = {"min": min(cur), "max": max(cur)} if cur else None
+    return policy
+
+
+def cpu_policy_changes(baseline: dict | None, policy: dict | None) -> list[str]:
+    """How the run's CPU policy differs from the baseline's, as
+    "cpu.key: before -> now" lines. A baseline recorded before policies were
+    recorded (or a run without one) compares as unknown, not as a change."""
+    before = (baseline or {}).get("cpu_policy")
+    if not isinstance(before, dict) or not isinstance(policy, dict):
+        return []
+    return [
+        f"cpu.{k}: {before.get(k, '-')} -> {policy.get(k, '-')}"
+        for k in CPU_POLICY_KEYS
+        if before.get(k) != policy.get(k)
+    ]
+
+
+def baseline_document(
+    current: dict[str, PathSummary], reports: list[dict], commit: str, cpu_policy: dict | None = None
+) -> dict:
     return {
         "commit": commit,
         "runs": len(reports),
         "workload": reports[0].get("workload") if reports else None,
+        "cpu_policy": cpu_policy,
         "paths": {
             name: {
                 "p99_ms": path.p99_ms,
@@ -269,6 +329,14 @@ def baseline_document(current: dict[str, PathSummary], reports: list[dict], comm
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["snapshot-cpu-policy"]:
+        if len(argv) != 2:
+            print("usage: ci_gate.py snapshot-cpu-policy OUT.json", file=sys.stderr)
+            return 2
+        sysfs = Path(os.environ.get("AH_HUB_PERF_SYSFS_CPU", "/sys/devices/system/cpu"))
+        Path(argv[1]).write_text(json.dumps(snapshot_cpu_policy(sysfs), indent=2) + "\n")
+        return 0
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("reports", nargs="+", type=Path)
     parser.add_argument("--baseline-dir", type=Path, required=True)
@@ -286,13 +354,28 @@ def main(argv: list[str] | None = None) -> int:
         help="report: never fail, print a REGRESSION line; enforce: exit 1 on a regression",
     )
     parser.add_argument("--summary", type=Path, help="append the table as Markdown to this file")
+    parser.add_argument(
+        "--cpu-policy", type=Path, help="the host's CPU frequency policy (snapshot-cpu-policy), recorded and compared"
+    )
     args = parser.parse_args(argv)
 
     reports = [json.loads(path.read_text()) for path in args.reports]
     current = summarize(reports)
     baseline_path = args.baseline_dir / f"{args.host}.json"
     baseline = json.loads(baseline_path.read_text()) if baseline_path.exists() else None
+    cpu_policy = json.loads(args.cpu_policy.read_text()) if args.cpu_policy and args.cpu_policy.exists() else None
     changes = workload_changes(baseline, reports[0].get("workload") if reports else None)
+    changes += cpu_policy_changes(baseline, cpu_policy)
+    args.cpu_policy_doc = cpu_policy
+    if cpu_policy:
+        cur = cpu_policy.get("cur_khz") or {}
+        print(
+            "cpu policy: "
+            + ", ".join(f"{k}={cpu_policy.get(k)}" for k in CPU_POLICY_KEYS)
+            + (f", cur={cur.get('min')}-{cur.get('max')} kHz" if cur else "")
+        )
+        if baseline and "cpu_policy" not in baseline:
+            print("the baseline predates recorded CPU policies; re-baseline to record this host's")
 
     verdicts = compare(
         current,
@@ -334,7 +417,7 @@ def gate(args, verdicts, baseline, baseline_path, current, reports) -> str:
             return "requests failed, so the run was not stored as the baseline"
         args.baseline_dir.mkdir(parents=True, exist_ok=True)
         tmp = baseline_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(baseline_document(current, reports, args.commit), indent=2) + "\n")
+        tmp.write_text(json.dumps(baseline_document(current, reports, args.commit, getattr(args, "cpu_policy_doc", None)), indent=2) + "\n")
         tmp.replace(baseline_path)
         print(f"stored as the baseline of {args.host}: {baseline_path}")
         return "stored"

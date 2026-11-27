@@ -5,11 +5,13 @@
 //!
 //! A generated redirect log is named `output-guard-<pid>-<millis>.log`, where
 //! `<pid>` is the process that wrote it (its *writer*), and a capped log keeps
-//! its previous part beside it as `<name>.1` ([`crate::FileRedirect`]). Three
-//! rules keep these logs from filling the disk
+//! its previous part beside it as `<name>.1` ([`crate::FileRedirect`]). Four
+//! rules keep these logs from filling the disk, even a shared tmpfs `/tmp`
 //! (`specs/Agent-Anti-Halting.md` § "Output Guard" → "Redirect log retention"):
 //!
 //! - each log is capped in size ([`crate::FileRedirect::create_capped`]);
+//! - a writer's logs together stay within a budget: starting a log removes the
+//!   writer's own oldest finished logs until they fit ([`trim_own_logs`]);
 //! - a writer that exits normally removes the logs it generated
 //!   ([`remove_at_exit`]);
 //! - a writer that died cannot, so the next guard that starts a log sweeps the
@@ -20,7 +22,7 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, Once, TryLockError};
+use std::sync::{Mutex, MutexGuard, Once, PoisonError, TryLockError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// How long a dead writer's newest log is kept for diagnosis.
@@ -115,14 +117,18 @@ fn sweep_with(
         logs.sort();
         let newest = logs.pop();
         for (_, log) in logs {
-            remove_log(&log, &mut report);
+            if remove_log(&log) {
+                report.removed.push(log);
+            }
         }
         if let Some((millis, log)) = newest {
             let written =
                 last_written(&log).unwrap_or_else(|| UNIX_EPOCH + duration_from_millis(millis));
             let expired = now.duration_since(written).is_ok_and(|age| age >= DEAD_WRITER_RETENTION);
             if expired {
-                remove_log(&log, &mut report);
+                if remove_log(&log) {
+                    report.removed.push(log);
+                }
             } else {
                 report.kept_for_diagnosis.push(log);
             }
@@ -143,13 +149,108 @@ fn last_written(log: &Path) -> Option<SystemTime> {
         .max()
 }
 
-/// Removes a log and its rotated part; records the log if either went.
-fn remove_log(log: &Path, report: &mut SweepReport) {
+/// Removes a log and its rotated part; true if either went.
+fn remove_log(log: &Path) -> bool {
     let removed_log = std::fs::remove_file(log).is_ok();
     let removed_rotated = std::fs::remove_file(rotated_path(log)).is_ok();
-    if removed_log || removed_rotated {
-        report.removed.push(log.to_path_buf());
+    removed_log || removed_rotated
+}
+
+/// Locks a retention registry, recovering it if a thread panicked while
+/// holding it: the registries hold plain paths, which a panic cannot leave
+/// half-written.
+fn lock<T>(registry: &Mutex<T>) -> MutexGuard<'_, T> {
+    registry.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Logs this process is still writing, which [`trim_own_logs`] never removes.
+static ACTIVE_LOGS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Marks a log as still being written by this process for as long as it
+/// lives. [`crate::FileRedirect`] holds one, so a command's log is protected
+/// from its own process's budget until the command's guard finishes.
+#[derive(Debug)]
+pub(crate) struct ActiveLog(PathBuf);
+
+impl ActiveLog {
+    pub(crate) fn new(log: PathBuf) -> Self {
+        lock(&ACTIVE_LOGS).push(log.clone());
+        Self(log)
     }
+}
+
+impl Drop for ActiveLog {
+    fn drop(&mut self) {
+        let mut active = lock(&ACTIVE_LOGS);
+        if let Some(at) = active.iter().position(|log| *log == self.0) {
+            active.swap_remove(at);
+        }
+    }
+}
+
+/// Removes this process's own oldest finished logs in `dir` until its logs,
+/// plus an `incoming` log of that many bytes, fit within `budget` bytes.
+/// Returns the logs removed.
+///
+/// A per-log cap alone does not bound a long-lived writer: one session on a
+/// 32 GB tmpfs `/tmp` held 52 logs (2.5 GB) of its own. Only logs this process
+/// wrote are counted or removed, never one a guard of it is still writing
+/// ([`ActiveLog`]) and never another process's. Sizes include each log's
+/// rotated part. I/O errors are skipped, as in the sweep.
+pub fn trim_own_logs(dir: &Path, budget: u64, incoming: u64) -> Vec<PathBuf> {
+    let active = lock(&ACTIVE_LOGS).clone();
+    trim_with(dir, std::process::id(), budget, incoming, &active)
+}
+
+fn trim_with(
+    dir: &Path,
+    own_pid: u32,
+    budget: u64,
+    incoming: u64,
+    active: &[PathBuf],
+) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+
+    // Each own log, with its creation time and its bytes on disk.
+    let mut own_logs: HashMap<PathBuf, (u128, u64)> = HashMap::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some((pid, millis)) = parse_log_name(name) else {
+            continue;
+        };
+        if pid != own_pid {
+            continue;
+        }
+        let bytes = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+        let log = dir.join(name.strip_suffix(ROTATED_SUFFIX).unwrap_or(name));
+        let (_, total) = own_logs.entry(log).or_insert((millis, 0));
+        *total = total.saturating_add(bytes);
+    }
+
+    let mut total = own_logs.values().fold(0u64, |sum, (_, bytes)| sum.saturating_add(*bytes));
+    let mut oldest_first: Vec<(u128, u64, PathBuf)> = own_logs
+        .into_iter()
+        .filter(|(log, _)| !active.contains(log))
+        .map(|(log, (millis, bytes))| (millis, bytes, log))
+        .collect();
+    oldest_first.sort();
+
+    let mut removed = Vec::new();
+    for (_, bytes, log) in oldest_first {
+        if total.saturating_add(incoming) <= budget {
+            break;
+        }
+        if remove_log(&log) {
+            total = total.saturating_sub(bytes);
+            removed.push(log);
+        }
+    }
+    removed
 }
 
 #[cfg(unix)]
@@ -184,10 +285,7 @@ static EXIT_HOOK: Once = Once::new();
 /// its logs stay for diagnosis until [`sweep_dead_writer_logs`] ages them out.
 /// On platforms without `atexit` the logs are left to that sweep.
 pub fn remove_at_exit(log: PathBuf) {
-    match EXIT_REMOVALS.lock() {
-        Ok(mut logs) => logs.push(log),
-        Err(poisoned) => poisoned.into_inner().push(log),
-    }
+    lock(&EXIT_REMOVALS).push(log);
     EXIT_HOOK.call_once(register_exit_hook);
 }
 
@@ -359,6 +457,83 @@ mod tests {
             is_alive,
         );
         assert_eq!(report, SweepReport::default());
+    }
+
+    /// Writes an own log of `bytes` bytes created at `millis`.
+    fn sized_log(dir: &Path, pid: u32, millis: u128, bytes: usize) -> PathBuf {
+        let path = dir.join(log_name(pid, millis));
+        fs::write(&path, vec![b'x'; bytes]).unwrap();
+        path
+    }
+
+    const KIB: usize = 1024;
+
+    #[test]
+    fn a_writer_over_its_budget_loses_its_oldest_logs_first() {
+        let dir = TempDir::new().unwrap();
+        let logs: Vec<PathBuf> = (1..=6)
+            .map(|millis| sized_log(dir.path(), OWN_PID, millis, 100 * KIB))
+            .collect();
+
+        // 600 KiB on disk; a 64 KiB log is coming; the budget is 300 KiB.
+        let removed = trim_with(dir.path(), OWN_PID, 300 * KIB as u64, 64 * KIB as u64, &[]);
+
+        assert_eq!(removed, logs[..4].to_vec());
+        assert!(logs[..4].iter().all(|log| !log.exists()));
+        assert!(logs[4..].iter().all(|log| log.exists()));
+    }
+
+    #[test]
+    fn a_rotated_part_counts_toward_its_logs_size_and_goes_with_it() {
+        let dir = TempDir::new().unwrap();
+        let old = sized_log(dir.path(), OWN_PID, 1, 50 * KIB);
+        fs::write(rotated_path(&old), vec![b'x'; 50 * KIB]).unwrap();
+        let new = sized_log(dir.path(), OWN_PID, 2, 50 * KIB);
+
+        // 150 KiB in all: removing the old log frees 100 KiB, its part included.
+        let removed = trim_with(dir.path(), OWN_PID, 100 * KIB as u64, 0, &[]);
+
+        assert_eq!(removed, vec![old.clone()]);
+        assert!(!old.exists() && !rotated_path(&old).exists());
+        assert!(new.exists());
+    }
+
+    #[test]
+    fn a_writer_within_its_budget_keeps_every_log() {
+        let dir = TempDir::new().unwrap();
+        let logs: Vec<PathBuf> =
+            (1..=3).map(|millis| sized_log(dir.path(), OWN_PID, millis, 10 * KIB)).collect();
+
+        assert!(trim_with(dir.path(), OWN_PID, 100 * KIB as u64, 64 * KIB as u64, &[]).is_empty());
+        assert!(logs.iter().all(|log| log.exists()));
+    }
+
+    #[test]
+    fn the_budget_never_removes_a_log_still_being_written_or_another_writers() {
+        let dir = TempDir::new().unwrap();
+        let still_written = sized_log(dir.path(), OWN_PID, 1, 100 * KIB);
+        let finished = sized_log(dir.path(), OWN_PID, 2, 100 * KIB);
+        let others = sized_log(dir.path(), LIVE_PID, 0, 500 * KIB);
+
+        let removed = trim_with(
+            dir.path(),
+            OWN_PID,
+            0,
+            0,
+            std::slice::from_ref(&still_written),
+        );
+
+        assert_eq!(removed, vec![finished.clone()]);
+        assert!(still_written.exists() && others.exists());
+    }
+
+    #[test]
+    fn a_log_is_active_until_its_marker_is_dropped() {
+        let log = PathBuf::from("/nonexistent/output-guard-1-1.log");
+        let marker = ActiveLog::new(log.clone());
+        assert!(lock(&ACTIVE_LOGS).contains(&log));
+        drop(marker);
+        assert!(!lock(&ACTIVE_LOGS).contains(&log));
     }
 
     #[cfg(unix)]

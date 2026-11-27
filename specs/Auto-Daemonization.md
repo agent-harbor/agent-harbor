@@ -1633,9 +1633,29 @@ reconnect, so it decides in this order:
    `events.ahr` still awaits its recorder: its latest status is not
    terminal and no agent exit (`ExitStatus`, `PtyExit`) is recorded
    after it. Those are left to step 2. A direct session (another
-   machine registered it and uploads its recording) is never left: it
-   has no recorder here, so it is stopped as before, and its origin
-   registers it again when it reconnects.
+   machine registered it and uploads its recording) is never stopped by
+   the start: its row stays `running`, with no end. It has no recorder
+   here, and steps 2 and 3 never decide it. Its origin decides how it
+   stands: the origin's daemon registers it again on its new connection
+   (§ AHR streaming upstream, step 0), with the status it has there, so a
+   session that ended while this server was down reads as ended from
+   that registration on. A session whose origin never comes back stays
+   `running` here, as it does when its origin goes away while this
+   server runs.
+
+   _Amended 2026-11-27 (operator decision of 2026-11-26, relayed by
+   agent-upgrades: "KEEP live direct sessions running across a hub
+   restart ('Keep them running'). A hub restart no longer stops them;
+   they keep working, reconnect and re-register when the hub is back.";
+   issue
+   `2026-11-27-a-hub-restart-interrupts-every-live-direct-session-until-its-origin-registers-it-again`):
+   until then the start stopped (from NI-OD5, interrupted) every direct
+   session and relied on its origin to register it `running` again. A
+   live session read `interrupted` on the hub until its origin got
+   through, which on a slow hub took hours (issue
+   `2026-11-26-live-sessions-sorted-after-a-timed-out-upload-are-never-registered-with-the-hub`),
+   and work placed on it in that time failed._
+
 2. The recording aggregator waits a startup grace of 12 s, which covers
    the recorder control link's reconnect backoff (at most 5 s) twice.
    A session with a connected recorder at the end of the grace is
@@ -2965,6 +2985,15 @@ under load. The tables read as follows:
 - **Across the host, an idle session now costs 0.10 CPU-s/min and 42
   wakeups/s, down from 0.17 and 105.** The outer wrapper's 37 wakeups/s are
   the largest remaining part (R3 and R6 below, RA-M4).
+- **Since RA-M1b and RA-M7b, only the daemon writes `daemon.sqlite` while it
+  answers.** Wrappers and proxies hold no writable pool, run no migration and
+  hold no descriptor at idle; they write the file themselves only when no
+  daemon answers, or when an older daemon declines as version skew. Not
+  closed: a wrapper or a proxy still opens the file for the instant of a read
+  (presence, the injection queue, the cached limit windows, the wait gate). The
+  plan's RA-M7b entry
+  (`milestones/2026-11-25-Single-Instance-Work.milestones.org`) names that
+  residual and what closes it.
 
 The milestones' own readings are in their entries in the plan: RA-M2 and
 RA-M8 for launches, RA-M6 (a liveness check, 29.5 ms to 16 µs on a host with

@@ -130,6 +130,47 @@ pub trait LocalSessions: Send + Sync {
         not_served()
     }
 
+    /// Deliver the Manager decision `request` to the session, a decision a
+    /// server relays: the status and body this machine's own
+    /// `POST /api/v1/sessions/{id}/manager-decision` answers it with for a
+    /// local caller that presents no credential, which makes the claim, wait
+    /// and consent checks here and never relays it further. The default
+    /// serves none.
+    async fn manager_decision(
+        &self,
+        _session_id: &str,
+        _request: ah_rest_api_contract::ManagerDecisionDelivery,
+    ) -> DaemonDiffAnswer {
+        not_served()
+    }
+
+    /// Claim, or renew, the item `item_id` of the session for `claimant`, a
+    /// claim a server relays: the status and body this machine's own
+    /// `POST /api/v1/inbox/items/{itemId}/claim` answers it with for a local
+    /// caller that presents no credential, taken in this machine's own
+    /// claims and never relayed further. The default serves none.
+    async fn claim_item(
+        &self,
+        _session_id: &str,
+        _item_id: &str,
+        _claimant: &str,
+    ) -> DaemonDiffAnswer {
+        not_served()
+    }
+
+    /// Release `claimant`'s claim on the item `item_id` of the session, a
+    /// release a server relays, answered as this machine's own
+    /// `DELETE /api/v1/inbox/items/{itemId}/claim` answers it. The default
+    /// serves none.
+    async fn release_claim(
+        &self,
+        _session_id: &str,
+        _item_id: &str,
+        _claimant: &str,
+    ) -> DaemonDiffAnswer {
+        not_served()
+    }
+
     /// List an attachment a server relays among the session's attachments,
     /// for as long as the returned guard lives. The default lists nothing.
     fn relayed_attachment(
@@ -2402,6 +2443,58 @@ fn handle_request(
                 .await
             });
         }
+        DaemonChannelRequest::ManagerDecision {
+            id,
+            session_id,
+            request,
+        } => {
+            // A delivery, as a prompt is, and only for a session this machine
+            // sends to this server: a server may write only to what it was
+            // given. The checks (the claim, the wait, the session's own
+            // consent) are this machine's, made by `manager_decision`.
+            let local = local.clone();
+            let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
+            answer_json(client, device_id, id, "manager decision", async move {
+                prompt_for_server(sent_there, async move {
+                    local.manager_decision(&session_id, request).await
+                })
+                .await
+            });
+        }
+        DaemonChannelRequest::ClaimItem {
+            id,
+            session_id,
+            item_id,
+            claimant,
+        } => {
+            // A claim decides who may deliver to the session, so it follows
+            // the delivery's rule: only for a session this machine sends
+            // to this server. It is taken in this machine's own claims, where
+            // its own scheduler claims too.
+            let local = local.clone();
+            let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
+            answer_json(client, device_id, id, "claim", async move {
+                prompt_for_server(sent_there, async move {
+                    local.claim_item(&session_id, &item_id, &claimant).await
+                })
+                .await
+            });
+        }
+        DaemonChannelRequest::ReleaseClaim {
+            id,
+            session_id,
+            item_id,
+            claimant,
+        } => {
+            let local = local.clone();
+            let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
+            answer_json(client, device_id, id, "claim release", async move {
+                prompt_for_server(sent_there, async move {
+                    local.release_claim(&session_id, &item_id, &claimant).await
+                })
+                .await
+            });
+        }
         DaemonChannelRequest::SessionDeleted { id, session_id } => {
             let local = local.clone();
             let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
@@ -2413,8 +2506,10 @@ fn handle_request(
     }
 }
 
-/// Answer a server's `prompt` (specs/REST-Service/API.md, daemon-channel kind
-/// `prompt`): `deliver` for a session this machine sends to that server
+/// Answer a server's `prompt`, `managerDecision`, `claimItem` or
+/// `releaseClaim` (specs/REST-Service/API.md, daemon-channel kinds `prompt`,
+/// `managerDecision`, `claimItem` and `releaseClaim`): `deliver` for a
+/// session this machine sends to that server
 /// (`sent_there`, [`sent_to`]), `404 session_not_found` for any other, which
 /// is not delivered. The answer does not say whether the session exists here.
 async fn prompt_for_server(
@@ -3022,6 +3117,81 @@ impl LocalSessions for AppStateLocalSessions {
             .await
             .map(axum::response::IntoResponse::into_response),
         )
+        .await
+    }
+
+    /// A relayed Manager decision is answered as this machine's own
+    /// `POST /api/v1/sessions/{id}/manager-decision` answers a local caller
+    /// that presents no credential: the claim, wait and consent checks are
+    /// made here, and it is never relayed further
+    /// (specs/REST-Service/API.md § Deliver a Manager decision, "A direct
+    /// session").
+    async fn manager_decision(
+        &self,
+        session_id: &str,
+        request: ah_rest_api_contract::ManagerDecisionDelivery,
+    ) -> DaemonDiffAnswer {
+        let tenant = ah_local_db::TenantContext::default();
+        let team = ah_local_db::TeamContext::new(tenant.clone(), None);
+        json_answer(Ok(
+            ah_rest_server::handlers::manager_decision::manager_decision_here(
+                &self.state,
+                &tenant,
+                &team,
+                session_id,
+                request,
+            )
+            .await,
+        ))
+        .await
+    }
+
+    /// A relayed claim is taken as this machine's own `POST
+    /// /api/v1/inbox/items/{itemId}/claim` takes it for a local caller that
+    /// presents no credential, in its own claims, and never relayed further
+    /// (specs/REST-Service/API.md § Claim an inbox item, the relay to a
+    /// direct session's origin).
+    async fn claim_item(
+        &self,
+        session_id: &str,
+        item_id: &str,
+        claimant: &str,
+    ) -> DaemonDiffAnswer {
+        let tenant = ah_local_db::TenantContext::default();
+        let team = ah_local_db::TeamContext::new(tenant.clone(), None);
+        json_answer(Ok(ah_rest_server::handlers::inbox::claim_inbox_item_here(
+            &self.state,
+            &tenant,
+            &team,
+            session_id,
+            item_id,
+            claimant,
+        )
+        .await))
+        .await
+    }
+
+    /// A relayed release, as this machine's own `DELETE
+    /// /api/v1/inbox/items/{itemId}/claim` answers it.
+    async fn release_claim(
+        &self,
+        session_id: &str,
+        item_id: &str,
+        claimant: &str,
+    ) -> DaemonDiffAnswer {
+        let tenant = ah_local_db::TenantContext::default();
+        let team = ah_local_db::TeamContext::new(tenant.clone(), None);
+        json_answer(Ok(
+            ah_rest_server::handlers::inbox::release_inbox_item_claim_here(
+                &self.state,
+                &tenant,
+                &team,
+                session_id,
+                item_id,
+                claimant,
+            )
+            .await,
+        ))
         .await
     }
 
