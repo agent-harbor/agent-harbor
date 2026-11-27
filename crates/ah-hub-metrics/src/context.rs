@@ -105,6 +105,120 @@ pub fn record_pool_acquire(pool: &str, wait: Duration) {
         .db_pool_acquire_duration_seconds
         .with(&[pool, workload])
         .observe_duration(wait);
+    if workload == UNATTRIBUTED {
+        sample_unattributed(pool, wait);
+    }
+}
+
+/// One in this many acquisitions made outside any unit of work has its stack
+/// sampled for its site ([`sample_unattributed`]).
+pub const UNATTRIBUTED_SAMPLE_EVERY: u64 = 64;
+
+/// The most distinct sites the samples are counted under; later new ones
+/// are counted as `other`.
+const MAX_UNATTRIBUTED_SITES: usize = 64;
+
+/// Sample an acquisition made outside any unit of work (HHP-M6: about 16 k a
+/// restart run carried the main pool's worst waits, and nothing said whose
+/// they were). One in [`UNATTRIBUTED_SAMPLE_EVERY`] captures its stack here
+/// (tens of microseconds); a background thread resolves it and counts it,
+/// with its wait, under its site
+/// (`ah_hub_db_pool_unattributed_samples_total` and
+/// `ah_hub_db_pool_unattributed_wait_seconds_total`). A sample the thread
+/// has no room for is dropped.
+fn sample_unattributed(pool: &str, wait: Duration) {
+    use std::sync::OnceLock;
+    use std::sync::mpsc::{SyncSender, sync_channel};
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    static SAMPLES: OnceLock<Option<SyncSender<(String, Duration, std::backtrace::Backtrace)>>> =
+        OnceLock::new();
+    if !SEEN.fetch_add(1, Ordering::Relaxed).is_multiple_of(UNATTRIBUTED_SAMPLE_EVERY) {
+        return;
+    }
+    let sender = SAMPLES.get_or_init(|| {
+        let (sender, receiver) = sync_channel::<(String, Duration, std::backtrace::Backtrace)>(64);
+        std::thread::Builder::new()
+            .name("ah-unattributed-sites".into())
+            .spawn(move || {
+                let mut sites = std::collections::HashSet::new();
+                for (pool, wait, trace) in receiver {
+                    let mut site = site_of(&trace.to_string());
+                    if !sites.contains(&site) {
+                        if sites.len() < MAX_UNATTRIBUTED_SITES {
+                            sites.insert(site.clone());
+                        } else {
+                            site = "other".to_string();
+                        }
+                    }
+                    let metrics = hub();
+                    metrics.db_pool_unattributed_samples_total.with(&[&pool, &site]).inc();
+                    metrics
+                        .db_pool_unattributed_wait_seconds_total
+                        .with(&[&pool, &site])
+                        .add(wait.as_secs_f64());
+                }
+            })
+            .ok()
+            .map(|_| sender)
+    });
+    if let Some(sender) = sender {
+        let _ = sender.try_send((
+            pool.to_string(),
+            wait,
+            std::backtrace::Backtrace::force_capture(),
+        ));
+    }
+}
+
+/// Whether `segment` is a mangled symbol's hash (`h` and 16 hex digits).
+fn is_symbol_hash(segment: &str) -> bool {
+    segment.len() == 17
+        && segment.starts_with('h')
+        && segment[1..].chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// The site of an acquisition from its resolved stack: the innermost Agent
+/// Harbor function above the database and metrics layers, and the task's
+/// outermost one, as `inner <- outer` (one name when they are the same);
+/// `unknown` when no frame is ours. Hashes, closures and generic arguments
+/// are dropped, and each name is kept to its last three path segments.
+pub(crate) fn site_of(trace: &str) -> String {
+    const LAYERS: [&str; 5] = [
+        "ah_local_db",
+        "ah_hub_metrics",
+        "ah_logging",
+        "sqlx",
+        "tokio",
+    ];
+    let ours: Vec<String> = trace
+        .lines()
+        .filter_map(|line| {
+            let (index, name) = line.trim_start().split_once(": ")?;
+            index.parse::<u32>().ok()?;
+            // The first path in the frame that is ours: `<ah_x::T as F>::poll`
+            // names `ah_x::T`.
+            let start = name.find("ah_")?;
+            let path: String = name[start..]
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == ':')
+                .collect();
+            if LAYERS.iter().any(|layer| path.starts_with(layer)) {
+                return None;
+            }
+            let mut segments: Vec<&str> = path
+                .split("::")
+                .filter(|segment| !segment.is_empty() && !is_symbol_hash(segment))
+                .collect();
+            let keep = segments.len().saturating_sub(3);
+            segments.drain(..keep);
+            Some(segments.join("::"))
+        })
+        .collect();
+    match (ours.first(), ours.last()) {
+        (Some(inner), Some(outer)) if inner != outer => format!("{inner} <- {outer}"),
+        (Some(inner), _) => inner.clone(),
+        _ => "unknown".to_string(),
+    }
 }
 
 /// Record one pooled-connection acquisition that timed out, as
@@ -471,6 +585,74 @@ mod tests {
             "each acquire under its own job, none unattributed"
         );
         assert!(current().is_none(), "the contexts end with their polls");
+    }
+
+    /// HHP-M6: an unattributed acquisition's site is the innermost Agent
+    /// Harbor frame above the database and metrics layers and the task's
+    /// outermost one, without hashes, closures or generic arguments.
+    #[test]
+    fn an_unattributed_site_is_named_from_its_stack() {
+        let trace = "   0: std::backtrace::Backtrace::force_capture
+   1: ah_hub_metrics::context::sample_unattributed::h0123456789abcdef
+   2: sqlx_core::pool::inner::PoolInner<DB>::acquire::{{closure}}
+   3: ah_local_db::connection::Database::bump::{{closure}}::hfedcba9876543210
+             at /src/crates/ah-local-db/src/connection.rs:10:5
+   4: <ah_rest_server::models::DatabaseSessionStore as ah_rest_server::models::SessionStore>::append_events::{{closure}}
+   5: ah_rest_server::active_session::topic::Publisher::run::{{closure}}::h1111111111111111
+   6: tokio::runtime::task::core::Core<T,S>::poll
+   7: std::thread::local::LocalKey<T>::with
+";
+        assert_eq!(
+            site_of(trace),
+            "ah_rest_server::models::DatabaseSessionStore <- topic::Publisher::run"
+        );
+        assert_eq!(
+            site_of("   0: std::rt::lang_start\n   1: tokio::spawn"),
+            "unknown"
+        );
+        assert_eq!(
+            site_of("   3: ah_rest_server::inbox::InboxTracker::persist::{{closure}}"),
+            "inbox::InboxTracker::persist"
+        );
+    }
+
+    /// One in UNATTRIBUTED_SAMPLE_EVERY acquisitions made outside any unit
+    /// of work is sampled and counted, with its wait, under its site (here
+    /// no frame is ours: `unknown`); attributed ones never are.
+    #[test]
+    fn unattributed_acquisitions_are_sampled_by_site() {
+        let context = TaskContext::new(REQUEST_API, "GET /sampled");
+        enter(&context, "handler", || {
+            for _ in 0..3 * UNATTRIBUTED_SAMPLE_EVERY {
+                record_pool_acquire("test_sampled", Duration::from_millis(1));
+            }
+        });
+        for _ in 0..3 * UNATTRIBUTED_SAMPLE_EVERY {
+            record_pool_acquire("test_unattr", Duration::from_millis(2));
+        }
+        let counted = || {
+            hub()
+                .db_pool_unattributed_samples_total
+                .get(&["test_unattr", "unknown"])
+                .map_or(0, |counter| counter.get())
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while counted() == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(counted() >= 1, "a sample was counted");
+        let waited = hub()
+            .db_pool_unattributed_wait_seconds_total
+            .get(&["test_unattr", "unknown"])
+            .map_or(0.0, |seconds| seconds.get());
+        assert!(waited > 0.0, "with its wait");
+        assert!(
+            hub()
+                .db_pool_unattributed_samples_total
+                .get(&["test_sampled", "unknown"])
+                .is_none(),
+            "attributed acquisitions are not sampled"
+        );
     }
 
     #[test]

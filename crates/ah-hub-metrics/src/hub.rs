@@ -46,6 +46,10 @@ pub struct HubMetrics {
     pub db_pool_max_connections: Family<Gauge>,
     pub db_pool_acquire_duration_seconds: Family<Histogram>,
     pub db_pool_acquire_timeouts_total: Family<Counter>,
+    // Sampled acquisitions made outside any unit of work, by the code that
+    // made them (HHP-M6: what the `unattributed` workload is).
+    pub db_pool_unattributed_samples_total: Family<Counter>,
+    pub db_pool_unattributed_wait_seconds_total: Family<SecondsCounter>,
     pub db_budget_in_flight: Family<Gauge>,
     pub db_budget_limit: Family<Gauge>,
     pub db_admission_shed_total: Family<Counter>,
@@ -132,6 +136,18 @@ impl HubMetrics {
                 "Connection acquisitions that hit the pool's acquire timeout.",
                 &["pool", "workload"],
                 Counter::default,
+            ),
+            db_pool_unattributed_samples_total: Family::new(
+                "ah_hub_db_pool_unattributed_samples_total",
+                "Sampled pooled-connection acquisitions made outside any unit of work (one in UNATTRIBUTED_SAMPLE_EVERY), by site: the innermost Agent Harbor frame above the database layers, then the task's outermost one.",
+                &["pool", "site"],
+                Counter::default,
+            ),
+            db_pool_unattributed_wait_seconds_total: Family::new(
+                "ah_hub_db_pool_unattributed_wait_seconds_total",
+                "The acquire wait of the sampled unattributed acquisitions, by site.",
+                &["pool", "site"],
+                SecondsCounter::default,
             ),
             db_budget_in_flight: Family::new(
                 "ah_hub_db_budget_in_flight",
@@ -313,6 +329,8 @@ impl HubMetrics {
             &self.db_pool_max_connections,
             &self.db_pool_acquire_duration_seconds,
             &self.db_pool_acquire_timeouts_total,
+            &self.db_pool_unattributed_samples_total,
+            &self.db_pool_unattributed_wait_seconds_total,
             &self.db_budget_in_flight,
             &self.db_budget_limit,
             &self.db_admission_shed_total,
