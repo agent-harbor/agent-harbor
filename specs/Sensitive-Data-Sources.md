@@ -224,7 +224,8 @@ What exists today, stated plainly so the planned work is measured against it:
   and CLI databases, key files, `recordings/` and the credential `vault/`
   (since 2026-11-13 also the credential registry's `credentials/keys/` and
   `credentials/temp/`, and the remote-server API keys `keys/*.apikey` beside
-  the user configuration)
+  the user configuration; since 2026-11-25 on Linux and macOS also the
+  daemon's `daemon.sock`, `acp.sock` and `server.pid` in each state root)
   (`crates/ah-domain-types/src/agent_harbor_state.rs`; see
   [Session availability](#session-availability-three-conditions-all-required)).
   Since SDS9 the local stores of the mail and chat clients are hidden too
@@ -488,8 +489,37 @@ A session `S` can read source `D` only when all three hold:
   macOS (Seatbelt deny rules) and Windows (the AgentHarborFS blacklist), and in
   every resolved `SandboxSpec` (`resolve_sandbox_spec` step 6). The set names
   entries inside Agent Harbor's directories, not the directories, so the
-  daemon socket under `$AH_HOME` stays reachable, and a session's own
+  daemon socket under `$AH_HOME` stays reachable (until 2026-11-25, see the
+  note below), and a session's own
   read-write `recordings/<session>/artifacts` carve-out stays writable.
+  _Note (2026-11-25):_ on Linux and macOS the set also names the daemon's
+  endpoints in every state root, `$AH_HOME` included: its control socket
+  (`daemon.sock`), its ACP socket (`acp.sock`) and its PID file
+  (`server.pid`). The reason above for leaving the root's socket reachable no
+  longer holds. A sandboxed workload is handed only the task-manager socket,
+  and an `AH_HOME` daemon binds that socket in its own
+  `$AH_HOME/run/task-manager/` leaf, which the launch carries
+  ([Auto-Daemonization.md](Auto-Daemonization.md) AD-AREQ10); the root still
+  holds the transition path `task-manager.sock` for older clients, which is
+  left visible. A workload that could connect to a visible `daemon.sock` (an
+  `AH_HOME` such as `~/.agent-harbor`, which no hidden directory covers) could
+  ask the daemon to repoint the MCP configuration of every session it
+  prepares next. On Linux the entries are covered like the others above, so
+  only while they exist when the sandbox starts: a daemon that starts, or
+  restarts, after that binds sockets the sandbox does not cover. On macOS the
+  Seatbelt deny rules also refuse a Unix-socket connect to each hidden path,
+  with the network allowed too. Windows, whose control socket cannot attest
+  its peer, is unchanged. The control socket refuses the same requests to a
+  sandboxed peer on its own ([Halt-Discovery.md § "Investigation of silent
+  sessions"](Halt-Discovery.md#investigation-of-silent-sessions)), so either
+  half closes the path. Tests:
+  `test_sandbox_hides_the_daemon_endpoints_of_a_visible_state_root`
+  (sandbox-core, Linux),
+  `the_default_sandbox_hides_the_daemon_endpoints_of_a_visible_ah_home`
+  (`crates/ah-cli/tests/macos_sandbox_agent_harbor_state.rs`, macOS) and
+  `test_a_sandboxed_launch_cannot_reach_the_endpoints_of_a_visible_ah_home_daemon`
+  (`tests/e2e-tests/launcher-commands/tests/launcher_acp_recorded_route.rs`,
+  Linux, a real `AH_HOME` daemon).
   With the daemon database hidden, a session's notification readers (its
   hook, Active Proxy note, own monitor and TUI injection) reach its queue
   only through the drain endpoints the launcher binds outside the sandbox:

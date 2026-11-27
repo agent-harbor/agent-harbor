@@ -57,6 +57,14 @@ pub const API_KEY_NAME_CLAIM: &str = "ah_api_key";
 /// binding, which revokes the sessions the previous value was exchanged for.
 pub const API_KEY_BINDING_CLAIM: &str = "ah_api_key_binding";
 
+/// JWT claim naming the Manager session a token was minted for (FM23). Only the
+/// server sets it, when it mints the credential of a Manager session
+/// ([`crate::manager_consent::mint_manager_jwt`]); it is inside the signed
+/// token, so a client cannot add it. A request whose validated token carries it
+/// is a Manager's, and the server enforces the target session's consent on it
+/// ([`crate::manager_consent`]). Every other reader ignores it.
+pub const MANAGER_SESSION_CLAIM: &str = "ah_manager_session";
+
 /// Authentication configuration
 ///
 /// Supports both API key and JWT authentication. JWT validation can be
@@ -440,6 +448,16 @@ impl AuthConfig {
         }
     }
 
+    /// The Manager session a request's Bearer credential names
+    /// ([`MANAGER_SESSION_CLAIM`]), read from a token that validated: `None`
+    /// for every other credential, for a token without the claim, and for one
+    /// that does not validate (the claim of a forged or unsigned token is
+    /// never read).
+    pub fn manager_session_claim(&self, authorization: Option<&str>) -> Option<String> {
+        let token = authorization?.strip_prefix("Bearer ")?.trim();
+        self.validate_key_bound_jwt(token).ok()?.manager_session
+    }
+
     /// Whether a session exchanged for the named API key `name`, carrying
     /// `binding` ([`API_KEY_BINDING_CLAIM`]), is still bound to the key
     /// configured under that name. `session_secret` is the secret the session
@@ -561,6 +579,13 @@ pub struct KeyBoundClaims {
         skip_serializing_if = "Option::is_none"
     )]
     pub api_key_binding: Option<String>,
+    /// The Manager session the token was minted for ([`MANAGER_SESSION_CLAIM`]).
+    #[serde(
+        rename = "ah_manager_session",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub manager_session: Option<String>,
 }
 
 /// Who an accepted API key authenticates (see
@@ -1100,6 +1125,7 @@ mod tests {
             api_key_name: name.map(str::to_string),
             api_key_binding: name
                 .and_then(|name| keys.session_binding(name, TEST_SECRET.as_bytes())),
+            manager_session: None,
         };
         let key = EncodingKey::from_secret(TEST_SECRET.as_bytes());
         encode(&Header::new(Algorithm::HS256), &claims, &key).expect("encode")
@@ -1190,6 +1216,7 @@ mod tests {
             claims: valid_claims(),
             api_key_name: Some("laptop".to_string()),
             api_key_binding: None,
+            manager_session: None,
         };
         let token = encode(
             &Header::new(Algorithm::HS256),
@@ -1207,6 +1234,7 @@ mod tests {
             claims: valid_claims(),
             api_key_name: Some("laptop".to_string()),
             api_key_binding: Some("0123abcd".to_string()),
+            manager_session: None,
         };
         let json = serde_json::to_value(&claims).unwrap();
         assert_eq!(json[API_KEY_NAME_CLAIM], "laptop");
@@ -1219,6 +1247,7 @@ mod tests {
             claims: valid_claims(),
             api_key_name: None,
             api_key_binding: None,
+            manager_session: None,
         })
         .unwrap();
         assert!(unbound.get(API_KEY_NAME_CLAIM).is_none());

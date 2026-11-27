@@ -24,11 +24,14 @@ cycle, run on a cadence via
 
 1. **Acquire.** Pull new source documents since the last run — bank statements
    and movements, received/issued invoices, payroll summaries, tax filings,
-   receipts. Where a source has an API, use it. Where a source is a **login-gated
-   web portal with no API** (most online banking), the agent **builds its own
-   extraction tool** using the `desktop-automation` skill and Agent Harbor
-   browser/desktop automation, and **registers it as a scheduled task the human
-   reviews and approves** (below). Each run deposits its output files into an
+   receipts. Take the cheapest source that works, and reuse before you write
+   ([Reuse before you write a site tool](#reuse-before-you-write-a-site-tool)):
+   an API or the documents the source emails first, then an installed site
+   pack, then a Marketplace pack. Only where none exists for a **login-gated
+   web portal with no API** (most online banking) does the agent **build its own
+   extraction tool**, shaped as a site pack, using the `desktop-automation`
+   skill and Agent Harbor browser/desktop automation, and **register it as a
+   scheduled task the human reviews and approves** (below). Each run deposits its output files into an
    **agent-accessible drop location** in the workspace (an `inbox/` the agent then
    ingests) — never into the credential-bearing browser domain the agent cannot
    read.
@@ -84,9 +87,10 @@ never credentials. See
 The recurring acquisition work is expressed as **scheduled tasks the human
 approves once and can revoke**:
 
-- The agent **authors** the extraction tool (a harvester for a bank/portal, an
-  importer for a statement format), **tests** it, and **versions** it in the
-  workspace `tools/` so it is reviewable and reusable.
+- When no existing source or pack serves (below), the agent **authors** the
+  extraction tool (a harvester for a bank/portal, an importer for a statement
+  format) as a site pack, **tests** it against its fixtures, and **versions**
+  it in the workspace `tools/` so it is reviewable and reusable.
 - It **registers** the tool as a scheduled task (cadence, target profile, drop
   location). Registration is a **proposal**: the human reviews what it does, what
   profile it uses, and what it will write, and either **approves** it — after which
@@ -98,6 +102,37 @@ approves once and can revoke**:
 
 Prefer a durable, versioned tool the agent maintains over re-deriving an
 interaction every cycle.
+
+### Reuse before you write a site tool
+
+When a source is a web site, take the cheapest source that works, in this
+order (SITE-AREQ6 in [Extensions](../../specs/Extensions.md)):
+
+1. **An API, or what the site emails.** A bank's or provider's API, or the
+   statement, invoice or alert it sends to the organization's mailbox, needs
+   no browser at all.
+2. **An installed site pack.** `ah extensions list` shows each Extension with
+   the site packs it declares (`site packs:`); run one with
+   `ah browser run-script --pack <pack> <script>`. Packs for sites used
+   worldwide ship bundled with Agent Harbor and stay disabled until a person
+   enables them: if a bundled pack covers the site, ask the person to enable
+   it (`ah extensions enable <extension>`) rather than writing your own.
+3. **A Marketplace pack.** Packs for regional sites (a country's banks,
+   classifieds, dealers) are published in the Extensions Marketplace; propose
+   installing one.
+4. **Your own tool, shaped as a site pack from the start.** Write it in the
+   workspace's `tools/` as an Extension with a `[[site_packs]]` entry: the
+   site's class and domains, how a login is acquired, the site's terms posture,
+   fixtures, a health check and the scripts (the format is in
+   [Extensions § Site packs](../../specs/Extensions.md)). It then runs through the
+   same gate as any pack (a person approves each version before it runs in a
+   credentialed profile), its health check runs with the real-site suite, and
+   a person can promote it to the organization's set or publish it without a
+   rewrite.
+
+A site's mode binds every agent: a site set `operator-only` (one whose terms
+forbid agents) gets no request from an agent at all, so read the alert mail it
+sends instead; a `read-only` site may be read but not posted to.
 
 ### The books workspace (entity-specific, in the operator's repo)
 

@@ -25,6 +25,16 @@ export type CallPanelEntry =
     }
   | { type: 'finding'; turn: number; text: string };
 
+/** The thinking assistant on one turn (the call server's `brain` events). */
+export interface CallPanelBrainRow {
+  turn: number;
+  state: 'asked' | 'finding' | 'nothing' | 'dropped' | 'failed';
+  question?: string;
+  text?: string;
+  secs?: number;
+  status?: string;
+}
+
 export interface CallPanelTiming {
   turn: number;
   what: 'opening' | 'reply' | 'finding';
@@ -34,17 +44,29 @@ export interface CallPanelTiming {
 export interface CallPanelProps {
   state: string;
   endedReason?: string | undefined;
-  talker: 'minicpm' | 'cascade';
+  talker: string;
+  /** The talker's label as the server offers it; the built-in names otherwise. */
+  talkerLabel?: string;
   entries: CallPanelEntry[];
+  /** Its activity per turn; findings without a row (older servers) are listed after it. */
+  brain?: CallPanelBrainRow[];
   timings: CallPanelTiming[];
   decisions: { turn: number; text: string }[];
   brief: string;
   onHangup: () => void;
 }
 
-const TALKERS = {
+const TALKERS: Record<string, string> = {
   minicpm: 'MiniCPM-o speech-to-speech (gpu-server-002)',
   cascade: 'Cascaded: Whisper → Qwen → Kokoro',
+};
+
+const BRAIN_STATES: Record<string, string> = {
+  asked: 'Thinking…',
+  finding: 'Finding',
+  nothing: 'Nothing to add',
+  dropped: 'Dropped (the conversation moved on)',
+  failed: 'Failed',
 };
 
 const STATES: Record<string, string> = {
@@ -78,7 +100,11 @@ export function median(values: number[]): number | null {
 export function CallPanel(props: CallPanelProps) {
   const ended = () => props.state === 'ended';
   const transcript = createMemo(() => props.entries.filter(e => e.type === 'transcript'));
-  const findings = createMemo(() => props.entries.filter(e => e.type === 'finding'));
+  const brain = () => props.brain ?? [];
+  // Findings spoken on a turn with no activity row (a server without `brain` events).
+  const findings = createMemo(() =>
+    props.entries.filter(e => e.type === 'finding' && !brain().some(b => b.turn === e.turn)),
+  );
   const medianReply = createMemo(() =>
     median(props.timings.filter(t => t.what === 'reply').map(t => t.secs)),
   );
@@ -97,7 +123,7 @@ export function CallPanel(props: CallPanelProps) {
           {ended() ? 'Microphone off' : 'Microphone on'}
         </span>
         <span class="text-xs text-secondary" data-testid="call-talker">
-          Talker: {TALKERS[props.talker]}
+          Talker: {props.talkerLabel || TALKERS[props.talker] || props.talker}
         </span>
         <Show when={!ended()}>
           <button
@@ -120,6 +146,32 @@ export function CallPanel(props: CallPanelProps) {
       </Show>
       <div class="grid gap-4 lg:grid-cols-2">
         <div class="space-y-3">
+          <div class="rounded-lg border border-default p-3" data-testid="call-findings">
+            <h3 class="mb-2 text-xs font-semibold uppercase text-secondary">
+              From the thinking assistant
+            </h3>
+            <Show when={brain().length === 0 && findings().length === 0}>
+              <p class="text-xs text-muted">Not asked yet.</p>
+            </Show>
+            <For each={brain()}>
+              {row => (
+                <div class="mb-1 text-sm" data-testid="call-brain-row">
+                  <span class="text-xs text-muted">turn {row.turn}</span>{' '}
+                  <Show when={row.question}>
+                    <span class="text-xs text-secondary">“{row.question}”</span>{' '}
+                  </Show>
+                  <span class="font-medium">{BRAIN_STATES[row.state] ?? row.state}</span>
+                  <Show when={row.secs !== undefined}>
+                    <span class="text-xs text-muted"> ({formatSecs(row.secs!)})</span>
+                  </Show>
+                  <Show when={row.text}>
+                    <p class="text-sm text-primary">{row.text}</p>
+                  </Show>
+                </div>
+              )}
+            </For>
+            <For each={findings()}>{entry => <p class="text-sm text-primary">{entry.text}</p>}</For>
+          </div>
           <div class="rounded-lg border border-default p-3" data-testid="call-transcript">
             <h3 class="mb-2 text-xs font-semibold uppercase text-secondary">Spoken</h3>
             <For each={transcript()}>
@@ -134,14 +186,6 @@ export function CallPanel(props: CallPanelProps) {
                   </Show>
                 </p>
               )}
-            </For>
-          </div>
-          <div class="rounded-lg border border-default p-3" data-testid="call-findings">
-            <h3 class="mb-2 text-xs font-semibold uppercase text-secondary">
-              From the thinking assistant
-            </h3>
-            <For each={findings()}>
-              {entry => <p class="text-sm text-secondary">{entry.text}</p>}
             </For>
           </div>
           <div class="rounded-lg border border-default p-3" data-testid="call-decisions">

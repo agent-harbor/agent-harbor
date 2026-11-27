@@ -150,7 +150,7 @@ the fleet idles. Observed: from an inference-deficit notice, the operator
 reaches the provider's purchase step with the choice prepared, and the new
 account joins rotation without further setup.
 
-_Amended 2026-11-25 (☐ proposed,
+_Amended 2026-11-25 (✓ approved by the operator 2026-11-26, "Yes, approve both",
 [FBAL-AREQ16](#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)):_
 the operator: "the operators can just obtain more subscriptions (unless they
 have set a hard budget/limit on that in their workspace policy I guess)". So
@@ -422,7 +422,7 @@ offered; after the manager sets up work that uses them, the evidence clears
 within a week and the remedy is not offered again; a policy that runs but
 leaves the capacity idle does not clear it.
 
-_Amended 2026-11-25 (☐ proposed,
+_Amended 2026-11-25 (✓ approved by the operator 2026-11-26, "Yes, approve both",
 [FBAL-AREQ16](#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)):_
 the operator: "You may be right that spending subscriptions during the
 offline hours of the operators may just move the spendind around, but when

@@ -24,7 +24,9 @@
 //! - a store from before the segment index (records with token rows, the
 //!   conversations' external-content FTS5 tables) is migrated when it
 //!   opens: segments built, the replaced tables dropped;
-//! - changing the features rebuilds the affected tables.
+//! - changing the features rebuilds the affected tables;
+//! - an entry past PostgreSQL's 1 MiB `tsvector` limit is written and every
+//!   word of it found, as bounded segment rows (both stores answer alike).
 //!
 //! # Mocks
 //!
@@ -669,6 +671,101 @@ async fn sqlite_and_postgres_answer_every_read_the_same_for_each_feature_set() {
         lite.store.delete_session_index(&mut lc, &org, "s-snake").await.expect("delete");
         pg_index.delete_session_index(&mut pc, &org, "s-snake").await.expect("delete");
         compare("deleted").await;
+    }
+}
+
+/// An entry whose text yields a word vector past PostgreSQL's 1 MiB limit
+/// (<https://www.postgresql.org/docs/current/textsearch-limitations.html>)
+/// is written and every word of it found, on PostgreSQL as on SQLite
+/// (`specs/Encrypted-Chat-History-Database.md`, "PostgreSQL indexes segments
+/// too"): FSA13's re-run could not write such a session on PostgreSQL. The
+/// text is about 3 MB of 200,000 distinct invented words in assistant
+/// messages, a full URL list (4,096 URLs), and a word in a user message.
+#[tokio::test]
+async fn an_entry_past_the_tsvector_limit_is_indexed_and_found_whole() {
+    let pg = postgres().await;
+    let org = uuid::Uuid::new_v4().to_string();
+    let words: Vec<String> = (0..200_000).map(|n| format!("zq{n:06}walrus")).collect();
+    let mut texts: Vec<(IndexedTurnKind, String)> = words
+        // 2,000 words of 15 bytes stay under a message's 32 KiB bound.
+        .chunks(2_000)
+        .map(|chunk| (IndexedTurnKind::AssistantMessage, chunk.join(" ")))
+        .collect();
+    texts.push((
+        IndexedTurnKind::UserMessage,
+        "the heronlantern question".to_string(),
+    ));
+    let borrowed: Vec<(IndexedTurnKind, &str)> =
+        texts.iter().map(|(kind, text)| (*kind, text.as_str())).collect();
+    let mut big = doc(&org, "s-big", &borrowed, 3);
+    // A full URL list (at most 4,096 URLs).
+    big.urls = (0..4_096).map(|n| format!("https://example.invalid/p{n:05}/zz")).collect();
+    let small = doc(
+        &org,
+        "s-small",
+        &[(IndexedTurnKind::UserMessage, "the heronlantern elsewhere")],
+        2,
+    );
+    for features in [
+        HistoryIndexFeatures::default(),
+        HistoryIndexFeatures::WORDS_ONLY,
+    ] {
+        let label = features.to_canonical();
+        let lite = sqlite(features).await;
+        let pg_index = PgSessionIndex::with_features(features);
+        let mut lc = lite.daemon.pool().acquire().await.expect("conn");
+        let mut pc = pg.pool().acquire().await.expect("conn");
+        for doc in [&big, &small] {
+            lite.store.replace_session_index(&mut lc, doc).await.expect("sqlite rebuild");
+            pg_index
+                .replace_session_index(&mut pc, doc)
+                .await
+                .unwrap_or_else(|error| panic!("{label}: PostgreSQL rebuild: {error}"));
+        }
+        // The first, a middle and the last word of the tool output, a URL,
+        // and the message.
+        for query in [
+            words[0].as_str(),
+            words[100_000].as_str(),
+            words[199_999].as_str(),
+            "p04095",
+        ] {
+            let l = search(&lite.store, &mut lc, &org, query).await;
+            let p = search(&pg_index, &mut pc, &org, query).await;
+            assert_eq!(ids(&p), set(&["s-big"]), "{label}: {query} on PostgreSQL");
+            assert_eq!(l, p, "{label}: {query}");
+        }
+        let both = search(&pg_index, &mut pc, &org, "heronlantern").await;
+        assert_eq!(ids(&both), set(&["s-big", "s-small"]), "{label}");
+        assert_eq!(
+            both,
+            search(&lite.store, &mut lc, &org, "heronlantern").await,
+            "{label}"
+        );
+        let rows: i64 = sqlx::query(
+            "SELECT COUNT(*) AS n FROM history_index_segments \
+             WHERE org_id = $1 AND conversation_id = 's-big'",
+        )
+        .bind(&org)
+        .fetch_one(&mut *pc)
+        .await
+        .expect("rows")
+        .get("n");
+        assert!(
+            rows > 30,
+            "{label}: the entry is in many bounded rows ({rows})"
+        );
+        pg_index.delete_session_index(&mut pc, &org, "s-big").await.expect("delete");
+        let left: i64 = sqlx::query(
+            "SELECT COUNT(*) AS n FROM history_index_segments \
+             WHERE org_id = $1 AND conversation_id = 's-big'",
+        )
+        .bind(&org)
+        .fetch_one(&mut *pc)
+        .await
+        .expect("rows")
+        .get("n");
+        assert_eq!(left, 0, "{label}: the rows go with their entry");
     }
 }
 

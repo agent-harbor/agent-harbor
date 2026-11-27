@@ -173,6 +173,19 @@ pub struct ZfsCloneTeardownPlan {
     /// and is not the one its cleanup token names: deleted after the clone.
     /// A promoted branch's origin is the one charged to it by the promote.
     pub origin: Option<String>,
+    /// Retained (`retained-snapshot`) snapshots of the clone that nothing
+    /// depends on and that the promote would move. Nothing was promoted:
+    /// the teardown deletes them through their own obligations, as it does
+    /// every retained snapshot of a clone it deletes, and asks again.
+    #[serde(default)]
+    pub retained_first: Vec<String>,
+    /// Snapshots the promote moved to the promoted clone and charged to the
+    /// promoted branch: retained snapshots a branch still depends on, and
+    /// snapshots charged to the deleted branch. Each now carries the
+    /// promoted branch's identity, lifecycle `ephemeral-workspace` and
+    /// [`ZFS_CHARGED_FROM_PROPERTY`] naming its former owner.
+    #[serde(default)]
+    pub charged: Vec<String>,
 }
 
 /// The ZFS property a promote stamps on a snapshot it charges to the
@@ -783,12 +796,26 @@ impl Request {
         Self::MountAgentHarborFsInterposeWithHints((request, hints))
     }
 
+    /// Unmount every interpose session (the payload names none).
     pub fn unmount_agentharborfs_interpose() -> Self {
         Self::UnmountAgentHarborFsInterpose(vec![])
     }
 
+    /// Unmount the interpose session whose socket is `socket`. A daemon
+    /// that predates addressed requests ignores the payload and unmounts
+    /// its one session.
+    pub fn unmount_agentharborfs_interpose_at(socket: &std::path::Path) -> Self {
+        Self::UnmountAgentHarborFsInterpose(socket.to_string_lossy().into_owned().into_bytes())
+    }
+
+    /// The status of the newest interpose session (the payload names none).
     pub fn status_agentharborfs_interpose() -> Self {
         Self::StatusAgentHarborFsInterpose(vec![])
+    }
+
+    /// The status of the interpose session whose socket is `socket`.
+    pub fn status_agentharborfs_interpose_at(socket: &std::path::Path) -> Self {
+        Self::StatusAgentHarborFsInterpose(socket.to_string_lossy().into_owned().into_bytes())
     }
 
     /// Create a request to set the mountpoint on a ZFS dataset and mount it.

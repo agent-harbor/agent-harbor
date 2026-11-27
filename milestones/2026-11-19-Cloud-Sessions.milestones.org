@@ -23,8 +23,8 @@
    | CLD-M1 login | to launch: login-driver@cloud-mgr | ~/ah/cloud-login | none |
    | CLD-M2 API client + registry | nixos-ci-bare-002:cld-registry@cloud-mgr | ~/ah/fixes/cld-registry | none |
    | CLD-M3 preflight + launcher + depletion | after M1 and M2 | | M1, M2 |
-   | CLD-M4 events + waiting states | after M2 | | M2 |
-   | CLD-M5 land + multi-repo | after M2 | | M2 |
+   | CLD-M4 events + waiting states | nixos-ci-bare-002:cld-events@cloud-mgr | ~/ah/fixes/cld-events | M2 |
+   | CLD-M5 land + multi-repo | nixos-ci-bare-002:cld-land@cloud-mgr | ~/ah/fixes/cld-land | M2 |
 
 * Milestones
 
@@ -143,13 +143,16 @@
 
 ** CLD-M4: Events and waiting states
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: CLD-M2
    :END:
 
+   Design: Claude-Code-Web.md § "Design: events and waiting states (CLD-M4)". Executor: =nixos-ci-bare-002:cld-events@cloud-mgr=, workspace =~/ah/fixes/cld-events= (moved from nixos-ci-bare-001 after that host wedged on 2026-11-25; the work was imported from its snapshot).
+
 *** Deliverables
-    - [ ] Watcher publishing state transitions to the coordinator and fleet-attention (CLD-AREQ4); silent-session detection.
-    - [ ] Limit follow-up, approval surfacing and =ah cloud approve= under policy, archive after landing (CLD-AREQ11).
+    - [X] Watcher publishing state transitions to the coordinator and fleet-attention (CLD-AREQ4); silent-session detection: =ah cloud watch=, the event log and per-sink checkpoints (=cloud_session_watch= migration), the coordinator command sink (default: the fleet's =ai --record-event=, no configuration needed) and the fleet-attention =events.log= sink, batch completion.
+    - [X] Limit follow-up, approval surfacing and =ah cloud approve= under policy, archive after landing (CLD-AREQ11): the follow-up after the reset time, =[[cloud.approval.rules]]= with =auto=, =ah cloud approve= recording who approved what and under which rule (=rule <n> (<repo>)=), non-shell tools matched by name alone, =archive_after_land= behind =SessionArchiver= and the =ARCHIVE_ENDPOINT_VERIFIED= gate.
+    - [ ] Live checks on the operator-cleared account (with CLD-M2's): the =control_response= answer leaves =waiting-approval=; =POST …/archive= archives (then flip =ARCHIVE_ENDPOINT_VERIFIED=); a real =rate_limit_event= with =status= =rejected= and its =resetsAt=, and the follow-up resumes the session.
 
 *** Verification
     - test_name: waiting_approval_reaches_fleet_attention
@@ -158,20 +161,51 @@
     - test_name: limit_followup_after_reset
       description: a waiting-limit session gets the follow-up message only after its reset time has passed (CLD-AREQ11)
       status: pending
+    - test_name: batch_complete_is_published_once
+      description: a batch's completion (every session finished, archived or failed) is published once per member count to both sinks; --batch watches only that batch (CLD-AREQ4)
+      status: pending
+    - test_name: a_failed_sink_is_retried_from_its_checkpoint
+      description: a failing coordinator command holds its events back and receives them in order at the next pass; fleet-attention is not held back
+      status: pending
+    - test_name: approve_follows_the_repository_policy
+      description: ah cloud approve allows only under a matching repository, tool and command rule (a chained command never matches), denies without one, refuses a stale request id or nothing pending with exit 9, posts the binary-shaped control_response and records who approved what (CLD-AREQ3, CLD-AREQ11)
+      status: pending
+    - test_name: auto_rule_answers_once
+      description: an auto rule lets the watcher answer a matching request once per request id, recorded as ah-cloud-watch@<host> and routed to the coordinator only
+      status: pending
+    - test_name: the_default_coordinator_needs_no_configuration
+      description: with coordinator-command absent each event runs ai --record-event --type=<kind> --summary=<summary> --host=<host> from PATH, once; coordinator-command = [] turns it off; without ai on PATH the watcher warns and still publishes (CLD-AREQ4)
+      status: pending
+    - test_name: archive_after_land_waits_for_a_verified_endpoint
+      description: nothing is archived while the endpoint is unverified; once verified only a landed, finished session is archived (mock archiver; the HTTP archiver posts {} to …/archive)
+      status: pending
 
 ** CLD-M5: Land and multi-repo
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: CLD-M2
    :END:
 
+   Design: Claude-Code-Web.md § "Design: `land`, patch bundles and several repositories (CLD-M5)".
+
 *** Deliverables
     - [ ] =ah cloud land= for a branch and for a patch bundle (CLD-AREQ9); multi-repo launch or the patch fallback (CLD-AREQ8).
+      - [X] The patch-bundle format (the manual run's =<issue>.<repo>.patch= =format-patch= mbox, made exact) and =ah_claude_cloud::bundle=.
+      - [X] The several-repositories launch plan =ah_claude_cloud::multi_repo::plan_launch= (the launcher of CLD-M3 calls it; =PrimaryOnly= until the multi-attach live check).
+      - [X] =ah cloud land <id> --checkout <dir>= for the session's branch, =--bundle <file>= and =--bundle-from-session <path>=, with the refusals of the spec's step table.
+      - [X] Each step recorded in the registry (=lands= on the record, migration =20261126000200_cloud_session_lands=, both backends, shared through the existing hub route).
+    - [ ] Live: measure whether =POST /v1/code/sessions= or =claude --cloud= attaches several repositories, on a cleared account (with CLD-M2's live checks); then set =AttachSupport= for that route.
 
 *** Verification
     - test_name: land_never_forces_or_skips_hooks
-      description: ah cloud land pushes without force and runs the repository's pre-push gates (CLD-AREQ9)
-      status: pending
+      description: the real ah binary against local bare repositories, with a git wrapper logging every command; the pre-push gates run on every push; a failing gate refuses at gates with nothing pushed and the checkout restored; a landing branch that moves while the gates run is refused as non_fast_forward and the concurrent commit survives; the rerun lands a merge commit that fast-forwards the remote; nothing_to_land, merge_conflict, pr_only_branch, mirror_remote, a forcing push refspec in the remote's configuration, checkout_dirty (including an untracked file in the landing tip's way) and session_not_stopped are refused; a gate that prints a fatal: line of its own still refuses as hook_failed; a landing leaves no refs/ah-cloud/ refs; no logged git command carries a force or hook-skipping option (CLD-AREQ9)
+      status: passing
     - test_name: land_applies_patch_bundle_on_fleet_host
-      description: a session's patch bundle is applied and landed from a fleet host checkout (CLD-AREQ8, CLD-AREQ9)
+      description: a session that could push only its issue repository left a two-commit format-patch bundle beside its issue; land --bundle-from-session reads it from the session's branch, applies it with its authorship on a fleet checkout of the other repository, runs that repository's gates and pushes; a bundle named for another repository, a file that is not format-patch output, a missing path, an already-applied bundle and a bundle that no longer applies are refused with nothing pushed (CLD-AREQ8, CLD-AREQ9)
       status: pending
+    - test_name: cloud_session_lands_are_joined_per_target_and_source
+      description: the record's lands entries are joined per (target, branch, source) by the newer updated_at_ms, as a semilattice; lands are validated (sorted, at most 20, one line, no secrets); the SQLite and PostgreSQL stores round-trip them (cloud_sessions_merge_mark_shared_and_refuse_conflicts, cloud_sessions_roundtrip_on_real_postgres)
+      status: passing
+    - test_name: patch_bundle_format_and_launch_plan
+      description: ah-claude-cloud bundle, repo_url and multi_repo unit tests: format-patch mbox parsing with and without base-commit, bundle names with variants, URL identity across spellings, user information removed, only repository URLs fetchable, the PrimaryOnly plan and its refusals
+      status: passing

@@ -644,6 +644,9 @@ fn process_is_live(pid: u32, proc_start: Option<&str>) -> bool {
         let _ = proc_start;
         let mut system = sysinfo::System::new();
         let pid = sysinfo::Pid::from_u32(pid);
+        // Off Linux sysinfo reads only the pid asked for, so this check keeps it
+        // (`ah_proc_contain::identity` falls back to the same call; RA-M6).
+        #[allow(clippy::disallowed_methods)]
         system.refresh_processes_specifics(
             sysinfo::ProcessesToUpdate::Some(&[pid]),
             true,

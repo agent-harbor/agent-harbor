@@ -1225,12 +1225,12 @@ Validation expectations for VM/devcontainer review sessions:
 
 ☐ Prepare starting points keyed by workspace source revision, repository commit
 map, dependency closure, materializer/build inputs, platform, and tenant. Derive
-each session view as a copy-on-write clone of the baseline in which excluded
+each session subset as a copy-on-write clone of the baseline in which excluded
 repositories are renamed into a parking directory hidden from the agent; preserve
 shared baselines, warm artifacts, dependency closure, and linked Git metadata. No
 move journal is kept: a crash discards the clone. Providers without copy-on-write
 clones materialize only the selected closure. See
-[Workspace Repositories](Workspace-Repositories.md#full-workspace-starting-points-and-session-views).
+[Workspace Repositories](Workspace-Repositories.md#full-workspace-starting-points-and-session-subsets).
 
 ☐ Name starting points, build them from a workspace or a subset of one (a
 monorepo included), declare how their caches are produced and combined (composable

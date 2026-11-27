@@ -491,11 +491,20 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 ///   them, so the request role gets SELECT, INSERT and DELETE. Its rows are
 ///   the tenant's (`''`), so it carries the owner policy of
 ///   `conversations`. No text key has a sequence.
+/// * `history_index_segments`: a coding session's index rows on PostgreSQL
+///   (migration `20261126001000_history_index_segments`): its text per class
+///   and segment in pieces of at most 64 KiB, which the session index
+///   replaces whole when it writes the entry and reads to search, in the
+///   owning org's signed tenant transaction; it never updates a row, and the
+///   rows go with their entry (a foreign key on `conversations`), so the
+///   request role gets SELECT, INSERT and DELETE. Its rows are the tenant's
+///   (`''`), so it carries the owner policy of `conversations`. No text key
+///   has a sequence.
 ///
 /// No worker principal has a consumer, so neither receives authority.
 /// Maintenance keeps its gated SELECT. The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same privileges.
-const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 31] = [
+const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 32] = [
     ("binding_budgets", "SELECT, INSERT, UPDATE, DELETE"),
     ("chat_accounts", "SELECT, INSERT, UPDATE, DELETE"),
     ("chat_backfill_cursors", "SELECT, INSERT, UPDATE, DELETE"),
@@ -520,6 +529,7 @@ const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 31] = [
     ("execution_profile_bindings", "SELECT, INSERT"),
     ("execution_profile_revisions", "SELECT, INSERT"),
     ("fs_snapshots", "SELECT, INSERT, DELETE"),
+    ("history_index_segments", "SELECT, INSERT, DELETE"),
     ("history_index_words", "SELECT, INSERT, DELETE"),
     ("history_sync_cursors", "SELECT, INSERT, UPDATE, DELETE"),
     ("image_gc_reconciliation_runs", "SELECT"),
@@ -734,6 +744,15 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// * `cloud_sessions`: one record per Claude Code for web session.
 ///
+/// The cloud-session watcher's state (Claude-Code-Web.md § Design: events and
+/// waiting states, CLD-M4; migration `20261126000100_cloud_session_watch`),
+/// kept by `ah cloud watch` in a device's own database and served by no
+/// route:
+///
+/// * `cloud_session_watch`: what the watcher last published per session;
+/// * `cloud_session_events`: its event log;
+/// * `cloud_event_sink_checkpoints`: what each sink received.
+///
 /// Learned prompt-cache lifetime samples (Inbox-Prioritization.md "Sources, in
 /// order of precedence"; migration `20261024000600_cache_gap_samples`), which
 /// the cache-warmth tracker persists in the local daemon and on the open
@@ -830,6 +849,19 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// * `workspace_breaker_states`: each workspace breaker window epoch's state.
 ///
+/// The VCS activity metrics consumer's commit cache and last report
+/// (VCS-Activity-Metrics.md "Computation and cost"; migration
+/// `20261126001300_vcs_activity_metrics`), which only a single-tenant daemon
+/// or server keeps: a multi-tenant server refuses to start with
+/// `vcs-activity-metrics.enabled = true`, so no hosted path reads or writes
+/// them:
+///
+/// * `vcs_activity_commits`: what the consumer read of each commit;
+/// * `vcs_activity_reports`: the last pass's counts;
+/// * `vcs_authors` and `vcs_author_features`: the author registry's stored
+///   sources (migration `20261127000100_vcs_activity_authors`), which only
+///   that consumer and the local `ah vcs-activity authors` read and write.
+///
 /// The feed log itself, `workspace_feed_events`, has hosted writers and is
 /// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
 /// as are the commit sweep's own tables (see
@@ -837,7 +869,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 42] = [
+const UNSERVED_TENANT_TABLES: [&str; 49] = [
     "agents",
     "runtimes",
     "operations",
@@ -862,6 +894,9 @@ const UNSERVED_TENANT_TABLES: [&str; 42] = [
     "account_limit_latest_bindings",
     "account_standings",
     "cloud_sessions",
+    "cloud_session_watch",
+    "cloud_session_events",
+    "cloud_event_sink_checkpoints",
     "cache_gap_samples",
     "direct_sessions",
     "direct_session_deletions",
@@ -880,6 +915,10 @@ const UNSERVED_TENANT_TABLES: [&str; 42] = [
     "email_thread_replies",
     "session_wait_state",
     "workspace_breaker_states",
+    "vcs_activity_commits",
+    "vcs_activity_reports",
+    "vcs_authors",
+    "vcs_author_features",
 ];
 
 /// The workspace feed's commit sweep (Coordinator-Agent.md "What it is fed";
@@ -3223,6 +3262,18 @@ async fn converge_session_delivery_policy(
                     )
                     .await?;
                 }
+                // `cloud_session_events` (CLD-M4) is unserved like the tables
+                // above but its `bigserial` is `seq`, not `id`: without this
+                // the request role kept the schema-wide USAGE/SELECT on
+                // `cloud_session_events_seq_seq` and the hosted boot check
+                // refused every hosted server.
+                converge_owned_sequence_acl(
+                    transaction.as_mut(),
+                    &format!("{schema}.\"cloud_session_events\""),
+                    "seq",
+                    None,
+                )
+                .await?;
 
                 // `start_token_uses` is the chat start-token JTI anti-replay
                 // set. The platform keeps it out of org RLS on purpose as a

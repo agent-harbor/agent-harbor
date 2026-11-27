@@ -231,6 +231,30 @@ def expected_questions(markdown: str) -> list[tuple[str, str]]:
     return _EXPECTED_ITEM.findall(section_body(markdown, EXPECTED))
 
 
+# The heading of the talker summary's Expected-questions appendix (C9-4).
+TALKER_EXPECTED_HEADING = "Expected questions, with their answers:"
+
+
+def talker_summary(summary: str, markdown: str) -> str:
+    """The talker summary with the brief's Expected questions appended.
+
+    specs/Voice-Channel.md, the delegation item (C9-4, approved 2026-11-24 by
+    Zahary Karadjov): "The live responder's prompt carries the brief's
+    Expected questions with their answers, within the talker summary's 4000
+    tokens." The written summary may paraphrase some of them; the appendix
+    carries every one verbatim, so what the talker may answer from an
+    Expected question is exactly what the brief prepared. It is plain text,
+    one question and its answer per line, because the summary is spoken
+    context (no Markdown). A brief without Expected questions leaves the
+    summary unchanged."""
+    pairs = expected_questions(markdown)
+    text = summary.strip()
+    if not pairs:
+        return text
+    lines = [f"{_one_line(q)} {_one_line(a)}" for q, a in pairs]
+    return text + "\n\n" + TALKER_EXPECTED_HEADING + "\n" + "\n".join(lines)
+
+
 def check_markdown(markdown: str, kind: str, expected_questions_required: bool | None = None) -> list[str]:
     """Every way a brief's Markdown breaks the template for a call of `kind`.
 

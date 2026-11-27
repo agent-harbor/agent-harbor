@@ -566,8 +566,8 @@ impl MonitorBootstrap {
         let presence = self
             .presence
             .get_or_init(|| async {
-                match MonitorPresence::open_read_only(database).await {
-                    Ok(presence) => Some(presence),
+                match crate::daemon_access::read_pool(database).await {
+                    Ok(pool) => Some(MonitorPresence::new(pool)),
                     Err(error) => {
                         tracing::warn!(
                             component = "llm-api-proxy",

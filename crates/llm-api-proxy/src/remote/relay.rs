@@ -1325,6 +1325,7 @@ impl DeviceRelay {
         }
         Some(CaptureRecordsReader {
             inner: Arc::clone(&self.inner),
+            connection: tokio::sync::Mutex::new(None),
         })
     }
 
@@ -1764,8 +1765,38 @@ impl RecordsReadError {
 /// Reads the session's capture-session request records from the remote proxy
 /// (`GET /.well-known/agent-harbor/capture-sessions/{id}/requests`), on the
 /// relay's own trust and credential ([`DeviceRelay::capture_records_reader`]).
+///
+/// The reader keeps one connection to the proxy between reads: each read
+/// asks for keep-alive, and a proxy that grants it carries the next read on
+/// the same TLS connection. The relay reads every 15 s, so a session used to
+/// cost the proxy and the device a TCP and TLS handshake per read
+/// (AD-AREQ9, finding R7 in `specs/Auto-Daemonization.md`). A proxy that
+/// answers `connection: close` (one that predates keep-alive) gets a new
+/// connection per read, as before; one that closed the kept connection
+/// while it was idle gets a new one on the next read.
 pub struct CaptureRecordsReader {
     inner: Arc<RelayInner>,
+    /// The connection the last read left open, if the proxy kept it.
+    connection: tokio::sync::Mutex<Option<tokio_rustls::client::TlsStream<TcpStream>>>,
+}
+
+/// One read's outcome on one connection ([`CaptureRecordsReader::exchange`]).
+struct RecordsExchange {
+    result: Result<super::capture::CaptureRequestsPage, RecordsReadError>,
+    /// The connection, when the proxy kept it open for the next read.
+    reusable: Option<tokio_rustls::client::TlsStream<TcpStream>>,
+    /// Whether any byte of an answer arrived: a read on a kept connection
+    /// that failed before one did may only have found it closed while idle,
+    /// so it is tried once more on a new connection.
+    answered: bool,
+}
+
+/// The value of header `name` in an answer `head`, case-insensitively.
+fn answer_header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.split("\r\n").skip(1).find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+    })
 }
 
 impl CaptureRecordsReader {
@@ -1789,63 +1820,145 @@ impl CaptureRecordsReader {
         capture_session_id: &str,
         after: u64,
     ) -> Result<super::capture::CaptureRequestsPage, RecordsReadError> {
-        use super::capture::WELL_KNOWN_CAPTURE_SESSIONS;
-        let mut remote = dial_remote(&self.inner).await.map_err(|error| match error {
+        let mut held = self.connection.lock().await;
+        if let Some(stream) = held.take() {
+            let exchange = self.exchange(stream, capture_session_id, after).await;
+            let stale =
+                !exchange.answered && matches!(exchange.result, Err(RecordsReadError::Io(_)));
+            if !stale {
+                *held = exchange.reusable;
+                return exchange.result;
+            }
+            tracing::debug!("capture records: the kept connection was closed; dialing again");
+        }
+        let stream = dial_remote(&self.inner).await.map_err(|error| match error {
             RemoteDialError::Unreachable(error) => {
                 tracing::debug!(%error, "capture records: the remote proxy could not be reached");
                 RecordsReadError::Unreachable
             }
             RemoteDialError::Tls(error) => RecordsReadError::Tls(error.to_string()),
         })?;
-        let mut head = format!(
-            "GET {WELL_KNOWN_CAPTURE_SESSIONS}/{id}/requests?after={after} HTTP/1.1\r\nHost: \
-             {authority}\r\nProxy-Authorization: {authorization}\r\nConnection: close\r\n\r\n",
-            id = capture_session_id,
-            authority = self.inner.proxy_authority,
-            authorization = self.inner.presented().authorization,
-        )
-        .into_bytes();
-        let sent = async {
-            remote.write_all(&head).await?;
-            remote.flush().await
+        let exchange = self.exchange(stream, capture_session_id, after).await;
+        *held = exchange.reusable;
+        exchange.result
+    }
+
+    /// Send one records read on `remote` and read its answer. The answer is
+    /// framed by its `content-length`; without one it ends with the
+    /// connection. The connection is handed back for the next read only
+    /// after a whole `200` answer the proxy marked `connection: keep-alive`.
+    async fn exchange(
+        &self,
+        mut remote: tokio_rustls::client::TlsStream<TcpStream>,
+        capture_session_id: &str,
+        after: u64,
+    ) -> RecordsExchange {
+        use super::capture::WELL_KNOWN_CAPTURE_SESSIONS;
+        let mut answered = false;
+        let result: Result<_, RecordsReadError> = async {
+            let mut head = format!(
+                "GET {WELL_KNOWN_CAPTURE_SESSIONS}/{id}/requests?after={after} HTTP/1.1\r\nHost: \
+                 {authority}\r\nProxy-Authorization: {authorization}\r\nConnection: \
+                 keep-alive\r\n\r\n",
+                id = capture_session_id,
+                authority = self.inner.proxy_authority,
+                authorization = self.inner.presented().authorization,
+            )
+            .into_bytes();
+            let sent = async {
+                remote.write_all(&head).await?;
+                remote.flush().await
+            }
+            .await;
+            // It held the token; scrubbed before it is freed.
+            head.iter_mut().for_each(|byte| *byte = 0);
+            sent?;
+            let (answer, mut body) = tokio::time::timeout(STEP_TIMEOUT, read_head(&mut remote))
+                .await
+                .map_err(|_| {
+                    RecordsReadError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "no answer head",
+                    ))
+                })??;
+            answered = true;
+            let text = String::from_utf8_lossy(&answer);
+            let status = text
+                .split_whitespace()
+                .nth(1)
+                .and_then(|code| code.parse::<u16>().ok())
+                .unwrap_or(0);
+            let length = answer_header(&text, "content-length")
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|length| *length <= MAX_RECORDS_ANSWER_BYTES);
+            let keep_alive = answer_header(&text, "connection").is_some_and(|value| {
+                value.split(',').any(|option| option.trim().eq_ignore_ascii_case("keep-alive"))
+            });
+            match length {
+                Some(length) => {
+                    let missing = length.saturating_sub(body.len() as u64);
+                    tokio::time::timeout(
+                        STEP_TIMEOUT,
+                        (&mut remote).take(missing).read_to_end(&mut body),
+                    )
+                    .await
+                    .map_err(|_| {
+                        RecordsReadError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "body",
+                        ))
+                    })??;
+                    if (body.len() as u64) < length {
+                        return Err(RecordsReadError::Io(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "the answer ended before its content-length",
+                        )));
+                    }
+                }
+                // No length: the body ends with the connection.
+                None => {
+                    tokio::time::timeout(
+                        STEP_TIMEOUT,
+                        (&mut remote)
+                            .take(MAX_RECORDS_ANSWER_BYTES.saturating_sub(body.len() as u64))
+                            .read_to_end(&mut body),
+                    )
+                    .await
+                    .map_err(|_| {
+                        RecordsReadError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "body",
+                        ))
+                    })??;
+                }
+            }
+            // Bytes past the stated length would belong to no request this
+            // reader made: the connection is not reused after them.
+            let framed = length.is_some_and(|length| body.len() as u64 == length);
+            if status != 200 {
+                let code = serde_json::from_slice::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|value| value["error"].as_str().map(str::to_string))
+                    .unwrap_or_default();
+                return Err(RecordsReadError::Refused { status, code });
+            }
+            let page = serde_json::from_slice(&body)
+                .map_err(|error| RecordsReadError::Malformed(error.to_string()))?;
+            Ok((page, keep_alive && framed))
         }
         .await;
-        // It held the token; scrubbed before it is freed.
-        head.iter_mut().for_each(|byte| *byte = 0);
-        sent?;
-        let (answer, mut body) =
-            tokio::time::timeout(STEP_TIMEOUT, read_head(&mut remote)).await.map_err(|_| {
-                RecordsReadError::Io(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "no answer head",
-                ))
-            })??;
-        let text = String::from_utf8_lossy(&answer);
-        let status = text
-            .split_whitespace()
-            .nth(1)
-            .and_then(|code| code.parse::<u16>().ok())
-            .unwrap_or(0);
-        // `Connection: close`: the body ends with the connection.
-        tokio::time::timeout(
-            STEP_TIMEOUT,
-            (&mut remote)
-                .take(MAX_RECORDS_ANSWER_BYTES.saturating_sub(body.len() as u64))
-                .read_to_end(&mut body),
-        )
-        .await
-        .map_err(|_| {
-            RecordsReadError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "body"))
-        })??;
-        if status != 200 {
-            let code = serde_json::from_slice::<serde_json::Value>(&body)
-                .ok()
-                .and_then(|value| value["error"].as_str().map(str::to_string))
-                .unwrap_or_default();
-            return Err(RecordsReadError::Refused { status, code });
+        match result {
+            Ok((page, reusable)) => RecordsExchange {
+                result: Ok(page),
+                reusable: reusable.then_some(remote),
+                answered,
+            },
+            Err(error) => RecordsExchange {
+                result: Err(error),
+                reusable: None,
+                answered,
+            },
         }
-        serde_json::from_slice(&body)
-            .map_err(|error| RecordsReadError::Malformed(error.to_string()))
     }
 }
 
@@ -2475,10 +2588,10 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
     // runs, nothing of this process's goes to stderr (its log is a file; the
     // refused-tunnel summary below waits for the agent's exit as before).
     // The supervisor this process runs under is not the agent's: it reads
-    // the name, the agent does not inherit it (see
-    // `ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV`).
+    // the record's name, the agent does not inherit it (see
+    // `ah_proc_contain::tree_stops::TREE_STOP_RECORD_ENV`).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    child.env_remove(ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV);
+    child.env_remove(ah_proc_contain::tree_stops::TREE_STOP_RECORD_ENV);
     let stderr_reservation = inherit_child_stdio.then(ah_logging::reserve_stderr);
     // The relay's caller waits for it in the agent's place, as for the local
     // launch, so a stop addressed to the relay must reach the agent, and the
@@ -3549,5 +3662,19 @@ mod tests {
         assert!(create_credential_fifo(dir.path(), "a:b", "ahpx_fake").is_err());
         assert!(create_credential_fifo(dir.path(), ID, "has space").is_err());
         assert_eq!(std::fs::read_dir(dir.path()).expect("list").count(), 0);
+    }
+
+    /// The records reader frames a kept-alive answer by its headers, found
+    /// case-insensitively and never in the status line.
+    #[test]
+    fn answer_headers_are_read_case_insensitively() {
+        let head = "HTTP/1.1 200 OK\r\nContent-Length: 42\r\nconnection: keep-alive\r\n\r\n";
+        assert_eq!(answer_header(head, "content-length"), Some("42"));
+        assert_eq!(answer_header(head, "Connection"), Some("keep-alive"));
+        assert_eq!(answer_header(head, "content-type"), None);
+        assert_eq!(
+            answer_header("HTTP/1.1 200 OK\r\n\r\n", "HTTP/1.1 200 OK"),
+            None
+        );
     }
 }

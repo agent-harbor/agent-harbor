@@ -746,6 +746,13 @@ fn samples() -> Vec<(&'static str, SessionEvent)> {
                 timestamp: 1021,
             }),
         ),
+        (
+            "PreventedHalts",
+            SessionEvent::PreventedHalts(SessionPreventedHaltsEvent {
+                count: 1022,
+                timestamp: 1023,
+            }),
+        ),
     ]
 }
 

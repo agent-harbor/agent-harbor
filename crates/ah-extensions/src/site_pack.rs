@@ -660,6 +660,95 @@ pub fn find_site_pack(
     load_site_pack(&dir, pack, builtin)
 }
 
+/// Every site pack of the **installed** Extensions, each loaded as
+/// [`find_site_pack`] loads one, in Extension and declaration order. A
+/// built-in's packs are not listed; [`checked_site_packs`] adds those a
+/// person enabled.
+pub fn installed_site_packs(
+    store: &crate::builtin::InstalledWithBuiltins,
+) -> Vec<(String, Result<ResolvedSitePack, ExtraError>)> {
+    checked_site_packs(store, &std::collections::BTreeSet::new())
+}
+
+/// The site packs whose health checks the real-site suite runs (SITE-AREQ5,
+/// `ah browser real-sites`), each loaded as [`find_site_pack`] loads one, in
+/// Extension and declaration order: every pack of the installed Extensions,
+/// and the packs of the **bundled** Extensions named in `enabled` (the
+/// Extensions the configuration makes effective). A bundled pack is
+/// disabled until a person enables its Extension (SITE-AREQ2), so a built-in
+/// not in `enabled` contributes nothing. An installed Extension shadows a
+/// built-in of the same name, as everywhere else.
+///
+/// A pack that does not load (its Extension's payload changed on disk into an
+/// invalid one, say) is listed as `<extension>/<pack>` with its error, so the
+/// suite can report it rather than silently drop it; an Extension whose
+/// manifest does not parse declares nothing anyone can read and is skipped.
+pub fn checked_site_packs(
+    store: &crate::builtin::InstalledWithBuiltins,
+    enabled: &std::collections::BTreeSet<String>,
+) -> Vec<(String, Result<ResolvedSitePack, ExtraError>)> {
+    let layered = store.layered();
+    let mut packs = Vec::new();
+    for name in crate::store::ExtensionStore::extension_names(&layered) {
+        let Ok(Some((manifest, source))) = layered.resolve(&name) else {
+            continue;
+        };
+        let (dir, builtin) = match source {
+            crate::builtin::ExtensionSource::Installed(dir) => (dir, false),
+            crate::builtin::ExtensionSource::Builtin(_) => {
+                if manifest.site_packs.is_empty() || !enabled.contains(&name) {
+                    continue;
+                }
+                match store.builtins().materialized_dir(&name) {
+                    Ok(Some(dir)) => (dir, true),
+                    Ok(None) => continue,
+                    Err(error) => {
+                        for pack in &manifest.site_packs {
+                            packs.push((
+                                format!("{name}/{}", pack.name),
+                                Err(ExtraError::Validation(format!("{error:#}"))),
+                            ));
+                        }
+                        continue;
+                    }
+                }
+            }
+        };
+        for pack in &manifest.site_packs {
+            let qualified = format!("{name}/{}", pack.name);
+            packs.push((qualified, load_site_pack(&dir, &pack.name, builtin)));
+        }
+    }
+    packs
+}
+
+/// The bundled Extensions that declare site packs, with the packs' names, in
+/// name order: what a fresh install offers before anyone enables one
+/// (SITE-AREQ2). An installed Extension of the same name shadows a built-in
+/// and is not listed.
+pub fn bundled_site_pack_extensions(
+    store: &crate::builtin::InstalledWithBuiltins,
+) -> Vec<(String, Vec<String>)> {
+    let layered = store.layered();
+    let mut bundled = Vec::new();
+    for entry in store.builtins().entries() {
+        let Ok(Some((manifest, crate::builtin::ExtensionSource::Builtin(_)))) =
+            layered.resolve(&entry.name)
+        else {
+            continue;
+        };
+        if manifest.site_packs.is_empty() {
+            continue;
+        }
+        bundled.push((
+            entry.name.clone(),
+            manifest.site_packs.iter().map(|pack| pack.name.clone()).collect(),
+        ));
+    }
+    bundled.sort();
+    bundled
+}
+
 /// The basename of the site-pack audit log, in the Extensions store root.
 pub const SITE_PACK_AUDIT_LOG: &str = "site-pack-audit.jsonl";
 

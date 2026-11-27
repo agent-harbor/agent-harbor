@@ -11,9 +11,11 @@
 //! publication, a refresh that finds a newer status in the durable row, and
 //! deletion. The journal
 //!
-//! - numbers each change (`seq`, from 1) within an **epoch** minted when the
-//!   journal is created, so a cursor from before a restart is recognized as
-//!   foreign instead of being misread as a position in the new numbering;
+//! - numbers each change (`seq`, from 1) within an **epoch**, minted for a
+//!   new journal and kept by a restored one, so a cursor of another journal
+//!   (another replica, or a restart without the persisted journal) is
+//!   recognized as foreign instead of being misread as a position in this
+//!   numbering;
 //! - keeps the last [`DEFAULT_REPLAY_WINDOW`] changes, from which a client
 //!   reconnecting with a cursor gets exactly the changes it missed (diff
 //!   recovery); an older cursor gets a `resync` and lists the sessions;
@@ -25,8 +27,11 @@
 //! the store knows it, so the endpoint can scope the feed the way the session
 //! list is scoped without reading the store per change.
 //!
-//! The journal is process-local and in memory: a server restart starts a new
-//! epoch, and the first reconnect after it resyncs from the session list.
+//! The journal is held in memory and written beside the server's database as
+//! it changes ([`crate::session_lifecycle_persist`], HHP-M3 L9). A starting
+//! server continues it, epoch included, so a client's cursor survives a
+//! restart; without a readable file, the server starts a new epoch, and the
+//! first reconnect after it resyncs from the session list.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -97,7 +102,13 @@ struct JournalInner {
     /// a recorder's terminal publication, a refresh from the durable row, a
     /// deletion), is recorded here, so an observer sees each of them.
     observers: Mutex<Vec<LifecycleObserver>>,
-    epoch: String,
+    /// The topics of the store's active sessions, fed with every write the
+    /// journal is told of, before its de-duplication by status
+    /// ([`SessionLifecycleJournal::feed_roster`], HHP-M3).
+    roster: std::sync::OnceLock<Arc<crate::active_session::ActiveSessions>>,
+    /// Minted on first use, or restored from the persisted journal before it
+    /// ([`SessionLifecycleJournal::restore`], HHP-M3 L9).
+    epoch: std::sync::OnceLock<String>,
     capacity: usize,
     state: Mutex<JournalState>,
     live: broadcast::Sender<Arc<LifecycleRecord>>,
@@ -110,7 +121,64 @@ struct JournalState {
     window: VecDeque<Arc<LifecycleRecord>>,
     /// The status last published for each session, for de-duplication.
     published: HashMap<String, SessionStatus>,
+    /// The organization and team of each session whose last published
+    /// status is active: what the persisted journal keeps of it, so that a
+    /// change made while the server was down is published after a restart
+    /// ([`crate::session_lifecycle_persist`]).
+    active_scopes: HashMap<String, (Option<String>, TeamScope)>,
+    /// After a restore: the sequence numbers after the last persisted one
+    /// that the previous process may have assigned and lost
+    /// (`(persisted, restored)`; this process numbers from `restored`). A
+    /// cursor among them cannot be replayed.
+    lost: Option<(u64, u64)>,
+    /// The enrolled executor each session runs on (Hub Hot-Path Performance
+    /// L9), as the writes that decide it report it
+    /// ([`SessionLifecycleJournal::executor_routed`],
+    /// [`SessionLifecycleJournal::executor_placed`]): a record names it when
+    /// it is published, so a frame costs no lookup.
+    executors: ExecutorIndex,
+    /// The last change published for each session whose status is active:
+    /// what a change of its executor is published as, with the status
+    /// unchanged.
+    last_active: HashMap<String, SessionLifecycleEvent>,
 }
+
+/// Which enrolled executor each session runs on: the request router's route
+/// first, then the placement's assignment, as
+/// `crate::handlers::sessions::session_executor_id` reads them.
+#[derive(Default)]
+struct ExecutorIndex {
+    routed: HashMap<String, String>,
+    placed: HashMap<String, String>,
+    /// Whether every write that decides an executor reaches this index
+    /// (the router reports its routes, and placements are written in this
+    /// process). When not (a hosted gateway's router reads its routes from
+    /// the database another process writes), the feed looks up the executor
+    /// of a record published without one, as it did before.
+    complete: bool,
+}
+
+impl ExecutorIndex {
+    fn of(&self, session_id: &str) -> Option<String> {
+        self.routed.get(session_id).or_else(|| self.placed.get(session_id)).cloned()
+    }
+}
+
+/// What the persisted journal holds ([`SessionLifecycleJournal::snapshot`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct JournalSnapshot {
+    pub epoch: String,
+    pub head: u64,
+    pub window: Vec<LifecycleRecord>,
+    /// The sessions whose last published status is active, with that
+    /// status, organization and team.
+    pub active: Vec<(String, SessionStatus, Option<String>, TeamScope)>,
+}
+
+/// How far the sequence numbers jump at a restore, past any the previous
+/// process assigned and did not persist (it persists within about a second;
+/// no server records a million changes in one).
+pub const RESTORE_GAP: u64 = 1 << 20;
 
 impl Default for SessionLifecycleJournal {
     fn default() -> Self {
@@ -121,7 +189,7 @@ impl Default for SessionLifecycleJournal {
 impl std::fmt::Debug for SessionLifecycleJournal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SessionLifecycleJournal")
-            .field("epoch", &self.inner.epoch)
+            .field("epoch", &self.inner.epoch.get())
             .field("head", &self.head())
             .finish_non_exhaustive()
     }
@@ -136,12 +204,11 @@ impl SessionLifecycleJournal {
     /// A journal keeping the last `capacity` changes (at least one).
     pub fn with_replay_window(capacity: usize) -> Self {
         let (live, _) = broadcast::channel(LIVE_CHANNEL_CAPACITY);
-        // An opaque, alphanumeric token unique to this journal instance.
-        let epoch = uuid::Uuid::new_v4().simple().to_string()[..16].to_string();
         Self {
             inner: Arc::new(JournalInner {
                 observers: Mutex::new(Vec::new()),
-                epoch,
+                roster: std::sync::OnceLock::new(),
+                epoch: std::sync::OnceLock::new(),
                 capacity: capacity.max(1),
                 state: Mutex::new(JournalState::default()),
                 live,
@@ -161,9 +228,89 @@ impl SessionLifecycleJournal {
             .push(observer);
     }
 
-    /// This journal's epoch.
+    /// Feed `topics` (the roster of active sessions, [`crate::roster`]) with
+    /// every session the store writes or removes, from now on. The journal
+    /// is where every write path of a store reports, so the roster misses
+    /// none. Writes that change no status are fed too. A journal feeds one
+    /// roster; a second call is ignored.
+    pub fn feed_roster(&self, topics: Arc<crate::active_session::ActiveSessions>) {
+        let _ = self.inner.roster.set(topics);
+    }
+
+    /// This journal's epoch: an opaque, alphanumeric token unique to this
+    /// journal, minted on first use unless a restore gave it the persisted
+    /// one.
     pub fn epoch(&self) -> &str {
-        &self.inner.epoch
+        self.inner
+            .epoch
+            .get_or_init(|| uuid::Uuid::new_v4().simple().to_string()[..16].to_string())
+    }
+
+    /// What to persist of the journal now (HHP-M3 L9,
+    /// [`crate::session_lifecycle_persist`]).
+    pub fn snapshot(&self) -> JournalSnapshot {
+        let epoch = self.epoch().to_string();
+        let state = self.lock();
+        JournalSnapshot {
+            epoch,
+            head: state.head,
+            window: state.window.iter().map(|record| LifecycleRecord::clone(record)).collect(),
+            active: state
+                .active_scopes
+                .iter()
+                .filter_map(|(session_id, (org_id, team))| {
+                    let status = state.published.get(session_id)?;
+                    Some((
+                        session_id.clone(),
+                        status.clone(),
+                        org_id.clone(),
+                        team.clone(),
+                    ))
+                })
+                .collect(),
+        }
+    }
+
+    /// Continue the persisted journal `snapshot` (a server restart): its
+    /// epoch, its replay window and what it last published of the active
+    /// sessions; numbering resumes [`RESTORE_GAP`] past its head, so that a
+    /// cursor naming a change the previous process made after it last
+    /// persisted is resynced rather than mistaken for a position in this one.
+    /// Only a journal that has recorded nothing and whose epoch nobody has
+    /// read can be restored; returns whether this one was.
+    pub fn restore(&self, snapshot: JournalSnapshot) -> bool {
+        let mut state = self.lock();
+        if state.head != 0 || self.inner.epoch.set(snapshot.epoch).is_err() {
+            return false;
+        }
+        let restored = snapshot.head.saturating_add(RESTORE_GAP);
+        state.head = restored;
+        state.lost = Some((snapshot.head, restored));
+        let capacity = self.inner.capacity;
+        let skip = snapshot.window.len().saturating_sub(capacity);
+        state.window = snapshot.window.into_iter().skip(skip).map(Arc::new).collect();
+        for (session_id, status, org_id, team) in snapshot.active {
+            state.published.insert(session_id.clone(), status);
+            state.active_scopes.insert(session_id, (org_id, team));
+        }
+        // The last change of each active session still in the window: what
+        // a change of its executor is published as. One that fell out of the
+        // window publishes its next executor change with its next status.
+        let last_active = state
+            .window
+            .iter()
+            .filter(|record| state.active_scopes.contains_key(&record.event.session_id))
+            .map(|record| (record.event.session_id.clone(), record.event.clone()))
+            .collect::<HashMap<_, _>>();
+        state.last_active = last_active;
+        true
+    }
+
+    /// The sessions the restored journal last published as active, with
+    /// that status, organization and team: what a restart compares with the
+    /// rows (HHP-M3 L9).
+    pub fn published_active(&self) -> Vec<(String, SessionStatus, Option<String>, TeamScope)> {
+        self.snapshot().active
     }
 
     /// The sequence number of the last change recorded.
@@ -174,7 +321,7 @@ impl SessionLifecycleJournal {
     /// The cursor naming position `seq` of this journal.
     pub fn cursor(&self, seq: u64) -> String {
         SessionLifecycleCursor {
-            epoch: self.inner.epoch.clone(),
+            epoch: self.epoch().to_string(),
             seq,
         }
         .to_string()
@@ -182,7 +329,29 @@ impl SessionLifecycleJournal {
 
     /// A session became known to the store (created or inserted).
     pub fn session_created(&self, session: &Session, team: TeamScope) {
-        self.record(session, None, team, true);
+        self.record(
+            session,
+            None,
+            team,
+            true,
+            crate::roster::ManagerWrite::Unknown,
+        );
+    }
+
+    /// [`Self::session_created`] of a session the store holds whole: its
+    /// Manager settings reach the roster with it (`InboxItem.manager`).
+    pub fn internal_session_created(
+        &self,
+        session: &crate::models::InternalSession,
+        team: TeamScope,
+    ) {
+        self.record(
+            &session.session,
+            None,
+            team,
+            true,
+            crate::roster::ManagerWrite::Known(session.manager_request.as_ref()),
+        );
     }
 
     /// The store wrote `session`; its status was `previous` before (when the
@@ -194,7 +363,29 @@ impl SessionLifecycleJournal {
         previous: Option<&SessionStatus>,
         team: TeamScope,
     ) {
-        self.record(session, previous, team, false);
+        self.record(
+            session,
+            previous,
+            team,
+            false,
+            crate::roster::ManagerWrite::Unknown,
+        );
+    }
+
+    /// [`Self::session_updated`] of a session the store holds whole.
+    pub fn internal_session_updated(
+        &self,
+        session: &crate::models::InternalSession,
+        previous: Option<&SessionStatus>,
+        team: TeamScope,
+    ) {
+        self.record(
+            &session.session,
+            previous,
+            team,
+            false,
+            crate::roster::ManagerWrite::Known(session.manager_request.as_ref()),
+        );
     }
 
     /// The session was deleted. `last` is its last known state, when the
@@ -208,7 +399,13 @@ impl SessionLifecycleJournal {
         team: TeamScope,
     ) {
         let mut state = self.lock();
+        if let Some(topics) = self.inner.roster.get() {
+            crate::roster::session_removed(topics, session_id);
+        }
         let published = state.published.remove(session_id);
+        state.active_scopes.remove(session_id);
+        state.last_active.remove(session_id);
+        state.executors.placed.remove(session_id);
         let at = Utc::now();
         let event = match last {
             Some(session) => SessionLifecycleEvent::of_session(
@@ -232,6 +429,11 @@ impl SessionLifecycleJournal {
                     updated_at: None,
                     ended_at: None,
                     executor: None,
+                    // The store passes the session's last state whenever it
+                    // still has the row, so this fallback (a session it no
+                    // longer holds) has no origin to report.
+                    origin_front_end: Default::default(),
+                    host: None,
                     at,
                 }
             }
@@ -246,8 +448,22 @@ impl SessionLifecycleJournal {
         previous: Option<&SessionStatus>,
         team: TeamScope,
         created: bool,
+        manager: crate::roster::ManagerWrite<'_>,
     ) {
         let mut state = self.lock();
+        // Under the journal's lock, so the roster sees a session's writes in
+        // the order the journal records them; before the de-duplication by
+        // status, so a write that changes no status still reaches it.
+        let mut team = team;
+        if let Some(topics) = self.inner.roster.get() {
+            crate::roster::session_written(topics, session, &team, manager);
+            // A store that could not state the owning team leaves it to the
+            // roster, which read it with the session's row: the record then
+            // carries it, and no reader of the feed looks it up.
+            if team.is_none() {
+                team = crate::roster::team_of(topics, &session.id);
+            }
+        }
         let published = state.published.get(&session.id).cloned();
         if published.as_ref() == Some(&session.status) {
             return;
@@ -265,11 +481,102 @@ impl SessionLifecycleJournal {
         // reports an unchanged one would otherwise publish a spurious change.
         if !created && previous.as_ref() == Some(&session.status) {
             state.published.insert(session.id.clone(), session.status.clone());
+            Self::note_scope(&mut state, session, &team);
             return;
         }
         state.published.insert(session.id.clone(), session.status.clone());
-        let event = SessionLifecycleEvent::of_session(kind, session, previous, Utc::now());
+        Self::note_scope(&mut state, session, &team);
+        let mut event = SessionLifecycleEvent::of_session(kind, session, previous, Utc::now());
+        // Resolved once, here, not per frame and subscriber (L9).
+        event.executor = state.executors.of(&session.id);
+        if session.status.is_terminal() {
+            state.last_active.remove(&session.id);
+            // The ended session's record names its executor; the assignment
+            // is not needed after it (a route goes with the router's).
+            state.executors.placed.remove(&session.id);
+        } else {
+            state.last_active.insert(session.id.clone(), event.clone());
+        }
         self.append(&mut state, session.org_id.clone(), team, event);
+    }
+
+    /// The request router routes `session_id` to `executor` (`None`: the
+    /// route was forgotten). See [`Self::executor_placed`].
+    pub fn executor_routed(&self, session_id: &str, executor: Option<&str>) {
+        let mut state = self.lock();
+        let before = state.executors.of(session_id);
+        match executor {
+            Some(executor) => {
+                state.executors.routed.insert(session_id.to_string(), executor.to_string())
+            }
+            None => state.executors.routed.remove(session_id),
+        };
+        self.executor_changed(&mut state, session_id, before);
+    }
+
+    /// Placement assigned `session_id` to `executor`
+    /// (`hosted_executor_assignments`, written in this process).
+    ///
+    /// When that changes the executor of a session whose status is active,
+    /// the change is published as a `session_status_changed` record with the
+    /// status unchanged and the new executor, so a follower learns where the
+    /// session runs now from the feed. An ended session publishes nothing:
+    /// its last record stands.
+    pub fn executor_placed(&self, session_id: &str, executor: &str) {
+        let mut state = self.lock();
+        let before = state.executors.of(session_id);
+        state.executors.placed.insert(session_id.to_string(), executor.to_string());
+        self.executor_changed(&mut state, session_id, before);
+    }
+
+    /// Enter the assignments that were open when this process started, as
+    /// placements, publishing nothing (no follower missed them: the records
+    /// before the restart named them, or the session list's `/info`).
+    pub fn seed_placements(&self, placements: impl IntoIterator<Item = (String, String)>) {
+        let mut state = self.lock();
+        for (session_id, executor) in placements {
+            state.executors.placed.entry(session_id).or_insert(executor);
+        }
+    }
+
+    /// Whether every write that decides an executor reaches this journal
+    /// (see [`ExecutorIndex::complete`]); set when the server starts.
+    pub fn set_executors_complete(&self, complete: bool) {
+        self.lock().executors.complete = complete;
+    }
+
+    pub fn executors_complete(&self) -> bool {
+        self.lock().executors.complete
+    }
+
+    fn executor_changed(&self, state: &mut JournalState, session_id: &str, before: Option<String>) {
+        let now = state.executors.of(session_id);
+        if now == before {
+            return;
+        }
+        let Some(last) = state.last_active.get(session_id) else {
+            return;
+        };
+        let mut event = last.clone();
+        event.kind = SessionLifecycleKind::SessionStatusChanged;
+        event.previous_status = Some(event.status.clone());
+        event.executor = now;
+        event.at = Utc::now();
+        state.last_active.insert(session_id.to_string(), event.clone());
+        let (org_id, team) = state.active_scopes.get(session_id).cloned().unwrap_or((None, None));
+        self.append(state, org_id, team, event);
+    }
+
+    /// Keep (or drop, once it ended) the scope of a session whose status was
+    /// just published.
+    fn note_scope(state: &mut JournalState, session: &Session, team: &TeamScope) {
+        if session.status.is_terminal() {
+            state.active_scopes.remove(&session.id);
+        } else {
+            state
+                .active_scopes
+                .insert(session.id.clone(), (session.org_id.clone(), team.clone()));
+        }
     }
 
     fn append(
@@ -315,8 +622,16 @@ impl SessionLifecycleJournal {
             Some(value) => match value.parse::<SessionLifecycleCursor>() {
                 Err(_) => SubscriptionStart::Resync(SessionLifecycleResyncReason::InvalidCursor),
                 // A cursor ahead of this journal cannot be one of its own.
-                Ok(cursor) if cursor.epoch != self.inner.epoch || cursor.seq > head => {
+                Ok(cursor) if cursor.epoch != self.epoch() || cursor.seq > head => {
                     SubscriptionStart::Resync(SessionLifecycleResyncReason::UnknownEpoch)
+                }
+                // A change the previous process made and never persisted.
+                Ok(cursor)
+                    if state.lost.is_some_and(|(persisted, restored)| {
+                        cursor.seq > persisted && cursor.seq < restored
+                    }) =>
+                {
+                    SubscriptionStart::Resync(SessionLifecycleResyncReason::CursorExpired)
                 }
                 Ok(cursor) => match Self::after(&state, cursor.seq) {
                     Some(records) => SubscriptionStart::Replay(records),
@@ -561,5 +876,179 @@ mod tests {
             ]
         );
         assert_eq!(records[0].event.agent.as_deref(), Some("claude"));
+    }
+
+    /// Every record of `journal`, in order.
+    fn all(journal: &SessionLifecycleJournal) -> Vec<Arc<LifecycleRecord>> {
+        journal.replay_after(0).expect("the window holds every record")
+    }
+
+    /// Hub Hot-Path Performance L9: a record names the executor the session
+    /// ran on when it was published, routed or placed.
+    #[test]
+    fn a_record_names_the_executor_it_was_published_with() {
+        let journal = SessionLifecycleJournal::new();
+        journal.executor_routed("s-routed", Some("exec-a"));
+        journal.session_created(&session("s-routed", SessionStatus::Queued), Some(None));
+        journal.executor_placed("s-placed", "exec-b");
+        journal.session_created(&session("s-placed", SessionStatus::Queued), Some(None));
+        journal.session_created(&session("s-local", SessionStatus::Queued), Some(None));
+        // A route goes before a placement, as `/info` reads them.
+        journal.executor_placed("s-routed", "exec-c");
+        let executors = all(&journal)
+            .iter()
+            .map(|record| {
+                (
+                    record.event.session_id.clone(),
+                    record.event.executor.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            executors,
+            vec![
+                ("s-routed".to_string(), Some("exec-a".to_string())),
+                ("s-placed".to_string(), Some("exec-b".to_string())),
+                ("s-local".to_string(), None),
+            ],
+            "a placement under a route changes no executor and records nothing"
+        );
+    }
+
+    /// A session placed after it was created: the change is published with
+    /// the status unchanged and the new executor, once; a repeat of the same
+    /// executor records nothing, and the next status change keeps it.
+    #[test]
+    fn an_executor_change_of_an_active_session_is_published_with_its_status_unchanged() {
+        let journal = SessionLifecycleJournal::new();
+        let mut running = session("s-1", SessionStatus::Queued);
+        journal.session_created(&running, Some(None));
+        journal.executor_placed("s-1", "exec-a");
+        journal.executor_placed("s-1", "exec-a");
+        running.status = SessionStatus::Running;
+        journal.session_updated(&running, Some(&SessionStatus::Queued), Some(None));
+        journal.executor_routed("s-1", Some("exec-b"));
+        journal.executor_routed("s-1", None);
+        let records = all(&journal);
+        let seen = records
+            .iter()
+            .map(|record| {
+                (
+                    record.event.kind,
+                    record.event.previous_status.clone(),
+                    record.event.status.clone(),
+                    record.event.executor.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        use SessionLifecycleKind::*;
+        assert_eq!(
+            seen,
+            vec![
+                (SessionCreated, None, SessionStatus::Queued, None),
+                (
+                    SessionStatusChanged,
+                    Some(SessionStatus::Queued),
+                    SessionStatus::Queued,
+                    Some("exec-a".to_string())
+                ),
+                (
+                    SessionStatusChanged,
+                    Some(SessionStatus::Queued),
+                    SessionStatus::Running,
+                    Some("exec-a".to_string())
+                ),
+                (
+                    SessionStatusChanged,
+                    Some(SessionStatus::Running),
+                    SessionStatus::Running,
+                    Some("exec-b".to_string())
+                ),
+                (
+                    SessionStatusChanged,
+                    Some(SessionStatus::Running),
+                    SessionStatus::Running,
+                    Some("exec-a".to_string())
+                ),
+            ],
+            "the route forgotten, the placement names the executor again"
+        );
+        assert!(
+            records
+                .iter()
+                .all(|record| record.org_id == running.org_id && record.team == Some(None)),
+            "the executor-only records carry the session's scope"
+        );
+    }
+
+    /// An ended session's executor change publishes nothing: no second
+    /// `session_completed` (which would make the credentials' observer, or a
+    /// follower, act on the end again).
+    #[test]
+    fn an_ended_session_publishes_no_executor_change() {
+        let journal = SessionLifecycleJournal::new();
+        let completions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = Arc::clone(&completions);
+        journal.observe(Arc::new(move |event| {
+            if event.kind == SessionLifecycleKind::SessionCompleted {
+                observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }));
+        let mut done = session("s-1", SessionStatus::Running);
+        journal.executor_placed("s-1", "exec-a");
+        journal.session_created(&done, Some(None));
+        done.status = SessionStatus::Completed;
+        journal.session_updated(&done, Some(&SessionStatus::Running), Some(None));
+        let head = journal.head();
+        journal.executor_placed("s-1", "exec-b");
+        journal.executor_routed("s-1", Some("exec-c"));
+        journal.executor_routed("s-1", None);
+        assert_eq!(journal.head(), head, "nothing recorded after the end");
+        assert_eq!(completions.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            all(&journal).last().expect("records").event.executor.as_deref(),
+            Some("exec-a"),
+            "the completion names the executor the session ended on"
+        );
+    }
+
+    /// A restored journal publishes the executor change of a session it
+    /// last published as active, from that session's last record.
+    #[test]
+    fn a_restored_journal_publishes_an_active_sessions_executor_change() {
+        let before = SessionLifecycleJournal::new();
+        let mut running = session("s-1", SessionStatus::Queued);
+        before.session_created(&running, Some(None));
+        running.status = SessionStatus::Running;
+        before.session_updated(&running, Some(&SessionStatus::Queued), Some(None));
+        let after = SessionLifecycleJournal::new();
+        assert!(after.restore(before.snapshot()));
+        let head = after.head();
+        after.executor_placed("s-1", "exec-a");
+        let records = after.replay_after(head).expect("the new record");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].event.status, SessionStatus::Running);
+        assert_eq!(
+            records[0].event.previous_status,
+            Some(SessionStatus::Running)
+        );
+        assert_eq!(records[0].event.executor.as_deref(), Some("exec-a"));
+    }
+
+    /// A record whose writer could not state the team carries the team the
+    /// roster read with the session's row, so no reader of the feed looks
+    /// it up.
+    #[test]
+    fn a_record_without_a_team_takes_the_rosters() {
+        let journal = SessionLifecycleJournal::new();
+        let topics = Arc::new(crate::active_session::ActiveSessions::default());
+        journal.feed_roster(Arc::clone(&topics));
+        let queued = session("s-1", SessionStatus::Queued);
+        journal.session_created(&queued, Some(Some("team-a".to_string())));
+        let mut running = queued.clone();
+        running.status = SessionStatus::Running;
+        journal.session_updated(&running, Some(&SessionStatus::Queued), None);
+        let records = all(&journal);
+        assert_eq!(records[1].team, Some(Some("team-a".to_string())));
     }
 }

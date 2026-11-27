@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-25
   :observed_in: agent-harbor @ =e3549fff25= (origin/agents); reported by the operator
   :area: crates/ah-tui/src/view_model/session_viewer_model.rs (=set_halts_prevented=, =halts_prevented=), crates/ah-tui/src/view_model/agent_session_model.rs (same two), crates/ah-analytics/src/prevented_halts.rs (=PreventedHaltsDerivation=), crates/ah-rest-server/src/handlers/analytics.rs (the only production registration), webui/app/src/pages/task-details/task-details-page-vm.ts (=preventedHaltsCount=), webui/shared/src/viewmodel/task-health-chips-vm.ts (=countPreventedHaltEvents=), specs/Prevented-Halts-Metric.md (PHM-AREQ1), milestones/Session-Analytics.milestones.org (M3, M4)
@@ -121,6 +121,54 @@
   already consumes, feeding both TUI view models from it, serving it to the
   WebUI chip and deleting =countPreventedHaltEvents=. The gap is recorded in
   Session-Analytics M3 and M4, whose closures left the two ends unconnected.
+
+* Resolution
+
+  Fixed 2026-11-25 against =specs/Prevented-Halts-Metric.md= PHM-AREQ1. The
+  count is now computed once and published; both surfaces only display it.
+
+  - *The one computation.* =ah_analytics::SessionPreventedHalts=
+    (=crates/ah-analytics/src/prevented_halts.rs=) folds a session's events
+    through =PreventedHaltsDerivation= — it adds no rule of its own — and
+    publishes the running level. =publish_after= is the per-event publisher,
+    =publish_history= the one a host sends for a session's stored events.
+  - *The wire shape.*
+    =ah_rest_api_contract::SessionEvent::PreventedHalts(SessionPreventedHaltsEvent
+    { count, timestamp })=, appended last in the SSZ union. A publication, not
+    a source event: never stored, never carrying an SSE id, and a level rather
+    than an increment, so reconnects and late joiners are consistent. It is a
+    =SessionEvent= variant rather than a separate SSE event type (the
+    =cache_warmth= shape) because the TUI's session channel is typed as this
+    enum, so a separate frame type would be invisible to it.
+  - *The hosts.* The daemon's =build_session_event_sse=
+    (=crates/ah-rest-server/src/handlers/sessions.rs=) publishes the fold over
+    the stored history when a stream opens, then a fresh level per live
+    episode; the live recorder's =RecorderEventSinks=
+    (=crates/ah-tui/src/record.rs=) publishes to the viewer it hosts.
+  - *The TUI.* =session_event_from_contract= / =convert_api_session_event=
+    forward it 1:1; =AgentSessionViewModel::handle_session_event= adopts it for
+    the Agent Activity footer and =SwitchableSession::feed_session_event=
+    forwards it to the native status bar. =ah-tui= holds no counting rule.
+  - *The WebUI.* =countPreventedHaltEvents=, =PreventedHaltSourceEvent=,
+    =PREVENTED_HALT_EVENT_TYPES= and =preventedHaltEpisodeKey= are *deleted*.
+    The Task Details page subscribes to the event stream it already holds and
+    keeps the last published count (=task-details-page-vm.ts=), read with
+    =readPreventedHaltsPublication=
+    (=webui/shared/src/viewmodel/task-health-chips-vm.ts=).
+
+  Regression tests, all of which fail if the publication is removed, replaced
+  by a constant, or loses the dedup:
+  =e2e_recorded_anti_halting_recovery_shows_one_halt_prevented_in_the_tui= and
+  =e2e_prevented_halts_publication_keeps_the_episode_dedup_in_the_tui=
+  (=crates/ah-tui/tests/prevented_halts_published.rs=),
+  =e2e_sse_publishes_the_sessions_prevented_halts_count=
+  (=crates/ah-rest-server/tests/sse_event_filtering_tests.rs=), the
+  =RecorderEventSinks= tests in =crates/ah-tui/src/record.rs=, the publication
+  tests in =crates/ah-analytics/tests/prevented_halts.rs=, and the
+  cross-surface parity pair
+  =test_prevented_halts_tui_and_webui_show_the_same_count_for_one_recorded_session=
+  (Rust + =webui/app/src/viewmodel/__tests__/prevented-halts-cross-surface-parity.test.ts=,
+  tied by =crates/ah-tui/tests/fixtures/prevented_halts_cross_surface.json=).
 
 * Related
 

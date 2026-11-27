@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 #
 # Stage a call from a shell: every page open on the call server rings.
-#   ./ring.sh [--kind urgent|call_request] [--in SECS] [--talker minicpm|cascade] [--server URL]
+#   ./ring.sh [--kind urgent|call_request] [--in SECS]
+#             [--talker minicpm|cascade|<an id from the server's --talkers file>] [--server URL]
 # The server defaults to http://127.0.0.1:8790 (run this on the host that runs it,
 # or through an ssh tunnel to it). Standard tools only: curl.
 set -euo pipefail
@@ -40,8 +41,10 @@ done
   echo "--kind is urgent or call_request" >&2
   exit 2
 }
-[[ "$TALKER" == minicpm || "$TALKER" == cascade ]] || {
-  echo "--talker is minicpm or cascade" >&2
+# Any id the server offers (its hello's talkers: the built-in minicpm and cascade, and
+# those of its --talkers file, e.g. talkers-bg.json); the server refuses an unknown one.
+[[ "$TALKER" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || {
+  echo "--talker is a talker id (lowercase letters, digits and dashes), e.g. minicpm, cascade, cascade-bg-piper" >&2
   exit 2
 }
 exec curl -fsS -X POST -H 'Content-Type: application/json' \

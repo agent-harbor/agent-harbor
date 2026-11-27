@@ -56,7 +56,7 @@ use uuid::Uuid;
 use super::{
     DEFAULT_POLL_INTERVAL, EntryParseFailures, IgnoredRecordReason, IncrementalJsonlParser,
     SessionEntryType, SessionFileEvent, SessionFileWatcher, SessionWatcherError,
-    SessionWatcherResult, WatchStart, reopen_session_file_if_size_changed,
+    SessionWatcherResult, TailWake, WatchStart, reopen_session_file_if_size_changed,
 };
 
 // Re-export Codex session entry types for parsing
@@ -586,12 +586,14 @@ impl InjectedFragment {
 
 /// How a watch loop reads its file: where it starts, how many bytes it reads
 /// at a time ([`CodexSessionWatcher::read_chunk_bytes`]), and the test-only
-/// pause before each read ([`CodexSessionWatcher::read_pause`]).
-#[derive(Debug, Clone, Copy)]
+/// pause before each read ([`CodexSessionWatcher::read_pause`]), and how
+/// it waits at the end of the file ([`CodexSessionWatcher::tail_wake`]).
+#[derive(Debug, Clone)]
 struct WatchMode {
     start: WatchStart,
     read_chunk_bytes: usize,
     read_pause: Duration,
+    tail_wake: TailWake,
 }
 
 /// Codex session file watcher.
@@ -621,6 +623,9 @@ pub struct CodexSessionWatcher {
     /// Bytes per read: [`READ_CHUNK_BYTES`] for a live tail, and
     /// [`COMPLETE_READ_CHUNK_BYTES`] once the source is declared complete.
     read_chunk_bytes: usize,
+    /// How the watch loop waits at the end of the file for more
+    /// ([`SessionFileWatcher::set_tail_wake`]).
+    tail_wake: TailWake,
     /// Shutdown signal sender
     shutdown_tx: Option<mpsc::Sender<()>>,
 }
@@ -643,6 +648,7 @@ impl CodexSessionWatcher {
             parse_failures: EntryParseFailures::new(),
             read_pause: Duration::ZERO,
             read_chunk_bytes: READ_CHUNK_BYTES,
+            tail_wake: TailWake::polling(),
             shutdown_tx: None,
         }
     }
@@ -1857,6 +1863,7 @@ impl CodexSessionWatcher {
             start,
             read_chunk_bytes,
             read_pause,
+            tail_wake,
         } = mode;
         let mut parser = CodexSessionEventParser::new(0);
         let mut buffer = vec![0u8; read_chunk_bytes];
@@ -1881,7 +1888,7 @@ impl CodexSessionWatcher {
                         "CodexSessionWatcher: File not found, waiting: {}",
                         session_path.display()
                     );
-                    tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+                    tail_wake.wait().await;
                 }
                 Err(e) => {
                     warn!(
@@ -1982,7 +1989,7 @@ impl CodexSessionWatcher {
                             error
                         ),
                     }
-                    tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+                    tail_wake.wait().await;
                 }
                 Ok(bytes_read) => {
                     let data = &buffer[..bytes_read];
@@ -2035,6 +2042,9 @@ impl CodexSessionWatcher {
 /// [`super::signal_watch_task_stop`].
 impl Drop for CodexSessionWatcher {
     fn drop(&mut self) {
+        if self.shutdown_tx.is_some() {
+            self.tail_wake.interrupt();
+        }
         super::signal_watch_task_stop(&self.running, &mut self.shutdown_tx);
     }
 }
@@ -2089,6 +2099,7 @@ impl SessionFileWatcher for CodexSessionWatcher {
         let parse_failures = self.parse_failures.clone();
         let read_pause = self.read_pause;
         let read_chunk_bytes = self.read_chunk_bytes;
+        let tail_wake = self.tail_wake.clone();
 
         tokio::spawn(async move {
             Self::watch_loop(
@@ -2102,6 +2113,7 @@ impl SessionFileWatcher for CodexSessionWatcher {
                     start,
                     read_chunk_bytes,
                     read_pause,
+                    tail_wake,
                 },
             )
             .await;
@@ -2124,6 +2136,7 @@ impl SessionFileWatcher for CodexSessionWatcher {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(()).await;
         }
+        self.tail_wake.interrupt();
 
         debug!(
             "CodexSessionWatcher: Stopped watching {}",
@@ -2143,6 +2156,10 @@ impl SessionFileWatcher for CodexSessionWatcher {
     /// A complete rollout is read [`COMPLETE_READ_CHUNK_BYTES`] at a time.
     /// Only the number of reads changes: the framing yields the same records
     /// whatever the read boundaries are.
+    fn set_tail_wake(&mut self, wake: TailWake) {
+        self.tail_wake = wake;
+    }
+
     fn prepare_complete_read(&mut self) {
         self.read_chunk_bytes = COMPLETE_READ_CHUNK_BYTES;
     }

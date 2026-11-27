@@ -1,0 +1,59 @@
+#+TITLE: A daemon endpoint created after a Linux sandbox starts is visible to it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor =session-migration= (the change that hides =daemon.sock=, =acp.sock= and =server.pid= of every state root); by reading the code, not yet reproduced by a test
+  :area: =crates/sandbox-core/src/process/mod.rs= (=hide_agent_harbor_state=, the missing-path branch); =crates/ah-domain-types/src/agent_harbor_state.rs= (=DAEMON_ENDPOINT_FILE_NAMES=)
+  :spec: =specs/Sensitive-Data-Sources.md= (SDS1, note of 2026-11-25); =specs/Sandboxing/Local-Sandboxing-on-Linux.md= §5.4.1 ("The daemon's own endpoints are hidden", "Not covered")
+  :owner: none found; recorded by session-migration
+  :related: =2026-11-25-a-sandboxed-workload-sees-all-of-a-visible-ah-home-daemon-sock-included-and-may-repoint-the-next-agents-mcp-config= (resolved by that change and removed)
+  :END:
+
+* Observed
+
+  Since 2026-11-25 the Linux sandbox hides the daemon's control socket
+  (=daemon.sock=), ACP socket (=acp.sock=) and PID file (=server.pid=) in
+  every Agent Harbor state root, =$AH_HOME= included, the way it hides the
+  other sensitive entries: a =/dev/null= bind over each entry that exists when
+  the sandbox starts. A mount can only cover an existing path, so an endpoint
+  that appears later is visible to the workload whenever its state root is
+  (an =AH_HOME= such as =~/.agent-harbor=):
+
+  - a daemon that is not running when the sandbox starts and is started
+    during the session (a cold =ah agent record= that spawns its daemon
+    while the launch is already under way);
+  - a daemon that restarts during the session: it unlinks and re-binds its
+    sockets and rewrites its PID file. Unlinking a mount point from another
+    mount namespace detaches that namespace's mount (Linux 3.18 and later),
+    so the new socket is not covered either. A hot hand-over that passes its
+    listeners on keeps the same inodes and is not affected.
+
+  The other entries of the set share the limitation (§5.2 states it). For
+  these it matters less than it would for a key file, because the control
+  socket now refuses a sandboxed peer every request that steers a session or
+  starts or reconfigures work (=refuse_steering=, the launch boundary of
+  =specs/Halt-Discovery.md= § "Investigation of silent sessions"); what
+  remains is the reads the control socket answers any peer, and the PID
+  file's content (ports, socket paths).
+
+* Expected
+
+  A sandboxed workload does not reach the daemon's control or ACP socket at
+  all (=Local-Sandboxing-on-Linux.md= §5.4.1, "Host session IPC is hidden"),
+  whenever the daemon binds it. Two directions, neither decided:
+
+  - hide the state root itself behind an empty tmpfs and carry across what a
+    workload uses in it (the =run/task-manager/= leaf, the agent's managed
+    home, the read-only =config.toml=); a rule-based backend (macOS) already
+    covers paths created later;
+  - or keep the daemon's private sockets out of every directory a sandbox
+    can see (for example in =$AH_HOME/run/= beside the task-manager leaf,
+    which is not carried), with the same transition rules AD-AREQ10 used.
+
+* Evidence
+
+  =hide_agent_harbor_state= skips a missing path ("An entry created later,
+  while this sandbox runs, is NOT hidden from it"); the change of 2026-11-25
+  adds the endpoints to the same loop.

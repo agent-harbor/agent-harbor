@@ -60,6 +60,25 @@ pub enum WorkspaceCommands {
     /// then replaces itself with the agent, preserving that process identity.
     #[command(hide = true)]
     RunOwned(WorkspaceRunOwnedArgs),
+    /// Internal: finish a session subset where `ah branch exec` started it
+    /// (WA3b): park, focus, deliver the cache, verify, and report the branch
+    /// path and the parked set as JSON.
+    #[command(hide = true)]
+    FinishSubset(WorkspaceFinishSubsetArgs),
+}
+
+/// Arguments for `ah agent workspace finish-subset`.
+#[derive(Args, Clone)]
+pub struct WorkspaceFinishSubsetArgs {
+    /// The plan the session-subset store wrote
+    /// (`ah_session_subset::FinishSubsetPlan`).
+    #[arg(long)]
+    pub plan: PathBuf,
+    /// The instance's directory, for an instance with no branch (the
+    /// fallback). Without it the instance is `AH_BRANCH_PATH`, where
+    /// `ah branch exec` shows the branch.
+    #[arg(long)]
+    pub root: Option<PathBuf>,
 }
 
 #[derive(Args, Clone)]
@@ -183,7 +202,44 @@ impl WorkspaceArgs {
             WorkspaceCommands::Preserve(args) => args.run().await,
             WorkspaceCommands::Heartbeat(args) => args.run().await,
             WorkspaceCommands::RunOwned(args) => args.run().await,
+            WorkspaceCommands::FinishSubset(args) => args.run(),
         }
+    }
+}
+
+impl WorkspaceFinishSubsetArgs {
+    /// Carry out the plan at the instance and print the report on stdout.
+    ///
+    /// `specs/Workspace-Repositories.md` § "Preparing a session subset",
+    /// step 2: parking, verification and the cache delivery run inside the
+    /// branch, so they see it where every command launched in it does
+    /// (bound to it under interpose).
+    pub fn run(self) -> anyhow::Result<()> {
+        let root = match self.root {
+            Some(root) => root,
+            None => std::env::var_os(ah_session_subset::finish::ENV_BRANCH_PATH)
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "finish-subset runs inside a branch (`ah branch exec`, which sets \
+                         {}) or is given --root",
+                        ah_session_subset::finish::ENV_BRANCH_PATH
+                    )
+                })?,
+        };
+        anyhow::ensure!(
+            root.is_absolute(),
+            "the instance path {} is not absolute",
+            root.display()
+        );
+        let plan = ah_session_subset::FinishSubsetPlan::read(&self.plan)?;
+        let report = ah_session_subset::finish_subset(&root, &plan, |dir, delivery| {
+            ah_named_starting_points::contraction::import_session_cache(dir, delivery)
+                .map_err(|error| error.to_string())
+        })?;
+        crate::rest_cli::write_stdout_line(serde_json::to_string(&report)?)?;
+        Ok(())
     }
 }
 
@@ -246,20 +302,13 @@ impl WorkspaceRunOwnedArgs {
 impl WorkspaceHeartbeatArgs {
     pub async fn run(self) -> anyhow::Result<()> {
         use ah_local_db::ResourceIntentState;
-        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
-        let pid = Pid::from_u32(self.owner_pid);
-        let mut system = System::new();
         let interval = std::time::Duration::from_secs(self.interval_secs.max(1));
         loop {
-            system.refresh_processes_specifics(
-                ProcessesToUpdate::Some(&[pid]),
-                true,
-                ProcessRefreshKind::everything(),
-            );
-            let owner_alive = system
-                .process(pid)
-                .is_some_and(|process| process.start_time() == self.owner_start_time);
+            // One process's entry, not the host's table, every tick
+            // (`ah_proc_contain::identity`, RA-M6).
+            let owner_alive =
+                ah_proc_contain::identity::is_same_process(self.owner_pid, self.owner_start_time);
             if !owner_alive {
                 if let (Some(cleanup_token), Some(exec_path)) =
                     (self.cleanup_token.clone(), self.exec_path.clone())
@@ -563,18 +612,7 @@ pub(crate) async fn spawn_workspace_owner_heartbeat(
     owner_pid: u32,
     cleanup: Option<(&str, &Path)>,
 ) -> anyhow::Result<u32> {
-    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-
-    let pid = Pid::from_u32(owner_pid);
-    let mut system = System::new();
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[pid]),
-        true,
-        ProcessRefreshKind::everything(),
-    );
-    let start_time = system
-        .process(pid)
-        .map(|process| process.start_time())
+    let start_time = ah_proc_contain::identity::start_time(owner_pid)
         .ok_or_else(|| anyhow::anyhow!("workspace owner exited before heartbeat handoff"))?;
     let executable = std::env::current_exe().context("cannot locate ah heartbeat executable")?;
     let mut args: Vec<std::ffi::OsString> = [
@@ -975,6 +1013,7 @@ impl WorkspacePrepareArgs {
                     cleanup_token: None,
                     task_branch,
                     branch_id: None,
+                    interpose: None,
                 },
             });
         }
@@ -1101,6 +1140,7 @@ impl WorkspacePrepareArgs {
                     }
                 };
 
+                let interpose = interpose_binding_output(provider.as_ref(), &workspace);
                 if pending_zfs_intent.is_none() {
                     provider
                         .release_cleanup_ownership(&workspace.cleanup_token)
@@ -1115,6 +1155,7 @@ impl WorkspacePrepareArgs {
                         cleanup_token: Some(workspace.cleanup_token.clone()),
                         task_branch,
                         branch_id: None,
+                        interpose,
                     },
                 });
             }
@@ -1254,9 +1295,12 @@ impl WorkspacePrepareArgs {
                     // via the ah-fs-snapshots daemon); the original macOS bail
                     // predates that. Requires a running AgentHarborFS interpose daemon.
                     tracing::debug!("Selected AgentHarborFS Interpose provider");
-                    Box::new(ah_fs_snapshots::AgentHarborFsProvider::with_mode(
-                        ah_fs_snapshots::AgentHarborFsMode::Interpose,
-                    ))
+                    Box::new(
+                        ah_fs_snapshots::AgentHarborFsProvider::with_mode(
+                            ah_fs_snapshots::AgentHarborFsMode::Interpose,
+                        )
+                        .with_path_policy(branch_isolation_path_policy()),
+                    )
                 }
                 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
                 {
@@ -1434,6 +1478,7 @@ impl WorkspacePrepareArgs {
         // process. Explicitly transfer cleanup ownership to the returned token
         // after every fallible setup step has succeeded. Providers without a
         // drop-time cleanup safety net implement this as a no-op.
+        let interpose = interpose_binding_output(provider.as_ref(), &workspace);
         if pending_zfs_intent.is_none() {
             provider
                 .release_cleanup_ownership(&workspace.cleanup_token)
@@ -1448,6 +1493,7 @@ impl WorkspacePrepareArgs {
                 cleanup_token: Some(workspace.cleanup_token.clone()),
                 task_branch,
                 branch_id: None,
+                interpose,
             },
         })
     }
@@ -1640,7 +1686,7 @@ fn from_snapshot_requires_restored_workspace(selector: &str) -> bool {
     selector_mode(selector) != Some(StartingPointSelectorMode::Auto)
 }
 
-async fn resolve_starting_point_record(
+pub(crate) async fn resolve_starting_point_record(
     selector: &str,
     repo_path: &Path,
 ) -> anyhow::Result<Option<StartingPointRecord>> {
@@ -1740,7 +1786,7 @@ fn resolve_head_commit(repo_path: &Path) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-fn snapshot_ref_from_record(
+pub(crate) fn snapshot_ref_from_record(
     record: &StartingPointRecord,
 ) -> anyhow::Result<ah_fs_snapshots::SnapshotRef> {
     let storage: StorageBackend =
@@ -1764,7 +1810,40 @@ fn snapshot_ref_from_record(
     }
 }
 
-fn provider_for_snapshot_kind(
+/// The path policy of an interpose branch made by `ah branch create`: the
+/// branch is filesystem isolation of its source only, not a sandbox
+/// (`specs/CLI/snapshot.md` § `ah branch exec`, "Branches isolated by process
+/// interposition"), so every path outside the source is the host's, readable
+/// and writable as for an unbound process (a writable carve-out of `/`; the
+/// workspace roots, which the provider adds, still classify first). A bound
+/// process's `ah` keeps its own state (its ledger, its logs) on the host this
+/// way. A sandbox started inside the branch narrows it. Children made inside
+/// the branch inherit it (`branch_policy_inherited`).
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn branch_isolation_path_policy() -> agentharborfs_core::PathPolicyConfig {
+    agentharborfs_core::PathPolicyConfig {
+        writable_carveouts: vec![std::path::PathBuf::from("/")],
+        ..Default::default()
+    }
+}
+
+/// The interpose binding of a prepared workspace, as `ah branch create`
+/// reports and records it ([`WorkspacePrepareOutput::interpose`]): asked of
+/// the provider while it still holds the workspace, before cleanup
+/// ownership is handed to the token.
+fn interpose_binding_output(
+    provider: &dyn FsSnapshotProvider,
+    workspace: &ah_fs_snapshots::PreparedWorkspace,
+) -> Option<ah_domain_types::fs_snapshots::InterposeBindingOutput> {
+    provider.interpose_binding(&workspace.cleanup_token).map(|binding| {
+        ah_domain_types::fs_snapshots::InterposeBindingOutput {
+            endpoint: binding.endpoint,
+            branch_id: binding.branch_id,
+        }
+    })
+}
+
+pub(crate) fn provider_for_snapshot_kind(
     kind: &ah_fs_snapshots::SnapshotProviderKind,
 ) -> anyhow::Result<Box<dyn FsSnapshotProvider>> {
     match kind {

@@ -2089,6 +2089,24 @@ impl RestClient {
         self.post("/api/v1/proposals", request).await
     }
 
+    /// A session's effective capability policy
+    /// (`GET /api/v1/sessions/{id}/capability-policy`,
+    /// `specs/Interactive-Login-Requests.md` APR-AREQ11): per step capability,
+    /// and per capability and tier of the session's connector tools, the effect
+    /// in the `session` context, where it came from and the policy revision.
+    /// Readable by the session's own agent credential and by a person; the
+    /// Connector Tool Gateway keeps its copy from it.
+    pub async fn session_capability_policy(
+        &self,
+        session_id: &str,
+    ) -> RestClientResult<ah_rest_api_contract::SessionEffectivePolicy> {
+        self.get(&format!(
+            "/api/v1/sessions/{}/capability-policy",
+            path_component(session_id)
+        ))
+        .await
+    }
+
     /// List write-gated tool proposals (`GET /api/v1/proposals`), optionally
     /// of one department and/or one status (`pending`, `approved`, `rejected`).
     pub async fn list_proposals(
@@ -2699,6 +2717,129 @@ impl RestClient {
             session_id, limit
         );
         self.get(&url).await
+    }
+
+    /// A session's latest events (`GET /api/v1/sessions/{id}/events/history`,
+    /// `limit` of them, 200 at most and 50 by default), oldest first, as
+    /// [`SessionEvent`]s. An event this build cannot read (a kind it does
+    /// not know) is skipped rather than failing the read: a Manager's
+    /// scheduler reads another server's history of a session with it
+    /// (`specs/Manager-Agent.md` § The evaluation scheduler, "Sessions on
+    /// other servers"), and that server may be newer.
+    pub async fn get_session_history_events(
+        &self,
+        session_id: &str,
+        limit: Option<usize>,
+    ) -> RestClientResult<Vec<ah_rest_api_contract::SessionEvent>> {
+        let page = self.get_session_events_history(session_id, limit.or(Some(200))).await?;
+        let events = page.get("events").and_then(serde_json::Value::as_array).ok_or_else(|| {
+            RestClientError::UnexpectedResponse(
+                "the session history holds no `events` list".to_string(),
+            )
+        })?;
+        // Served newest first.
+        let mut events: Vec<ah_rest_api_contract::SessionEvent> = events
+            .iter()
+            .filter_map(|event| serde_json::from_value(event.clone()).ok())
+            .collect();
+        events.reverse();
+        Ok(events)
+    }
+
+    /// `POST /api/v1/inbox/items/{itemId}/claim` for `claimant`: the claim
+    /// taken or renewed (`200`), or the claim another Manager holds (`409`,
+    /// which is an answer, not an error). Any other refusal is an error.
+    pub async fn claim_inbox_item(
+        &self,
+        item_id: &str,
+        claimant: &str,
+    ) -> RestClientResult<ah_rest_api_contract::InboxClaimOutcome> {
+        let url = self.inbox_item_claim_url(item_id)?;
+        let request = self.http_client.post(url).json(&ah_rest_api_contract::InboxClaimRequest {
+            claimant: claimant.to_string(),
+        });
+        let response = self.send_authenticated(request).await?;
+        let status = response.status();
+        if status == StatusCode::CONFLICT {
+            let text = response.text().await?;
+            return match serde_json::from_str::<ah_rest_api_contract::InboxClaim>(&text) {
+                Ok(held) => Ok(ah_rest_api_contract::InboxClaimOutcome::Held(held)),
+                Err(_) => Err(error_for_status(status, text)),
+            };
+        }
+        let claim: ah_rest_api_contract::InboxClaim = self.handle_response(response).await?;
+        Ok(ah_rest_api_contract::InboxClaimOutcome::Claimed(claim))
+    }
+
+    /// `DELETE /api/v1/inbox/items/{itemId}/claim` for `claimant`: the
+    /// caller holds no claim on the item afterwards.
+    pub async fn release_inbox_item_claim(
+        &self,
+        item_id: &str,
+        claimant: &str,
+    ) -> RestClientResult<()> {
+        let mut url = self.inbox_item_claim_url(item_id)?;
+        url.query_pairs_mut().append_pair("claimant", claimant);
+        let response = self.send_authenticated(self.http_client.delete(url)).await?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let text = response.text().await?;
+        Err(error_for_status(status, text))
+    }
+
+    /// `POST /api/v1/sessions/{id}/manager-decision`: send a Manager's
+    /// decision about one of the server's sessions to that server, the
+    /// session's owner (`specs/REST-Service/API.md` § Deliver a Manager
+    /// decision). The owner's verdict (`200`, delivered or deferred) and its
+    /// refusal (`409`, `claim_not_held` or `no_longer_waiting`) are answers;
+    /// any other status, a relaying hub's `503 origin_unreachable` or
+    /// `origin_no_answer` included, is an error.
+    pub async fn deliver_manager_decision(
+        &self,
+        session_id: &str,
+        delivery: &ah_rest_api_contract::ManagerDecisionDelivery,
+    ) -> RestClientResult<ah_rest_api_contract::ManagerDecisionAnswer> {
+        let mut url = self.base_url.join("/api/v1/sessions/")?;
+        url.path_segments_mut()
+            .map_err(|()| {
+                RestClientError::UnexpectedResponse("the server URL cannot hold a path".to_string())
+            })?
+            .pop_if_empty()
+            .push(session_id)
+            .push("manager-decision");
+        let request = self.http_client.post(url).json(delivery);
+        let response = self.send_authenticated(request).await?;
+        let status = response.status();
+        if status == StatusCode::CONFLICT {
+            let text = response.text().await?;
+            return match serde_json::from_str::<ah_rest_api_contract::ManagerDecisionRefusal>(&text)
+            {
+                Ok(refusal) => Ok(ah_rest_api_contract::ManagerDecisionAnswer::Refused(
+                    refusal,
+                )),
+                Err(_) => Err(error_for_status(status, text)),
+            };
+        }
+        let answered: ah_rest_api_contract::ManagerDecisionDeliveryResponse =
+            self.handle_response(response).await?;
+        Ok(ah_rest_api_contract::ManagerDecisionAnswer::Answered(
+            answered,
+        ))
+    }
+
+    /// The claim route of inbox item `item_id`, the id one path segment.
+    fn inbox_item_claim_url(&self, item_id: &str) -> RestClientResult<Url> {
+        let mut url = self.base_url.join("/api/v1/inbox/items/")?;
+        url.path_segments_mut()
+            .map_err(|()| {
+                RestClientError::UnexpectedResponse("the server URL cannot hold a path".to_string())
+            })?
+            .pop_if_empty()
+            .push(item_id)
+            .push("claim");
+        Ok(url)
     }
 
     /// Stream session events via SSE
@@ -3447,6 +3588,7 @@ impl RestClient {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            origin_front_end: None,
             allowed_tools: None,
         };
 

@@ -11,7 +11,7 @@
 //! stores on disk, WA3's baselines captured as ZFS snapshots through this
 //! checkout's snapshots daemon on the ZFS test dataset
 //! (`specs/Test-Filesystem.md` § "Real-ZFS tests stay on the test dataset"),
-//! session views cloned from them, and a session's first command run in the
+//! session subsets cloned from them, and a session's first command run in the
 //! Linux session sandbox. Every test fails, naming the remedy, when the ZFS
 //! test dataset or the daemon is missing; none skips.
 //!
@@ -61,9 +61,10 @@ use ah_project_materializer::{
     ProjectMaterializerPreparer, capability,
 };
 use ah_repo::test_helpers::multi_repo::WorkspaceFixture;
-use ah_session_view::abort_points::{ABORT_AT_ENV, PREPARATION_STAGES};
-use ah_session_view::{
-    CowProvider, ExecutorPlacement, SessionViewRequest, SessionViewStore, ZfsDaemonProvider,
+use ah_rest_server::subset_operations::AhSubsetOperations;
+use ah_session_subset::abort_points::{ABORT_AT_ENV, PREPARATION_STAGES};
+use ah_session_subset::{
+    ExecutorPlacement, SessionSubsetRequest, SessionSubsetStore, SubsetOperations,
 };
 use serde_json::{Value, json};
 
@@ -156,6 +157,35 @@ fn zfs_test_environment(log: &mut TestLog) -> (PathBuf, DaemonClient) {
     (mountpoint, client)
 }
 
+/// The production session-subset operations (WA3b): this checkout's `ah`,
+/// which reaches the test snapshots daemon the test runner selected
+/// (`ah snapshot create`, `ah branch create --from-snapshot`, `ah branch
+/// exec`, `ah branch delete`, `ah snapshot delete`).
+fn subset_operations() -> Arc<dyn SubsetOperations> {
+    Arc::new(AhSubsetOperations::new(
+        ah_test_paths::require_workspace_binary("ah"),
+    ))
+}
+
+/// The ZFS objects `views` owns through `ah`: each instance branch's clone
+/// (`…-ah_branch_<id>`) and each baseline's snapshot (`<dataset>@<name>`).
+fn zfs_objects_of(views: &ah_session_subset::SessionSubsetStore) -> Vec<String> {
+    let mut objects: Vec<String> = views
+        .instances()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|record| record.branch_id.map(|id| format!("ah_branch_{id}")))
+        .collect();
+    objects.extend(
+        views
+            .baselines()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|b| b.snapshot_native),
+    );
+    objects
+}
+
 /// The ZFS datasets and snapshots whose name contains `needle`.
 fn zfs_names_containing(needle: &str) -> Vec<String> {
     let output = std::process::Command::new("zfs")
@@ -214,7 +244,6 @@ struct Ws {
     /// log and the hold directory.
     work: tempfile::TempDir,
     dirs: PreparerDirs,
-    client: DaemonClient,
     tenant: String,
 }
 
@@ -248,7 +277,7 @@ fn workspace(
     depends: &[(&str, &str)],
 ) -> Ws {
     assert!(ah_repo::test_helpers::git_available(), "git is required");
-    let (mountpoint, client) = zfs_test_environment(log);
+    let (mountpoint, _client) = zfs_test_environment(log);
     let mut builder = WorkspaceFixture::builder();
     for member in members {
         builder = builder.member(*member);
@@ -301,7 +330,6 @@ fn workspace(
         zfs,
         work,
         dirs,
-        client,
         tenant: format!("org-nsp3-{}", std::process::id()),
     }
 }
@@ -341,10 +369,8 @@ fn materializer(dirs: &PreparerDirs) -> ProjectMaterializerPreparer {
 fn preparer(ws: &Ws, mode: CacheMode) -> Preparer {
     let state = PreparationState::open(ws.state_dir()).expect("state");
     let backend = shipped_backend(&state, mode).expect("backend");
-    let owner = std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "ah-local".into());
-    let provider: Arc<dyn CowProvider> =
-        Arc::new(ZfsDaemonProvider::new(ws.client.clone(), owner, 3600));
-    let views = SessionViewStore::new(state.views_dir(), Some(provider)).expect("views");
+    let provider = subset_operations();
+    let views = SessionSubsetStore::new(state.subsets_dir(), Some(provider)).expect("views");
     Preparer::new(
         state,
         materializer(&ws.dirs),
@@ -460,11 +486,12 @@ fn prepared(outcome: PreparationOutcome) -> Publication {
 fn teardown(preparer: &Preparer, log: &mut TestLog) {
     let views = preparer.views();
     for record in views.instances().unwrap() {
-        if record.phase == ah_session_view::InstancePhase::Published {
+        if record.phase == ah_session_subset::InstancePhase::Published {
             views.end_session(&record.id).unwrap();
         }
     }
     let baselines: Vec<String> = views.baselines().unwrap().into_iter().map(|b| b.id).collect();
+    let objects = zfs_objects_of(views);
     let report = views.cleanup(&baselines).unwrap();
     log.line(format!("teardown: {report:?}"));
     assert_eq!(
@@ -472,8 +499,8 @@ fn teardown(preparer: &Preparer, log: &mut TestLog) {
         baselines.len(),
         "{report:?}"
     );
-    for id in &baselines {
-        let leftovers = zfs_names_containing(&format!("ah_wa3_{id}"));
+    for object in &objects {
+        let leftovers = zfs_names_containing(object);
         assert!(leftovers.is_empty(), "left behind: {leftovers:?}");
     }
 }
@@ -499,7 +526,7 @@ impl Drop for ReleaseOnPanic<'_> {
     }
 }
 
-/// Start a session from `publication`: a session view cloned from its
+/// Start a session from `publication`: a session subset cloned from its
 /// baseline, then the session's first command in the session sandbox, which
 /// prints every repository's built output. Returns the instance id and the
 /// output.
@@ -510,7 +537,7 @@ async fn start_session(
 ) -> (String, String) {
     let view = preparer
         .views()
-        .prepare(&SessionViewRequest {
+        .prepare(&SessionSubsetRequest {
             session_id: session.to_string(),
             baseline_id: publication.baseline_id.clone(),
             selection: publication.closure.clone(),
@@ -519,6 +546,7 @@ async fn start_session(
             host_os: "linux".to_string(),
             fallback: None,
             focus: None,
+            cache: None,
         })
         .expect("a session view of the published starting point");
     let path = std::env::var("PATH").unwrap_or_default();
@@ -688,8 +716,9 @@ async fn e2e_nsp3_prepare_with_plain_git_and_no_reprobuild() {
     // The baseline: a ZFS snapshot holding the built closure, nothing else.
     let baseline = preparer.views().baseline(&first.baseline_id).expect("baseline record");
     assert_eq!(baseline.provider.as_deref(), Some("zfs"));
+    let first_native = baseline.snapshot_native.clone().expect("a ZFS snapshot");
     assert_eq!(
-        zfs_names_containing(&format!("@ah_wa3_{}", first.baseline_id)).len(),
+        zfs_names_containing(&first_native).len(),
         1,
         "the baseline is a ZFS snapshot"
     );
@@ -815,7 +844,7 @@ async fn e2e_nsp3_prepare_with_plain_git_and_no_reprobuild() {
         !first_root.exists(),
         "the retired baseline's root is removed"
     );
-    assert!(zfs_names_containing(&format!("@ah_wa3_{}", first.baseline_id)).is_empty());
+    assert!(zfs_names_containing(&first_native).is_empty());
     teardown(&preparer, &mut log);
 }
 
@@ -1128,12 +1157,11 @@ async fn nsp3_crash_helper() {
         return;
     };
     let job: CrashJob = serde_json::from_str(&job).expect("job");
-    let (_, client) = zfs_test_environment(&mut TestLog::new("nsp3_crash_helper"));
+    let (_, _client) = zfs_test_environment(&mut TestLog::new("nsp3_crash_helper"));
     let state = PreparationState::open(&job.state).expect("state");
     let backend = shipped_backend(&state, CacheMode::WholeWorkspace).expect("backend");
-    let owner = std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "ah-local".into());
-    let provider: Arc<dyn CowProvider> = Arc::new(ZfsDaemonProvider::new(client, owner, 3600));
-    let views = SessionViewStore::new(state.views_dir(), Some(provider)).expect("views");
+    let provider = subset_operations();
+    let views = SessionSubsetStore::new(state.subsets_dir(), Some(provider)).expect("views");
     let preparer = Preparer::new(
         state,
         materializer(&PreparerDirs {

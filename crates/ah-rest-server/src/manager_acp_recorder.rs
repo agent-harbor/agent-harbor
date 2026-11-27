@@ -176,9 +176,11 @@ impl StoreRecorder {
                 head_snapshot: None,
                 activity: Default::default(),
                 priority: Default::default(),
+                origin_front_end: Default::default(),
                 description: None,
                 handle: None,
                 withheld: Vec::new(),
+                manager: None,
                 links: SessionLinks {
                     self_link: format!("/api/v1/sessions/{id}"),
                     events: format!("/api/v1/sessions/{id}/events"),
