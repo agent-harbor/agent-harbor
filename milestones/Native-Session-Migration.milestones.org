@@ -55,7 +55,6 @@ found, and outside R1-R8:
 - [[file:../issues/2026-10-23-remote-agent-matrix-real-agent-cells-fail-intermittently-in-a-full-ah-cli-run.org][Remote agent matrix real-agent cells fail intermittently]]
   (its Goose part closed; cursor, codex and qwen cells remain);
 - [[file:../issues/2026-11-25-the-remote-matrix-labels-qwens-acp-launch-as-an-adapter-build-so-the-question-registry-denies-its-ask-user-question.org][The remote matrix labels qwen's ACP launch as an adapter build]];
-- [[file:../issues/2026-11-26-the-server-secret-read-scan-resolves-a-constant-by-whichever-crate-it-reads-last.org][The server-secret read scan depends on crate order]];
 - [[file:../issues/2026-11-25-a-daemon-endpoint-created-after-a-linux-sandbox-starts-is-visible-to-it.org][A daemon endpoint created after a Linux sandbox starts is visible to it]];
 - [[file:../issues/2026-11-25-a-command-relay-keeper-with-no-child-outlived-its-test-by-two-days-and-ignored-sigterm.org][A command-relay keeper outlived its test and ignored SIGTERM]].
 
