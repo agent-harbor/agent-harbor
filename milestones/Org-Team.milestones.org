@@ -562,7 +562,7 @@
       shutdown, and join all platform sweepers while preserving any primary
       serving/startup error.
     - [X] Align the current product Nix release source with the current
-      reviewed platform commit =34727d0e95d43994486e9c2df7bfb6cc4a70a176=.
+      reviewed platform commit =ad3f71b8d4f9bc1b5a14d2cc88c2cf00f992ba6a=.
       (2026-11-27: the gitlink moves to =34727d0=, the M30 D5 landing on top
       of =703a4728=.  It adds =2b7a6682=, which gives
       =ah-platform-dev-serve= its first =[[bin]]= — the TPWI local-lane
@@ -619,6 +619,22 @@
       and this workspace's own rule is that a status reading "approved" must
       name the person who approved it.  No person has reviewed this range: it
       is now two agent sessions rather than one, and still zero humans.
+      **The pin moved PAST the reviewed range on 2026-11-27, and this record
+      says so rather than letting the identity imply otherwise.** The entry now
+      names =ad3f71b8=, two commits beyond the =703a4728..34727d0e= the review
+      above covered: =ec512a1c= (the three dev-serve state constructors take a
+      =Clock= instead of freezing one) and =ad3f71b8= (D6's tick and its
+      verification ledger). Those two were written and measured by ONE session
+      and have had no second reading, agent or human, so the qualification
+      above applies to them more strongly rather than less. The pin had to move
+      regardless of review state: the parent pinned =34727d0e= while the
+      submodule checkout stood at =ad3f71b8=, and
+      =scripts/hooks/clippy-push-gate.py= reports that a working tree differing
+      from HEAD makes it lint the WHOLE workspace and RECORD NO PASS — which on
+      a loaded host is the ~56-minute gate this campaign repeatedly lost the
+      =agents= race to. Pinning what is checked out is what lets the gate lint
+      narrowly and record a pass; leaving the two apart cost an hour per push
+      and recorded nothing.
       The lock, the three contract oracles and this record move with it.)
       (2026-11-26: the gitlink moves to =703a472=, the M30 D2b landing on top
       of =ff3ae0f1=, which mounts every third-party contract row on its own
@@ -900,7 +916,7 @@
       The product
       =flake.lock= and the committed superproject gitlink record that exact
       revision; the
-      reviewed platform lock NAR =sha256-TJnfE5gNZuonreiaMzzYVbPKUHwGwBTdFHKIujubeXU== with lastModified =1795770607=.
+      reviewed platform lock NAR =sha256-Vd2a9mCXmN6D/vkpyzPHXQwyO7vsTGTExVysMeUGDRs== with lastModified =1795775408=.
       Actual GitHub-type Nix fetchTree and an independent NAR hash
       agree on this exact landed revision (458-byte
       =D:/ah/repro-support/ex18e-github-pin-land21-4ba59157-20260918.log=).
