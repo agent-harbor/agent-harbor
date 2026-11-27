@@ -1542,9 +1542,14 @@ active-proxy-m0-baseline output:
 #
 # The walk needs `unshare`, the setuid `newuidmap`/`newgidmap` helpers, and an
 # `/etc/subuid` range for the invoking user. It does NOT need root.
+#
+# Its filter selects `test(/credential_storage::/)`-style unit tests across
+# four packages, which no `--test` list bounds, so it builds every test target
+# of ah-cli on purpose (`AH_ALLOW_FULL_PACKAGE_BUILD=1`, see dev-bin/cargo's
+# nextest guard); `build-rust-test-binaries` builds them anyway.
 [positional-arguments]
 test-tpwi-m18-credential-isolation *args: clean-ci-skipped-tests build-rust-test-binaries
-    AH_REQUIRE_UID_ISOLATION_FIXTURE=1 "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-credential-broker -p ah-cli -p ah-config-types -p config-core --profile single -E "package(ah-credential-broker) | binary(tpwi_m18_credential_isolation) | test(/credential_storage::/) | test(/paths::tests::/) | test(/policy_floor::tests::/)"'"$({{quote-args}})"
+    AH_ALLOW_FULL_PACKAGE_BUILD=1 AH_REQUIRE_UID_ISOLATION_FIXTURE=1 "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-credential-broker -p ah-cli -p ah-config-types -p config-core --profile single -E "package(ah-credential-broker) | binary(tpwi_m18_credential_isolation) | test(/credential_storage::/) | test(/paths::tests::/) | test(/policy_floor::tests::/)"'"$({{quote-args}})"
 
 # M68 live dependency-first OCI cache regression. This is deliberately an
 # explicit daemon-backed suite: it never skips or degrades when Docker,
@@ -7386,6 +7391,72 @@ smoke-hosted-local-with-negative-control:
     @echo "=== positive arm: dev services UP, the check must report UP ==="
     @just hosted-local-bootstrap
     @bash "{{root-dir}}/scripts/hosted-local-smoke.sh" --expect-up
+
+# ----------------------------------------------------------------------------
+# Local TPWI THIRD-PARTY lane (TPWI M30 D5)
+# ----------------------------------------------------------------------------
+# The three third-party ingresses M30 D2 declared, serving the contract rows
+# D2b mounted, on the three `.test` origins D4's retarget produces, behind the
+# workspace's one development TLS edge. Three recipes, in the order the
+# hosted-local bring-up above establishes:
+#
+#   just start-tpwi-local-lane                        # foreground, Ctrl-C to stop
+#   just smoke-tpwi-local-lane                        # assert, from the running processes
+#   just smoke-tpwi-local-lane-with-negative-control  # both arms, one command
+#
+# WHAT IS NOT IN THIS REPOSITORY. These recipes start three PLAIN-HTTP
+# listeners on loopback. They do not terminate TLS, hold a certificate or own
+# a hostname: `infra`'s `edge` activity fronts `agent-harbor.test`,
+# `embed.agent-harbor.test` and `callback.agent-harbor.test` on one listener
+# with one wildcard leaf, and proxies each to the port
+# `scripts/tpwi-local-lane-env.sh` declares here. Bring it up from the infra
+# checkout with `REPRO_ENVIRONMENT=development repro up --activity edge`; that
+# repository's `tests/unit/test-dev-edge-route-table.sh` asserts its committed
+# route table against this repository's port declaration, and its
+# `tests/integration-real/dev-edge-routes-what-it-declares.sh` asserts, against
+# the real nginx and the real certificates, which backend each hostname
+# reaches.
+#
+# WHY THE BUILD CARRIES A FEATURE. The three `serve_*` entry points classify
+# the origin they are handed against `PLATFORM_ORIGINS`, and a DEFAULT platform
+# build compiles the PRODUCTION origin constants -- so a bind would be accepted
+# and a developer's loopback would be serving `agent-harbor.com`. D4's
+# `dev-origin-retarget` feature is what makes those constants `.test` names
+# (M30 Decision 2 option A, ruled 2026-11-14), the lane refuses to serve
+# without it before opening any socket, and the serving script passes it.
+
+# Run the three third-party ingresses behind the shared dev TLS edge
+start-tpwi-local-lane:
+    @bash "{{root-dir}}/scripts/tpwi-local-lane-serve.sh"
+
+# The check asserts that each of the three listeners answers, that a declared
+# contract row on each is answered by its own HANDLER rather than by the router
+# (not 404, not 405, each paired with an undeclared path that must be 404), and
+# that the embed document is 200 for the registered client and 404 for an
+# unregistered one. Defaults to `--expect-up`; pass `--expect-down` for the
+# negative control, or use the recipe below to run both arms in one command.
+
+# Smoke-check the local third-party lane from the running processes
+[positional-arguments]
+smoke-tpwi-local-lane *args:
+    @bash "{{root-dir}}/scripts/tpwi-local-lane-smoke.sh" "$@"
+
+# This is the recipe to run when reporting a green. The down arm requires the
+# check to REPORT the three ports as unserved; the up arm then starts the lane
+# and requires a pass. A smoke check only ever observed in its passing arm
+# cannot be distinguished from one that asserts nothing.
+#
+# The down arm runs FIRST and is also the collision check: if something is
+# already listening on the three ports, it fails there and names them, rather
+# than letting the up arm pass against someone else's lane.
+
+# The local third-party lane smoke check AND its negative control, in one command
+smoke-tpwi-local-lane-with-negative-control:
+    @echo "=== negative control: the lane is DOWN, the check must report it unserved ==="
+    @bash "{{root-dir}}/scripts/tpwi-local-lane-smoke.sh" --expect-down
+    @echo ""
+    @echo "=== positive arm: the lane is started here, the check must pass ==="
+    @bash "{{root-dir}}/scripts/tpwi-local-lane-smoke.sh" --expect-up
 
 # ----------------------------------------------------------------------------
 # TPWI M29 Phase C1: a scenario task end to end, nothing mocked but the LLM

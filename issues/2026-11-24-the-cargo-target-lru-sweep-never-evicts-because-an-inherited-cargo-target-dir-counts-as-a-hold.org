@@ -154,3 +154,34 @@
   decision here is only whether the fleet's default should be
   =CARGO_INCREMENTAL=0=, with sessions opting back in when they want warm
   rebuilds.
+
+* Still reproducing on 2026-11-27, and what these runs do and do not prove
+
+  Three days on, nothing in =scripts/lib/cargo-target-holders.sh= or
+  =scripts/sweep-cargo-target-lru.sh= has changed, and the last 20 runs in
+  =.lru-sweep/sweep.log= all end =evicted 0 dir(s), 0.0MiB=. One of them ran
+  below the floor and still evicted nothing:
+
+  #+begin_example
+  root=.../cargo-target free=80.9GiB floor=93.0GiB ... max idle 3d, holders via lsof BELOW FLOOR: idle gate 1h
+  root holds 40.5GiB in 9 dir(s) (0 measured, 9 from cache)
+  keep   f29b3676d3d00311   2.4GiB  last write 67h ago  -- held: pid 93353 (.ah-wrapped) env
+  keep   35074382290185b5   4.4GiB  last write 43h ago  -- held: pid 38078 (ah) env
+  keep   52ed573aa3e65add  13.5GiB  last write  1h ago  -- held: pid 33456 (sleep) env
+  keep   a8aa87e49b0d0363  18.3GiB  last write  0h ago  -- held: checkout .../sds3-macos/agent-harbor in use: pid 824 (sleep) cwd
+  sweep-cargo-target-lru: evicted 0 dir(s), 0.0MiB (0 idle 3d or more); kept 9 (held 8, current 1, written within 1h 0, not needed 0)
+  #+end_example
+
+  *What it does not prove.* In this run no dir had crossed =--max-idle-days=3=
+  (=0 idle 3d or more=; the oldest was 67h), so an eviction count of zero is
+  what a correct sweep would also have printed. These two runs are not by
+  themselves evidence of the defect, and the =BELOW FLOOR= line should not be
+  read as one.
+
+  *What it does prove* is the keep /reasons/, which is where the defect lives:
+  a =sleep= holds 13.5GiB and an =.ah-wrapped= wrapper holds 2.4GiB, both by
+  =env= alone, and neither is a build — pid 33456 and pid 93353 compile
+  nothing. When those dirs do cross the age threshold, these same holds will
+  keep them, exactly as on 2026-11-24. The hold set is also sticky by
+  construction: the 2.4GiB dir has been held by =env= continuously while going
+  67h without a write.

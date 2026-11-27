@@ -1,0 +1,17 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# A fleet of one session and no fleet events: it plays as that session's
+# scenario does (specs/Scenario-Format.md § Fleet scenarios, Compatibility).
+name: single_session
+sessions:
+  - id: s-only
+    originFrontEnd: cli
+    startAtMs: 0
+    agent: claude
+    timeline:
+      - llmResponse:
+          - think:
+              - relativeTime: 100
+                content: 'Done.'
+      - complete: true

@@ -831,36 +831,102 @@ mod tests {
         }
     }
 
+    /// The `const` / `static` name items of the scanned sources, by crate
+    /// (its package name with `-` as `_`, as a path names it). One table for
+    /// every crate made a name two crates define (`SOCKET_ENV`) resolve to
+    /// whichever file the scan read last, in `read_dir` order, so the scan
+    /// passed or failed with the filesystem (issue
+    /// 2026-11-26-the-server-secret-read-scan-resolves-a-constant-by-whichever-crate-it-reads-last).
+    #[derive(Default)]
+    struct NameItems {
+        by_crate: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    }
+
+    impl NameItems {
+        /// Add the items of `text`, a source of crate `krate`.
+        fn add(&mut self, krate: &str, text: &str) {
+            name_items(text, self.by_crate.entry(krate.to_string()).or_default());
+        }
+
+        /// The variable names `path` (`NAME`, `crate::m::NAME`,
+        /// `other_crate::m::NAME`) may hold, read in `text`, a source of crate
+        /// `reader`. A path that starts with another scanned crate resolves
+        /// there; a bare name `text` imports from another crate (`use
+        /// other_crate::…::{…, NAME, …};`) resolves in that crate; any other
+        /// path resolves in `reader`. A name none of these defines may be any
+        /// crate's: every definition is returned, so the scan flags the read
+        /// when any of them is a secret rather than missing one.
+        fn resolve(&self, reader: &str, text: &str, path: &str) -> Vec<String> {
+            let mut segments: Vec<&str> = path.split("::").filter(|s| !s.is_empty()).collect();
+            let Some(item) = segments.pop() else {
+                return Vec::new();
+            };
+            let krate = match segments.first() {
+                Some(first) if self.by_crate.contains_key(*first) => first.to_string(),
+                _ => imported_from(text, item)
+                    .filter(|krate| self.by_crate.contains_key(krate))
+                    .unwrap_or_else(|| reader.to_string()),
+            };
+            if let Some(name) = self.by_crate.get(&krate).and_then(|items| items.get(item)) {
+                return vec![name.clone()];
+            }
+            self.by_crate.values().filter_map(|items| items.get(item).cloned()).collect()
+        }
+    }
+
+    /// The crate a `use` statement of `text` imports `item` from: the first
+    /// segment of the first `use` that names `item` as a whole word. `crate`,
+    /// `self` and `super` are this crate, so they answer nothing.
+    fn imported_from(text: &str, item: &str) -> Option<String> {
+        for (at, _) in text.match_indices("use ") {
+            if at > 0
+                && (text.as_bytes()[at - 1].is_ascii_alphanumeric()
+                    || text.as_bytes()[at - 1] == b'_')
+            {
+                continue;
+            }
+            let statement = &text[at + "use ".len()..];
+            let statement = &statement[..statement.find(';').unwrap_or(statement.len())];
+            let names_item = statement
+                .split(|c: char| !(is_name_char(c) || c.is_ascii_lowercase()))
+                .any(|word| word == item);
+            if !names_item {
+                continue;
+            }
+            let first = statement.trim_start().trim_start_matches("::").split("::").next()?.trim();
+            if !matches!(first, "crate" | "self" | "super") && !first.is_empty() {
+                return Some(first.to_string());
+            }
+        }
+        None
+    }
+
     /// The server secrets `text` reads straight from the environment, past
     /// [`var`]: `std::env::var` or `var_os` (any path to it, any spacing) of a
     /// quoted name or of a `const` holding one (`items`). Not claimed: a name
     /// held in a local, a parameter or built at run time, which a helper such
     /// as `nonempty_env(name)` passes on; such a helper reads through [`var`]
     /// itself.
-    fn direct_secret_reads(
-        text: &str,
-        items: &std::collections::BTreeMap<String, String>,
-    ) -> BTreeSet<String> {
+    fn direct_secret_reads(text: &str, reader: &str, items: &NameItems) -> BTreeSet<String> {
         let mut reads = BTreeSet::new();
         for marker in ["env::var(", "env::var_os("] {
             for (at, _) in text.match_indices(marker) {
                 // `server_secrets::var(` ends in `var(` too, but not `env::var(`.
                 let rest = text[at + marker.len()..].trim_start();
-                let name = if let Some(quoted) = rest.strip_prefix('"') {
-                    quoted.split('"').next().map(str::to_string)
+                let names = if let Some(quoted) = rest.strip_prefix('"') {
+                    quoted.split('"').next().map(str::to_string).into_iter().collect()
                 } else {
                     let item: String = rest
                         .trim_start_matches('&')
                         .chars()
                         .take_while(|c| is_name_char(*c) || c.is_ascii_lowercase() || *c == ':')
                         .collect();
-                    let item = item.rsplit("::").next().unwrap_or("").to_string();
-                    items.get(&item).cloned()
+                    items.resolve(reader, text, &item)
                 };
-                if let Some(name) =
-                    name.filter(|name| is_server_secret(name) && !is_test_switch(name))
-                {
-                    reads.insert(name);
+                for name in names {
+                    if is_server_secret(&name) && !is_test_switch(&name) {
+                        reads.insert(name);
+                    }
                 }
             }
         }
@@ -922,27 +988,36 @@ mod tests {
     /// Every production source of the workspace's crates, without its test
     /// modules: (path, text). Not `platform/`'s: its binaries are servers of
     /// their own that do not take their secrets out of their environment.
-    fn production_sources() -> Vec<(std::path::PathBuf, String)> {
-        fn walk(directory: &Path, found: &mut Vec<(std::path::PathBuf, String)>) {
+    fn production_sources() -> Vec<(String, std::path::PathBuf, String)> {
+        fn walk(
+            krate: &str,
+            directory: &Path,
+            found: &mut Vec<(String, std::path::PathBuf, String)>,
+        ) {
             for entry in std::fs::read_dir(directory).expect("read a source directory") {
                 let path = entry.expect("read an entry").path();
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
                 if path.is_dir() {
                     if name != "tests" && name != "benches" && name != "target" {
-                        walk(&path, found);
+                        walk(krate, &path, found);
                     }
                 } else if name.ends_with(".rs") && !name.contains("test") {
                     let source = std::fs::read_to_string(&path).expect("read a source file");
-                    found.push((path, without_test_modules(&source)));
+                    found.push((krate.to_string(), path, without_test_modules(&source)));
                 }
             }
         }
         let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("the crates directory");
         let mut found = Vec::new();
         for entry in std::fs::read_dir(crates).expect("read the crates directory") {
-            let source = entry.expect("read an entry").path().join("src");
+            let directory = entry.expect("read an entry").path();
+            let source = directory.join("src");
             if source.is_dir() {
-                walk(&source, &mut found);
+                // The directory is the package's name (`ah-core`); a path
+                // names the crate with `_` (`ah_core::`).
+                let krate =
+                    directory.file_name().and_then(|n| n.to_str()).unwrap_or("").replace('-', "_");
+                walk(&krate, &source, &mut found);
             }
         }
         found
@@ -956,18 +1031,18 @@ mod tests {
     #[test]
     fn every_server_secret_read_goes_through_the_snapshot() {
         let sources = production_sources();
-        let mut items = std::collections::BTreeMap::new();
-        for (_, text) in &sources {
-            name_items(text, &mut items);
+        let mut items = NameItems::default();
+        for (krate, _, text) in &sources {
+            items.add(krate, text);
         }
         let mut direct = Vec::new();
         let mut through_var = 0;
-        for (path, text) in &sources {
+        for (krate, path, text) in &sources {
             if path.ends_with("ah-proc-contain/src/server_secrets.rs") {
                 continue;
             }
             through_var += text.matches("server_secrets::var").count();
-            for name in direct_secret_reads(text, &items) {
+            for name in direct_secret_reads(text, krate, &items) {
                 direct.push(format!("{}: {name}", path.display()));
             }
         }
@@ -984,9 +1059,9 @@ mod tests {
     /// Each way the read scan claims, and the reads it must not count.
     #[test]
     fn the_read_scan_finds_each_direct_read() {
-        let mut items = std::collections::BTreeMap::new();
-        name_items(r#"pub const OUR_NAME: &str = "AH_OUR_TOKEN";"#, &mut items);
-        name_items(r#"const NOT_SECRET: &str = "AH_SESSION_ID";"#, &mut items);
+        let mut items = NameItems::default();
+        items.add("ours", r#"pub const OUR_NAME: &str = "AH_OUR_TOKEN";"#);
+        items.add("ours", r#"const NOT_SECRET: &str = "AH_SESSION_ID";"#);
         for source in [
             r#"std::env::var("AH_OUR_TOKEN")"#,
             r#"env::var_os( "AH_OUR_TOKEN" )"#,
@@ -995,12 +1070,15 @@ mod tests {
             r#"std::env::var_os(&crate::names::OUR_NAME)"#,
             r#"std::env::var("STRIPE_SECRET_KEY")"#,
         ] {
-            assert!(!direct_secret_reads(source, &items).is_empty(), "{source}");
+            assert!(
+                !direct_secret_reads(source, "ours", &items).is_empty(),
+                "{source}"
+            );
         }
         // A read after a test module in the middle of a file is still found;
         // one inside it is not.
         let file = "fn a() {}\n#[cfg(test)]\nmod tests {\n    fn t() { let _ = '{'; std::env::var(\"AH_IN_TEST_TOKEN\"); }\n}\nfn b() { std::env::var(\"AH_AFTER_TOKEN\"); }\n";
-        let reads = direct_secret_reads(&without_test_modules(file), &items);
+        let reads = direct_secret_reads(&without_test_modules(file), "ours", &items);
         assert_eq!(
             reads.into_iter().collect::<Vec<_>>(),
             ["AH_AFTER_TOKEN"],
@@ -1014,7 +1092,62 @@ mod tests {
             r#"std::env::var("GH_TOKEN")"#,
             r#"std::env::var("AH_TEST_DAEMON_DB_KEYING")"#,
         ] {
-            assert!(direct_secret_reads(source, &items).is_empty(), "{source}");
+            assert!(
+                direct_secret_reads(source, "ours", &items).is_empty(),
+                "{source}"
+            );
+        }
+    }
+
+    /// Two crates that define a constant of one name each resolve it to their
+    /// own, whichever the scan read first: a crate's read of its own
+    /// non-secret `SOCKET_ENV` is not taken for another crate's secret one.
+    /// A path naming the other crate, or a name only another crate defines,
+    /// still resolves there.
+    #[test]
+    fn a_constant_two_crates_define_resolves_in_the_reading_crate() {
+        let secret = r#"pub const SOCKET_ENV: &str = "AH_LAUNCH_SECRETS_SOCKET";"#;
+        let plain = r#"pub const SOCKET_ENV: &str = "AH_SUDO_BROKER_SOCKET";"#;
+        let only_there = r#"pub const ONLY_THERE: &str = "AH_OUR_TOKEN";"#;
+        for order in [
+            [("keeper", secret), ("broker", plain)],
+            [("broker", plain), ("keeper", secret)],
+        ] {
+            let mut items = NameItems::default();
+            for (krate, text) in order {
+                items.add(krate, text);
+            }
+            items.add("keeper", only_there);
+            let read = r#"std::env::var(SOCKET_ENV)"#;
+            assert!(
+                direct_secret_reads(read, "broker", &items).is_empty(),
+                "the broker reads its own SOCKET_ENV ({order:?})"
+            );
+            assert!(
+                !direct_secret_reads(read, "keeper", &items).is_empty(),
+                "the keeper's SOCKET_ENV is a secret ({order:?})"
+            );
+            assert!(
+                !direct_secret_reads(r#"std::env::var(keeper::SOCKET_ENV)"#, "broker", &items)
+                    .is_empty(),
+                "a path naming the keeper resolves there ({order:?})"
+            );
+            assert!(
+                !direct_secret_reads(r#"std::env::var(ONLY_THERE)"#, "broker", &items).is_empty(),
+                "an imported name only the keeper defines resolves there ({order:?})"
+            );
+            // A third crate that imports the broker's name reads the broker's.
+            let importer =
+                "use broker::{Request, SOCKET_ENV};\nfn f() { std::env::var(SOCKET_ENV); }";
+            assert!(
+                direct_secret_reads(importer, "client", &items).is_empty(),
+                "a name imported from the broker resolves in the broker ({order:?})"
+            );
+            let importer = "use keeper::SOCKET_ENV;\nfn f() { std::env::var(SOCKET_ENV); }";
+            assert!(
+                !direct_secret_reads(importer, "client", &items).is_empty(),
+                "a name imported from the keeper resolves in the keeper ({order:?})"
+            );
         }
     }
 

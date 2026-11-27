@@ -23,7 +23,8 @@ https://nexte.st/docs/filtersets/reference/):
 * `binary_id(=<pkg>::<test>)`, `binary_id(=<pkg>)` (the library's unit
   tests), `binary_id(=<pkg>::bin/<name>)`, and `binary(=<name>)` for a test
   target or binary of the package, each naming a target `cargo metadata`
-  lists for the package;
+  lists for the package (the `=` may be left out when the name has no glob
+  metacharacter: nextest's default glob then matches exactly that name);
 * `A | B` (also `+`, `or`) when both sides are bounded, `A & B` (also
   `and`) when either is, `A - B` when `A` is, and `none()`.
 
@@ -36,11 +37,28 @@ option of their own, or a name filter outside `-E` (positional, or after
 Usage: focused_test_targets.py <pkg> [nextest arguments...]
 Prints the options shell-quoted, each preceded by one space (the Justfile's
 `quote-args` format), or nothing; a one-line note goes to stderr.
+
+Usage: focused_test_targets.py guard <cargo arguments...>
+The guard `dev-bin/cargo` runs before every `cargo nextest run|list|archive`
+in the dev shell, so a plain `cargo nextest run -p ah-cli -E ...` is covered
+as well as the recipes. For a run whose packages hold at least
+HEAVY_TEST_TARGETS test targets (ah-cli, ah-rest-server, ...) and that
+filters (`-E`, or name filters) without choosing targets:
+
+* one package and a filter that bounds the build: exit 10 and print the
+  cargo arguments with the target options inserted after the nextest
+  subcommand (shell-quoted, for `eval set --`);
+* otherwise: exit 20 and explain on stderr how to bound the build, or that
+  `AH_ALLOW_FULL_PACKAGE_BUILD=1` builds the whole package deliberately.
+
+Anything else (a light package, no filter, a whole-workspace run, target
+options already given, the variable set) exits 0: run unchanged.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -134,9 +152,14 @@ def _predicate(text: str, package: str, targets: Targets) -> frozenset[str]:
     matcher = rest[:-1].strip()
     if name == "none" and matcher == "":
         return frozenset()
-    if not matcher.startswith("="):
+    if matcher.startswith("="):
+        value = matcher[1:]
+    elif matcher and not any(c in matcher for c in "*?[]{}/~#\\"):
+        # binary() and binary_id() match a glob by default; one with no
+        # glob metacharacter matches exactly its own text.
+        value = matcher
+    else:
         raise Unbounded(f"{text} is not an exact name")
-    value = matcher[1:]
     if name == "binary_id":
         if value == package and targets.lib:
             return frozenset({"--lib"})
@@ -257,7 +280,7 @@ def filters_of(arguments: list[str]) -> list[str]:
 def package_targets(package: str) -> Targets:
     """The package's lib, test and bin targets, from `cargo metadata`."""
     output = subprocess.run(
-        ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+        [os.environ.get("AH_REAL_CARGO") or "cargo", "metadata", "--no-deps", "--format-version", "1"],
         check=True, capture_output=True, text=True, timeout=120,
     ).stdout
     for entry in json.loads(output).get("packages", []):
@@ -289,7 +312,109 @@ def target_options(package: str, arguments: list[str], targets: Targets | None =
     return sorted(options)
 
 
+# A package with at least this many test targets is too big to build whole
+# for a filtered run (ah-cli: 475, ah-rest-server: 387, in 2026-11).
+HEAVY_TEST_TARGETS = 100
+NEXTEST_BUILDING = {"run", "r", "list", "l", "archive"}
+PASS, NARROWED, REFUSED = 0, 10, 20
+
+
+def _packages_and_rest(arguments: list[str]) -> tuple[list[str], list[str]]:
+    """The `-p`/`--package` values, and the arguments without them."""
+    packages, rest, i = [], [], 0
+    while i < len(arguments):
+        argument = arguments[i]
+        option, has_value, value = argument.partition("=")
+        if option in ("-p", "--package"):
+            if has_value:
+                packages.append(value)
+            elif i + 1 < len(arguments):
+                packages.append(arguments[i + 1])
+                i += 1
+        else:
+            rest.append(argument)
+        i += 1
+    return packages, rest
+
+
+def guard(cargo_arguments: list[str], targets_of=None, environ=None) -> tuple[int, list[str], str]:
+    """Decide a `cargo nextest ...` invocation: (PASS, [], ""), (NARROWED,
+    new cargo arguments, note) or (REFUSED, [], reason)."""
+    environ = os.environ if environ is None else environ
+    if environ.get("AH_ALLOW_FULL_PACKAGE_BUILD") == "1":
+        return PASS, [], ""
+    try:
+        nextest = cargo_arguments.index("nextest")
+    except ValueError:
+        return PASS, [], ""
+    if cargo_arguments[nextest + 1:nextest + 2] == [] or cargo_arguments[nextest + 1] not in NEXTEST_BUILDING:
+        return PASS, [], ""
+    head, arguments = cargo_arguments[:nextest + 2], cargo_arguments[nextest + 2:]
+    if "--workspace" in arguments or "--all" in arguments:
+        return PASS, [], ""
+    packages, rest = _packages_and_rest(arguments)
+    if not packages:
+        return PASS, [], ""
+    try:
+        filters_of(rest)
+    except Unbounded as reason:
+        text = str(reason)
+        if text.startswith("the caller chose targets") or text == "no filterset" and not _has_name_filter(rest):
+            return PASS, [], ""
+    targets_of = targets_of or package_targets
+    heavy = []
+    for package in packages:
+        try:
+            targets = targets_of(package)
+        except (Unbounded, subprocess.SubprocessError, OSError, ValueError):
+            continue
+        if len(targets.tests) >= HEAVY_TEST_TARGETS:
+            heavy.append((package, targets))
+    if not heavy:
+        return PASS, [], ""
+    if len(packages) == 1:
+        package, targets = heavy[0]
+        try:
+            options = target_options(package, rest, targets)
+        except Unbounded as reason:
+            return REFUSED, [], _refusal(package, len(targets.tests), str(reason))
+        new = head + options + arguments
+        return NARROWED, new, f"building only {' '.join(options)} of {package} (from the filter)"
+    names = ", ".join(f"{p} ({len(t.tests)} test targets)" for p, t in heavy)
+    return REFUSED, [], _refusal(names, None, "several packages: give --test/--lib for the ones you need")
+
+
+def _has_name_filter(arguments: list[str]) -> bool:
+    try:
+        filters_of(arguments)
+    except Unbounded as reason:
+        return str(reason).startswith(("name filter", "arguments after"))
+    return False
+
+
+def _refusal(package: str, tests: int | None, reason: str) -> str:
+    size = f" ({tests} test targets)" if tests is not None else ""
+    return (
+        f"cargo nextest: refusing to build every test target of {package}{size} for a filtered run "
+        f"({reason}). nextest builds the whole package before it filters "
+        "(issues/2026-11-27-the-focused-test-recipe-builds-every-test-binary-of-the-package-whatever-the-filter-selects.org). "
+        "Bound the build: name the binaries exactly in the filter (binary(=<test>), binary_id(=<pkg>::<test>)), "
+        "or pass --test <test> / --lib; or set AH_ALLOW_FULL_PACKAGE_BUILD=1 to build the whole package on purpose."
+    )
+
+
 def main(argv: list[str]) -> int:
+    if argv[:1] == ["guard"]:
+        try:
+            decision, new, message = guard(argv[1:])
+        except Exception as error:  # never block a build on a bug here
+            print(f"focused: guard skipped ({error!r})", file=sys.stderr)
+            return PASS
+        if message:
+            print(f"{'focused' if decision == NARROWED else 'error'}: {message}", file=sys.stderr)
+        if decision == NARROWED:
+            sys.stdout.write(" ".join(shlex.quote(a) for a in new))
+        return decision
     if not argv:
         print("usage: focused_test_targets.py <pkg> [nextest arguments...]", file=sys.stderr)
         return 2

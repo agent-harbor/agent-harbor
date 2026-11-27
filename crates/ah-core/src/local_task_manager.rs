@@ -1501,6 +1501,7 @@ pub(crate) fn multiplexer_branch_create(
     let non_empty = |value: &str| (!value.is_empty()).then(|| value.to_string());
     crate::branch_ops::BranchCreate {
         branch_id: None,
+        name: None,
         working_copy: Some(working_copy.to_string()),
         fs_snapshots: params
             .fs_snapshots()
@@ -2719,6 +2720,9 @@ impl GenericLocalTaskManager {
                         }
                         ah_rest_api_contract::types::SessionEvent::LlmUsageTiming(_) => {
                             "LlmUsageTiming".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::PreventedHalts(_) => {
+                            "PreventedHalts".to_string()
                         }
                     };
                     tracing::trace!(
@@ -4368,6 +4372,14 @@ fn convert_api_session_event(
         | ApiSessionEvent::SessionPullRequestBaseBranch(_)
         | ApiSessionEvent::SessionDeepResearchCompleted(_)
         | ApiSessionEvent::AgentCacheReport(_) => None,
+        // The published prevented-halts count (PHM-AREQ1) is bridged 1:1, as
+        // `rest_task_manager::session_event_from_contract` does: the views
+        // hold the number the session's host computed. Not a timeline item,
+        // and never recomputed here.
+        ApiSessionEvent::PreventedHalts(event) => Some(SessionEvent::PreventedHalts {
+            count: event.count,
+            ts: datetime_ts,
+        }),
         // A usage record (LRC-AREQ1) is bridged 1:1, as
         // `rest_task_manager::session_event_from_contract` does: the views
         // feed their usage ledger from it; it is not a timeline item.
@@ -9141,6 +9153,7 @@ mod wa3b_branch_create_tests {
             create,
             crate::branch_ops::BranchCreate {
                 branch_id: None,
+                name: None,
                 working_copy: Some("cow-overlay".into()),
                 fs_snapshots: None,
                 cwd: Some("/src".into()),
