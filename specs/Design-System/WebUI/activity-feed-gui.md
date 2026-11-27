@@ -591,8 +591,9 @@ FST-B-29:
 
 - **FST-B-38 Time/avatar variants to choose from.** Historical: the
   variants were reviewed, T1 was kept (FST-B-37, FST-B-41) and the
-  prototypes are retired (FST-B-56); the `timeVariant` arg and the In Page
-  stories no longer exist. The operator
+  prototypes are retired (FST-B-56); the `timeVariant` arg, the In Page
+  stories and the T2–T4 code paths in `ActivityFeedView` and
+  `activity-feed.css` no longer exist (removed 2026-11-27). The operator
   (2026-11-23, verbatim): "You can drop the old abandoned prototypes and build some for solving the timestamp/avatars issues". The chat prototype offers four
   treatments behind the story arg `timeVariant`, on the same In Page
   stories (multi-author, Codex, Claude Code), all with no reserved column,
