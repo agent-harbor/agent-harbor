@@ -1089,6 +1089,52 @@ mod schema {
         pub max_commits_per_pass: Option<u32>,
         /// The least time between two passes, at least 10s (default 5m).
         pub min_pass_interval: Option<String>,
+        /// The surfaces the series are exported to: "otlp", the daemon's OTLP
+        /// exporter of [telemetry.otel] ("prometheus" is accepted once the
+        /// daemon's Prometheus surface exists); default none, so nothing leaves
+        /// the machine.
+        pub export: Option<Vec<VcsActivityExportSurface>>,
+        /// How often every exported series is recorded again, unchanged, so a
+        /// Prometheus backend keeps it fresh: at least 5s and below 5m (default
+        /// 60s).
+        pub refresh_interval: Option<String>,
+        /// The most per-author series exported (default 20000); past it whole
+        /// (repository, author) pairs are dropped, least active first, and
+        /// counted in ah_vcs_activity_series_dropped.
+        #[schemars(range(min = 1))]
+        pub max_series: Option<u32>,
+        /// The author label of an author no registry entry names: "email" (the
+        /// normalized email, the default), "other" (the one label _unresolved)
+        /// or "drop" (not exported).
+        pub unresolved_authors: Option<VcsActivityUnresolvedAuthors>,
+        /// Author labels exported, as globs (`*` matches any characters);
+        /// default ["*"].
+        pub include_authors: Option<Vec<String>>,
+        /// Author labels never exported, as globs (default none); their changes
+        /// are still deduplicated against.
+        pub exclude_authors: Option<Vec<String>>,
+    }
+
+    /// Mirrors `ah_config_types::vcs_activity_metrics::ExportSurface`.
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "lowercase")]
+    pub enum VcsActivityExportSurface {
+        /// The daemon's OTLP exporter (`[telemetry.otel]`).
+        Otlp,
+        /// The daemon's Prometheus surface; refused until it exists (VAM-M5).
+        Prometheus,
+    }
+
+    /// Mirrors `ah_config_types::vcs_activity_metrics::UnresolvedAuthors`.
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "lowercase")]
+    pub enum VcsActivityUnresolvedAuthors {
+        /// The normalized email (`_invalid` for one outside RFC 5322 `atext`).
+        Email,
+        /// The one label `_unresolved`.
+        Other,
+        /// Not exported (still deduplicated against).
+        Drop,
     }
 
     /// The root configuration schema

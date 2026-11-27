@@ -2366,6 +2366,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             // files (counting off by default); `None`, the consumer off, when
             // it is refused.
             vcs_activity_metrics: crate::vcs_activity_config::configured_settings(),
+            // VAM-M2: the daemon's host emitter, through which the consumer
+            // exports when `export = ["otlp"]` (never a session's table).
+            vcs_activity_telemetry: daemon_telemetry.emitter(),
             ..ah_rest_server::ServerConfig::default()
         }
         .with_auth_env_fallbacks(env_jwt_secret.clone(), env_api_key.clone())

@@ -5339,6 +5339,7 @@ dependencies = [
  "ah-config-types",
  "ah-domain-types",
  "ah-local-db",
+ "ah-otel",
  "ah-process-output",
  "ah-repository-fetcher",
  "anyhow",
