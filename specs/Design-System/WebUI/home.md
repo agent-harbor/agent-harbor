@@ -116,9 +116,10 @@ clamping, follow-the-bottom, Jump to latest and the row menu are the feed's
 (FEED-\*). The Manager's last reply is a message, never the feed's
 "Completed" summary. The feed scrolls inside the centre column; the event
 row (HOME-22) leads it, and "The Manager is working on it…" (HOME-18) sits
-under it, above the input. The fork that served a turn is not shown on the
-turn: the conversation's forks are in the tree and the top bar's live-fork
-link (`home-live-fork`).
+under it, above the input. The fork that served a Manager turn is a chip
+under the message, its session id in mono, linking to the fork's task page
+(tooltip "The fork that served this turn"); it is the feed's chip row, the
+one that carries citations (`CitationChips`' app links, FEED-41).
 
 - **HOME-12** Authors are told apart by the feed's author colour coding
   ([activity-feed.md](activity-feed.md); operator, 2026-11-21): you, the
@@ -130,7 +131,7 @@ link (`home-live-fork`).
 - **HOME-14** Vertical economy at 1600: a one-line turn ≤ 48 px, a two-line
   turn ≤ 72 px, between turns 8–12 px (current two-line turn 92 px with a
   32 px header row — fails). The speaker shares the first line with the
-  avatar; the fork id moves to the hover/tooltip or the metadata line's end.
+  avatar; the fork id is the chip under the message, not a header.
 - **HOME-15** Turn prose has a 45–75 ch measure: at 1920 (812 px column) the
   text block is capped at ~72 ch, left-aligned to the avatar column; code
   blocks and tables may use the full width.

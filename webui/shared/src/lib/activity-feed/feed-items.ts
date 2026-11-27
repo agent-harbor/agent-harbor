@@ -267,6 +267,15 @@ export interface FeedItem {
   answerOf?: string;
   /** A message's or user input's raw `citations` (a conversation turn's sources); `CitationChips` validates them. */
   citations?: unknown;
+  /** A message's or user input's links into the app (`{ href, label, title }`: the fork that served a turn). */
+  links?: FeedLink[];
+}
+
+/** A link into the app an event carries (drawn with the citations, `CitationChips`). */
+export interface FeedLink {
+  href: string;
+  label: string;
+  title?: string;
 }
 
 export interface FeedOptions {
@@ -1256,6 +1265,15 @@ function buildItem(row: ActivityRow, ctx: Context, depth: number): FeedItem {
   if (kind === 'question') item.question = questionOf(row, ctx);
   if ((kind === 'message' || kind === 'user') && events[0]?.['citations'] != null) {
     item.citations = events[0]['citations'];
+  }
+  if ((kind === 'message' || kind === 'user') && Array.isArray(events[0]?.['links'])) {
+    const links = (events[0]['links'] as unknown[]).filter(
+      (link): link is FeedLink =>
+        !!link &&
+        typeof (link as FeedLink).href === 'string' &&
+        typeof (link as FeedLink).label === 'string',
+    );
+    if (links.length > 0) item.links = links;
   }
   if (kind === 'subagent') {
     item.subagentName = parts.subject;

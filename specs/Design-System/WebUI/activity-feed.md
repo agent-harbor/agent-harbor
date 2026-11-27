@@ -375,7 +375,10 @@ Requirements per kind (all styles):
   `conversation_note` (the system divider, titled by its text). A
   conversation has no completion summary (`toFeedItems(…, { completion:
 false })`, `ActivityFeed`'s `conversation`). A message or user row whose
-  event carries `citations` shows them as `CitationChips` under its text.
+  event carries `citations` shows them as `CitationChips` under its text;
+  its `links` (app paths, `{ href, label, title }`: the fork that served a
+  Manager turn) are chips of the same row, opened in place. A link that is
+  not an app path (one leading `/`) is not drawn.
 - **FEED-42 File and session links** anywhere in text (Clickable-Identifiers)
   look like links (underline on hover at least, link colour ≥ 4.5:1), open
   in the right sidebar on click, and show what they do in a tooltip.

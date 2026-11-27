@@ -618,6 +618,11 @@ describe('the shared shell (WHOME-AREQ7)', () => {
     // The operator's turns are the feed's own bubbles, the Manager's its agent prose.
     expect(chat.querySelector('[data-feed-row][data-author="self"]')).toBeTruthy();
     expect(chat.querySelector('[data-feed-row][data-author="agent"]')).toBeTruthy();
+    // The fork that served a Manager turn is a chip under it, linking to the fork.
+    const fork = chat.querySelector(
+      '[data-feed-row][data-author="agent"] [data-testid="app-link-chip"]',
+    );
+    expect(fork?.getAttribute('href')).toMatch(/^\/tasks\//);
     expect(screen.getByTestId('home-instructions-host').className).toContain('border-t');
     // The top bar keeps the task page's top edge (the activity strip's room).
     expect(screen.getByTestId('home-top-bar-edge').getAttribute('data-placement')).toBe('top');

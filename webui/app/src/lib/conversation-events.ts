@@ -28,6 +28,8 @@ export interface ConversationTurnLike {
   model?: string | null | undefined;
   /** The turn's raw citations; the feed's `CitationChips` validates them. */
   citations?: unknown;
+  /** Links into the app shown with the citations (the fork that served a Manager turn). */
+  links?: readonly { href: string; label: string; title?: string }[] | undefined;
 }
 
 function millis(at: ConversationTurnLike['at']): number {
@@ -48,6 +50,7 @@ export function conversationEvents(turns: readonly ConversationTurnLike[]): Sess
       ...(turn.citations !== undefined && turn.citations !== null
         ? { citations: turn.citations }
         : {}),
+      ...(turn.links?.length ? { links: turn.links } : {}),
     };
     if (turn.author === 'self') {
       return {

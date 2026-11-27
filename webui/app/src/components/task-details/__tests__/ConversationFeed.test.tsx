@@ -77,3 +77,26 @@ describe('ConversationFeed', () => {
     expect(rows(container)).toHaveLength(2);
   });
 });
+
+describe('ConversationFeed links', () => {
+  it('shows the fork that served a turn as a chip under the message, linking to it, and drops a link off the app', async () => {
+    const turns: ConversationTurnLike[] = [
+      {
+        id: 1,
+        author: 'agent',
+        text: 'Planned.',
+        at: '2026-11-18T08:00:00Z',
+        links: [
+          { href: '/tasks/fork-7', label: 'fork-7', title: 'The fork that served this turn' },
+          { href: '//evil.example/x', label: 'evil' },
+        ],
+      },
+    ];
+    const { container } = render(() => <ConversationFeed conversationId="c" turns={turns} />);
+    await waitFor(() => expect(rows(container)).toHaveLength(1));
+    const chips = [...container.querySelectorAll('[data-testid="app-link-chip"]')];
+    expect(chips.map(chip => chip.getAttribute('href'))).toEqual(['/tasks/fork-7']);
+    expect(chips[0]!.textContent).toBe('fork-7');
+    expect(chips[0]!.getAttribute('target')).toBeNull();
+  });
+});

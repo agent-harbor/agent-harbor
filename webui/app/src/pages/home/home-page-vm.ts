@@ -93,6 +93,18 @@ function feedTurn(turn: Turn): ConversationTurnLike {
     author: turn.author === 'operator' ? 'self' : turn.author === 'manager' ? 'agent' : 'system',
     text: turn.text,
     at: turn.at,
+    // The fork that served a Manager turn (TDP-AREQ17): a chip under the message.
+    ...(turn.forkSessionId
+      ? {
+          links: [
+            {
+              href: `/tasks/${encodeURIComponent(turn.forkSessionId)}`,
+              label: turn.forkSessionId,
+              title: 'The fork that served this turn',
+            },
+          ],
+        }
+      : {}),
   };
 }
 
