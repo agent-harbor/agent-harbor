@@ -1,0 +1,210 @@
+{
+ "schema": "vuc-integ-tts-decode-prereg/1",
+ "title": "MiniCPM-o TTS decode integration study (variant 2 in the talker): perceptual bar, memory budget, RTF and stalls",
+ "status": "proposed: every bar below is proposed and waits for the operator's approval, which the driver asks for; nothing runs before it, and the approval is recorded here by name",
+ "governing": [
+  "~/.local/state/voice-mgr/vuc-first-wave-answers-2026-11-25-addendum.md, 'The spike rerun results (operator, Zahary Karadjov, 2026-11-27): (a)'",
+  "~/.local/state/voice-mgr/vuc-spike-rerun-results-2026-11-27.md",
+  "PoC/voice-mode/talker/spike/ (prereg.json, results/2026-11-26-*, results/2026-11-27-*)",
+  "PoC/voice-mode/latency/talker_cpushares_ab_prereg.json and the first-delta re-run's (vuc-chunk), which define rtf and stalls as measured so far"
+ ],
+ "host": "gpu-server-002, GPU 0 (RTX 3090, 25 298 141 184 bytes by cudaMemGetInfo)",
+ "model": {
+  "id": "openbmb/MiniCPM-o-4_5",
+  "revision": "d59117d19ddb8a28a62f1b5f4e3b34ac48d510a4",
+  "modeling_minicpmo_sha256": "25359f891d1aa81de16b51a24a97b8c8262b83ce3920c36b92be441fde8e4282",
+  "utils_sha256": "0372698343830d4a96524f56a91a8cabf628fd7c57dde8b25db43eed1f6042c1"
+ },
+ "image": {
+  "tag": "vuc-integ:2026-11-27",
+  "base_tag": "voice-talker:latest",
+  "base_id": "sha256:3b29b98f9556ed506e2d43de000a67c8d69efeaa818e4b698865a9998df351dc",
+  "base_note": "the deployed talker's image (built 2026-11-26T18:16:23+02:00; the voice-talker container runs it since 2026-11-27T07:42Z, GET /health sources server.py 556a208c9460, onset.py ea0ec5c6e8c1, minicpm.py da129b44f8a7)",
+  "extra_layers": 2,
+  "dockerfile": "PoC/voice-mode/talker/integ/Dockerfile",
+  "talker_sources": {
+   "minicpm.py": "da129b44f8a7b874d19f14c8118f9a08408fef27f81e680252e43fa95461cdb6",
+   "server.py": "556a208c9460fb6139e2245b54234bbdc52730bb8cb37fb984f42b5f3d64b7ff",
+   "onset.py": "ea0ec5c6e8c1faa2124743c2098e9717c8b943d83c86f12f4724c04a9f25e95b"
+  },
+  "talker_sources_commit": "9481b863025 on vuc-chunk (fix(voice-poc): first talker delta holds first_chunk_secs after trim): the files in /app of the base image and in ~/voice-poc/talker-src on gpu-server-002 (read 2026-11-27)",
+  "study_sources": {
+   "integ_decode.py": "7b2421fcacb7820edd0bcd3f568e7e6760c426228a1c0eac433616881bc1b1ca",
+   "prerun_check.py": "ef56e41d5c041a3e74fa14117ba958ddc128861dc4989fc4769f47a526d63d25"
+  },
+  "packages": {
+   "torch": "2.8.0+cu128",
+   "transformers": "4.51.0"
+  },
+  "rule": "the pre-run check (prerun_check.py, inside the exact study image, before the talker is stopped) prints every hash and exits non-zero unless all of image.talker_sources, image.study_sources, the base id, the layer prefix and count, a C compiler, the package versions and the model's remote code match; the runner runs it again before the first block and refuses on a mismatch; the checker refuses an export whose recorded hashes differ"
+ },
+ "registered_files": [
+  "PoC/voice-mode/talker/integ/integ_decode.py",
+  "PoC/voice-mode/talker/integ/prerun_check.py",
+  "PoC/voice-mode/talker/integ/integ_analysis.py",
+  "PoC/voice-mode/talker/integ/integ_runner.py",
+  "PoC/voice-mode/talker/integ/check_integ_results.py",
+  "PoC/voice-mode/talker/integ/listening.py",
+  "PoC/voice-mode/talker/integ/Dockerfile",
+  "PoC/voice-mode/talker/integ/preregistration.md"
+ ],
+ "decode": {
+  "arms": {
+   "eager": "the talker's own TTS loop: the remote code's TTSStreamingGenerator.generate_with_buffer, unchanged (TALKER_PROFILE's wrapper around it), in the study's server process",
+   "graph": "the spike's variant 2 in the talker: StaticCache, an eager prefill per text chunk with the remote's token choice, and every decode step one CUDA graph replay (torch.compile mode reduce-overhead) of embedding, TTS LlamaModel, head, temperature, the ring-buffer repetition penalty, top-p, top-k, softmax and argmax(probs / q), q an Exp(1) draw made eagerly just before the replay: torch.multinomial's own one-sample algorithm and random stream (integ_decode.py's docstring)"
+  },
+  "max_cache_len": 1024,
+  "max_cache_len_reasoning": "the longest reply recorded so far is 9.79 s of audio (context-limit run, 2026-11-03) and 8.71 s in the CPU-weight A/B; the spike's longest reply used 250 TTS positions for 218 tokens (8.7 s), 1.15 positions per token; 1024 positions hold about 35 s of speech, 3.5x the longest. A reply that would pass it continues on the remote's eager path with its KV in a DynamicCache (counted as an overflow), so the bound costs speed, never correctness. 1024 positions of KV are 62 914 560 bytes against 251 658 240 at the spike's 4096",
+  "allocation": "the StaticCache is allocated right after gc.collect() and torch.cuda.empty_cache(), so its tensors take fresh allocator segments (README.md, 'Where variant 2's memory went')",
+  "equivalence_tested": "tests/test_integ_decode.py: on the CPU, with the model's own remote loop, a float64 stand-in TTS and one seed, the graph arm's loop (its step function run eagerly) yields the same tokens, the same chunks and the same generator state as the remote loop, overflow included"
+ },
+ "run": {
+  "blocks": [
+   "eager",
+   "graph",
+   "graph",
+   "eager",
+   "eager",
+   "graph",
+   "graph",
+   "eager"
+  ],
+  "blocks_reasoning": "ABBA ABBA: a linear drift of the host's load over the run weighs on both arms alike; four blocks per arm",
+  "prompt_indices": [
+   0,
+   1,
+   2,
+   3,
+   4,
+   5,
+   6,
+   7,
+   8,
+   9
+  ],
+  "prompts": [
+   "Hi Harbor! How are you doing today?",
+   "Which branch is the platform repo on?",
+   "Can you check whether the CI passed on my latest pull request?",
+   "Say hello to the team for me.",
+   "What's a good name for a cat?",
+   "Thanks, that's all for now.",
+   "How do I undo my last git commit?",
+   "Should I take a short break?",
+   "Find the file where the brain notes are scheduled.",
+   "What time zone is Sofia in?"
+  ],
+  "instructions": "You are Harbor, the voice of Agent Harbor, a coding assistant. You talk with a developer. Keep every reply to one or two short spoken sentences. Answer greetings and small talk yourself. When the user asks you to check, run, fix or look up anything (code, CI, builds, files, pull requests), do not answer it: say only a short acknowledgement such as \"Sure, let me check.\"",
+  "prompts_source": "PoC/voice-mode/latency/first_audio.py PROMPTS and INSTRUCTIONS, as the spike and both A/B runs (the runner refuses if they changed)",
+  "warmup": "Hello!",
+  "text_decoding": "greedy",
+  "text_decoding_reasoning": "session.x_text_decoding 'greedy' (the LLM only; the speech tokens are sampled in both arms as the talker samples them): each block's conversation is then the same text in both arms, so the CER compares the two decoders on the same sentences and every listening pair says one sentence twice. The CPU-weight A/B used the default sampled text; rtf and stalls are defined the same way",
+  "per_block": "one WebSocket connection per block: session.update (instructions, turn_detection null, modalities audio+text, x_text_decoding greedy), the warm-up reply (unmeasured), then prompts 0-9 as text user items, each answered before the next",
+  "replies_per_arm": 40,
+  "arm_switch": "before each block the runner writes the block's arm into <work>/arm (ssh, the study's own work directory) and reads it back; the study reads it once at the start of every reply and records the arm it ran",
+  "context_tokens": [
+   4000,
+   6000
+  ],
+  "context_prompt": "What is on my screen right now? Tell me in two sentences.",
+  "context_note": "after the blocks, in the graph arm: per size, 3 sessions whose instructions are latency/context_limit.py's instructions(N) (the conductor's talker instructions with the bench's N-token screen context), one text reply each; 6000 is reported, not judged",
+  "container": {
+   "name": "vuc-integ",
+   "flags": "--device nvidia.com/gpu=0 --cap-add SYS_NICE -e TALKER_NICE=-20 -e TALKER_PROFILE=1 --cpu-shares 8192 -e INTEG_OWNER=<uid:gid> -v $HOME/voice-poc/hf:/hf -v $HOME/vuc-integ/work:/integ/work -p 0.0.0.0:8779:8770",
+   "flags_reasoning": "the deployed talker's flags (gpu/deploy.sh: GPU 0, SYS_NICE with TALKER_NICE -20, cpu-shares 8192) plus TALKER_PROFILE=1 for the stage split, as in the CPU-weight A/B; port 8779 so that no client of the real talker reaches the study server"
+  }
+ },
+ "metrics": {
+  "rtf": "per reply, from the talker's own log line: audio S / (done D - first audio F), as the CPU-weight A/B (talker_cpushares_ab.rtf_of); primary speed metric",
+  "rtf_client": "per reply, client audio seconds / (response.done arrival - first audio delta arrival); reported",
+  "first_audio": "per reply, the talker log's first audio (seconds from response.create)",
+  "stalls": "per reply, the client count of first_audio.py: a player that starts at the first audio delta stalls when a delta arrives more than 0.02 s after everything before it has played (talker_cpushares_ab.client_stalls)",
+  "tts_ms_per_token": "per reply, TALKER_PROFILE's 'tts' seconds / its count x 1000 (the TTS generator's time per yielded audio token, prefills included); reported",
+  "load1": "gpu-server-002's 1-minute load every 5 s over ssh during each block (talker_cpushares_ab.sample_load)",
+  "statistics": "median, p10, p90: Hyndman-Fan type 7 (talker_cpushares_ab.quantile)",
+  "cer": "per reply: Levenshtein distance between normalize(the reply's own text, as the client received it) and normalize(voice-stt's transcript of its WAV), over the normalized reference's length; per arm: the corpus CER, the sum of the edits over the sum of the reference lengths of its 40 replies",
+  "install_extra_bytes": "from the serving process's install record: max(allocated after - allocated before, reserved after - reserved before), each measured after gc.collect(), synchronize and empty_cache, before the graph decoder is built (the eager talker after its own warm-up) and after it is built, compiled, recorded by one warm-up reply and self-checked by a second",
+  "context": "per context check: answered = the reply completed with audio and no oom_recovery or gpu_state_released timing"
+ },
+ "perceptual": {
+  "stt_url": "http://gpu-server-002.home.arpa:8771",
+  "stt_model": "deepdml/faster-whisper-large-v3-turbo-ct2",
+  "stt_language": "en",
+  "stt_note": "voice-stt's default model (speaches), language en, no prompt, response_format json; each WAV once, retried once after 2 s on an error, after the blocks, sequentially",
+  "normalizer": "NFKC, lower case, every character that is not a letter or a digit becomes a space, spaces collapse (integ_analysis.normalize)",
+  "garbled_cer_min": 0.25
+ },
+ "bars": {
+  "status": "proposed",
+  "cer_margin_max": 0.03,
+  "garbled_extra_max": 1,
+  "memory_extra_bytes_max": 150000000,
+  "context_tokens": 4000,
+  "context_runs": 3,
+  "context_arm": "graph",
+  "first_audio_regression_max_s": 0.05,
+  "rtf_p10_min": 1.0,
+  "stalls_max": 0,
+  "load1_median_min": 30,
+  "gates": {
+   "perceptual": "corpus CER(graph) - corpus CER(eager) <= cer_margin_max, and garbled replies (reply CER > garbled_cer_min) in the graph arm <= the eager arm's + garbled_extra_max",
+   "memory": "install_extra_bytes <= memory_extra_bytes_max, and the 4000-token context answered in 3 of 3 sessions in the graph arm",
+   "speed": "all 40 graph replies completed; graph median rtf >= eager median rtf; graph p10 rtf >= eager p10 rtf; graph stalls <= eager stalls; graph median first audio <= eager median + first_audio_regression_max_s"
+  },
+  "ab_bar": "the CPU-weight A/B's own pass bar on the graph arm (p10 rtf >= 1.0 and 0 stalls over its replies), judged and reported, not a gate: it measures the whole talker (LLM, token2wav, the first-delta schedule), not the decode step",
+  "reasoning": "preregistration.md, 'The bars and why'"
+ },
+ "listening": {
+  "status": "proposed",
+  "seed": 20261127,
+  "pairs": "one per prompt: the first eager reply and the first graph reply the run recorded (blocks 1 and 2), 10 pairs, 20 clips under opaque codes in one seeded shuffle, X/Y order per pair seeded; rating-sheet.md and key.json written separately (listening.py)",
+  "rater": "the operator, off the agent hosts; automated runs never play audio",
+  "bar": {
+   "defect_graph_only_max": 0
+  },
+  "bar_text": "every pair rated, and no pair with a defect noted in its graph clip but none in its eager clip; which clip is better is reported, not judged"
+ },
+ "comparison": {
+  "resamples": 10000,
+  "seed": 1234,
+  "text": "graph - eager: median and p10 rtf with 95 % percentile bootstrap CIs (talker_cpushares_ab.bootstrap_diff, arms resampled independently), and the corpus CER difference with prompts resampled (both arms of a prompt together); reported"
+ },
+ "memory": {
+  "budget_bytes": 150000000,
+  "tts_config": {
+   "layers": 20,
+   "kv_heads": 12,
+   "head_dim": 64,
+   "hidden": 768,
+   "num_audio_tokens": 6562,
+   "positions": 4096
+  },
+  "llm_kv_bytes_per_token": 147456,
+  "attribution_stage": "integ_decode.py memory, its own container before the server: the allocator history over the first warm-up reply (its peak and the blocks live at it), the second warm-up's peak, the spike's and this study's StaticCache allocation order measured side by side, the install, and the conversation below once per arm (reported, not judged)",
+  "attribution_conversation": {
+   "instructions": "You are Harbor, the voice of Agent Harbor, a coding assistant. You talk with a developer. Keep every reply to one or two short spoken sentences. Answer greetings and small talk yourself. When the user asks you to check, run, fix or look up anything (code, CI, builds, files, pull requests), do not answer it: say only a short acknowledgement such as \"Sure, let me check.\"",
+   "prompts": [
+    "Hi Harbor! How are you doing today?",
+    "How do I undo my last git commit?",
+    "Should I take a short break?"
+   ]
+  }
+ },
+ "validity": [
+  "the pre-run check passes inside the image (and again from the runner before the first block); the image's prereg.json is this one",
+  "the serving process's start record has image.talker_sources and image.study_sources' integ_decode.py",
+  "the install record has max_cache_len 1024, a compiled decoder, and a self-check with at least one cudaGraphLaunch per graph decode step",
+  "the blocks ran in the registered order with the registered prompts; the arm file read back the block's arm before every block",
+  "the driver held ~/vuc-work.noindex/gpu2-lock before every block (owner line 'voice-campaign ... driver holds'); GET /health had 0 clients and the registered sources (12-hex) before every block, and at most 1 client during it",
+  "the container is the same (cgroup id) through every block",
+  "one study record per client reply, in order; each ran its block's arm (the context checks: graph); its text is the client's; graph-arm replies ran graph steps; eager-arm replies never used the graph decoder",
+  "every measured reply is in the talker log and has a transcript from the registered STT model and language"
+ ],
+ "verdicts": {
+  "pass": "every gate holds and the graph arm's median load1 is at least load1_median_min",
+  "pass_load_not_reached": "every gate holds but the graph arm's median load1 stayed below load1_median_min",
+  "fail": "a gate fails",
+  "invalid": "a validity condition fails",
+  "listening": "judged separately by listening.py score once the operator has filled the sheet; integration needs both"
+ }
+}
