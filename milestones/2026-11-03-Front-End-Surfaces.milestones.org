@@ -169,32 +169,35 @@
 
 ** FES-M1: Fleet scenarios played by the mock server
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: FES-M0
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] =crates/ah-scenario-format=: parse fleet scenarios per FES-M0, keeping every existing scenario valid.
-    - [ ] The scenario-backed mock store gets a lifecycle journal, so =/api/v1/session-lifecycle/events= works under =--scenario=; a fleet scenario's sessions appear in =GET /api/v1/sessions= and on the feed as the timeline reaches them. A =GET /__mock__/state= reports the fleet clock.
-    - [ ] Fleet scenarios under =tests/scenarios/fleet/=: three sessions started from different front-ends (one direct), one ending idle and one needing input.
-    - [ ] The AH flake exposes the mock server as a package (=packages.<system>.ah-mock-server=), so front-end repositories' tests run it without building AH.
+    - [X] =crates/ah-scenario-format=: parse fleet scenarios per FES-M0, keeping every existing scenario valid.
+    - [X] The scenario-backed mock store gets a lifecycle journal, so =/api/v1/session-lifecycle/events= works under =--scenario=; a fleet scenario's sessions appear in =GET /api/v1/sessions= and on the feed as the timeline reaches them. A =GET /__mock__/state= reports the fleet clock.
+    - [X] Fleet scenarios under =tests/scenarios/fleet/=: three sessions started from different front-ends (one direct), one ending idle and one needing input.
+    - [ ] The AH flake exposes the mock server as a package (=packages.<system>.ah-mock-server=), so front-end repositories' tests run it without building AH. (Written: =nix eval= names =agent-harbor-mock-server-0.6.17=; the =nix build= check below has not run on home-pc, whose disk is too tight for it.)
     - [ ] Later milestones here add their endpoints to the mock and extend these scenarios.
 
 *** Verification
     - test_name: test_fleet_scenario_parses_sessions_and_fleet_events
       file: crates/ah-scenario-format/tests/fleet_scenarios.rs
       description: A fleet scenario parses into its sessions and fleet events; every existing scenario under tests/scenarios parses unchanged.
-      status: pending
+      status: passing 2026-11-27 (home-pc, targeted nextest -p ah-scenario-format --test fleet_scenarios)
       negative_control: A single-session scenario yields one session and no fleet events.
     - test_name: test_mock_server_plays_fleet_scenario_onto_lifecycle_feed
       file: crates/ah-rest-server/tests/mock_fleet_scenario.rs
       description: The mock server, given a fleet scenario, emits session_created for each session on the lifecycle feed in timeline order and lists them in GET /api/v1/sessions.
-      status: pending
+      status: passing 2026-11-27 (home-pc, targeted nextest -p ah-rest-server --test mock_fleet_scenario)
       vacuity_guard: Asserts the exact number and order of session_created events.
     - test_name: bash -c 'nix build .#ah-mock-server && ./result/bin/mock_server --help'
       description: The mock server builds as a flake package and starts.
       status: pending
+
+*** Implementation Details
+    - 2026-11-27, as built (driver =fes-m2@ctf-proto=). =ah-scenario-format/src/fleet.rs= is a file kind of its own, recognised by a top-level =sessions:= list, so every other scenario keeps loading as a =Scenario=. The =ScenarioLoader= routes such files to =fleets()=. The mock store (=ScenarioSessionStore=) keeps a =SessionLifecycleJournal= and plays each fleet on one clock (=mock_fleet.rs= =FleetClock=). A session appears at its =startAtMs= or its =sessionStarted= event, and its own timeline then plays as an ordinary scenario. The fleet events change, question and remove sessions. =GET /__mock__/state= reports the clock. =nix/packages.nix= adds =ah-mock-server=.
 
 *** Modules to Study & Entry Points
     - =crates/ah-scenario-format/src/loader.rs= =ScenarioLoader=; =playback.rs= =PlaybackIterator=.
@@ -213,7 +216,8 @@
     - [X] Removal of a direct session as FES-M0 defines it, publishing =removed=.
     - [X] Every session on the wire carries the front-end it was started from (=origin_front_end=: cli, ah-lite, webui, tui, or an extension-contributed front-end id), direct sessions included.
     - [ ] A front-end subscribed to the hub's feed sees an =ai --ah-lite= session appear within one registration round trip.
-    - [ ] A fleet scenario with a direct session starting mid-scenario.
+    - [X] A fleet scenario with a direct session starting mid-scenario (=tests/scenarios/fleet/three_front_ends_one_waits.yaml=, =s-lite= at 1500 ms).
+    - [X] OPERATOR DIRECTION 2026-11-27 (Note 373): the local daemon is properly federated. Its own lifecycle feed carries its fleet index's sessions (=fleet_lifecycle_relay.rs=), every frame names the session's host, a fleet session lists its real host rather than its server's catalog name, the daemon's own sessions name this machine, and =GET /api/v1/sessions/{id}= of a session the index does not list yet asks the connected servers. The cause of m1-mini's stale or empty index is tracked in =issues/2026-11-27-the-local-daemon-lists-no-other-hosts-sessions-so-the-operators-default-server-is-not-federated.org=.
 
 *** Spec Changes
     - spec: specs/Session-Lifecycle.md
@@ -225,6 +229,16 @@
       sections: Session Lifecycle Feed
       summary: Adds the optional originFrontEnd field to POST /api/v1/tasks, POST /api/v1/sessions and PUT /api/v1/sessions/{id}/direct, and says that frames and session objects always carry it, with a missing field read as unknown.
       commits: a2d157a482
+      approval: pending
+    - spec: specs/Session-Lifecycle.md
+      sections: Every Session on the Lifecycle Feed (FES-M0)
+      summary: Records the operator direction of 2026-11-27 (Note 373) verbatim. Adds "Through the local daemon": the daemon journals its fleet index's changes on its own feed, announces a session it holds itself once, and treats relayed sessions as org-level.
+      commits: this commit
+      approval: pending (the operator direction itself is the operator's words; the design paragraph is proposed)
+    - spec: specs/REST-Service/API.md
+      sections: Session Lifecycle Feed
+      summary: Adds the optional host field to lifecycle frames, the daemon's use of it for fleet sessions (the catalog name only as a fallback), and the daemon's lookup of an unindexed session id across its connected servers before answering 404.
+      commits: this commit
       approval: pending
 
 *** Verification
@@ -247,6 +261,12 @@
       description: A created session records its request's originFrontEnd on its first frame and its GET /api/v1/sessions row; a child that names none records its parent's; a direct session from a daemon predating the field reads unknown.
       status: passing 2026-11-26
       vacuity_guard: Asserts originFrontEnd is present as a string on every frame and every listed row, not only on the session under test.
+    - test_name: test_daemon_lifecycle_feed_carries_its_federated_fleet
+      file: crates/ah-rest-server/tests/fleet_lifecycle_relay.rs
+      description: The daemon's own lifecycle feed carries the sessions of its fleet index with their originFrontEnd and host. A session already indexed, and one that appears later, are created; a completion and a removal follow; a rebuilt index removes what it no longer lists. GET /api/v1/sessions/{id} of an indexed session is answered, and so is one the index does not list yet, through the hub, with its real host and its server label.
+      status: passing 2026-11-27 (home-pc, targeted nextest -p ah-rest-server --test fleet_lifecycle_relay)
+      vacuity_guard: Asserts the exact sequence of relayed changes, that the journal was empty before the relay started, and that it holds exactly five changes after.
+      negative_control: An id no server holds is still answered 404.
 
 *** Implementation Details
     - 2026-11-26, plan (driver =fes-m2@ctf-proto=). The operator started FES-M2 ahead of FES-M1 ("yes, do all three", 2026-11-26), so FES-M2 does not wait for its =depends_on=. Its last deliverable, the fleet scenario with a direct session, lands with FES-M1.
@@ -257,6 +277,18 @@
       3. Removal reads the row before deleting it, so =session_removed= always carries the session's last state and origin.
       4. The clients say who they are. =ah= launchers record =AH_ORIGIN_FRONT_END=, else =cli=. The server puts each session's own origin into its agent's environment (=manager= for a Manager-host session), so a session started from inside another inherits its origin, which is the same rule requests follow. This replaces the =--origin-front-end= flag this entry first planned, which would have meant threading a flag through the launch chain. The WebUI's client sends =webui=, the TUI sends =tui=, and =ai --ah-lite= (dotfiles) sets =AH_ORIGIN_FRONT_END=ah-lite=.
       5. 2026-11-26, after Note 368 (manager): =ai --ah-lite='s value must not reach sessions its agent starts. =ah='s =main= takes =AH_ORIGIN_FRONT_END= out of the environment unless it says =manager= (=origin_front_end::take_at_process_start=, beside =launch_secrets::take_at_process_start=). The executor now sets only =manager=. The =ah-background= launcher names =ah-background=, the extension-id form (a provisional manager decision, proposed in the spec).
+      6. 2026-11-27, after Notes 373, 377 and 378 (manager; OPERATOR DIRECTION in Note 373): the local daemon is federated for front-ends.
+         - What already worked: the daemon's index (=session_index.rs=) and merged =GET /api/v1/sessions= already carried =originFrontEnd=, and a =session_removed= frame dropped the session from the index.
+         - What was missing:
+           - The daemon's own lifecycle feed journalled only local sessions.
+           - Frames and the index had no host, so =session_from_fleet= named the server's catalog name as =workspace.host=. That is why every fleet session on m1-mini read =macbook-2012=.
+           - An id missing from the index was refused with =404= by the session-route authorizer (=caller_may_address_session=) before any handler ran.
+         - What was added:
+           - =fleet_lifecycle_relay.rs=, started by the daemon runtime right after it installs its =FleetUpstream=.
+           - =host= on =SessionLifecycleEvent=, =RemoteSessionEntry= and =FleetSession=, kept across frames that omit it.
+           - =local_host= / =stamp_local_host=, used by the daemon's list, single-session view and feed.
+           - =unindexed_fleet_session=, admitted by the authorizer for the plain =GET /api/v1/sessions/{id}= on the daemon only.
+         - Not done: step 3 of the reported plan (what to change if the index is stale: resync only active and recent sessions). That changes behaviour and waits for the operator's approval.
 
 *** Modules to Study & Entry Points
     - =crates/ah-rest-server/src/handlers/direct_sessions.rs= =register_direct_session=, =update_registered= (read the comment there first).

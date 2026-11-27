@@ -1,0 +1,42 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: rich_markdown_render
+tags: [native-tui, rendering, screen-parity]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Run the parity check'
+        expectedResponse:
+          sessionId: 'screen-parity'
+          stopReason: end_turn
+  - sessionStart:
+      sessionId: 'screen-parity'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: |
+              ## Terminal Parity Check
+
+              | Sequence | Code | Purpose |
+              | --- | --- | --- |
+              | CBT | CSI Ps Z | Cursor backward tabulation |
+          - relativeTime: 60
+            content: |
+              | HPA | CSI Ps ` | Character position absolute |
+              | REP | CSI Ps b | Repeat preceding character |
+
+              ```rust
+              fn verify_alignment() {
+                  let ok = true;
+                  assert!(ok);
+              }
+              ```
+          - relativeTime: 120
+            content: |
+              - Verified: box-drawing ─│┌┐└┘ and arrow → ok
+
+              PARITY_SENTINEL_COMPLETE
