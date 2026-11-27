@@ -179,6 +179,7 @@ fn apply_agent_grid_resizes(
         match update {
             FollowerUpdate::AgentGridResize(resize) => sequencer.push(resize),
             FollowerUpdate::MomentIndex(index) => indexes.push(*index),
+            FollowerUpdate::Intent(intent) => apply_viewer_intent(session, intent),
         }
     }
     for (cols, rows) in sequencer.due() {
@@ -190,6 +191,33 @@ fn apply_agent_grid_resizes(
         session.resize_native_grid(cols, rows);
     }
     indexes
+}
+
+/// Apply an intent the daemon delivered to this viewer (M9e, `specs/Intents.md`
+/// § "Open a session popup"): open the popup it names, or the Switch Account
+/// confirmation with its account preselected.
+fn apply_viewer_intent(
+    session: &mut crate::switchable::SwitchableSession,
+    intent: ah_core::dashboard_wire::ViewerIntent,
+) {
+    use ah_core::dashboard_wire::{ViewerIntent, ViewerPopup};
+    match intent {
+        ViewerIntent::Popup { popup } => match popup {
+            ViewerPopup::Cost => session.open_cost_popup(),
+            ViewerPopup::Context => session.open_context_popup(),
+            ViewerPopup::Account => session.open_account_popup(),
+            // The live viewer has no version popup. The daemon already reported
+            // this intent delivered, so the page fallback does not run: a gap to
+            // settle in the spec, logged so it is not silent.
+            ViewerPopup::Version => tracing::warn!(
+                "session viewer: the version popup is not in the live viewer; intent not shown"
+            ),
+        },
+        ViewerIntent::SwitchAccount { to } => {
+            session.open_account_popup();
+            session.open_account_switch_to(to.as_deref());
+        }
+    }
 }
 
 /// Build the switchable session the viewer loop drives: the native
@@ -1535,6 +1563,10 @@ fn run_agent_activity_loop_sync(
                             &mut agent_grid_resizes,
                             &chan::never(),
                         );
+                        needs_redraw = true;
+                    }
+                    Ok(crate::follower_updates::FollowerUpdate::Intent(intent)) => {
+                        apply_viewer_intent(&mut session, intent);
                         needs_redraw = true;
                     }
                     Ok(crate::follower_updates::FollowerUpdate::MomentIndex(index)) => {

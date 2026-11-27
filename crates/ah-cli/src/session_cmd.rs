@@ -3576,6 +3576,37 @@ async fn handle_session_view(config: &Config, args: SessionViewArgs) -> Result<(
     Box::pin(handle_session_view_usual(config, args)).await
 }
 
+/// Registers this viewer for `session_id` with the daemon and forwards each
+/// intent the daemon delivers into the viewer's update channel. The returned
+/// lease keeps the registration alive; dropping it ends the registration.
+async fn register_session_viewer(
+    session_id: &str,
+    updates: crossbeam_channel::Sender<ah_tui::follower_updates::FollowerUpdate>,
+) -> Option<crate::dashboard_lease::ViewerLease> {
+    let control_sock = ah_server::paths::control_socket_path_from_env_or_default();
+    let lease = match crate::dashboard_lease::register_viewer(&control_sock, session_id).await {
+        Ok(lease) => lease,
+        Err(reason) => {
+            tracing::debug!(%reason, "session viewer not registered; no intents reach this view");
+            return None;
+        }
+    };
+    if let Some(mut intents) = lease.take_intents() {
+        tokio::spawn(async move {
+            while let Some(intent) = intents.recv().await {
+                let update = ah_tui::follower_updates::FollowerUpdate::Intent(intent);
+                if updates.send(update).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    if let Err(reason) = lease.report_focus().await {
+        tracing::debug!(%reason, "session viewer focus not reported");
+    }
+    Some(lease)
+}
+
 /// `ah session view` over a session socket, the daemon tunnel, or the REST
 /// target's terminal WebSocket (the pre-M3 path, unchanged).
 async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Result<()> {
@@ -3656,6 +3687,10 @@ async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Re
     // Self-Hosted-Fleet M5: the terminal WebSocket presents the same credential
     // (stored session or catalog API key) as the REST target.
     let terminal_client = Some(target.rest_client().clone());
+    // M9e: this viewer registers with the daemon for its session, so the intents
+    // decided for it reach this view. The lease lives as long as the view; with
+    // no daemon running, no intent reaches it and the view runs as before.
+    let _viewer_lease = register_session_viewer(&args.session_id, updates_tx.clone()).await;
     let follower_updates_tx = updates_tx;
     // The follower reports whether it reached the session BEFORE the viewer
     // starts. Otherwise a failure was only a log line and the viewer opened
