@@ -6166,13 +6166,28 @@ _Approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr; the phone proposa
 - `DELETE /api/v1/voice/calls/{callId}` — finalize a persistent call and return final events.
 - `POST /api/v1/manager/call-requests` — publish a call request with its brief and questions; returns a request id ([Voice-Channel.md → The Prepared Call](../Voice-Channel.md#the-prepared-call)).
 - `GET /api/v1/manager/call-requests/{requestId}/brief` — the call brief as a context resource.
-- `POST /api/v1/manager/call-requests/{requestId}/accept` — accept a call request; opens the call.
-- `POST /api/v1/manager/call-requests/{requestId}/decline` — decline it, with an optional "later".
+- `POST /api/v1/manager/call-requests/{requestId}/accept` — accept a call request; opens the call. The body names the answering surface (`{ "surface": { "id": "...", "label": "Firefox on Linux" } }`); the response gives the call's `callId`. Only the first response to a ringing call request or urgent call wins: a later one gets `409` with the outcome and the surface that gave it.
+- `POST /api/v1/manager/call-requests/{requestId}/decline` — decline it, with an optional "later". It names the surface, as accept does.
 - `POST /api/v1/manager/urgent-call-proposals` — a session proposes an urgent call; the Manager decides ([Voice-Channel.md → Urgent Calls](../Voice-Channel.md#urgent-calls)).
 - `POST /api/v1/manager/urgent-calls` — the Manager places an urgent call with its reason, urgency and brief; refused over budget.
-- `POST /api/v1/manager/urgent-calls/{callId}/respond` — `answer`, `decline`, `later` or `text_me`.
+- `POST /api/v1/manager/urgent-calls/{callId}/respond` — `answer`, `decline`, `later` or `text_me`, naming the surface; the first response wins, as for a call request.
+- The response routes of call requests and urgent calls accept the user's session cookie from a service worker's same-origin `fetch`, so a notification's Decline, Later and Text me instead need no window. An answer needs the page, which opens the microphone ([WebUI-PRD.md → WCALL-AREQ3](../WebUI-PRD.md#wcall-areq3-the-microphone-is-asked-on-answer-notifications-from-the-settings-statusproposed)).
+- `GET /api/v1/voice/rings` — the user's call requests and urgent calls that are ringing now, each with its kind, title, situation, reason and Why now (urgent), first question, `ringEndsAt` and whether the call engine is ready ([WebUI-PRD.md → Incoming Calls](../WebUI-PRD.md#incoming-calls)).
+- `GET /api/v1/voice/rings/events` — Server-Sent Events: `ring_started` (the ring, as listed above), `ring_updated` (the engine's preparing/ready state) and `ring_ended` (`outcome`: `answered`, `declined`, `later`, `text_me` or `unanswered`, and the surface that gave it). On connect it first sends `ring_started` for every ring still ringing. A keep-alive comment every 15 s. A ring ends on every subscriber within 1 s of its first response.
+- `GET /api/v1/voice/calls/{callId}/events` — Server-Sent Events of an answered call: `state`, `transcript` (`role`, `turn`, `text`), `assistant` (a question asked, then `finding`, `nothing` or `failed`, with seconds), `timing`, `readback`, `decision`, `open`, `item` and `item_done` (the inbox voice mode), `ended` (`reason`) and `verdict` (its number and state). On connect it replays the call's events so far.
+- `GET /api/v1/voice/calls/{callId}/media` — WebSocket upgrade, for the surface that answered only: binary frames of PCM16 mono audio, 16 kHz from the surface and 24 kHz to it, 20 ms each; text frames only for diagnostics (`ping`, `player_stats`). Refused before the answer and for any other surface. Closing it ends the call (`client_closed`).
+- `POST /api/v1/voice/calls/{callId}/hangup` — the user hangs up (`user_requested`).
+- `GET /api/v1/voice/calls/{callId}/verdicts` — the call's verdicts (one, or one per item of an inbox voice mode call), each with its text and state (`to_confirm`, `confirmed`, `discarded`, `delegated`).
+- `POST /api/v1/voice/calls/{callId}/verdicts/{n}` — `{ "action": "confirm" | "discard", "text"?: "..." }`; `confirm` with `text` confirms the edited verdict. The Manager relays a confirmed verdict ([Voice-Channel.md → The Prepared Call](../Voice-Channel.md#the-prepared-call)); a second confirm is a no-op.
+- `POST /api/v1/voice/inbox-mode` — start the inbox voice mode, naming the surface; returns the call's `callId`. `DELETE /api/v1/voice/inbox-mode` ends it at once ([Voice-Channel.md → The Inbox Voice Mode](../Voice-Channel.md#the-inbox-voice-mode)).
+- `GET /api/v1/voice/call-records?since=…` — the user's calls, call requests and urgent calls alike, with their outcomes, durations, decisions and verdict states.
 - `POST /api/v1/manager/urgent-calls/{callId}/mark` — the user's "was this urgent?" mark, yes or no.
 - `GET /api/v1/manager/urgent-calls?since=…` — the urgent-call records.
+
+_The rings, the first response winning, the service-worker responses, the call's
+event stream and media socket, hang-up, the verdicts, the inbox voice mode and the
+call records: approved 2026-11-27 by Zahary Karadjov (call-surfaces question 1, D1;
+relayed by voice-mgr)._
 
 Voice audio endpoints currently accept WAV input. Chunk uploads support raw WAV
 with sequence headers or JSON base64 payloads. Responses include audio hashes and
