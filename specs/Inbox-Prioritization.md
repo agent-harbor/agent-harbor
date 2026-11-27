@@ -87,6 +87,7 @@ manager's **draft answer** is shown on the item once it exists
 | Approval request             | stopped                    | yes           |
 | Async feedback request       | still working              | no            |
 | Budget approval required     | paused by budget           | yes           |
+| Call verdict to confirm ☐   | none (the call has ended)  | no            |
 
 Only a **stopped** session lets its cache age: a running agent keeps refreshing its
 prefix with every request. The cache-warmth boost below therefore applies to every
@@ -104,6 +105,41 @@ happen, the evidence and the expiry, and the person approves it, edits a text
 step and approves it, or rejects it with a reason. Only a person holding the
 request's category decides it, so the Manager never answers one on its own
 authority (`Organizational-Context.md`).
+
+☐ Proposed, approval pending (call-surfaces question 1, D4 (a), approved by
+Zahary Karadjov 2026-11-27 for drafting; agreed by agent-upgrades and fm-mgr,
+2026-11-27). A **call verdict to confirm** (`call_verdict`) is the verdict of
+a call that the user has not yet confirmed or discarded
+([Voice-Channel.md → The Prepared Call](Voice-Channel.md#the-prepared-call),
+"How it ends"; [WebUI-PRD.md → WCALL-AREQ5](WebUI-PRD.md#wcall-areq5-after-the-call-the-verdict-is-reviewed-statusproposed)).
+
+- **It does not await input.** No agent waits on it, so it is not one of the
+  kinds that raise the desktop app's "needs input" notification
+  ([Agent-Harbor-GUI.md → DAPP-AREQ3](Agent-Harbor-GUI.md#dapp-areq3-the-app-shows-the-configured-hub-like-the-hubs-own-webui),
+  item 4), and it raises no `SessionCacheExpiring`.
+- **It is ranked by the existing rules** ([Order](#order)). Its level is the
+  priority of the session or conversation that raised the call, and `normal`
+  when nothing did. It gets no cache or recency boost: it saves no cache. It
+  sorts with the async feedback requests in rule 4, after the items whose
+  agent is stopped.
+- **Its identity is fixed at its origin**, as FM25's rule is for a wait (an
+  id fixed where the item begins and carried by every copy,
+  [A fleet's inbox through the local daemon](#a-fleets-inbox-through-the-local-daemon)).
+  It is `verdict:<callId>` for a call's one verdict, and `verdict:<callId>/<n>`
+  for item `n` of an inbox voice mode call. The server that held the call
+  assigns it once, and no copy derives it again. In a fleet's inbox, the pair
+  (`server`, `id`) identifies it, and a claim or a decision names one item on
+  every server.
+- **Only the user acts on it.** The user confirms, edits or discards it, on
+  any surface. The Manager's evaluation scheduler neither claims it nor
+  answers it; a verdict is a record of what the user said, and relaying it is
+  the Manager's only after the user confirms it. A decision the user has
+  delegated is recorded as made and never becomes an item.
+- **It leaves the inbox** when it is confirmed or discarded, on any surface.
+  A second confirm changes nothing.
+- **What it shows.** Its explanation is "Call verdict · <the call's title>"
+  and how long it has waited ("waiting 2 hours"). The item carries `call`
+  (`callId`, `n`, `title`) and, when a session raised the call, `session`.
 
 ## Session Priority
 
