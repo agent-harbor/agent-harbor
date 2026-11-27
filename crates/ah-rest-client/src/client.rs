@@ -2365,7 +2365,34 @@ impl RestClient {
     pub async fn get_account_limits(
         &self,
     ) -> RestClientResult<ah_rest_api_contract::AccountLimitsList> {
-        self.get("/api/v1/account-limits").await
+        self.get_account_limits_with_retry_after()
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    /// [`Self::get_account_limits`], keeping the hub's `Retry-After` of a
+    /// refusal, which a periodic poll honours ([`crate::herd::PollPacer`]).
+    pub async fn get_account_limits_with_retry_after(
+        &self,
+    ) -> Result<ah_rest_api_contract::AccountLimitsList, crate::herd::HubError> {
+        let unhinted = |error: RestClientError| crate::herd::HubError {
+            error,
+            retry_after: None,
+        };
+        let url = self
+            .base_url
+            .join("/api/v1/account-limits")
+            .map_err(|error| unhinted(error.into()))?;
+        let response =
+            self.send_authenticated(self.http_client.get(url)).await.map_err(unhinted)?;
+        let retry_after = if response.status().is_success() {
+            None
+        } else {
+            crate::herd::retry_after_header(response.headers())
+        };
+        self.handle_response(response)
+            .await
+            .map_err(|error| crate::herd::HubError { error, retry_after })
     }
 
     /// Change a session's priority (`PATCH /api/v1/sessions/{id}`).
