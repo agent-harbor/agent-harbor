@@ -4,11 +4,11 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: VCP-S1 and VCP-S2: the surface spec text and the ring and call API text are drafted in =~/.local/state/voice-mgr/call-surfaces-question-1.md= and wait for the operator's approval and the WebUI shell's (ux-home@agent-upgrades) and Electron app's (bg-packaging@voice-mgr) agreement. VCP-1 is built test-first after that.
+  :next_steps: VCP-1a and VCP-1b test-first (heavy Rust builds on high-mem-server). VCP-S1's WebUI-PRD and TDP-AREQ21 text waits for ux-home@agent-upgrades' agreement and its Agent-Harbor-GUI text for BPP's; voice-mgr is asking both. VCP-S3 (the verdict flow and navigation) is drafted as call-surfaces question 2.
   :last_updated: 2026-11-27
-  :current_milestone: VCP-S1
+  :current_milestone: VCP-1a
   :manager: @voice-mgr
-  :executive_summary: Voice calls blessed for the product (operator, 2026-11-27). Plan created; specs drafted, not applied; nothing built.
+  :executive_summary: Voice calls blessed for the product (operator, 2026-11-27). Question 1 approved 2026-11-27: the Voice-Channel and REST API text applied (VCP-S2 done, VCP-S1 part-applied); the WebUI-PRD and GUI text wait for their owners. VCP-1a/1b starting.
   :END:
 
 * Introduction
@@ -26,6 +26,13 @@
   voice-mgr as its manager), relayed by voice-mgr. The design is
   =~/.local/state/voice-mgr/call-demo-question-10.md=, sections 1 and 6. The
   exact spec text is a separate approval (VCP-S1, VCP-S2).
+
+  Call-surfaces question 1 (the exact text of WebUI-PRD § Incoming Calls,
+  Agent-Harbor-GUI § Incoming Calls, the Voice-Channel bullets and engine
+  paragraph, and the REST API; decisions D1-D4 each option (a); this plan) was
+  approved 2026-11-27 by Zahary Karadjov, relayed by voice-mgr
+  (=~/.local/state/voice-mgr/call-surfaces-answers-2026-11-27-q1.md=). Each
+  owner's text lands only after that owner agrees.
 
   *VUC C5-C8 are referenced, not moved.* Their ids, deliverables and tests stay
   in the Voice Use Cases plan, so nothing that cites them breaks; each gains a
@@ -74,15 +81,17 @@
 
 ** VCP-S1: Apply the call surfaces to WebUI-PRD.md, Agent-Harbor-GUI.md and Voice-Channel.md
    :PROPERTIES:
-   :status: planned
-   :depends_on: the operator's approval of the exact text (call-surfaces question 1)
+   :status: in_progress
+   :depends_on: the operator's approval of the exact text (call-surfaces question 1, approved 2026-11-27); ux-home@agent-upgrades' and BPP's agreement
    :complexity: small
    :END:
 
 *** Deliverables
     - [ ] WebUI-PRD.md § Incoming Calls (WCALL-AREQ1 to WCALL-AREQ8), agreed by ux-home@agent-upgrades
+    - [ ] WebUI-Task-Details-Page.md TDP-AREQ21: the "Inbox by voice" toggle (D3 a), agreed by ux-home@agent-upgrades
     - [ ] Agent-Harbor-GUI.md § Incoming Calls, agreed by bg-packaging@voice-mgr (and ux-home for the window)
-    - [ ] Voice-Channel.md § WebUI And Desktop Voice Surfaces: the three bullets, and the product call engine paragraph
+    - [X] Voice-Channel.md § WebUI And Desktop Voice Surfaces: the three bullets, and the product call engine paragraph and =engine_url= (2026-11-27)
+    - [ ] The =call_verdict= inbox item kind in Inbox-Prioritization.md (D4 a), by the inbox work's owner
 
 *** Verification
     - test_name: vcp_s1_spec_text_matches_approval
@@ -91,18 +100,30 @@
 
 ** VCP-S2: The ring and call API in REST-Service/API.md
    :PROPERTIES:
-   :status: planned
-   :depends_on: the operator's approval of the exact text (call-surfaces question 1)
+   :status: completed
+   :depends_on: the operator's approval of the exact text (call-surfaces question 1, approved 2026-11-27)
    :complexity: small
    :END:
 
 *** Deliverables
-    - [ ] REST-Service/API.md § Voice Input, TTS, and Calls: the rings and their stream, the first response winning on the existing call-request and urgent-call routes (VUC-S10), the call's event stream and media socket, hang-up, the verdicts, the inbox voice mode, the call history
+    - [X] REST-Service/API.md § Voice Input, TTS, and Calls (2026-11-27): the rings and their stream, the first response winning on the existing call-request and urgent-call routes (VUC-S10), the call's event stream and media socket, hang-up, the verdicts, the inbox voice mode, the call history
 
 *** Verification
     - test_name: vcp_s2_api_text_matches_approval
       description: The applied text is the approved text; the rest-client's types are generated from it in VCP-1a
       status: pending
+
+** VCP-S3: The verdict flow and navigation on voice-only and large screens
+   :PROPERTIES:
+   :status: planned
+   :depends_on: the operator's approval of call-surfaces question 2
+   :complexity: small
+   :END:
+
+   The operator's addition of 2026-11-27: the verdict read back on a voice-only
+   surface, a large-screen mode, the user's navigation preferences (who moves
+   between inbox items; full keyboard and D-pad operation; pointer supported,
+   never required), and a surface capability declaration that chooses the flow.
 
 ** VCP-1a: Rings on the hub
    :PROPERTIES:
