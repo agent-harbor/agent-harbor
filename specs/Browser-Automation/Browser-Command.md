@@ -1311,7 +1311,11 @@ report is still written). The code is
 #### Site packs' health checks
 
 The second half of BRW-AREQ1's site list: every run checks the health check
-of each site pack of the installed Extensions (SITE-AREQ5; the rules, the
+of each site pack of the installed Extensions and of the bundled Extensions a
+person enabled ([Extensions.md § Bundled packs (SP4)](../Extensions.md#bundled-packs-sp4);
+a test points a bundled pack's check at its loopback fixtures with the
+test-only `AH_TEST_SITE_PACK_REDIRECT`, which a run outside the test harness
+refuses) (SITE-AREQ5; the rules, the
 owners and what a broken version raises are in
 [Extensions.md § Health checks (SP3)](../Extensions.md#health-checks-sp3);
 the code is `crates/ah-cli/src/browser_site_pack_health.rs`). `--pack
@@ -1690,7 +1694,8 @@ section is the browser's half.
 - **The gate comes first.** `ah browser run-script --pack PACK SCRIPT` finds
   the pack, checks that it is signed or that a person approved its exact
   version, and refuses the run otherwise (`SITE_PACK_UNAPPROVED`, naming the
-  approval request it raised or found; `SITE_PACK_INVALID` for an unknown
+  approval request it raised or found; `SITE_PACK_DISABLED` for a bundled pack
+  whose Extension no person has enabled; `SITE_PACK_INVALID` for an unknown
   pack or script), before any instance is created or Electron started. The
   script that runs is the pack's own bytes, those its version hash covers.
   Inside an agent session the daemon's browser host runs the gate on its own

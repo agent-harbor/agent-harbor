@@ -1,0 +1,32 @@
+#+TITLE: A rented executor's idle_hours mixes elapsed and projected time, and the popup's "idle for more than an hour" misreads it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-26
+  :observed_in: FBAL-M1 review of crates/ah-fleet-balance (fbal-feed, nixos-ci-bare-002)
+  :area: crates/ah-fleet-balance (perishable rented_compute_idling)
+  :spec: specs/Fleet-Balance/Balance-Model.md § Perishable surplus, § Snapshot additions (Perishable entries)
+  :END:
+
+* Observed
+
+  Perishable surplus measures rented compute as "the hours it has run with
+  no session in the last =fleet.balance.window=, projected to its
+  auto-stop". The model reads that as the elapsed idle time plus the time
+  until the auto-stop. It lists an executor only once it has been idle for
+  the whole window, a gate the spec does not state.
+
+  Snapshot additions lets the popup show "rented compute idle for more than
+  an hour". Example: a cloud VM idle for 31 minutes, with its auto-stop 40
+  minutes away, reports =idle_hours: 1.18=. The popup then says it has been
+  idle for more than an hour.
+
+* Expected
+
+  The spec says whether =idle_hours= is elapsed or projected time, and
+  whether a minimum idle time applies. If both measures are needed, the
+  entry carries two fields, for example =idle_hours= (elapsed) and
+  =projected_idle_hours= (to the auto-stop), and the popup's rule names
+  the one it reads. Until then the model keeps the reading above, documents
+  it in a doc comment and pins it with a test.

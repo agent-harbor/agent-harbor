@@ -568,6 +568,7 @@ ah-project-materializer = { workspace = true }
 # Session prompt assembly (base prompt, role prompt, `[[prompt_fragments]]`),
 # shared with the REST server (Enabled-Practices EP2).
 ah-prompt-assembly = { workspace = true }
+ah-unix-image = { workspace = true }
 
 # HTTP client
 ah-proxy-ca-custody = { workspace = true }
@@ -620,6 +621,9 @@ ah-vault-crypto = { workspace = true }
 # M4 `ah credentials sync` pushes/pulls vault objects through the platform
 # blind relay using the bearer token `ah login` stored.
 ah-vault-sync-client = { workspace = true }
+# VAM-M1: `ah vcs-activity show|status` render the VCS activity metrics
+# consumer's last report, and the daemon applies `[vcs-activity-metrics]`.
+ah-vcs-activity = { workspace = true }
 ah-vm = { workspace = true }
 ah-vm-recipe = { workspace = true }
 ah-voice = { workspace = true, default-features = false }

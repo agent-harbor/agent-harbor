@@ -227,7 +227,14 @@ upstream's maximum, and delays nothing else that goes to that server: the
 daemon goes on to its other sessions. A server that cannot be reached, does
 not answer in time, or answers `502`, `503` or `504` stops the pass and is
 tried again after the server's backoff, since every session would fail the
-same way. Each session goes to the one
+same way. An overloaded server fails some requests that way and not others
+(a long upload times out while a registration goes through), so that rule
+must starve no session. Each pass first registers every live session that
+the server has not accepted on the current connection, and only then
+uploads. A pass that stopped at a session starts the next one after it, so
+every session is tried in turn (amended 2026-11-26, issue
+`2026-11-26-live-sessions-sorted-after-a-timed-out-upload-are-never-registered-with-the-hub`).
+Each session goes to the one
 server it is routed to ([Session-Routing.md](Session-Routing.md)), and the
 daemon shows the sessions of every server (SR-AREQ3).
 
@@ -1051,7 +1058,12 @@ The new spawn path uses the same primitives. Differences:
   respawn would only recreate it for a daemon nobody runs there any more.
   The discovery then fails, naming the directory
   (`ensure_daemon_does_not_respawn_into_a_removed_home` in
-  `crates/ah-server/tests/readiness_handshake.rs`).
+  `crates/ah-server/tests/readiness_handshake.rs`). The same holds when the
+  home existed when the discovery began and is gone before a later attempt,
+  removed between one daemon's death and the next start, in the backoff
+  (AH-MEM-CAP MEM8: on nixos-ci-bare-003, 2026-11-26, such a respawn 0.3 s
+  after its test removed its root rebuilt it and came up on the test's
+  database path; `crates/ah-server/tests/daemon_placement.rs`).
 - On Windows, `setsid()` is not available; we use the same fallback
   used today by ACP — return a clear error and require manual
   start, until a `CREATE_NEW_PROCESS_GROUP`-based equivalent lands.
@@ -2911,6 +2923,53 @@ adds about 0.03–0.06 CPU-s/min per wrapper. The kernel still queues every
 event to every wrapper's inotify instance. On macOS that delivery is
 `fseventsd`'s work, so the filter cannot remove it, and that is the trigger
 this requirement answers.
+
+**After the first milestones, xps-nixos, 2026-11-26.** The same bench, with
+two fixes. First, every process of a run is now the binary under test: tmux
+starts each session through a login shell, and `~/.zshenv` exported the
+installed pin's `AH_BIN`, so before the fix only the outer wrapper was the
+build being measured. The pin 25 tables above ran pin 25 throughout and stand
+as they are. Second, each run now ends its own daemon. Three release builds
+were measured at exactly 1, 10 and 50 sessions, with the load at 1.3–2.4:
+`35c3558425` (before any milestone), `fe5e577700` (RA-M1a alone) and
+`42c30129ed` (RA-M1a, RA-M2, RA-M5 and RA-M8).
+
+| 50 idle sessions                     | Before       | RA-M1a       | RA-M1a + M2 + M5 + M8 |
+| ------------------------------------ | ------------ | ------------ | --------------------- |
+| Outer wrapper, each                  | 0.090 · 50.8 | 0.070 · 50.4 | 0.075 · 37.3          |
+| Proxy, each                          | 0.040 · 44.7 | 0.030 · 44.7 | 0.000 · 0.0           |
+| Daemon                               | 1.88 · 484   | 1.12 · 235   | 1.27 · 232            |
+| Daemon read+write syscalls/s         | 307          | 135          | 138                   |
+| All Agent Harbor processes           | 8.50 · 5 269 | —            | 4.99 · 2 104          |
+| Per session, the daemon included     | 0.17 · 105   | —            | 0.10 · 42             |
+| Threads per session (all four roles) | 71           | 71           | 36                    |
+
+With the transcript writer, the daemon's cost at 50 sessions:
+
+| Appends/s to other sessions' transcripts | Before           | RA-M1a           | RA-M1a + M2 + M5 + M8 |
+| ---------------------------------------- | ---------------- | ---------------- | --------------------- |
+| 0                                        | 1.61 · 504 · 310 | 0.98 · 232 · 128 | 1.09 · 234 · 136      |
+| 20                                       | 1.77 · 473 · 296 | 1.06 · 206 · 98  | 1.08 · 200 · 104      |
+| 100                                      | 1.88 · 490 · 306 | 1.06 · 219 · 124 | 1.29 · 218 · 131      |
+
+Values are CPU-s/min · wakeups/s, and read+write syscalls/s for the daemon
+under load. The tables read as follows:
+
+- **RA-M1a halves the daemon's work.** At 50 sessions it does about 40 %
+  less CPU, 51–56 % fewer wakeups and 56–67 % fewer read+write syscalls,
+  idle or under load.
+- **RA-M5 removes the proxy's idle cost entirely.** An idle proxy now makes no
+  wakeups, on 5 threads instead of 15.
+- **RA-M8 halves the threads per session,** from 71 to 36. It also takes a
+  quarter off the wrapper's wakeups.
+- **Across the host, an idle session now costs 0.10 CPU-s/min and 42
+  wakeups/s, down from 0.17 and 105.** The outer wrapper's 37 wakeups/s are
+  the largest remaining part (R3 and R6 below, RA-M4).
+
+The milestones' own readings are in their entries in the plan: RA-M2 and
+RA-M8 for launches, RA-M6 (a liveness check, 29.5 ms to 16 µs on a host with
+1 442 processes) and RA-M10 (about 240 TLS handshakes an hour per remote-mode
+session before).
 
 ### Findings, ranked by cost × N
 

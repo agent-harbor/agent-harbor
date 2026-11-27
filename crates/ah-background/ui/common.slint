@@ -1,0 +1,92 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+// Tokens and controls shared by the launcher (launcher.slint) and the fleet
+// popup (fleet_popup.slint), so both windows speak one visual language
+// (specs/Fleet-Balance/Fleet-Popup.md, Window: "Visual language of the
+// launcher").
+
+import { Palette } from "std-widgets.slint";
+
+// Neutral surfaces with one accent; red and amber only for errors and
+// warnings. Follows the system appearance unless `override` is set.
+export global Theme {
+    in property <string> override: "";
+    // Set where the platform blurs what is behind the window (macOS), so the
+    // card can let it show through.
+    in property <bool> translucent: false;
+    out property <bool> dark: override == "dark" || (override != "light" && Palette.color-scheme != ColorScheme.light);
+
+    // Over the window-server blur the tint stays light, as in Spotlight, so
+    // the desktop's colors show through while text stays readable.
+    out property <color> surface: translucent ? (dark ? #1e1e2399 : #ffffffa6) : (dark ? #1b1b1e : #ffffff);
+    out property <color> line: dark ? #ffffff17 : #00000014;
+    out property <color> text: dark ? #ededef : #18181b;
+    out property <color> muted: dark ? #a1a1a8 : #5c5c63;
+    out property <color> faint: dark ? #74747c : #8e8e96;
+    out property <color> fill: dark ? #ffffff0f : #0000000b;
+    out property <color> hover: dark ? #ffffff0d : #0000000a;
+    out property <color> accent: dark ? #8b9bff : #4453cf;
+    out property <color> accent-fill: dark ? #8b9bff21 : #4453cf17;
+    out property <color> on-accent: dark ? #111113 : #ffffff;
+    out property <color> send: dark ? #ededef : #18181b;
+    out property <color> on-send: dark ? #111113 : #ffffff;
+    out property <color> error: dark ? #ff7a7a : #c82828;
+    out property <color> warning: dark ? #f2b35b : #9a5b00;
+    out property <color> selection: dark ? #8b9bff55 : #4453cf33;
+    out property <color> knob: #ffffff;
+}
+
+// Shows a focus ring only for keyboard focus, so pointer use stays quiet.
+export component Pressable inherits Rectangle {
+    in property <bool> enabled: true;
+    horizontal-stretch: 0;
+    in property <bool> takes-focus: true;
+    in property <string> label;
+    // The keyboard focus ring; a window with its own accent (the Fleet
+    // popup) sets both from its style, the launcher keeps these.
+    in property <color> ring-color: Theme.accent;
+    in property <length> ring-width: 1.5px;
+    callback clicked();
+    out property <bool> has-hover: touch.has-hover;
+    out property <bool> keyboard-focus: focus.has-focus && show-ring;
+    property <bool> show-ring;
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    focus := FocusScope {
+        enabled: root.enabled && root.takes-focus;
+        focus-on-click: false;
+        focus-gained(reason) => {
+            root.show-ring = reason == FocusReason.tab-navigation;
+        }
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.clicked();
+                accept
+            } else {
+                reject
+            }
+        }
+    }
+
+    Rectangle {
+        visible: root.keyboard-focus;
+        border-radius: root.border-radius;
+        border-width: root.ring-width;
+        border-color: root.ring-color;
+    }
+}

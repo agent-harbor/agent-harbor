@@ -74,7 +74,7 @@ use ah_notification_routing::drain_endpoint::{
 };
 use ah_notification_routing::{
     AdmissionAllowlist, AgentEventQueue, AgentSessionRecords, BatchClaim, ClaimOutcome,
-    NotificationStore, SqliteAgentSessionRecords,
+    SqliteAgentSessionRecords,
 };
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
@@ -472,12 +472,18 @@ impl NoteInjector {
             );
             return Ok(None);
         }
-        // The proxy writes its reader cursor, so the store is opened (and
-        // migrated idempotently) the way the hook's drain opens it.
-        let store = NotificationStore::open_at_url(&format!("sqlite:{}", database.display()))
-            .await
-            .with_context(|| format!("open the notification store at {}", database.display()))?;
-        let records = SqliteAgentSessionRecords::new(store.pool().clone());
+        // RA-M7b: the proxy owns no part of the file. It reads through one
+        // read-only connection, shared and closed when idle, which never
+        // migrates; its claims and cursor moves go to the daemon, and a
+        // writable pool is opened only when the daemon was not reached
+        // (`crate::daemon_access`).
+        let read_pool = crate::daemon_access::read_pool(database).await.with_context(|| {
+            format!(
+                "open the notification store at {} read-only",
+                database.display()
+            )
+        })?;
+        let records = SqliteAgentSessionRecords::new(read_pool.clone());
         let Some(target) = records
             .resolve_within_org(&self.org_id, &self.spec.session_id)
             .await
@@ -498,10 +504,14 @@ impl NoteInjector {
             // they go to the daemon that owns it, and are made here only when
             // it is unavailable (`specs/Agent-Notification-Channel.md`
             // § "The daemon is the single writer").
-            queue: AgentEventQueue::new(store.pool().clone(), AdmissionAllowlist::new())
-                .with_forwarder(std::sync::Arc::new(
-                    ah_server::queue_forwarder::DaemonQueueForwarder::for_database(database),
+            queue: AgentEventQueue::new(read_pool, AdmissionAllowlist::new()).with_forwarder(
+                std::sync::Arc::new(crate::daemon_access::ProxyQueueForwarder::new(
+                    std::sync::Arc::new(
+                        ah_server::queue_forwarder::DaemonQueueForwarder::for_database(database),
+                    ),
+                    database,
                 )),
+            ),
             org_id: target.org_id,
             session_id: target.session_id,
         }))
@@ -1179,6 +1189,7 @@ pub async fn note_complete_body_checked(
 #[cfg(test)]
 mod wiring_tests {
     use super::*;
+    use ah_notification_routing::NotificationStore;
 
     /// The proxy claims and moves its reader cursor through the daemon that owns
     /// the database, not by writing the file itself

@@ -21,7 +21,7 @@ manager to set up [issue-hunting campaigns](Issue-Hunting-Campaigns.md) that
 find defects worth fixing. Every remedy here is free in money. They cost quota and compute, which
 is exactly the surplus a backlog deficit leaves unused.
 
-_Amended 2026-11-25 (☐ proposed,
+_Amended 2026-11-25 (✓ approved by the operator 2026-11-26, "Yes, approve both",
 [FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted))._
 The operator: "If there are more subscriptions, we need more hardware to
 utilize them, then we need enough of a backlog to define what the agents

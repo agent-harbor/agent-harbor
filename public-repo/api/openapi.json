@@ -23590,6 +23590,13 @@
               "type": "string"
             },
             "description": "The classes the agent's signals cannot observe."
+          },
+          "unregistered_with": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The session is `running`, and these servers (catalog names, sorted)\nhave not yet accepted its registration from this host's daemon: a\nreference to the session there answers `404` until they do. The\ndaemon keeps registering it. Clients show it as\n`unregistered (<servers>)`. Set only by the daemon of the session's\nown host; empty otherwise and from servers that predate it."
           }
         }
       },

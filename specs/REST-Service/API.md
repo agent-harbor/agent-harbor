@@ -301,13 +301,17 @@ worker busy period, as JSON and as a table. A request is measured by its
 start; one still open when the run's drain ends counts as incomplete. The full
 run is made on reference-class hardware before a change to a hot path lands.
 
-A scaled-down run (factor 0.05) is part of CI, gated against the stored
-baseline of the CI host. A path regresses when its p99 rises more than 25 %
-over the baseline's, or when the requests it leaves incomplete per run rise by
-more than max(1, 10 %) over the baseline's (both counts jitter between runs). Incomplete requests are a property of today's hub (the
+A scaled-down run (factor 0.05, with a fleet daemon's upload shape) is part of
+CI, gated against the stored baseline of the CI host; a run is compared only
+with a baseline of the same workload. A path regresses when its p99 rises more than 25 %
+over the baseline's, or when the requests it leaves incomplete, or that hit the load
+generator's client timeout (`timed_out`, counted apart from errors), rise per
+run by more than max(1, 10 %) over the baseline's (the counts jitter between
+runs). Incomplete and timed-out requests are a property of today's hub (the
 pathology this work tracks), so a first baseline is stored with them. A run in
-which a path's error rate is over 1 % is never stored: that is a broken harness
-or setup. An improvement (fewer incomplete requests, a lower p99) never fails
+which a gated path's error rate is over 1 % is never stored: that is a broken
+harness or setup. (A path measured fewer than 50 times per run is not gated, on
+its errors either.) An improvement (fewer incomplete or timed-out requests, a lower p99) never fails
 and is reported as one. The baseline follows an improvement only through a
 manual re-baselining (`workflow_dispatch` with `update_baseline`), never
 automatically, so a lucky run never becomes the reference. Until this
@@ -2922,6 +2926,105 @@ data: {"epoch":"3f6c2a9d1e0b4c77","seq":2,"left":["01HVZ6K9T1N8S6M3V3Q3F0X5B7@17
   covers the daemon's own items; each fleet server's own stream covers its
   items.
 
+<a id="inbox-cursors"></a>
+
+#### Inbox cursors (FES-M0 for FES-M13)
+
+<!-- cspell:ignore asynchronity (the operator's word, quoted verbatim) -->
+
+> **Status:** ✓ FES-AREQ11 and the cursor contract below approved by the
+> operator, 2026-11-26. The latency mechanism in § Fast Next and Prev is ☐
+> proposed, awaiting operator approval. Not implemented yet: FES-M13 of
+> `milestones/2026-11-03-Front-End-Surfaces.milestones.org` builds it. It gives
+> the shared cursor of [Inbox-Prioritization.md § CLI and Streaming](../Inbox-Prioritization.md#cli-and-streaming)
+> ("server state per user: the item it is on and the items it visited") a wire
+> contract, so that every front-end walks the inbox with one cursor.
+>
+> OPERATOR DIRECTION (2026-11-26, Note 349): FES-AREQ11 approved; one walk per
+> user across devices; Prev at the first item wraps to the last. On FES-AREQ11,
+> verbatim: "Server-side cursors are fine, but ideally they won't slow down the
+> transitions. Either the server will hand in advance what the client should
+> switch to on the next few next/prev presses or we introduce some
+> asynchronity in the book-keeping to keep it fast."
+
+**✓ FES-AREQ11: Any front-end continues the operator's walk through the inbox
+where another left off** (approved, operator, 2026-11-26). Why: the operator
+moves between the WebUI, the TUI, a terminal and CodeTracer and expects Next and
+Prev to mean the same thing in each. Observed: pressing Next in the WebUI and
+then Next in CodeTracer opens the second item in the inbox's order, not the
+first again; Prev in CodeTracer then returns to the first.
+
+**Design requirement (from the operator's direction of 2026-11-26): a Next or
+Prev press never waits on a server round-trip.** The front-end switches to the
+next item at once, from what it already holds; the server's bookkeeping follows
+asynchronously. Serves: FES-AREQ11.
+
+- `POST /api/v1/inbox/cursors/{name}/next`
+- `POST /api/v1/inbox/cursors/{name}/prev`
+
+Same credentials, scoping and `org_id`/`project_id` filters as
+`GET /api/v1/inbox`. `{name}` names a cursor of the caller: `default` is the
+caller's one walk through the inbox, shared by all of the caller's devices and
+front-ends (operator, 2026-11-26), and any other name (`[a-z0-9-]{1,64}`) is a
+cursor a tool keeps for itself. A cursor is created on first use, holds the item
+it is on and the stack of items it visited, and lives in the server's store, so
+it survives a restart. Serves: FES-AREQ11.
+
+- `next` moves to the first item of the selector's current order
+  ([§ Next-Item Selector](../Inbox-Prioritization.md#next-item-selector)) that is
+  not the item the cursor is on, and pushes the item it was on onto the visited
+  stack. With no other item waiting the cursor is unchanged and `item` is
+  `null`.
+- `prev` pops the visited stack to the most recent item that is still listed,
+  skipping and discarding items that left the inbox (answered, dismissed, their
+  session deleted). At the first item, with nothing left on the stack, it wraps
+  to the last item of the selector's current order (operator, 2026-11-26).
+  With no item at all, `item` is `null`.
+- An item that leaves the inbox stays on no cursor: a cursor on it moves to
+  nothing, and the next `next` starts from the top of the order.
+- The answer is `200` with
+  `{"item": <the inbox item, as GET /api/v1/inbox lists it> | null, "visitedDepth": <n>, "cursorVersion": <n>, "ahead": {...}}`
+  (`ahead`: see below).
+- A move is told to other readers by the inbox stream: a `changed` frame with
+  `reasons: ["cursor"]` and `cursors: [{"name", "itemId", "cursorVersion"}]` on
+  each of the caller's streams, so a front-end showing the cursor's item
+  follows a move made in another (Serves: FES-AREQ11).
+- The mock server serves both endpoints for fleet scenarios
+  ([Scenario-Format.md § Fleet scenarios](../Scenario-Format.md#fleet-scenarios-fes-m0)).
+
+##### Fast Next and Prev (☐ proposed, awaiting operator approval)
+
+Serves: the design requirement above, and FES-AREQ11.
+
+1. **Targets in advance.** Every cursor answer, every `GET /api/v1/inbox`
+   response read with `?cursor=<name>`, and every `changed` frame with a
+   `cursor` reason carry `ahead`:
+   `{"next": [<item id>, …], "prev": [<item id>, …], "basedOn": <cursorVersion>}`,
+   the ids the next three `next` presses and the next three `prev` presses
+   would land on if nothing changed in between, computed with the same rules
+   (the selector's order, the visited stack, the wrap). The items themselves are
+   the ones the reader already holds from `GET /api/v1/inbox`.
+2. **The press is local.** On Next or Prev the front-end switches at once to
+   the first id of `ahead.next` or `ahead.prev`, shifts its local `ahead`, and
+   sends the matching `POST …/next` or `…/prev` with
+   `{"expectedVersion": <the cursorVersion its ahead was based on>, "landedOn": <the id it switched to>}`
+   without waiting for the answer. Presses made before an answer arrives queue in
+   order behind it; with three ids each way a burst of up to three presses never
+   waits.
+3. **Reconciled on the stream.** The server applies the move, records
+   `landedOn` as the cursor's item when `expectedVersion` is current (so the
+   server agrees with what the operator sees), and otherwise applies its own
+   rules from the current state. Either way it bumps `cursorVersion` and sends
+   the new position and `ahead` on the inbox stream. A front-end whose screen
+   differs from the reconciled item does not jump away from what the operator is
+   reading: it keeps the item on screen, takes the new `ahead`, and the next
+   press continues from the server's position.
+4. **Empty or stale ahead.** When `ahead` in a direction is empty (the reader
+   has pressed past it, or the inbox changed under it) the press waits for the
+   answer, the one case where it does; the front-end shows the press as pending.
+   This happens only on bursts longer than three presses or right after a
+   change to the inbox.
+
 <a id="viewing-heartbeat"></a>
 
 #### Viewing heartbeat
@@ -3113,7 +3216,8 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   held call needs one capability, which the server selects from the rule in its
   own Extension store and the trusted option values (a `capability` in the
   request is ignored). The server resolves the call's effect for its capability
-  and tier: `denied` is `403` `capability-denied` and holds nothing;
+  and tier: `denied` is `403` `capability-denied` and holds nothing (its
+  `errors` name `capability`, `key` and `policy_revision`);
   `unattended` within the entry's limits settles the proposal by the policy
   (`decision.kind = policy`); `approval` holds it for a person or a covering
   session grant. The route also accepts a read-tier tool whose effect is
@@ -3332,6 +3436,33 @@ by the request so a replay refreshes the same entry rather than adding one.
 - `GET /api/v1/sessions/{id}/logs?tail=1000` → historical logs: the session's `log` entries and, for a session run under a terminal, its terminal output rendered from its `recording.ahr` (one `info` entry per non-blank rendered line, stamped with when the line was first painted), merged in time order. An interactive agent writes no `log` entry of its own — it talks to its user through its terminal only — so for it the terminal output is the log.
 - `GET /api/v1/sessions/{id}/participants` → the live roster and presence ([Session-Sharing.md § Roster, presence, and authority](../Session-Sharing.md#roster-presence-and-authority)): `{"session_id", "participants": [<RosterEntry>], "attachments": [{"attachment_id", "role": "viewer" | "driver", "relayed", "launch_terminal", "connected_at"}]}`. `participants` is folded from the recorded participant events and always holds the Owner (an active `owner` entry when none was recorded). `attachments` lists the terminals attached to the session right now — read-only ones as `viewer`, read-write ones as `driver`; `launch_terminal` marks the terminal a foreground launch runs in, `relayed` one a server relays from the session's machine — and is never recorded. A direct session's answer is its origin's, asked over the daemon reverse stream (`participants` request), `503 origin_unreachable` while it cannot be reached.
 - `GET /api/v1/sessions/{id}/events` (SSE) → live status, logs, and milestones.
+  - **Resume by id.** Every `session` frame carries an `id`. Resume with the
+    `Last-Event-ID` header, or `?after=<id>` / `?from=<id>` (the query wins, even
+    malformed; `0` or a malformed id starts from the first event): the stream
+    sends exactly the events after that id, in the session's order, then live
+    ones, with no gap and no duplicate. Ids are **opaque**: ordered, and stable
+    for a session, but a client only echoes the last one it holds. They are
+    written `"<seq>"` or `"<seq>.<sub>"` (HHP-M4: on a direct session the hub's own
+    events are numbered after the uploaded event they follow). A session that
+    still has its in-memory topic is served the recent past from memory; older
+    history is read once. An id the session never had (another hub's, or one
+    from before this numbering) replays the session from its start.
+  - **`lagged`.** A follower that falls behind the session's live stream is sent
+    an event of type `lagged` with data `{"after": "<id>"}` (`null` when it held
+    nothing yet), the last id the stream passed in the session's order; the
+    stream then resumes after it, from memory or from history. A client needs no
+    action; one that keeps derived state may treat it as "events after `after`
+    follow".
+  - **`?kinds=<type>,<type>,…`** keeps only the events of those wire types (the
+    `type` field: `llm_usage`, `status`, `log`, …), on history, live events and
+    the remote proxy's usage records alike, before they are encoded. An unknown
+    type is `400`, naming the valid ones. A filtered stream's ids are still the
+    session's: its `Last-Event-ID` resumes strictly after that event in the
+    session's order, so a reconnect replays nothing the filter passed over and
+    loses no event it keeps, also after a `lagged` resume. A usage feed that
+    keeps only usage records reconnects with
+    `?kinds=llm_usage` and `Last-Event-ID` and costs only the records it missed
+    (ah-redundancy-audit R4).
 - `GET /api/v1/sessions/{id}/events?type=thought,file_edit&page=1&perPage=50` → paginated historical events with filtering.
 - `GET /api/v1/sessions/{id}/events?since=2025-01-01T12:00:00Z&until=2025-01-01T13:00:00Z` → events within time range.
 
@@ -3626,6 +3757,28 @@ Frames:
 - `event: caught_up`, `data`: `{"cursor", "replayed"}` — after the replay that follows a valid cursor; later frames are live.
 
 The cursor can also be passed as `?from=` or the `Last-Event-ID` header (the query wins). A server whose session store keeps no journal answers `501`.
+
+_Amendment (FES-M0 for FES-M2, ✓ approved by the operator, 2026-11-26):_ direct
+sessions (`PUT /sessions/{id}/direct`) appear on this feed like any other:
+`session_created` on first registration, `session_status_changed` /
+`session_completed` when a re-registration changes the status, and
+`session_removed` when the session is deleted; nothing is written into the
+origin's recording. Every `lifecycle` frame, and every row of
+`GET /api/v1/sessions`, carries `originFrontEnd` (`cli`, `ah-lite`, `webui`,
+`tui`, `manager`, an extension's front-end id, or `unknown` for sessions
+recorded before the field). See
+[Session-Lifecycle.md § Every Session on the Lifecycle Feed](../Session-Lifecycle.md#every-session-on-the-lifecycle-feed-fes-m0)
+(FES-AREQ9, FES-AREQ10).
+
+_Amendment (FES-M2, proposed 2026-11-26, awaiting the operator's approval):_
+the request that creates a session names its origin: `originFrontEnd`
+(optional string, the same values) on `POST /api/v1/tasks`, `POST
+/api/v1/sessions` and `PUT /api/v1/sessions/{id}/direct`. A malformed value is
+refused. Absent, the session records the origin of its `parentSessionId`, else
+`unknown`; a direct session keeps the one its first registration named.
+`originFrontEnd` is always present on a `lifecycle` frame and on a session
+object, `session_removed` included; a client reading a server that predates it
+treats a missing field as `unknown`.
 
 #### Session Recording Upstream (M10)
 
@@ -5936,9 +6089,95 @@ deployment grants. The conversation routes and the AREQ and active-branch reads
 are allowlisted on the daemon's token-only session listener for a live session's
 capability token, so a sandboxed Manager can use them. A conversation turn's author,
 and whether a caller may start or post as the Manager, derive from that token (its
-session's `ah.manager.role` label), never from the request body: a request without an
+session), never from the request body: a request without an
 agent credential is the operator's and may not claim `author: manager` or a non-operator
 `origin` (`403`), and a session that is not the Manager's is refused (`403`).
+
+A session is the Manager's when its execution contract's launch caller kind is
+`manager`, which only the server's own Manager launch writes; the
+`ah.manager.role` label is not the marker, because any task launch can carry a
+label. The route layer makes this check on every one of these routes, so a
+session that is not the Manager's (a worker carrying the label, or one with no
+contract) is refused on all of them, on a single-user daemon too. On a
+multi-tenant hub the same routes admit the Manager's session token, acting for
+the session's own organization and team with no user and no organization role;
+the four ledger reads (`GET /areqs`, `/areqs/{key}`, `/active-branches`,
+`/initiatives`) are refused (`403`) to a session token there, because the AREQ
+ledger is one hub-wide ledger that is not tenant-scoped until FM25. (Recorded
+2026-11-26, option 1 of the Manager-marker issue; approved 2026-11-26 by
+operator, relayed by fm-mgr.)
+
+**A Manager's credential and the session's consent** (FM23, B38, decided
+2026-11-26; approved 2026-11-26 by operator, relayed by fm-mgr). The credential a
+Manager session gets for the ordinary CLI is an owner Bearer JWT: `sub` is the
+installer, `org_id` the Manager's organization, and one more claim,
+`ah_manager_session`, names the Manager session. The server sets that claim when
+it mints the token (executors do not hold the signing key) and it is inside the
+signed token, so a client cannot add or alter it; a token without it is the
+installer's own, and every other reader ignores it. Where a request's validated
+token carries the claim, the server enforces the consent of the session the
+request acts on, on `POST /api/v1/sessions/{id}/prompt`, `POST
+/api/v1/sessions/{id}/input`, `POST /api/v1/sessions/{id}/feedback/{request}/respond`,
+`POST /api/v1/tasks/{id}/feedback/{fid}/respond` and `POST
+/api/v1/sessions/{id}/permissions/{reqId}`, `POST
+/api/v1/sessions/{id}/sudo-approvals/{rid}/decision` and `POST
+/api/v1/sessions/{id}/domain-approvals/{rid}/decision` (the inbox answer and approve routes
+reuse the same check):
+
+- the claimed session must be a Manager session (its execution contract's launch
+  caller kind is `manager`) of the caller's organization, else `403` (a worker, a
+  missing session and another organization's Manager are all refused);
+- the target session, in the caller's organization (`404` otherwise, as for any
+  caller), must have given consent: its stored `manager` block
+  ([`autoAnswer`](../Manager-Agent.md#fm-areq8-drafted-and-automatic-answers-on-a-timeline))
+  must cover the act, with the categories read as the Manager's own consent
+  boundary reads them: answering a question needs `questions` (or `all`), deciding a
+  permission needs `permissions` (or `all`), and prompting the session needs
+  some consent. A session with no block, an empty set or `none` takes no Manager act at all, a bare
+  `continue` included. The refusal is `403` and names consent.
+
+The token is owner-scoped in its tenant, but a request authenticated by a token that
+carries the claim is **deny by default** (proposed by the driver and told to fm-mgr,
+approval pending: B38 is "A now, C later", and this is the interim, Manager-only
+application of C, keyed on the signed claim). The tenant middleware, with the claim and
+before any handler, allows it only on an explicit allowlist and answers `403` with
+`a Manager token may not call this route` on every other route, so a route added to the
+router is refused until it is listed. The allowlist
+(`manager_consent::MANAGER_TOKEN_ALLOWLIST`, each entry documented in the code):
+
+- reads (`GET`, and `HEAD`): `GET /sessions`, `/sessions/resolve`, `/sessions/{id}`,
+  `/sessions/{id}/info`, `/sessions/{id}/events` and `/events/history`, the pending
+  `/sessions/{id}/sudo-approvals` and `/domain-approvals`, `GET /tasks`, `/tasks/{id}`,
+  `/tasks/{id}/sessions`, `/tasks/{id}/events`, `/tasks/{id}/feedback` and
+  `/tasks/{id}/feedback/{fid}`, `GET /inbox` and `/inbox/events`, `GET /executors`,
+  `/executors/summary`, `/executors/fleet-availability`, `GET /agents`. The event
+  streams are allowed because they only read;
+- creation as the ordinary CLI does it: `POST /tasks` and `POST /sessions`;
+- the Manager's own conversation routes (`/manager/conversations` and its `{id}`,
+  `turns`, `settle` and `reopen`), and the four AREQ ledger reads, which a multi-tenant hub
+  still refuses (`403`) as for a session token until FM25;
+- the seven consent-guarded acts above (enforced by `enforce_manager_consent` after this
+  gate).
+
+A JSON answer to a Manager token has every `apiKey` and `api_key` field replaced with
+`[redacted]` (an LLM provider key a launch carried is otherwise returned by the session
+reads); an answer that is not JSON (an event stream) is passed as it is.
+
+Not allowed, among everything else: `POST /sessions/{id}/messages`, the `/terminal` and
+`/pty` WebSockets (they type into a session), suggestion approval, stop, pause, resume,
+delete, branch, switch-os, model, continuations, shares and participants,
+`/approval-requests/{id}/decision`, `/areqs/{key}/approve` and `/reject`, conversation
+dispatch and proposal decisions, inbox claim, endpoint-approval decisions, and every read
+that returns a secret or a credential (credentials, vault, LLM proxy tokens, enrollment
+and bootstrap tokens) or a session's content (files, diffs, logs, recording, LLM traffic,
+shares). The `ah inbox answer` and `ah inbox approve` routes (FM23 step 3) join the list
+with their consent check, not before. A token without the claim (the installer's own, an
+API key, a session capability token, the WebUI) is unchanged. General scoped JWTs, for any
+credential, stay the later issue
+(`issues/2026-11-26-scoped-jwts-an-optional-scope-claim-enforced-deny-by-default.org`).
+What keeps other processes on the machine from reading the token is the sandbox profile
+the Manager session is configured with (B39: the Manager follows the configured sandbox
+profile like any session).
 
 ###### `POST /api/v1/areqs/{key}/reject`
 
@@ -9084,6 +9323,17 @@ windows, until_ms?, detail?, now_ms}`; `outcome` is `ok` or why no reading
   they opened. Shape and rules:
   [Fleet-Balance/Fleet-Summary.md → Data sources and gaps](../Fleet-Balance/Fleet-Summary.md#data-sources-and-gaps)
   (G1). Not implemented: a client treats `404` as "no history".
+
+- ☐ Proposed 2026-11-25 (with [Balance-Model.md](../Fleet-Balance/Balance-Model.md#interfaces),
+  awaiting the operator): `GET /api/v1/fleet/balance[?detail=accounts,executors]`
+  returns the balance snapshot
+  ([schema](../Schemas/fleet-balance-snapshot.v1.schema.json)), and
+  `GET /api/v1/fleet/events` is the fleet event stream (Server-Sent Events)
+  carrying the `balance` event, whose data is one snapshot without the detail
+  arrays. An unknown or repeated `detail` value is `400`. A server that does
+  not compute the balance answers both with `501`, which clients show as
+  unavailable; one that does answers the snapshot endpoint with `501` until
+  its first snapshot, while the stream stays open and sends it when computed.
 
 - Tracing: provision → run → delivery spans with session id.
 

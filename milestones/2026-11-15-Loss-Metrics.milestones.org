@@ -1258,21 +1258,21 @@
      ever cold. The class counter (D1) shows this in production without reading the ledger.
 
 *** Deliverables
-    - [ ] D1. The class counter =ah_llm_proxy_cold_cache_classified_turns_total{class}=
+    - [X] D1. The class counter =ah_llm_proxy_cold_cache_classified_turns_total{class}=
       (LOSS-AREQ4): seven classes, zero-born, no agent, account or session label; pinned in
       =tests/admin_surface.rs=.
-    - [ ] D2. The offline report =llm-api-proxy cold-cache-ledger report --state-dir <dir>=
+    - [X] D2. The offline report =llm-api-proxy cold-cache-ledger report --state-dir <dir>=
       (LOSS-AREQ4): class counts, cold turns by cause, and how many =new_prefix= turns would
       continue an earlier served turn of the session; streaming, read-only. The operator (or
       the proxy's user) runs it on macbook-2012 and the numbers go to the open point of
       =specs/Loss-Metrics.md= on the predecessor rule.
     - [ ] D3. The predecessor rule, only after the operator decides it on D2's numbers (the
       open point in =specs/Loss-Metrics.md=); not built before.
-    - [ ] D4. Ledger retention (LOSS-AREQ4, Design "Classifier counters and ledger
+    - [X] D4. Ledger retention (LOSS-AREQ4, Design "Classifier counters and ledger
       retention"): checkpoint plus segments of 64 MiB, at most one older segment, sessions idle
       7 days leave the checkpoint, a start that reads the checkpoint and streams the newer
       entries; the existing 756 MB file is read once, as the first segment, then rotated.
-    - [ ] D5. ULL with the real binary: LOSS-T-19 (=serve-remote= with a hub verifier and a
+    - [ ] D5. ULL with the real binary: LOSS-T-19 (done and passing 2026-11-26; the fleet half waits for the deploy) (=serve-remote= with a hub verifier and a
       read-scoped token exports both ULL families); after the deploy of LSM2b, the fleet shows
       both families (with LSM7's fleet check).
     - [X] D6. The standing fallback stated as a lower bound in =specs/Loss-Metrics.md= (Design,
@@ -1287,23 +1287,30 @@
     - test_name: test_every_turn_is_counted_under_its_class
       file: crates/llm-api-proxy/tests/cold_cache_loss.rs
       description: LOSS-T-17. A ledger with two interleaved conversations in one session: each class counted as a hand-count says; the seven series at 0 before any turn; the offline report prints the same counts and the number of =new_prefix= turns that continue an earlier turn of the session.
-      status: pending
+      status: passing 2026-11-26 (nextest, llm-api-proxy, binaries cold_cache_loss and admin_surface and the observability unit tests: 40 run, 40 passed after the review's fixes; the report also through the real binary's =--json=)
       allowed_mocks: none (recorded ledger exchanges, the real exporter and report)
-      falsifying_mutation: LOSS-MUT-9 (=new_prefix= not counted): red at the class count.
+      falsifying_mutation: LOSS-MUT-9 (=new_prefix= not counted): red at the class count. Observed 2026-11-26: red (left [1, 1, 1, 0, 1, 1, 1], right [1, 1, 1, 2, 1, 1, 1]).
       vacuity_guard: the ledger holds at least one turn of every class.
+    - test_name: test_the_report_looks_back_seven_turns_before_the_previous_one
+      file: crates/llm-api-proxy/tests/cold_cache_loss.rs
+      description: LOSS-T-17, the report's look-back. A =new_prefix= follow-up is matched against the 7 served turns before the immediately preceding one (a match 8 served turns back counts, one 9 back does not), a refused turn takes no place in the window, and a match that cached nothing is reported and reclassified =nothing_was_warm=; the other match is reclassified =cold= (a gap).
+      status: passing 2026-11-26 (with the review's fixes: cold_cache_loss, admin_surface and the observability unit tests, 40 run, 40 passed)
+      allowed_mocks: none (recorded ledger exchanges, the real report)
+      falsifying_mutation: the window never drops a turn (unbounded look-back): red at the match count (3, not 2). Observed 2026-11-26: red (=new_prefix_with_an_earlier_match: 3=).
+      vacuity_guard: the three follow-ups are =new_prefix= under the current rule.
     - test_name: test_the_ledger_rotates_and_a_restart_keeps_the_counters
       file: crates/llm-api-proxy/tests/cold_cache_loss.rs
       description: LOSS-T-18. Driven past the segment bound, the state directory holds at most two segments and one checkpoint; a restart after the rotation exports the same counters as before it; a session idle past the retention period starts again with =first_turn=; a ledger from before the checkpoint existed is read once and rotated.
-      status: pending
+      status: passing 2026-11-26 (nextest, llm-api-proxy, binaries cold_cache_loss and admin_surface and the account_cache unit tests: 37 run, 37 passed; the segment bound is set just under the legacy ledger's size, so the test rotates at open and many times after)
       allowed_mocks: none (the real feed on a temporary state directory); a fake clock for the retention period
-      falsifying_mutation: LOSS-MUT-10 (the checkpoint omits the totals) and LOSS-MUT-11 (no rotation) each turn it red.
+      falsifying_mutation: LOSS-MUT-10 (the checkpoint omits the totals) and LOSS-MUT-11 (no rotation) each turn it red. Observed 2026-11-26: MUT-10 red ("a restart keeps every counter and class": no series after the restart); MUT-11 red ("the legacy ledger was rotated at open": only the ledger file).
       vacuity_guard: the run writes more than two segments' worth of entries, so a missing rotation shows.
     - test_name: serve_remote_exports_the_unspent_limit_loss_from_the_hub
-      file: crates/llm-api-proxy/tests/admin_surface.rs
+      file: crates/llm-api-proxy/tests/server_introspection_verifier.rs
       description: LOSS-T-19. The real =serve-remote= binary, its token verifier on the real hub in process, a service token with =account-limits:read=: after a window the proxy reported has ended, =/metrics= carries both ULL families with the loss; with a write-only token it carries none.
-      status: pending
-      allowed_mocks: the simulated provider of =admin_surface.rs= (its header's justification)
-      falsifying_mutation: the history source not wired in =main.rs=: red at the families.
+      status: passing 2026-11-26 (nextest, llm-api-proxy: 1 run, 1 passed; two real =serve-remote= processes, one read-scoped and one write-only, against the hub in process; the weekly window resets six seconds after the reading)
+      allowed_mocks: the simulated provider (the test file's header), which supplies the limit headers
+      falsifying_mutation: the history source not wired in =main.rs=: red at the families. Observed 2026-11-26: red ("reader: one weekly window ended as a loss").
       vacuity_guard: the hub answers the history read with the reported rows before the scrape.
     - test_name: fleet check (with LSM7)
       file: https://high-mem-server.home.arpa:9090 (Prometheus)
@@ -1314,6 +1321,46 @@
 *** Notes
     - *Executor.* =selmetrics@selection-and-accounts= on nixos-ci-bare-003, branch
       =selmetrics=, assigned 2026-11-25 by the selection-and-accounts manager, after LSM2b.
+    - *D1 and D2 (2026-11-26).* The class counter is
+      =ah_llm_proxy_cold_cache_classified_turns_total{class}=, written by
+      =render_cold_cache_classes= from the first scrape; =tests/admin_surface.rs= now pins
+      50 =serve-remote= families and checks that the three loss families are still absent
+      before the first cold turn while the class counter is there at 0. The report is
+      =llm-api-proxy cold-cache-ledger report --state-dir <dir> [--json]=; it reads
+      =cold-cache-ledger.jsonl= line by line and never writes. For the operator on
+      macbook-2012 (as the proxy's user, which can read its state directory):
+      =llm-api-proxy cold-cache-ledger report --state-dir /var/lib/agent-harbor-llm-proxy/ca=.
+    - *Review of D1 and D2 (2026-11-26, independent, read-only).* No blocker. Fixed: the
+      report's diagnostic now matches as the proposed rule would (the most recent earlier turn
+      whose full-prefix fingerprint is in this turn's chain, no warmth filter) and reports what
+      those turns would be classified as against it, not only a count; the look-back window is
+      pinned by its own test; ledger errors name the line and the file; the report reads bytes,
+      so a line cut mid-character while the proxy writes is a torn tail; the JSON counts are
+      keyed by class; =specs/Remote-LLM-Proxy.md= § Metrics lists the four cold-cache families
+      (and no longer calls the usage families unexported). For D4: the report must read the
+      checkpoint and the segments too.
+    - *D4 (2026-11-26).* The ledger is a checkpoint (=cold-cache-checkpoint.json=), the
+      segment being written (=cold-cache-ledger.jsonl=) and one older segment
+      (=cold-cache-ledger.1.jsonl=); the spec's Design bullet was amended to that naming
+      (it said =cold-cache-ledger.<n>.jsonl=). The 756 MB file on macbook-2012 is the first
+      segment: read once, line by line, at the first start of a proxy with D4, then rotated.
+      An independent read-only review found no blocker (the rotation order is crash-safe);
+      fixed: a failed rotation backs off instead of retrying (and syncing a checkpoint) on
+      every request; idle sessions are dropped in memory only after the checkpoint is on
+      disk; the checkpoint keeps class counts by name with =serde(default)= fields, so an
+      older checkpoint keeps loading; an older segment without a checkpoint is refused; a
+      failed reopen after the move never appends to the older segment; the report re-reads
+      during a live rotation and takes a missing segment as empty beside a checkpoint; the
+      directory is synced after the checkpoint's rename; the temporary file is forced to
+      0600; spec wording. Kept: a ledger append that fails after the account tracker saw the
+      turn (an ordering that predates D4) can now persist in a checkpoint.
+    - *Landed (2026-11-26).* Docs c1d9076a21e0 as 596886fa59d8; D1+D2 4962cabe558a as
+      a5e044cb16af; D5's test 85c008605daa as 30f609f6e5fe; D4 8d892e370e3f as 388fd400fa80.
+      Open: the deploy (LSM2b's deploy note; at the proxy's first start with D4 the 756 MB
+      ledger is read once and rotated, logged as "rotated the cold-cache ledger"), the fleet
+      check, the operator's decision on the predecessor rule (D3, on the offline report's
+      numbers from macbook-2012), and D8's Grafana names to observability-mgr (in the
+      executor's report).
     - *Order.* Docs slice first (this entry, =specs/Loss-Metrics.md= LOSS-AREQ4, LOSS-AREQ5,
       the design bullets, the open point, LOSS-T-17 to LOSS-T-19, ledger row R72); then D1 and
       D2 together (they share the class names), then D4, then D5. D3 waits for the

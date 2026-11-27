@@ -479,6 +479,9 @@ fn session_record(session_id: &str, registration: &DirectSessionRegistration) ->
         effective_allowed_accounts: None,
         history_exposed_repositories: Vec::new(),
         priority: Default::default(),
+        // Recorded once, from the first registration (FES-AREQ10): the
+        // re-registrations `update_registered` applies never write it.
+        origin_front_end: registration.origin_front_end.clone().unwrap_or_default(),
         governing_data_sources: Vec::new(),
     }
 }

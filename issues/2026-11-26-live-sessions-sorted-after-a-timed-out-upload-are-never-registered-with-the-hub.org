@@ -1,0 +1,113 @@
+#+TITLE: Live sessions sorted after a timed-out upload are never registered with the hub
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-26
+  :observed_in: the fleet hub (catalog name =macbook-2012=) and the daemons of high-mem-server, home-pc, nixos-ci-bare-001/002/003/004 and gpu-server-002, 2026-11-25 22:55 to 2026-11-26 11:00 EET
+  :area: =crates/ah-server/src/direct_upstream.rs= (=run_upload_worker=, =pay_session=); =crates/ah-server/src/session_adoption.rs= (=interrupt_persisted_running_sessions= at the hub's start)
+  :END:
+
+* Observed
+
+  Sessions launched with =ai --ah-lite --ah-name=<name>= run, but the hub does
+  not know them. From m4, at 10:5x on 2026-11-26:
+  - =ah session show --server macbook-2012 high-mem-server:hub-perf-lead@agent-upgrades=
+    answers =404=, and so does =home-pc:ra-db-routing@agent-upgrades=.
+  - =nixos-ci-bare-001:lu-m3@agent-upgrades= resolves.
+
+  All three were (re)launched around the hub's registration stall of 22:55 to
+  23:22, and the hub was restarted at 23:22.
+
+  Such a session runs invisibly: it has no WebUI page, its queue notices bounce
+  with =404=, and no manager can see it.
+
+** How many
+
+  For each host, the =ai --ah-lite= tmux panes (those with =@ai_ah_lite= set) were
+  compared with each session's outbox for the hub
+  (=<recordings>/<id>/upstream/macbook-2012.json=). =acked: 0= means the hub has
+  taken no record of the session.
+
+  | host              | ah-lite panes | id read | acked 0 |
+  |-------------------+---------------+---------+---------|
+  | nixos-ci-bare-001 |            32 |      32 |      31 |
+  | nixos-ci-bare-002 |            65 |      47 |      47 |
+  | nixos-ci-bare-003 |            43 |      29 |      29 |
+  | nixos-ci-bare-004 |             8 |       8 |       8 |
+  | high-mem-server   |            21 |      15 |      14 |
+  | home-pc           |            39 |      37 |      24 |
+  | gpu-server-002    |            10 |       9 |       8 |
+
+  That is 161 of the 177 live sessions whose id could be read. A pane's id could
+  not be read when its agent's environment did not carry =AH_SESSION_ID=. m4's 126
+  panes are not counted: their environment cannot be read there. macbook-2012
+  refused the SSH key, so it is not counted either.
+
+  The hub answered =404= within seconds for each of the four sampled sessions with
+  =acked: 0= (hub-perf-lead, ctf-p3, npc, promote-ct-heavy). It found the sessions
+  with =acked > 0=: lu-m3 as =running=; templates-saas and mcr-stege0 as
+  =interrupted=, although their panes are live.
+
+  No outbox of these sessions says it was given up (=abandoned=). They are still
+  owed, but never paid.
+
+** Why
+
+  nixos-ci-bare-001's daemon log from 04:29 to 11:00Z shows the mechanism:
+  - The worker for the hub registered =03c655a1= (lu-m3) again and again, and
+    =03f6fb05=. It registered no session whose id sorts later.
+  - Its 147 failures were all =error=Connection timeout=, on sessions =0032…= to
+    =051940cb=, whose backlogs it was uploading.
+
+  =run_upload_worker= takes the tracked sessions in session-id order. For each one
+  it registers the session and uploads its whole backlog before it goes on.
+
+  A transport failure or a timeout returns =Pass::Retry=. That stops the pass, as
+  =specs/Auto-Daemonization.md= AD-AREQ5 says: "A server that cannot be reached,
+  does not answer in time … stops the pass … since every session would fail the
+  same way." The next pass starts again at the first session.
+
+  An overloaded hub does not fail every request alike. A long append times out
+  while a registration goes through. So each pass reached the same few sessions
+  at the front of the order and timed out there. Every session sorted after them
+  stayed unregistered for as long as the hub stayed slow: the whole night, on
+  every host. hub-perf-lead's id starts with =f1e2=, near the end of the order.
+
+  The hub's restart adds to it. =interrupt_persisted_running_sessions= marks every
+  direct session =interrupted= at the hub's start ("a live origin registers it
+  again"). The registration that would restore a live one is the one that starves.
+  That is why live sessions read =interrupted= there.
+
+* Expected
+
+  - AD-AREQ1 and AD-AREQ2: a live session is registered with the server once the
+    server answers, without any action by the user.
+  - The operator's request of 2026-11-26 (through =agent-upgrades=):
+    - registration is retried until it succeeds;
+    - the session says =unregistered= in its status bar and in =ah session list=
+      until then;
+    - a hub restart keeps live sessions' registrations.
+
+* Fix
+
+  - =run_upload_worker= first registers every live session the connection has not
+    accepted yet, and only then uploads. A registration is one small request, and
+    it goes through on a slow hub.
+  - A pass that stops resumes after the session it stopped at (=pass_order=), so
+    every session is tried in turn.
+  - The outbox records =registered= once the server has accepted the session's
+    registration, so the daemon can show which live sessions a server does not
+    know yet.
+  - Test: =a_session_whose_upload_times_out_does_not_keep_later_sessions_unregistered=
+    in =crates/ah-server/tests/direct_upstream_m20.rs=.
+  - =specs/Auto-Daemonization.md= AD-AREQ5 is amended to match.
+
+* Not yet done
+
+  - The =unregistered= mark in =ah session list= and in the status bar.
+  - Keeping a live direct session =running= across the hub's restart until its
+    origin is heard from again. The hub's start deliberately interrupts every
+    direct session today (=session_adoption.rs=), so changing it is an operator's
+    decision. With the fix, the next pass of each origin's daemon registers its
+    live sessions again first.

@@ -805,7 +805,7 @@ pub async fn stream_permalink(
     // the stream (404 on an unknown / mismatched session).
     require_tenant_session_row(&state, &grant_tenant, &session_id).await?;
 
-    let after = params.get("after").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    let after = super::sessions::session_event_resume_cursor(&params, &headers)?;
     // External scopes force redaction server-side; internal (org_members)
     // grantees see the unredacted stream. This scope is decided from the grant
     // record (resolved from the `st` capability token), so a client cannot

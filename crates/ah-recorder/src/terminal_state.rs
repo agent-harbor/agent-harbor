@@ -8919,4 +8919,91 @@ mod tests {
             log.path.display()
         );
     }
+
+    /// Antigravity CLI (`agy`) under `TERM=tmux-256color` emits ECMA-48
+    /// `HPA` (`CSI Ps \``), `REP` (`CSI Ps b`), and `CBT` (`CSI Ps Z`) for
+    /// banner alignment, markdown table padding, and cursor-back differential
+    /// repaints. Dropping them desynchronizes the terminal model's cursor from
+    /// the real terminal so subsequent relative repaints wrap across the right
+    /// margin and corrupt rows.
+    #[test]
+    fn agy_cbt_hpa_and_rep_sequences_preserve_cursor_and_layout() {
+        let mut log = TestLog::new("agy_cbt_hpa_and_rep_sequences_preserve_cursor_and_layout");
+        let mut state = TerminalState::new_with_scrollback(10, 80, 100);
+
+        state.process_data(
+            concat!(
+                "\x1b[6`\u{2584}\u{2580}\u{2580}\u{2584} \x1b[7bAntigravity CLI\r\n",
+                "\x1b[5`\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580} \x1b[6buser@example.com\r\n",
+                "| Item | \x1b[9b| Status |\r\n",
+            )
+            .as_bytes(),
+        );
+
+        state.process_data(
+            concat!(
+                "0123456789012345678901234567890123456789012345678901234567890123456789",
+                "\x1b[9Z",
+                "\x1b[2KRewritten cleanly at column 0 without wrapping",
+                "\r\nNext line on row 4",
+            )
+            .as_bytes(),
+        );
+
+        state.process_data(
+            concat!(
+                "\r\n",
+                "prefix: ..............................................................",
+                "\x1b[8Z",
+                "REPLACED",
+            )
+            .as_bytes(),
+        );
+
+        let rows: Vec<String> = state
+            .parser()
+            .screen()
+            .rows(0, 80)
+            .take(6)
+            .map(|r| r.trim_end().to_string())
+            .collect();
+        log.record(&format!("rendered rows: {rows:#?}"));
+
+        assert_eq!(
+            rows[0],
+            "     \u{2584}\u{2580}\u{2580}\u{2584}        Antigravity CLI",
+            "HPA + REP align the first banner row; log {}",
+            log.path.display()
+        );
+        assert_eq!(
+            rows[1],
+            "    \u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}       user@example.com",
+            "HPA + REP align the second banner row; log {}",
+            log.path.display()
+        );
+        assert_eq!(
+            rows[2],
+            "| Item |          | Status |",
+            "REP pads markdown table columns; log {}",
+            log.path.display()
+        );
+        assert_eq!(
+            rows[3],
+            "Rewritten cleanly at column 0 without wrapping",
+            "CBT returns cursor to col 0 so repaint does not wrap; log {}",
+            log.path.display()
+        );
+        assert_eq!(
+            rows[4],
+            "Next line on row 4",
+            "subsequent row stays at row 4 without wrap shift; log {}",
+            log.path.display()
+        );
+        assert_eq!(
+            rows[5],
+            "prefix: REPLACED......................................................",
+            "CBT from col 70 lands on tab stop 8; log {}",
+            log.path.display()
+        );
+    }
 }

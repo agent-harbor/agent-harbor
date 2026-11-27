@@ -231,7 +231,14 @@ pub enum StatusWidgetAction {
     Command(String),
     /// Open this `http`/`https` link.
     Link(String),
+    /// Send this `agent-harbor://` intent with the plugin's Extension as its
+    /// origin (protocol 1.5, `specs/Intents.md` § A status row widget's
+    /// `intent` action). The layer, not the viewer, decides whether it runs.
+    Intent(String),
 }
+
+/// The longest intent URL an `intent` action may carry, in bytes.
+pub const INTENT_ACTION_URL_MAX_BYTES: usize = 2048;
 
 impl StatusWidgetAction {
     /// The action of an upsert's `action`; `None` for no action, an unknown
@@ -251,6 +258,19 @@ impl StatusWidgetAction {
             "link" => target(&action.href)
                 .filter(|href| href.starts_with("https://") || href.starts_with("http://"))
                 .map(Self::Link),
+            // Only an `agent-harbor://` URL of at most 2048 bytes; whether it
+            // is one of the intent forms the layer decides, and a URL it
+            // refuses then does nothing.
+            "intent" => action
+                .url
+                .as_deref()
+                .filter(|url| url.len() <= INTENT_ACTION_URL_MAX_BYTES)
+                .filter(|url| {
+                    url.get(..15)
+                        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("agent-harbor://"))
+                })
+                .filter(|url| !url.chars().any(char::is_control))
+                .map(|url| Self::Intent(url.to_string())),
             _ => None,
         }
     }

@@ -177,6 +177,17 @@ pub type QueueWriter = Arc<
 /// viewer reads it as "write the file yourself".
 pub const QUEUE_WRITER_UNCONFIGURED: &str = "queue writer not configured in this daemon";
 
+/// RA-M1b S2: the daemon-side callable that performs a wrapper's write to the
+/// session registry (`daemon.sqlite`) that a `SessionWrite` control request
+/// carries. Injected for the reason [`QueueWriter`] is (the registry code
+/// lives in `ah-cli`); the argument is the request's JSON payload and the `Ok`
+/// value the JSON reply, both defined by `ah-cli`'s `session_write`.
+pub type SessionWriter = QueueWriter;
+
+/// What a daemon with no session writer wired in answers `SessionWrite` with.
+/// The wrapper reads it as "write the registry yourself".
+pub const SESSION_WRITER_UNCONFIGURED: &str = "session writer not configured in this daemon";
+
 /// What a daemon with no upstream connection pool answers to
 /// `GetServerConnections` (an error, not an empty list, for the same reason as
 /// [`FLEET_RECONCILER_UNCONFIGURED`]).
@@ -756,6 +767,10 @@ pub struct ControlPeer {
     /// Performs `QueueWrite` requests. `None` on a daemon with no notification
     /// queue, which answers them with [`QUEUE_WRITER_UNCONFIGURED`].
     queue_writer: Option<QueueWriter>,
+    /// Performs `SessionWrite` requests (RA-M1b S2). `None` on a daemon with no
+    /// session registry writer, which answers them with
+    /// [`SESSION_WRITER_UNCONFIGURED`].
+    session_writer: Option<SessionWriter>,
     /// The primary-dashboard registry (M11, AUL-AREQ2). `None` on a daemon
     /// that keeps none, which answers `Dashboard` requests `unconfigured`.
     dashboards: Option<Arc<crate::dashboards::DashboardService>>,
@@ -773,6 +788,7 @@ impl ControlPeer {
             desktop: None,
             fleet_status: None,
             queue_writer: None,
+            session_writer: None,
             dashboards: None,
         }
     }
@@ -789,6 +805,7 @@ impl ControlPeer {
             desktop: None,
             fleet_status: None,
             queue_writer: None,
+            session_writer: None,
             dashboards: None,
         }
     }
@@ -884,6 +901,14 @@ impl ControlPeer {
         self
     }
 
+    /// Perform `SessionWrite` requests with `writer` (RA-M1b S2: the daemon is
+    /// the registry's only writer). A connection without one answers them
+    /// [`SESSION_WRITER_UNCONFIGURED`].
+    pub fn with_session_writer(mut self, writer: Option<SessionWriter>) -> Self {
+        self.session_writer = writer;
+        self
+    }
+
     /// Serve `Dashboard` requests from `dashboards`, the daemon's one shared
     /// registry (M11). A connection without one answers them `unconfigured`.
     pub fn with_dashboards(
@@ -916,6 +941,33 @@ async fn answer_queue_write(
         Err(e) => ControlResponse::internal(
             request.request_id,
             &format!("encode QueueWrite result: {e}"),
+        ),
+    }
+}
+
+/// Perform a wrapper's session-registry write and wrap the answer. The reply's
+/// `result_json` is a JSON `Result<serde_json::Value, String>`: the writer's
+/// JSON reply on `Ok`, and on `Err` why the daemon could not even attempt it.
+async fn answer_session_write(
+    request: &ah_core::control_plane_wire::SessionWriteWireRequest,
+    control_peer: &ControlPeer,
+) -> ControlResponse {
+    let result: Result<serde_json::Value, String> = match control_peer.session_writer.as_ref() {
+        Some(write) => write(request.payload_json.clone()).await.and_then(|raw| {
+            serde_json::from_slice(&raw).map_err(|e| format!("decode the session write reply: {e}"))
+        }),
+        None => Err(SESSION_WRITER_UNCONFIGURED.to_string()),
+    };
+    match serde_json::to_vec(&result) {
+        Ok(result_json) => {
+            ControlResponse::SessionWrite(ah_core::control_plane_wire::SessionWriteWireResponse {
+                request_id: request.request_id,
+                result_json,
+            })
+        }
+        Err(e) => ControlResponse::internal(
+            request.request_id,
+            &format!("encode SessionWrite result: {e}"),
         ),
     }
 }
@@ -1628,6 +1680,14 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
             send(&writer, response).await;
             continue;
         }
+        // RA-M1b S2: a wrapper's session-registry write, likewise past the
+        // steering gate: the write names a session, and a sandboxed agent
+        // must not edit another session's row.
+        if let ControlRequest::SessionWrite(r) = &req {
+            let response = answer_session_write(r, &control_peer).await;
+            send(&writer, response).await;
+            continue;
+        }
         // Account Limits AL2c: likewise for a capture wrapper's limit-ingest
         // capability, which only an attested unsandboxed launcher obtains.
         if let ControlRequest::MintSessionCapability(r) = &req {
@@ -2036,9 +2096,14 @@ fn steering_request(req: &ControlRequest) -> Option<(u64, SteeringKind)> {
         // input, or retract a stall notice the supervisor needs. The legitimate
         // callers are the viewers (`ah` launchers, recorders, reviewers), which
         // create sandboxes and so are not inside one; a viewer that is inside
-        // one is refused, and falls back to the direct write the sandbox then
-        // denies, as it did before this request existed.
+        // one is refused with a typed failure (RA-M1b S4), which no client answers
+        // by writing the file itself.
         ControlRequest::QueueWrite(r) => Some((r.request_id, SteeringKind::QueueWrite)),
+        // RA-M1b S2: a wrapper's session-registry write names a session and
+        // changes its row; the legitimate callers are the launchers, which
+        // create sandboxes and so are not inside one. A wrapper that is inside
+        // one is refused with a typed failure, not a fallback to the direct write.
+        ControlRequest::SessionWrite(r) => Some((r.request_id, SteeringKind::SessionWrite)),
         // ── Outside the gate, one stated verdict each ───────────────────
         //
         // Every variant below carries its own reason, not a position in a
@@ -2249,6 +2314,7 @@ enum SteeringKind {
     McpConfig,
     SaveDraft,
     PrepareWorkspace,
+    SessionWrite,
 }
 
 impl SteeringKind {
@@ -2281,6 +2347,7 @@ impl SteeringKind {
             Self::McpConfig => "SetMcpConfigPath",
             Self::SaveDraft => "SaveDraftTask",
             Self::PrepareWorkspace => "PrepareWorkspace",
+            Self::SessionWrite => "SessionWrite",
         }
     }
 
@@ -2388,12 +2455,41 @@ impl SteeringKind {
                 })
             }
             Self::QueueWrite => {
-                let result: Result<serde_json::Value, String> = Err(reason);
+                // RA-M1b S4: a typed refusal that is not "write it yourself".
+                // As an `Err(string)` the client read the gate as a daemon that
+                // is down and wrote the file itself, so the gate held only as
+                // far as the sandbox hid the file. `Failed` is the daemon's
+                // answer for a write it will not perform and the caller must
+                // not retry directly (`RefusalKind::falls_back_to_direct_write`).
+                let reply = ah_notification_routing::queue_forward::QueueWriteReply::Refused {
+                    kind: ah_notification_routing::queue_forward::RefusalKind::Failed,
+                    message: format!("denied by the control socket's gate: {reason}"),
+                };
+                let result: Result<serde_json::Value, String> =
+                    serde_json::to_value(&reply).map_err(|error| error.to_string());
                 ControlResponse::QueueWrite(QueueWriteWireResponse {
                     request_id,
                     result_json: serde_json::to_vec(&result)
                         .unwrap_or_else(|error| error.to_string().into_bytes()),
                 })
+            }
+            Self::SessionWrite => {
+                // RA-M1b S4, as for `QueueWrite`: the registry write and the
+                // proxy ledger's writes (the same request) both read
+                // `{"Failed":{"message":..}}` as a failure of the operation,
+                // not as a daemon to bypass.
+                let result: Result<serde_json::Value, String> = Ok(serde_json::json!({
+                    "Failed": {
+                        "message": format!("denied by the control socket's gate: {reason}")
+                    }
+                }));
+                ControlResponse::SessionWrite(
+                    ah_core::control_plane_wire::SessionWriteWireResponse {
+                        request_id,
+                        result_json: serde_json::to_vec(&result)
+                            .unwrap_or_else(|error| error.to_string().into_bytes()),
+                    },
+                )
             }
             Self::CleanupWorkspace => {
                 let result: Result<(), String> = Err(reason);
@@ -3046,6 +3142,17 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
                 ControlResponse::internal(
                     r.request_id,
                     "queue writes are answered only by the connection loop",
+                ),
+            )
+            .await;
+        }
+        ControlRequest::SessionWrite(r) => {
+            // Answered by the connection loop, which carries the writer.
+            send(
+                &writer,
+                ControlResponse::internal(
+                    r.request_id,
+                    "session writes are answered only by the connection loop",
                 ),
             )
             .await;

@@ -187,6 +187,7 @@ pub fn session_from_fleet(entry: &FleetSession) -> Session {
         head_snapshot: None,
         activity: Default::default(),
         priority: Default::default(),
+        origin_front_end: entry.origin_front_end.clone(),
         // The lifecycle index carries no launch label. Nothing is withheld in
         // the `withheld` sense either: the index lacks the prompt and the
         // working directory, and the server's own view supplies them.
@@ -712,6 +713,7 @@ mod tests {
             created_at: Some(chrono::Utc::now()),
             updated_at: None,
             ended_at: None,
+            origin_front_end: Default::default(),
         }
     }
 

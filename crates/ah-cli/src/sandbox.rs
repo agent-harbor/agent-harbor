@@ -2670,8 +2670,16 @@ impl SandboxRunArgs {
                 // this preservation step the LD_PRELOAD shim inside the
                 // sandbox cannot reach the daemon's unix socket and every
                 // path operation fails with EIO.
+                //
+                // A sandbox started by a process bound to an interpose branch
+                // (`ah branch exec`) keeps that binding for what it runs, so
+                // the directory holding the branch's daemon endpoint (and the
+                // branch view beside it) must survive the same way.
                 let agentharborfs_interpose_runtime_dir =
-                    std::env::var("AGENTHARBORFS_INTERPOSE_RUNTIME_DIR").ok().filter(|s| !s.is_empty());
+                    std::env::var("AGENTHARBORFS_INTERPOSE_RUNTIME_DIR")
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                        .or_else(inherited_interpose_runtime_dir);
 
                 ProcessConfig {
                     command,
@@ -5086,140 +5094,32 @@ async fn prepare_workspace_with_fallback_owned(
             ));
         }
         FsProviderArg::Auto => {
-            // Auto mode: Try providers in order of preference: AgentHarborFS -> ZFS -> Btrfs -> Git
-            tracing::info!(
-                target: "ah::sandbox::provider",
-                workspace_path = %workspace_path.display(),
-                "Auto-detecting best available filesystem snapshot provider"
-            );
-
-            {
-                tracing::debug!(
-                    target: "ah::sandbox::agentharborfs",
-                    "Probing AgentHarborFS provider availability (auto mode)"
+            // `auto` is the shared selection (WA3b G1-1, A7): the provider
+            // `resolve_workspace_prepare_fs_snapshots` picks from the same
+            // probe every other launcher uses, prepared by that provider's
+            // explicit arm above. No private cascade: a failure of the chosen
+            // provider is reported with every probed provider's notes and is
+            // not replaced by the next one
+            // (`specs/CLI-FS-Snapshot-Provider-Selection.md` § Selection).
+            let capabilities = ah_fs_snapshots::probe_all_providers(native_source)
+                .map_err(|err| anyhow::anyhow!("probe the snapshot providers: {err}"))?;
+            if let Some(chosen) = sandbox_auto_choice(&capabilities) {
+                tracing::info!(
+                    target: "ah::sandbox::provider",
+                    workspace_path = %workspace_path.display(),
+                    provider = ?chosen,
+                    "Auto-selected the filesystem snapshot provider through the shared selection"
                 );
-                let provider = ah_fs_snapshots::AgentHarborFsProvider::new();
-                let capabilities = provider.detect_capabilities(workspace_path);
-
-                tracing::debug!(
-                    target: "ah::sandbox::agentharborfs",
-                    capability_score = capabilities.score,
-                    supports_cow_overlay = capabilities.supports_cow_overlay,
-                    "AgentHarborFS capability probe result"
-                );
-
-                if capabilities.score > 0 {
-                    let mode = WorkingCopyMode::Isolated;
-                    tracing::debug!(
-                        target: "ah::sandbox::agentharborfs",
-                        mode = ?mode,
-                        "Trying AgentHarborFS workspace preparation mode"
-                    );
-                    match provider.prepare_writable_workspace(workspace_path, mode) {
-                        Ok(workspace) => {
-                            tracing::info!(
-                                target: "ah::sandbox::agentharborfs",
-                                provider = "AgentHarborFS",
-                                mode = ?workspace.working_copy,
-                                exec_path = %workspace.exec_path.display(),
-                                cleanup_token = %workspace.cleanup_token,
-                                transport = if cfg!(target_os = "linux") { "fuse" } else { "interpose" },
-                                agentharborfs_socket = ?agentharborfs_socket,
-                                "Successfully auto-selected AgentHarborFS provider for sandbox"
-                            );
-                            return Ok(SandboxPreparedWorkspace::with_provider(
-                                workspace, provider,
-                            ));
-                        }
-                        Err(err) => {
-                            tracing::debug!(
-                                target: "ah::sandbox::agentharborfs",
-                                error = %ErrorChain(&err),
-                                "AgentHarborFS provider failed (auto-detect will try next provider)"
-                            );
-                        }
-                    }
-                }
-            }
-
-            #[cfg(feature = "zfs")]
-            {
-                let workspace_path = native_source;
-                tracing::debug!("Trying ZFS provider (auto mode)");
-                let provider = ah_fs_snapshots::ZfsProvider::new();
-                let capabilities = provider.detect_capabilities(workspace_path);
-
-                if capabilities.score > 0 {
-                    let mode = WorkingCopyMode::Isolated;
-                    tracing::debug!(mode = ?mode, "Trying ZFS workspace preparation mode");
-                    match prepare_durable_zfs_workspace(workspace_path, mode, branch_id).await {
-                        Ok(workspace) => {
-                            tracing::info!(
-                                provider = "ZFS",
-                                mode = ?workspace.working_copy,
-                                "Successfully prepared ZFS workspace (auto-selected)"
-                            );
-                            return Ok(workspace);
-                        }
-                        Err(err) => {
-                            tracing::debug!("ZFS provider failed: {}", err);
-                        }
-                    }
-                }
-            }
-
-            #[cfg(feature = "btrfs")]
-            {
-                let workspace_path = native_source;
-                tracing::debug!("Trying Btrfs provider (auto mode)");
-                let provider = ah_fs_snapshots::BtrfsProvider::new();
-                let capabilities = provider.detect_capabilities(workspace_path);
-
-                if capabilities.score > 0 {
-                    let mode = WorkingCopyMode::Isolated;
-                    tracing::debug!(mode = ?mode, "Trying Btrfs workspace preparation mode");
-                    match provider.prepare_writable_workspace(workspace_path, mode) {
-                        Ok(workspace) => {
-                            tracing::info!(
-                                provider = "Btrfs",
-                                mode = ?workspace.working_copy,
-                                "Successfully prepared Btrfs workspace (auto-selected)"
-                            );
-                            return Ok(SandboxPreparedWorkspace::with_provider(
-                                workspace, provider,
-                            ));
-                        }
-                        Err(err) => {
-                            tracing::debug!("Btrfs provider failed: {}", err);
-                        }
-                    }
-                }
-            }
-
-            {
-                tracing::debug!("Trying Git provider (auto mode)");
-                let provider = ah_fs_snapshots::GitProvider::new();
-                let capabilities = provider.detect_capabilities(workspace_path);
-
-                if capabilities.score > 0 {
-                    match provider
-                        .prepare_writable_workspace(workspace_path, WorkingCopyMode::Isolated)
-                    {
-                        Ok(workspace) => {
-                            tracing::info!(
-                                provider = "Git",
-                                mode = ?workspace.working_copy,
-                                "Successfully prepared Git workspace (auto-selected)"
-                            );
-                            return Ok(SandboxPreparedWorkspace::with_provider(
-                                workspace, provider,
-                            ));
-                        }
-                        Err(err) => {
-                            tracing::debug!("Git provider failed: {}", err);
-                        }
-                    }
-                }
+                return Box::pin(prepare_workspace_with_fallback_owned(
+                    workspace_path,
+                    chosen,
+                    agentharborfs_socket,
+                    branch_id,
+                    path_policy,
+                    Some(native_source),
+                ))
+                .await
+                .map_err(|err| auto_selection_failure(chosen, err, &capabilities));
             }
         }
     }
@@ -5235,6 +5135,156 @@ async fn prepare_workspace_with_fallback_owned(
             cleanup_token: ah_fs_snapshots::generate_unique_id(),
         },
     ))
+}
+
+/// The directory holding the daemon endpoint of the interpose branch this
+/// process is confirmed bound to (`ah branch exec`), for a sandbox started
+/// here to keep reachable: its command stays bound
+/// (`specs/CLI/snapshot.md` § `ah branch exec`, "Branches isolated by process
+/// interposition"). `None` outside an interpose branch.
+#[cfg(target_os = "linux")]
+fn inherited_interpose_runtime_dir() -> Option<String> {
+    use crate::branch_context::{BranchView, ViewPresence};
+    let BranchView::Interposed(view) = crate::branch_context::inherited_branch_view()? else {
+        return None;
+    };
+    if crate::branch_context::interpose_presence(&view) != ViewPresence::Inside {
+        return None;
+    }
+    view.endpoint.parent().map(|dir| dir.to_string_lossy().into_owned())
+}
+
+/// The provider `ah sandbox --fs-snapshots auto` prepares with, from the
+/// probe of every compiled-in provider: the winner of the shared selection
+/// (`ah_fs_snapshots::select_best_provider_index`) mapped through
+/// [`crate::agent::workspace::resolve_workspace_prepare_fs_snapshots`], as
+/// `ah agent workspace prepare` and `ah branch create` resolve it. `None`
+/// when no provider is usable here: the sandbox then runs in place.
+fn sandbox_auto_choice(
+    capabilities: &[ah_fs_snapshots::ProviderCapabilities],
+) -> Option<FsSnapshotsType> {
+    let best = &capabilities[ah_fs_snapshots::select_best_provider_index(capabilities)?];
+    let best_cow = match best.kind {
+        SnapshotProviderKind::Zfs => Some(FsSnapshotsType::Zfs),
+        SnapshotProviderKind::Btrfs => Some(FsSnapshotsType::Btrfs),
+        SnapshotProviderKind::AgentHarborFs => Some(FsSnapshotsType::AgentHarborFs),
+        _ => None,
+    };
+    let (chosen, diagnostic) = crate::agent::workspace::resolve_workspace_prepare_fs_snapshots(
+        FsSnapshotsType::Auto,
+        WorkingCopyMode::Isolated,
+        best_cow,
+    );
+    if let Some(diagnostic) = diagnostic {
+        tracing::warn!(target: "ah::sandbox::provider", "{diagnostic}");
+    }
+    Some(chosen)
+}
+
+/// The error of an `auto` preparation whose chosen provider failed: that
+/// failure, and every probed provider's score and notes (A7: "`auto` reports
+/// the top-ranked provider's failure").
+fn auto_selection_failure(
+    chosen: FsSnapshotsType,
+    err: anyhow::Error,
+    capabilities: &[ah_fs_snapshots::ProviderCapabilities],
+) -> anyhow::Error {
+    let probed: Vec<String> = capabilities
+        .iter()
+        .map(|caps| {
+            format!(
+                "{:?} (score {}): {}",
+                caps.kind,
+                caps.score,
+                caps.notes.join("; ")
+            )
+        })
+        .collect();
+    err.context(format!(
+        "--fs-snapshots auto selected {} through the shared selection, and it failed; \
+         probed providers: {}",
+        chosen.as_config_str(),
+        probed.join(" | ")
+    ))
+}
+
+#[cfg(test)]
+mod wa3b_auto_tests {
+    use super::*;
+
+    fn caps(
+        kind: SnapshotProviderKind,
+        score: u8,
+        note: &str,
+    ) -> ah_fs_snapshots::ProviderCapabilities {
+        ah_fs_snapshots::ProviderCapabilities {
+            kind,
+            score,
+            supports_cow_overlay: score > 10,
+            notes: vec![note.to_string()],
+            metadata: std::collections::HashMap::new(),
+        }
+    }
+
+    /// WA3b G1-1: for the same capability list, `ah sandbox`'s `auto`
+    /// prepares with the provider the shared resolution returns, and a
+    /// failure of that provider is reported with every probed provider's
+    /// notes rather than replaced by the next one. Red before: the `auto`
+    /// arm tried AgentHarborFS, then ZFS, Btrfs and Git in its own order,
+    /// and swallowed each failure.
+    #[test]
+    fn wa3b_sandbox_auto_composes_the_shared_selection() {
+        let probed = vec![
+            caps(SnapshotProviderKind::Zfs, 90, "zfs dataset tank/ws"),
+            caps(SnapshotProviderKind::Btrfs, 0, "not a btrfs subvolume"),
+            caps(
+                SnapshotProviderKind::AgentHarborFs,
+                80,
+                "agentharborfs fuse mount",
+            ),
+            caps(SnapshotProviderKind::Git, 10, "git repository"),
+        ];
+        let best_cow =
+            match &probed[ah_fs_snapshots::select_best_provider_index(&probed).unwrap()].kind {
+                SnapshotProviderKind::Zfs => Some(FsSnapshotsType::Zfs),
+                other => panic!("unexpected winner {other:?}"),
+            };
+        let shared = crate::agent::workspace::resolve_workspace_prepare_fs_snapshots(
+            FsSnapshotsType::Auto,
+            WorkingCopyMode::Isolated,
+            best_cow,
+        )
+        .0;
+        assert_eq!(sandbox_auto_choice(&probed), Some(shared));
+        assert_eq!(shared, FsSnapshotsType::Zfs);
+
+        // Only Git usable: the shared resolution's Git, not in place.
+        let git_only = vec![
+            caps(SnapshotProviderKind::AgentHarborFs, 0, "no mount"),
+            caps(SnapshotProviderKind::Git, 10, "git repository"),
+        ];
+        assert_eq!(sandbox_auto_choice(&git_only), Some(FsSnapshotsType::Git));
+        // Nothing usable: in place.
+        let none = vec![caps(SnapshotProviderKind::Git, 0, "not a repository")];
+        assert_eq!(sandbox_auto_choice(&none), None);
+
+        let report = format!(
+            "{:#}",
+            auto_selection_failure(
+                FsSnapshotsType::Zfs,
+                anyhow::anyhow!("zfs clone refused"),
+                &probed
+            )
+        );
+        assert!(report.contains("zfs clone refused"), "{report}");
+        for caps in &probed {
+            assert!(
+                report.contains(&caps.notes[0]),
+                "{report} names {:?}",
+                caps.kind
+            );
+        }
+    }
 }
 
 /// Plan the path-preserving bind of a snapshot or branch inside this sandbox
@@ -6350,7 +6400,7 @@ pub(crate) fn seatbelt_path_forms(path: &Path) -> Vec<PathBuf> {
 /// `AH_SANDBOX_TOOLS_DIR` variable, an app bundle's own directory, the
 /// directory compiled into this build).
 #[cfg(target_os = "macos")]
-fn discover_sandbox_tools_dir() -> Option<PathBuf> {
+pub(crate) fn discover_sandbox_tools_dir() -> Option<PathBuf> {
     if let Some(dir) = exec_image_compat::sandbox_tools_dir() {
         tracing::debug!(sandbox_tools_dir = %dir.display(), "Discovered sandbox-tools");
         return Some(dir);

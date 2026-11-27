@@ -2157,10 +2157,21 @@ which is design and replaceable.
     the 5-hour limit for verified Ultra accounts is recorded by AL48
     ([Account-Limits-Dashboard.md § Accounts with no 5-hour limit](Account-Limits-Dashboard.md#accounts-with-no-5-hour-limit-al48-operator-2026-11-03),
     from the Anthropic announcement of 2026-10-30) and restated by the operator on 2026-11-17, and
-    which of the fleet's accounts are verified is not established here; proxy-hosted sessions only). In the replay of the recorded series
-    ten of 29 accounts have no usable 5-hour reading and are held at the shipped cap of 2, which is
-    the main cause of the misses of `MAS-AREQ7` measures (a), (b) and (d) at cap 25 with admission
-    on (EWS6, 2026-11-16).
+    which of the fleet's accounts are verified is not established here; proxy-hosted sessions only).
+    The baseline the measures compare with is the behavior before the weekly gate: the interim rule
+    of `OD-40`, which gave an account with no window of 24 hours or less and a fresh weekly reading
+    the configured cap with no weekly test, and the shipped cap of 2 otherwise. In the replay of the
+    recorded series (`X15`) ten of 29 accounts have no usable 5-hour reading (no `rolling_5h`
+    spending that the replay can fit a rate to; the series carries no 5-hour marker, so the replay
+    gives them no `rolling_5h` row, their derived 5-hour state is `unknown` and the weekly gate
+    decides them while their weekly reading is fresh). The replay measures the baseline through the
+    library as the weekly rule with no reserve (`R0` = 0 and no floor), which refuses only within
+    about one point of the weekly limit and reproduces the interim rule's `MAS-AREQ7` numbers of
+    EWS6 exactly; at the fleet's cap of 25 it interrupts 11.3 sessions per account-week of those
+    accounts and 96.8% of the sessions bound to them end before the weekly limit (EWS9 Notes of
+    2026-11-26). Before the interim rule these accounts were held at the shipped cap of 2, which
+    was the main cause of the misses of `MAS-AREQ7` measures (a), (b) and (d) at cap 25 with
+    admission on (EWS6, 2026-11-16).
   - _Rationale_: An account with no 5-hour limit can take far more concurrent sessions than one
     with it, so a cap of 2 starves it and the expiry ordering that depends on it; but its only
     binding limit is the weekly one, and a burst of sessions that exhausts the week before they
@@ -4671,9 +4682,17 @@ of half a day is the grid point the operator chose from it on 2026-11-17 ([desig
 
 **Experiment `X15`** (same rules as [Experiments](#mas-experiments); for `MAS-AREQ9`): replay the
 recorded series through the simulator with the weekly gate for the accounts whose 5-hour state is
-`absent`, with the fail-safe cap for them at 25, 50 and 100 and the reserve `R` at 5%, 10% and 20%, and
+`absent`, with the fail-safe cap for them at 25, 50 and 100 and the reserve `R0` at 5%, 10% and 20%, and
 report the measures of `MAS-AREQ9`, the interrupted sessions per account-week at a weekly limit, and
-the measures (a), (b), (d) of `MAS-AREQ7`. The live evidence comes first: which accounts report no
+the measures (a), (b), (d) of `MAS-AREQ7`, against the baseline of `MAS-AREQ9` at the same cap. The
+recorded series carries no 5-hour marker, so the replay treats an account as having no 5-hour
+limit when it has no usable `rolling_5h` reading (the replay fits no 5-hour rate to it and gives
+it no `rolling_5h` row): its derived 5-hour state is then `unknown` with no window of 24 hours or
+less, which the weekly gate decides exactly as an `absent` one (`MAS-INV31`). The fail-safe cap is
+the agent's one configured `max-concurrent-per-account` (`OD-40`), so the 5-hour-limited accounts
+of the replay take it too. Measure (b) counts every new session bound to such an account, and a
+session still live when the series ends counts as ended before the limit; measure (c) is checked
+against the rule computed independently of the library from each candidate's reading. The live evidence comes first: which accounts report no
 5-hour window, since when, and how their live session count exceeds the configured cap of 25 (the
 proxy's Prometheus keeps 15 days).
 
@@ -4793,7 +4812,7 @@ measure numbers are proposals; `OD-37` and `OD-40` are decided (rows below).
 
 | Row   | Decision                                          | Recommended default (proposed — pending operator)                                                                                                                                                                                                                                                                                                                                                              | Why                                                                                                                                                                                                                                                                  |
 | ----- | ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| OD-36 | The measure numbers of `MAS-AREQ9`                | Interrupted sessions at most half the baseline per account-week; at least 95% of admitted sessions end before the weekly limit; zero refuse-all bindings with headroom                                                                                                                                                                                                                                         | The baseline is not measured yet; `X15` measures it before the numbers are fixed                                                                                                                                                                                     |
+| OD-36 | The measure numbers of `MAS-AREQ9`                | Interrupted sessions at most half the baseline per account-week; at least 95% of admitted sessions end before the weekly limit; zero refuse-all bindings with headroom                                                                                                                                                                                                                                         | `X15` measures the baseline (`MAS-AREQ9` _Baseline_) and the grid; the operator fixes the numbers on them                                                                                                                                                            |
 | OD-37 | The weekly reserve `R`                            | **Decided by the operator on 2026-11-17, as a rule.** `R(T_r) = R0 · taper(T_r)`, with `R0` = 10% of the weekly capacity; `taper` = 1 while more than 48 h remain to the weekly reset, falling linearly to 0 at 6 h before it, and 0 from then on. The floor of one hour of the account's observed live burn applies only while `R(T_r) > 0`, so it reaches 0 too. 48 h and 6 h are proposals, tuned by `X15`. | The reserve is a margin for estimator error and for sessions that run longer than expected, but the quota unspent at the weekly reset is the loss this campaign exists to remove, so the reserve must not be a reason to leave quota unspent near the reset (below). |
 | OD-38 | Does the gate also read the plan tier             | No: the 5-hour state read from the telemetry decides; the plan tier is shown, never decisive                                                                                                                                                                                                                                                                                                                   | The tier field can be wrong or stale (`MAS-AREQ6` reads it for entitlement); an absent 5-hour row is direct evidence                                                                                                                                                 |
 | OD-39 | What "complete a session" means for the estimator | A session completes when it ends before its account's weekly limit; its expected duration is the estimator's p80 for the agent and project, the campaign slot length when known                                                                                                                                                                                                                                | The operator's risk is that none completes before the weekly limit; a session that ends at the limit is interrupted                                                                                                                                                  |
@@ -6266,8 +6285,8 @@ _Serves: `RAR-AREQ3`, `RAR-AREQ4`, `RAR-AREQ5`_
 
 When a task starts in a multi-repository workspace, it is typically received first by a
 [Manager session](Manager-Agent.md), which may reduce the set of repositories in the workspace
-(via sub-session `repositories` grants or execution-profile session views; see
-[Workspace-Repositories.md §Full workspace starting points and session views](Workspace-Repositories.md#full-workspace-starting-points-and-session-views))
+(via sub-session `repositories` grants or execution-profile session subsets; see
+[Workspace-Repositories.md §Full workspace starting points and session subsets](Workspace-Repositories.md#full-workspace-starting-points-and-session-subsets))
 so implementation agents see only the repositories relevant to their work while excluded
 repositories are parked in `<session-root>/.ah-parked/<repo-id>` and hidden by the sandbox.
 

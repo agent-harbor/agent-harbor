@@ -32,7 +32,8 @@ def classify(argv, exe):
         return "proxy"
     if any(a.startswith("__ah-supervise") for a in argv):
         return "supervisor"
-    if "server" in argv and "start" in argv:
+    # `ah server start`, or `ah daemon serve --daemon-child` for a daemon started on demand.
+    if ("server" in argv and "start" in argv) or ("daemon" in argv and "serve" in argv):
         return "daemon"
     if len(argv) > 1 and argv[1] == "claude":
         return "inner" if "--no-record" in argv else "wrapper"

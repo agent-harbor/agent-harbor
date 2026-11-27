@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# extension.toml - the bundled eBay site pack (specs/Extensions.md,
+# "Site packs", SITE-AREQ2 and SITE-AREQ4; milestone SP4 of
+# milestones/2026-11-17-Site-Packs.milestones.org).
+#
+# eBay's User Agreement forbids agents: section 3, "Using eBay", bars using
+# "any robot, spider, scraper, data mining tools, data gathering and
+# extraction tools, or other automated means (including, without limitation
+# buy-for-me agents, LLM-driven bots, or any end-to-end flow that attempts to
+# place orders without human review) to access our Services for any purpose,
+# except with the prior express permission of eBay" (the agreement effective
+# 2026-06-28, read on 2026-11-26). So the pack ships `forbids-agents`, which
+# makes eBay `operator-only`: enabling the pack writes that mode into every
+# browser profile, agents send eBay no request at all and only read the alert
+# mail eBay sends (README.md), and its health check does not run.
+#
+# Bundled, so signed; disabled until a person enables it (no
+# `default_enabled`).
+name = "ebay"
+title = "eBay"
+version = "1.0.0"
+description = "eBay as a site pack: operator-only, because eBay's terms forbid agents. Agents read eBay's saved-search and price alert mail; the site is the person's."
+readme = "README.md"
+
+[[site_packs]]
+name = "ebay"
+title = "eBay"
+class = "marketplace"
+domains = [
+  "ebay.com",
+  "ebay.co.uk",
+  "ebay.de",
+  "ebay.fr",
+  "ebay.it",
+  "ebay.es",
+  "ebay.nl",
+  "ebay.be",
+  "ebay.at",
+  "ebay.ch",
+  "ebay.ie",
+  "ebay.pl",
+  "ebay.ca",
+  "ebay.com.au",
+]
+login = "interactive"
+terms_posture = "forbids-agents"
+terms_url = "https://www.ebay.com/help/policies/member-behaviour-policies/user-agreement?id=4259"
+fixtures = ["fixtures"]
+health_check = { script = "read-item", url = "https://www.ebay.com/" }
+
+[[site_packs.scripts]]
+name = "read-item"
+path = "scripts/read-item.js"
+description = "Read one listing page (title, price, condition) that an eBay alert mail links to. Read-only; refused while eBay is operator-only, which is how the pack ships."

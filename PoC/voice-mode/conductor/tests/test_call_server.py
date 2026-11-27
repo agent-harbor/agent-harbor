@@ -15,6 +15,8 @@ is played and no microphone is opened.
 """
 
 import asyncio
+import time
+import contextlib
 import io
 
 from aiohttp import ClientSession, WSMsgType
@@ -37,8 +39,9 @@ def brief(kind):
 
 
 class Harness:
-    def __init__(self, talker_server, stt_texts=(), script=None, detector=None, **server_kw):
+    def __init__(self, talker_server, stt_texts=(), script=None, detector=None, brain=None, **server_kw):
         self.talker_server = talker_server
+        self.brain = brain  # a factory of the call's brain (FakeBrainClient), or None
         self.stt_texts = list(stt_texts)
         self.script = script or {}
         self.detector = detector  # a factory; default ScriptedDetector(script)
@@ -52,7 +55,8 @@ class Harness:
         talker = RealtimeTalker(self.talker_server.url, instructions="x")
         await talker.connect()
         args = parse_args(["--note-grace", "0.3"])
-        return Parts(args=args, talker=talker, stt=FakeSTT(self.stt_texts), brain=None,
+        return Parts(args=args, talker=talker, stt=FakeSTT(self.stt_texts),
+                     brain=self.brain() if self.brain else None,
                      detector=self.detector() if self.detector else ScriptedDetector(self.script),
                      timeline=Timeline(out=io.StringIO()))
 
@@ -69,7 +73,7 @@ class Harness:
     async def page(self):
         ws = await self.http.ws_connect(self.server.make_url("/call-demo/ws"))
         hello = await ws.receive_json(timeout=5)
-        assert hello == {"type": "hello", "kinds": ["urgent", "call_request"]}
+        assert hello["type"] == "hello" and hello["kinds"] == ["urgent", "call_request"]
         return ws
 
 
@@ -102,7 +106,8 @@ async def test_vuc_d1_ring_reaches_every_page_and_decline_captures_nothing():
         for ws in (a, b):
             ended = await next_json(ws, "ring_ended")
             assert ended == {"type": "ring_ended", "call_id": ring_a["call_id"], "outcome": "declined"}
-        assert h.factory_calls == 0 and talker.sessions == []
+        # Nothing was captured: no audio reached the talker (warmed while it rang).
+        assert all(i[0] != "user_audio" for sess in talker.sessions for i in sess.items)
         assert h.call_server.calls[0]["outcome"] == "declined"
         await a.close()
         await b.close()
@@ -139,6 +144,289 @@ async def test_vuc_d1_answer_hear_and_hang_up():
             assert h.call_server.calls[0]["ended"] == "client_closed"
             await page.close()
             await other.close()
+
+
+async def test_vuc_d1_the_thinking_assistants_finding_reaches_the_answering_page():
+    # Window 2 (2026-11-26): the record held two findings, the page's box none.
+    # Two pages are open, as in that window; the finding goes to the one that answered.
+    from brain_client import FakeBrainClient
+
+    async with Server("subset", canned="Let me check that.") as talker:
+        talker.args.speed = 20.0
+        async with Harness(talker, stt_texts=["Has it merged?"], script={5: "start", 30: "end"},
+                           brain=lambda: FakeBrainClient(["It merged at noon."], delay=0.2)) as h:
+            other, page = await h.page(), await h.page()
+            await page.send_json({"type": "stage", "kind": "urgent"})
+            ring = await next_json(page, "ring")
+            await page.send_json({"type": "answer", "call_id": ring["call_id"]})
+            await next_json(page, "transcript")  # the opening
+            for _ in range(60):
+                await page.send_bytes(bytes(FRAME_BYTES))
+                await asyncio.sleep(0.01)
+            async def silence():
+                while True:
+                    await page.send_bytes(bytes(FRAME_BYTES))
+                    await asyncio.sleep(0.02)
+            mic = asyncio.create_task(silence())
+            finding = await next_json(page, "finding", timeout=20)
+            mic.cancel()
+            assert finding == {"type": "finding", "turn": 1, "text": "It merged at noon."}
+            await page.send_json({"type": "hangup"})
+            await next_json(page, "ended")
+            await page.close()
+            await other.close()
+
+
+async def test_vuc_d1_the_talker_is_warmed_while_the_call_rings():
+    # Operator, 2026-11-26: warm the talker when the call starts ringing, so the
+    # opening is not cold. The talker connects and prefills the brief at ring
+    # time; nothing is captured until Answer, and the brief is not sent twice.
+    async with Server("subset", canned="Hello.") as talker:
+        talker.args.speed = 20.0
+        async with Harness(talker) as h:
+            page = await h.page()
+            await page.send_bytes(bytes(FRAME_BYTES) * 5)  # audio before the answer goes nowhere
+            await page.send_json({"type": "stage", "kind": "urgent"})
+            ring = await next_json(page, "ring")
+            async with asyncio.timeout(5):
+                while not (talker.sessions and talker.sessions[0].items):
+                    await asyncio.sleep(0.02)
+            assert h.factory_calls == 1
+            assert talker.sessions[0].items == [("text", "system", "[call brief] Fixture summary.")]
+            await page.send_bytes(bytes(FRAME_BYTES) * 5)
+            await page.send_json({"type": "answer", "call_id": ring["call_id"]})
+            opening = await next_json(page, "transcript")
+            assert opening["kind"] == "opening"
+            items = talker.sessions[0].items
+            assert [i for i in items if i[0] == "user_audio"] == []
+            assert items.count(("text", "system", "[call brief] Fixture summary.")) == 1
+            assert h.factory_calls == 1 and h.call_server.warm_log[-1]["ok"] is True
+            await page.send_json({"type": "hangup"})
+            await next_json(page, "ended")
+            await page.close()
+
+
+async def test_vuc_d1_the_opening_is_timed_from_the_answer_even_while_warming_finishes():
+    # An Answer that comes before warming ends waits for it; that wait is part of
+    # the opening's time, as the user hears it.
+    async with Server("subset", canned="Hello.") as talker:
+        talker.args.speed = 20.0
+        async with Harness(talker) as h:
+            original = h.parts
+
+            async def slow(kind, b, choice):
+                await asyncio.sleep(0.5)
+                return await original(kind, b, choice)
+
+            h.call_server.parts_factory = slow
+            page = await h.page()
+            await page.send_json({"type": "stage", "kind": "urgent"})
+            ring = await next_json(page, "ring")
+            await page.send_json({"type": "answer", "call_id": ring["call_id"]})
+            timing = await next_json(page, "timing")
+            assert timing["what"] == "opening" and timing["secs"] >= 0.45
+            await page.send_json({"type": "hangup"})
+            await page.close()
+
+
+async def test_vuc_d1_every_page_sees_the_call_being_prepared():
+    # The operator's plan for the next window: a cold-start guard, with the warming
+    # state shown on the page, so an answer before the call is ready is not a surprise.
+    async with Server("subset") as talker:
+        async with Harness(talker) as h:
+            original = h.parts
+
+            async def slow(kind, b, choice):
+                await asyncio.sleep(0.3)
+                return await original(kind, b, choice)
+
+            h.call_server.parts_factory = slow
+            page = await h.page()
+            await page.send_json({"type": "stage", "kind": "urgent"})
+            first = await next_json(page, "warming")
+            assert first["state"] == "preparing" and first["talker"] == "minicpm"
+            ready = await next_json(page, "warming")
+            assert ready["state"] == "ready" and ready["secs"] >= 0.25
+            await page.close()
+
+
+async def test_vuc_d1_a_declined_ring_releases_the_warmed_talker():
+    async with Server("subset") as talker, Harness(talker) as h:
+        page = await h.page()
+        await page.send_json({"type": "stage", "kind": "urgent"})
+        ring = await next_json(page, "ring")
+        async with asyncio.timeout(5):
+            while not talker.sessions:
+                await asyncio.sleep(0.02)
+        await page.send_json({"type": "decline", "call_id": ring["call_id"]})
+        await next_json(page, "ring_ended")
+        async with asyncio.timeout(5):
+            while talker.sessions[0].ws.close_code is None:
+                await asyncio.sleep(0.02)
+        assert [i for i in talker.sessions[0].items if i[0] == "user_audio"] == []
+        await page.close()
+
+
+async def test_vuc_d1_warming_can_be_turned_off_for_the_before_and_after():
+    async with Server("subset") as talker, Harness(talker, warm=False) as h:
+        page = await h.page()
+        await page.send_json({"type": "stage", "kind": "urgent"})
+        ring = await next_json(page, "ring")
+        await asyncio.sleep(0.3)
+        assert h.factory_calls == 0 and talker.sessions == []
+        await page.send_json({"type": "decline", "call_id": ring["call_id"]})
+        await page.close()
+
+
+async def test_vuc_d1_every_page_knows_how_many_pages_are_open():
+    # Window 2: the page was open twice and both rang. Each page is told how many
+    # are open, so a second tab can say so.
+    async with Server("subset") as talker, Harness(talker) as h:
+        a = await h.http.ws_connect(h.server.make_url("/call-demo/ws"))
+        assert (await a.receive_json(timeout=5))["pages"] == 1
+        b = await h.http.ws_connect(h.server.make_url("/call-demo/ws"))
+        assert (await b.receive_json(timeout=5))["pages"] == 2
+        assert (await next_json(a, "pages")) == {"type": "pages", "count": 2}
+        await b.close()
+        assert (await next_json(a, "pages")) == {"type": "pages", "count": 1}
+        await a.close()
+
+
+async def test_vuc_d1_the_record_keeps_the_brief_and_the_hosts_load(tmp_path):
+    import json as _json
+
+    from host_load import HostSampler
+
+    async def run(host):
+        return "1.50 1.00 0.50 1/1 1\n0, 87, 20100, 24576\n"
+
+    def sampler(sink):
+        return HostSampler(["gpu-x"], every=0.1, sink=sink, run=run, local_name="here")
+
+    async with Server("subset") as talker, Harness(talker, records=tmp_path / "rec", host_sampler=sampler) as h:
+        page = await h.page()
+        await page.send_json({"type": "stage", "kind": "urgent"})
+        ring = await next_json(page, "ring")
+        await page.send_json({"type": "answer", "call_id": ring["call_id"]})
+        await next_json(page, "transcript")
+        await asyncio.sleep(0.25)
+        await page.send_json({"type": "hangup"})
+        await next_json(page, "ended")
+        path = tmp_path / "rec" / ring["call_id"] / "call.json"
+        async with asyncio.timeout(10):
+            while not path.exists():
+                await asyncio.sleep(0.05)
+        data = _json.loads(path.read_text())
+        assert data["brief"] == "# Call brief: Fixture title\n"
+        hosts = [s["host"] for s in data["host_load"]]
+        assert hosts.count("here") >= 2 and "gpu-x" in hosts
+        gpu = next(s for s in data["host_load"] if s["host"] == "gpu-x")
+        assert gpu["load1"] == 1.5 and gpu["gpus"][0]["util"] == 87.0 and gpu["rel"] >= 0
+        assert data["warm"]["ok"] is True
+        await page.close()
+
+
+async def answered_call_ended(h):
+    """One staged call answered and hung up on a fresh page; its call id."""
+    page = await h.page()
+    await page.send_json({"type": "stage", "kind": "urgent"})
+    ring = await next_json(page, "ring")
+    await page.send_json({"type": "answer", "call_id": ring["call_id"]})
+    await next_json(page, "transcript")  # the opening
+    await page.send_json({"type": "hangup"})
+    assert (await next_json(page, "ended"))["reason"] == "client_closed"
+    await page.close()
+    return ring["call_id"]
+
+
+async def wait_for(cond, what, secs=10):
+    async with asyncio.timeout(secs):
+        while not cond():
+            await asyncio.sleep(0.05)
+
+
+async def test_vuc_d1_the_thinking_assistant_writes_the_calls_verdict(tmp_path):
+    """The operator's addendum (2026-11-26): at the end of every staged call the
+    thinking assistant's final verdict is kept as verdict.md beside call.json,
+    0600; the brain only answers, the call server writes it into the record."""
+    import json as _json
+    import stat
+
+    from brain_client import FakeBrainClient
+
+    brains = []
+
+    def brain():
+        brains.append(FakeBrainClient([], verdict="# Verdict\n\n## Decision\n\nWait (option A).\n"))
+        return brains[-1]
+
+    async with Server("subset", canned="Shall we wait?") as talker:
+        talker.args.speed = 20.0
+        async with Harness(talker, brain=brain, records=tmp_path / "rec") as h:
+            call_id = await answered_call_ended(h)
+            path = tmp_path / "rec" / call_id / "verdict.md"
+            await wait_for(path.exists, "verdict.md is written")
+            assert path.read_text() == "# Verdict\n\n## Decision\n\nWait (option A).\n"
+            assert stat.S_IMODE(path.stat().st_mode) == 0o600
+            # It was asked with the call's transcript and its decisions.
+            (asked,) = brains[0].verdicts
+            assert any(e["role"] == "assistant" and e["kind"] == "opening" and e["text"]
+                       for e in asked["transcript"])
+            assert asked["decisions"] == []
+            data_path = tmp_path / "rec" / call_id / "call.json"
+            await wait_for(lambda: "verdict" in _json.loads(data_path.read_text()), "call.json records it")
+            assert _json.loads(data_path.read_text())["verdict"]["status"] == "written"
+            assert brains[0].closed
+
+
+async def test_vuc_d1_a_failed_verdict_is_recorded_and_the_call_still_ends(tmp_path):
+    import json as _json
+
+    from brain_client import FakeBrainClient
+
+    async with Server("subset", canned="Shall we wait?") as talker:
+        talker.args.speed = 20.0
+        async with Harness(talker, brain=lambda: FakeBrainClient([], verdict=RuntimeError("agent gone")),
+                           records=tmp_path / "rec") as h:
+            call_id = await answered_call_ended(h)
+            assert h.call_server.ring is None  # the end did not wait for the verdict
+            data_path = tmp_path / "rec" / call_id / "call.json"
+            await wait_for(lambda: data_path.exists() and "verdict" in _json.loads(data_path.read_text()),
+                           "call.json records the failure")
+            verdict = _json.loads(data_path.read_text())["verdict"]
+            assert verdict["status"] == "failed" and "agent gone" in verdict["error"]
+            assert not (tmp_path / "rec" / call_id / "verdict.md").exists()
+
+
+async def test_vuc_d1_a_call_without_a_brain_has_no_verdict(tmp_path):
+    async with Server("subset", canned="Shall we wait?") as talker:
+        talker.args.speed = 20.0
+        async with Harness(talker, records=tmp_path / "rec") as h:
+            call_id = await answered_call_ended(h)
+            await wait_for(lambda: (tmp_path / "rec" / call_id / "call.json").exists(), "call.json")
+            assert not (tmp_path / "rec" / call_id / "verdict.md").exists()
+
+
+async def test_vuc_d1_the_model_is_kept_warm_while_a_page_is_open():
+    # Window 3b, call 1: the cascade's model on gpu-server-001 had gone cold (26 s to
+    # warm), and the operator answered before it was ready. While a page is open, the
+    # server keeps it warm: at once, then every keep_warm_every seconds; not without a page.
+    calls = []
+
+    async def keep_warm():
+        calls.append(time.monotonic())
+
+    async with Server("subset") as talker, Harness(talker, keep_warm=keep_warm, keep_warm_every=0.1) as h:
+        await asyncio.sleep(0.15)
+        assert calls == []
+        page = await h.page()
+        await asyncio.sleep(0.35)
+        assert 3 <= len(calls) <= 6
+        await page.close()
+        await asyncio.sleep(0.15)
+        n = len(calls)
+        await asyncio.sleep(0.3)
+        assert len(calls) == n
 
 
 async def test_vuc_d1_page_gone_ends_the_call_and_frees_the_talker():
@@ -183,7 +471,11 @@ async def test_vuc_d1_unanswered_ring_ends_by_itself():
         ring = await next_json(page, "ring")
         ended = await next_json(page, "ring_ended")
         assert ended == {"type": "ring_ended", "call_id": ring["call_id"], "outcome": "unanswered"}
-        assert h.factory_calls == 0
+        # The talker warmed while it rang is released, and nothing was captured.
+        async with asyncio.timeout(5):
+            while not talker.sessions or talker.sessions[0].ws.close_code is None:
+                await asyncio.sleep(0.02)
+        assert [i for i in talker.sessions[0].items if i[0] == "user_audio"] == []
         await page.close()
 
 
@@ -230,6 +522,37 @@ def test_vuc_d1_the_server_serves_the_demo_brief():
         assert b.questions[0]["recommendation"] == demo_brief.QUESTIONS[0].recommendation
 
 
+def test_a_brief_written_from_a_session_is_served_from_its_directory(tmp_path):
+    """call-demo/brief_from_session.py writes situation.json, brief.md and
+    summary.txt; the server stages a call from them, for either kind."""
+    import json as _json
+
+    from call_server import dir_brief_provider
+
+    (tmp_path / "brief.md").write_text(
+        "# Call brief: llm-ha: Fallback logins\n\n## Situation\n\nThe proxy needs a fallback.\n\n"
+        "## Questions\n\n1. How should the fallback get logins?\n")
+    (tmp_path / "summary.txt").write_text("This call is about the fallback proxy.")
+    (tmp_path / "situation.json").write_text(_json.dumps({
+        "id": "llm-ha-HA-Q1", "title": "llm-ha: Fallback logins", "kind": "call_request",
+        "input": {"what_happened": "HA-Q1: How should the fallback proxy get the rotating logins?",
+                  "options": [{"id": "A", "description": "Second login per account: its own login."},
+                              {"id": "B", "description": "Shadow copy: a copy after each refresh."}],
+                  "recommendation": {"option": "A", "reason": "the session recommends it"},
+                  "repos": [{"name": "agent-harbor", "head": "1541b88988d0"}]}}))
+    b = dir_brief_provider(tmp_path)("call_request")
+    assert b.title == "llm-ha: Fallback logins" and b.summary == "This call is about the fallback proxy."
+    assert b.markdown.startswith("# Call brief: llm-ha")
+    assert b.situation == "The proxy needs a fallback."
+    assert b.questions == [{"question": "How should the fallback proxy get the rotating logins?",
+                            "options": ["A. Second login per account: its own login.",
+                                        "B. Shadow copy: a copy after each refresh."],
+                            "recommendation": "A", "reason": "the session recommends it"}]
+    assert "HA-Q1" in b.identifiers and b.why_now is None
+    urgent = dir_brief_provider(tmp_path)("urgent")
+    assert urgent.why_now  # an urgent call always says why now
+
+
 async def test_vuc_d1_the_talker_is_chosen_per_call_and_the_record_is_written(tmp_path):
     import json as _json
     import stat
@@ -254,6 +577,49 @@ async def test_vuc_d1_the_talker_is_chosen_per_call_and_the_record_is_written(tm
         data = _json.loads((call_dir / "call.json").read_text())
         assert data["talker"] == "cascade" and data["kind"] == "urgent" and data["ended"] == "client_closed"
         await page.close()
+
+
+async def test_vuc_d1_the_answering_page_measures_its_playback_and_the_connection(tmp_path):
+    """The page's player underruns and the WebSocket's round trip reach the call
+    record (window 2's blips). Only the page that answered is heard."""
+    import json as _json
+
+    async with Server("subset") as talker, Harness(talker, records=tmp_path / "rec") as h:
+        other, page = await h.page(), await h.page()
+        await page.send_json({"type": "stage", "kind": "urgent"})
+        ring = await next_json(page, "ring")
+        await page.send_json({"type": "answer", "call_id": ring["call_id"]})
+        await next_json(page, "state")
+        await page.send_json({"type": "ping", "id": 7, "t": 123.5})
+        assert await next_json(page, "pong") == {"type": "pong", "id": 7, "t": 123.5}
+        await other.send_json({"type": "ping", "id": 8, "t": 1.0})  # not in the call: ignored
+        await other.send_json({"type": "player_stats", "player": {"underruns": 99}})
+        stats = {"type": "player_stats",
+                 "player": {"underruns": 2, "underrun_secs": 0.09, "context_rate": 24000, "base_latency": 0.005,
+                            "output_latency": 0.02, "lead_secs": 0.16},
+                 "samples": [{"age_ms": 500, "buffered_secs": 0.12}, {"age_ms": 0, "buffered_secs": 0.0}],
+                 "ws": {"rtt_ms": {"median": 2.0, "p90": 5.0, "max": 9.0, "n": 4},
+                        "jitter_ms": {"p90": 30.0, "max": 120.0, "n": 50}}}
+        await page.send_json(stats)
+        await page.send_json(dict(stats, samples=[{"age_ms": 0, "buffered_secs": 0.2}],
+                                  player=dict(stats["player"], underruns=3)))
+        await page.send_json({"type": "hangup"})
+        await next_json(page, "ended")
+        path = tmp_path / "rec" / ring["call_id"] / "call.json"
+        async with asyncio.timeout(10):
+            while not path.exists():
+                await asyncio.sleep(0.05)
+        audio = _json.loads(path.read_text())["audio"]
+        assert audio["player"]["underruns"] == 3 and audio["player"]["context_rate"] == 24000  # the latest
+        assert [s["buffered_secs"] for s in audio["player"]["samples"]] == [0.12, 0.0, 0.2]  # all, in order
+        assert all(s["rel"] >= 0 for s in audio["player"]["samples"])
+        assert audio["ws"]["rtt_ms"]["p90"] == 5.0 and audio["ws"]["jitter_ms"]["max"] == 120.0
+        assert "talker_chunks" in audio and "server_player" in audio  # the server's own, beside the page's
+        with contextlib.suppress(Exception):
+            msg = await other.receive_json(timeout=0.3)
+            assert msg.get("type") != "pong"
+        await page.close()
+        await other.close()
 
 
 async def test_vuc_d1_a_declined_call_leaves_no_record(tmp_path):

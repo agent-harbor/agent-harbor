@@ -24,7 +24,7 @@ ah-project-materializer = { workspace = true }
 # NSP4: the contraction record sealed into a session's admitted contract.
 ah-rest-api-contract = { workspace = true }
 # NSP3: preparation publishes WA3 baselines and uses its abort points.
-ah-session-view = { workspace = true }
+ah-session-subset = { workspace = true }
 ah-vm = { workspace = true }
 hex = { workspace = true }
 serde = { workspace = true }

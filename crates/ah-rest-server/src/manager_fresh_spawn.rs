@@ -316,7 +316,10 @@ impl FreshSpawnHost {
     ) -> serde_json::Value {
         manager_task_request(
             &self.choice,
-            &self.workdir,
+            FixedDir {
+                path: &self.workdir,
+                unpinned_runs_here: self.tenant.org_id().as_str() == ah_local_db::DEFAULT_TENANT_ID,
+            },
             self.state.config.manager_executor.as_deref(),
             prompt,
             role,
@@ -464,15 +467,24 @@ pub fn manager_executor(
         .or_else(|| configured.map(str::trim).filter(|name| !name.is_empty()).map(str::to_string))
 }
 
+/// The Manager's fixed directory: where a proxy-fed launch without its own
+/// directory runs, and, with `unpinned_runs_here`, where an unpinned session
+/// with no `manager.executor` runs too (the single-user server's Manager).
+#[derive(Clone, Copy)]
+pub struct FixedDir<'a> {
+    pub path: &'a str,
+    pub unpinned_runs_here: bool,
+}
+
 /// The task request of one Manager session: `prompt` for `choice`'s agent
 /// and model, labelled with its Manager `role`, with `settings` on its agent
 /// entry when there are any. It is built as any task's is: it names an
 /// executor only through [`manager_executor`], and a workspace only for a
 /// proxy-fed baseline's launch (its launch configuration's directory, else
-/// `fixed_workdir`), run in place.
+/// `fixed.path`), run in place.
 pub fn manager_task_request(
     choice: &ManagerAgentChoice,
-    fixed_workdir: &str,
+    fixed: FixedDir<'_>,
     configured_executor: Option<&str>,
     prompt: String,
     role: &str,
@@ -484,8 +496,18 @@ pub fn manager_task_request(
         "model": choice.model.clone().unwrap_or_default(),
     });
     let executor = manager_executor(&settings, configured_executor);
-    let workdir = feed_launch(&settings)
-        .map(|_| launch_workdir(&settings).unwrap_or_else(|| fixed_workdir.to_string()));
+    let (fixed_workdir, run_in_fixed_dir) = (fixed.path, fixed.unpinned_runs_here);
+    // An unpinned session runs in the fixed directory only when the caller
+    // says this host is the one place it can run (`run_in_fixed_dir`: the
+    // single-user server's own Manager with no `manager.executor`); on a
+    // hub the path would pin it to the hub and defeat placement.
+    let workdir = if feed_launch(&settings).is_some() {
+        Some(launch_workdir(&settings).unwrap_or_else(|| fixed_workdir.to_string()))
+    } else if run_in_fixed_dir && executor.is_none() {
+        Some(fixed_workdir.to_string())
+    } else {
+        None
+    };
     if !settings.is_empty() {
         agent["settings"] = serde_json::Value::Object(settings);
     }
@@ -500,6 +522,9 @@ pub fn manager_task_request(
         "output": { "format": "text", "flavor": "native" },
         "agents": [agent],
         "labels": labels,
+        // Every session the Manager host launches is the Manager's
+        // (`specs/Session-Lifecycle.md` FES-AREQ10).
+        "originFrontEnd": ah_domain_types::OriginFrontEnd::Manager.as_str(),
     });
     if let Some(workdir) = workdir {
         request["workspace_path"] = workdir.into();
@@ -718,6 +743,13 @@ async fn install_for(state: &AppState, tenant: &str) -> anyhow::Result<()> {
                     spawn.feed_state.clone(),
                     config.manager_account.clone(),
                 )?;
+                // The default organization's Manager forks a baseline seeded
+                // by `ah manager tui` once one is registered (FM21).
+                let baseline = if tenant == ah_local_db::DEFAULT_TENANT_ID {
+                    baseline.with_adopted(config.manager_adopted.clone())
+                } else {
+                    baseline
+                };
                 mechanisms =
                     mechanisms.with(agent, Mechanism::ProxyFedBaseline, Arc::new(baseline));
             }

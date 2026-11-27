@@ -1,0 +1,30 @@
+#+TITLE: The read-back prototype's correction record says the spec keeps only the original span, but the spec now has =corrected_span=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-26
+  :observed_in: agent-harbor =agents=, =PoC/voice-mode/readback/answers.py= (=Correction=)
+  :area: PoC/voice-mode/readback/answers.py; specs/Voice-Transcription.md § How It Works (the Correction record)
+  :END:
+
+* Observed
+
+  The docstring of =answers.Correction= says the spec's correction record
+  carries only =original_span=, so the prototype derives where the
+  corrected text sits. Voice-Transcription.md's =Correction= record now has
+  a =corrected_span= as well, so the docstring is out of date. The
+  prototype's derived offsets may also disagree with the spec's field.
+
+* Expected
+
+  The prototype's record matches the spec's =Correction=: it carries
+  =corrected_span= and uses it rather than deriving it, and its docstring
+  states the spec as it is.
+
+* Evidence
+
+  - =PoC/voice-mode/readback/answers.py=, class =Correction= and its docstring.
+  - specs/Voice-Transcription.md § How It Works, the =Correction= type.
+  - Found while drafting the second wave's spec-gap batch; first-wave
+    (VUC-R3) code, so kept out of that batch.
