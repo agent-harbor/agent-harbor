@@ -2,11 +2,11 @@
 
 * Document
   :PROPERTIES:
-  :status: proposed
+  :status: active
   :manager: @voice-mgr
   :last_updated: 2026-11-27
   :current_milestone: VA-S1
-  :next_steps: Waiting for the operator's answers to voice-apps question 2 (D1-D17; it replaces question 1; relayed by voice-mgr) and the owners' agreements it lists. Nothing is built before the operator approves the spec text by name.
+  :next_steps: Question 2 answered 2026-11-27 (voice-apps-answers-2026-11-27-q2.md): D1-D3, D5-D7, D11, D13-D17 accepted; D8 staged plan approved; D12 start/end phrases as proposed, forms of address from the operator's answers (kept in the Extension's options, not here); D14 (a). VA-S1 applied with the D4/D9/D10 parts and nested triggers marked pending; VA-S2 (onset rule, enrollment) and VA-S3 (non-goals, characters) applied. Waiting: question 3 (D4, D9, D10 redrafted in plain words; nested triggers with prior art; VA-P1's thresholds; where the family plays and the phone checklist). Held for owners via voice-mgr: VA-S4 (Inbound-Agent-Policies, also waits on D10), VA-S5 (Extensions, D7), VA-S6 (Trigger-Bindings). VA-P1 pre-registered, thresholds waiting for approval.
   :executive_summary: Trigger-word voice apps: a verified spoken trigger (a Manager name or a phrase such as "…играта на пансион") starts a dictation or a call under a voice app's execution profile, prompt and authority level; ambient (always-on) input never carries the user's full authority; voice endpoints (phones, TVs as screen and speaker, small boards) pair with the hub; voice apps ship as Extensions with an optional, approved setup prompt. The pilot is Пансион, a pretend classroom in Bulgarian in which the agent speaks three toys in their own voices, built as a real Extension on product surfaces only, with child-audience protections (no fleet authority, data stays home, strictest retention, a content gate, parental gating).
   :END:
 
@@ -26,22 +26,24 @@
   - No microphone is opened and nothing is played in automated runs: =say -o= fixtures only (Daria for Bulgarian).
   - The TV, the phones and the Raspberry Pi are not touched until the operator approves the step and does the device setup himself.
   - Thresholds are pre-registered here and approved before a run. Medians are reported with p10 and p90, and host modes are stated per figure.
-  - Recordings of the operator's household, his daughter's included, are made only with his explicit consent for that run, and they stay on his devices.
+  - Recordings of the operator's household, his child's included, are made only with his explicit consent for that run, and they stay on his devices.
 
   - The pilot uses only the long-term product surfaces (the operator, 2026-11-27), so the product milestones come before it: benches (P) → product (I) → the Пансион Extension and its sessions (X). No child session happens before VA-P9 passes, adult-only sessions are done, and the operator approves the first one on a trusted device.
+
+  The operator's answers to question 2 (2026-11-27) add: the Пансион Extension is private, installed only on his fleet, kept publish-ready in shape but not published (publishing would be a separate campaign); a voice app names its agent and LLM provider for every leg, and Пансион uses only the home GPU inference through the Bulgarian cascade, the brain included; the family's names and forms of address live in the Extension's options, never in this repository.
 
   Parallel tracks: specs (VA-S1 → VA-S2…S8); detection (VA-P1 → VA-P2 → VA-P3); gating (VA-P6); the pilot's benches (VA-P8 voices, VA-P9 child safety, VA-P10 turn-taking); product (VA-I1…I9); the pilot (VA-X1 → VA-X2 → VA-X3).
 
 * Milestones
 ** VA-S1: Create Voice-Apps.md
    :PROPERTIES:
-   :status: proposed
+   :status: completed
    :depends_on:
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] =specs/Voice-Apps.md=: voice apps, trigger kinds, the trigger pipeline and rolling buffer, the verifier, ambient and explicit input with levels V0-V2 and escalation, speaker gating, voice endpoints and arbitration, the setup flow (question 1 §§ 2-8)
+    - [x] =specs/Voice-Apps.md=, applied 2026-11-27, with D4, D9, D10 and nested triggers marked pending: voice apps, trigger kinds, the trigger pipeline and rolling buffer, the verifier, ambient and explicit input with levels V0-V2 and escalation, speaker gating, voice endpoints and arbitration, the setup flow (question 1 §§ 2-8)
 
 *** Verification
     - test_name: just lint-specs
@@ -50,13 +52,14 @@
 
 ** VA-S2: Amend Voice-Activation.md (always-on is ambient; onset rule for leader triggers only; household enrollment)
    :PROPERTIES:
-   :status: proposed
+   :status: in_progress
    :depends_on: VA-S1
    :complexity: low
    :END:
 
 *** Deliverables
-    - [ ] Question 1 §§ 9.1-9.3, as decided in D4 and D5, with the Voice-Activation owner's agreement
+    - [x] Question 2 §§ 9.2-9.3 (the onset rule for leader triggers only; household enrollment, D5), applied 2026-11-27
+    - [ ] Question 2 § 9.1 (always-on input is ambient), after D4 is decided in question 3
 
 *** Verification
     - test_name: just lint-specs
@@ -65,13 +68,13 @@
 
 ** VA-S3: Amend Voice-Channel.md (non-goals)
    :PROPERTIES:
-   :status: proposed
+   :status: completed
    :depends_on: VA-S1
    :complexity: low
    :END:
 
 *** Deliverables
-    - [ ] Question 1 §§ 9.3-9.4, as decided in D5 and D6
+    - [x] Question 2 §§ 9.3-9.4, as decided in D5 and D6, applied 2026-11-27
 
 *** Verification
     - test_name: just lint-specs
@@ -140,17 +143,32 @@
 
 ** VA-S8: Amend Voice-Channel.md (characters within the single mind)
    :PROPERTIES:
-   :status: proposed
+   :status: completed
    :depends_on: VA-S1
    :complexity: low
    :END:
 
 *** Deliverables
-    - [ ] Question 2 § 9.8, with the Voice-Channel owner's agreement
+    - [x] Question 2 § 9.8, applied 2026-11-27
 
 *** Verification
     - test_name: just lint-specs
       description: The single-mind rule names characters as voices of the one call
+      status: pending
+
+** VA-S9: Nested triggers and task switching (Voice-Apps.md)
+   :PROPERTIES:
+   :status: proposed
+   :depends_on: VA-S1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] The design proposed in voice-apps question 3 (prior art, what happens to the running session, returning to it, each one's authority, the child-session exception), applied once approved, together with the D4, D9 and D10 text
+
+*** Verification
+    - test_name: just lint-specs
+      description: The pending markers in Voice-Apps.md are replaced by approved text
       status: pending
 
 ** VA-P1: Bulgarian trigger detection bench
@@ -223,7 +241,7 @@
       status: pending
 
 *** Outstanding Tasks
-    - [ ] Operator: approve each recording run by name; his daughter's takes only with his explicit consent, kept on his devices
+    - [ ] Operator: approve each recording run by name; his child's takes only with his explicit consent, kept on his devices
 
 ** VA-P8: Character voices bench
    :PROPERTIES:
@@ -427,8 +445,8 @@
    :END:
 
 *** Deliverables
-    - [ ] =extension.toml= (question 2 § 13.2), the brain and talker prompts, the verifier rules and prompt, the characters and speakers schemas, and a setup prompt that turns the parent's description of the toys into personality cards and voice assignments
-    - [ ] Installed, configured and set up only through the Marketplace flow; the family's three toys live in their =characters= option, never in the artifact
+    - [ ] A private Extension, installed from the operator's own source on his fleet only, no Marketplace listing: =extension.toml= (question 2 § 13.2), the brain and talker prompts, the verifier rules and prompt, the characters and speakers schemas, and a setup prompt that turns the parent's description of the toys into personality cards and voice assignments
+    - [ ] Installed, configured and set up through the product's install and setup flow (add-from-file); the family's toys and forms of address live in its options, never in the artifact; every leg on the home GPU inference (the Bulgarian cascade), with no hosted provider
 
 *** Verification
     - test_name: pansion_extension_install_setup_fixture_lesson
@@ -454,7 +472,7 @@
       description: The operator starts each session; the audit rows show each trigger decision; no audio is kept
       status: pending
 
-** VA-X3: The first session with Sophie
+** VA-X3: The first session with the child
    :PROPERTIES:
    :status: proposed
    :depends_on: VA-X2 VA-P9 VA-I9
