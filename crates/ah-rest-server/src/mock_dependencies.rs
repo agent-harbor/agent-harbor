@@ -358,6 +358,7 @@ impl MockServerDependencies {
             server_port: None,
             ahr_event_writers,
             tray_metrics: None,
+            fleet_balance: None,
             multi_server_tray: None,
             servers_catalog_observer: None,
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
@@ -922,6 +923,7 @@ impl SessionStore for ScenarioSessionStore {
                     description: None,
                     handle: None,
                     withheld: Vec::new(),
+                    manager: None,
                     links: SessionLinks {
                         self_link: format!("/api/v1/sessions/{}", session_id),
                         events: format!("/api/v1/sessions/{}/events", session_id),
@@ -2530,6 +2532,7 @@ impl RealAgentDependencies {
             server_port: None,
             ahr_event_writers: None,
             tray_metrics: None,
+            fleet_balance: None,
             multi_server_tray: None,
             servers_catalog_observer: None,
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),

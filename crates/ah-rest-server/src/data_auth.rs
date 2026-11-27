@@ -481,6 +481,12 @@ pub const STEP_UP_PATH: &str = "/api/v1/auth/step-up";
 /// The data-source audit view (`ah audit data-sources`, the WebUI).
 pub const DATA_SOURCE_AUDIT_PATH: &str = "/api/v1/audit/data-sources";
 
+/// The adoption of a Manager baseline seeded by `ah manager tui`
+/// (`handlers::manager_baseline`): its launch configuration chooses what the
+/// Manager's forks run under the Manager's account, so an agent's session or
+/// SDK token, or the no-credential single-user path, never reaches it.
+pub const MANAGER_BASELINE_PATH: &str = "/api/v1/manager/baseline";
+
 /// The segment of a session's endpoint-approval routes (SDS10):
 /// `/api/v1/sessions/{id}/endpoint-approvals[/…]`. Approving is a human's
 /// act, so an agent's session token (or any other non-UI caller) never
@@ -489,10 +495,13 @@ pub const ENDPOINT_APPROVALS_SEGMENT: &str = "endpoint-approvals";
 
 /// Whether `path` is a route only a human UI credential may call.
 pub fn is_human_ui_route(path: &str) -> bool {
-    let prefixed = [STEP_UP_PATH, DATA_SOURCE_AUDIT_PATH].iter().any(|prefix| {
-        path.strip_prefix(prefix)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-    });
+    let prefixed =
+        [STEP_UP_PATH, DATA_SOURCE_AUDIT_PATH, MANAGER_BASELINE_PATH]
+            .iter()
+            .any(|prefix| {
+                path.strip_prefix(prefix)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            });
     // Enrolling a passkey is a sign-in factor, so only a human UI credential may
     // add one. An API key or a login code would otherwise mint a passkey that
     // signs in to the WebUI without the password (Self-Hosted-Fleet §3.9).
@@ -941,6 +950,16 @@ pub fn presents_agent_credential(headers: &HeaderMap) -> bool {
         presented_credential(headers),
         Presented::SessionToken(_) | Presented::SdkToken(_)
     )
+}
+
+/// Whether the request presents a person's UI credential: an `AhUiToken`
+/// or the WebUI's session cookie. A page does not act as a Manager's
+/// scheduler, so the routes reserved to one refuse it
+/// (`specs/REST-Service/API.md` § Deliver a Manager decision, "Who may
+/// call").
+pub fn presents_ui_credential(headers: &HeaderMap) -> bool {
+    matches!(presented_credential(headers), Presented::UiToken(_))
+        || ui_session_cookie(headers).is_some()
 }
 
 /// Classify the `Authorization` header as `<scheme> <credential>`.

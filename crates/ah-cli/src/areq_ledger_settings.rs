@@ -17,6 +17,8 @@ use std::time::Duration;
 
 use tracing::warn;
 
+use config_core::provenance::{Provenance, Scope};
+
 use crate::layered_setting::LayeredSetting;
 
 const WORKSPACE_ROOT: LayeredSetting = LayeredSetting {
@@ -179,18 +181,140 @@ pub fn configured_areq_ledger() -> ah_rest_server::areq_ledger::AreqLedgerSettin
     settings
 }
 
-/// `[areq-ledger] approval` (`FM-AREQ50`): how an AREQ an agent writes
-/// enters the ledger. Read from the host's own layers (system, user, the
-/// environment), never a repository's, so an agent working in a repository
-/// cannot raise its own approval level. `judgement` when unset or invalid.
-pub fn configured_approval_policy() -> String {
-    let from_config = crate::config::load_host_config()
-        .ok()
-        .and_then(|config| read::<Policy>(&APPROVAL, &config.provenance));
-    from_config.map_or_else(
-        || DEFAULT_APPROVAL_POLICY.to_string(),
-        |Policy(value)| value,
-    )
+/// The configuration scopes the approval policy is read from
+/// (`specs/Configuration.md` § `[areq-ledger]`, "Who may set the approval
+/// policy"): system, managed, user and the workspace root's own file, plus
+/// the documented environment variable for the top-level key. Never a
+/// repository's layer, so an agent working in a repository cannot raise its
+/// own approval level (`FM-AREQ50`).
+fn is_trusted(scope: Scope, env_allowed: bool) -> bool {
+    matches!(
+        scope,
+        Scope::System | Scope::Managed | Scope::User | Scope::WorkspaceFile
+    ) || (env_allowed && scope == Scope::Env)
+}
+
+/// The dotted key of the override tables.
+const APPROVAL_OVERRIDE_KEY: &str = "areq-ledger.approval-override";
+
+/// One `[[areq-ledger.approval-override]]` table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Override {
+    repo: Option<String>,
+    path: Option<glob::Pattern>,
+    approval: String,
+}
+
+impl Override {
+    fn parse(table: &serde_json::Value) -> Result<Self, String> {
+        let text = |key: &str| table.get(key).and_then(|v| v.as_str()).map(str::to_string);
+        let Policy(approval) = text("approval")
+            .ok_or_else(|| "an override names its `approval`".to_string())?
+            .parse()?;
+        let path = text("path")
+            .map(|p| glob::Pattern::new(&p).map_err(|e| format!("`path` {p:?} is not a glob: {e}")))
+            .transpose()?;
+        Ok(Self {
+            repo: text("repo"),
+            path,
+            approval,
+        })
+    }
+
+    /// How specific a match is (0: no match). A table naming both the
+    /// repository and a path beats one naming only one of them, which beats
+    /// one naming neither; the top-level key comes after all of them. The
+    /// spec does not rank a path-only table, so it counts as a
+    /// repository-only one.
+    fn specificity(&self, repo: &str, spec: &str) -> u8 {
+        let repo_ok = self.repo.as_deref().is_none_or(|r| r == repo);
+        let path_ok = self.path.as_ref().is_none_or(|p| p.matches(spec));
+        if !(repo_ok && path_ok) {
+            return 0;
+        }
+        match (self.repo.is_some(), self.path.is_some()) {
+            (true, true) => 3,
+            (false, false) => 1,
+            _ => 2,
+        }
+    }
+}
+
+/// The approval policy for an AREQ written into `spec` of `repo`, from
+/// `provenance` (`specs/Configuration.md` § `[areq-ledger]`): the most
+/// specific trusted `[[areq-ledger.approval-override]]` that matches, the
+/// later of equally specific ones; else the trusted top-level `approval`;
+/// else `judgement`. Untrusted and malformed values are logged and skipped.
+fn approval_for(provenance: &Provenance, repo: &str, spec: &str) -> String {
+    let mut chosen: Option<(u8, String)> = None;
+    for (scope, value) in provenance.changes.get(APPROVAL_OVERRIDE_KEY).into_iter().flatten() {
+        if !is_trusted(*scope, false) {
+            warn!(
+                ?scope,
+                "an [[areq-ledger.approval-override]] from an untrusted scope is ignored"
+            );
+            continue;
+        }
+        for table in value.as_array().into_iter().flatten() {
+            match Override::parse(table) {
+                Ok(entry) => {
+                    let score = entry.specificity(repo, spec);
+                    if score > 0 && chosen.as_ref().is_none_or(|(best, _)| score >= *best) {
+                        chosen = Some((score, entry.approval));
+                    }
+                }
+                Err(error) => {
+                    warn!(?scope, %error, "an [[areq-ledger.approval-override]] is ignored")
+                }
+            }
+        }
+    }
+    if let Some((_, approval)) = chosen {
+        return approval;
+    }
+    // The top-level key: the highest-precedence trusted value, the
+    // environment's included.
+    let mut top: Option<(Scope, String)> = None;
+    for key in [APPROVAL.file_key, APPROVAL.env_key] {
+        let env = key == APPROVAL.env_key;
+        for (scope, value) in provenance.changes.get(key).into_iter().flatten() {
+            if env && *scope != Scope::Env {
+                continue;
+            }
+            if !is_trusted(*scope, env) {
+                warn!(
+                    ?scope,
+                    "[areq-ledger] approval from an untrusted scope is ignored"
+                );
+                continue;
+            }
+            match value.as_str().map(str::parse::<Policy>) {
+                Some(Ok(Policy(policy))) => {
+                    if top.as_ref().is_none_or(|(at, _)| *scope >= *at) {
+                        top = Some((*scope, policy));
+                    }
+                }
+                _ => warn!(
+                    ?scope,
+                    "[areq-ledger] approval is not manual, judgement or automatic; ignored"
+                ),
+            }
+        }
+    }
+    top.map_or_else(|| DEFAULT_APPROVAL_POLICY.to_string(), |(_, policy)| policy)
+}
+
+/// `[areq-ledger] approval` and its overrides (`FM-AREQ50`) for an AREQ an
+/// agent writes into `spec` of `repo`, from the host's configuration.
+/// `judgement` when nothing trusted sets it.
+pub fn configured_approval_policy_for(repo: &str, spec: &str) -> String {
+    match crate::config::load_host_config() {
+        Ok(config) => approval_for(&config.provenance, repo, spec),
+        Err(error) => {
+            warn!(error = %format!("{error:#}"), "could not load configuration; the approval policy is judgement");
+            DEFAULT_APPROVAL_POLICY.to_string()
+        }
+    }
 }
 
 /// The Manager conversation registry's settings, kept in `dir`.
@@ -234,5 +358,86 @@ mod tests {
         assert_eq!("off".parse::<Flag>().unwrap(), Flag(false));
         assert!("maybe".parse::<Flag>().is_err());
         assert!("ah".parse::<Absolute>().is_err());
+    }
+
+    fn provenance(changes: &[(&str, Scope, serde_json::Value)]) -> Provenance {
+        let mut provenance = Provenance::default();
+        for (key, scope, value) in changes {
+            provenance
+                .changes
+                .entry((*key).to_string())
+                .or_default()
+                .push((*scope, value.clone()));
+        }
+        provenance
+    }
+
+    #[test]
+    fn the_most_specific_trusted_override_decides_the_approval_policy() {
+        use serde_json::json;
+        let p = provenance(&[
+            ("areq-ledger.approval", Scope::User, json!("automatic")),
+            (
+                APPROVAL_OVERRIDE_KEY,
+                Scope::User,
+                json!([
+                    { "repo": "infra", "approval": "judgement" },
+                    { "repo": "infra", "path": "specs/Security/**", "approval": "manual" },
+                    { "path": "specs/UX/*.md", "approval": "judgement" }
+                ]),
+            ),
+        ]);
+        // Repository and path beat the repository alone.
+        assert_eq!(
+            approval_for(&p, "infra", "specs/Security/Secrets.md"),
+            "manual"
+        );
+        assert_eq!(approval_for(&p, "infra", "specs/Deploy.md"), "judgement");
+        // A path-only table applies in every repository.
+        assert_eq!(
+            approval_for(&p, "agent-harbor", "specs/UX/Home.md"),
+            "judgement"
+        );
+        // Nothing matches: the top-level key.
+        assert_eq!(
+            approval_for(&p, "agent-harbor", "specs/CLI.md"),
+            "automatic"
+        );
+        // Nothing set: judgement.
+        assert_eq!(
+            approval_for(&Provenance::default(), "r", "specs/S.md"),
+            DEFAULT_APPROVAL_POLICY
+        );
+    }
+
+    #[test]
+    fn a_repository_layer_cannot_raise_the_approval_policy() {
+        use serde_json::json;
+        let p = provenance(&[
+            ("areq-ledger.approval", Scope::System, json!("manual")),
+            ("areq-ledger.approval", Scope::Repo, json!("automatic")),
+            (
+                APPROVAL_OVERRIDE_KEY,
+                Scope::RepoUser,
+                json!([{ "approval": "automatic" }]),
+            ),
+        ]);
+        assert_eq!(approval_for(&p, "agent-harbor", "specs/S.md"), "manual");
+        // The environment variable is honoured for the top-level key.
+        let env = provenance(&[
+            ("areq-ledger.approval", Scope::User, json!("manual")),
+            ("areq-ledger-approval", Scope::Env, json!("judgement")),
+        ]);
+        assert_eq!(approval_for(&env, "r", "specs/S.md"), "judgement");
+        // Among equally specific trusted tables, the later wins.
+        let later = provenance(&[(
+            APPROVAL_OVERRIDE_KEY,
+            Scope::User,
+            json!([
+                { "repo": "r", "approval": "manual" },
+                { "repo": "r", "approval": "automatic" }
+            ]),
+        )]);
+        assert_eq!(approval_for(&later, "r", "specs/S.md"), "automatic");
     }
 }

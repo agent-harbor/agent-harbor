@@ -1298,10 +1298,19 @@ test-incremental-migration-embedding *args:
 # (`.config/nextest.toml`, e.g. `scripts/build-workspace-binaries-for-tests.sh`)
 # gets them built fresh here too: nextest runs the setup for the selected
 # tests, whichever recipe started it.
+#
+# A `-E` filter alone does not narrow the BUILD: nextest builds every test
+# target of the package first (for ah-cli about 470 binaries, 54 GiB) and
+# filters only when it runs them. When the filter names its binaries exactly
+# (`binary_id(=<pkg>::<test>)`, `binary(=<test>)`, ...), the recipe adds the
+# matching `--test`/`--lib`/`--bin` options, so only those are built
+# (scripts/focused_test_targets.py says which filters it can bound, and
+# prints what it did). They precede the caller's arguments, inside the
+# `bash -c` string, so run-test-suite.sh's `--no-run` pre-build is bounded too.
 [doc("Run one package's tests, building only that package (the fastest single-test loop)")]
 [positional-arguments]
 test-rust-package-focused pkg *args: clean-ci-skipped-tests
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single'"$(shift; {{quote-args}})"
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single'"$(python3 "{{root-dir}}/scripts/focused_test_targets.py" "$@")$(shift; {{quote-args}})"
 
 [doc("Run the LU-M3 and LU-M6 attached-viewer tests (they need the attach-tui-seam feature)")]
 [positional-arguments]
@@ -1582,6 +1591,8 @@ test-just-variadic-args:
     #!/usr/bin/env bash
     set -euo pipefail
     AH_TEST_JUST="{{just_executable()}}" python3 -m unittest "{{root-dir}}/scripts/test_just_variadic_args.py"
+    # The filter reasoning the focused recipe's build bound rests on.
+    python3 -m unittest "{{root-dir}}/scripts/test_focused_test_targets.py"
 
 # Shared implementation. `profile` picks the nextest profile from
 # .config/nextest-platform.toml; remaining args go to nextest.
@@ -5196,6 +5207,11 @@ test-check-nfpm-packages:
 # 45414257822).
 test-verify-electron-linux-staging:
     @python3 -I "{{root-dir}}/tests/verify_electron_linux_staging_test.py"
+
+# The Linux release CLI recipes build exactly the binaries the release ships
+# (release dry run 45768959783: an unshipped binary failed to link on arm64).
+test-release-cli-build-bins:
+    @python3 -I "{{root-dir}}/tests/release_cli_build_bins_test.py"
 
 # Validate that the Nix-bundler agent-harbor-fs .deb and .rpm link the same
 # executables beside the bundler's own link, and that the whole agent-harbor
@@ -9116,13 +9132,27 @@ build-cli-linux: build-cli-linux-x64 build-cli-linux-arm64
 
 # Build CLI binaries for Linux x64 only
 build-cli-linux-x64:
-    cargo build --release --target x86_64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy --package ah-mcp-connector
+    # Only the binaries stage-linux-cli-binaries.sh ships (oq is built by its own
+    # script below). `--package` alone also builds every other binary of those
+    # packages: ah-cli's probes, ah-fs-snapshots-daemonctl and llm-api-proxy's
+    # capture-agent-request-fixtures and probes. Nothing ships them, and linking
+    # them on a Linux arm64 guest failed with `Argument list too long` (release
+    # dry run 45768959783). tests/release_cli_build_bins_test.py keeps this list
+    # equal to the staged one.
+    cargo build --release --target x86_64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy --package ah-mcp-connector --bin ah --bin ah-fs-snapshots-daemon --bin llm-api-proxy --bin ah-mcp-connector
     python3 "{{root-dir}}/scripts/build-oq-from-cargo-lock.py" --target x86_64-unknown-linux-gnu
     bash "{{root-dir}}/scripts/stage-linux-cli-binaries.sh" x64
 
 # Build CLI binaries for Linux arm64 only
 build-cli-linux-arm64:
-    cargo build --release --target aarch64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy --package ah-mcp-connector
+    # Only the binaries stage-linux-cli-binaries.sh ships (oq is built by its own
+    # script below). `--package` alone also builds every other binary of those
+    # packages: ah-cli's probes, ah-fs-snapshots-daemonctl and llm-api-proxy's
+    # capture-agent-request-fixtures and probes. Nothing ships them, and linking
+    # them on a Linux arm64 guest failed with `Argument list too long` (release
+    # dry run 45768959783). tests/release_cli_build_bins_test.py keeps this list
+    # equal to the staged one.
+    cargo build --release --target aarch64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy --package ah-mcp-connector --bin ah --bin ah-fs-snapshots-daemon --bin llm-api-proxy --bin ah-mcp-connector
     python3 "{{root-dir}}/scripts/build-oq-from-cargo-lock.py" --target aarch64-unknown-linux-gnu
     bash "{{root-dir}}/scripts/stage-linux-cli-binaries.sh" arm64
 

@@ -159,7 +159,7 @@ fn absolute_workspace(workspace: &Path) -> anyhow::Result<PathBuf> {
 }
 
 impl ManagerTuiArgs {
-    fn run(&self, ah_lib: &AhLib) -> anyhow::Result<()> {
+    async fn run(&self, ah_lib: &AhLib) -> anyhow::Result<()> {
         use crate::manager_seed_assembly as assembly;
         let workspace = absolute_workspace(&self.workspace)?;
         let config = assembly::read_workspace_config(&workspace)?;
@@ -206,7 +206,20 @@ impl ManagerTuiArgs {
             &fork_conversation,
             &resume,
         )?;
-        crate::manager_seeded_launch::run(&seed, &launch)
+        crate::manager_seeded_launch::seed_baseline(&seed, &launch)?;
+        // Events fork S only through a daemon that adopted it. Without one,
+        // the operator's conversation still works; say what is missing.
+        let registered = crate::manager_seeded_launch::register_with_local_daemon(
+            &crate::manager_seeded_launch::registration(&launch, &workspace),
+        )
+        .await;
+        if let Err(error) = registered {
+            eprintln!(
+                "ah manager tui: events will not fork this Manager: registering it with the \
+                 local daemon failed: {error:#}"
+            );
+        }
+        crate::manager_seeded_launch::exec_operator_fork(&launch)
     }
 }
 
@@ -868,7 +881,7 @@ pub async fn run(
 ) -> anyhow::Result<()> {
     match &args.command {
         ManagerCommands::Run(run_args) => run_args.run(workspace_root, ah_lib).await?,
-        ManagerCommands::Tui(tui_args) => tui_args.run(ah_lib)?,
+        ManagerCommands::Tui(tui_args) => tui_args.run(ah_lib).await?,
         ManagerCommands::Journal(journal_args) => journal_args.run()?,
         ManagerCommands::Status(status_args) => {
             let target = status_args.rest.client(config)?;

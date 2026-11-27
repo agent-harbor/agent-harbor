@@ -95,6 +95,7 @@ pub mod extras_entitlement;
 pub mod feedback_channels;
 pub mod feedback_relay;
 pub mod fleet_assignment;
+pub mod fleet_balance;
 pub mod fleet_feed;
 pub mod fleet_lifecycle_relay;
 pub mod fleet_upstream;
@@ -127,6 +128,7 @@ pub mod manager_acp_host;
 pub mod manager_acp_launch;
 pub mod manager_acp_recorder;
 pub mod manager_channel_handler;
+pub mod manager_consent;
 pub mod manager_conversation_reply;
 pub mod manager_conversation_summary;
 pub mod manager_conversations;
@@ -208,6 +210,7 @@ pub mod session_handles;
 pub mod session_index;
 pub mod session_lifecycle;
 pub mod session_lifecycle_persist;
+pub mod session_list_cursor;
 pub mod session_list_filters;
 pub mod session_presence;
 pub(crate) mod session_prompt;
@@ -263,6 +266,7 @@ pub mod tls_internal;
 pub mod tray_metrics;
 pub mod upgrade_marks;
 pub mod usage_summary;
+pub mod vcs_activity_consumer;
 /// LR3 — pluggable hook for the `POST /api/v1/vm-sessions/launch`
 /// handler. The handler co-locates the bootstrap-JWT mint + presence
 /// poll inside the server process; the launcher trait owns the

@@ -1,0 +1,46 @@
+#+TITLE: Scoped JWTs: an optional scope claim on ordinary JWTs, enforced deny-by-default
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-26
+  :observed_in: agent-harbor @ manager-act (FM23 step 1)
+  :area: `crates/ah-rest-server/src/auth.rs` (`Claims`, `KeyBoundClaims`), `middleware/tenant.rs`, `manager_consent.rs`, `specs/REST-Service/API.md`
+  :related: [[file:../specs/Manager-Agent.md][Manager-Agent.md]] FM-AREQ52; FM23 in [[file:../milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org][Fleet-and-Campaign-Manager]] (B38, "A now, C later")
+  :END:
+
+* Observed
+
+  No JWT or API key carries a scope: a valid Bearer JWT can do whatever its tenant's owner can do through
+  the REST API. FM23 (B38, decided 2026-11-26 as "A now, C later") hands each Manager session an owner
+  Bearer JWT so the ordinary CLI works inside it. Today (A) the server bounds a Manager only by enforcing
+  the consent of the session it acts on (`manager_consent.rs`, keyed on the server-set
+  `ah_manager_session` claim); everything else the owner's token reaches stays open to it, for the life of
+  the token, and a plain JWT cannot be revoked.
+
+  Interim (FM23 step 1b, 2026-11-27, proposed by the driver and told to fm-mgr, operator approval
+  pending): a token that carries the Manager claim is already deny by default, allowed only on an
+  explicit route allowlist (=manager_consent::MANAGER_TOKEN_ALLOWLIST=, checked in the tenant
+  middleware). That is C applied to the Manager alone, keyed on the signed =ah_manager_session=
+  claim; the general scope claim below would replace it and widen it to any credential.
+
+* Expected (C, later)
+
+  An optional scope claim on ordinary JWTs, enforced deny-by-default: a token that carries a scope may call
+  only the routes and resources the scope names, and any route that names no scope refuses it. A token
+  without the claim behaves as today. The claim is set only by the server when it mints, and lives inside
+  the signed token like `ah_manager_session`.
+
+  The first use is narrowing the Manager's token to starting tasks and sessions plus its own conversations
+  (the routes of FM-AREQ52 and the Manager conversation routes), keeping the consent check on every act on
+  another session. It is a general feature, not Manager-only: any service credential, CI token or
+  delegated client can be minted with a scope.
+
+* Open questions
+
+  - The scope vocabulary (routes, verbs, resource ownership such as "sessions I started").
+  - How the deny-by-default check is placed so that a new route cannot ship unguarded (a route-table
+    declaration, or a middleware that refuses scoped tokens on any route not annotated).
+  - Revocation: whether a scoped token is also revocable (a server-side list keyed on `jti`).
+  - Interaction with named-key sessions (`ah_api_key`, `ah_api_key_binding`) and with the hosted live
+    membership check.

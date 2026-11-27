@@ -21,15 +21,15 @@
 //!    artifact reused by its recorded inputs, then `combine`.
 //! 4. Register the artifact records ([`ah_cache_algebra::records`]).
 //! 5. Run the recipe in the baseline root and capture it with WA3's baseline
-//!    mechanics ([`SessionViewStore::build_baseline`],
-//!    [`SessionViewStore::publish_built_baseline`]).
+//!    mechanics ([`SessionSubsetStore::build_baseline`],
+//!    [`SessionSubsetStore::publish_built_baseline`]).
 //! 6. Publish: replace the key's publication record atomically, then record
 //!    the preparation stamp. Until that rename, readers are served the
 //!    previous publication, whose baseline stays until it is replaced and no
 //!    session instance still uses it.
 //!
 //! The stages between 3 and 6 are abort points in test builds
-//! ([`ah_session_view::abort_points::PREPARATION_STAGES`]). A crash at any of
+//! ([`ah_session_subset::abort_points::PREPARATION_STAGES`]). A crash at any of
 //! them leaves the previous publication in place and the stamp unrecorded,
 //! so the next pass prepares again; `produce` is deterministic, so the
 //! content a crashed attempt left in the backend is what the next attempt
@@ -46,7 +46,7 @@
 //!   artifact identity;
 //! - `backends/<mode>/`: the shipped backends' stores;
 //! - `stamps/<environment>/<reference>/`: the [`StampStore`];
-//! - `views/`: the [`SessionViewStore`] state;
+//! - `subsets/`: the [`SessionSubsetStore`] state;
 //! - `roots/<baseline id>/`: materialized baselines.
 
 use std::collections::BTreeMap;
@@ -66,10 +66,10 @@ use ah_process_output::ReliableOutput;
 use ah_project_materializer::ProjectMaterializerPreparer;
 use ah_project_materializer::invocation::InvocationKey;
 use ah_project_materializer::protocol::{PathSelection, Plan, ResolutionSnapshot, SourceSpec};
-use ah_session_view::abort_points::{
+use ah_session_subset::abort_points::{
     STAGE_BEFORE_PUBLICATION, STAGE_BEFORE_RECORD, STAGE_PRODUCED, STAGE_RECORDED, abort_point,
 };
-use ah_session_view::{SessionViewError, SessionViewStore};
+use ah_session_subset::{SessionSubsetError, SessionSubsetStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -265,7 +265,7 @@ pub enum PrepareError {
     Record(#[from] ah_cache_algebra::records::RecordError),
     /// WA3's baseline mechanics failed.
     #[error("baseline: {0}")]
-    Baseline(#[from] SessionViewError),
+    Baseline(#[from] SessionSubsetError),
     /// Reading tracked-ref heads failed.
     #[error("tracked refs: {0}")]
     Heads(String),
@@ -323,11 +323,26 @@ pub struct PreparationState {
     root: PathBuf,
 }
 
+/// The name of the session-subset state directory under a preparer's state.
+const SUBSETS_DIR: &str = "subsets";
+
 impl PreparationState {
     /// The state under `root` (created if missing). `root` must be on the
     /// filesystem the copy-on-write provider captures baselines from.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, PrepareError> {
         let root = root.into();
+        // The session-subset state was kept in `views/` before the WA3b
+        // rename ("session subset" became "session subset"); a preparer's
+        // existing state moves to `subsets/` once, with its content.
+        let (old_subsets, subsets) = (root.join("views"), root.join(SUBSETS_DIR));
+        if old_subsets.is_dir() && !subsets.exists() {
+            std::fs::rename(&old_subsets, &subsets).map_err(|error| {
+                io_error(
+                    format!("move {} to {}", old_subsets.display(), subsets.display()),
+                    error,
+                )
+            })?;
+        }
         for sub in [
             "locks",
             "publications",
@@ -335,7 +350,7 @@ impl PreparationState {
             "member-artifacts",
             "backends",
             "stamps",
-            "views",
+            SUBSETS_DIR,
             "roots",
         ] {
             std::fs::create_dir_all(root.join(sub))
@@ -356,9 +371,9 @@ impl PreparationState {
         Ok(RecordStore::open(self.root.join("artifacts"))?)
     }
 
-    /// The session-view state directory (for [`SessionViewStore::new`]).
-    pub fn views_dir(&self) -> PathBuf {
-        self.root.join("views")
+    /// The session-subset state directory (for [`SessionSubsetStore::new`]).
+    pub fn subsets_dir(&self) -> PathBuf {
+        self.root.join(SUBSETS_DIR)
     }
 
     /// The store directory of the shipped backend of `mode`.
@@ -608,7 +623,7 @@ pub struct Preparer {
     pub(crate) state: PreparationState,
     pub(crate) materializer: ProjectMaterializerPreparer,
     pub(crate) backend: Box<dyn CacheBackend>,
-    pub(crate) views: SessionViewStore,
+    pub(crate) views: SessionSubsetStore,
     pub(crate) tenant: String,
     pub(crate) session_backends: Option<Box<dyn SessionCacheBackends>>,
 }
@@ -635,7 +650,7 @@ impl SessionCacheBackends for ShippedSessionBackends {
 impl Preparer {
     /// A preparer for `tenant` over `state`, materializing with
     /// `materializer`, producing with `backend` and publishing baselines in
-    /// `views` (whose state directory is normally [`PreparationState::views_dir`]).
+    /// `views` (whose state directory is normally [`PreparationState::subsets_dir`]).
     ///
     /// The preparation state directory and the materializer's cache and
     /// state are registered with `views` as private paths, hidden from every
@@ -648,7 +663,7 @@ impl Preparer {
         state: PreparationState,
         materializer: ProjectMaterializerPreparer,
         backend: Box<dyn CacheBackend>,
-        views: SessionViewStore,
+        views: SessionSubsetStore,
         tenant: impl Into<String>,
     ) -> Self {
         let dirs = materializer.dirs().clone();
@@ -681,8 +696,8 @@ impl Preparer {
         &self.state
     }
 
-    /// The session-view store baselines are published in.
-    pub fn views(&self) -> &SessionViewStore {
+    /// The session-subset store baselines are published in.
+    pub fn views(&self) -> &SessionSubsetStore {
         &self.views
     }
 
@@ -1286,5 +1301,32 @@ pub(crate) fn remove_tree(path: &Path) -> Result<(), PrepareError> {
             .map_err(|error| io_error(format!("remove {}", path.display()), error)),
         Ok(_) => std::fs::remove_file(path)
             .map_err(|error| io_error(format!("remove {}", path.display()), error)),
+    }
+}
+
+#[cfg(test)]
+mod subsets_dir_tests {
+    use super::PreparationState;
+
+    /// WA3b T1(b): the session-subset state lives in `subsets/`, and a
+    /// preparer's state from before the rename moves there once, with its
+    /// content, when the state is opened; `views/` is gone afterwards.
+    #[test]
+    fn a_preparers_views_directory_moves_to_subsets_once() {
+        let root = tempfile::tempdir().expect("state root");
+        std::fs::create_dir_all(root.path().join("views/instance-a")).unwrap();
+        std::fs::write(root.path().join("views/instance-a/record.json"), b"{}").unwrap();
+
+        let state = PreparationState::open(root.path()).expect("open the state");
+        assert_eq!(state.subsets_dir(), state.root().join("subsets"));
+        assert!(
+            state.subsets_dir().join("instance-a/record.json").is_file(),
+            "the old state moved"
+        );
+        assert!(!state.root().join("views").exists(), "views/ is gone");
+
+        // Opening again changes nothing.
+        let again = PreparationState::open(root.path()).expect("reopen");
+        assert!(again.subsets_dir().join("instance-a/record.json").is_file());
     }
 }

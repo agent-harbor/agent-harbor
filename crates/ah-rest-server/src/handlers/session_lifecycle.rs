@@ -12,12 +12,17 @@
 //! sessions and its own team's, never another team's.
 //!
 //! Each `lifecycle` frame names the enrolled executor the session runs on
-//! (`executor`), looked up when the frame is sent exactly as `GET
-//! /api/v1/sessions/{id}/info` looks up its `executorId`, so a
-//! federated daemon learns a session's origin from the coarse feed alone
-//! (Self-Hosted-Fleet.md §3.8). The journal itself does not record it: a
-//! session is usually placed after it is created, and a replayed change
-//! should say where the session runs now.
+//! (`executor`), as `GET /api/v1/sessions/{id}/info` reports its
+//! `executorId`, so a federated daemon learns a session's origin from the
+//! coarse feed alone (Self-Hosted-Fleet.md §3.8). The journal names it when
+//! a record is published (Hub Hot-Path Performance L9), from an index the
+//! writes that decide it keep current (the router's routes, this process's
+//! placements), so a frame costs no lookup. A session placed after it was
+//! created gets a `session_status_changed` record with its status unchanged
+//! and the new executor, so a follower still learns where it runs now. Only
+//! where the index cannot see every such write (a hosted gateway, whose
+//! routes another process writes) is a record published without an
+//! executor looked up when it is sent, as before.
 
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
@@ -193,6 +198,8 @@ impl Feed {
                     // A removed session has no route left to report.
                     let executor = if record.event.kind == SessionLifecycleKind::SessionRemoved {
                         None
+                    } else if record.event.executor.is_some() || self.journal.executors_complete() {
+                        record.event.executor.clone()
                     } else {
                         self.scope.executor_of(&record.event.session_id).await
                     };

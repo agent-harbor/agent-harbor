@@ -1,5 +1,5 @@
 ---
-status: Draft
+status: Approved
 last_updated: 2026-11-26
 ---
 
@@ -7,8 +7,9 @@ last_updated: 2026-11-26
 
 # Away Hours
 
-> **Status:** ☐ Proposed 2026-11-25, awaiting the operator. Nothing here is
-> implemented. Serves
+> **Status:** ✓ Approved by the operator 2026-11-26, "Yes, approve both" (with
+> [FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)).
+> Proposed 2026-11-25. Nothing here is implemented. Serves
 > [FBAL-AREQ15](Fleet-Balance.md#fbal-areq15-capacity-unused-while-the-operator-is-away-is-remedied-by-a-policy-the-manager-sets-up).
 > Part of the [Fleet Balance](Fleet-Balance.md) suite. Record, lifecycle,
 > autonomy and spend rules: [Remedies.md](Remedies.md). Presence and the
@@ -102,7 +103,7 @@ presence.
 
 At every balance sample (`fleet.balance.sample-interval`, default 5 minutes)
 that falls in an away window, the hub computes, for the fleet total
-([Balance-Model.md → Snapshot additions](Balance-Model.md#snapshot-additions-statusproposed),
+([Balance-Model.md → Snapshot additions](Balance-Model.md#snapshot-additions),
 `total`):
 
 ```text
@@ -187,7 +188,7 @@ I_away   = Σ over accounts of I_away_a
   [Balance-Model.md → Perishable surplus](Balance-Model.md#perishable-surplus),
   reported as `perishable_session_hours`.
 
-_Amended 2026-11-25 (☐ proposed,
+_Amended 2026-11-25 (✓ approved by the operator 2026-11-26, "Yes, approve both",
 [FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)):_
 the operator: "You may be right that spending subscriptions during the
 offline hours of the operators may just move the spendind around, but when
@@ -347,7 +348,7 @@ and capped by the observed peak, rounded like the remedy's figure:
   `away_waste` (`away_nights`, and `compute` and `inference` per night,
   `null` for a resource that does not raise the evidence), present only
   while the evidence holds
-  ([Balance-Model.md → Snapshot additions](Balance-Model.md#snapshot-additions-statusproposed)).
+  ([Balance-Model.md → Snapshot additions](Balance-Model.md#snapshot-additions)).
   A presentation computes nothing of its own: it rounds and words them.
 - **Order.** The away entries come after the
   [perishable surplus](Balance-Model.md#perishable-surplus): quota resetting

@@ -285,6 +285,16 @@ pub enum SessionWriteReply {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unavailable(pub String);
 
+/// Why [`SessionWriteRoute::exchange`] returned no answer.
+#[derive(Debug)]
+pub(crate) enum Exchange {
+    /// The daemon did not take the request; the caller writes the file.
+    Unavailable(Unavailable),
+    /// The daemon took it and did not answer in time; not retried, because the
+    /// caller would wait on the same lock.
+    TimedOut(std::time::Duration),
+}
+
 /// The route to the running daemon for one database.
 #[derive(Debug, Clone)]
 pub struct SessionWriteRoute {
@@ -337,6 +347,34 @@ impl SessionWriteRoute {
         }
     }
 
+    /// Send `payload` to the running daemon as a `SessionWrite` request and
+    /// return the `Ok` value of its answer. The transport every kind of write
+    /// that rides this request shares (the registry's, and RA-M1b S4c's limit
+    /// observations).
+    pub(crate) async fn exchange(
+        &self,
+        payload: Vec<u8>,
+        deadline: Option<std::time::Duration>,
+    ) -> Result<serde_json::Value, Exchange> {
+        let socket = self.running_control_socket().map_err(Exchange::Unavailable)?;
+        let stream = ah_ipc::connect(&socket).await.map_err(|error| {
+            Exchange::Unavailable(Unavailable(format!(
+                "the daemon's control socket {} cannot be dialled: {error}",
+                socket.display()
+            )))
+        })?;
+        let mut stream: ah_ipc::BoxedIpcStream = Box::new(stream);
+        let exchange = ah_server::rpc::client::session_write_on_stream(&mut stream, payload);
+        let answer = match deadline {
+            Some(deadline) => match tokio::time::timeout(deadline, exchange).await {
+                Ok(answer) => answer,
+                Err(_elapsed) => return Err(Exchange::TimedOut(deadline)),
+            },
+            None => exchange.await,
+        };
+        answer.map_err(|message| Exchange::Unavailable(Unavailable(message)))
+    }
+
     /// Send `op` of `run_id` to the daemon and return its reply.
     ///
     /// `Err` means the daemon did not perform it and the caller writes the
@@ -349,7 +387,6 @@ impl SessionWriteRoute {
         launch_baseline_wait_ms: Option<u64>,
         op: SessionOp,
     ) -> Result<SessionWriteReply, Unavailable> {
-        let socket = self.running_control_socket()?;
         let deadline = op.deadline();
         let payload = serde_json::to_vec(&SessionWriteRequest {
             version: SESSION_WRITE_PROTOCOL_VERSION,
@@ -360,32 +397,21 @@ impl SessionWriteRoute {
             op,
         })
         .map_err(|error| Unavailable(format!("encode the session write: {error}")))?;
-        let stream = ah_ipc::connect(&socket).await.map_err(|error| {
-            Unavailable(format!(
-                "the daemon's control socket {} cannot be dialled: {error}",
-                socket.display()
-            ))
-        })?;
-        let mut stream: ah_ipc::BoxedIpcStream = Box::new(stream);
-        let exchange = ah_server::rpc::client::session_write_on_stream(&mut stream, payload);
-        let answer = match deadline {
-            Some(deadline) => match tokio::time::timeout(deadline, exchange).await {
-                Ok(answer) => answer,
-                Err(_elapsed) => {
-                    return Ok(SessionWriteReply::Failed {
-                        message: format!(
-                            "the daemon did not perform the registry write within {}s: its \
-                             database (daemon.sqlite) is locked by another writer or is slow; \
-                             the write was not retried from this process because it would wait \
-                             on the same lock",
-                            deadline.as_secs()
-                        ),
-                    });
-                }
-            },
-            None => exchange.await,
+        let value = match self.exchange(payload, deadline).await {
+            Ok(value) => value,
+            Err(Exchange::Unavailable(unavailable)) => return Err(unavailable),
+            Err(Exchange::TimedOut(deadline)) => {
+                return Ok(SessionWriteReply::Failed {
+                    message: format!(
+                        "the daemon did not perform the registry write within {}s: its \
+                         database (daemon.sqlite) is locked by another writer or is slow; \
+                         the write was not retried from this process because it would wait \
+                         on the same lock",
+                        deadline.as_secs()
+                    ),
+                });
+            }
         };
-        let value = answer.map_err(Unavailable)?;
         serde_json::from_value::<SessionWriteReply>(value)
             .map_err(|error| Unavailable(format!("decode the daemon's reply: {error}")))
     }

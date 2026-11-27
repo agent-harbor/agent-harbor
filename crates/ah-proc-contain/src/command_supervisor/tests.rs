@@ -285,8 +285,14 @@ fn pending_stop_after_a_child_exit(
             return Err(format!("waitid: {}", io::Error::last_os_error()));
         }
         let parent = unsafe { libc::getppid() };
-        let got = next_request(&signals, Duration::from_secs(5), parent, requests.as_ref())
-            .map_err(|e| format!("wait: {e}"))?;
+        let got = next_request(
+            &signals,
+            Duration::from_secs(5),
+            parent,
+            requests.as_ref(),
+            &mut Hangup::watch(),
+        )
+        .map_err(|e| format!("wait: {e}"))?;
         // SAFETY: reaps our own child.
         unsafe { libc::waitpid(other, std::ptr::null_mut(), 0) };
         write!(report, "{got}").map_err(|e| e.to_string())?;
@@ -400,8 +406,14 @@ fn run_rounds<const N: usize>(
         for _ in 0..N {
             step(report, b'r')?;
             let started = Instant::now();
-            let got = next_request(&signals, WAIT, parent, requests.as_ref())
-                .map_err(|e| format!("wait: {e}"))?;
+            let got = next_request(
+                &signals,
+                WAIT,
+                parent,
+                requests.as_ref(),
+                &mut Hangup::watch(),
+            )
+            .map_err(|e| format!("wait: {e}"))?;
             if started.elapsed() >= WAIT / 2 {
                 return Err("the wait was not ended by the round's signal".to_owned());
             }
@@ -458,4 +470,255 @@ fn run_rounds<const N: usize>(
         return Err(format!("supervisor side failed: {status:?}: {report}"));
     }
     Ok(observed)
+}
+
+/// How a stray `SIGHUP` (one a process of the tree sends, as `kill -HUP 0`
+/// would) reaches a supervisor whose signals are held back. On Darwin each
+/// such `SIGHUP` is delivered with `si_pid` 0 (or a child's pid), as a kernel
+/// signal is.
+#[derive(Clone, Copy, Debug)]
+enum StrayHangup {
+    /// Alone.
+    Alone,
+    /// Then another process's `SIGUSR1`, before the supervisor waits.
+    ThenUsr1,
+    /// Another process's `SIGUSR1` first, then the `SIGHUP`.
+    AfterUsr1,
+    /// Then another process's `SIGTERM`.
+    ThenTerm,
+    /// Then a child of the supervisor exits (its `SIGCHLD`).
+    ThenChildExit,
+    /// The supervisor is stopped and continued (`SIGSTOP`, then another
+    /// process's `SIGCONT`, as job control does) after the `SIGHUP` arrived.
+    ThenStopAndContinue,
+    /// The `SIGHUP` arrives while the supervisor is stopped; another process
+    /// then continues it.
+    WhileStopped,
+}
+
+/// A stray `SIGHUP` that waits while the supervisor's signals are blocked —
+/// as they are between its waits — is not a terminal hangup, alone or with
+/// whatever else is delivered with it: with a channel or without, the wait that consumes it
+/// reads no request. The stray signals come from other processes than the
+/// supervisor's parent (the test), as a tool's would.
+///
+/// @spec specs/CLI/server.md#signals-and-exit-status
+#[test]
+#[serial_test::serial(process_state)]
+fn a_stray_hangup_that_waited_while_blocked_is_not_a_terminal_hangup() {
+    logged(
+        "a_stray_hangup_that_waited_while_blocked_is_not_a_terminal_hangup",
+        |log| {
+            let cases = [
+                StrayHangup::Alone,
+                StrayHangup::ThenUsr1,
+                StrayHangup::AfterUsr1,
+                StrayHangup::ThenTerm,
+                StrayHangup::ThenChildExit,
+                StrayHangup::ThenStopAndContinue,
+                StrayHangup::WhileStopped,
+            ];
+            let mut misread = Vec::new();
+            for case in cases {
+                for channel in [true, false] {
+                    let got = stray_hangup_read_as(log, case, channel)?;
+                    log.line(format!("{case:?} channel={channel}: read as {got}"));
+                    if got != 0 {
+                        misread.push(format!("{case:?} (channel {channel}) read as {got}"));
+                    }
+                }
+            }
+            ensure!(
+                log,
+                misread.is_empty(),
+                "a stray SIGHUP retires nothing: {misread:?}"
+            );
+            Ok(())
+        },
+    );
+}
+
+/// Run `case` against a forked supervisor side (with a channel or without);
+/// the request its wait read.
+fn stray_hangup_read_as(
+    log: &crate::test_log::UnitLog,
+    case: StrayHangup,
+    with_channel: bool,
+) -> Result<libc::c_int, String> {
+    let channel = if with_channel {
+        Some(StopChannel::new().map_err(|e| format!("stop channel: {e}"))?)
+    } else {
+        None
+    };
+    let fifo = channel.as_ref().map(|channel| channel.env().1.to_path_buf());
+    let (mut ours, theirs) = UnixStream::pair().map_err(|e| e.to_string())?;
+    let supervisor = fork_child(theirs, move |report| {
+        let signals = DeferredSignals::new().map_err(|e| format!("defer: {e}"))?;
+        let requests = match &fifo {
+            Some(path) => Some(StopRequests(open_fifo(path).map_err(|e| e.to_string())?)),
+            None => None,
+        };
+        step(report, b'r')?;
+        // The stray signals have been sent: they wait, blocked.
+        let mut child = None;
+        if await_step(report)? == b'c' {
+            // SAFETY: fork(2); the child only exits.
+            let other = unsafe { libc::fork() };
+            if other == 0 {
+                // SAFETY: as above.
+                unsafe { libc::_exit(0) }
+            }
+            if other == -1 {
+                return Err(format!("fork: {}", io::Error::last_os_error()));
+            }
+            // It has exited (SIGCHLD posted), and is not reaped yet.
+            // SAFETY: plain data, filled by the kernel.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            // SAFETY: waits without reaping for our own child.
+            if unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    other as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            } != 0
+            {
+                return Err(format!("waitid: {}", io::Error::last_os_error()));
+            }
+            child = Some(other);
+        }
+        let parent = unsafe { libc::getppid() };
+        // Short: the stray signals are already pending, so the first wait
+        // ends at once; a second one catches a signal the first did not
+        // consume (Linux takes one per wait).
+        let mut got = 0;
+        // The terminal, if this test has one (it has not hung up).
+        let mut hangup = Hangup::watch();
+        for _ in 0..2 {
+            let read = next_request(
+                &signals,
+                Duration::from_millis(200),
+                parent,
+                requests.as_ref(),
+                &mut hangup,
+            )
+            .map_err(|e| format!("wait: {e}"))?;
+            got = strongest(got, read);
+        }
+        if let Some(other) = child {
+            // SAFETY: reaps our own child.
+            unsafe { libc::waitpid(other, std::ptr::null_mut(), 0) };
+        }
+        write!(report, "{got}").map_err(|e| e.to_string())?;
+        // Dropping the deferral would act on what is still pending.
+        std::mem::forget(signals);
+        Ok(())
+    })?;
+    let outcome = (|| {
+        if await_step(&mut ours)? != b'r' {
+            return Err("the supervisor side did not get ready".to_owned());
+        }
+        let stop = || -> Result<(), String> {
+            // SAFETY: stops the child this test forked, and waits until it
+            // has stopped (WUNTRACED reports it without reaping).
+            unsafe {
+                if libc::kill(supervisor, libc::SIGSTOP) != 0 {
+                    return Err(format!("SIGSTOP: {}", io::Error::last_os_error()));
+                }
+                let mut status = 0;
+                if libc::waitpid(supervisor, &mut status, libc::WUNTRACED) != supervisor
+                    || !libc::WIFSTOPPED(status)
+                {
+                    return Err(format!("the supervisor side did not stop: {status}"));
+                }
+            }
+            Ok(())
+        };
+        let mut next = b's';
+        match case {
+            StrayHangup::Alone => signal_from_another_process(supervisor, libc::SIGHUP)?,
+            StrayHangup::ThenUsr1 => {
+                signal_from_another_process(supervisor, libc::SIGHUP)?;
+                signal_from_another_process(supervisor, libc::SIGUSR1)?;
+            }
+            StrayHangup::AfterUsr1 => {
+                signal_from_another_process(supervisor, libc::SIGUSR1)?;
+                signal_from_another_process(supervisor, libc::SIGHUP)?;
+            }
+            StrayHangup::ThenTerm => {
+                signal_from_another_process(supervisor, libc::SIGHUP)?;
+                signal_from_another_process(supervisor, libc::SIGTERM)?;
+            }
+            StrayHangup::ThenChildExit => {
+                signal_from_another_process(supervisor, libc::SIGHUP)?;
+                next = b'c';
+            }
+            StrayHangup::ThenStopAndContinue => {
+                signal_from_another_process(supervisor, libc::SIGHUP)?;
+                stop()?;
+                signal_from_another_process(supervisor, libc::SIGCONT)?;
+            }
+            StrayHangup::WhileStopped => {
+                stop()?;
+                signal_from_another_process(supervisor, libc::SIGHUP)?;
+                signal_from_another_process(supervisor, libc::SIGCONT)?;
+            }
+        }
+        step(&mut ours, next)
+    })();
+    let status = wait_child(supervisor);
+    let report = rest(&mut ours);
+    log.line(format!(
+        "{case:?} channel={with_channel}: supervisor side exited {status:?}, reported {report:?}"
+    ));
+    outcome?;
+    if status != Some(0) {
+        return Err(format!("supervisor side failed: {status:?}: {report}"));
+    }
+    report.trim().parse().map_err(|e| format!("report {report:?}: {e}"))
+}
+
+/// The channel's directory is private (0700) and its FIFO owner-only (0600)
+/// whatever the umask: `tempfile` leaves a directory to the umask unless it
+/// is given a mode, which under the usual 022 made it 0755, listable by any
+/// local user. The umask here is the most permissive one, so the umask cannot
+/// be what makes the modes right. (nextest runs each test in a process of
+/// its own, so changing the process's umask affects no other test.)
+#[test]
+fn the_channel_directory_is_private_whatever_the_umask() {
+    use std::os::unix::fs::PermissionsExt;
+    logged(
+        "the_channel_directory_is_private_whatever_the_umask",
+        |log| {
+            // SAFETY: umask(2) only swaps the process's file-mode mask.
+            let previous = unsafe { libc::umask(0) };
+            let channel = StopChannel::new();
+            // SAFETY: as above, restoring the mask this test replaced.
+            unsafe { libc::umask(previous) };
+            let channel = channel.map_err(|e| format!("stop channel: {e}"))?;
+            let fifo = channel.env().1.to_path_buf();
+            let directory = fifo.parent().ok_or("the FIFO has a directory")?.to_path_buf();
+            let mode = |path: &Path| {
+                std::fs::metadata(path)
+                    .map(|m| m.permissions().mode() & 0o777)
+                    .map_err(|e| format!("stat {}: {e}", path.display()))
+            };
+            let directory_mode = mode(&directory)?;
+            ensure!(
+                log,
+                directory_mode == 0o700,
+                "the channel's directory is 0700 under umask 000: {directory_mode:o} ({})",
+                directory.display()
+            );
+            let fifo_mode = mode(&fifo)?;
+            ensure!(
+                log,
+                fifo_mode == 0o600,
+                "the FIFO is 0600 under umask 000: {fifo_mode:o} ({})",
+                fifo.display()
+            );
+            Ok(())
+        },
+    );
 }

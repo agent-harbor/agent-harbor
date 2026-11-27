@@ -50,9 +50,10 @@ use ah_process_output::ReliableOutput as _;
 use ah_project_materializer::protocol::{PathSelection, Plan, ResolutionSnapshot};
 use ah_project_materializer::snapshots::SnapshotStore;
 use ah_rest_api_contract::{ContractContraction, ContractPathFocus};
-use ah_session_view::focus::{apply_focus, verify_focus};
-use ah_session_view::{
-    ExecutorPlacement, PublishedSessionView, SessionViewError, SessionViewRequest, ViewPathFocus,
+use ah_session_subset::focus::{apply_focus, verify_focus};
+use ah_session_subset::{
+    ExecutorPlacement, PublishedSessionSubset, SessionSubsetError, SessionSubsetRequest,
+    ViewPathFocus,
 };
 use serde::{Deserialize, Serialize};
 
@@ -109,7 +110,7 @@ pub struct SessionStart<'a> {
 pub struct PreparedSession {
     /// The published view (WA3); its first sandboxed command is started
     /// through it.
-    pub view: PublishedSessionView,
+    pub view: PublishedSessionSubset,
     /// The baseline the view is an instance of.
     pub baseline_id: String,
     /// The session's cache artifact.
@@ -286,12 +287,12 @@ fn refuse_enforced_path_focus(
 ) -> Result<(), PrepareError> {
     match &record.focus {
         Some(focus) if placement == ExecutorPlacement::Hosted => Err(PrepareError::Baseline(
-            SessionViewError::EnforcedPathIsolation {
+            SessionSubsetError::EnforcedPathIsolation {
                 repository: focus.repository.clone(),
             },
         )),
         Some(focus) if focus.isolation != FOCUS_ONLY => Err(PrepareError::Baseline(
-            SessionViewError::EnforcedPathIsolation {
+            SessionSubsetError::EnforcedPathIsolation {
                 repository: focus.repository.clone(),
             },
         )),
@@ -599,7 +600,7 @@ impl Preparer {
             }
         };
 
-        let view = self.views.prepare(&SessionViewRequest {
+        let view = self.views.prepare(&SessionSubsetRequest {
             session_id: start.session_id.clone(),
             baseline_id: baseline.clone(),
             selection: remaining,
@@ -1101,7 +1102,7 @@ mod tests {
     //! # Mocks
     //!
     //! None. The missing-snapshot refusal test uses the real preparation
-    //! state, the shipped composable backend and a session-view store on a
+    //! state, the shipped composable backend and a session-subset store on a
     //! temporary directory; its materializer client names the test binary
     //! itself as its program, which is never run: the refusal comes before
     //! anything is planned or materialized, and that is what the test shows.
@@ -1114,7 +1115,7 @@ mod tests {
     use ah_project_materializer::{
         PreparerDirs, PreparerOptions, ProjectMaterializerClient, ProjectMaterializerPreparer,
     };
-    use ah_session_view::SessionViewStore;
+    use ah_session_subset::SessionSubsetStore;
 
     /// Poll `future` once: it must be ready (the refusal it is expected to
     /// return comes before its first await point that could suspend).
@@ -1136,7 +1137,7 @@ mod tests {
         let state = PreparationState::open(dir.path().join("state")).expect("state");
         let backend = shipped_backend(&state, CacheMode::Composable).expect("backend");
         let described = ah_cache_algebra::CacheBackend::describe(&backend).expect("describe");
-        let views = SessionViewStore::new(state.views_dir(), None).expect("views");
+        let views = SessionSubsetStore::new(state.subsets_dir(), None).expect("views");
         let program = std::env::current_exe().expect("test binary");
         let client = ProjectMaterializerClient::new(ProjectMaterializerDescriptor {
             id: "unused".to_string(),

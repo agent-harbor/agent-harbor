@@ -190,6 +190,8 @@ pub fn fleet_session(session: &FleetSession, agent: AgentChoice) -> Session {
         origin_front_end: session.origin_front_end.clone().unwrap_or_default(),
         description: None,
         handle: None,
+        // A fleet session's Manager consent is not modelled yet.
+        manager: None,
         withheld,
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{id}"),

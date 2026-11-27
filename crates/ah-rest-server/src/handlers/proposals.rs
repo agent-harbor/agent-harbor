@@ -29,6 +29,14 @@
 //!   (the decision, each execution claim, each outcome) is a compare-and-swap
 //!   in the proposal store, and every claim and outcome is in its effect log.
 //!   The receipt is then appended to the proposal artifact.
+//! - The capability policy is consulted again twice on the way
+//!   ([`current_denial`], the check `POST /api/v1/proposals` runs): before a
+//!   person's approval of a pending proposal takes effect (a `denied` call is
+//!   rejected by the policy instead, APR-AREQ10), and after the approval has
+//!   claimed the call, just before the executor sends it (a `denied` call is
+//!   not sent; the proposal is rejected by the policy too, unless an earlier
+//!   attempt may have sent it, which then stays `ambiguous`). A rejection is
+//!   never checked: a person may always reject.
 //!
 //! # Where the call runs
 //!
@@ -776,36 +784,112 @@ fn candidate_capabilities<'r>(
     candidates
 }
 
-/// Refuse a write-gated call of `rule` with `arguments`, made by session
-/// `session_id`, when the capability policy denies it
+/// A write-gated call the capability policy denies: the candidate capability
+/// whose effect is `denied` and the entry that made it so
+/// ([`current_denial`]).
+struct Denial {
+    /// The tool of the call.
+    tool: String,
+    /// The capability denied: the rule's own, or a capability one of its
+    /// `escalate` conditions selects.
+    capability: String,
+    /// Every capability the call was judged under, in order.
+    candidates: Vec<String>,
+    /// Whether `capability` is the rule's own.
+    own: bool,
+    /// The key (or source) that produced `denied`.
+    key: String,
+    /// The workspace policy revision it was resolved under.
+    revision: u64,
+    /// The workspace policy record, when one was ever written.
+    policy_id: Option<ah_local_db::LoginRequestId>,
+}
+
+impl Denial {
+    /// What the refusal says about an escalated capability: empty for the
+    /// rule's own.
+    fn escalated(&self) -> String {
+        if self.own {
+            return String::new();
+        }
+        format!(
+            " (a capability an escalate condition of the rule selects; the server holds no \
+             trusted option values to tell whether the condition matches, so the call is judged \
+             under the strictest of {})",
+            self.candidates.join(", ")
+        )
+    }
+
+    /// The capability, the policy entry and the revision that denied the
+    /// call, as every refusal and record names them.
+    fn why(&self) -> String {
+        format!(
+            "the capability '{capability}'{escalated} is denied by workspace policy revision \
+             {revision} (key {key})",
+            capability = self.capability,
+            escalated = self.escalated(),
+            revision = self.revision,
+            key = self.key,
+        )
+    }
+
+    /// The `403` `capability-denied` answer, with `detail`.
+    fn error(&self, detail: String) -> ServerError {
+        ServerError::ConnectorCapabilityDenied {
+            detail,
+            capability: self.capability.clone(),
+            key: self.key.clone(),
+            policy_revision: self.revision,
+        }
+    }
+
+    /// The subject a rejection by the policy records:
+    /// `policy:<policy id>@<revision>`, the settlement subject of APR-AREQ9,
+    /// with `default` for the id when no workspace policy record was ever
+    /// written (the effect is then `standard`'s and the caps').
+    fn subject(&self) -> String {
+        match self.policy_id {
+            Some(id) => format!("policy:{}@{}", id.0, self.revision),
+            None => format!("policy:default@{}", self.revision),
+        }
+    }
+
+    /// The note APR-AREQ10 gives a step the policy rejects.
+    fn note(&self) -> String {
+        format!("denied by policy, revision {}", self.revision)
+    }
+}
+
+/// Whether the capability policy now denies a write-gated call of `rule` with
+/// `arguments`, made by session `session_id`: the server's own check
 /// (`specs/Department-SaaS-Connectors.md` § "What each effect does to a
-/// connector call": "`denied`: refused with `403` `capability-denied`, and no
-/// proposal is held [...] this is the server's own check").
+/// connector call", "`denied`"), run when the call is held
+/// ([`refuse_a_denied_call`]), before a person's approval takes effect, and
+/// before an approved call is sent ([`decide`]).
 ///
-/// The rule is the one in this server's own Extension store (the request
-/// names only the connector and the tool), and the capability is never taken
-/// from the request ("The server selects"). Each candidate capability
-/// ([`candidate_capabilities`]) is resolved as the operation
-/// `(capability, write_gated)` in the `session` context by the server's
-/// resolution, with its registry, the session's workspace policy and the caps
+/// The rule is the one in this server's own Extension store, and the
+/// capability is never taken from the request or the proposal record ("The
+/// server selects"). Each candidate capability ([`candidate_capabilities`])
+/// is resolved as the operation `(capability, write_gated)` in the `session`
+/// context by the server's resolution, with its registry, the session's
+/// workspace policy and the caps
 /// ([`crate::handlers::capability_policy::connector_operation_effect`]), and
 /// the call takes the strictest effect: `denied` over `approval` over
 /// `unattended` (the first candidate wins a tie, so the rule's own capability
-/// is named when it is as strict as any). The refusal names the capability
-/// and the key that produced `denied`.
+/// is named when it is as strict as any). `None` unless that effect is
+/// `denied`.
 ///
-/// **Only `denied` changes anything here.** `approval` and `unattended` alike
-/// are held for a person, exactly as before: settling an `unattended` write
-/// by the policy (`decision.kind = policy`, its limits and cancel window,
-/// APR-AREQ9 and APR-AREQ10) is not built, so an `unattended` write still
-/// waits for a person.
-async fn refuse_a_denied_call(
+/// **Only `denied` changes anything.** `approval` and `unattended` alike are
+/// decided by a person, exactly as before: settling an `unattended` write by
+/// the policy (`decision.kind = policy`, its limits and cancel window,
+/// APR-AREQ9 and APR-AREQ10) is not built.
+async fn current_denial(
     state: &AppState,
     tenant: &TenantContext,
-    session_id: &str,
+    session_id: Option<&str>,
     rule: &ah_extensions::WriteGatedToolRule,
     arguments: &Value,
-) -> ServerResult<()> {
+) -> ServerResult<Option<Denial>> {
     // No option value is resolved from a trusted scope yet (see
     // `candidate_capabilities`), so the call is judged under every candidate.
     let trusted_options = None;
@@ -828,43 +912,151 @@ async fn refuse_a_denied_call(
         }
     }
     let Some((capability, decided)) = strictest else {
-        return Ok(());
+        return Ok(None);
     };
     if decided.effect != ah_rest_api_contract::Effect::Denied {
-        return Ok(());
+        return Ok(None);
     }
-    let key = decided.key();
-    let escalated = if capability == rule.capability {
-        String::new()
-    } else {
-        format!(
-            " (a capability an escalate condition of the rule selects; the server holds no \
-             trusted option values to tell whether the condition matches, so the call is judged \
-             under the strictest of {})",
-            candidates.join(", ")
-        )
+    Ok(Some(Denial {
+        tool: rule.tool.clone(),
+        capability: capability.to_string(),
+        candidates: candidates.iter().map(|c| (*c).to_string()).collect(),
+        own: capability == rule.capability,
+        key: decided.key(),
+        revision: decided.revision,
+        policy_id: decided.policy_id,
+    }))
+}
+
+/// Refuse a write-gated call of `rule` with `arguments`, made by session
+/// `session_id`, when the capability policy denies it ([`current_denial`];
+/// `specs/Department-SaaS-Connectors.md` § "What each effect does to a
+/// connector call": "`denied`: refused with `403` `capability-denied`, and no
+/// proposal is held [...] this is the server's own check"). The refusal names
+/// the capability and the key that produced `denied`.
+async fn refuse_a_denied_call(
+    state: &AppState,
+    tenant: &TenantContext,
+    session_id: &str,
+    rule: &ah_extensions::WriteGatedToolRule,
+    arguments: &Value,
+) -> ServerResult<()> {
+    let Some(denial) = current_denial(state, tenant, Some(session_id), rule, arguments).await?
+    else {
+        return Ok(());
     };
     tracing::info!(
         target: "ah_audit",
         event = "connector_call_denied",
         session = %session_id,
         tool = %rule.tool,
-        capability = %capability,
-        key = %key,
-        policy_revision = decided.revision,
+        capability = %denial.capability,
+        key = %denial.key,
+        policy_revision = denial.revision,
         "a write-gated connector call was refused by the capability policy; nothing was held"
     );
-    Err(ServerError::ConnectorCapabilityDenied {
-        detail: format!(
-            "{tool} was not held: the capability '{capability}'{escalated} is denied by \
-             workspace policy revision {revision} (key {key}); no proposal was held, and only a \
-             change of the policy lets this call through",
-            tool = rule.tool,
-            revision = decided.revision,
+    Err(denial.error(format!(
+        "{tool} was not held: {why}; no proposal was held, and only a change of the policy lets \
+         this call through",
+        tool = rule.tool,
+        why = denial.why(),
+    )))
+}
+
+/// The write-gated rule of `record`'s tool, re-read from this server's own
+/// Extension store ([`connector_policy`]), never from the proposal record: the
+/// rule the policy re-check before an approval and before a run judges
+/// ([`current_denial`]).
+///
+/// Refused before anything is claimed when the store no longer holds the
+/// connector (`404`), or no longer holds the tool as write-gated (`422`): with
+/// no rule there is nothing to check the policy against, so the call is not
+/// approved or run rather than run unchecked.
+fn write_gated_rule(record: &ProposalRecord) -> ServerResult<ah_extensions::WriteGatedToolRule> {
+    let policy = connector_policy(&record.extension)?;
+    match evaluate_connector_tool(&policy, &record.tool) {
+        ConnectorToolDecision::WriteGated(rule) => Ok(rule.clone()),
+        _ => Err(ServerError::UnprocessableEntity(format!(
+            "'{tool}' is no longer a write-gated tool of Extension '{extension}', so its \
+             capability cannot be checked; the proposal was not approved or run",
+            tool = record.tool,
+            extension = record.extension,
+        ))),
+    }
+}
+
+/// The execution state of an approved call the executor did not send, after
+/// its claim: `reason` says why. An effect an earlier claim may already have
+/// sent (`may_have_sent`) stays [`ExecutionState::Ambiguous`], so no later
+/// approval sends it blindly; otherwise it is [`ExecutionState::Failed`],
+/// retryable because nothing was sent, with a `dispatch_failed` receipt whose
+/// response is `reason`.
+fn not_sent(
+    record: &ProposalRecord,
+    reason: String,
+    attempts: u32,
+    may_have_sent: bool,
+) -> ExecutionState {
+    if may_have_sent {
+        return ExecutionState::Ambiguous {
+            since: proposal::rfc3339(Utc::now()),
+            reason: format!(
+                "{reason}; an earlier attempt may have reached the receiver, so the outcome is \
+                 still unknown"
+            ),
+            // This claim sent nothing: the sends so far are the earlier ones.
+            attempts: attempts.saturating_sub(1),
+        };
+    }
+    ExecutionState::Failed {
+        receipt: receipt(
+            record,
+            "dispatch_failed",
+            None,
+            Value::String(reason),
+            attempts,
         ),
-        capability: capability.to_string(),
-        key,
-        policy_revision: decided.revision,
+        retryable: true,
+    }
+}
+
+/// Whether any claim of proposal `id` other than the live one, `claim`, may
+/// have sent the call: an effect-log entry that was never closed (its executor
+/// stopped or outlived its lease), or whose outcome is anything but a
+/// `failed` that nothing reached (`dispatch_failed`, retryable). An `executed`
+/// or `ambiguous` entry, a superseded late outcome included, counts as sent.
+///
+/// The effect log is the store's own record of every claim, written in the
+/// transaction that takes each one, so it is the one place an earlier send is
+/// never overwritten (the record keeps only the latest state); a sticky marker
+/// on the record would duplicate it. It is read while `claim` is live, when no
+/// other claim can be taken: an earlier executor may still record a late
+/// outcome, but an entry read as open already counts as sent. A log that
+/// cannot be read counts as sent too (fail closed): the call then stays
+/// `ambiguous` rather than being rejected as "nothing sent".
+async fn an_earlier_claim_may_have_sent(store: &ProposalStore, id: &str, claim: &str) -> bool {
+    let effects = match store.effects(id).await {
+        Ok(effects) => effects,
+        Err(error) => {
+            tracing::warn!(
+                proposal_id = %id,
+                %error,
+                "the effect log could not be read; an earlier claim is taken to have sent the call"
+            );
+            return true;
+        }
+    };
+    effects.iter().filter(|effect| effect.claim_token != claim).any(|effect| {
+        match &effect.outcome {
+            None => true,
+            Some(outcome) => !matches!(
+                serde_json::from_str::<ExecutionState>(&outcome.result),
+                Ok(ExecutionState::Failed {
+                    retryable: true,
+                    ..
+                })
+            ),
+        }
     })
 }
 
@@ -1104,6 +1296,9 @@ enum Claim {
     Approved(ProposalRecord),
     /// A pending proposal was rejected.
     Rejected(ProposalRecord),
+    /// A person approved a pending proposal whose capability the policy now
+    /// denies: the policy rejected it instead (APR-AREQ10).
+    RejectedByPolicy(ProposalRecord),
     /// An approved proposal's unfinished effect was claimed again; `prior` is
     /// what it was before the claim (whether an earlier attempt may have
     /// reached the receiver).
@@ -1710,7 +1905,30 @@ async fn decide(
         (proposal::ProposalStatus::Approved, _) => true,
         (proposal::ProposalStatus::Rejected, _) => false,
     };
-    let target = if verdict == Verdict::Approve && needs_action {
+    // The policy is consulted again before an approval takes effect
+    // (decision O, "The server re-selects [...] before a decision"; APR-AREQ10:
+    // "A pending request whose capability becomes `denied` is rejected"), with
+    // the rule re-read from this server's own store. A rejection is never
+    // checked: a person may always reject.
+    let rule = if verdict == Verdict::Approve && needs_action {
+        Some(write_gated_rule(&known)?)
+    } else {
+        None
+    };
+    let denial = match (&rule, known.status) {
+        (Some(rule), proposal::ProposalStatus::Pending) => {
+            Box::pin(current_denial(
+                &state,
+                &tenant,
+                known.session_id.as_deref(),
+                rule,
+                &known.arguments,
+            ))
+            .await?
+        }
+        _ => None,
+    };
+    let target = if verdict == Verdict::Approve && needs_action && denial.is_none() {
         Some(execution_target(&state, &tenant, &known).await?)
     } else {
         None
@@ -1719,6 +1937,9 @@ async fn decide(
     let lease = target
         .as_ref()
         .map_or(proposal::EXECUTION_CLAIM_LEASE_SECONDS, claim_lease_seconds);
+    // This decider loaded the proposal pending with a capability the policy
+    // denies, so it resolved no execution target (see below).
+    let saw_pending_denied = denial.is_some();
 
     // The one compare-and-swap transition: authorize, then decide (or resume),
     // so of two concurrent decisions exactly one is written and the other is
@@ -1728,7 +1949,29 @@ async fn decide(
         .update(&id, |record| -> Result<Claim, Refusal> {
             match (record.status, verdict) {
                 (proposal::ProposalStatus::Pending, _) => {
-                    match proposal::authorize_decision(&org, &approver, record, verdict) {
+                    let authorized = proposal::authorize_decision(&org, &approver, record, verdict);
+                    // A decider who may decide the proposal (an amount over
+                    // their envelope included: the call is not escalated to
+                    // someone who could approve it, since nobody can) but
+                    // whose approval the policy now denies: the policy
+                    // rejects it, recorded as the policy's decision with
+                    // APR-AREQ10's note, and nothing runs.
+                    if let Some(denial) = &denial {
+                        if matches!(
+                            authorized,
+                            Ok(()) | Err(DecisionError::SpendEnvelopeExceeded { .. })
+                        ) {
+                            let policy = Approver {
+                                subject: denial.subject(),
+                                person: None,
+                            };
+                            record
+                                .decide(&policy, Verdict::Reject, Some(&denial.note()), now, lease)
+                                .map_err(Refusal::Decision)?;
+                            return Ok(Claim::RejectedByPolicy(record.clone()));
+                        }
+                    }
+                    match authorized {
                         Ok(()) => {}
                         Err(error @ DecisionError::SpendEnvelopeExceeded { .. }) => {
                             // Not approved: escalated, and the attempt kept.
@@ -1769,6 +2012,18 @@ async fn decide(
                     })
                 }
                 (proposal::ProposalStatus::Approved, Verdict::Approve) => {
+                    // This decider saw the proposal pending, with a capability
+                    // the policy denies, so no execution target was resolved;
+                    // a concurrent decision approved it meanwhile. Refused
+                    // before anything is claimed: a claim with no target
+                    // would sit unsent until its lease lapsed, and then read
+                    // as a call that may have reached the receiver.
+                    if saw_pending_denied {
+                        return Err(Refusal::Decision(DecisionError::AlreadyDecided {
+                            id: record.id.clone(),
+                            status: record.status.as_str(),
+                        }));
+                    }
                     // A retry of an unfinished effect: the same
                     // authorization, then a new claim (refused once the
                     // effect happened, or while another claim is live).
@@ -1815,6 +2070,39 @@ async fn decide(
             }
             Ok(Json(to_wire(&record)))
         }
+        Claim::RejectedByPolicy(record) => {
+            let denial = denial.ok_or_else(|| {
+                ServerError::Internal(
+                    "a policy rejection was recorded without a denial".to_string(),
+                )
+            })?;
+            if let Some(decision) = &record.decision {
+                append_to_artifact(&record, artifact::render_decision(&record, decision)).await;
+            }
+            tracing::info!(
+                target: "ah_audit",
+                event = "connector_proposal_rejected_by_policy",
+                proposal_id = %record.id,
+                tool = %record.tool,
+                // The person whose approval did not take effect: the record's
+                // `decision` holds the policy's rejection instead.
+                would_be_approver = %approver.subject,
+                would_be_person = approver.person.as_deref().unwrap_or(""),
+                credential = decided_with.unwrap_or(""),
+                capability = %denial.capability,
+                key = %denial.key,
+                policy_revision = denial.revision,
+                "an approval did not take effect: the capability policy denies the call, so the \
+                 proposal was rejected and nothing was sent"
+            );
+            Err(denial.error(format!(
+                "{tool} was not approved: {why}; the proposal was rejected with the note \
+                 \"{note}\", and nothing was sent",
+                tool = denial.tool,
+                why = denial.why(),
+                note = denial.note(),
+            )))
+        }
         claim @ (Claim::Approved(_) | Claim::Resumed { .. }) => {
             let (record, may_have_sent) = match claim {
                 Claim::Approved(record) => (record, false),
@@ -1844,15 +2132,133 @@ async fn decide(
                     ));
                 }
             };
+            // The last server-side point before the call is sent (the
+            // integration action, or the connector's stdio server, which this
+            // server's own `ah extensions connector-call` starts and which
+            // cannot reach the policy): the policy is consulted again, so a
+            // tightening since the approval sends nothing (APR-AREQ10: "A
+            // tightening applies to every step not yet run").
+            let rule = rule.ok_or_else(|| {
+                ServerError::Internal("an approval was claimed without its rule".to_string())
+            })?;
+            let rechecked = Box::pin(current_denial(
+                &state,
+                &tenant,
+                record.session_id.as_deref(),
+                &rule,
+                &record.arguments,
+            ))
+            .await;
+            // A call no claim has sent is a step not yet run, so APR-AREQ10
+            // ("Held steps") rejects it: "if it is `denied`, it is rejected
+            // with the note 'denied by policy, revision N' [...] Nothing is
+            // sent". The approval no longer stands. `may_have_sent` reads only
+            // the state this claim replaced, which a later attempt may have
+            // overwritten (an idempotent re-send that never connected ends
+            // `failed` after an `ambiguous` or lapsed claim), so every earlier
+            // claim in the effect log is consulted too
+            // ([`an_earlier_claim_may_have_sent`]).
+            let may_have_sent = match &rechecked {
+                Ok(Some(_)) if !may_have_sent => {
+                    an_earlier_claim_may_have_sent(&store, &id, &token).await
+                }
+                _ => may_have_sent,
+            };
+            if let (Ok(Some(denial)), false) = (&rechecked, may_have_sent) {
+                let policy = Approver {
+                    subject: denial.subject(),
+                    person: None,
+                };
+                let rejected = store
+                    .reject_unsent(&id, &token, &policy, &denial.note())
+                    .await
+                    .map_err(store_error)?
+                    .map_err(|refused| ServerError::Conflict(refused.to_string()))?;
+                // The artifact shows the person's approval (written once, by
+                // its first claim) and then the policy's rejection.
+                let mut sections = String::new();
+                if let (true, Some(decision)) = (first_claim, &record.decision) {
+                    sections.push_str(&artifact::render_decision(&record, decision));
+                }
+                if let Some(decision) = &rejected.decision {
+                    sections.push_str(&artifact::render_decision(&rejected, decision));
+                }
+                append_to_artifact(&rejected, sections).await;
+                tracing::info!(
+                    target: "ah_audit",
+                    event = "connector_approved_call_rejected_by_policy",
+                    proposal_id = %record.id,
+                    tool = %record.tool,
+                    // The person's approval the rejection replaces in the
+                    // record's single `decision`.
+                    approved_by = record.decision.as_ref().map_or("", |d| d.subject.as_str()),
+                    capability = %denial.capability,
+                    key = %denial.key,
+                    policy_revision = denial.revision,
+                    "an approved connector call was not sent: the capability policy now denies \
+                     it, so the proposal was rejected"
+                );
+                return Err(denial.error(format!(
+                    "{tool} was not run: {why}; nothing was sent, and the approved proposal was \
+                     rejected with the note \"{note}\"",
+                    tool = denial.tool,
+                    why = denial.why(),
+                    note = denial.note(),
+                )));
+            }
+            let mut refusal = None;
             // The effect first: the proposal store, not the workspace
             // artifact, is authoritative, so nothing the agent can do to its
             // artifact may delay or fail the call an approver approved.
-            let finished = match &target {
-                ExecutionTarget::Action(action) => {
-                    perform(&record, action, attempts, may_have_sent).await
+            let finished = match rechecked {
+                // An earlier claim may have sent the call, so it is not a
+                // step "not yet run": it stays `ambiguous`, saying why it is
+                // not sent again, and is never re-sent.
+                Ok(Some(denial)) => {
+                    tracing::info!(
+                        target: "ah_audit",
+                        event = "connector_approved_call_denied",
+                        proposal_id = %record.id,
+                        tool = %record.tool,
+                        capability = %denial.capability,
+                        key = %denial.key,
+                        policy_revision = denial.revision,
+                        "an approved connector call that may already have been sent was not \
+                         sent again: the capability policy now denies it"
+                    );
+                    let not_run = not_sent(
+                        &record,
+                        format!("not sent again: {}", denial.why()),
+                        attempts,
+                        true,
+                    );
+                    refusal = Some(denial.error(format!(
+                        "{tool} was not sent again: {why}; an earlier attempt may have reached \
+                         the receiver, so its outcome stays ambiguous",
+                        tool = denial.tool,
+                        why = denial.why(),
+                    )));
+                    not_run
                 }
-                ExecutionTarget::Stdio(stdio) => {
-                    perform_stdio(&record, stdio, attempts, may_have_sent).await
+                Ok(None) => match &target {
+                    ExecutionTarget::Action(action) => {
+                        perform(&record, action, attempts, may_have_sent).await
+                    }
+                    ExecutionTarget::Stdio(stdio) => {
+                        perform_stdio(&record, stdio, attempts, may_have_sent).await
+                    }
+                },
+                // The policy cannot be read: nothing is sent (fail closed),
+                // and approving again retries once it can be.
+                Err(error) => {
+                    let not_run = not_sent(
+                        &record,
+                        format!("not run: the capability policy could not be read: {error}"),
+                        attempts,
+                        may_have_sent,
+                    );
+                    refusal = Some(error);
+                    not_run
                 }
             };
             let recorded = store
@@ -1888,7 +2294,10 @@ async fn decide(
             if !sections.is_empty() {
                 append_to_artifact(&recorded, sections).await;
             }
-            Ok(Json(to_wire(&recorded)))
+            match refusal {
+                Some(refusal) => Err(refusal),
+                None => Ok(Json(to_wire(&recorded))),
+            }
         }
     }
 }
@@ -1960,7 +2369,7 @@ async fn append_to_artifact(record: &ProposalRecord, section: String) {
     request_body = DecideProposalRequest,
     responses(
         (status = 200, description = "The proposal after the decision; `execution` says whether the effect ran", body = Proposal),
-        (status = 403, description = "The caller may not approve it, or the amount exceeds their spend envelope (escalated)"),
+        (status = 403, description = "The caller may not approve it, or the amount exceeds their spend envelope (escalated), or the capability policy now denies the call (problem type `capability-denied`, naming the capability, the key and the policy revision in `errors`): nothing is sent, and the proposal is rejected by the policy with the note `denied by policy, revision N`, unless an earlier attempt may have sent the call, which then stays `ambiguous`"),
         (status = 404, description = "No such proposal"),
         (status = 409, description = "Already decided, executed or being executed"),
         (status = 422, description = "No integration action is registered for the tool, and its connector declares no stdio server this server can start")
