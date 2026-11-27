@@ -191,6 +191,7 @@ async fn create_task_with_agents_and_auth(
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     };
     let client = RestClient::from_url(&server.base_url, auth)?;

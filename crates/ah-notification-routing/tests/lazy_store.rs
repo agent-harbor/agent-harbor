@@ -11,6 +11,7 @@
 //! @tag integration
 //! @spec specs/Auto-Daemonization.md
 
+#[cfg(target_os = "linux")]
 use std::path::Path;
 
 use ah_notification_routing::NotificationStore;

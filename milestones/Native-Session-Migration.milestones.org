@@ -3,7 +3,7 @@
 * Document
 :PROPERTIES:
 :next_steps: None: the campaign is complete (M0–M5). Native-Session-Migration.md is Implemented; the remaining work it names elsewhere (more install targets than Claude Code, more live-state extractors than AntiGravity) is outside R1–R8
-:last_updated: 2026-11-23
+:last_updated: 2026-11-27
 :current_milestone: M5
 :executive_summary: Complete (M0–M5). agy references resolve to transcript_full.jsonl; ID and cwd come from the source; ah session migrate installs into $CLAUDE_CONFIG_DIR/projects/<slug>/<id>.jsonl stamped with the installed claude --version, reports live state (running crons re-armed through a prompt appended to the resume command and written to --rearm-prompt-file; one-shot waits and background commands dropped), warns when the agy source is still live, and with --verify has the installed claude resume the exact bytes first (temporary store, loopback model endpoint, history checked from the request claude builds). An E2E test resumes a migrated session in the real claude against the scenario mock LLM. User guide: docs/guides/migrating-sessions.md.
 :END:
@@ -32,6 +32,31 @@ Hand-overs of defects found during this campaign (2026-11-24):
 - [[file:../issues/2026-11-24-the-session-recording-e2e-tests-overflow-the-test-thread-stack.org][The session-recording e2e tests overflow the test-thread stack]]:
   recorded for the stack-overflow family
   (=home-pc:rest-test-fixes@agent-upgrades=); not fixed here.
+
+Residual work after M5, assigned by the campaign manager (2026-11-25 to
+2026-11-27), all landed on =agents=:
+- SRS-AREQ1: the qwen ACP gate opened on Linux (=99ec2c4ddc0=).
+- AD-AREQ10: the task-manager socket of an =AH_HOME= daemon moved to
+  =$AH_HOME/run/task-manager/=, reported by =ah daemon status= and the health
+  check (=be576f55a91=, =acdedcca001=).
+- The =AH_HOME= exposure fix: the daemon's endpoints hidden from sandboxed
+  workloads and the launch boundary gated (=669a71ca7e7=).
+- Goose's extra remote-matrix retry removed (=95cf939c62c=), the launcher
+  fixtures kept away from the host's managed configuration (=aa8a96b7dec=),
+  and the two Darwin =si_pid= races fixed with the stop channel made private
+  (=9f3427f0c9d=).
+
+Handed over: the MEM4 regression and the MEM8 respawn (AH-IDLE-CPU,
+=ah-mem-cap=), which that campaign fixed and whose issues were closed here
+after reruns on its fixes. Recorded during that work for other owners, none
+found, and outside R1-R8:
+- [[file:../issues/2026-11-25-test-processes-load-the-hosts-managed-configuration-layer-and-enroll-with-its-real-servers.org][Test processes load the host's managed configuration layer]]
+  (the launcher crate is fixed and guarded; other harnesses are not);
+- [[file:../issues/2026-10-23-remote-agent-matrix-real-agent-cells-fail-intermittently-in-a-full-ah-cli-run.org][Remote agent matrix real-agent cells fail intermittently]]
+  (its Goose part closed; cursor, codex and qwen cells remain);
+- [[file:../issues/2026-11-25-the-remote-matrix-labels-qwens-acp-launch-as-an-adapter-build-so-the-question-registry-denies-its-ask-user-question.org][The remote matrix labels qwen's ACP launch as an adapter build]];
+- [[file:../issues/2026-11-25-a-daemon-endpoint-created-after-a-linux-sandbox-starts-is-visible-to-it.org][A daemon endpoint created after a Linux sandbox starts is visible to it]];
+- [[file:../issues/2026-11-25-a-command-relay-keeper-with-no-child-outlived-its-test-by-two-days-and-ignored-sigterm.org][A command-relay keeper outlived its test and ignored SIGTERM]].
 
 * Introduction
 :PROPERTIES:

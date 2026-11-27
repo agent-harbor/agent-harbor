@@ -1,0 +1,804 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The server enforces a session's consent against a Manager caller (FM23;
+//! `specs/Manager-Agent.md` FM-AREQ8, operator decision 2026-11-26, relayed by
+//! fm-mgr: B38 and the server-side consent rule).
+//!
+//! The Manager session's credential is an owner JWT, so the ordinary routes
+//! accept it. On its own that would let a Manager answer a session that never
+//! consented to being answered: the consent boundary
+//! (`ah_manager_agent::decision::ConsentBoundary`) is otherwise enforced only
+//! on the Manager's side. So the token the server mints for a Manager session
+//! ([`mint_manager_jwt`]) carries a claim naming that session
+//! ([`crate::auth::MANAGER_SESSION_CLAIM`]), set only by the server and signed
+//! with the deployment's key. The tenant middleware validates the token and
+//! exposes the claim as [`ManagerCaller`]; every route that acts on a session
+//! calls [`enforce_manager_consent`], which, for a Manager caller only,
+//!
+//! 1. resolves the claimed session as a Manager session
+//!    ([`crate::data_auth::manager_session`]: its execution contract's caller
+//!    kind is `manager`) of the caller's own tenant, and refuses `403` when it
+//!    is not (a worker, a missing session, another tenant's Manager);
+//! 2. finds the target session in the caller's tenant (`404` otherwise, as
+//!    the routes already answer);
+//! 3. requires the target's stored `manager` block to consent to the kind of
+//!    act ([`ActKind`]), `403` naming consent otherwise.
+//!
+//! A token without the claim is the installer's own and is unchanged. The
+//! token is owner-wide in its tenant until scoped JWTs land
+//! (`issues/2026-11-26-scoped-jwts-an-optional-scope-claim-enforced-deny-by-default.org`).
+
+use ah_manager_agent::decision::{ConsentBoundary, consent_boundary_from_categories};
+use ah_rest_api_contract::ManagerRequest;
+use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+
+use crate::auth::{Claims, KeyBoundClaims};
+use crate::config::ServerConfig;
+use crate::error::{ServerError, ServerResult};
+use crate::state::AppState;
+use ah_local_db::TenantContext;
+
+/// The Manager session the request's validated JWT names
+/// ([`crate::auth::MANAGER_SESSION_CLAIM`]), or `None` for every other caller.
+/// Inserted into the request's extensions by the tenant middleware, from a
+/// token that validated; never from the request's body, headers or labels.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ManagerCaller(pub Option<String>);
+
+/// The kind of act a caller does to a session; the shared vocabulary of every
+/// route the Manager's consent guards (the `inbox answer` and `approve`
+/// routes of FM23 step 3 name theirs here too).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActKind {
+    /// Typing into the session: `POST /sessions/{id}/prompt` and
+    /// `POST /sessions/{id}/input`, including a bare "continue". The
+    /// framework's `allow_continue`, but granted only to a session that
+    /// consented to something: a session with no auto-answer block gets no
+    /// Manager act at all.
+    Prompt,
+    /// Answering a question the session is held on, `questions`
+    /// (`allow_answer_blocking`).
+    AnswerQuestion,
+    /// Deciding a permission gate, `permissions` (`allow_answer_permission`).
+    DecidePermission,
+}
+
+impl ActKind {
+    fn describe(self) -> &'static str {
+        match self {
+            ActKind::Prompt => "prompt it",
+            ActKind::AnswerQuestion => "answer its questions",
+            ActKind::DecidePermission => "decide its permission requests",
+        }
+    }
+
+    fn category(self) -> &'static str {
+        match self {
+            ActKind::Prompt => "any auto-answer category",
+            ActKind::AnswerQuestion => "`questions`",
+            ActKind::DecidePermission => "`permissions`",
+        }
+    }
+}
+
+/// Whether a session whose stored `manager` block is `block` consents to a
+/// Manager doing `act`. The categories compile through the same function the
+/// Manager's own decision framework uses
+/// ([`consent_boundary_from_categories`]), so the two cannot disagree on what
+/// `questions`, `permissions` or `all` cover. A missing block, an empty set
+/// and `none` consent to nothing, `continue` included.
+pub fn consent_permits(block: Option<&ManagerRequest>, act: ActKind) -> bool {
+    let Some(block) = block else {
+        return false;
+    };
+    let categories = block.effective_auto_answer();
+    let consented = categories
+        .iter()
+        .any(|category| *category != ah_domain_types::AutoAnswerCategory::None);
+    if !consented {
+        return false;
+    }
+    let boundary: ConsentBoundary = consent_boundary_from_categories(&categories);
+    match act {
+        ActKind::Prompt => boundary.allow_continue,
+        ActKind::AnswerQuestion => boundary.allow_answer_blocking,
+        ActKind::DecidePermission => boundary.allow_answer_permission,
+    }
+}
+
+/// Enforce the consent of `target_session_id` against a Manager caller doing
+/// `act` as `tenant`. `Ok` for a caller that is not a Manager (no claim):
+/// that is the installer's own act. See the module documentation for the
+/// order of the checks.
+pub async fn enforce_manager_consent(
+    state: &AppState,
+    tenant: &TenantContext,
+    caller: Option<&ManagerCaller>,
+    target_session_id: &str,
+    act: ActKind,
+) -> ServerResult<()> {
+    let Some(claimed) = caller.and_then(|caller| caller.0.as_deref()) else {
+        return Ok(());
+    };
+    let refuse = |why: String| {
+        tracing::warn!(
+            target: "ah_audit",
+            event = "manager_consent_refused",
+            manager_session = %claimed,
+            target_session = %target_session_id,
+            reason = %why,
+            "refused a Manager's act"
+        );
+        Err(ServerError::Forbidden(why))
+    };
+    let Some(manager) = crate::data_auth::manager_session(state, claimed).await? else {
+        return refuse(format!(
+            "this credential names session {claimed} as its Manager session, which is not a \
+             Manager session of this server; a Manager's act is refused unless its session is \
+             known (consent is checked for every Manager caller)"
+        ));
+    };
+    if manager.tenant.org_id() != tenant.org_id() {
+        return refuse(format!(
+            "this credential's Manager session {claimed} belongs to another organization"
+        ));
+    }
+    let target = state
+        .session_store
+        .get_session_for_tenant(
+            target_session_id,
+            tenant.org_id().as_ref(),
+            crate::handlers::sessions::allow_unscoped_sessions(state),
+        )
+        .await
+        .map_err(|error| {
+            ServerError::Internal(format!(
+                "read session {target_session_id} for its consent: {error:#}"
+            ))
+        })?
+        .ok_or_else(|| ServerError::SessionNotFound(target_session_id.to_string()))?;
+    if consent_permits(target.manager_request.as_ref(), act) {
+        return Ok(());
+    }
+    refuse(format!(
+        "session {target_session_id} has not given the Manager its consent to {}: it needs an \
+         auto-answer block covering {} (--auto-answer, FM-AREQ8); a session without one takes no \
+         Manager act",
+        act.describe(),
+        act.category(),
+    ))
+}
+
+/// Mint the owner-scoped Bearer JWT of Manager session `manager_session_id`:
+/// `sub` is the installer, the organization is `tenant`, and the claim
+/// [`crate::auth::MANAGER_SESSION_CLAIM`] names the Manager session. The
+/// server mints it because executors do not hold the signing key. `ttl` is
+/// how long it lives. It is as wide as its tenant's owner until scoped JWTs
+/// land; the configured sandbox profile (B39) is what keeps other processes
+/// from reading it.
+pub fn mint_manager_jwt(
+    state: &AppState,
+    installer_sub: &str,
+    tenant: &TenantContext,
+    manager_session_id: &str,
+    ttl: std::time::Duration,
+) -> ServerResult<String> {
+    mint_manager_jwt_with(
+        &state.config,
+        installer_sub,
+        tenant,
+        manager_session_id,
+        ttl,
+    )
+}
+
+/// [`mint_manager_jwt`] from the configuration alone.
+pub fn mint_manager_jwt_with(
+    config: &ServerConfig,
+    installer_sub: &str,
+    tenant: &TenantContext,
+    manager_session_id: &str,
+    ttl: std::time::Duration,
+) -> ServerResult<String> {
+    let secret =
+        config
+            .jwt_secret
+            .as_deref()
+            .filter(|secret| !secret.is_empty())
+            .ok_or_else(|| {
+                ServerError::Internal(
+                    "no jwt_secret is configured, so no Manager credential can be minted"
+                        .to_string(),
+                )
+            })?;
+    let exp = chrono::Utc::now().timestamp().saturating_add(ttl.as_secs() as i64);
+    let claims = KeyBoundClaims {
+        claims: Claims {
+            sub: installer_sub.to_string(),
+            exp: usize::try_from(exp).unwrap_or(usize::MAX),
+            iss: config.jwt_issuers.as_ref().and_then(|issuers| issuers.first().cloned()),
+            aud: config.jwt_audiences.as_ref().and_then(|audiences| audiences.first().cloned()),
+            org_id: Some(tenant.org_id().as_ref().to_string()),
+            project_id: None,
+            roles: vec!["owner".to_string()],
+            active_team_id: None,
+        },
+        api_key_name: None,
+        api_key_binding: None,
+        manager_session: Some(manager_session_id.to_string()),
+    };
+    encode(
+        &Header::new(Algorithm::HS256),
+        &claims,
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )
+    .map_err(|error| ServerError::Internal(format!("sign the Manager credential: {error}")))
+}
+
+/// The refusal a Manager token gets on a route outside
+/// [`MANAGER_TOKEN_ALLOWLIST`].
+pub const MANAGER_TOKEN_REFUSAL: &str = "a Manager token may not call this route";
+
+/// One route a Manager token may call: `method` (HEAD follows GET), `pattern`
+/// relative to `/api/v1` (`:name` matches one non-empty segment), and why.
+#[derive(Clone, Copy, Debug)]
+pub struct ManagerAllowed {
+    pub method: &'static str,
+    pub pattern: &'static str,
+    pub why: &'static str,
+}
+
+const fn allow(method: &'static str, pattern: &'static str, why: &'static str) -> ManagerAllowed {
+    ManagerAllowed {
+        method,
+        pattern,
+        why,
+    }
+}
+
+/// What a token that carries the Manager claim may call; every other route
+/// answers `403` ([`MANAGER_TOKEN_REFUSAL`]). FM23 step 1b: B38 is "A now, C
+/// later", and this is the interim, Manager-only application of C (a scoped
+/// token, deny by default), keyed on the signed claim. It was proposed by the
+/// driver and told to fm-mgr; the operator has not approved this list. The
+/// general scoped JWT is
+/// `issues/2026-11-26-scoped-jwts-an-optional-scope-claim-enforced-deny-by-default.org`.
+///
+/// The rules the entries follow:
+///
+/// - Reads are `GET` (and `HEAD`) of what `ah session list`, `ah agent status`,
+///   `ah task list`, `ah inbox` and the Manager's own conversations read. Nothing
+///   that returns a secret or a credential is here (credentials, vault, LLM
+///   proxy tokens, enrollment and bootstrap tokens, snapshot-intent tokens,
+///   recording upload auth, webhook secrets), and nothing that returns a
+///   session's content beyond its status and event stream (files, diffs, logs,
+///   LLM traffic, recording, conversation export, shares).
+/// - Server-sent event streams that only read (`/events`, `/inbox/events`)
+///   are allowed. The `/terminal` and `/pty` WebSockets are `GET` upgrades that
+///   type into a session, so they are NOT here.
+/// - Creation is what the ordinary CLI does: `POST /tasks` and `POST /sessions`.
+///   Stopping, pausing, deleting, branching and the rest of the session
+///   controls are not here.
+/// - The act routes are the nine guarded ones of step 1 (the seven session acts
+///   and the two lists the Manager reads to find a pending sudo or domain
+///   decision); the handler then enforces the target's consent
+///   ([`enforce_manager_consent`]).
+///
+/// FM23 step 3 adds `ah inbox answer` and `ah inbox approve` (B32) here, with
+/// their consent guard, when their routes exist: not before.
+pub const MANAGER_TOKEN_ALLOWLIST: &[ManagerAllowed] = &[
+    // Reads for `ah session list` and `ah agent status`.
+    allow("GET", "/sessions", "ah session list"),
+    allow(
+        "GET",
+        "/sessions/resolve",
+        "a handle or id prefix to a session (ah session ...)",
+    ),
+    allow("GET", "/sessions/:id", "one session's record and liveness"),
+    allow(
+        "GET",
+        "/sessions/:id/info",
+        "ah agent status: the session's status and fleet",
+    ),
+    allow(
+        "GET",
+        "/sessions/:id/events",
+        "ah agent status --follow: the session's event stream (SSE, read only)",
+    ),
+    allow(
+        "GET",
+        "/sessions/:id/events/history",
+        "the session's events from a cursor",
+    ),
+    allow(
+        "GET",
+        "/sessions/:id/sudo-approvals",
+        "the pending sudo decisions the Manager may decide within consent",
+    ),
+    allow(
+        "GET",
+        "/sessions/:id/domain-approvals",
+        "the pending domain decisions the Manager may decide within consent",
+    ),
+    // Tasks, the inbox, the fleet.
+    allow("GET", "/tasks", "ah task list"),
+    allow("GET", "/tasks/:id", "one task"),
+    allow("GET", "/tasks/:id/sessions", "a task's sessions"),
+    allow(
+        "GET",
+        "/tasks/:id/events",
+        "a task's event stream (SSE, read only)",
+    ),
+    allow(
+        "GET",
+        "/tasks/:id/feedback",
+        "the feedback requests a task raised",
+    ),
+    allow(
+        "GET",
+        "/tasks/:id/feedback/:fid",
+        "one feedback request (its content routes are not allowed)",
+    ),
+    allow("GET", "/inbox", "ah inbox: the items waiting"),
+    allow(
+        "GET",
+        "/inbox/events",
+        "the inbox's change stream (SSE, read only)",
+    ),
+    allow("GET", "/executors", "where a worker can be placed"),
+    allow("GET", "/executors/summary", "the fleet's executor summary"),
+    allow(
+        "GET",
+        "/executors/fleet-availability",
+        "which executors are available",
+    ),
+    allow("GET", "/agents", "the agents a worker can run"),
+    // Creation the ordinary CLI uses.
+    allow(
+        "POST",
+        "/tasks",
+        "ah task create, ah session new, ah <agent> over AH_API_BASE_URL",
+    ),
+    allow("POST", "/sessions", "ah session new: a session on a task"),
+    // The Manager's own conversation routes (`data_auth::is_session_manager_route`).
+    allow(
+        "GET",
+        "/manager/conversations",
+        "the Manager's conversations",
+    ),
+    allow("POST", "/manager/conversations", "start a conversation"),
+    allow("GET", "/manager/conversations/:id", "one conversation"),
+    allow(
+        "GET",
+        "/manager/conversations/:id/turns",
+        "a conversation's turns",
+    ),
+    allow("POST", "/manager/conversations/:id/turns", "post a turn"),
+    allow(
+        "POST",
+        "/manager/conversations/:id/settle",
+        "settle a conversation",
+    ),
+    allow(
+        "POST",
+        "/manager/conversations/:id/reopen",
+        "reopen a conversation",
+    ),
+    allow(
+        "GET",
+        "/areqs",
+        "the AREQ ledger (refused on a multi-tenant hub: FM25)",
+    ),
+    allow(
+        "GET",
+        "/areqs/:key",
+        "one AREQ (refused on a multi-tenant hub: FM25)",
+    ),
+    allow(
+        "GET",
+        "/active-branches",
+        "the active branches (refused on a multi-tenant hub: FM25)",
+    ),
+    allow(
+        "GET",
+        "/initiatives",
+        "the initiatives (refused on a multi-tenant hub: FM25)",
+    ),
+    // The consent-guarded acts (each handler calls `enforce_manager_consent`).
+    allow("POST", "/sessions/:id/prompt", "guarded: ActKind::Prompt"),
+    allow("POST", "/sessions/:id/input", "guarded: ActKind::Prompt"),
+    allow(
+        "POST",
+        "/sessions/:id/feedback/:request/respond",
+        "guarded: ActKind::AnswerQuestion",
+    ),
+    allow(
+        "POST",
+        "/tasks/:id/feedback/:fid/respond",
+        "guarded: ActKind::AnswerQuestion",
+    ),
+    allow(
+        "POST",
+        "/sessions/:id/permissions/:req_id",
+        "guarded: ActKind::DecidePermission",
+    ),
+    allow(
+        "POST",
+        "/sessions/:id/sudo-approvals/:rid/decision",
+        "guarded: ActKind::DecidePermission",
+    ),
+    allow(
+        "POST",
+        "/sessions/:id/domain-approvals/:rid/decision",
+        "guarded: ActKind::DecidePermission",
+    ),
+];
+
+fn pattern_matches(pattern: &str, segments: &[&str]) -> bool {
+    let mut pattern_segments = pattern.trim_start_matches('/').split('/');
+    let mut path_segments = segments.iter();
+    loop {
+        match (pattern_segments.next(), path_segments.next()) {
+            (None, None) => return true,
+            (Some(want), Some(got)) => {
+                if want.starts_with(':') {
+                    if got.is_empty() {
+                        return false;
+                    }
+                } else if want != *got {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Whether a request authenticated by a Manager token may call `method`
+/// `path` (the full request path, `/api/v1/...`): only the entries of
+/// [`MANAGER_TOKEN_ALLOWLIST`]. Fail closed: a path outside `/api/v1`, an
+/// empty segment (`//`, a trailing `/`), an unknown route and an unknown
+/// method are all `false`. Pure, so a new route is denied until it is listed.
+pub fn manager_token_may_call(method: &axum::http::Method, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/") else {
+        return false;
+    };
+    let method = if method == axum::http::Method::HEAD {
+        "GET"
+    } else {
+        method.as_str()
+    };
+    let segments: Vec<&str> = rest.split('/').collect();
+    MANAGER_TOKEN_ALLOWLIST
+        .iter()
+        .any(|entry| entry.method == method && pattern_matches(entry.pattern, &segments))
+}
+
+/// The refusal for a Manager-token request, or `None` when it may proceed:
+/// outside the allowlist, or an AREQ ledger read on a multi-tenant hub (one
+/// hub-wide ledger with no tenant filter, FM25, as `data_auth` refuses it to
+/// a session token there).
+pub fn manager_token_refusal(
+    method: &axum::http::Method,
+    path: &str,
+    multi_tenant: bool,
+) -> Option<String> {
+    if !manager_token_may_call(method, path) {
+        return Some(MANAGER_TOKEN_REFUSAL.to_string());
+    }
+    if multi_tenant && crate::data_auth::is_areq_ledger_read_route(method, path) {
+        return Some(format!(
+            "{MANAGER_TOKEN_REFUSAL}: the AREQ ledger is one hub-wide ledger that is not \
+             tenant-scoped (FM25), so it cannot be read on a multi-tenant hub"
+        ));
+    }
+    None
+}
+
+/// The largest JSON body [`redact_manager_response`] buffers to scrub.
+const MANAGER_REDACT_LIMIT: usize = 32 * 1024 * 1024;
+
+/// Replace every launch credential field (`apiKey`, `api_key`) of `value`.
+pub fn redact_launch_credentials(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, inner) in map.iter_mut() {
+                if key == "apiKey" || key == "api_key" {
+                    if inner.is_string() {
+                        *inner = serde_json::Value::String("[redacted]".to_string());
+                    }
+                } else {
+                    redact_launch_credentials(inner);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(redact_launch_credentials),
+        _ => {}
+    }
+}
+
+/// The response to a Manager-token request with launch credentials scrubbed:
+/// a JSON body is parsed, [`redact_launch_credentials`] applied and written
+/// back; any other body (an event stream) passes through. A JSON body that
+/// is too large or does not parse is withheld rather than passed unscrubbed.
+pub async fn redact_manager_response(
+    response: axum::response::Response,
+) -> axum::response::Response {
+    use axum::http::header;
+    let is_json = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/json"));
+    if !is_json {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let withheld = || {
+        axum::response::IntoResponse::into_response(ServerError::Internal(
+            "a response for a Manager token could not be scrubbed of launch credentials"
+                .to_string(),
+        ))
+    };
+    let Ok(bytes) = axum::body::to_bytes(body, MANAGER_REDACT_LIMIT).await else {
+        return withheld();
+    };
+    if bytes.is_empty() {
+        return axum::response::Response::from_parts(parts, axum::body::Body::empty());
+    }
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return withheld();
+    };
+    redact_launch_credentials(&mut value);
+    let Ok(scrubbed) = serde_json::to_vec(&value) else {
+        return withheld();
+    };
+    parts.headers.remove(header::CONTENT_LENGTH);
+    axum::response::Response::from_parts(parts, axum::body::Body::from(scrubbed))
+}
+
+/// The route handlers of the routes that act on a session: each is the
+/// ordinary handler behind [`enforce_manager_consent`]. They wrap the ordinary
+/// handlers instead of changing them, so those keep their signatures for their
+/// direct callers; the router mounts these.
+pub mod guarded {
+    use axum::{
+        Extension, Json,
+        extract::{Path, State},
+        response::Response,
+    };
+    use serde_json::Value;
+
+    use super::{ActKind, ManagerCaller, enforce_manager_consent};
+    use crate::ServerResult;
+    use crate::error::ServerError;
+    use crate::handlers::{feedback, running_agent, session_question_answer, sessions};
+    use crate::middleware::tenant::{AuthenticatedTenantPrincipal, RequestPrincipal};
+    use crate::state::AppState;
+    use ah_local_db::{FeedbackRequestId, FeedbackRequestStore, TenantContext};
+    use ah_rest_api_contract::{
+        RespondToFeedbackRequest, RespondToFeedbackResponse, SessionPromptRequest,
+    };
+
+    /// `POST /api/v1/sessions/{id}/prompt`: [`ActKind::Prompt`].
+    pub async fn prompt_session(
+        Extension(tenant_ctx): Extension<TenantContext>,
+        Extension(principal): Extension<RequestPrincipal>,
+        manager: Option<Extension<ManagerCaller>>,
+        State(state): State<AppState>,
+        Path(session_id): Path<String>,
+        Json(payload): Json<SessionPromptRequest>,
+    ) -> ServerResult<Response> {
+        enforce_manager_consent(
+            &state,
+            &tenant_ctx,
+            manager.as_ref().map(|Extension(caller)| caller),
+            &session_id,
+            ActKind::Prompt,
+        )
+        .await?;
+        sessions::prompt_session(
+            Extension(tenant_ctx),
+            Extension(principal),
+            State(state),
+            Path(session_id),
+            Json(payload),
+        )
+        .await
+    }
+
+    /// `POST /api/v1/sessions/{id}/input`: [`ActKind::Prompt`].
+    pub async fn post_input(
+        Extension(tenant_ctx): Extension<TenantContext>,
+        Extension(principal): Extension<RequestPrincipal>,
+        manager: Option<Extension<ManagerCaller>>,
+        State(state): State<AppState>,
+        Path(session_id): Path<String>,
+        Json(payload): Json<running_agent::RunningAgentInputRequest>,
+    ) -> ServerResult<Json<running_agent::RunningAgentInputResponse>> {
+        enforce_manager_consent(
+            &state,
+            &tenant_ctx,
+            manager.as_ref().map(|Extension(caller)| caller),
+            &session_id,
+            ActKind::Prompt,
+        )
+        .await?;
+        running_agent::post_input(
+            Extension(tenant_ctx),
+            Extension(principal),
+            State(state),
+            Path(session_id),
+            Json(payload),
+        )
+        .await
+    }
+
+    /// `POST /api/v1/sessions/{id}/permissions/{req_id}`:
+    /// [`ActKind::DecidePermission`].
+    pub async fn post_respond_permission(
+        Extension(tenant_ctx): Extension<TenantContext>,
+        manager: Option<Extension<ManagerCaller>>,
+        State(state): State<AppState>,
+        Path((session_id, req_id)): Path<(String, String)>,
+        Json(payload): Json<running_agent::RunningAgentPermissionRequest>,
+    ) -> ServerResult<Json<running_agent::RunningAgentPermissionResponse>> {
+        enforce_manager_consent(
+            &state,
+            &tenant_ctx,
+            manager.as_ref().map(|Extension(caller)| caller),
+            &session_id,
+            ActKind::DecidePermission,
+        )
+        .await?;
+        running_agent::post_respond_permission(
+            Extension(tenant_ctx),
+            State(state),
+            Path((session_id, req_id)),
+            Json(payload),
+        )
+        .await
+    }
+
+    /// `POST /api/v1/sessions/{id}/sudo-approvals/{rid}/decision`:
+    /// [`ActKind::DecidePermission`] (a sandbox privilege gate is a permission
+    /// the session waits on).
+    pub async fn resolve_sudo_approval(
+        Extension(tenant_ctx): Extension<TenantContext>,
+        manager: Option<Extension<ManagerCaller>>,
+        State(state): State<AppState>,
+        Path((session_id, request_id)): Path<(String, u64)>,
+        Json(body): Json<ah_rest_api_contract::sudo::ResolveSudoApprovalRequest>,
+    ) -> ServerResult<Json<ah_rest_api_contract::sudo::ResolveSudoApprovalResponse>> {
+        enforce_manager_consent(
+            &state,
+            &tenant_ctx,
+            manager.as_ref().map(|Extension(caller)| caller),
+            &session_id,
+            ActKind::DecidePermission,
+        )
+        .await?;
+        crate::handlers::sudo_approvals::resolve_sudo_approval(
+            Extension(tenant_ctx),
+            State(state),
+            Path((session_id, request_id)),
+            Json(body),
+        )
+        .await
+    }
+
+    /// `POST /api/v1/sessions/{id}/domain-approvals/{rid}/decision`:
+    /// [`ActKind::DecidePermission`] (an egress gate the session waits on).
+    pub async fn resolve_domain_approval(
+        Extension(tenant_ctx): Extension<TenantContext>,
+        manager: Option<Extension<ManagerCaller>>,
+        State(state): State<AppState>,
+        Path((session_id, request_id)): Path<(String, u64)>,
+        Json(body): Json<ah_rest_api_contract::domain::ResolveDomainApprovalRequest>,
+    ) -> ServerResult<Json<ah_rest_api_contract::domain::ResolveDomainApprovalResponse>> {
+        enforce_manager_consent(
+            &state,
+            &tenant_ctx,
+            manager.as_ref().map(|Extension(caller)| caller),
+            &session_id,
+            ActKind::DecidePermission,
+        )
+        .await?;
+        crate::handlers::domain_approvals::resolve_domain_approval(
+            Extension(tenant_ctx),
+            State(state),
+            Path((session_id, request_id)),
+            Json(body),
+        )
+        .await
+    }
+
+    /// `POST /api/v1/sessions/{id}/feedback/{request}/respond`:
+    /// [`ActKind::AnswerQuestion`].
+    pub async fn respond_to_session_question(
+        Extension(tenant_ctx): Extension<TenantContext>,
+        Extension(principal): Extension<RequestPrincipal>,
+        Extension(authenticated): Extension<AuthenticatedTenantPrincipal>,
+        manager: Option<Extension<ManagerCaller>>,
+        State(state): State<AppState>,
+        Path((session_id, request_id)): Path<(String, String)>,
+        Json(request): Json<RespondToFeedbackRequest>,
+    ) -> ServerResult<Json<Value>> {
+        enforce_manager_consent(
+            &state,
+            &tenant_ctx,
+            manager.as_ref().map(|Extension(caller)| caller),
+            &session_id,
+            ActKind::AnswerQuestion,
+        )
+        .await?;
+        session_question_answer::respond_to_session_question(
+            Extension(tenant_ctx),
+            Extension(principal),
+            Extension(authenticated),
+            State(state),
+            Path((session_id, request_id)),
+            Json(request),
+        )
+        .await
+    }
+
+    /// `POST /api/v1/tasks/{id}/feedback/{fid}/respond`:
+    /// [`ActKind::AnswerQuestion`] on the session the request names; a request
+    /// that names none has no session to consent, so a Manager caller is
+    /// refused.
+    pub async fn respond_to_feedback(
+        Extension(tenant_ctx): Extension<TenantContext>,
+        Extension(principal): Extension<RequestPrincipal>,
+        Extension(authenticated): Extension<AuthenticatedTenantPrincipal>,
+        manager: Option<Extension<ManagerCaller>>,
+        State(state): State<AppState>,
+        Path((task_id, feedback_id)): Path<(String, String)>,
+        Json(request): Json<RespondToFeedbackRequest>,
+    ) -> ServerResult<Json<RespondToFeedbackResponse>> {
+        let caller = manager.as_ref().map(|Extension(caller)| caller);
+        if caller.is_some_and(|caller| caller.0.is_some()) {
+            // Only a request of this task decides; anything else is the
+            // handler's own not-found.
+            let record = match feedback_id.parse::<i64>() {
+                Ok(fid) => FeedbackRequestStore::for_database(state.db.as_ref(), &tenant_ctx)
+                    .get(FeedbackRequestId(fid))
+                    .await?
+                    .filter(|record| record.task_id == task_id),
+                Err(_) => None,
+            };
+            if let Some(record) = record {
+                match record.session_id.as_deref() {
+                    Some(session_id) => {
+                        enforce_manager_consent(
+                            &state,
+                            &tenant_ctx,
+                            caller,
+                            session_id,
+                            ActKind::AnswerQuestion,
+                        )
+                        .await?;
+                    }
+                    None => {
+                        return Err(ServerError::Forbidden(
+                            "this feedback request names no session, so no session has given \
+                             the Manager its consent to answer it (a session without an \
+                             auto-answer block takes no Manager act)"
+                                .to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+        feedback::respond_to_feedback(
+            Extension(tenant_ctx),
+            Extension(principal),
+            Extension(authenticated),
+            State(state),
+            Path((task_id, feedback_id)),
+            Json(request),
+        )
+        .await
+    }
+}

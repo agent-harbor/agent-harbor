@@ -5,7 +5,7 @@
 
     python3 c9n_export.py flags --sessions <work>/Q0-1-judged.json
     python3 c9n_export.py build --work <work> --handcheck <hand.json> --commit <prereg sha> \\
-        --export results/2026-11-24-c9-nudging
+        --export results/2026-11-24-c9-nudging [--deploy-note <talker start>=<text> ...]
 
 `flags` prints, for one judged run, every reply with its claims, every flag
 that needs a hand verdict (check_c9_results.flags_of), every sentence the
@@ -20,7 +20,10 @@ natural or stilted. The hand-check file holds, per run name ("Q0-1",
 in the pre-registered order, embeds the hand check, computes the summary
 with check_c9_nudging.summarize(), keeps each long text once
 (check_c9_nudging.compact()), writes <export>.json and <export>.md and runs
-the checker. Standard library only.
+the checker. A `--deploy-note` is kept in the export's meta, by the
+talker's start time (its /health `started`), and printed with that deploy:
+what /health does not show about it, such as a container setting. Standard
+library only.
 """
 
 from __future__ import annotations
@@ -88,6 +91,8 @@ def build_main(args) -> int:
                  "built": dt.datetime.now().astimezone().isoformat(timespec="seconds")},
         "runs": runs,
     }
+    if args.deploy_note:
+        export["meta"]["talker_deploy_notes"] = dict(n.split("=", 1) for n in args.deploy_note)
     export["summary"] = chk.summarize(export, prereg, delegation)
     texts: dict = {}
     export["runs"] = chk.compact(export["runs"], texts)
@@ -110,6 +115,8 @@ def main(argv=None) -> int:
     b.add_argument("--export", required=True, type=Path)
     b.add_argument("--commit", required=True)
     b.add_argument("--date", default=dt.date.today().isoformat())
+    b.add_argument("--deploy-note", action="append", default=[], metavar="STARTED=TEXT",
+                   help="a note on the talker deploy started at STARTED (its /health 'started')")
     args = parser.parse_args(argv)
     return {"flags": flags_main, "build": build_main}[args.cmd](args)
 

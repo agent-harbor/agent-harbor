@@ -111,6 +111,7 @@ impl FleetUpstream for OneServer {
                 created_at: None,
                 updated_at: None,
                 ended_at: None,
+                origin_front_end: Default::default(),
             })
             .collect()
     }
@@ -134,6 +135,59 @@ impl FleetUpstream for OneServer {
             server: server.to_string(),
             detail: error.to_string(),
         })
+    }
+
+    // The rest of what a daemon reads of a connected server's inbox items
+    // (the scheduler's reads, FM25), over the same `RestClient`; this file's
+    // tests do not run a scheduler.
+
+    async fn session_history(
+        &self,
+        server: &str,
+        session_id: &str,
+    ) -> Result<Vec<SessionEvent>, FleetUpstreamError> {
+        self.client(server)?
+            .get_session_history_events(session_id, None)
+            .await
+            .map_err(|error| unavailable(server, error))
+    }
+
+    async fn claim_item(
+        &self,
+        server: &str,
+        item_id: &str,
+        claimant: &str,
+    ) -> Result<ah_rest_api_contract::InboxClaimOutcome, FleetUpstreamError> {
+        self.client(server)?
+            .claim_inbox_item(item_id, claimant)
+            .await
+            .map_err(|error| unavailable(server, error))
+    }
+
+    async fn release_item_claim(
+        &self,
+        server: &str,
+        item_id: &str,
+        claimant: &str,
+    ) -> Result<(), FleetUpstreamError> {
+        self.client(server)?
+            .release_inbox_item_claim(item_id, claimant)
+            .await
+            .map_err(|error| unavailable(server, error))
+    }
+}
+
+impl OneServer {
+    fn client(&self, server: &str) -> Result<ah_rest_client::RestClient, FleetUpstreamError> {
+        ah_rest_client::RestClient::from_url(&self.url, Default::default())
+            .map_err(|error| unavailable(server, error))
+    }
+}
+
+fn unavailable(server: &str, error: impl std::fmt::Display) -> FleetUpstreamError {
+    FleetUpstreamError::Unavailable {
+        server: server.to_string(),
+        detail: error.to_string(),
     }
 }
 
@@ -345,6 +399,91 @@ async fn e2e_daemon_inbox_serves_no_fleet_item_it_cannot_open() {
         order(&later),
         [(hub_name.clone(), unindexed), (hub_name, indexed)],
         "log: {}",
+        log.path.display()
+    );
+}
+
+/// A server's own sessions are not repeated from the hub. A direct session
+/// the daemon registered with the hub is listed by the hub too, under the
+/// same item id; the daemon serves it once, as its own item (no `server`),
+/// beside the hub's own items.
+///
+/// @tag inbox-prioritization
+/// @tag rest
+/// @spec specs/Inbox-Prioritization.md#a-fleets-inbox-through-the-local-daemon
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_daemon_inbox_serves_its_own_direct_session_once() {
+    let mut log = TestLog::new("own-once");
+    let http = Client::new();
+
+    let hub = RestHarness::start_with_config(Arc::new(TestTaskController::new()), config()).await;
+    let hub_only = waiting(&hub, SessionPriority::Normal, 120_000).await;
+
+    let daemon_config = config();
+    let slot = daemon_config.fleet_upstream.clone();
+    let daemon =
+        RestHarness::start_with_config(Arc::new(TestTaskController::new()), daemon_config).await;
+    let mut request = RestHarness::sample_task_request();
+    request.agents[0].agent.software = AgentSoftware::Claude;
+    let own = daemon
+        .session_store
+        .create_session(&request)
+        .await
+        .expect("create session")
+        .into_iter()
+        .next()
+        .expect("one session");
+    let parked_at = u64::try_from(chrono::Utc::now().timestamp_millis()).expect("time") - 60_000;
+    let own_parked = SessionEvent::session_awaiting_input("stop-hook", parked_at);
+    daemon
+        .session_store
+        .add_session_event(&own, own_parked.clone())
+        .await
+        .expect("park the session");
+
+    // The daemon registered the session with the hub, whose recording
+    // upload carried the same park.
+    let registered = http
+        .put(format!("{}/api/v1/sessions/{own}/direct", hub.rest_url))
+        .header(
+            ah_rest_api_contract::DIRECT_SESSION_ORIGIN_HEADER,
+            "daemon-device",
+        )
+        .json(&ah_rest_api_contract::DirectSessionRegistration {
+            agent: Some("claude-code".to_string()),
+            ..ah_rest_api_contract::DirectSessionRegistration::bare(SessionStatus::Running)
+        })
+        .send()
+        .await
+        .expect("PUT direct");
+    assert!(registered.status().is_success(), "{}", registered.status());
+    hub.session_store.add_session_event(&own, own_parked).await.expect("hub park");
+    let hub_inbox = inbox(&http, &hub.rest_url, &mut log).await;
+    let own_on_hub: Vec<String> = hub_inbox["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter(|item| item["session"]["id"] == own.as_str())
+        .map(|item| item["id"].as_str().expect("id").to_string())
+        .collect();
+    let own_local = inbox(&http, &daemon.rest_url, &mut log).await;
+    assert_eq!(
+        own_on_hub,
+        [own_local["items"][0]["id"].as_str().expect("id").to_string()],
+        "precondition: the hub lists the daemon's session under the daemon's item id; log: {}",
+        log.path.display()
+    );
+
+    slot.install(Arc::new(OneServer {
+        name: "hub".to_string(),
+        url: hub.rest_url.clone(),
+        indexed: vec![hub_only.clone(), own.clone()],
+    }));
+    let merged = inbox(&http, &daemon.rest_url, &mut log).await;
+    assert_eq!(
+        order(&merged),
+        [(Some("hub".to_string()), hub_only), (None, own)],
+        "the daemon's own session is served once, as its own; log: {}",
         log.path.display()
     );
 }

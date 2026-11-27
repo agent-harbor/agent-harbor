@@ -887,11 +887,17 @@ impl UpgradePolicies {
 /// What the daemon whose PID file is `pid_file` marks on its running session
 /// rows (`specs/Live-Upgrades.md` § Display): `runner behind`, read from the
 /// activation store its environment names at each call, without opening it;
-/// and an agent upgrade pending, from the daemon's [`AgentRecheck`].
+/// and an agent upgrade pending, from the daemon's [`AgentRecheck`]. It also
+/// marks the servers that have not accepted a session's registration yet,
+/// from the upload state kept under `recordings_dir`
+/// (`specs/Auto-Daemonization.md` AD-AREQ2): the mark rides on the same
+/// per-read source because it, too, is this host's to judge and is read from
+/// files on each list or detail read.
 pub(crate) fn upgrade_marks_source(
     pid_file: PathBuf,
     recheck: std::sync::Arc<std::sync::Mutex<AgentRecheck>>,
     frames: ah_server::upgrade_frames::UpgradeFrames,
+    recordings_dir: PathBuf,
 ) -> impl Fn(&[String]) -> ah_rest_server::upgrade_marks::UpgradeMarkSets {
     let runner_marks = std::sync::Mutex::new(RunnerBehindMarks::default());
     move |session_ids| {
@@ -939,10 +945,19 @@ pub(crate) fn upgrade_marks_source(
             .iter()
             .filter_map(|id| Some((id.clone(), frames.failure(id)?)))
             .collect();
+        let unregistered_with = session_ids
+            .iter()
+            .filter_map(|id| {
+                let servers =
+                    ah_server::direct_upstream::servers_not_registered(&recordings_dir, id);
+                (!servers.is_empty()).then(|| (id.clone(), servers))
+            })
+            .collect();
         ah_rest_server::upgrade_marks::UpgradeMarkSets {
             runner_behind,
             agent_upgrade_pending,
             agent_upgrade_failed,
+            unregistered_with,
         }
     }
 }

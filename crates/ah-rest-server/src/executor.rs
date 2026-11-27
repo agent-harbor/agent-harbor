@@ -834,6 +834,7 @@ fn remote_rest_create_task_request_for_session(
         sub_session_launch: None,
         // The delegated copy is the same work: it keeps the session's level.
         priority: Some(session.priority),
+        origin_front_end: None,
         allowed_tools: None,
     })
 }
@@ -1115,6 +1116,7 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::LlmUsage(_) => "llm_usage",
         SessionEvent::AgentSessionReport(_) => "agent_session_report",
         SessionEvent::LlmUsageTiming(_) => "llm_usage_timing",
+        SessionEvent::PreventedHalts(_) => "prevented_halts",
     }
 }
 
@@ -1325,6 +1327,25 @@ fn manager_feed_cli_args_in(
     // join partway through and rewrite the whole cache.
     args.push("--strict-mcp-config".to_string());
     Ok(args)
+}
+
+/// Put `manager` into the agent environment of a session the Manager host
+/// launched ([`crate::manager_session::MANAGER_ROLE_LABEL`];
+/// [`ah_domain_types::ORIGIN_FRONT_END_ENV`], `specs/Session-Lifecycle.md`
+/// FES-AREQ10), so every worker the Manager's agent starts with an `ah`
+/// launcher (`ah claude`, `ah task create`, `ah session new`) records
+/// `manager`. Every other session's agent gets none: the launcher would take
+/// any other value out of its agent's environment anyway, and a session its
+/// agent starts records `cli`. Applied after the operator's overrides, which
+/// therefore cannot name an origin.
+fn push_origin_front_end_env(env_vars: &mut Vec<(String, String)>, session: &Session) {
+    env_vars.retain(|(key, _)| key != ah_domain_types::ORIGIN_FRONT_END_ENV);
+    if crate::handlers::changes::is_manager_session(&session.task.labels, None) {
+        env_vars.push((
+            ah_domain_types::ORIGIN_FRONT_END_ENV.to_string(),
+            ah_domain_types::OriginFrontEnd::Manager.to_string(),
+        ));
+    }
 }
 
 /// The variables a Manager baseline's launch configuration adds to its
@@ -4837,6 +4858,7 @@ impl TaskExecutor {
             session.session.llm_provider.as_ref(),
             session.session.agent.acp_stdio_launch_command.as_ref(),
         );
+        push_origin_front_end_env(&mut env_vars, &session.session);
         // SDS5: a relaunched session gets a fresh capability token (SDS7: listing
         // its contract's `data-sources` grant).
         self.push_session_capability_env(
@@ -6899,6 +6921,7 @@ impl TaskExecutor {
             &mut env_vars,
         );
         extra_cli_args.extend(envelope.args.iter().cloned());
+        push_origin_front_end_env(&mut env_vars, &internal_session.session);
         // SDS5: the session's capability token, after the envelope so no
         // plan or override can replace it. SDS7: it lists the contract's
         // `data-sources` grant.
@@ -8938,30 +8961,20 @@ impl TaskExecutor {
                 "Using a visible workspace cache for AntiGravity provisioning"
             );
         }
-        cmd.arg("branch")
-            .arg("create")
-            .arg("--json")
-            .arg("--branch-id")
-            .arg(&branch_id)
-            .arg("--working-copy")
-            .arg(cli_mode)
-            .arg("--cwd")
-            .arg(&source);
-
-        if let Some(provider) = fs_snapshots.as_deref() {
-            cmd.arg("--fs-snapshots").arg(provider);
-        }
-        if let Some(starting_point) = selected_filesystem_selector.as_deref() {
-            cmd.arg("--from-snapshot").arg(starting_point);
-        }
         // A sub-session that named the branch its checkout starts on
         // (`crate::sub_session_workspace`); validated when it was spawned.
-        if let Some(branch) =
+        let task_branch =
             crate::sub_session_workspace::requested_branch_from_labels(&session.task.labels)
-                .map_err(anyhow::Error::msg)?
-        {
-            cmd.arg("--task-id").arg(branch);
-        }
+                .map_err(anyhow::Error::msg)?;
+        let create = executor_branch_create(
+            &branch_id,
+            cli_mode,
+            &source,
+            fs_snapshots.as_deref(),
+            selected_filesystem_selector.as_deref(),
+            task_branch.map(str::to_string),
+        );
+        cmd.args(create.args());
 
         debug!("Executing workspace prepare: {:?}", cmd);
         // `ah branch create` clones the source into the isolated workspace.
@@ -8985,20 +8998,11 @@ impl TaskExecutor {
         let stdout = String::from_utf8(output.stdout)
             .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in workspace prepare output: {}", e))?;
 
-        let workspace_output: ah_domain_types::WorkspacePrepareOutput =
-            serde_json::from_str(&stdout)
-                .map_err(|e| anyhow::anyhow!("Failed to parse workspace prepare JSON: {}", e))?;
-
-        // The obligation names `branch_id`; a workspace allocated under any
-        // other id would be one no obligation names.
-        if let Some(allocated) = workspace_output.branch_id.as_deref() {
-            if allocated != branch_id {
-                return Err(anyhow::anyhow!(
-                    "workspace prepare allocated branch '{allocated}' but the session's \
-                     obligation names '{branch_id}'"
-                ));
-            }
-        }
+        // The obligation names `branch_id`; the parser refuses a workspace
+        // allocated under any other id, which no obligation names.
+        let workspace_output: ah_domain_types::WorkspacePrepareOutput = create
+            .parse_output(stdout.as_bytes())
+            .map_err(|e| anyhow::anyhow!("workspace prepare for session {}: {e}", session.id))?;
 
         info!(
             "Provisioned workspace at: {} (mode: {}, provider: {})",
@@ -11906,6 +11910,26 @@ async fn ingest_event_frame(
     event: &SessionEvent,
 ) -> bool {
     use ah_local_db::AdmitOutcome;
+    // A derived publication (PHM-AREQ1's prevented-halts level) is not source
+    // data and must never become a durable row, so it is refused here, before
+    // either branch: returning `false` makes the caller release the sequence
+    // number it had assigned, exactly as it does for a dropped frame, so the
+    // cumulative-ack space stays gap-free over the frames that ARE delivered
+    // and the NEXT frame simply takes that number. The ingest helpers refuse
+    // it again on their own (`gateway_event_ingest::is_derived_publication`),
+    // which is what protects every other caller of theirs; this early return
+    // exists so the refusal also gets the sequence bookkeeping right on the
+    // ungated path, whose branch below cannot distinguish an append error from
+    // a refusal.
+    if crate::gateway_event_ingest::is_derived_publication(event) {
+        warn!(
+            session = %session_id,
+            seq,
+            event_kind = session_event_kind(event),
+            "recorder ingest: derived publication not appended (computed state, never durable)"
+        );
+        return false;
+    }
     match gate {
         None => {
             if let Err(e) = crate::gateway_event_ingest::ingest_durably(
@@ -13341,3 +13365,74 @@ mod managed_launch;
 
 #[cfg(test)]
 mod tests;
+
+/// The executor's `ah branch create` (WA3b G1-3,
+/// [`ah_core::branch_ops::BranchCreate`]): the branch id its obligation
+/// names, the working copy, the source, the provider and starting point the
+/// session selected, and a sub-session's task branch. Cleanup goes with the
+/// session's obligation (`AH_BRANCH_EPHEMERAL_OWNER`, which the caller also
+/// sets before applying the operator's overrides).
+pub(crate) fn executor_branch_create(
+    branch_id: &str,
+    working_copy: &str,
+    source: &std::path::Path,
+    fs_snapshots: Option<&str>,
+    from_snapshot: Option<&str>,
+    task_branch: Option<String>,
+) -> ah_core::branch_ops::BranchCreate {
+    ah_core::branch_ops::BranchCreate {
+        branch_id: Some(branch_id.to_string()),
+        working_copy: Some(working_copy.to_string()),
+        fs_snapshots: fs_snapshots.map(str::to_string),
+        cwd: Some(source.to_path_buf()),
+        from_snapshot: from_snapshot.map(str::to_string),
+        task_id: task_branch,
+        base_branch: None,
+        ephemeral_owner: true,
+    }
+}
+
+#[cfg(test)]
+mod wa3b_branch_create_tests {
+    use super::executor_branch_create;
+
+    /// WA3b G1-3: the executor's `ah branch create` is the shared
+    /// builder's, with the obligation's branch id; the parser refuses an
+    /// answer for another branch.
+    #[test]
+    fn the_executor_composes_branch_create_through_the_builder() {
+        let create = executor_branch_create(
+            "b-9",
+            "isolated",
+            std::path::Path::new("/src"),
+            Some("btrfs"),
+            Some("sp"),
+            Some("feature".into()),
+        );
+        let args: Vec<String> =
+            create.args().into_iter().map(|a| a.into_string().unwrap()).collect();
+        assert_eq!(
+            args,
+            [
+                "branch",
+                "create",
+                "--json",
+                "--branch-id",
+                "b-9",
+                "--working-copy",
+                "isolated",
+                "--fs-snapshots",
+                "btrfs",
+                "--cwd",
+                "/src",
+                "--from-snapshot",
+                "sp",
+                "--task-id",
+                "feature",
+            ]
+        );
+        assert!(create.ephemeral_owner);
+        let other = br#"{"exec_path":"/w","working_copy":"isolated","provider":"btrfs","cleanup_token":null,"branch_id":"b-8"}"#;
+        assert!(create.parse_output(other).is_err());
+    }
+}

@@ -22,7 +22,7 @@
 //!   has one row here per text class its turns hold
 //!   ([`super::segments::render_segment_words`]), rowid `seg * 4 + class`,
 //!   so a search ranks from which classes hold the query
-//!   ([`word_class_sessions`]);
+//!   ([`super::fts_lookup`]);
 //! - `history_subs` (`full-trigrams`): `title` and `body` under `trigram`:
 //!   substrings anywhere;
 //! - `history_vocab` and `history_vocab_subs` (`vocabulary-trigrams`): the
@@ -53,9 +53,9 @@ use sqlx::{AnyConnection, Row as _};
 
 use super::query::fts_string;
 use super::segments::{
-    ClassMask, HistoryIndexFeatures, MAX_VOCABULARY_EXPANSION, SegmentRange, SegmentText,
-    TextClass, WORD_ROW_CLASS, WORD_ROW_SEGMENT, WordProbe, render_segment, render_segment_words,
-    suggestions_for, trigrams, vocabulary_words, word_rowid,
+    HistoryIndexFeatures, MAX_VOCABULARY_EXPANSION, SegmentRange, SegmentText, TextClass,
+    WORD_ROW_SEGMENT, WordProbe, render_segment, render_segment_words, suggestions_for, trigrams,
+    vocabulary_words, word_rowid,
 };
 use crate::chat_history::session_index::IndexedTurnKind;
 use crate::chat_history::{ChatHistoryResult, ChatTurn};
@@ -416,31 +416,6 @@ fn row_segment(table: &str) -> &'static str {
     }
 }
 
-/// The ids of the records of `org_id` and `source` with a segment of
-/// `table` matching `expression`.
-async fn sessions_matching(
-    conn: &mut AnyConnection,
-    table: &str,
-    org_id: &str,
-    source: &str,
-    expression: &str,
-) -> ChatHistoryResult<BTreeSet<String>> {
-    let rows = sqlx::query(&format!(
-        "SELECT DISTINCT s.session_id AS session_id FROM history_segments s \
-         WHERE s.org_id = ? AND s.source = ? \
-           AND s.seg IN (SELECT {} FROM {table} WHERE {table} MATCH ?)",
-        row_segment(table)
-    ))
-    .bind(org_id)
-    .bind(source)
-    .bind(expression)
-    .fetch_all(&mut *conn)
-    .await?;
-    rows.iter()
-        .map(|row| row.try_get::<String, _>("session_id").map_err(Into::into))
-        .collect()
-}
-
 /// The vocabulary terms of `org_id` that hold `word` as a substring, at most
 /// [`MAX_VOCABULARY_EXPANSION`], in term order.
 async fn vocabulary_expansion(
@@ -463,64 +438,11 @@ async fn vocabulary_expansion(
         .collect()
 }
 
-/// The records of `org_id` and `source` that `probe` finds, as the shared
-/// lookup rule decides (`super::segments`):
-///
-/// - with `full-trigrams`, a word of three or more characters is a
-///   substring of a segment's title or body (`history_subs`); with
-///   `identifier-parts`, its identifier phrase in the word table finds it
-///   too;
-/// - otherwise the word is a (stemmed) word or phrase of the word table, its
-///   identifier phrase as well, and with `vocabulary-trigrams` every
-///   vocabulary term that holds it (`expansion`, [`probe_expansion`]).
-pub(crate) async fn probe_sessions(
-    conn: &mut AnyConnection,
-    features: HistoryIndexFeatures,
-    org_id: &str,
-    source: &str,
-    probe: &WordProbe,
-    expansion: &[String],
-) -> ChatHistoryResult<BTreeSet<String>> {
-    let mut alternatives: Vec<String> = Vec::new();
-    let mut found = BTreeSet::new();
-    if features.full_trigrams && probe.has_trigrams() {
-        found.extend(
-            sessions_matching(
-                conn,
-                "history_subs",
-                org_id,
-                source,
-                &fts_string(&probe.word),
-            )
-            .await?,
-        );
-    } else {
-        alternatives.push(fts_string(&probe.word));
-        alternatives.extend(expansion.iter().map(|term| fts_string(term)));
-    }
-    if let Some(phrase) = &probe.part_phrase {
-        alternatives.push(fts_string(phrase));
-    }
-    if !alternatives.is_empty() {
-        found.extend(
-            sessions_matching(
-                conn,
-                "history_words",
-                org_id,
-                source,
-                &alternatives.join(" OR "),
-            )
-            .await?,
-        );
-    }
-    Ok(found)
-}
-
 /// The word-index alternatives of `probe` (`expansion` being its vocabulary
 /// terms where the lookup rule expands it): the word, each expansion term
 /// and its identifier phrase, as an FTS5 `OR` expression. What decides which
 /// text classes hold the word when a search ranks
-/// ([`word_class_sessions`]).
+/// ([`super::fts_lookup::ProbeRows`]).
 pub(crate) fn word_alternatives(probe: &WordProbe, expansion: &[String]) -> String {
     let mut alternatives = vec![fts_string(&probe.word)];
     alternatives.extend(expansion.iter().map(|term| fts_string(term)));
@@ -529,49 +451,6 @@ pub(crate) fn word_alternatives(probe: &WordProbe, expansion: &[String]) -> Stri
     }
     alternatives.join(" OR ")
 }
-
-/// The records of `org_id` and `source` whose word-table rows match
-/// `expression`, each with the classes of the rows that do
-/// (`specs/Encrypted-Chat-History-Database.md`, "Search ranks from the
-/// index"). Read from the index alone: no payload is decompressed.
-pub(crate) async fn word_class_sessions(
-    conn: &mut AnyConnection,
-    org_id: &str,
-    source: &str,
-    expression: &str,
-    among: &[String],
-) -> ChatHistoryResult<std::collections::BTreeMap<String, ClassMask>> {
-    // The classes are folded in SQL (the sum of the distinct bits is their
-    // union), so a common word returns a row per session, not per segment;
-    // only the records `among` (the ranked candidates) are read.
-    let all = TextClass::ALL.into_iter().fold(0, |mask, class| mask | class.bit());
-    let mut out = std::collections::BTreeMap::new();
-    for chunk in among.chunks(RANK_ID_CHUNK) {
-        let sql = format!(
-            "SELECT s.session_id AS session_id, SUM(DISTINCT 1 << w.class) AS mask \
-             FROM (SELECT {WORD_ROW_SEGMENT} AS seg, {WORD_ROW_CLASS} AS class \
-                   FROM history_words WHERE history_words MATCH ?) w \
-             JOIN history_segments s ON s.seg = w.seg \
-             WHERE s.org_id = ? AND s.source = ? AND s.session_id IN ({}) \
-             GROUP BY s.session_id",
-            vec!["?"; chunk.len()].join(", ")
-        );
-        let mut query = sqlx::query(&sql).bind(expression).bind(org_id).bind(source);
-        for id in chunk {
-            query = query.bind(id.as_str());
-        }
-        for row in &query.fetch_all(&mut *conn).await? {
-            let session_id: String = row.try_get("session_id")?;
-            let mask: i64 = row.try_get("mask")?;
-            out.insert(session_id, u8::try_from(mask).unwrap_or(0) & all);
-        }
-    }
-    Ok(out)
-}
-
-/// Record ids per `IN (…)` list of a ranking read (well under SQLite's
-/// bound variables).
-const RANK_ID_CHUNK: usize = 1_000;
 
 /// The vocabulary expansion `probe` gets under the lookup rule of
 /// `features` (none unless the store has `vocabulary-trigrams` and not

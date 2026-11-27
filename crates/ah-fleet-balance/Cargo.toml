@@ -1,0 +1,31 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-fleet-balance"
+description = "The Agent Harbor fleet balance model: compute, inference, backlog and operator supplies in sustainable sessions, per capacity pool"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+# specs/Fleet-Balance/Balance-Model.md (milestone FBAL-M1 of
+# milestones/2026-11-18-Fleet-Balance-Feed.milestones.org): the model is pure
+# computation. No I/O, no async runtime, no network, no HTTP or database
+# client; the clock is a parameter. The server (FBAL-M2) gathers the inputs and
+# keeps the model value between samples.
+
+[dependencies]
+# The requirement vocabulary: `RequiredFeature` (what work needs) and
+# `FeatureDescriptor` (what an executor advertises, with health) and their
+# matcher. Pure data (Executor Enrollment §6.8); the contract crate already
+# depends on it.
+ah-domain-types = { workspace = true }
+# The output type, `FleetBalanceSnapshot`, which mirrors
+# specs/Schemas/fleet-balance-snapshot.v1.schema.json.
+ah-rest-api-contract = { workspace = true }
+chrono = { workspace = true }
+# Attribute values of requirements, written canonically in pool ids.
+serde_json = { workspace = true }
+thiserror = { workspace = true }

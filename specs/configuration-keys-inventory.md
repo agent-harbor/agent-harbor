@@ -719,6 +719,47 @@ start` it turns only the detector off (logged with the key).
 **Subsystem Config Type**: `BadgesConfig` → `BadgesSettings` → `DetectorSettings`
 (`ServerConfig::badge_merge_detector`)
 
+### 6i. VCS activity metrics (ah-config-types, ah-vcs-activity, ah-rest-server, ah-cli crates)
+
+**Primary Crate**: `ah-config-types` (`VcsActivityMetricsConfig`, its `validate`,
+`resolve_vcs_activity_metrics`, over the shared machine-wide reader `host_section`); applied to
+`ah_vcs_activity::EngineSettings` by `with_config`, which the REST server's TOML file
+(`[vcs-activity-metrics]`, unknown keys refused) and the daemon's own configuration (`ah-cli`
+`vcs_activity_config`) both use (VAM-M1 and VAM-M2; approval pending)
+
+Configuration keys (all security-critical, `TrustedScopesOnly`; `host` scope in the Key scopes
+proposal; the daemon and `ah server start` read the section only from the system, managed and user
+files):
+
+- `vcs-activity-metrics.enabled` (bool, default `false`) - Count at all, the local report included
+- `vcs-activity-metrics.include-repos` (array of globs, default `["**"]`) - Repositories counted
+- `vcs-activity-metrics.exclude-repos` (array of globs, default `[]`) - Repositories never counted
+- `vcs-activity-metrics.max-commits-per-pass` (integer 1 to 100000, default `2000`) - Commits a pass
+  reads
+- `vcs-activity-metrics.min-pass-interval` (duration, default `5m`, at least `10s`) - Least time
+  between passes
+- `vcs-activity-metrics.export` (array of `otlp`, default `[]`; `prometheus` refused until VAM-M5)
+  - Surfaces the series go to (VAM-M2)
+- `vcs-activity-metrics.refresh-interval` (duration, default `60s`, at least `5s`, below `5m`) -
+  Re-recording interval of unchanged exported series (VAM-M2)
+- `vcs-activity-metrics.max-series` (integer at least 1, default `20000`) - Per-author series
+  exported (VAM-M2)
+- `vcs-activity-metrics.unresolved-authors` (`email` | `other` | `drop`, default `email`) - Label of
+  an author no registry entry names (VAM-M2)
+- `vcs-activity-metrics.include-authors` (array of globs, default `["*"]`) - Author labels exported
+  (VAM-M2)
+- `vcs-activity-metrics.exclude-authors` (array of globs, default `[]`) - Author labels never
+  exported (VAM-M2)
+  - **Sources** (all keys): Configuration.md §"`[vcs-activity-metrics]` Section",
+    VCS-Activity-Metrics.md § "Configuration"
+
+A malformed or out-of-range value stops the standalone REST server; in the daemon and `ah server
+start` it turns only the consumer off (logged with the key). A multi-tenant server refuses
+`enabled = true`.
+
+**Subsystem Config Type**: `VcsActivityMetricsConfig` → `VcsActivityMetricsSettings` →
+`EngineSettings` (`ServerConfig::vcs_activity_metrics`)
+
 ### Fleet Configuration
 
 - `[[fleet]]` entries with name and member arrays

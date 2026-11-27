@@ -319,6 +319,13 @@ pub struct DirectSessionRegistration {
     /// session has one; a re-registration without it withdraws it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manager: Option<crate::types::ManagerRequest>,
+    /// The front-end the session was started from on its machine (`cli` for
+    /// `ah <agent>`, `ah-lite` for `ai --ah-lite`, `manager` for a Manager's
+    /// launch, ...: `specs/Session-Lifecycle.md` FES-AREQ10). Only the first
+    /// registration's is recorded; the session's origin never changes. Absent
+    /// from a daemon that predates it, which the server records as `unknown`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_front_end: Option<ah_domain_types::OriginFrontEnd>,
 }
 
 impl DirectSessionRegistration {
@@ -340,6 +347,7 @@ impl DirectSessionRegistration {
             runner_behind: false,
             agent_upgrade_pending: false,
             manager: None,
+            origin_front_end: None,
         }
     }
 

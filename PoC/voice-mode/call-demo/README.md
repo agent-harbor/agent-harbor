@@ -183,3 +183,71 @@ and the talker's chunk gaps, the thinking assistant's requests and
 outcomes, the numbers and identifiers the agent said that neither the brief
 nor a finding holds, the hosts' load during the call (sampled read-only
 every 15 s), and `verdict.md` against the decisions the conductor recorded.
+
+### 9. The inbox-mode experiment: one call over several items
+
+`specs/Voice-Channel.md` § The Inbox Voice Mode (approved 2026-11-26) settles
+its open question with an experiment. The same three real waiting items are
+taken both ways, in random order: first on fixtures, then with the operator.
+Each item is cleared with its session's manager first, as for HA-Q1. The two
+arms:
+
+- **reset** (the working design): each item gets a fresh talker and a fresh
+  thinking-assistant session. A later item opens with a "so far" stitch (the
+  items done, their decisions, what is open). Its assistant may read the
+  earlier items' transcripts on demand, in `items-so-far.md` in the call
+  record, but is not primed with them. The next item is prepared while the
+  current one is discussed: its assistant session always, its talker only for
+  the cascade. MiniCPM-o serves one conversation at a time, so its next talker
+  is connected at the switch.
+- **long**: one talker conversation and one assistant session for every item.
+  Each next item enters as a new brief and a transition.
+
+An item ends once its decision is confirmed (read back, then OK), or when the
+user says "next", "skip" or "move on". The call ends after the last item.
+
+1. **The server:** one brief directory per item (`run.sh session-brief`
+   writes them):
+   `run.sh serve --brief-dirs ~/call-demo.noindex/brief-1,~/call-demo.noindex/brief-2,~/call-demo.noindex/brief-3`.
+   The page then offers the arm and shows "Item k of N".
+2. **The thinking assistant:** README step 3's command, with `--cwd` set to a
+   directory that holds the items' read-only snapshots side by side.
+3. **The fixture run:** an `items/` directory with `item1/questions.txt`,
+   `item2/...`. Write one question per line; the last line ends the item,
+   for example "Okay, next item." Add `q1.wav` and so on, which `say` writes
+   on macOS:
+   `smoke.py --talker cascade --items-dir items/ --arm reset --order 2,0,1 --out report.json`.
+   Without `--order`, the server picks a random order and records it.
+4. **Afterwards:** `call_analysis.py` adds an **Items** section. For each item
+   it gives:
+   - its length;
+   - its seam: the previous item's end to this item's first audible word;
+   - how it ended;
+   - its decisions and open questions;
+   - its `verdict-<n>.md`;
+   - the facts or distinctive words of another item's brief said during it:
+     the cross-item leaks, a list to check by hand.
+
+### 10. More talkers (the Bulgarian cascades)
+
+<!-- cspell:words dimitar -->
+
+The page offers the talkers the server is configured with, which it sends in its hello. The built-in
+`minicpm` and `cascade` are always there. More come from a JSON file, `run.sh serve --talkers FILE`
+(`../conductor/talker_choices.py`):
+
+```json
+[
+  {
+    "id": "cascade-bg-piper",
+    "label": "Cascade (bg, Piper)",
+    "kind": "cascade",
+    "options": { "tts_url": "http://<bg tts>/v1", "tts_model": "piper", "tts_voice": "dimitar" }
+  }
+]
+```
+
+A cascade entry may override `stt_url`, `stt_model`, `llm_url`, `llm_model`, `tts_url`, `tts_model`
+and `tts_voice`. Settings the cascade does not take yet, such as the STT language or the
+instructions' language, are refused. They are added once VMP confirms the conductor contract for
+its Bulgarian cascades.

@@ -44,7 +44,9 @@ export interface CallPanelTiming {
 export interface CallPanelProps {
   state: string;
   endedReason?: string | undefined;
-  talker: 'minicpm' | 'cascade';
+  talker: string;
+  /** The talker's label as the server offers it; the built-in names otherwise. */
+  talkerLabel?: string;
   entries: CallPanelEntry[];
   /** Its activity per turn; findings without a row (older servers) are listed after it. */
   brain?: CallPanelBrainRow[];
@@ -54,7 +56,7 @@ export interface CallPanelProps {
   onHangup: () => void;
 }
 
-const TALKERS = {
+const TALKERS: Record<string, string> = {
   minicpm: 'MiniCPM-o speech-to-speech (gpu-server-002)',
   cascade: 'Cascaded: Whisper → Qwen → Kokoro',
 };
@@ -121,7 +123,7 @@ export function CallPanel(props: CallPanelProps) {
           {ended() ? 'Microphone off' : 'Microphone on'}
         </span>
         <span class="text-xs text-secondary" data-testid="call-talker">
-          Talker: {TALKERS[props.talker]}
+          Talker: {props.talkerLabel || TALKERS[props.talker] || props.talker}
         </span>
         <Show when={!ended()}>
           <button
