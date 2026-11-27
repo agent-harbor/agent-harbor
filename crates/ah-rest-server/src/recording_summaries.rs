@@ -2775,6 +2775,80 @@ mod tests {
         assert!(page.more);
     }
 
+    /// HHP-M6 (review of the incremental fold): a recording folded before
+    /// checkpoints were kept has a row without a checkpoint cursor. Its later
+    /// folds resume at the row's offset and do not know the running maximum
+    /// of the blocks before it, so they write no checkpoints until the
+    /// recording is folded from its start again. Here a hub event mirrored
+    /// early in the file carries index 900, above the cursor of a later read
+    /// (850). A checkpoint whose maximum counted only the blocks folded after
+    /// the deploy would start the read after it and lose it; the read equals
+    /// the whole decode filtered by index.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_recording_folded_before_checkpoints_gets_none_until_folded_from_its_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, maintainer, registry) = maintained(tmp.path()).await;
+        record_blocks(&registry, "old", 0, 500, 25, |index| {
+            if index == 100 {
+                registry
+                    .write_event(
+                        "old",
+                        &ah_rest_api_contract::SessionEvent::status(
+                            SessionStatus::Running,
+                            90_000,
+                        ),
+                        900,
+                    )
+                    .expect("mirrored event");
+            }
+        });
+        maintainer.notify("old");
+        maintainer.settle().await;
+        // The row as a fold before checkpoints left it: no cursor, none
+        // stored.
+        let mut row = RecordingSummaries::get(db.pool(), "old")
+            .await
+            .expect("read")
+            .expect("the summary row");
+        let mut state: serde_json::Value = serde_json::from_str(&row.fold_state).expect("state");
+        assert!(
+            state.as_object_mut().expect("object").remove("checkpoint_cursor").is_some(),
+            "premise: a fold from the start keeps a cursor"
+        );
+        row.fold_state = state.to_string();
+        RecordingSummaries::upsert(db.pool(), ah_local_db::DEFAULT_TENANT_ID, &row)
+            .await
+            .expect("an older row");
+        {
+            let mut conn = db.pool().acquire().await.expect("connection");
+            ah_local_db::RecordingEventCheckpoints::delete_on(&mut conn, "old")
+                .await
+                .expect("no checkpoints");
+        }
+
+        record_blocks(&registry, "old", 500, 500, 25, |_| {});
+        maintainer.notify("old");
+        maintainer.settle().await;
+        assert_eq!(
+            ah_local_db::RecordingEventCheckpoints::all(db.pool(), "old")
+                .await
+                .expect("checkpoints"),
+            Vec::new(),
+            "no checkpoint without the running maximum of the blocks before"
+        );
+        let path = ahr_events::events_ahr_path(tmp.path(), "old");
+        let whole = ahr_events::read_session_events_after(&path, 0, Some(850), usize::MAX)
+            .expect("whole decode");
+        assert!(
+            whole.events.iter().any(|(index, _)| *index == 900),
+            "premise: the early mirrored event is after the cursor"
+        );
+        let read = ahr_events::session_events_after(&db, tmp.path(), "old", Some(850), usize::MAX)
+            .await
+            .expect("read after the cursor");
+        assert_eq!(indexed_json(&read), indexed_json(&whole));
+    }
+
     /// HHP-M6: checkpoints belong to one file. A recording replaced by
     /// another file (a re-import writes a new one) is read from its start
     /// until it is folded, never from the old file's offsets; its fold
