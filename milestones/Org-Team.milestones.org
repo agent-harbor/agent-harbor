@@ -562,8 +562,8 @@
       shutdown, and join all platform sweepers while preserving any primary
       serving/startup error.
     - [X] Align the current product Nix release source with the current
-      reviewed platform commit =b022168ad5f28b6cd9cefdde72534ffcd1d34825=.
-      (2026-11-27, later the same day: the gitlink moves to =b022168a=, the
+      reviewed platform commit =c450b395a6f863e5c8dd5e13b144bdc08aa147c4=.
+      (2026-11-27, later the same day: the gitlink moves to =c450b395=, the
       M30 verification-row unit on top of =9b3590d7=. It adds the two new
       ah-platform-api test binaries that close M30's origin-constant and
       platform-origin rows and the plan's reconciliation of them; no library,
@@ -922,7 +922,7 @@
       The product
       =flake.lock= and the committed superproject gitlink record that exact
       revision; the
-      reviewed platform lock NAR =sha256-htJwmh0Tuz+7M0HMq12nQ3gb2TxVl2hCVgkmnwC+9Ac== with lastModified =1795794796=.
+      reviewed platform lock NAR =sha256-cdEjz2wcLvBBNyF+0zvJ9oxcWjg0dgh2yoQ7nnIu8+Q== with lastModified =1795800715=.
       Actual GitHub-type Nix fetchTree and an independent NAR hash
       agree on this exact landed revision (458-byte
       =D:/ah/repro-support/ex18e-github-pin-land21-4ba59157-20260918.log=).
