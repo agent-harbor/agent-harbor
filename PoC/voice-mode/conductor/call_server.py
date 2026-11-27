@@ -83,7 +83,8 @@ from typing import Awaitable, Callable
 from aiohttp import WSMsgType, web
 
 from audio_io import FRAME_BYTES
-from call_mode import KINDS, CallConductor, WsOutput, next_item_text, so_far_text, talker_is_shared
+from call_mode import (KINDS, CallConductor, WsOutput, item_context, next_item_text, opening_text, so_far_text,
+                       talker_is_shared)
 from talker_prompts import brief_item
 from call_record import CallRecord
 from talker_choices import BUILT_IN, find, public
@@ -560,7 +561,10 @@ class CallServer:
         conductor = CallConductor(parts.args, parts.talker, parts.stt, parts.brain, parts.timeline, parts.detector,
                                   kind=ring.kind, summary=brief.summary, emit=ring.emit, max_duration=max_duration,
                                   stt_ids=brief.identifiers, record=ring.record, primed=primed,
-                                  multi=bool(ring.items), opening=opening, stitch=stitch)
+                                  multi=bool(ring.items),
+                                  opening=opening if opening is not None or not ring.items
+                                  else opening_text(ring.kind) + " " + item_context(1, len(ring.items)),
+                                  stitch=stitch)
         ring.parts = parts
         ring.conductor = conductor
         ws = ring.answered_by

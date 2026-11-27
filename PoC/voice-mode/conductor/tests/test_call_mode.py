@@ -269,8 +269,9 @@ async def test_vuc_d1_a_confirmed_decision_reaches_the_page():
         await until(lambda: c.decisions, "the decision is reported")
         assert [d["text"] for d in c.decisions] == ["Cut rc1 at 18:00 without retry-budget."]
         decided = [e for e in events if e["type"] == "decision"]
+        # The brain's DECISION is preferred to the talker's read-back ("option B") for the same turn.
         assert decided == [{"type": "decision", "turn": decided[0]["turn"],
-                            "text": "Cut rc1 at 18:00 without retry-budget."}]
+                            "text": "Cut rc1 at 18:00 without retry-budget.", "source": "brain"}]
         # Only the request after the OK carried it: the first ("Let's do B.") did not.
         assert decided[0]["turn"] == 2
         await stop(c, talker, out, tasks)

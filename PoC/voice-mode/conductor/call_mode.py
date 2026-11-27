@@ -181,6 +181,32 @@ def wants_next(text: str) -> bool:
     return bool(text) and _NEXT.match(text.strip()) is not None
 
 
+def item_context(n: int, of: int) -> str:
+    """Where the call stands, for the talker (window 4a: after item 1's decision it said "Goodbye.")."""
+    if n >= of:
+        return (f"This is item {n} of {of}, the last one: once it is decided or the user moves on, you may "
+                "close the call briefly.")
+    return (f"This is item {n} of {of}. Once its decision is confirmed, say briefly that it is noted and that you "
+            "are moving on to the next one; do not say goodbye, the call goes on.")
+
+
+# The talker's own read-back (the decision contract: "So: [the option]. OK?") and a
+# plain yes to it are a confirmed decision, so a call records it even with no brain
+# (window 4a ran without one, and no read-back's OK was ever recorded).
+_READ_BACK = re.compile(r"^\s*so:\s*(?P<what>.+?)[\s.,;]*\bok(?:ay)?\?\s*$", re.IGNORECASE | re.DOTALL)
+_YES = re.compile(r"^\s*(?:yes|yeah|yep|ok(?:ay)?|sure|correct|right|exactly|agreed|that'?s (?:right|correct)|"
+                  r"go ahead)\b[\s\w',.!]{0,30}$", re.IGNORECASE)
+_NO = re.compile(r"\b(?:no|not|don'?t|wait|actually|instead|but)\b", re.IGNORECASE)
+
+
+def read_back_decision(reply: str, user_text: str) -> str | None:
+    """The decision a plain yes to the talker's read-back confirms, or None."""
+    m = _READ_BACK.match(reply or "")
+    if not m or not _YES.match(user_text or "") or _NO.search(user_text or ""):
+        return None
+    return m["what"].strip().rstrip(".,;").strip() or None
+
+
 def next_item_text(n: int, of: int) -> str:
     """The system item that opens item `n` of `of` (the opening rule, Voice-Channel.md
     S3 (iii), approved 2026-11-26: who and what, why it matters, then the question)."""
@@ -188,7 +214,7 @@ def next_item_text(n: int, of: int) -> str:
             "the latest \"[call brief]\" note, which replaces the earlier one. Speak first, now: in a few words, "
             "say you are moving on to the next item; then, in plain words, what this item is about, with no "
             "question in that sentence; then why it matters; then ask its first question in one short sentence. "
-            "Name no identifier.")
+            "Name no identifier. " + item_context(n, of))
 
 
 def so_far_text(done: list[dict], next_n: int, of: int) -> str:
@@ -299,6 +325,8 @@ class CallConductor(Conductor):
         self.item_decided = False
         self.item_done_sent = False
         self.item_decisions: list[str] = []
+        self._read_back = None  # (turn, text) of the talker's last read-back ("So: ... OK?")
+        self._pending_read_back = None  # a yes to it, held until the brain answers that turn
         self.opening_from = None  # when this item's opening was asked for (its timing counts from it)
         self._page_emit = emit
         self.answered_at = None
@@ -378,6 +406,7 @@ class CallConductor(Conductor):
             return
         self.summary = summary
         self.next_turn, self.item_decided, self.item_done_sent = None, False, False
+        self._read_back = None
         self.item_decisions = []
         self.opening_from = time.time()
         await self.talker.inject_text(brief_item(summary), role="system", respond=False)
@@ -489,7 +518,16 @@ class CallConductor(Conductor):
                 self._timers.append(asyncio.create_task(
                     self._end_after(END_REPLY_GRACE_SECS, "user_requested")))
                 self._maybe_end_after_reply()
-            elif self.multi and wants_next(text) and self.next_turn is None:
+            elif self._read_back is not None and self._read_back[0] == event.get("turn", 0) - 1:
+                decided = read_back_decision(self._read_back[1], text)
+                if decided:
+                    confirmed = {"turn": event.get("turn"), "decision": decided, "t": event["t"],
+                                 "source": "read-back"}
+                    if self.brain is None:
+                        self._decision(confirmed)
+                    else:  # the brain's own DECISION for this turn is preferred; this one if it has none
+                        self._pending_read_back = confirmed
+            if self.multi and wants_next(text) and self.next_turn is None and not self.item_decided:
                 self.next_turn = event.get("turn")
                 self._maybe_item_done()
         elif stage == "talker_response_done":
@@ -497,6 +535,8 @@ class CallConductor(Conductor):
             if text:
                 self.emit({"type": "transcript", "role": "assistant", "turn": event.get("turn"),
                            "kind": event.get("kind"), "text": text, "interrupted": bool(event.get("cut"))})
+            if event.get("kind") == "reply" and _READ_BACK.match(text):
+                self._read_back = (event.get("turn"), text)
             if event.get("kind") == "reply" and event.get("turn") and PROMISE.search(text):
                 self._promise(event["turn"])
         elif stage == "talker_audible_playback":
@@ -525,6 +565,11 @@ class CallConductor(Conductor):
                 self.brain_outcome[turn] = "finding" if event.get("note") else "nothing"
                 if turn in self.promised and not event.get("note"):
                     self._keep_promise(turn)
+            pending = self._pending_read_back
+            if pending is not None and turn is not None and turn >= pending["turn"]:
+                self._pending_read_back = None
+                if not event.get("decision"):
+                    self._decision(pending)
             outcome = {"type": "brain", "turn": event.get("turn"), "secs": round(event.get("secs") or 0.0, 3)}
             if event.get("status") not in (None, "completed"):
                 outcome.update(state="failed", status=event.get("status"))
@@ -558,10 +603,16 @@ class CallConductor(Conductor):
     def _decision(self, event):
         if event.get("decision"):
             # The decision contract: the brain reports a decision only after
-            # the user's OK to its read-back (../brain/brain.py, CALL_BRIEF).
-            decision = {"turn": event.get("turn"), "text": event["decision"], "t": event["t"]}
+            # the user's OK to its read-back (../brain/brain.py, CALL_BRIEF), and
+            # the talker's own read-back with a plain yes is one too (read_back_decision).
+            # One decision per confirming turn, whichever reports it first.
+            if any(d["turn"] == event.get("turn") for d in self.decisions):
+                return
+            decision = {"turn": event.get("turn"), "text": event["decision"], "t": event["t"],
+                        "source": event.get("source", "brain")}
             self.decisions.append(decision)
-            self.emit({"type": "decision", "turn": decision["turn"], "text": decision["text"]})
+            self.emit({"type": "decision", "turn": decision["turn"], "text": decision["text"],
+                       "source": decision["source"]})
             if self.multi:
                 self.item_decisions.append(decision["text"])
                 self.item_decided = True

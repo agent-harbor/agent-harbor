@@ -258,3 +258,44 @@ async def test_the_single_item_call_is_unchanged_without_items():
             await page.send_json({"type": "hangup"})
             await next_json(page, "ended")
             await page.close()
+
+
+def test_the_talker_knows_which_item_it_is_on_and_says_goodbye_only_after_the_last():
+    # Window 4a (2026-11-27): after item 1's decision the talker said "Goodbye."
+    middle, last = call_mode.item_context(1, 3), call_mode.item_context(3, 3)
+    assert "item 1 of 3" in middle and "do not say goodbye" in middle.lower() and "next one" in middle
+    assert "item 3 of 3" in last and "last" in last and "do not say goodbye" not in last.lower()
+    assert call_mode.item_context(2, 3) in call_mode.next_item_text(2, 3)
+
+
+@pytest.mark.parametrize("reply,ok,decided", [
+    ("So: require the operator grant. OK?", "Yes, that's right.", "require the operator grant"),
+    ("So: Option A, the cached registration. OK?", "Yes, okay.", "Option A, the cached registration"),
+    ("So: Option A. OK?", "No, B.", None),
+    ("It is about withdrawals.", "Yes.", None),
+])
+def test_a_yes_to_the_talkers_read_back_is_a_decision(reply, ok, decided):
+    # Window 4a ran without a brain, and no read-back's OK was ever recorded: the
+    # decision came only from the brain's DECISION line. The talker's own read-back
+    # ("So: ... OK?") and a plain yes now record it too.
+    assert call_mode.read_back_decision(reply, ok) == decided
+
+
+async def test_a_confirmed_read_back_ends_the_item_without_a_brain(tmp_path):
+    items = [[("Lets go with A.", tone_wav(tmp_path / "a.wav")), ("Yes, thats right.", tone_wav(tmp_path / "y.wav"))],
+             [("Okay, next item.", tone_wav(tmp_path / "n.wav"))]]
+    async with Server("subset", canned="So: Option A. OK?") as talker:
+        talker.args.speed = 20.0
+        async with MultiHarness(talker, ["Lets go with A.", "Yes, that's right.", "Okay, next item."],
+                                records=tmp_path / "rec") as h:
+            h.call_server.items_provider = lambda kind: [item_brief(1), item_brief(2)]
+            report = await smoke.run_call(h.url, talker="cascade", fixtures=None, items=items, arm="reset",
+                                          order=[0, 1], turn_timeout=20, end_timeout=20, answer_after=0.1)
+    data = json.loads((next((tmp_path / "rec").iterdir()) / "call.json").read_text())
+    assert data["items"][0]["end_reason"] == "decided"
+    assert data["items"][0]["decisions"] == ["Option A"]
+    assert any(d.get("source") == "read-back" for d in data["decisions"])
+    assert report["ended"] == "agent_completed"
+    # The first item's opening tells the talker how many items there are.
+    first_items = [i[2] for i in talker.sessions[0].items if i[0] == "text"]
+    assert any("item 1 of 2" in t for t in first_items)
