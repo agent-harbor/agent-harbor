@@ -31,12 +31,28 @@
 //! - **The sender** (`si_pid`), without a channel: a `kill(2)` from the
 //!   parent is a request. Linux reports each pending signal's own sender,
 //!   but drops a second copy of a signal already pending, sender and all.
-//!   Darwin reports the sender of the last signal posted to the process, so
-//!   a parent's stop that waited while the supervisor's signals were blocked
-//!   can read as another process's and be dropped
+//!   Darwin reports the sender only of a signal delivered at once: one that
+//!   was pending — the supervisor's signals are blocked between its waits —
+//!   reads `si_pid` 0, or the pid of a child whose exit, stop or continue
+//!   was posted meanwhile, so a parent's stop that waited is dropped
 //!   ([`DeferredSignals::wait_from`]).
 //!
-//! Either way a terminal hangup (`SIGHUP` from the kernel) retires the tree.
+//! Either way a terminal hangup retires the tree. Linux reads it from the
+//! signal (`SIGHUP` with `si_code` `SI_KERNEL`). Darwin's signal cannot tell
+//! it — a hangup names the process that closed the terminal, and a stray
+//! `kill -HUP 0` that was pending reads 0 — so on macOS any `SIGHUP` only
+//! makes the supervisor ask its controlling terminal (the standard stream that
+//! is it), and the tree is retired once that reports `POLLHUP`, which no
+//! signal can fake (`Hangup`). A supervisor with no such stream retires on
+//! no hangup there.
+//!
+//! The supervisor's own stops of the tree are marked as tree-wide, so a
+//! forwarding launcher in the tree (`ah agent start` waiting for its agent)
+//! does not pass on a stop its command was sent too: on Linux with
+//! [`crate::walk::TREE_SIGNAL`]; on macOS, which has no queued signals, by
+//! writing each one down before sending it in a private record named to the
+//! command in [`crate::tree_stops::TREE_STOP_RECORD_ENV`]
+//! ([`crate::tree_stops`]).
 
 use crate::deferral::DeferredSignals;
 use crate::retirement::{Retirement, RetirementState, Subreaper};
@@ -114,7 +130,13 @@ pub struct StopChannel {
 impl StopChannel {
     /// Make the FIFO and open the parent's end (non-blocking, close-on-exec).
     pub fn new() -> io::Result<Self> {
-        let directory = tempfile::Builder::new().prefix(CHANNEL_DIRECTORY_PREFIX).tempdir()?;
+        // 0700 whatever the umask: `tempfile` applies a mode only when given
+        // one, and leaves the directory to the umask otherwise (0755 under
+        // the usual 022), which would let another user list the channel.
+        let directory = tempfile::Builder::new()
+            .prefix(CHANNEL_DIRECTORY_PREFIX)
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .tempdir()?;
         let path = directory.path().join(CHANNEL_FIFO_NAME);
         let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in temp path"))?;
@@ -301,23 +323,109 @@ fn strongest(chosen: libc::c_int, next: libc::c_int) -> libc::c_int {
     }
 }
 
+/// How the supervisor tells its terminal's hangup (see the [module](self)
+/// documentation). Linux reads it from the signal (`SI_KERNEL`, in
+/// [`DeferredSignals::wait_from`]); this holds nothing there.
+///
+/// Darwin's `siginfo_t` cannot tell it: a hangup reports the pid of the
+/// process that closed the terminal, and any signal that was pending reports
+/// `si_pid` 0. So on Darwin a delivered `SIGHUP` only rings
+/// ([`DeferredSignals::take_hangup_doorbell`]), and the supervisor asks its
+/// controlling terminal: once the terminal has hung up, `poll(2)` on it
+/// reports `POLLHUP` (measured on Darwin 25.5 for a PTY whose master was
+/// closed; a descriptor of `/dev/tty` itself cannot be polled there, so the
+/// standard stream that is the controlling terminal is used). From the first
+/// ring on, every wake asks again, so a hangup whose `SIGHUP` came before the
+/// terminal's state is still caught. A supervisor none of whose standard
+/// streams is its controlling terminal cannot confirm a hangup, and retires
+/// on none: a stray `SIGHUP` is then all it could be told.
+#[derive(Debug, Default)]
+struct Hangup {
+    /// The controlling terminal (a close-on-exec duplicate of the standard
+    /// stream that is it).
+    #[cfg(target_os = "macos")]
+    terminal: Option<OwnedFd>,
+    /// A `SIGHUP` was delivered and the terminal has not confirmed it yet.
+    #[cfg(target_os = "macos")]
+    rung: bool,
+}
+
+impl Hangup {
+    /// Find the controlling terminal among the standard streams.
+    fn watch() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: plain syscalls on the standard descriptors; the
+            // duplicate is owned below.
+            let terminal = (0..=2).find_map(|fd| unsafe {
+                if libc::isatty(fd) != 1 || libc::tcgetsid(fd) != libc::getsid(0) {
+                    return None;
+                }
+                let copy = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3);
+                (copy >= 0).then(|| OwnedFd::from_raw_fd(copy))
+            });
+            Self {
+                terminal,
+                rung: false,
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        Self::default()
+    }
+
+    /// After a wait: `SIGHUP` once the terminal confirms a hangup that a
+    /// `SIGHUP` rang for; otherwise `0`.
+    fn confirmed(&mut self, signals: &DeferredSignals) -> libc::c_int {
+        #[cfg(target_os = "macos")]
+        {
+            if signals.take_hangup_doorbell() {
+                self.rung = true;
+            }
+            let Some(terminal) = self.terminal.as_ref().filter(|_| self.rung) else {
+                return 0;
+            };
+            let mut poll = libc::pollfd {
+                fd: terminal.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd; a zero timeout only reads the state
+            // (it consumes no input).
+            let ready = unsafe { libc::poll(&mut poll, 1, 0) };
+            if ready > 0 && poll.revents & libc::POLLHUP != 0 {
+                self.rung = false;
+                return libc::SIGHUP;
+            }
+            0
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = signals;
+            0
+        }
+    }
+}
+
 /// Wait up to `timeout` for the next stop request (see the [module](self)
 /// documentation): from `requests` when the parent handed one over, otherwise
-/// a signal `parent` sent. A terminal hangup counts either way. `0` when the
-/// wait ended without a request.
+/// a signal `parent` sent. A terminal hangup counts either way (`hangup`
+/// confirms it on Darwin). `0` when the wait ended without a request.
 fn next_request(
     signals: &DeferredSignals,
     timeout: Duration,
     parent: libc::pid_t,
     requests: Option<&StopRequests>,
+    hangup: &mut Hangup,
 ) -> io::Result<libc::c_int> {
     let Some(requests) = requests else {
-        return signals.wait_from(timeout, Some(parent), None);
+        let request = signals.wait_from(timeout, Some(parent), None)?;
+        return Ok(strongest(request, hangup.confirmed(signals)));
     };
     // Every deferred signal is a doorbell here: it ends the wait, and the
     // channel says whether it was a request.
-    let hangup = signals.wait_from(timeout, None, Some(requests.0.as_fd()))?;
-    Ok(strongest(hangup, requests.take()?))
+    let request = signals.wait_from(timeout, None, Some(requests.0.as_fd()))?;
+    let request = strongest(request, hangup.confirmed(signals));
+    Ok(strongest(request, requests.take()?))
 }
 
 /// The dispositions the supervisor changes for itself — `SIGINT` and
@@ -467,6 +575,7 @@ pub fn supervise_command(
     // starts in turn must not read (and so take) its requests.
     let requests = StopRequests::from_env();
     command.env_remove(STOP_CHANNEL_ENV);
+    let mut hangup = Hangup::watch();
     let inherited = Inherited::save()?;
     // An inherited SIG_IGN would auto-reap the root and lose its status; it
     // is reset before deferral, so SIGCHLD is deferred (and so wakes us).
@@ -496,12 +605,27 @@ pub fn supervise_command(
         }
     }
     // Darwin has no queued signals, so the retirement's signals cannot be
-    // marked tree-wide (`walk::TREE_SIGNAL`): name this supervisor to the
-    // command instead, so a forwarding launcher in the tree (`ah agent
-    // start` waiting for its agent) does not pass on a stop its child was
-    // sent too. Every signal this supervisor sends its tree is such a stop.
+    // marked tree-wide (`walk::TREE_SIGNAL`), and a signal's sender is not
+    // reported once it was pending: write each one down before it is sent
+    // (`crate::tree_stops`), and name the record to the command, so a
+    // forwarding launcher in the tree (`ah agent start` waiting for its
+    // agent) does not pass on a stop its child was sent too. A record the
+    // supervisor cannot make is not named (a record inherited from an outer
+    // supervisor is not this one's): a launcher then passes every stop on.
+    // The record lives until this function returns, after the last signal.
     #[cfg(target_os = "macos")]
-    command.env(crate::walk::TREE_SIGNAL_SENDER_ENV, pid.to_string());
+    let tree_stops = crate::tree_stops::TreeStopRecord::new().ok();
+    #[cfg(target_os = "macos")]
+    match &tree_stops {
+        Some(record) => {
+            let (key, path) = record.env();
+            command.env(key, path);
+            guard.record_tree_stops_in(record);
+        }
+        None => {
+            command.env_remove(crate::tree_stops::TREE_STOP_RECORD_ENV);
+        }
+    }
     unsafe {
         let mut restore_dispositions = inherited.child_restore_hook();
         let mut restore_mask = signals.child_restore_hook();
@@ -594,7 +718,7 @@ pub fn supervise_command(
                 retirement.next_deadline().saturating_duration_since(std::time::Instant::now()),
             );
         }
-        signal = next_request(&signals, timeout, parent, requests.as_ref())?;
+        signal = next_request(&signals, timeout, parent, requests.as_ref(), &mut hangup)?;
         // Darwin has no subreaper: remember members while they are still
         // below us, before their parents exit and orphan them to launchd.
         // By descending the tree, not by listing the host's process table:
