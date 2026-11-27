@@ -47,6 +47,7 @@ import {
 
 import { CommandLine } from '../task-details/cards/CommandLine.js';
 
+import { CitationChips } from '../markdown/CitationChips.js';
 import { Markdown } from '../markdown/Markdown.js';
 import { LinkifiedText, type OpenFileLinkHandler } from '../task-details/LinkifiedText.js';
 import type { LinkSpan } from '../../lib/hit-test.js';
@@ -847,6 +848,7 @@ function UserBubble(props: { item: FeedItem; ctx: Ctx }) {
               <MoreButton item={props.item} ctx={props.ctx} more={shown().more} />
             </div>
           </Show>
+          <CitationChips citations={props.item.citations} />
         </div>
       </div>
     </div>
@@ -940,6 +942,7 @@ function MessageBlock(props: { item: FeedItem; ctx: Ctx }) {
             <MoreButton item={props.item} ctx={props.ctx} more={shown().more} />
           </div>
         </Show>
+        <CitationChips citations={props.item.citations} />
       </div>
     </div>
   );

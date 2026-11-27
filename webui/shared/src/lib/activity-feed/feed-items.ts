@@ -265,6 +265,8 @@ export interface FeedItem {
    * item's text). Lets a renderer show the answer once.
    */
   answerOf?: string;
+  /** A message's or user input's raw `citations` (a conversation turn's sources); `CitationChips` validates them. */
+  citations?: unknown;
 }
 
 export interface FeedOptions {
@@ -274,6 +276,11 @@ export interface FeedOptions {
   workspaceRoot?: string;
   /** Present a finished session (no running rows). Default false (as the stories' sessions are). */
   live?: boolean;
+  /**
+   * The agent's last message is the completion summary (FEED-34). Default
+   * true; false for a conversation, whose last reply completes nothing.
+   */
+  completion?: boolean;
 }
 
 // =============================================================================
@@ -983,6 +990,8 @@ interface Context {
 }
 
 const SYSTEM: FeedAuthor = { role: 'system', name: 'System', initials: 'S' };
+/** Events the system writes: orchestration, a conversation's system note (`conversation_note`). */
+const SYSTEM_TYPES = new Set(['orchestration', 'conversation_note']);
 const AGENT: FeedAuthor = { role: 'agent', name: 'Agent', initials: 'A' };
 
 function sessionModels(events: readonly AnyEvent[]): string[] {
@@ -1162,7 +1171,7 @@ function authorOf(row: ActivityRow, ctx: Context, children: FeedItem[]): FeedAut
   if (row.category === 'subagent') return subagentAuthorOf(callIdOf(event), ctx);
   const call = subagentCallOf(event);
   if (call) return subagentAuthorOf(call, ctx);
-  if (row.category === 'other' && str(event['type']) === 'orchestration') return SYSTEM;
+  if (row.category === 'other' && SYSTEM_TYPES.has(str(event['type']))) return SYSTEM;
   return AGENT;
 }
 
@@ -1245,6 +1254,9 @@ function buildItem(row: ActivityRow, ctx: Context, depth: number): FeedItem {
     if (diff) item.diff = diff;
   }
   if (kind === 'question') item.question = questionOf(row, ctx);
+  if ((kind === 'message' || kind === 'user') && events[0]?.['citations'] != null) {
+    item.citations = events[0]['citations'];
+  }
   if (kind === 'subagent') {
     item.subagentName = parts.subject;
     if (row.prompt) item.subagentPrompt = row.prompt;
@@ -1360,7 +1372,7 @@ export function toFeedItems(
   const items = rows.map(row => buildItem(row, ctx, 0));
   linkAnswers(items, ctx);
   markRuns(items);
-  markCompletion(items);
+  if (opts.completion !== false) markCompletion(items);
   return items;
 }
 
