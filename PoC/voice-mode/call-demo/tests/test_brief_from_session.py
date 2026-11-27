@@ -145,6 +145,9 @@ def test_the_situation_record_is_the_sessions_question_with_its_context(tmp_path
     assert inp["options"][0]["description"].startswith("Second login per account: The standby holds")
     assert inp["recommendation"]["option"] == "A"
     assert inp["sessions"][0]["state"] == "waiting on question FX-Q1"
+    # No window id anywhere the writer sees (4b's briefs still carried "home-pc:ai:7.0" in the
+    # session's facts, and the summaries repeated it): the session is named by its name.
+    assert "host-a:ai:23" not in json.dumps(record)
     # The branch is given, so the writer never has to guess it (window 3a: it wrote "main").
     assert inp["repos"] == [{"name": "agent-harbor", "branch": "llm-ha", "head": "1541b88988d0",
                              "note": "read-only snapshot of /home/u/ws, taken 2026-11-26T10:30:21Z"}]

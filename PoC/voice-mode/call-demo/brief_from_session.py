@@ -276,7 +276,8 @@ def situation(session: Session, question: SessionQuestion, snap: Snapshot, *, ki
             "what_happened": f"{qid}: {question.text}",
             "repos": [{"name": snap.repo, **({"branch": snap.branch} if snap.branch else {}), "head": snap.revision,
                        "note": f"read-only snapshot of {snap.workspace}, taken {snap.taken_at}"}],
-            "sessions": [{"id": session.window, "agent": session.name, "state": f"waiting on question {qid}",
+            # By name only: the window id reaches speech otherwise (window 4a: "archai50").
+            "sessions": [{"id": session.name, "agent": session.name, "state": f"waiting on question {qid}",
                           "task": f"the work in {session.cwd or snap.workspace}"}],
             "logs": [{"source": f"{e.path}, {e.heading}", "excerpt": e.text} for e in excerpts],
             "figures": {"snapshot taken": snap.taken_at, "snapshot revision": snap.revision},
