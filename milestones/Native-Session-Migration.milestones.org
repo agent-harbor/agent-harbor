@@ -2,9 +2,9 @@
 
 * Document
 :PROPERTIES:
-:next_steps: None: the campaign is complete (M0–M5). Native-Session-Migration.md is Implemented; the remaining work it names elsewhere (more install targets than Claude Code, more live-state extractors than AntiGravity) is outside R1–R8
+:next_steps: M6 (interim, assigned 2026-11-27): hide a daemon endpoint created after a Linux sandbox starts. Then land the managed-configuration isolation of the remaining test harnesses. M0–M5 are complete; the remaining work Native-Session-Migration.md names elsewhere (more install targets than Claude Code, more live-state extractors than AntiGravity) is outside R1–R8
 :last_updated: 2026-11-27
-:current_milestone: M5
+:current_milestone: M6
 :executive_summary: Complete (M0–M5). agy references resolve to transcript_full.jsonl; ID and cwd come from the source; ah session migrate installs into $CLAUDE_CONFIG_DIR/projects/<slug>/<id>.jsonl stamped with the installed claude --version, reports live state (running crons re-armed through a prompt appended to the resume command and written to --rearm-prompt-file; one-shot waits and background commands dropped), warns when the agy source is still live, and with --verify has the installed claude resume the exact bytes first (temporary store, loopback model endpoint, history checked from the request claude builds). An E2E test resumes a migrated session in the real claude against the scenario mock LLM. User guide: docs/guides/migrating-sessions.md.
 :END:
 
@@ -48,15 +48,22 @@ Residual work after M5, assigned by the campaign manager (2026-11-25 to
 
 Handed over: the MEM4 regression and the MEM8 respawn (AH-IDLE-CPU,
 =ah-mem-cap=), which that campaign fixed and whose issues were closed here
-after reruns on its fixes. Recorded during that work for other owners, none
-found, and outside R1-R8:
-- [[file:../issues/2026-11-25-test-processes-load-the-hosts-managed-configuration-layer-and-enroll-with-its-real-servers.org][Test processes load the host's managed configuration layer]]
-  (the launcher crate is fixed and guarded; other harnesses are not);
+after reruns on its fixes.
+
+Assigned by the campaign manager on 2026-11-27, outside R1-R8:
+- [[file:../issues/2026-11-25-a-daemon-endpoint-created-after-a-linux-sandbox-starts-is-visible-to-it.org][A daemon endpoint created after a Linux sandbox starts is visible to it]]:
+  fixed here as the interim milestone M6;
+- [[file:../issues/2026-11-25-test-processes-load-the-hosts-managed-configuration-layer-and-enroll-with-its-real-servers.org][Test processes load the host's managed configuration layer]]:
+  the launcher crate is fixed and guarded; the other harnesses are being
+  finished here.
+
+Recorded during that work for their owners and not fixed here, by the
+campaign manager's decision of 2026-11-27. They are filed in agent-harbor-pm
+under =recording-issues.md=:
 - Remote agent matrix real-agent cells fail intermittently, one record per
   cell in agent-harbor-pm: [[https://github.com/agent-harbor/agent-harbor-pm/blob/latest/issues/2026-10-23-the-remote-matrix-cursor-consent-cell-fails-intermittently-under-load-or-without-a-genuine-request-permission.md][cursor consent]],
   [[https://github.com/agent-harbor/agent-harbor-pm/blob/latest/issues/2026-10-23-the-remote-matrix-codex-decisiveness-cell-intermittently-writes-no-marker-in-a-full-run.md][codex decisiveness]] and
   [[https://github.com/agent-harbor/agent-harbor-pm/blob/latest/issues/2026-10-23-the-remote-matrix-qwen-native-tui-cell-intermittently-exits-1-in-a-full-ah-cli-run.md][qwen native TUI]] (the Goose part closed), owned by the SSH-Remote-Sessions plan;
-- [[file:../issues/2026-11-25-a-daemon-endpoint-created-after-a-linux-sandbox-starts-is-visible-to-it.org][A daemon endpoint created after a Linux sandbox starts is visible to it]];
 - [[https://github.com/agent-harbor/agent-harbor-pm/blob/latest/issues/2026-11-25-a-command-relay-keeper-with-no-child-outlived-its-test-by-two-days-and-ignored-sigterm.md][A command-relay keeper outlived its test and ignored SIGTERM]],
   owned by the Agent-Anti-Halting plan (the relay and keeper).
 
@@ -1606,3 +1613,41 @@ pinned) and seven =ah-agents= doctests that no longer compiled.
 - specs/CLI/session.md - --verify and the verification JSON field
 - specs/Native-Session-Migration.md - Implemented status, verification mechanism, Implementation and Key Integration Tests
 - specs/Federated-Session-Search.md - ah session-file status row and AntiGravity discovery locations
+
+** M6: A daemon endpoint created after a Linux sandbox starts stays hidden (interim)
+:PROPERTIES:
+:status: in_progress
+:depends_on: M5
+:complexity: medium
+:assigned: 2026-11-27, by the campaign manager (operator decision on the residual issues)
+:END:
+
+An interim milestone (=project-management-repositories.md= PM-6 keeps the
+format). The =AH_HOME= exposure fix of 2026-11-25 hides the daemon's
+=daemon.sock=, =acp.sock= and =server.pid= in every state root by covering
+each entry that exists when the sandbox starts. A mount can only cover an
+existing path, so a daemon that starts, or restarts and re-binds, during a
+session leaves its endpoints visible
+([[file:../issues/2026-11-25-a-daemon-endpoint-created-after-a-linux-sandbox-starts-is-visible-to-it.org][issue]]).
+A pathname Unix socket accepts =connect(2)= through a read-only mount, so
+every state root the workload can see counts.
+
+*** Deliverables
+- [ ] A failing test first. It starts a real Linux sandbox over a visible
+  state root and creates the endpoint from outside while the sandbox runs:
+  a first bind, and a restart that unlinks and re-binds. It asserts that
+  the workload can neither connect to the socket nor read =server.pid=. A
+  positive control, a socket at a path the sandbox does not hide created
+  the same way, shows the probe is not vacuous.
+- [ ] The fix in sandbox-core, with the direction chosen and justified
+  from what a workload uses inside each state root.
+- [ ] The spec text (=specs/Sandboxing/Local-Sandboxing-on-Linux.md= §5.2
+  and §5.4.1 "Not covered", and =specs/Sensitive-Data-Sources.md= if it is
+  affected), approved by the campaign manager before it lands.
+- [ ] An independent review of the change.
+- [ ] The issue deleted in the fixing commit.
+
+*** Verification
+Linux runs on =nixos-ci-bare-003=. Evidence is recorded here when the
+tests pass: the failing run before the fix, the passing run after it, and
+the whole =sandbox-core= package.
