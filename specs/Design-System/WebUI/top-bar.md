@@ -18,13 +18,13 @@ Components: `PageTopBar`, `TopBarIconButton`, `TopBarSearch`
 `TaskProgressViewer`, `PriorityLight`/`TaskPriorityLight`,
 `SessionBreadcrumbs` and `ActiveAgentsPill`, `ShareControl`,
 `OpenInIdeButton`, `ActivityStrip`; on the dashboard and secondary pages the
-app layout's `Navbar`. Legacy: `SessionTimelineScrubber` (its body on the
-task page replaced by `ActivityStrip`; still mounted by the shared session's
-follower seek control, `SharedSessionTimeline`, until that moves onto
-`ActivityStrip`). Removed (2026-11-24): `GlobalSearchPanel` (replaced by the
+app layout's `Navbar`. The shared session's follower seek control
+(`SharedSessionTimeline`) draws the same `ActivityStrip`, over the
+recording's moments. Removed (2026-11-24): `GlobalSearchPanel` (replaced by the
 search box's completion popup, TDP-AREQ20) and `NotificationPanel` (replaced
 by the status bar's inbox, TDP-AREQ21); (2026-11-26) `AccountMenu`, which
-no route mounted (TOP-36).
+no route mounted (TOP-36); (2026-11-27) `SessionTimelineScrubber`, the
+earlier timeline, once the shared session moved onto `ActivityStrip`.
 
 ## 1. Purpose and top workflows
 
@@ -657,7 +657,6 @@ just webui-screenshot-stories --group themes --sizes 1280 --themes dark \
 | `popups` (bar)   | `shell-top-bar--search-completions`, `shell-top-bar--search-fails`, `pages-taskdetails--pie-popup`, `pages-taskdetails--pie-popup-clipboard-refuses`, `pages-taskdetails--pie-popup`, `components-workspaceswitcher--dropdown-open`, `components-workspaceswitcher--with-template-picker`, `components-taskdetails-openinidebutton--story-task-details-open-ide-local-and-remote`, `task-details-sessionbreadcrumbs--dropdown-open`                                                       | 1280, 1600            | dark, light |
 | strip            | `components-taskdetails-activitystrip--default`, `components-taskdetails-activitystrip--running`, `components-taskdetails-activitystrip--viewing`, `components-taskdetails-activitystrip--idle-spans`, `components-taskdetails-activitystrip--mostly-idle`, `components-taskdetails-activitystrip--mostly-active`, `components-taskdetails-activitystrip--empty`; `components-taskdetails-timelinescrub--one-hour-terminal`, `components-taskdetails-timelinescrub--five-thousand-events` | 1280                  | dark, light |
 | `components`     | `components-taskdetails-progressdot--all-states`, `shell-top-bar--task-page`, `shell-top-bar--status-bar-row`, `task-details-instructionscard--full-featured-session`                                                                                                                                                                                                                                                                                                                     | 1280 (zoom 2×)        | dark, light |
-| legacy (popups)  | `task-details-sessiontimelinescrubber--default`, `task-details-sessiontimelinescrubber--with-branch-points`                                                                                                                                                                                                                                                                                                                                                                               | 1280                  | dark        |
 
 Also in `task-details-sessionbreadcrumbs--*` (`simple-task`, `with-active-agents`,
 `parallel-agents`, `large-scale`, `viewing-reviewer`, `compaction-origin`) for
