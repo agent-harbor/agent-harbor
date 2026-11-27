@@ -79,7 +79,7 @@ on:
         type: boolean
         default: true
       republish_tag:
-        description: 'Republish ONLY the APT/YUM/Alpine/Arch repositories and the Homebrew tap staging of this existing release (for example v0.6.17), from the files of its GitHub release. Skips every build and publish job; set dry_run to false. Dispatch it on the branch whose scripts you want to use.'
+        description: 'Republish ONLY the APT/YUM/Alpine/Arch repositories, the Homebrew tap staging and the signed Windows MSIs on channel 3 of this existing release (for example v0.6.17), from the files of its GitHub release. Skips every build and publish job; set dry_run to false. Dispatch it on the branch whose scripts you want to use.'
         type: string
         default: ''
 
@@ -1622,6 +1622,18 @@ jobs:
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
         run: bash scripts/windows-signing-gate.sh
 
+      # The update feed ah-update-helper.exe is built with (BPP-M2u;
+      # specs/Packaging.md, "Windows Updates"): the published windows/ only
+      # for a release tag, by the signing gate's own condition, and this
+      # run's _staging/<run id>/windows/ otherwise, which a dry run uploads
+      # to (job stage-windows-dry-run). Pinned by
+      # tests/windows_update_contract_test.py.
+      - name: Choose the Windows update feed
+        shell: bash
+        env:
+          AH_RELEASE_TAG_RUN: ${{ startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run && inputs.republish_tag == '' }}
+        run: bash scripts/windows-update-feed.sh --github-env
+
       # repro needs REPROBUILD_REPO_ROOT from its first step on, and the
       # reprobuild sibling is cloned beside this checkout, in the parent of
       # GITHUB_WORKSPACE. It cannot be spelled `${{ github.workspace }}/../reprobuild`
@@ -1780,6 +1792,19 @@ jobs:
             --app "electron-app/release/${VERSION}/win-unpacked" \
             --ref "${GITHUB_REF}" --revision "${GITHUB_SHA}" --dry-run-version "${VERSION}"
 
+      # The built helper reads the feed this job chose (BPP-M2u row (h)).
+      - name: Check the updater's helper reports the update feed
+        shell: bash
+        run: |
+          VERSION="$(dev-exec python3 -c "import json; print(json.load(open('electron-app/package.json'))['version'])")"
+          helper="electron-app/release/${VERSION}/win-unpacked/resources/cli/ah-update-helper.exe"
+          got="$("${helper}" check --print-feed | tr -d '\r')"
+          if [[ "${got}" != "${AH_WINDOWS_UPDATE_FEED}" ]]; then
+            echo "::error::${helper} check --print-feed printed '${got}', not this job's feed '${AH_WINDOWS_UPDATE_FEED}'"
+            exit 1
+          fi
+          echo "ah-update-helper.exe check --print-feed: ${got}"
+
       # Prove the freshly built ah.exe (the binary the Windows Electron app spawns
       # as `ah webui`) actually serves the embedded WebUI rather than the "WebUI
       # not available" fallback. `build-electron-windows-x64` builds the CSR
@@ -1891,6 +1916,18 @@ jobs:
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
         run: bash scripts/windows-signing-gate.sh
+
+      # The update feed ah-update-helper.exe is built with (BPP-M2u;
+      # specs/Packaging.md, "Windows Updates"): the published windows/ only
+      # for a release tag, by the signing gate's own condition, and this
+      # run's _staging/<run id>/windows/ otherwise, which a dry run uploads
+      # to (job stage-windows-dry-run). Pinned by
+      # tests/windows_update_contract_test.py.
+      - name: Choose the Windows update feed
+        shell: bash
+        env:
+          AH_RELEASE_TAG_RUN: ${{ startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run && inputs.republish_tag == '' }}
+        run: bash scripts/windows-update-feed.sh --github-env
 
       # Pin the repro CLI release in BOTH places that install one. The pin
       # below is for the standalone installer; `setup-dev-env` runs a nested
@@ -2035,6 +2072,19 @@ jobs:
           dev-exec python3 -I scripts/check-electron-app-stamp.py \
             --app "electron-app/release/${VERSION}/win-arm64-unpacked" \
             --ref "${GITHUB_REF}" --revision "${GITHUB_SHA}" --dry-run-version "${VERSION}"
+
+      # The built helper reads the feed this job chose (BPP-M2u row (h)).
+      - name: Check the updater's helper reports the update feed
+        shell: bash
+        run: |
+          VERSION="$(dev-exec python3 -c "import json; print(json.load(open('electron-app/package.json'))['version'])")"
+          helper="electron-app/release/${VERSION}/win-arm64-unpacked/resources/cli/ah-update-helper.exe"
+          got="$("${helper}" check --print-feed | tr -d '\r')"
+          if [[ "${got}" != "${AH_WINDOWS_UPDATE_FEED}" ]]; then
+            echo "::error::${helper} check --print-feed printed '${got}', not this job's feed '${AH_WINDOWS_UPDATE_FEED}'"
+            exit 1
+          fi
+          echo "ah-update-helper.exe check --print-feed: ${got}"
 
       # Prove the freshly built ah.exe serves the embedded WebUI.
       - name: Verify Windows ah.exe serves the embedded WebUI
@@ -2886,11 +2936,26 @@ jobs:
 
       # Channel 3 for Windows (WQ1 (A), IS-M11): the signed x64 MSI, its
       # SHA256SUMS computed here from that file, and windows/latest/SHA256SUMS
-      # last, which is what the Windows install script reads. Only signed and
+      # last, which is what the Windows install script and the Windows updater
+      # read, never moved to an older version and never rewriting a versioned
+      # file (BPP-M2u; the script's publication rule). Only signed and
       # verified MSIs are published there (build-windows-x64 output `signed`).
       # arm64 is not uploaded (no --include-arm64) until the arm64 job, the
       # only one that builds the arm64 installers and their aarch64 binaries,
       # completes on the Windows-ARM pool (issue 2026-11-12).
+      # The publish job checks the signatures again before it hashes and
+      # uploads the files (specs/Packaging.md, "Code Signing"): the chain to
+      # Azure Artifact Signing's root, the publisher's O= and the timestamp,
+      # with osslsigncode, so what channel 3 serves is what the build job
+      # verified on Windows.
+      - name: Check the Windows MSIs' signatures again
+        if: needs.build-windows-x64.outputs.signed == 'true'
+        run: |
+          nix develop --accept-flake-config -c \
+            ./scripts/verify-windows-msi-authenticode.sh \
+            --ca-file scripts/windows-signing/microsoft-identity-verification-root-2020.pem \
+            dist-windows-x64/*.msi
+
       - name: Upload signed Windows MSIs to Cloudflare R2
         if: needs.build-windows-x64.outputs.signed == 'true'
         env:
@@ -2907,6 +2972,154 @@ jobs:
         if: needs.build-windows-x64.outputs.signed != 'true'
         run: |
           echo "::warning::The Windows installers of ${GITHUB_REF_NAME} are not signed, so they are not published on downloads.agent-harbor.com/windows/ and the Windows install script cannot install this release. See docs/contributors/how-to-add-windows-signing-secrets.md."
+
+  # --------------------------------------------------------------------------
+  # Windows MSIs on channel 3, republished (BPP-M2u row (h))
+  #
+  # `republish_tag` re-uploads the tag's MSIs from its GitHub release through
+  # scripts/upload-windows-cloudflare.sh, so the publication rule applies: the
+  # versioned files are restored only if absent or identical, and
+  # windows/latest/SHA256SUMS never moves back to an older release. The files
+  # are first checked with osslsigncode, as the publish job does. A release
+  # that was never signed (no certificate existed) has nothing to republish:
+  # nothing unsigned is published on channel 3, so the job says so and stops.
+  # --------------------------------------------------------------------------
+  republish-windows:
+    name: Republish the Windows MSIs on channel 3
+    if: ${{ !inputs.dry_run && inputs.republish_tag != '' }}
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      # Inputs reach scripts through `env:` only (see build-and-upload-repos).
+      - name: Resolve the release version
+        id: release
+        env:
+          REPUBLISH_TAG: ${{ inputs.republish_tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${REPUBLISH_TAG}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::republish_tag must look like v1.2.3"
+            exit 1
+          fi
+          echo "version=${REPUBLISH_TAG#v}" >>"${GITHUB_OUTPUT}"
+
+      - uses: actions/checkout@v5
+
+      # GitHub stores "Agent Harbor <ver>.msi" as "Agent.Harbor.<ver>.msi";
+      # the upload script reads electron-builder's name.
+      - name: Download the release's Windows x64 MSI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPUBLISH_TAG: ${{ inputs.republish_tag }}
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-windows-x64
+          gh release download "${REPUBLISH_TAG}" --repo "${GITHUB_REPOSITORY}" --dir dist-windows-x64 \
+            --pattern "Agent?Harbor?${RELEASE_VERSION}.msi"
+          found=(dist-windows-x64/*.msi)
+          if [[ ${#found[@]} -ne 1 || ! -f "${found[0]}" ]]; then
+            echo "::error::${REPUBLISH_TAG} has no single Windows x64 MSI: ${found[*]}"
+            exit 1
+          fi
+          if [[ "${found[0]}" != "dist-windows-x64/Agent Harbor ${RELEASE_VERSION}.msi" ]]; then
+            mv -- "${found[0]}" "dist-windows-x64/Agent Harbor ${RELEASE_VERSION}.msi"
+          fi
+
+      - name: Check the Windows MSIs' signatures again
+        id: signature
+        env:
+          REPUBLISH_TAG: ${{ inputs.republish_tag }}
+        run: |
+          set +e
+          nix develop --accept-flake-config -c \
+            ./scripts/verify-windows-msi-authenticode.sh --if-signed \
+            --ca-file scripts/windows-signing/microsoft-identity-verification-root-2020.pem \
+            dist-windows-x64/*.msi
+          rc=$?
+          if [[ $rc -eq 3 ]]; then
+            echo "::warning::The Windows MSI of ${REPUBLISH_TAG} is not signed, so nothing is republished on downloads.agent-harbor.com/windows/."
+            echo "signed=false" >>"${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          echo "signed=true" >>"${GITHUB_OUTPUT}"
+          exit "$rc"
+
+      - name: Upload the signed Windows MSIs to Cloudflare R2
+        if: steps.signature.outputs.signed == 'true'
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          REPUBLISH_TAG: ${{ inputs.republish_tag }}
+        run: |
+          nix develop --accept-flake-config -c \
+            ./scripts/upload-windows-cloudflare.sh \
+            --version "${REPUBLISH_TAG#v}" \
+            --artifact-dir dist-windows-x64
+
+  # --------------------------------------------------------------------------
+  # The Windows publish half, against staging (BPP-M2u rows (h) and (i))
+  #
+  # A dry run uploads its (unsigned) x64 MSI and SHA256SUMS with the release's
+  # own script, under _staging/<run id>/windows/, the feed this run's
+  # ah-update-helper.exe was built with (scripts/windows-update-feed.sh),
+  # and then runs the channel probe's Windows checks against it. It never
+  # writes windows/: the script refuses a run id that could name another
+  # directory. Uploads under _staging/ expire after 14 days (UPD7, an R2
+  # lifecycle rule set in infra; pending, so they accumulate until it lands).
+  # --------------------------------------------------------------------------
+  stage-windows-dry-run:
+    name: Stage the Windows MSI for the dry run and probe it
+    needs: build-windows-x64
+    if: ${{ always() && inputs.dry_run && needs.build-windows-x64.result == 'success' }}
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download Windows x64 installers
+        uses: actions/download-artifact@v4
+        with:
+          name: electron-windows-x64
+          path: dist-windows-x64/
+
+      - name: Read the version the job built
+        id: version
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          msis=(dist-windows-x64/Agent\ Harbor\ [0-9]*.msi)
+          if [[ ${#msis[@]} -ne 1 ]]; then
+            echo "::error::expected one x64 MSI in the artifact, found: ${msis[*]:-none}"
+            exit 1
+          fi
+          version="${msis[0]#dist-windows-x64/Agent Harbor }"
+          echo "version=${version%.msi}" >>"${GITHUB_OUTPUT}"
+
+      - name: Upload the MSI to _staging/<run id>/windows/
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          nix develop --accept-flake-config -c \
+            ./scripts/upload-windows-cloudflare.sh \
+            --version "${RELEASE_VERSION}" \
+            --artifact-dir dist-windows-x64 \
+            --staging-run-id "${GITHUB_RUN_ID}"
+
+      - name: Probe the staged Windows feed
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          nix develop --accept-flake-config -c \
+            ./scripts/check-public-channels.sh --prefix "_staging/${GITHUB_RUN_ID}" "${RELEASE_VERSION}"
 
   # --------------------------------------------------------------------------
   # Nixpkgs fork package (PKG-AREQ1, channel 10 of specs/Packaging.md)
@@ -2974,6 +3187,7 @@ jobs:
         stage-homebrew-tap-release-assets,
         generate-install-script,
         nixpkgs-package-bump,
+        republish-windows,
       ]
     if: >-
       ${{ !cancelled() && !inputs.dry_run

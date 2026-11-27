@@ -49,6 +49,7 @@ pub mod autostart;
 pub mod fleet_popup;
 mod mentions;
 mod notifications;
+pub mod quit_request;
 pub mod shortcuts;
 pub mod tray;
 pub mod tray_activity;
@@ -270,6 +271,10 @@ pub enum Tier1Mode {
     },
     /// Remove per-user login autostart for this Tier-1 binary.
     Uninstall,
+    /// Ask the instance running in this logon session to quit through the
+    /// tray's Quit path (Windows only; [`quit_request`]). The executable
+    /// exits 0 when it asked one and 3 when none runs.
+    Quit,
     /// Print [`USAGE`] to stdout and exit successfully, without starting the
     /// tray or hotkeys and without touching the login item.
     Help,
@@ -389,6 +394,10 @@ Usage:
   install prints \"running: yes\" on stdout when the login supervisor runs
   the registration afterwards, and \"running: no\" otherwise.
   ah-background uninstall                  Remove per-user login autostart
+  ah-background quit                       Ask the running instance to quit
+                                           as the tray's Quit does (Windows
+                                           only); exits 0 when it asked one,
+                                           3 when none runs in this session
   ah-background -h | --help                Print this help and exit
 
 Shortcut options (global-hotkey syntax, e.g. Cmd+Shift+Space; the three
@@ -766,6 +775,10 @@ impl Tier1Config {
             } else if arg == "uninstall" {
                 ensure_no_command_args("uninstall", &mut args)?;
                 config.set_mode(Tier1Mode::Uninstall)?;
+                return Ok(config);
+            } else if arg == "quit" {
+                ensure_no_command_args("quit", &mut args)?;
+                config.set_mode(Tier1Mode::Quit)?;
                 return Ok(config);
             } else {
                 return Err(anyhow!("unsupported argument: {arg}"));
@@ -2300,6 +2313,12 @@ pub fn run(config: Tier1Config) -> anyhow::Result<()> {
             install_autostart(binary_path, appimage, extract_base)
         }
         Tier1Mode::Uninstall => uninstall_autostart(),
+        Tier1Mode::Quit => match quit_request::request_quit()? {
+            quit_request::QuitRequestOutcome::Signalled => Ok(()),
+            outcome @ quit_request::QuitRequestOutcome::NoInstance => {
+                Err(anyhow!("{}", outcome.message()))
+            }
+        },
         Tier1Mode::Help => print_usage(),
     }
 }
@@ -2462,6 +2481,30 @@ fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
     };
 
     let (tray_action_tx, tray_action_rx) = mpsc::channel();
+    // Windows: another process (the app's updater, `ah-background quit`) asks
+    // this instance to quit through the tray's own Quit path
+    // (specs/Packaging.md § "Windows Updates"). Not fatal: without it the
+    // tray's Quit and logoff still end the instance, and the updater reports
+    // the instance as still running instead of closing it.
+    #[cfg(windows)]
+    {
+        let quit_tx = tray_action_tx.clone();
+        if let Err(err) = quit_request::listen_for_quit_requests(
+            move || {
+                let _ = quit_tx.send(TrayAction::Quit);
+            },
+            |err| {
+                write_diagnostic(format_args!(
+                    "ah-background stopped listening for quit requests: {err}"
+                ))
+            },
+        ) {
+            write_diagnostic(format_args!(
+                "ah-background could not listen for quit requests: {err:#}; \
+                 `ah-background quit` will not reach this process"
+            ));
+        }
+    }
     let _tray_action_thread = spawn_tray_action_dispatcher(
         tray_action_rx,
         always_on_switch,
@@ -6117,6 +6160,7 @@ mod tests {
             &["install", "--binary", "/opt/ah-background", "--help"],
             &["install", "-h"],
             &["uninstall", "--help"],
+            &["quit", "--help"],
         ];
         for case in cases {
             let args = std::iter::once("ah-background").chain(case.iter().copied());
@@ -6125,6 +6169,26 @@ mod tests {
 
             assert_eq!(config.mode, Tier1Mode::Help, "{case:?}");
         }
+    }
+
+    /// `quit` selects the quit request and takes no arguments, as
+    /// `uninstall` does.
+    #[test]
+    fn quit_selects_the_quit_request() {
+        let config =
+            Tier1Config::from_args_and_env(["ah-background", "quit"]).expect("quit parses");
+        assert_eq!(config.mode, Tier1Mode::Quit);
+
+        let err = Tier1Config::from_args_and_env(["ah-background", "quit", "--now"])
+            .expect_err("quit takes no arguments");
+        assert_eq!(err.to_string(), "quit does not accept arguments: --now");
+
+        let err = Tier1Config::from_args_and_env(["ah-background", "--measure-ttfp", "quit"])
+            .expect_err("quit is a mode of its own");
+        assert_eq!(
+            err.to_string(),
+            "only one Tier-1 runtime mode may be selected"
+        );
     }
 
     #[test]
@@ -6185,6 +6249,7 @@ mod tests {
             "--appimage",
             "--extract-base",
             "uninstall",
+            "quit",
         ];
         for arg in accepted {
             assert!(USAGE.contains(arg), "USAGE does not mention {arg}");
