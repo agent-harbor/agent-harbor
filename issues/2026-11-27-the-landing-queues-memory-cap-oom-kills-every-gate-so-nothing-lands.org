@@ -73,6 +73,26 @@
   batch, and a deferral has no ceiling, so the branches are deferred
   indefinitely rather than failing visibly.
 
+** What happened next, to 13:41Z
+
+  The loop does converge for a *small* batch, and not otherwise:
+
+  | time (UTC) | event                                                          |
+  |------------+----------------------------------------------------------------|
+  | 11:46:29Z  | =land-queue@ae9d74c8cb92= lands, delivering the cap =92aa16cc3f= |
+  | 11:40-13:07| nothing lands; two =oom-kill= results; depth 11-14              |
+  | 13:07:28Z  | =vuc-plan-d2@8d1ee6326d93= lands -- a *single-branch* batch     |
+  | 13:11:20Z  | the service restarts again (pid 387280)                         |
+  | 13:41Z     | heartbeat 27 min old: =STALE, the queue may be down=; depth 14  |
+
+  The one landing that got through was a batch of one branch, which supports
+  shrinking the batch as the remedy: a single-branch gate fits the cap where a
+  batch of four does not. =ssh= to the gate host also stopped answering within
+  90 s during this window, so the host is loaded well beyond the gate itself.
+
+  =STALE= is reached only after the fact: the heartbeat was current in both
+  earlier checks while the queue was already failing to land anything.
+
 * Expected
 
   Either a gate fits the cap, or a gate that cannot fit it fails loudly.
