@@ -127,6 +127,7 @@ pub mod manager_acp_host;
 pub mod manager_acp_launch;
 pub mod manager_acp_recorder;
 pub mod manager_channel_handler;
+pub mod manager_consent;
 pub mod manager_conversation_reply;
 pub mod manager_conversation_summary;
 pub mod manager_conversations;
@@ -262,6 +263,7 @@ pub mod tls_internal;
 pub mod tray_metrics;
 pub mod upgrade_marks;
 pub mod usage_summary;
+pub mod vcs_activity_consumer;
 /// LR3 — pluggable hook for the `POST /api/v1/vm-sessions/launch`
 /// handler. The handler co-locates the bootstrap-JWT mint + presence
 /// poll inside the server process; the launcher trait owns the

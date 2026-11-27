@@ -1258,9 +1258,12 @@ warm call carries what a forwarded request would.
   directory) with `origin: agent_harbor_synthesized`, the baseline's
   conversation id, the turn's block count and the warm-up taken or skipped,
   never a credential or a body.
-- **The seed script (the seeded start).** ◐ Approved by the operator,
-  2026-11-24 ([`FM-AREQ36`](Manager-Agent.md#fm-areq36-claude-codes-manager-sessions-are-made-by-the-proxy-fed-baseline),
-  "The seeded start"). A baseline's spec may carry a seed script
+- **The seed script (the seeded start).** ◐ The design is approved by the
+  operator, 2026-11-24 ([`FM-AREQ36`](Manager-Agent.md#fm-areq36-claude-codes-manager-sessions-are-made-by-the-proxy-fed-baseline),
+  "The seeded start"): the proxy answers the baseline with scripted turns
+  whose tool calls the agent executes, then hands off, and only forks are
+  forwarded. ☐ Proposed, pending the operator's approval: the rules below.
+  A baseline's spec may carry a seed script
   (`ManagerFeedSpec.seed`, the format `ah_domain_types::manager_seed::SeedScript`,
   defined with the launcher: [Manager Agent → The seed script](Manager-Agent.md#the-seed-script)).
   Only role `baseline` carries one; a spec with one on another role, one that
