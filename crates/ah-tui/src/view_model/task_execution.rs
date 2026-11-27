@@ -2477,8 +2477,12 @@ pub fn process_activity_event_with_clock(
         // (`AgentSessionViewModel::handle_session_event`); it adds no row.
         SessionEvent::LlmUsage { .. } => {}
         // Likewise the agent's session report (the lineage and the cost
-        // popup's cross-check).
-        SessionEvent::AgentSessionReport { .. } | SessionEvent::CostLineage { .. } => {}
+        // popup's cross-check), and the published prevented-halts level
+        // (PHM-AREQ1), which is the footer indicator's number that
+        // `AgentSessionViewModel` adopts, never a row.
+        SessionEvent::AgentSessionReport { .. }
+        | SessionEvent::CostLineage { .. }
+        | SessionEvent::PreventedHalts { .. } => {}
     };
 
     // Keep only the most recent N events
