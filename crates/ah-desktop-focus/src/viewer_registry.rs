@@ -52,7 +52,9 @@ struct Entry {
     renewed_at_ms: u64,
     /// The daemon's clock when the viewer last reported the window focus, or
     /// `None` when it never has.
-    focused_at_ms: Option<u64>,
+    /// The registry's focus counter at this viewer's last focus report, so
+    /// the order of focus is exact even within one millisecond.
+    focus_order: Option<u64>,
 }
 
 /// The per-user registry of session viewers. One instance per daemon.
@@ -62,6 +64,8 @@ pub struct ViewerRegistry {
     entries: BTreeMap<String, Entry>,
     /// The sequence number the next registration receives.
     next_sequence: u64,
+    /// The focus counter: the number of focus reports so far.
+    next_focus: u64,
 }
 
 impl ViewerRegistry {
@@ -71,6 +75,7 @@ impl ViewerRegistry {
             owner_uid,
             entries: BTreeMap::new(),
             next_sequence: 0,
+            next_focus: 0,
         }
     }
 
@@ -94,7 +99,7 @@ impl ViewerRegistry {
                 registration,
                 sequence,
                 renewed_at_ms: now_ms,
-                focused_at_ms: None,
+                focus_order: None,
             },
         );
         Ok(())
@@ -131,7 +136,8 @@ impl ViewerRegistry {
         admit_user(self.owner_uid, caller)?;
         let entry = self.entries.get_mut(id).ok_or(Refusal::NotRegistered)?;
         entry.renewed_at_ms = now_ms;
-        entry.focused_at_ms = Some(now_ms);
+        self.next_focus += 1;
+        entry.focus_order = Some(self.next_focus);
         Ok(())
     }
 
@@ -162,8 +168,8 @@ impl ViewerRegistry {
         // so the key's first element is whether the focus is absent.
         live.sort_by_key(|entry| {
             (
-                entry.focused_at_ms.is_none(),
-                std::cmp::Reverse(entry.focused_at_ms.unwrap_or(0)),
+                entry.focus_order.is_none(),
+                std::cmp::Reverse(entry.focus_order.unwrap_or(0)),
                 std::cmp::Reverse(entry.sequence),
             )
         });

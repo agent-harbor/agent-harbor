@@ -213,3 +213,19 @@ fn deregistering_removes_the_viewer_at_once_and_reap_drops_the_dead() {
     assert_eq!(registry.reap(LEASE_MS + 1, &procs), vec!["b".to_string()]);
     assert!(routed(&registry, "S1", LEASE_MS + 1, &procs).is_empty());
 }
+
+#[test]
+fn refocusing_within_one_millisecond_still_moves_the_viewer_first() {
+    // Focus reports at the same clock reading must still order by the last
+    // report, not by registration: the focus counter is exact.
+    let procs = FakeProcesses::default().with(10, 100).with(11, 110);
+    let mut registry = ViewerRegistry::new(OWNER_UID);
+    registry.register(&user_client(), viewer("a", 10, 100, "S1"), 0).unwrap();
+    registry.register(&user_client(), viewer("b", 11, 110, "S1"), 0).unwrap();
+
+    registry.report_focus(&user_client(), "a", 5).unwrap();
+    registry.report_focus(&user_client(), "b", 5).unwrap();
+    registry.report_focus(&user_client(), "a", 5).unwrap();
+
+    assert_eq!(routed(&registry, "S1", 5, &procs), vec!["a", "b"]);
+}
