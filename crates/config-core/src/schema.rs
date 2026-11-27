@@ -272,6 +272,18 @@ pub struct SchemaRoot {
     #[schemars(with = "ah_config_types::badges::BadgesConfig")]
     pub badges: Option<ah_config_types::badges::BadgesConfig>,
 
+    /// `[vcs-activity-metrics]`: the VCS activity metrics consumer of the
+    /// daemon (`specs/Configuration.md` § "`[vcs-activity-metrics]`
+    /// Section", VAM-M1). Every key is security-critical
+    /// (`TrustedScopesOnly`), and the daemon reads the section only from the
+    /// system, managed and user files; see
+    /// `ah_config_types::vcs_activity_metrics`. The section's own schema (not
+    /// `anyOf [section, null]`), so a misspelled key is reported by name.
+    #[serde(default, rename = "vcs-activity-metrics")]
+    #[schemars(with = "ah_config_types::vcs_activity_metrics::VcsActivityMetricsConfig")]
+    pub vcs_activity_metrics:
+        Option<ah_config_types::vcs_activity_metrics::VcsActivityMetricsConfig>,
+
     /// `[intents]`: how `agent-harbor://` intents from links are decided
     /// (`specs/Intents.md` § Open a session popup). Its one key,
     /// `intents.from-links.session-popup`, is security-critical on the ladder

@@ -325,6 +325,11 @@ pub enum GitFailureKind {
     Exited,
     /// It outlived the runner's limit and was killed with its group.
     TimedOut,
+    /// It printed more than the runner's output limit
+    /// ([`GitRunner::with_output_limit`]) and was ended there. A consumer
+    /// that bounds a diff tells this from a failed read (VCS activity
+    /// metrics count such a commit without lines, `diff_too_large`).
+    OutputTooLarge,
 }
 
 /// A failed Git process, with Git's own reason. Its message is the one the
@@ -344,7 +349,9 @@ impl GitFailure {
     fn describe(&self) -> String {
         match self.kind {
             GitFailureKind::Spawn => format!("cannot run git: {}", self.reason),
-            GitFailureKind::Exited => format!("git {} failed: {}", self.command, self.reason),
+            GitFailureKind::Exited | GitFailureKind::OutputTooLarge => {
+                format!("git {} failed: {}", self.command, self.reason)
+            }
             GitFailureKind::TimedOut => format!("git {} {}", self.command, self.reason),
         }
     }
@@ -638,7 +645,7 @@ impl GitRunner {
                     )) => {
                         return Err(GitFailure {
                             command: shown(),
-                            kind: GitFailureKind::Exited,
+                            kind: GitFailureKind::OutputTooLarge,
                             reason: format!("printed more than {bytes} bytes and was ended"),
                         }
                         .into());
