@@ -125,8 +125,16 @@ impl RepositoryState {
 /// The Git commands a [`MirrorReader`] runs: ones that read a repository
 /// and write nothing to it (a lazy blob fetch aside, which only
 /// [`MirrorReader::fetching_missing_objects`] allows).
+///
+/// `check-attr` (<https://git-scm.com/docs/git-check-attr>) reads the
+/// attributes of paths; with `--source=<tree-ish>` (Git 2.40 or later) it
+/// reads the `.gitattributes` files of that commit's tree instead of a work
+/// tree, which a bare mirror has none of. VCS activity metrics read
+/// `linguist-generated` and `linguist-vendored` with it
+/// (`specs/VCS-Activity-Metrics.md` § "Generated, vendored and lock files").
 const READ_ONLY_COMMANDS: &[&str] = &[
     "cat-file",
+    "check-attr",
     "cherry",
     "describe",
     "diff",
@@ -308,6 +316,32 @@ impl MirrorReader {
     /// ended there), so neither it nor `patch-id`'s input and output (a line
     /// per commit of it) can grow without bound.
     pub fn patch_ids(&self, diff_args: &[&str]) -> anyhow::Result<Vec<(String, String)>> {
+        let diff = self.diff(diff_args)?;
+        let ids = self.runner.clone().with_output_limit(self.patch_diff_limit).bytes_with_input(
+            Some(&self.mirror.path),
+            &["patch-id", "--stable"],
+            diff,
+        )?;
+        Ok(String::from_utf8_lossy(&ids)
+            .lines()
+            .filter_map(|line| {
+                let (patch, commit) = line.trim().split_once(' ')?;
+                Some((patch.to_string(), commit.to_string()))
+            })
+            .collect())
+    }
+
+    /// The diff `diff_args` prints, checked and bounded as
+    /// [`Self::patch_ids`] reads it: a reading diff command (`diff`,
+    /// `diff-tree`, `log`, `show`) run in the mirror with `--no-ext-diff
+    /// --no-textconv --no-color` (`--ext-diff` and `--textconv` refused), at
+    /// most [`Self::with_patch_diff_limit`] bytes. A longer diff fails with
+    /// a [`crate::GitFailure`] of kind
+    /// [`crate::GitFailureKind::OutputTooLarge`], so a consumer can tell a
+    /// commit too large to read from a read that failed. With
+    /// [`Self::fetching_missing_objects`] the diff may fetch the blobs it
+    /// needs (under the mirror's lock).
+    pub fn diff(&self, diff_args: &[&str]) -> anyhow::Result<Vec<u8>> {
         let command = diff_args.first().copied().unwrap_or_default();
         if !PATCH_DIFF_COMMANDS.contains(&command) {
             anyhow::bail!("{command:?} is not a diff command a patch id is computed from");
@@ -321,19 +355,7 @@ impl MirrorReader {
         let mut limited = self.clone();
         limited.runner = limited.runner.with_output_limit(limit);
         limited.lazy.runner = limited.lazy.runner.with_output_limit(limit);
-        let diff = limited.bytes(&args)?;
-        let ids = limited.runner.bytes_with_input(
-            Some(&self.mirror.path),
-            &["patch-id", "--stable"],
-            diff,
-        )?;
-        Ok(String::from_utf8_lossy(&ids)
-            .lines()
-            .filter_map(|line| {
-                let (patch, commit) = line.trim().split_once(' ')?;
-                Some((patch.to_string(), commit.to_string()))
-            })
-            .collect())
+        limited.bytes(&args)
     }
 
     /// [`Self::bytes`], as trimmed text.

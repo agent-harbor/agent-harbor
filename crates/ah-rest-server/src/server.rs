@@ -94,6 +94,7 @@ mod task_names {
     pub(super) const WORKSPACE_FEED_COMMIT_SWEEP: &str = "workspace feed commit sweep";
     pub(super) const REPOSITORY_FETCHER: &str = "repository state fetcher";
     pub(super) const BADGE_PERIODIC_MERGE_DETECTOR: &str = "badge periodic merge detector";
+    pub(super) const VCS_ACTIVITY_CONSUMER: &str = "VCS activity metrics consumer";
     pub(super) const OPERATION_PROGRESS_DRIVER: &str = "operation progress driver";
     pub(super) const SUGGESTION_AUTO_APPROVAL_REAPER: &str = "suggestion auto-approval reaper";
     pub(super) const LOGIN_SURFACE_IDLE_REAPER: &str = "login-surface idle reaper";
@@ -346,6 +347,14 @@ impl Server {
         // the configuration reached it (its TOML file refuses it on load).
         crate::repository_fetcher::check_repository_fetcher_deployment(
             &config.repository_fetcher,
+            config.deployment_mode,
+        )
+        .map_err(ServerError::Internal)?;
+        // VAM-M1: a multi-tenant server refuses to start with
+        // `[vcs-activity-metrics] enabled = true`, however the configuration
+        // reached it.
+        crate::vcs_activity_consumer::check_vcs_activity_deployment(
+            config.vcs_activity_metrics.as_ref(),
             config.deployment_mode,
         )
         .map_err(ServerError::Internal)?;
@@ -625,6 +634,14 @@ impl Server {
                     task_names::BADGE_PERIODIC_MERGE_DETECTOR,
                     detector.abort_handle(),
                 );
+            }
+            // VAM-M1: the VCS activity metrics consumer, beside the detector
+            // (`specs/VCS-Activity-Metrics.md` § "Computation and cost";
+            // `crate::vcs_activity_consumer`). Off unless counting is on.
+            if let Some(consumer) =
+                crate::vcs_activity_consumer::start_vcs_activity_consumer(&state, &service)
+            {
+                dependency_tasks.push(task_names::VCS_ACTIVITY_CONSUMER, consumer.abort_handle());
             }
         }
 

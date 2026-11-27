@@ -18,6 +18,12 @@
   `ah_manager_session` claim); everything else the owner's token reaches stays open to it, for the life of
   the token, and a plain JWT cannot be revoked.
 
+  Interim (FM23 step 1b, 2026-11-27, proposed by the driver and told to fm-mgr, operator approval
+  pending): a token that carries the Manager claim is already deny by default, allowed only on an
+  explicit route allowlist (=manager_consent::MANAGER_TOKEN_ALLOWLIST=, checked in the tenant
+  middleware). That is C applied to the Manager alone, keyed on the signed =ah_manager_session=
+  claim; the general scope claim below would replace it and widen it to any credential.
+
 * Expected (C, later)
 
   An optional scope claim on ordinary JWTs, enforced deny-by-default: a token that carries a scope may call

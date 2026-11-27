@@ -31,6 +31,9 @@ pub mod converters;
 #[cfg(unix)]
 pub mod credential_broker;
 pub mod cursor_proto;
+/// RAR5: the wait-out policy, client hold limits, session binding and the
+/// durable session-account ledger of the automated credential switcher.
+pub mod daemon_access;
 pub mod device_ca;
 pub mod error;
 pub mod expected_events;
@@ -62,8 +65,6 @@ pub mod pattern_backstop;
 pub mod prefix_normalization;
 pub mod proxy;
 pub mod proxy_admin;
-/// RAR5: the wait-out policy, client hold limits, session binding and the
-/// durable session-account ledger of the automated credential switcher.
 pub mod rate_limit_wait;
 pub mod remote;
 pub mod request_log;

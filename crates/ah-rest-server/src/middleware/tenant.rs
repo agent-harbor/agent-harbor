@@ -392,12 +392,39 @@ pub async fn tenant_middleware(
                 crate::manager_consent::ManagerCaller(config.auth_config.manager_session_claim(
                     req.headers().get(header::AUTHORIZATION).and_then(|value| value.to_str().ok()),
                 ));
+            // FM23 step 1b: a token that carries the Manager claim is deny by
+            // default. Decided here, with the claim and before any handler,
+            // so a route added later is refused until it is allowlisted.
+            if let Some(manager_session) = manager_caller.0.as_deref() {
+                if let Some(refusal) = crate::manager_consent::manager_token_refusal(
+                    &method_for_audit,
+                    &path_for_audit,
+                    matches!(config.deployment_mode, DeploymentMode::MultiTenant),
+                ) {
+                    tracing::warn!(
+                        target: "ah_audit",
+                        event = "manager_token_refused",
+                        manager_session = %manager_session,
+                        method = %method_for_audit,
+                        path = %path_for_audit,
+                        "refused a Manager token outside its allowlist"
+                    );
+                    return crate::error::ServerError::Forbidden(refusal).into_response();
+                }
+            }
+            let manager_token = manager_caller.0.is_some();
             req.extensions_mut().insert(manager_caller);
             req.extensions_mut().insert(RequestPrincipal(claims));
             req.extensions_mut().insert(principal);
             req.extensions_mut().insert(tenant_ctx);
             req.extensions_mut().insert(team_ctx);
-            next.run(req).await
+            let response = next.run(req).await;
+            // An allowed read must not hand a launch credential (an LLM
+            // provider key a task carried) to a Manager token.
+            if manager_token {
+                return crate::manager_consent::redact_manager_response(response).await;
+            }
+            response
         }
         Err(error_response) => {
             // SC20 §7: emit a structured AuthFailure event so audit

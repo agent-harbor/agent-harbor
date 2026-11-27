@@ -804,6 +804,9 @@ impl NotificationStore {
         let pool = SqlitePoolOptions::new()
             .min_connections(0)
             .max_connections(4)
+            // RA-M7b: what a wrapper reads (the retraction lookup, the wait
+            // gate's log) it reads for a moment; no descriptor stays open.
+            .idle_timeout(Some(Duration::from_secs(5)))
             .acquire_timeout(Duration::from_secs(10))
             .after_connect(move |_connection, _metadata| {
                 let prepared = prepared.clone();
