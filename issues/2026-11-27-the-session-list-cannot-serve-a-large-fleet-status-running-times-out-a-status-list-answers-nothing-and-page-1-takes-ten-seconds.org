@@ -1,0 +1,77 @@
+#+TITLE: The session list cannot serve a large fleet: status=running times out, a status list answers nothing, and page 1 takes ten seconds
+
+* Issue
+  :PROPERTIES:
+  :status: open -- measured on one daemon; root causes not determined
+  :recorded: 2026-11-27
+  :observed_in: home-pc, the per-user daemon (ah 0.6.17-dev, release channel), about 25,000 sessions; measured by ctf-live via the ctf-proto manager (Note 401)
+  :area: crates/ah-rest-server/src/handlers/sessions.rs (list handler, =recent_events=), crates/ah-rest-server/src/services.rs (=list_sessions=), the session store's =list_sessions= filter
+  :milestone: milestones/2026-11-03-Front-End-Surfaces.milestones.org (follows FES-M2)
+  :spec: specs/REST-Service/API.md § List Sessions; specs/Session-Lifecycle.md § Every Session on the Lifecycle Feed (FES-AREQ9)
+  :END:
+
+* Observed
+
+  =GET /api/v1/sessions= on the local daemon, with no credentials, measured
+  on 2026-11-27 with one request at a time:
+
+  | Request                             | Answer                                                    |
+  |-------------------------------------+-----------------------------------------------------------|
+  | (no filter)                         | 50 items, =total= 24,992, =nextPage= a path               |
+  | =?perPage=50&page=1=                | 8.9 s                                                     |
+  | =?perPage=200&page=1=               | 11.3 s, 200 items, the first one =running=                 |
+  | =?perPage=200&page=60=              | 1.2 s, 200 items, all =completed=                          |
+  | =?status=running=                   | no answer within 30 s (client timeout)                    |
+  | =?status=queued=, =?status=paused=  | =total= 0, at once                                         |
+  | =?status=completed=                 | =total= 23,185, at once                                    |
+  | =?status=running,queued=            | =total= 0, at once: no error, no sessions                  |
+  | =?status=running&status=queued=     | 400                                                       |
+
+  Three defects:
+
+  1. *=status=running= does not answer.* Every other status answers at
+     once; the one a front-end most needs times out.
+  2. *A list of statuses answers nothing, silently.* =status=running,queued=
+     is neither read as a list nor refused: it answers =total= 0, which a
+     client cannot tell from "no live session".
+  3. *Page 1 is slow.* The first page takes 9 to 11 s whatever its size,
+     while a later page takes about 1 s. The first page is where the live
+     sessions are, and live sessions carry =recent_events=, so that work is
+     the first suspect.
+
+* Expected
+
+  A front-end lists the fleet a daemon serves (FES-AREQ9: every session on
+  the lifecycle feed and in the list). With a fleet of tens of thousands of
+  sessions, most of them ended, it reads the sessions that are not ended
+  through the =status= filter and the newest page, and keeps them live from
+  the lifecycle feed. That needs:
+
+  - every =status= value to answer as quickly as the others;
+  - a way to ask for several statuses in one request (a comma-separated or
+    repeated =status=, as other list endpoints of the API take), or a
+    refusal (400) where a list is not supported, never an empty answer;
+  - the first page to answer in about the time a later page takes.
+
+  =API.md= § List Sessions also says only that responses "include
+  =nextPage= and =total="; the server sends =nextPage= as the next page's
+  path (=/api/v1/sessions?page=2&perPage=50=). Stating that would have
+  saved one client a silent truncation (it read a non-number as "no next
+  page").
+
+* Evidence
+
+  - Measured on home-pc on 2026-11-27 against =127.0.0.1= at the endpoint
+    the daemon's =server.pid= names; requests from Python's =urllib=, one
+    at a time, timeout 30 s for the filters and 60 s for the timed pages.
+    The daemon was serving its usual load meanwhile.
+  - =services.rs= =list_sessions= reads the whole filtered list from the
+    store and leaves paging to a TODO; the paging seen on the wire is done
+    elsewhere, which is worth checking for the =running= case.
+
+* Effect
+
+  A front-end that lists the fleet cannot ask for the sessions that are
+  not ended, so it shows only the newest page; long-running sessions older
+  than that page, the ones an operator most wants to open, are missing
+  from its list until this is fixed.
