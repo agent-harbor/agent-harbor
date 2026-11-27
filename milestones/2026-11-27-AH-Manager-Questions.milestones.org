@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :manager: @voice-mgr
-  :next_steps: MQ0: the spec text is approved by the operator (question 2, 2026-11-27) and committed on the ah-manager-questions branch; it lands after fm-mgr's and ux-home's reviews; Q9, Q10 and Q12 are still to be answered
+  :next_steps: MQ0: the spec text is approved by the operator (questions 2 and 3, 2026-11-27) and pushed on the ah-manager-questions branch; it lands after fm-mgr's and ux-home's reviews
   :last_updated: 2026-11-27
   :current_milestone: MQ0
   :executive_summary: When a session the Manager manages asks the operator a question, the Manager answers it from the specs, reframes it to only the specs' gaps (with options, implications, linked specs and research citations), or passes it on as the agent's own, as the session's answering modes allow; the WebUI shows the question's form first, pairs the Manager with the asking agent in the top bar, and renders interconnected options as a tree or matrix.
@@ -41,9 +41,10 @@
    3. Question 2's answers: the text approved with fixes; a Manager may create
       feedback requests, with a surface as simple as the agents' own question
       tools (one optional =requires= field); ownership is not a claim; the
-      Manager's event fork drafts, and =manager.drafter= is removed. Still
-      open: Q9 (which transcript goes under the form first), Q10 (an async
-      request without a session) and Q12 (spec links read-only or writable).
+      Manager's event fork drafts, and =manager.drafter= is removed.
+   4. Question 3's answers: spec links open read-only at the line (MQ1 first);
+      under the form the asking agent's transcript is shown, the Manager's for
+      an async request; every feedback request names its session.
 
 * Milestones
 
@@ -73,7 +74,7 @@
 *** Deliverables
     - [ ] issues/2026-11-05-session-file-content-refuses-unchanged-files.org fixed:
           the session file routes serve any file of the session's workspace,
-          contained, read-only as Q12 decides.
+          contained, read-only.
 
 *** Verification
     - A REST test that an unchanged file's content is served and a path out of
@@ -106,6 +107,8 @@
 *** Deliverables
     - [ ] Inbox-Prioritization.md § How the server serves it, after
           mgr-substrate's FM25 S1/S1b edits.
+    - [ ] Feedback create requires =sessionId=: the server, both SDK wrappers,
+          their callers and tests.
     - [ ] =crates/ah-rest-server/src/inbox.rs= collects them; the evaluation
           scheduler takes the kind; =ah inbox= lists them; tests on a real server.
 

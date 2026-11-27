@@ -1033,7 +1033,7 @@ Content-Type: application/json
   "attachments"?: MediaAttachment[],
   "contentDir"?: "string (workspace-relative path)",
   "timeout"?: "24h" | "30m" | ISO-8601 duration,
-  "sessionId"?: "01HVZ6...",
+  "sessionId": "01HVZ6...",
   "context"?: { /* arbitrary JSON the WebUI can use for grouping */ },
   "origin"?: { "channel": "launcher" }   // normally omitted: copied from the task
 }
@@ -1059,6 +1059,11 @@ Content-Type: application/json
 `origin` and `delivery` are described in
 [Communication-Channels.md §Channel Symmetry](Communication-Channels.md#channel-symmetry);
 a task with no recorded origin and a request without `origin` is `400`.
+
+☐ `sessionId` is required (operator, 2026-11-27; proposed, not built): every feedback request
+names the session that asks it, so an async request is an inbox item of that session, and
+a request without it is refused with `400`. The TypeScript and Python wrappers take the
+session id, and their callers pass the session they run in.
 
 ### 2. Upload content files (optional, remote agents)
 
