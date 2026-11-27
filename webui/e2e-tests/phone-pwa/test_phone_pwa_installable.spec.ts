@@ -107,19 +107,34 @@ test('phn_m1_installability_e2e', async ({ page, context, browserName }) => {
     expect(touchResponse.status()).toBe(200);
     expect(pngSize(await touchResponse.body())).toEqual({ width: 180, height: 180 });
 
-    // The service worker registers for the whole app and takes control.
-    const scope = await page.evaluate(async () => (await navigator.serviceWorker.ready).scope);
-    expect(scope).toBe(`${base}/`);
+    // The service worker registers for the whole app and takes control. The
+    // signed-out app navigates to its sign-in page right after load, which
+    // destroys the page's script context; an evaluate caught by that is
+    // retried rather than failed.
+    const settled = <T>(fn: () => Promise<T> | T) => page.evaluate(fn).catch(() => null);
     await expect
-      .poll(() => page.evaluate(() => navigator.serviceWorker.controller !== null))
+      .poll(() => settled(async () => (await navigator.serviceWorker.ready).scope), {
+        timeout: 60_000,
+      })
+      .toBe(`${base}/`);
+    await expect
+      .poll(() => settled(() => navigator.serviceWorker.controller !== null), { timeout: 60_000 })
       .toBe(true);
+    await page.waitForLoadState('networkidle');
     const cached = await cachedPaths(page);
     log.record(`cached: ${cached.join(' ')}`);
     expect(cached).toContain('/index.html');
     expect(cached).toContain('/manifest.js');
     expect(cached.some(p => p.endsWith('.js') && p.startsWith('/assets/'))).toBe(true);
 
-    // Offline, the shell still opens from the cache.
+    // Offline, the shell still opens from the cache. Checked in Chromium only:
+    // Playwright's WebKit fails the offline reload of a worker-controlled page
+    // with "WebKit encountered an internal error" (seen 2026-11-27, Playwright
+    // 1.59.1, webkit-2248), before any app code runs, and a related WebKit bug
+    // reports a worker stuck on an offline reload
+    // (https://bugs.webkit.org/show_bug.cgi?id=182874). The offline shell on a
+    // real iPhone is part of the real-device run (PHN-M6).
+    if (browserName !== 'chromium') return;
     await context.setOffline(true);
     try {
       const response = await page.reload({ waitUntil: 'domcontentloaded' });

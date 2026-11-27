@@ -97,6 +97,22 @@ mkdir -p dist/client
 echo "📦 Copying client assets to dist/client/..."
 cp -r dist/webui-build/_build/* dist/client/
 
+# The static files of public/ (the web manifest and its icons, the favicon;
+# specs/Phone-PWA.md § The Manifest), served at the origin's root as Vite
+# serves them in development. Symlinks are copied as the files they point to;
+# one that points nowhere (public/favicon.ico links outside this package, which
+# the hermetic Nix build does not copy) is skipped with a warning rather than
+# failing the build.
+echo "📦 Copying public/ to dist/client/..."
+for entry in public/* public/.[!.]*; do
+  [ -e "$entry" ] || [ -L "$entry" ] || continue
+  if [ -e "$entry" ]; then
+    cp -rL "$entry" dist/client/
+  else
+    echo "⚠️  skipped $entry: a link that points nowhere"
+  fi
+done
+
 # Copy Vite manifest (required for module resolution)
 echo "📦 Copying Vite manifest..."
 mkdir -p dist/client/.vite
