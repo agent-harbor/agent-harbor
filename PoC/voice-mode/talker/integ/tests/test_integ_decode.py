@@ -373,3 +373,38 @@ def test_install_needs_the_barge_in_hook(fake_remote, tmp_path):
     talker.model.tts.model._forward_pre_hooks.clear()
     with pytest.raises(RuntimeError, match="pre-hooks"):
         idc.install(talker, work=tmp_path, compile=False, warmup=False, selfcheck=False)
+
+
+# ---- the graph self-check -------------------------------------------------------
+
+def test_selfcheck_verdict_needs_graph_steps():
+    """The negative control: launches counted but no graph step is a failure."""
+    assert not idc.selfcheck_verdict(0, 93)["ok"]
+    assert not idc.selfcheck_verdict(93, 0)["ok"]
+    assert not idc.selfcheck_verdict(93, 46)["ok"]
+    assert idc.selfcheck_verdict(93, 93)["ok"]
+
+
+def test_install_selfcheck_reads_the_reply_counters(fake_remote, tmp_path):
+    """The self-check's graph steps are the self-check reply's own, as its
+    record has them. The first GPU attempt (2026-11-27 14:18Z) read the
+    decoder after the reply wrapper had zeroed it: 0 steps against 93
+    launches, and install raised although the graph ran. The launch count
+    stands in for torch.profiler's (no CUDA graph on the CPU)."""
+    utils, modeling = fake_remote
+    talker = make_fake_talker(utils, modeling)
+    rec = idc.Recorder(tmp_path / "events.jsonl")
+    study = idc.install(talker, work=tmp_path, compile=False, recorder=rec,
+                        count_launches=lambda run: (run(), 10_000)[1])
+    check = study.install_record["selfcheck"]
+    events = [json.loads(x) for x in (tmp_path / "events.jsonl").read_text().splitlines()]
+    replies = [e for e in events if e["event"] == "reply"]
+    assert check["ok"], check
+    assert check["graph_steps"] == replies[-1]["graph_steps"] > 0
+
+
+def test_install_raises_when_no_graph_replays(fake_remote, tmp_path):
+    utils, modeling = fake_remote
+    talker = make_fake_talker(utils, modeling)
+    with pytest.raises(RuntimeError, match="self-check failed"):
+        idc.install(talker, work=tmp_path, compile=False, count_launches=lambda run: (run(), 0)[1])

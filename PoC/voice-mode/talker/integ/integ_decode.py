@@ -18,6 +18,10 @@ that is a separate approval after the study.
         after (prereg.json "memory"). Every reply then runs the arm named in
         <work>/arm ("eager" or "graph"), read once at the reply's start, and
         appends one record to <work>/integ-events.jsonl.
+    smoke  --work /integ/work
+        the talker's load, then install with its graph warm-up and
+        self-check only, and exit (0 if the self-check passed): a couple of
+        minutes on the GPU before the full run (README.md, "Running it").
     memory --work /integ/work
         the memory attribution stage (a process of its own, before
         `serve`): records the CUDA caching allocator's history over the
@@ -562,17 +566,22 @@ class Study:
         self.current = "eager"
         self.replies = 0
         self.phase = "install"  # the replies install runs itself; "serve" afterwards
+        # The decoder counters of the last finished reply. The reply wrapper
+        # takes (and zeroes) the decoder's counters when a reply ends, so this
+        # is where anything after the reply reads them (graph_selfcheck).
+        self.last_reply_stats: dict | None = None
 
 
 def install(talker, *, work: Path | None = None, max_cache_len: int = DEFAULT_MAX_CACHE_LEN, compile: bool = True,
             arms: ArmControl | None = None, recorder: Recorder | None = None, warmup: bool = True,
-            selfcheck: bool = True) -> Study:
+            selfcheck: bool = True, count_launches: Callable[[Callable[[], None]], int] | None = None) -> Study:
     """Install the study into a loaded minicpm.MiniCpmTalker (on the model
     thread, after its own warm-up). Records the memory before and after,
     and with `warmup` runs the talker's own warm-up reply in the graph arm
     (compile, graph recording) and, with `selfcheck`, a second one under
     torch.profiler, which must replay at least one CUDA graph per decode
-    step (prereg.json "validity"); otherwise it raises."""
+    step (prereg.json "validity"); otherwise it raises. `count_launches`
+    replaces the profiler's count (the CPU tests, which have no CUDA graph)."""
     torch = _torch()
     model = talker.model
     modeling = sys.modules[type(model).__module__]
@@ -631,6 +640,7 @@ def install(talker, *, work: Path | None = None, max_cache_len: int = DEFAULT_MA
             raise
         finally:
             st = decoder.reset_stats()
+            study.last_reply_stats = dict(st)
             rec = {"event": "reply", "phase": study.phase, "reply": study.replies, "arm": arm, "status": status,
                    "text": text,
                    "secs": round(time.monotonic() - t1, 4), **st, "memory_start": start}
@@ -653,7 +663,7 @@ def install(talker, *, work: Path | None = None, max_cache_len: int = DEFAULT_MA
             talker.warmup()
             check["first_warmup_s"] = round(time.monotonic() - t2, 3)
             if selfcheck:
-                check.update(graph_selfcheck(talker, decoder))
+                check.update(graph_selfcheck(talker, study, count_launches))
         finally:
             arms.forced = None
     install_peak = {"peak_allocated": torch.cuda.max_memory_allocated(),
@@ -675,22 +685,39 @@ def install(talker, *, work: Path | None = None, max_cache_len: int = DEFAULT_MA
     return study
 
 
-def graph_selfcheck(talker, decoder: GraphDecoder) -> dict:
-    """The talker's warm-up reply once more, in the graph arm, under
-    torch.profiler: CUDA graph launches per graph decode step (>= 1 needed,
-    as the spike's validity rule), and the graph steps it ran."""
+def selfcheck_verdict(graph_steps: int, graph_launches: int) -> dict:
+    """The self-check's rule (prereg.json "validity"): the reply ran graph
+    decode steps, and at least one cudaGraphLaunch per step."""
+    per_step = graph_launches / graph_steps if graph_steps else 0.0
+    return {"graph_steps": graph_steps, "graph_launches": graph_launches,
+            "graph_launches_per_step": round(per_step, 3), "ok": graph_steps > 0 and per_step >= 1.0}
+
+
+def profiled_graph_launches(run: Callable[[], None]) -> int:
+    """cudaGraphLaunch calls (CPU-side events) while `run` runs under torch.profiler."""
     torch = _torch()
     from torch.autograd import DeviceType
 
-    decoder.reset_stats()
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
                                             torch.profiler.ProfilerActivity.CUDA]) as prof:
-        talker.warmup()
-    steps = decoder.reset_stats()["graph_steps"]
-    graph_launches = sum(1 for e in prof.events() if e.device_type != DeviceType.CUDA and e.name == "cudaGraphLaunch")
-    per_step = graph_launches / steps if steps else 0.0
-    return {"graph_steps": steps, "graph_launches": graph_launches, "graph_launches_per_step": round(per_step, 3),
-            "ok": steps > 0 and per_step >= 1.0}
+        run()
+    return sum(1 for e in prof.events() if e.device_type != DeviceType.CUDA and e.name == "cudaGraphLaunch")
+
+
+def graph_selfcheck(talker, study: Study, count_launches: Callable[[Callable[[], None]], int] | None = None) -> dict:
+    """The talker's warm-up reply once more, in the graph arm, with its CUDA
+    graph launches counted (torch.profiler by default): selfcheck_verdict.
+
+    The graph steps come from the reply's own counters
+    (study.last_reply_stats), not from the decoder after the reply. The
+    reply wrapper zeroes the decoder's counters when the reply ends, and
+    the first GPU attempt (2026-11-27 14:18Z) read them there, after the
+    zeroing: 0 steps against 93 launches, while that reply's record said
+    93 graph steps."""
+    study.last_reply_stats = None
+    launches = (count_launches or profiled_graph_launches)(talker.warmup)
+    steps = (study.last_reply_stats or {}).get("graph_steps", 0)
+    return selfcheck_verdict(steps, launches)
 
 
 def dynamo_counters() -> dict:
@@ -763,6 +790,45 @@ def serve(work: Path, server_args: list[str], max_cache_len: int) -> int:
     sys.argv = ["server.py", *server_args]
     server.main()
     return 0
+
+
+# ---- the smoke check -----------------------------------------------------------
+
+def smoke(work: Path, max_cache_len: int) -> int:
+    """Stage `smoke`: the talker loads as the server loads it (its own
+    warm-up included), then install with its graph warm-up and self-check,
+    on the GPU, and nothing else. It prints the install record's summary
+    and exits 0 if the self-check passed, 1 otherwise. A couple of minutes,
+    to verify the decoder on the GPU before the full run's downtime. Records
+    go to <work>/smoke-events.jsonl (the serving process's file is not
+    touched)."""
+    work.mkdir(parents=True, exist_ok=True)
+    compile_cache_env(work)
+    app = app_dir()
+    sys.path.insert(0, str(app))
+    import minicpm
+
+    path = work / "smoke-events.jsonl"
+    path.unlink(missing_ok=True)
+    recorder = Recorder(path, os.environ.get("INTEG_OWNER"))
+    recorder.write({"event": "start", "stage": "smoke", "sources": talker_sources(app)})
+    talker = minicpm.MiniCpmTalker()
+    rc = 0
+    try:
+        study = install(talker, work=work, max_cache_len=max_cache_len, arms=ArmControl(work / "arm-smoke"),
+                        recorder=recorder)
+        rec = study.install_record
+    except RuntimeError as e:
+        print(f"smoke: FAILED: {e}", flush=True)
+        rc = 1
+        rec = None
+    if rec is not None:
+        print("smoke: " + json.dumps({"selfcheck": rec["selfcheck"], "memory_delta": rec.get("memory_delta"),
+                                      "install_s": rec["install_s"], "max_cache_len": rec["max_cache_len"]}),
+              flush=True)
+        print("smoke: OK", flush=True)
+    give_back(work, os.environ.get("INTEG_OWNER"))
+    return rc
 
 
 # ---- the memory attribution stage -----------------------------------------
@@ -876,6 +942,9 @@ def main(argv=None) -> int:
     s.add_argument("--work", type=Path, required=True)
     s.add_argument("--max-cache-len", type=int, default=DEFAULT_MAX_CACHE_LEN)
     s.add_argument("server_args", nargs=argparse.REMAINDER, help="-- then server.py's own arguments")
+    k = sub.add_parser("smoke", help="install and its graph self-check only, then exit")
+    k.add_argument("--work", type=Path, required=True)
+    k.add_argument("--max-cache-len", type=int, default=DEFAULT_MAX_CACHE_LEN)
     m = sub.add_parser("memory", help="the memory attribution stage")
     m.add_argument("--work", type=Path, required=True)
     m.add_argument("--max-cache-len", type=int, default=DEFAULT_MAX_CACHE_LEN)
@@ -883,6 +952,8 @@ def main(argv=None) -> int:
     if args.cmd == "serve":
         rest = args.server_args[1:] if args.server_args[:1] == ["--"] else args.server_args
         return serve(args.work, rest, args.max_cache_len)
+    if args.cmd == "smoke":
+        return smoke(args.work, args.max_cache_len)
     return memory_stage(args.work, args.max_cache_len)
 
 

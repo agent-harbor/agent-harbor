@@ -1,11 +1,25 @@
 # MiniCPM-o TTS decode integration study: pre-registration
 
-<!-- cspell:ignore prereg minicpm cudagraph multinomial logits integ INTEG prerun replayer argmax -->
+<!-- cspell:ignore prereg minicpm cudagraph multinomial logits integ INTEG prerun replayer argmax selfcheck -->
 
 > **Status:** approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr; vuc-integ-study-answers-2026-11-27.md). The bars below are the ones
 > proposed, unchanged. The approval is recorded in [`prereg.json`](prereg.json) too (its top-level
 > `status`, `bars.status` and `listening.status`), and `prerun_check.py` refuses to pass unless all
 > three read approved.
+
+## Attempts
+
+- **2026-11-27 14:18Z: stopped at the self-check, before any measured block.** The image built,
+  and `prerun_check.py` passed in it. The memory stage's `install()` then raised: "the graph
+  self-check failed: graph_steps 0, graph_launches 93".
+  - The graph had run. The self-check reply's own record shows 93 graph steps against the 93
+    `cudaGraphLaunch` calls the profiler counted, 1.0 per step.
+  - The cause: the self-check read the decoder's step counter after the reply wrapper had
+    already zeroed it.
+  - The fix: `graph_selfcheck` now reads the reply's own counters, with a test, and there is a
+    GPU smoke stage (`integ_decode.py smoke`).
+  - Only the study sources' sha256 moved in `prereg.json`; every bar stays as approved.
+  - Evidence: `~/vuc-work.noindex/integ/run1-failed/`.
 
 ## Why this study
 

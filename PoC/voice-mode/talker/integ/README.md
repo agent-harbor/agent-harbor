@@ -168,6 +168,18 @@ driver (owner line `voice-campaign … driver holds`). `<sha>` is the commit tha
    `integ_runner.prerun_command()` builds the same line, and the runner runs it again before
    the first block.
 
+   **Smoke check (optional, its own short window).** This verifies the graph decoder on the GPU
+   before the full run's downtime. The talker is down for about 3 minutes: the load (about 55 s),
+   the talker's warm-up, then install with its compile, graph recording and self-check. The
+   check prints `smoke: OK` and exits 0, or `smoke: FAILED: …` and exits 1, and the talker
+   restarts either way:
+
+   ```sh
+   ssh gpu-server-002 'docker stop voice-talker; docker run --rm --name vuc-integ-smoke --device nvidia.com/gpu=0 --cap-add SYS_NICE -e TALKER_NICE=-20 -e TALKER_PROFILE=1 --cpu-shares 8192 -e INTEG_OWNER="$(id -u):$(id -g)" -v $HOME/voice-poc/hf:/hf -v $HOME/vuc-integ/work:/integ/work vuc-integ:2026-11-27 smoke --work /integ/work; echo "smoke exit $?"; docker start voice-talker'
+   ```
+
+   Its records go to `~/vuc-integ/work/smoke-events.jsonl`.
+
 3. Stop the talker, then run the memory stage, about 5 minutes.
 
    ```sh

@@ -29,7 +29,7 @@
   },
   "talker_sources_commit": "9481b863025 on vuc-chunk (fix(voice-poc): first talker delta holds first_chunk_secs after trim): the files in /app of the base image and in ~/voice-poc/talker-src on gpu-server-002 (read 2026-11-27)",
   "study_sources": {
-   "integ_decode.py": "cd762eb7e526cb76b8dea0e0b72e44bdf145caabb3a1d410f383c8d5a7aa3546",
+   "integ_decode.py": "e98497c592c0a2373395599178c5daa6085723880072f95e3fc683849d0f4477",
    "prerun_check.py": "b5af9175eefa71c536d2e5aab18a14b49b293049cea2cb39d00aca8077eda017"
   },
   "packages": {
@@ -206,5 +206,12 @@
   "fail": "a gate fails",
   "invalid": "a validity condition fails",
   "listening": "judged separately by listening.py score once the operator has filled the sheet; integration needs both"
- }
+ },
+ "attempts": [
+  {
+   "at": "2026-11-27T14:18Z",
+   "outcome": "stopped in the memory stage at install's graph self-check, before any measured block: the self-check read the decoder's step counter after the reply wrapper had zeroed it (0 steps against 93 cudaGraphLaunch; the reply's own record had 93 graph steps). Fixed in integ_decode.py (graph_selfcheck reads the reply's counters); only the study sources' sha256 moved, no bar changed",
+   "evidence": "~/vuc-work.noindex/integ/run1-failed/"
+  }
+ ]
 }
