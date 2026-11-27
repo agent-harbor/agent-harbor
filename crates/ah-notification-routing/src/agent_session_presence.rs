@@ -49,6 +49,28 @@ use crate::agent_event::EventId;
 use crate::agent_event_queue::{QueueError, forwarded, unexpected_reply};
 use crate::queue_forward::{QueueWrite, QueueWriteForwarder, QueueWriteReply};
 
+/// A read-only pool on the daemon database at `database` for a process that
+/// owns no part of it (the LLM API proxy; RA-M7b): one connection, opened when
+/// a read needs it and closed after 5 s idle, so the process holds no
+/// descriptor on the file between reads. It never creates the file and never
+/// migrates it: a missing database is an error, not an empty one. The process's
+/// connect hook keys the daemon's encrypted file (SDS3), as it does for
+/// `NotificationStore::open_at_url`.
+pub async fn open_read_only_pool(database: &Path) -> Result<SqlitePool, sqlx::Error> {
+    let options = SqliteConnectOptions::new()
+        .filename(database)
+        .read_only(true)
+        .create_if_missing(false)
+        .busy_timeout(Duration::from_secs(2));
+    let options = crate::store::apply_sqlite_connect_hook(database, options);
+    SqlitePoolOptions::new()
+        .min_connections(0)
+        .max_connections(1)
+        .idle_timeout(Some(Duration::from_secs(5)))
+        .connect_with(options)
+        .await
+}
+
 /// The reader name a session's own `ah agent monitor` records its presence
 /// under in `agent_session_reader_cursors`.
 pub const MONITOR_READER: &str = ah_domain_types::notification_readers::MONITOR_READER;
@@ -109,17 +131,8 @@ impl MonitorPresence {
     /// never migrates it: a missing database is an error the caller reports,
     /// not an empty one that would answer "nothing attached" forever.
     pub async fn open_read_only(database: &Path) -> Result<Self, QueueError> {
-        let options = SqliteConnectOptions::new()
-            .filename(database)
-            .read_only(true)
-            .create_if_missing(false)
-            .busy_timeout(Duration::from_secs(2));
-        // The process's connect hook keys the daemon's encrypted file (SDS3),
-        // as it does for `NotificationStore::open_at_url`.
-        let options = crate::store::apply_sqlite_connect_hook(database, options);
-        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await?;
         Ok(Self {
-            pool,
+            pool: open_read_only_pool(database).await?,
             forwarder: None,
         })
     }
