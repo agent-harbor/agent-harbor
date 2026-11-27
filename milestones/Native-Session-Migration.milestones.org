@@ -52,10 +52,13 @@ after reruns on its fixes. Recorded during that work for other owners, none
 found, and outside R1-R8:
 - [[file:../issues/2026-11-25-test-processes-load-the-hosts-managed-configuration-layer-and-enroll-with-its-real-servers.org][Test processes load the host's managed configuration layer]]
   (the launcher crate is fixed and guarded; other harnesses are not);
-- [[file:../issues/2026-10-23-remote-agent-matrix-real-agent-cells-fail-intermittently-in-a-full-ah-cli-run.org][Remote agent matrix real-agent cells fail intermittently]]
-  (its Goose part closed; cursor, codex and qwen cells remain);
+- Remote agent matrix real-agent cells fail intermittently, one record per
+  cell in agent-harbor-pm: [[https://github.com/agent-harbor/agent-harbor-pm/blob/latest/issues/2026-10-23-the-remote-matrix-cursor-consent-cell-fails-intermittently-under-load-or-without-a-genuine-request-permission.md][cursor consent]],
+  [[https://github.com/agent-harbor/agent-harbor-pm/blob/latest/issues/2026-10-23-the-remote-matrix-codex-decisiveness-cell-intermittently-writes-no-marker-in-a-full-run.md][codex decisiveness]] and
+  [[https://github.com/agent-harbor/agent-harbor-pm/blob/latest/issues/2026-10-23-the-remote-matrix-qwen-native-tui-cell-intermittently-exits-1-in-a-full-ah-cli-run.md][qwen native TUI]] (the Goose part closed), owned by the SSH-Remote-Sessions plan;
 - [[file:../issues/2026-11-25-a-daemon-endpoint-created-after-a-linux-sandbox-starts-is-visible-to-it.org][A daemon endpoint created after a Linux sandbox starts is visible to it]];
-- [[file:../issues/2026-11-25-a-command-relay-keeper-with-no-child-outlived-its-test-by-two-days-and-ignored-sigterm.org][A command-relay keeper outlived its test and ignored SIGTERM]].
+- [[https://github.com/agent-harbor/agent-harbor-pm/blob/latest/issues/2026-11-25-a-command-relay-keeper-with-no-child-outlived-its-test-by-two-days-and-ignored-sigterm.md][A command-relay keeper outlived its test and ignored SIGTERM]],
+  owned by the Agent-Anti-Halting plan (the relay and keeper).
 
 * Introduction
 :PROPERTIES:
