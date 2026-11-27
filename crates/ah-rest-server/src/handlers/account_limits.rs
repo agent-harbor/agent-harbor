@@ -126,7 +126,7 @@ fn now_ms() -> i64 {
 
 /// Everything stored about one account, before it is rendered.
 #[derive(Debug, Default)]
-struct AccountRows {
+pub(crate) struct AccountRows {
     agent: String,
     name: String,
     /// The provider the registry metadata implies, for an account no window
@@ -256,8 +256,24 @@ fn vault_credentials_of(
         .collect()
 }
 
-/// Every account of `org_id` (see [`read_accounts_from`]).
+/// Every account of `org_id` (see [`read_accounts_from`]), as the list,
+/// the by-id route and the account picker answer it: from the read cache
+/// (`crate::account_limits::read_cache`), which reads the store at most once
+/// per `ACCOUNT_LIMITS_READ_TTL` for any number of concurrent requests, and
+/// again after a write this process announces.
 async fn read_accounts(
+    state: &AppState,
+    org_id: &str,
+) -> ServerResult<std::sync::Arc<BTreeMap<String, AccountRows>>> {
+    crate::account_limits::read_cache::AccountLimitsReadCache::of(state)
+        .accounts(state, org_id)
+        .await
+}
+
+/// Every account of `org_id`, read from the store now: for the change
+/// stream, which reads again on every notice and must see another
+/// process's write as soon as its watcher does.
+pub(crate) async fn read_accounts_uncached(
     state: &AppState,
     org_id: &str,
 ) -> ServerResult<BTreeMap<String, AccountRows>> {
@@ -1549,7 +1565,7 @@ pub async fn account_limits_events(
     // Subscribe before the snapshot is read, so that a write committed while
     // it is read is announced afterwards rather than lost.
     let receiver = state.db.watch_account_limit_changes();
-    let accounts = read_accounts(&state, &org_id).await?;
+    let accounts = read_accounts_uncached(&state, &org_id).await?;
     let now = now_ms();
     let mut list = list_view(&accounts, &query, now);
     mark_refreshing(&state, &org_id, &mut list.accounts);
@@ -2243,7 +2259,7 @@ impl Feed {
     /// Re-read the organization's rows and queue an event for each window
     /// and each account's facts that differ from what was last sent.
     async fn refresh(&mut self) {
-        let accounts = match read_accounts(&self.state, &self.org_id).await {
+        let accounts = match read_accounts_uncached(&self.state, &self.org_id).await {
             Ok(accounts) => accounts,
             Err(error) => {
                 // The next notification retries; what was sent stays the
