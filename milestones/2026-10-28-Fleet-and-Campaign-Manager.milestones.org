@@ -924,7 +924,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - spec: specs/Manager-Agent.md
       sections: The seed: fixed order, append-only (Scoped seeds, "What a focused scope admits")
       summary: Proposed: a scope filters entries only, deltas reach every seed; a focused scope admits =:SCOPE: fleet=, its =:CAMPAIGN:= and =:REPOS:= naming a governed repository by exact name; the same filter applies to part 7's uncommitted entries; the rolling restart's window counts the scoped journal part; an entry whose drawer fails the journal schema is kept in every scoped seed and reported by =ah lint=, an exception to "holds only" in the approved text.
-      commits: pending
+      commits: 3d34b9e535
       approval: pending
     - spec: specs/Agent-Notification-Channel.md
       sections: Keeping the monitor armed: proxy re-arm after expiry
