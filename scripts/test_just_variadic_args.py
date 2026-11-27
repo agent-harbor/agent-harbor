@@ -81,7 +81,9 @@ if name in PASS_THROUGH:
     sys.exit(0)
 if name == "cargo":
     if args[:1] == ["metadata"]:
-        print(json.dumps({"packages": []}))
+        # A package listing a test may set (focused_test_targets.py reads it).
+        listing = os.environ.get("AH_TEST_CARGO_METADATA")
+        print(listing if listing else json.dumps({"packages": []}))
     elif "--no-run" not in args:
         sys.exit(int(os.environ.get("AH_TEST_NEXTEST_EXIT", "0")))
 if name == "parse-test-results.py" and "rerun-filter" in args:
@@ -106,7 +108,10 @@ STAND_INS = (
     "tests/package-release-gate/run-package-activation-release-gate.sh",
     "webui/e2e-tests/start-servers.sh",
 )
-COPIED = ("Justfile", "scripts/nix-env.sh", "scripts/lib/suid-wrappers-path.sh", "scripts/rustc-workspace-wrapper.sh")
+COPIED = (
+    "Justfile", "scripts/nix-env.sh", "scripts/lib/suid-wrappers-path.sh", "scripts/rustc-workspace-wrapper.sh",
+    "scripts/focused_test_targets.py",
+)
 
 # (recipe, its named parameters, the command whose argv must carry the
 # arguments, whether EVERY call of that command must carry them or ANY).
@@ -283,6 +288,47 @@ class JustVariadicArgsTests(unittest.TestCase):
 
     def test_bash_c_recipes_requote_arguments(self) -> None:
         self.check_forwarding(BASH_C)
+
+    def test_focused_recipe_builds_only_the_binaries_its_filter_names(self) -> None:
+        # The overnight runaway: a filter naming two binaries built all of
+        # ah-cli's ~470 (issues/2026-11-27-the-focused-test-recipe-builds-every-
+        # test-binary-of-the-package-whatever-the-filter-selects.org). The
+        # recipe now passes them as --test options, to the run and to
+        # run-test-suite.sh's --no-run pre-build alike; a filter it cannot
+        # bound adds nothing.
+        listing = json.dumps({"packages": [{"name": "ah-cli", "targets": [
+            {"name": "ah_cli", "kind": ["lib"]},
+            {"name": "daemon_live_upgrade_m2", "kind": ["test"]},
+            {"name": "daemon_reconnect", "kind": ["test"]},
+            {"name": "team_cli", "kind": ["test"]},
+        ]}]})
+        bounded = [
+            "-E",
+            "(binary_id(=ah-cli::daemon_live_upgrade_m2) & test(=a)) | "
+            "(binary_id(=ah-cli::daemon_reconnect) & test(=b))",
+        ]
+        calls = self.calls_of(
+            self.run_recipe("test-rust-package-focused", ["ah-cli", *bounded], AH_TEST_CARGO_METADATA=listing),
+            "cargo",
+        )
+        self.assertTrue(calls, "cargo was never called")
+        self.assertTrue(any(argv[-1:] == ["--no-run"] for argv in calls), f"no pre-build: {calls}")
+        for argv in calls:
+            tests = sorted(a for a in argv if a.startswith("--test"))
+            self.assertEqual(
+                tests, ["--test=daemon_live_upgrade_m2", "--test=daemon_reconnect"],
+                f"the build is not bounded to the filter's binaries: {argv}",
+            )
+            self.assertTrue(contains_run(argv, bounded), f"the filter itself was lost: {argv}")
+        unbounded = self.calls_of(
+            self.run_recipe("test-rust-package-focused", ["ah-cli", *USER_ARGS], AH_TEST_CARGO_METADATA=listing),
+            "cargo",
+        )
+        for argv in unbounded:
+            self.assertFalse(
+                [a for a in argv if a.startswith(("--test", "--lib", "--bin"))],
+                f"an unbounded filter gained target options: {argv}",
+            )
 
     def test_bash_c_prebuild_keeps_arguments(self) -> None:
         # run-test-suite.sh evals the `bash -c` string with `--no-run` outside
