@@ -1771,6 +1771,18 @@ pub struct SessionListFilter {
     pub manager: Option<String>,
     /// Only the sessions naming this id among their `parent_session_ids`.
     pub parent_session_id: Option<String>,
+    /// Only the rows after this one in the listing's order (newest first):
+    /// a keyset page. It narrows the rows read, never the count, and always
+    /// within the organization and team scope.
+    pub after: Option<SessionListKey>,
+}
+
+/// A row's place in the listing's order, `started_at` then `id`, both
+/// descending, as the rows are stored: the `started_at` text and the id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionListKey {
+    pub started_at: String,
+    pub id: String,
 }
 
 /// The handle a session list is narrowed to ([`SessionListFilter::handle`]).
@@ -1921,7 +1933,8 @@ pub(crate) fn session_list_count_sql(
 }
 
 /// The statement reading a listing's rows, newest first, with a `LIMIT`
-/// when `limited`. Binds: the scope's, the filters', then the limit.
+/// when `limited`. Binds: the scope's, the filters', the key's (`started_at`
+/// twice, then `id`), then the limit.
 pub(crate) fn session_list_rows_sql(
     team: Option<&crate::tenant::TeamId>,
     filter: &SessionListFilter,
@@ -1931,6 +1944,14 @@ pub(crate) fn session_list_rows_sql(
     let mut sql = format!("SELECT {SESSION_LIST_COLUMNS} FROM sessions WHERE ");
     push_session_list_scope(&mut sql, team, postgres);
     push_session_list_filters(&mut sql, filter, postgres);
+    if filter.after.is_some() {
+        // Strictly after the key in `started_at DESC, id DESC`. The first
+        // conjunct bounds the index range on both databases; written as one
+        // disjunction, PostgreSQL filters the range from the newest row
+        // instead (issues/2026-11-26-on-postgresql-the-session-list-scope-
+        // casts-org-id-to-text-and-scans-every-organization.org).
+        sql.push_str(" AND started_at <= ? AND (started_at < ? OR id < ?)");
+    }
     sql.push_str(" ORDER BY started_at DESC, id DESC");
     if limited {
         sql.push_str(" LIMIT ?");
@@ -2080,6 +2101,12 @@ impl SessionStore {
         }
         for value in &filter_binds {
             rows_query = rows_query.bind(value.as_str());
+        }
+        if let Some(after) = filter.after.as_ref() {
+            rows_query = rows_query
+                .bind(after.started_at.as_str())
+                .bind(after.started_at.as_str())
+                .bind(after.id.as_str());
         }
         if let Some(limit) = sql_limit {
             rows_query = rows_query.bind(limit);
@@ -9098,16 +9125,23 @@ mod tests {
             .collect()
     }
 
-    /// Hub Hot-Path Performance L4: the listing's page and its count search
-    /// the organization's part of an index. Comparing `CAST(org_id AS TEXT)`
-    /// made SQLite scan every row of every organization and sort them all,
-    /// for every page.
+    /// Hub Hot-Path Performance L4: the listing's page, its count and a
+    /// keyset page search the organization's part of an index, from the key
+    /// on. Comparing `CAST(org_id AS TEXT)` made SQLite scan every row of
+    /// every organization and sort them all, for every page.
     #[tokio::test]
     async fn session_list_page_and_count_search_the_organization_index() {
         let db = setup_test_db().await;
         let [tenant, _] = interleaved_organizations(&db, 500).await;
         let team = TeamId::new(TEAM_A).unwrap();
         for team in [None, Some(&team)] {
+            let after = SessionListFilter {
+                after: Some(SessionListKey {
+                    started_at: "2026-07-01T04:10:00+00:00".to_string(),
+                    id: "org0-session-00250".to_string(),
+                }),
+                ..SessionListFilter::default()
+            };
             for (sql, limited) in [
                 (
                     session_list_count_sql(team, &SessionListFilter::default(), false),
@@ -9117,6 +9151,7 @@ mod tests {
                     session_list_rows_sql(team, &SessionListFilter::default(), false, true),
                     true,
                 ),
+                (session_list_rows_sql(team, &after, false, true), true),
             ] {
                 let plan = query_plan(&db, &sql, tenant.org_id().as_str(), limited).await;
                 assert!(
@@ -9176,6 +9211,80 @@ mod tests {
                     ids(&page),
                     expected[..7].to_vec(),
                     "the page is the scope's newest"
+                );
+            }
+        }
+    }
+
+    /// Keyset pages, walked from the first by the last row of each, are the
+    /// scope's listing cut in pages: every row once, in order, none of
+    /// another organization or team, and the count is the scope's on each.
+    /// The key comes from a client, so it narrows within the scope only: a
+    /// key naming another organization's row still lists only this one's.
+    #[tokio::test]
+    async fn keyset_pages_walk_the_scope_and_only_the_scope() {
+        let db = setup_test_db().await;
+        let tenants = interleaved_organizations(&db, 60).await;
+        // Same-second ties: the id decides.
+        sqlx::query("UPDATE sessions SET started_at = '2026-07-01T00:30:00+00:00' WHERE started_at > '2026-07-01T00:20:00+00:00' AND started_at < '2026-07-01T00:40:00+00:00'")
+            .execute(db.pool())
+            .await
+            .expect("tie sessions");
+        for (org, tenant) in tenants.iter().enumerate() {
+            for team in [None, Some(TEAM_A)] {
+                let store = SessionStore::new(db.pool(), tenant)
+                    .with_team(team.map(|team| TeamId::new(team).unwrap()));
+                let all = store
+                    .list_filtered_prefix(&SessionListFilter::default(), None)
+                    .await
+                    .expect("whole listing");
+                let mut walked = Vec::new();
+                let mut after = None;
+                loop {
+                    let page = store
+                        .list_filtered_prefix(
+                            &SessionListFilter {
+                                after: after.clone(),
+                                ..SessionListFilter::default()
+                            },
+                            Some(7),
+                        )
+                        .await
+                        .expect("keyset page");
+                    assert_eq!(page.total, all.records.len(), "the count ignores the key");
+                    let Some(last) = page.records.last() else {
+                        break;
+                    };
+                    after = Some(SessionListKey {
+                        started_at: last.started_at.clone(),
+                        id: last.id.clone(),
+                    });
+                    walked.extend(page.records.iter().map(|record| record.id.clone()));
+                }
+                assert_eq!(
+                    walked,
+                    all.records.iter().map(|record| record.id.clone()).collect::<Vec<_>>(),
+                    "organization {org}, team {team:?}"
+                );
+
+                let foreign = SessionListKey {
+                    started_at: "2026-07-01T01:00:00+00:00".to_string(),
+                    id: format!("org{}-session-00061", 1 - org),
+                };
+                let page = store
+                    .list_filtered_prefix(
+                        &SessionListFilter {
+                            after: Some(foreign),
+                            ..SessionListFilter::default()
+                        },
+                        None,
+                    )
+                    .await
+                    .expect("page after a foreign key");
+                assert!(!page.records.is_empty());
+                assert!(
+                    page.records.iter().all(|record| record.id.starts_with(&format!("org{org}-"))),
+                    "a key never widens the scope"
                 );
             }
         }

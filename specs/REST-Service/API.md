@@ -753,7 +753,7 @@ terminal. See [Agent-Session-Supervision.md § 2.1](../Agent-Session-Supervision
 - **Base URL**: `/api/v1`
 - **Content type**: `application/json; charset=utf-8`
 - **Idempotency**: Supported via `Idempotency-Key` header on POSTs.
-- **Pagination**: `page`, `perPage` query params; responses include `nextPage` and `total`. `GET /api/v1/sessions` also takes `offset`, where the page starts in the list (from 0, in place of `page`), and then echoes it as the response's `offset`; a reader that starts each page one session inside the one before can tell whether sessions were deleted from the pages it has read (the daemon's lifecycle resync does).
+- **Pagination**: `page`, `perPage` query params; responses include `nextPage` and `total`. `GET /api/v1/sessions` pages by keyset: its `nextPage` names `after=<cursor>` ([List Sessions](#list-sessions)). It also takes `offset`, where the page starts in the list (from 0, in place of `page`), and then echoes it as the response's `offset`; a reader that starts each page one session inside the one before can tell whether sessions were deleted from the pages it has read (the daemon's lifecycle resync does).
 - **Filtering**: Standard filters via query params (e.g., `status`, `agent`, `projectId`).
 - **Errors**: Problem+JSON style:
 
@@ -1553,6 +1553,20 @@ Response `404 Not Found` when the task does not exist.
 - `GET /api/v1/sessions?status=running&projectId=storefront&page=1&perPage=20`
 
 Response `200 OK` includes array of sessions and pagination metadata. Each session represents one agent-software/model pair working on a task.
+
+Keyset pages (Hub Hot-Path Performance L4): the list is ordered newest first,
+by `startedAt` and then `id`, both descending. `after=<cursor>` returns the
+`perPage` sessions after the one the cursor names, in place of `page` and
+`offset`. A request that combines it with either, or with `perPage=0`, is
+refused with `400`, and so is a value that is not a cursor. Every
+`nextPage` names the next page this way, except for a reader paging by
+`offset`, which keeps getting offsets. The cursor is opaque. It narrows the
+list within the caller's organization and team, and never widens it. A
+page costs the same wherever it is in the list: the server reads the
+organization's index from the cursor on, never the sessions before it.
+`total` still counts the whole list. A session created or deleted while a
+reader walks the pages moves no later page: it is either before the cursor
+or listed in order.
 
 Filters by who a session is `[status:proposed]`
 ([issue](../../issues/2026-11-17-a-cold-session-list-page-waits-on-every-listed-sessions-history-for-cache-warmth-and-the-list-has-no-handle-or-manager-filter.org)),

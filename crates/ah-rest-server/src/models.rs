@@ -1088,6 +1088,19 @@ pub(crate) async fn creation_priority<S: SessionStore + ?Sized>(
     )
 }
 
+/// The keyset cursor of a list request, already validated by the handler
+/// (`crate::session_list_cursor::requested`).
+fn list_cursor(
+    filters: &FilterQuery,
+) -> anyhow::Result<Option<crate::session_list_cursor::Cursor>> {
+    filters
+        .after
+        .as_deref()
+        .map(crate::session_list_cursor::Cursor::decode)
+        .transpose()
+        .map_err(|error| anyhow::anyhow!("{error}"))
+}
+
 pub(crate) fn sort_sessions_newest_first(sessions: &mut [Session]) {
     sessions.sort_by(|left, right| {
         right.started_at.cmp(&left.started_at).then_with(|| right.id.cmp(&left.id))
@@ -1466,6 +1479,9 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
             self.list_sessions_for_team(filters, org_id, team, allow_unscoped).await?;
         sort_sessions_newest_first(&mut sessions);
         let total = sessions.len();
+        if let Some(cursor) = list_cursor(filters)? {
+            sessions.retain(|session| cursor.precedes(session));
+        }
         if let Some(prefix_limit) = prefix_limit {
             sessions.truncate(prefix_limit);
         }
@@ -2517,6 +2533,90 @@ fn map_log_level(level: LogLevel) -> SessionLogLevel {
     }
 }
 
+/// How many ended sessions [`SessionCache`] keeps (Hub Hot-Path Performance
+/// L4). Every session that has not ended stays; past this many ended ones,
+/// the one updated longest ago is dropped when another is inserted. The
+/// cache then holds at most the sessions that have not ended plus this many,
+/// whatever the history: before, every session created or listed since the
+/// hub started stayed, with its events and logs.
+pub(crate) const ENDED_SESSIONS_CACHED: usize = 256;
+
+/// The database store's cache of sessions: the fields the `sessions` row does
+/// not hold (the workspace's snapshot provider and mount path, the task's
+/// output and logs), and the sessions created but not yet written (the
+/// create race). Bounded by [`ENDED_SESSIONS_CACHED`].
+///
+/// A session dropped from it has ended and its row is written, so it is read
+/// from the row, as every session is after a hub restart. Reads borrow the
+/// map; inserting is the only way it grows.
+#[derive(Default)]
+pub(crate) struct SessionCache {
+    map: HashMap<String, InternalSession>,
+}
+
+impl std::ops::Deref for SessionCache {
+    type Target = HashMap<String, InternalSession>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl SessionCache {
+    pub(crate) fn insert(
+        &mut self,
+        session_id: String,
+        session: InternalSession,
+    ) -> Option<InternalSession> {
+        let previous = self.map.insert(session_id, session);
+        self.drop_ended_beyond_bound();
+        previous
+    }
+
+    /// The entry of `session_id`, to change in place. A status set through
+    /// it to an ended one counts toward the bound from the next insert.
+    pub(crate) fn get_mut(&mut self, session_id: &str) -> Option<&mut InternalSession> {
+        self.map.get_mut(session_id)
+    }
+
+    pub(crate) fn remove(&mut self, session_id: &str) -> Option<InternalSession> {
+        self.map.remove(session_id)
+    }
+
+    /// Drop the ended sessions updated longest ago, past
+    /// [`ENDED_SESSIONS_CACHED`]. One pass over the cache, which this keeps
+    /// at the sessions that have not ended plus the bound.
+    fn drop_ended_beyond_bound(&mut self) {
+        let ended = self.map.values().filter(|cached| cached.session.status.is_terminal()).count();
+        if ended <= ENDED_SESSIONS_CACHED {
+            return;
+        }
+        let mut by_age = self
+            .map
+            .iter()
+            .filter(|(_, cached)| cached.session.status.is_terminal())
+            .map(|(session_id, cached)| (cached.session.updated_at, session_id.clone()))
+            .collect::<Vec<_>>();
+        by_age.sort_unstable();
+        for (_, session_id) in by_age.into_iter().take(ended - ENDED_SESSIONS_CACHED) {
+            self.map.remove(&session_id);
+        }
+    }
+
+    /// Copies of the cached entries of `session_ids`, and of no other.
+    pub(crate) fn copies_of<'a>(
+        &self,
+        session_ids: impl IntoIterator<Item = &'a str>,
+    ) -> HashMap<String, InternalSession> {
+        session_ids
+            .into_iter()
+            .filter_map(|session_id| {
+                self.map.get(session_id).map(|cached| (session_id.to_string(), cached.clone()))
+            })
+            .collect()
+    }
+}
+
 /// Database-backed session store implementation
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SessionDatabaseAccess {
@@ -2566,7 +2666,7 @@ pub struct DatabaseSessionStore {
     /// The database schema doesn't store all Session fields (like working_copy_mode/snapshot_provider).
     /// This cache preserves the original values from session creation so that get_session returns
     /// the correct configuration rather than hardcoded defaults.
-    sessions: Arc<tokio::sync::RwLock<HashMap<String, InternalSession>>>,
+    sessions: Arc<tokio::sync::RwLock<SessionCache>>,
     /// Sessions [`SessionStore::delete_session`] removed in this process.
     ///
     /// The executor keeps writing lifecycle updates for a session after the
@@ -2693,7 +2793,7 @@ struct UncommittedSessionCache {
     /// Where the row would be, for the dropped-insert check; `None` when the
     /// insert cannot name its tenant (it then fails before writing a row).
     rows: Option<DbSessionStore>,
-    sessions: Arc<tokio::sync::RwLock<HashMap<String, InternalSession>>>,
+    sessions: Arc<tokio::sync::RwLock<SessionCache>>,
     deleted_sessions: Arc<tokio::sync::RwLock<HashSet<String>>>,
     session_task_ids: Arc<tokio::sync::RwLock<HashMap<String, String>>>,
     session_team_ids: Arc<tokio::sync::RwLock<HashMap<String, Option<String>>>>,
@@ -2933,7 +3033,7 @@ impl DatabaseSessionStore {
             broadcasters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             active_sessions: Arc::new(crate::active_session::ActiveSessions::default()),
             observed_timelines: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-            sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            sessions: Arc::new(tokio::sync::RwLock::new(SessionCache::default())),
             deleted_sessions: Arc::new(tokio::sync::RwLock::new(HashSet::new())),
             session_task_ids: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             session_team_ids: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -2999,7 +3099,7 @@ impl DatabaseSessionStore {
             broadcasters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             active_sessions: Arc::new(crate::active_session::ActiveSessions::default()),
             observed_timelines: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-            sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            sessions: Arc::new(tokio::sync::RwLock::new(SessionCache::default())),
             deleted_sessions: Arc::new(tokio::sync::RwLock::new(HashSet::new())),
             session_task_ids: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             session_team_ids: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -3815,8 +3915,10 @@ impl DatabaseSessionStore {
         task_store: &DbTaskStore<'_>,
         org_id: Option<&str>,
     ) -> anyhow::Result<HashMap<String, Session>> {
-        let cached_sessions = self.sessions.read().await.clone();
         let session_ids = records.iter().map(|record| record.id.clone()).collect::<Vec<_>>();
+        // Only the listed rows' entries are copied, never the cache.
+        let cached_sessions =
+            self.sessions.read().await.copies_of(session_ids.iter().map(String::as_str));
         let task_records = task_store.list_by_sessions(&session_ids).await?;
         // Every row's handle in one lookup (Session-Handles.md SH-AREQ6).
         let handle_tenant = Self::tenant_context_for_optional_tenant_id(org_id)?;
@@ -3827,17 +3929,18 @@ impl DatabaseSessionStore {
         )
         .await?;
 
+        // A list reads the cache and never writes it (Hub Hot-Path
+        // Performance L4): it used to cache every row it listed, which grew
+        // the cache to the whole history and took its write lock per list. A
+        // session not cached is read from its row, here and by `get_session`.
+        let mut cached_sessions = cached_sessions;
         let mut sessions_map = HashMap::new();
-        let mut refreshed_cache = HashMap::new();
         for record in records {
             let session_id = record.id.clone();
             let task_record = task_records.get(&session_id).cloned();
-            let has_launch_params = task_record.is_some();
             let mut persisted = Self::record_to_internal_session(record, task_record);
             persisted.session.handle = handles.remove(&session_id);
-            let cached = cached_sessions.get(&session_id).cloned();
-            let was_cached = cached.is_some();
-            let mut internal = if let Some(cached) = cached {
+            let mut internal = if let Some(cached) = cached_sessions.remove(&session_id) {
                 Self::merge_cached_session_with_persisted(cached, persisted)
             } else {
                 persisted
@@ -3847,19 +3950,7 @@ impl DatabaseSessionStore {
                 internal.session.org_id = Some(org_id.to_string());
             }
 
-            sessions_map.insert(session_id.clone(), internal.session.clone());
-            // A row read without its launch parameters has no prompt and no
-            // labels yet. Caching it would pin that empty task: a later merge
-            // keeps the cached task info, so every later read on this replica
-            // — the executor's included — would keep seeing the session
-            // unlabelled after its parameters became visible.
-            if was_cached || has_launch_params {
-                refreshed_cache.insert(session_id, internal);
-            }
-        }
-
-        if !refreshed_cache.is_empty() {
-            self.sessions.write().await.extend(refreshed_cache);
+            sessions_map.insert(session_id, internal.session);
         }
 
         Ok(sessions_map)
@@ -3927,8 +4018,27 @@ impl DatabaseSessionStore {
         )
     }
 
+    /// A copy of every cached session, for the readers of the whole list;
+    /// a page copies only its own ([`SessionCache::copies_of`]).
     async fn cached_sessions_by_id(&self) -> HashMap<String, InternalSession> {
-        self.sessions.read().await.clone()
+        self.sessions.read().await.map.clone()
+    }
+
+    /// The sessions cached and not yet written to the database (the create
+    /// race), of the organization: the cached ids are checked against the
+    /// organization's rows, and only the unwritten ones copied.
+    async fn cache_only_sessions(
+        &self,
+        tenant: &TenantContext,
+    ) -> anyhow::Result<HashMap<String, InternalSession>> {
+        let cached_ids = self.sessions.read().await.keys().cloned().collect::<Vec<_>>();
+        // Classify against every persisted row in the organization, not just
+        // the rows a team sees: a row owned by team A is absent from team B's
+        // scoped query by design, and treating that absence as "cache only"
+        // would re-add team A's warm entry after the scoped query left it out.
+        let persisted = self.db_session_store(tenant).existing_ids(&cached_ids).await?;
+        let unwritten = cached_ids.iter().filter(|session_id| !persisted.contains(*session_id));
+        Ok(self.sessions.read().await.copies_of(unwritten.map(String::as_str)))
     }
 
     pub(crate) fn apply_session_filters(sessions: &mut Vec<Session>, filters: &FilterQuery) {
@@ -6037,16 +6147,7 @@ impl SessionStore for DatabaseSessionStore {
         let active_team = team.and_then(|t| ah_local_db::TeamId::new(t).ok());
         let session_store = self.db_session_store(&tenant).with_team(active_team);
         let task_store = self.db_task_store(&tenant);
-        let cached_sessions = self.cached_sessions_by_id().await;
-        let cached_ids = cached_sessions.keys().cloned().collect::<Vec<_>>();
-        // A persisted row outside the selected team is absent from the scoped
-        // query by design. Classify against the whole organization before
-        // merging so a warm cache copy cannot be mistaken for cache-only.
-        let persisted_cached_ids = self.db_session_store(&tenant).existing_ids(&cached_ids).await?;
-        let mut cache_only_sessions = cached_sessions
-            .into_iter()
-            .filter(|(session_id, _)| !persisted_cached_ids.contains(session_id))
-            .collect::<HashMap<_, _>>();
+        let mut cache_only_sessions = self.cache_only_sessions(&tenant).await?;
         if let Some(task_id) = filters.task_id.as_deref() {
             let cache_only_task_ids = self.session_task_ids.read().await;
             cache_only_sessions.retain(|session_id, _| {
@@ -6120,13 +6221,8 @@ impl SessionStore for DatabaseSessionStore {
         let active_team = team.and_then(|t| ah_local_db::TeamId::new(t).ok());
         let session_store = self.db_session_store(&tenant).with_team(active_team);
         let task_store = self.db_task_store(&tenant);
-        let wanted = session_ids.iter().map(String::as_str).collect::<HashSet<_>>();
-        let cached_sessions = self
-            .cached_sessions_by_id()
-            .await
-            .into_iter()
-            .filter(|(session_id, _)| wanted.contains(session_id.as_str()))
-            .collect::<HashMap<_, _>>();
+        let cached_sessions =
+            self.sessions.read().await.copies_of(session_ids.iter().map(String::as_str));
         let cached_ids = cached_sessions.keys().cloned().collect::<Vec<_>>();
         let persisted_cached_ids = self.db_session_store(&tenant).existing_ids(&cached_ids).await?;
         let cache_only_sessions = cached_sessions
@@ -6180,19 +6276,8 @@ impl SessionStore for DatabaseSessionStore {
         let active_team = team.and_then(|team| ah_local_db::TeamId::new(team).ok());
         let session_store = self.db_session_store(&tenant).with_team(active_team);
         let task_store = self.db_task_store(&tenant);
-        let cached_sessions = self.cached_sessions_by_id().await;
         let cached_team_scopes = self.session_team_ids.read().await.clone();
-        let cached_ids = cached_sessions.keys().cloned().collect::<Vec<_>>();
-        // Classify the create-race cache against every persisted row in the
-        // organization, not just rows visible to the newly selected team. A
-        // row owned by team A is absent from team B's scoped existence query by
-        // design; treating that absence as "cache only" would re-add team A's
-        // warm entry after the correctly scoped SQL query filtered it out.
-        let persisted_cached_ids = self.db_session_store(&tenant).existing_ids(&cached_ids).await?;
-        let cache_only_sessions = cached_sessions
-            .into_iter()
-            .filter(|(session_id, _)| !persisted_cached_ids.contains(session_id))
-            .collect::<HashMap<_, _>>();
+        let cache_only_sessions = self.cache_only_sessions(&tenant).await?;
         let cache_only_task_ids = self.session_task_ids.read().await;
         let cache_only_sessions = if let Some(task_id) = filters.task_id.as_deref() {
             cache_only_sessions
@@ -6218,6 +6303,10 @@ impl SessionStore for DatabaseSessionStore {
         // Handle, manager and parent are evaluated in SQL too, so a filtered
         // page costs its matches, not the table.
         crate::session_list_filters::store_filter(filters, &mut db_filter);
+        // A keyset page reads the index from the cursor on; the count is the
+        // whole list's.
+        let cursor = list_cursor(filters)?;
+        db_filter.after = cursor.as_ref().map(crate::session_list_cursor::Cursor::store_key);
         let persisted_limit = filters.agent.is_none().then_some(prefix_limit).flatten();
         let page = session_store.list_filtered_prefix(&db_filter, persisted_limit).await?;
         let page_record_ids =
@@ -6257,6 +6346,11 @@ impl SessionStore for DatabaseSessionStore {
                 sessions.iter().map(|session| session.id.as_str()),
             )
         };
+        // The sessions only in memory are cut at the cursor as the rows were,
+        // after they are counted.
+        if let Some(cursor) = cursor.as_ref() {
+            sessions.retain(|session| cursor.precedes(session));
+        }
         if let Some(prefix_limit) = prefix_limit {
             sessions.truncate(prefix_limit);
         }
@@ -6337,7 +6431,11 @@ impl SessionStore for DatabaseSessionStore {
         // cannot invert the writer's lock order or retain either guard while
         // evaluating task bindings.
         let cached_team_scopes = self.session_team_ids.read().await.clone();
-        let cached = self.sessions.read().await.clone();
+        let cached = self
+            .sessions
+            .read()
+            .await
+            .copies_of(candidates.iter().map(|(session_id, _)| session_id.as_str()));
         let mut by_task = HashMap::<String, HashSet<String>>::new();
         for (session_id, task_id) in candidates {
             let durable_binding_matches = durable
@@ -8687,6 +8785,74 @@ mod tests {
         Ok(())
     }
 
+    /// Hub Hot-Path Performance L4: the cache holds the sessions that have
+    /// not ended plus at most `ENDED_SESSIONS_CACHED` ended ones, while
+    /// sessions are created, ended and listed; a dropped session is read
+    /// from its row; the sessions that have not ended are never dropped.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_session_cache_never_exceeds_its_bound() -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let tenant = TenantContext::default();
+        let mut running = Vec::new();
+        let mut ended = Vec::new();
+        let bound = |running: usize| running + ENDED_SESSIONS_CACHED;
+        for index in 0..(ENDED_SESSIONS_CACHED * 4) {
+            let mut request = test_request(None);
+            request.prompt = format!("session {index:04}");
+            let session_id = store.create_session(&request).await?.remove(0);
+            if index % 50 == 0 {
+                let mut session = store.get_session(&session_id).await?.expect("created");
+                session.session.status = SessionStatus::Running;
+                store.update_session(&session_id, &session).await?;
+                running.push(session_id);
+            } else {
+                let mut session = store.get_session(&session_id).await?.expect("created");
+                session.session.status = SessionStatus::Completed;
+                store.update_session(&session_id, &session).await?;
+                ended.push(session_id);
+            }
+            if index % 64 == 0 {
+                store
+                    .list_session_prefix_for_team(
+                        &FilterQuery::default(),
+                        tenant.org_id().as_str(),
+                        None,
+                        false,
+                        Some(50),
+                    )
+                    .await?;
+            }
+            let cached = store.sessions.read().await.len();
+            assert!(
+                cached <= bound(running.len()) + 1,
+                "after {index}: {cached} cached, {} running",
+                running.len()
+            );
+        }
+        let cache = store.sessions.read().await;
+        assert!(
+            cache.len() <= bound(running.len()),
+            "{} cached",
+            cache.len()
+        );
+        assert!(
+            running.iter().all(|session_id| cache.contains_key(session_id)),
+            "a session that has not ended stays cached"
+        );
+        let oldest_ended = ended.first().expect("ended sessions").clone();
+        assert!(
+            !cache.contains_key(&oldest_ended),
+            "the oldest ended session is dropped"
+        );
+        drop(cache);
+        let read = store.get_session(&oldest_ended).await?.expect("read from its row");
+        assert_eq!(read.session.status, SessionStatus::Completed);
+        assert_eq!(read.session.task.prompt, "session 0001");
+        Ok(())
+    }
+
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn database_store_session_prefix_decodes_only_requested_persisted_rows()
@@ -8715,16 +8881,9 @@ mod tests {
 
         assert_eq!(snapshot.total, 120);
         assert_eq!(snapshot.sessions.len(), 3);
-        let cached = fresh_store.sessions.read().await;
-        assert_eq!(
-            cached.len(),
-            3,
-            "off-page persisted rows must not be decoded into the live cache"
-        );
-        assert_eq!(
-            cached.keys().collect::<HashSet<_>>(),
-            snapshot.sessions.iter().map(|session| &session.id).collect::<HashSet<_>>(),
-            "only the SQL-bounded prefix should be merged into cache"
+        assert!(
+            fresh_store.sessions.read().await.is_empty(),
+            "a list reads the cache and never fills it (Hub Hot-Path Performance L4)"
         );
         Ok(())
     }

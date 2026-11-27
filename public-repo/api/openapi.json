@@ -15267,6 +15267,13 @@
         "type": "object",
         "description": "Filtering query parameters",
         "properties": {
+          "after": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A keyset page: the sessions after the one this cursor names, in\nplace of `page` and `offset`. The cursor is opaque; a list's\n`nextPage` carries it. A page costs the same wherever it is in the\nlist."
+          },
           "agent": {
             "type": [
               "string",

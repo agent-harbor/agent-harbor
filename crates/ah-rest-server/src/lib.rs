@@ -203,6 +203,7 @@ pub mod session_handles;
 pub mod session_index;
 pub mod session_lifecycle;
 pub mod session_lifecycle_persist;
+pub mod session_list_cursor;
 pub mod session_list_filters;
 pub mod session_presence;
 pub(crate) mod session_prompt;
