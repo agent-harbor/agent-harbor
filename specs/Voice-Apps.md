@@ -11,12 +11,11 @@ last_updated: 2026-11-27
 > **Status:** ☐ Planned, not implemented. The model, the trigger pipeline, speaker gating, voice
 > endpoints, Extension packaging with a setup prompt, characters and child audiences were approved
 > 2026-11-27 by Zahary Karadjov (voice-apps question 2, decisions D1–D3, D5–D7, D11, D13–D17;
-> relayed by voice-mgr). Three parts wait for his answers to voice-apps question 3 and are marked
-> **☐ pending** where they stand: the authority levels and escalation (D10), what the ambient rule
-> does to the desktop's always-on Manager wake (D4), nested triggers, and endpoint health (proposed
-> with mobile-pwa). Where a phone's endpoint
-> mode lives (D9) was decided 2026-11-27 by Zahary Karadjov (mobile-pwa question 2; relayed by
-> voice-mgr). The implementation plan is
+> relayed by voice-mgr). Four parts are marked **☐ pending** where they stand: the authority levels
+> and escalation (D10), what the ambient rule does to the desktop's always-on Manager wake (D4) and
+> nested triggers, which wait for his answers to voice-apps question 3; and endpoint health, proposed
+> with mobile-pwa. Where a phone's endpoint mode lives (D9) was decided 2026-11-27 by Zahary
+> Karadjov (mobile-pwa question 2; relayed by voice-mgr). The implementation plan is
 > [2026-11-27-Voice-Apps](../milestones/2026-11-27-Voice-Apps.milestones.org).
 
 ## Summary
