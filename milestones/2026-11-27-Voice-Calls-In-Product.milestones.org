@@ -52,6 +52,12 @@
   | Voice notes                 | not assigned               | VCP-6               |
   | Real use                    | voice-mgr                  | VCP-8 (VUC-C8)      |
 
+  *What the phone line consumes from VCP-1* (mobile-pwa@voice-mgr, 2026-11-27):
+  the product =IncomingCall= and =CallPanel= (VCP-1c, 1d), the call's page
+  =/calls/{id}= that a push opens (VCP-1e), and response routes a service worker
+  can call for Decline, Later and Text me instead (VCP-1a). Answer always opens
+  the page, because =getUserMedia= needs a document.
+
   *Dependencies.* VCP-S1 and VCP-S2 gate VCP-1. Inside VCP-1, the hub's
   rings (1a) and the engine bridge (1b) run in parallel; the ring (1c) needs
   1a; the call panel (1d) needs 1b and 1c; the verdict review (1e) and the inbox
@@ -109,6 +115,7 @@
     - [ ] The ring store (ringing, then exactly one outcome), =GET /voice/rings= and its SSE stream, and the call-request and urgent-call response routes, in =crates/ah-rest-server=
     - [ ] The first response wins; every later response gets =409= with the outcome and the surface that gave it
     - [ ] The ring ends by itself after =ring_timeout_s=, with outcome =unanswered=
+    - [ ] The response routes accept the session cookie from a service worker's same-origin =fetch=, for the PWA's notification actions (VCP-5)
     - [ ] The rest-client methods (=js-libs/rest-client=)
 
 *** Verification
@@ -159,7 +166,8 @@
 *** Deliverables
     - [ ] The ring toast in the app shell (WCALL-AREQ1), from the ring stream, on every page
     - [ ] One ring across tabs and devices (WCALL-AREQ2): one tab per browser plays the tone and shows the system notification
-    - [ ] Permissions (WCALL-AREQ3)
+    - [ ] Permissions (WCALL-AREQ3), and Answer from a notification through =/calls/{id}?answer=1=
+    - [ ] The product =IncomingCall= in =components/calls/=, its props a superset of the labs component's; the toast wraps it
 
 *** Verification
     - test_name: vcp_1c_ring_component_tests
@@ -181,6 +189,7 @@
 
 *** Deliverables
     - [ ] The call panel (WCALL-AREQ4): state, microphone, activation mode, brief, transcript apart from the assistant's activity, read-back and decisions, Hang up
+    - [ ] The product =CallPanel= in =components/calls/=, its props a superset of the labs component's
     - [ ] The call bar: the call continues across in-app navigation
     - [ ] The developer view of per-turn timings, off by default
 
@@ -200,7 +209,7 @@
    :END:
 
 *** Deliverables
-    - [ ] The verdict after the call, with Confirm, Edit and Discard (WCALL-AREQ5); the inbox item "A verdict to confirm"; the call history page (WCALL-AREQ7)
+    - [ ] The verdict after the call, with Confirm, Edit and Discard (WCALL-AREQ5); the inbox item "A verdict to confirm"; the call history =/calls= and each call's page =/calls/{id}= (WCALL-AREQ7)
     - [ ] The hub's confirm and discard routes, which hand a confirmed verdict to the Manager to relay
 
 *** Verification
