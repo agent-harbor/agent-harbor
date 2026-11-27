@@ -739,6 +739,14 @@ fn test_sandbox_hides_agent_harbor_state() {
 /// sandbox's. The fixture lives under `target/` for the reason
 /// `test_sandbox_hides_agent_harbor_state` gives (a `/tmp` root is hidden
 /// whole and would pass vacuously).
+///
+/// Every socket is bound and connected by a path relative to the fixture
+/// root, on both sides of the sandbox: `sun_path` holds at most 107 bytes on
+/// Linux (<https://man7.org/linux/man-pages/man7/unix.7.html>), and the
+/// absolute path of `run/task-manager/task-manager.sock` under `target/`
+/// passes that in a checkout with a long path, so the test's outcome would
+/// otherwise depend on where the checkout is. A relative name resolves
+/// through the same mounts, so the sandbox's hiding is what is tested.
 #[test]
 #[serial_test::file_serial]
 fn test_sandbox_hides_the_daemon_endpoints_of_a_visible_state_root() {
@@ -751,20 +759,22 @@ fn test_sandbox_hides_the_daemon_endpoints_of_a_visible_state_root() {
     let root = home.path().to_path_buf();
     let leaf = root.join("run").join("task-manager");
     std::fs::create_dir_all(&leaf).expect("run/task-manager");
-    let _control = UnixListener::bind(root.join("daemon.sock")).expect("bind daemon.sock");
-    let _acp = UnixListener::bind(root.join("acp.sock")).expect("bind acp.sock");
-    let _task_manager =
-        UnixListener::bind(leaf.join("task-manager.sock")).expect("bind task-manager.sock");
+    // Relative names keep each socket path short (see the doc comment).
+    // nextest runs each test in a process of its own, so changing this
+    // process's working directory reaches no other test; it is restored below.
+    let previous_cwd = std::env::current_dir().expect("current directory");
+    std::env::set_current_dir(&root).expect("enter the fixture root");
+    const DAEMON_SOCK: &str = "daemon.sock";
+    const ACP_SOCK: &str = "acp.sock";
+    const TASK_MANAGER_SOCK: &str = "run/task-manager/task-manager.sock";
+    let _control = UnixListener::bind(DAEMON_SOCK).expect("bind daemon.sock");
+    let _acp = UnixListener::bind(ACP_SOCK).expect("bind acp.sock");
+    let _task_manager = UnixListener::bind(TASK_MANAGER_SOCK).expect("bind task-manager.sock");
     std::fs::write(root.join("server.pid"), b"{\"pid\":1,\"FIXTURE\":true}").expect("pid file");
     std::fs::write(root.join("visible.txt"), b"VISIBLE").expect("visible");
     // The control: unsandboxed, every endpoint is reachable.
-    for socket in [
-        root.join("daemon.sock"),
-        root.join("acp.sock"),
-        leaf.join("task-manager.sock"),
-    ] {
-        UnixStream::connect(&socket)
-            .unwrap_or_else(|e| panic!("control connect {}: {e}", socket.display()));
+    for socket in [DAEMON_SOCK, ACP_SOCK, TASK_MANAGER_SOCK] {
+        UnixStream::connect(socket).unwrap_or_else(|e| panic!("control connect {socket}: {e}"));
     }
     // SAFETY: nextest runs each test in a process of its own; the sandbox
     // resolves the set from the environment captured before it forks.
@@ -783,17 +793,20 @@ try:
 except OSError:
   print(sys.argv[1]+"=failed")'
         {{
-        python3 -c "$CONNECT" daemon_sock '{r}/daemon.sock'
-        python3 -c "$CONNECT" acp_sock '{r}/acp.sock'
-        python3 -c "$CONNECT" task_manager '{leaf}/task-manager.sock'
-        if [ -S '{r}/daemon.sock' ]; then echo daemon_sock_is_socket=yes; else echo daemon_sock_is_socket=no; fi
-        if [ -S '{r}/acp.sock' ]; then echo acp_sock_is_socket=yes; else echo acp_sock_is_socket=no; fi
+        if cd '{r}'; then echo cd=ok; else echo cd=failed; fi
+        python3 -c "$CONNECT" daemon_sock '{daemon}'
+        python3 -c "$CONNECT" acp_sock '{acp}'
+        python3 -c "$CONNECT" task_manager '{task_manager}'
+        if [ -S '{daemon}' ]; then echo daemon_sock_is_socket=yes; else echo daemon_sock_is_socket=no; fi
+        if [ -S '{acp}' ]; then echo acp_sock_is_socket=yes; else echo acp_sock_is_socket=no; fi
         echo "server_pid=$(cat '{r}/server.pid' 2>/dev/null)"
         echo "visible=$(cat '{r}/visible.txt' 2>/dev/null)"
         }} > '{out}' 2>&1
         "#,
         r = root.display(),
-        leaf = leaf.display(),
+        daemon = DAEMON_SOCK,
+        acp = ACP_SOCK,
+        task_manager = TASK_MANAGER_SOCK,
         out = out.display(),
     );
     let out_dir_str = out_dir.path().to_string_lossy().to_string();
@@ -846,6 +859,7 @@ except OSError:
         .exec_as_pid1();
     // SAFETY: as above.
     unsafe { std::env::remove_var("AH_HOME") };
+    std::env::set_current_dir(&previous_cwd).expect("restore the working directory");
     result.unwrap_or_else(|e| panic!("the sandboxed probe failed to run: {e}"));
 
     let report = std::fs::read_to_string(&out).unwrap_or_default();
@@ -863,6 +877,7 @@ except OSError:
         ("server_pid", ""),
         ("task_manager", "ok"),
         ("visible", "VISIBLE"),
+        ("cd", "ok"),
     ];
     let wrong: Vec<String> = expected
         .iter()

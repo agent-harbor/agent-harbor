@@ -90,7 +90,7 @@ use ah_project_materializer::{
     Isolation, PreparerDirs, PreparerOptions, ProjectMaterializerClient,
     ProjectMaterializerPreparer,
 };
-use ah_session_subset::{CowProvider, SessionSubsetStore};
+use ah_session_subset::{SessionSubsetStore, SubsetOperations};
 use ah_starting_point::branch_maintenance::{BranchMaintenancePolicy, backoff_for_failure};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -99,45 +99,25 @@ use tracing::{debug, info, warn};
 
 use crate::config::{DbLayerSelectors, DeploymentMode, resolve_database_configuration};
 use crate::state::AppState;
+use crate::subset_operations::AhSubsetOperations;
 use crate::workspace_materializers::{builtin_plain_git, server_registry};
 
 /// The status file the worker replaces after every pass, below the state
 /// root.
 pub const STATUS_FILE: &str = "maintenance-status.json";
 
-/// How long an instance lease of the snapshots provider lasts. The preparer
-/// creates no session instance (sessions do), so this bounds only a crashed
-/// preparation's leftovers, which the daemon's reaper then reclaims.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-const PROVIDER_LEASE_SECS: u64 = 3600;
-
-/// The copy-on-write provider preparation captures baselines with: ZFS
-/// through the snapshots daemon, whose resources `owner` (the deployment id)
-/// owns. ZFS is a Linux provider with experimental macOS support, so only
-/// its daemon client is gated to those two.
-///
-/// Known defect: session subsets are not yet wired to the platform's real
-/// providers, the `ah_fs_snapshots::provider_for` selection (AgentHarborFS
-/// on all three operating systems through FUSE, WinFsp or FSKit; Btrfs on
-/// Linux; ZFS on Linux with experimental macOS support). Tracked in
-/// `issues/2026-11-20-session-subsets-select-only-zfs-and-never-agentharborfs-or-btrfs.org`.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn copy_on_write_provider(owner: String) -> Option<Arc<dyn CowProvider>> {
-    Some(Arc::new(ah_session_subset::ZfsDaemonProvider::new(
-        ah_fs_snapshots_daemon::client::DaemonClient::new(),
-        owner,
-        PROVIDER_LEASE_SECS,
+/// The operations preparation captures baselines with (WA3b): `ah snapshot
+/// create` through the `ah` the plain Git materializer runs, so a baseline is
+/// captured by the provider the shared selection picks for its root under the
+/// deployment's `fs-snapshots` setting, on every platform. A root no
+/// copy-on-write provider serves is recorded without a snapshot, with the
+/// reason, and its sessions take the fallback.
+fn subset_operations(
+    materializer: &ProjectMaterializerDescriptor,
+) -> Result<Arc<dyn SubsetOperations>, String> {
+    Ok(Arc::new(AhSubsetOperations::new(
+        crate::named_starting_point_sessions::ah_executable(materializer)?,
     )))
-}
-
-/// Without the ZFS daemon client (Windows included) no provider is wired in
-/// yet, so preparation takes the spec's fallback path, materializing only the
-/// selected closure (`specs/Workspace-Repositories.md` § "Full workspace
-/// starting points and session subsets"). This is the known defect above, not
-/// the design: AgentHarborFS serves Windows through WinFsp.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn copy_on_write_provider(_owner: String) -> Option<Arc<dyn CowProvider>> {
-    None
 }
 
 /// Why a pass ran.
@@ -681,6 +661,7 @@ impl NamedStartingPointMaintenance {
             ..PreparerOptions::default()
         };
         let materializer = self.materializer.clone();
+        let ops = subset_operations(&materializer)?;
         let dirs = self.dirs.clone();
         let root = root.to_path_buf();
         let definition = target.definition.clone();
@@ -697,13 +678,8 @@ impl NamedStartingPointMaintenance {
                 let state = PreparationState::open(&root).map_err(|error| error.to_string())?;
                 let backend =
                     shipped_backend(&state, definition.cache_mode).map_err(|e| e.to_string())?;
-                let owner = std::env::var("AH_DEPLOYMENT_ID")
-                    .ok()
-                    .filter(|id| !id.is_empty())
-                    .unwrap_or_else(|| "ah-local".to_string());
-                let views =
-                    SessionSubsetStore::new(state.subsets_dir(), copy_on_write_provider(owner))
-                        .map_err(|error| error.to_string())?;
+                let views = SessionSubsetStore::new(state.subsets_dir(), Some(ops))
+                    .map_err(|error| error.to_string())?;
                 let client = ProjectMaterializerClient::new(materializer)
                     .map_err(|error| format!("cannot use the plain Git materializer: {error}"))?;
                 let preparer = Preparer::new(
@@ -1023,15 +999,26 @@ mod tests {
         }
     }
 
-    /// Where the snapshots daemon exists, preparation captures baselines on
-    /// ZFS through it; a `None` here would silently send every Unix
-    /// preparation down the slower fallback path. Constructing the provider
-    /// does not contact the daemon, so this runs on any Linux or macOS host.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    /// WA3b: on every platform (no `cfg` gate), preparation captures
+    /// through the composed operations of the materializer's `ah`, never
+    /// through a provider of its own; a materializer that names no
+    /// executable is refused, not sent down the fallback silently. Which
+    /// provider captures is the shared selection's, exercised per provider
+    /// by `wa3b_session_subsets_per_provider_e2e`.
     #[test]
-    fn the_unix_copy_on_write_provider_is_zfs_through_the_daemon() {
-        let provider = copy_on_write_provider("o".to_string())
-            .expect("a Unix host has the ZFS copy-on-write provider");
-        assert_eq!(provider.name(), "zfs");
+    fn wa3b_maintenance_captures_with_the_shared_selection() {
+        let mut materializer =
+            builtin_plain_git().unwrap_or_else(|| ProjectMaterializerDescriptor {
+                id: "plain-git".into(),
+                argv: vec!["/opt/ah/bin/ah".into()],
+                protocol_version: ah_project_materializer::protocol::PROTOCOL_VERSION,
+                config: None,
+                required_capabilities: Vec::new(),
+                origin: ah_project_materializer::registry::DescriptorOrigin::Builtin,
+            });
+        assert!(subset_operations(&materializer).is_ok());
+        materializer.argv.clear();
+        let refused = subset_operations(&materializer).err().expect("refused");
+        assert!(refused.contains("no `ah` executable"), "{refused}");
     }
 }

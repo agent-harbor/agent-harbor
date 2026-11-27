@@ -40,7 +40,8 @@ def test_more_talkers_come_from_a_file(tmp_path):
     ({"id": "Bad Id", "label": "x", "kind": "cascade"}, "id"),
     ({"id": "x", "label": "", "kind": "cascade"}, "label"),
     ({"id": "x", "label": "x", "kind": "gemini"}, "kind"),
-    ({"id": "x", "label": "x", "kind": "cascade", "options": {"language": "bg"}}, "option"),
+    ({"id": "x", "label": "x", "kind": "cascade", "options": {"stt_language": "bg"}}, "option"),
+    ({"id": "x", "label": "x", "kind": "cascade", "options": {"language": "fr"}}, "language"),
     ({"id": "x", "label": "x", "kind": "realtime", "options": {"tts_voice": "a"}}, "option"),
 ])
 def test_a_bad_entry_is_refused_with_what_is_wrong(tmp_path, entry, problem):
