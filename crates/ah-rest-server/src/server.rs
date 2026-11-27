@@ -1099,7 +1099,7 @@ impl Server {
                 )
             },
         );
-        let compression = CompressionLayer::new();
+        let compression = compression_layer();
         let cors = {
             if config.enable_cors {
                 CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any)
@@ -6772,5 +6772,108 @@ mod tests {
             !is_real_hosted(&fixtures),
             "the fixtures path must not select the real-hosted surface"
         );
+    }
+}
+
+/// The response compression of every route (HHP-M2 X6,
+/// `milestones/2026-11-24-Hub-Hot-Path-Performance.milestones.org`): brotli,
+/// gzip or zstd at the codecs' fastest level, not their defaults (brotli's
+/// default compresses a large JSON list for many milliseconds on the async
+/// worker), and never for what is already compressed or must not be
+/// buffered: tower-http's default predicate skips small bodies, images, gRPC
+/// and `text/event-stream` (SSE), and the AHR download
+/// (`application/vnd.ah.ahr`) is skipped too, since a recording's blocks are
+/// brotli already.
+pub(crate) fn compression_layer() -> CompressionLayer<
+    tower_http::compression::predicate::And<
+        tower_http::compression::predicate::DefaultPredicate,
+        tower_http::compression::predicate::NotForContentType,
+    >,
+> {
+    use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate as _};
+    CompressionLayer::new()
+        .quality(tower_http::CompressionLevel::Fastest)
+        .compress_when(DefaultPredicate::new().and(NotForContentType::const_new(
+            ah_rest_api_contract::SESSION_RECORDING_AHR_CONTENT_TYPE,
+        )))
+}
+
+#[cfg(test)]
+mod compression_tests {
+    use axum::{Router, body::Body, http::Request, response::IntoResponse, routing::get};
+    use tower::ServiceExt as _;
+
+    async fn encoding_of(app: Router, path: &str) -> Option<String> {
+        let response = app
+            .oneshot(
+                Request::get(path)
+                    .header("accept-encoding", "br, gzip")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        response
+            .headers()
+            .get("content-encoding")
+            .map(|value| value.to_str().expect("header").to_string())
+    }
+
+    /// HHP-M2 X6: a large JSON body is compressed; the AHR download and an SSE
+    /// stream are not.
+    #[tokio::test]
+    async fn json_is_compressed_and_ahr_and_sse_are_not() {
+        let big = "x".repeat(64 * 1024);
+        let app = Router::new()
+            .route(
+                "/json",
+                get({
+                    let big = big.clone();
+                    move || async move {
+                        (
+                            [("content-type", "application/json")],
+                            format!("{{\"a\":\"{big}\"}}"),
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/ahr",
+                get({
+                    let big = big.clone();
+                    move || async move {
+                        (
+                            [(
+                                "content-type",
+                                ah_rest_api_contract::SESSION_RECORDING_AHR_CONTENT_TYPE,
+                            )],
+                            big,
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/sse",
+                get(move || async move {
+                    (
+                        [("content-type", "text/event-stream")],
+                        format!("data: {big}\n\n"),
+                    )
+                        .into_response()
+                }),
+            )
+            .layer(super::compression_layer());
+        assert!(
+            encoding_of(app.clone(), "/json").await.is_some(),
+            "JSON is compressed"
+        );
+        assert_eq!(
+            encoding_of(app.clone(), "/ahr").await,
+            None,
+            "the AHR download is not"
+        );
+        assert_eq!(encoding_of(app, "/sse").await, None, "SSE is not");
     }
 }
