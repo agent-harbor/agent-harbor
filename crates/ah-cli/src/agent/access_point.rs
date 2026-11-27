@@ -3537,8 +3537,16 @@ impl AccessPointArgs {
         // gateway-ownership claim succeeds.
         if let Some(db) = database.as_deref() {
             let node_id = gateway_node_id();
+            // Registered while the clients that waited for this start
+            // arrive: a busy database is waited out (retried with backoff,
+            // logged), never a reason to exit; another error still is.
             ah_local_db::ServerNodeStore::new(db.pool())
-                .register(&node_id, env!("CARGO_PKG_VERSION"), &local_addr.to_string())
+                .register_retrying_while_busy(
+                    &node_id,
+                    env!("CARGO_PKG_VERSION"),
+                    &local_addr.to_string(),
+                    ah_local_db::BusyBackoff::default(),
+                )
                 .await
                 .context("register executor-gateway node in durable state")?;
             let heartbeat_pool = db.pool().clone();
