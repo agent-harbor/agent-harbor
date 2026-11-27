@@ -195,6 +195,13 @@ export interface HeightChangeOptions {
    * comes and goes mid-way and the content does not reflow.
    */
   clip?: HTMLElement | undefined;
+  /**
+   * Called whenever the box shows a size it may animate away from: when a
+   * change has settled, and mid-way just before a change interrupts it. A
+   * layout that pins one edge re-pins it here, where it is on screen, so
+   * the next change moves only the other edge.
+   */
+  holdEdge?: (() => void) | undefined;
 }
 
 /**
@@ -231,6 +238,7 @@ export function animateHeightChanges(
   const settle = () => {
     state.running = undefined;
     unclip();
+    options.holdEdge?.();
     shown = heightOf(target);
     const waiters = state.waiters.splice(0);
     for (const fn of waiters) fn();
@@ -252,6 +260,7 @@ export function animateHeightChanges(
     const previous = state.running;
     state.running = undefined;
     if (previous) {
+      options.holdEdge?.();
       previous.onfinish = null;
       previous.cancel();
     }

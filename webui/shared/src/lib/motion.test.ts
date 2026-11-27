@@ -239,7 +239,7 @@ describe('the motion helper (lib/motion.ts)', () => {
 });
 
 /** A box and its content for animateHeightChanges, without a layout engine. */
-function fakeBox() {
+function fakeBox(holdEdge?: () => void) {
   let observerCallback: ((entries: { target: unknown }[]) => void) | undefined;
   vi.stubGlobal(
     'ResizeObserver',
@@ -304,7 +304,7 @@ function fakeBox() {
   const stop = animateHeightChanges(
     box as unknown as HTMLElement,
     content as unknown as HTMLElement,
-    { clip: clip as unknown as HTMLElement },
+    { clip: clip as unknown as HTMLElement, holdEdge },
   );
   // The observer's first report: where it starts.
   observerCallback!([{ target: content }, { target: box }]);
@@ -353,13 +353,19 @@ describe('animateHeightChanges (Design-System.md "Motion" → Size changes)', ()
   it('reverses mid-way from the height on screen, without a jump', () => {
     stubPage({});
     setMotionSetting('on');
-    const { box, clip, animations, contentChanged } = fakeBox();
+    // The pinned edge is re-pinned where it shows, mid-way and once settled.
+    const holdEdge = vi.fn();
+    const { box, clip, animations, contentChanged, finish } = fakeBox(holdEdge);
     contentChanged(300);
+    expect(holdEdge).not.toHaveBeenCalled();
     box.onScreen = 180;
     contentChanged(100);
+    expect(holdEdge).toHaveBeenCalledOnce();
     expect(animations[0]!.cancelled).toBe(true);
     expect(animations[1]!.keyframes).toEqual([{ height: '180px' }, { height: '100px' }]);
     expect(clip.style.overflowY).toBe('auto');
+    finish();
+    expect(holdEdge).toHaveBeenCalledTimes(2);
   });
 
   it('is instant while motion is off, and what waits for it runs after the change is laid out', () => {

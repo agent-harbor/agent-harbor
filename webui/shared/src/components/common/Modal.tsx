@@ -152,9 +152,11 @@ export function Modal(props: ModalProps): JSX.Element {
       if (panel && !panel.contains(document.activeElement)) panel.focus({ preventScroll: true });
     });
     if (props.animateSize && panel && content) {
-      onCleanup(animateHeightChanges(panel, content, { clip: body }));
-      // Opened centred; from the first frame on, the top stays there.
+      // Opened centred; from the first frame on, the top stays where it is
+      // on screen (re-pinned after each change, as the bottom margin may
+      // have pushed it up).
       const pin = () => setPinnedTop(topSpacer?.getBoundingClientRect().height);
+      onCleanup(animateHeightChanges(panel, content, { clip: body, holdEdge: pin }));
       if (typeof requestAnimationFrame === 'function') requestAnimationFrame(pin);
       else pin();
     }
