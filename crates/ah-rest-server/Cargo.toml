@@ -188,6 +188,9 @@ ah-rest-api-contract = { workspace = true }
 # session-view store and the snapshots daemon's ZFS provider
 # (`named_starting_point_maintenance`).
 ah-session-subset = { workspace = true }
+# VAM-M1: the VCS activity metrics consumer of the repository state fetcher
+# (`vcs_activity_consumer`).
+ah-vcs-activity = { workspace = true }
 
 # HTTP client for internal calls
 ah-composer-complete = { workspace = true }

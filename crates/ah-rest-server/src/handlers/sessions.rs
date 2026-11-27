@@ -3070,7 +3070,7 @@ impl RecorderProcesses {
     }
 
     /// The sessions whose recorders run.
-    fn session_ids(&self) -> HashSet<String> {
+    pub(crate) fn session_ids(&self) -> HashSet<String> {
         self.recorders
             .iter()
             .filter_map(|(_, cmdline)| agent_record_session_id_arg(cmdline))
@@ -3093,6 +3093,14 @@ static RECORDER_TABLE_REFRESH: std::sync::LazyLock<tokio::sync::Mutex<()>> =
 /// A background refresh is queued ([`recorder_processes_without_waiting`]).
 static RECORDER_TABLE_REFRESH_QUEUED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// The recorders of the table walked last, however old, without asking for
+/// a walk: for a reader that may be a moment late, such as a watch card
+/// (HHP-M4 F8.1), so it never waits for a walk nor adds one. The readers
+/// that need a current table ([`recorder_processes`]) keep it walked.
+pub(crate) fn last_recorder_processes() -> Arc<RecorderProcesses> {
+    latest_recorder_processes()
+}
 
 fn latest_recorder_processes() -> Arc<RecorderProcesses> {
     Arc::clone(&RECORDER_TABLE.read().unwrap_or_else(std::sync::PoisonError::into_inner))
@@ -3165,7 +3173,8 @@ thread_local! {
 /// Walks of the process table for recorders (tests only): all of them, and
 /// those made anywhere but the blocking pool.
 #[cfg(test)]
-static RECORDER_TABLE_WALKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static RECORDER_TABLE_WALKS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
 static RECORDER_TABLE_WALKS_OFF_BLOCKING_POOL: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);

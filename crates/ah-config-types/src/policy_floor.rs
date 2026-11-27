@@ -1579,6 +1579,49 @@ security_critical_keys! {
         // absent floor: the built-in default (90d) stands.
         AbsentFloor::LowerScopeStands,
         GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] enabled` (`specs/Configuration.md`
+    /// § "`[vcs-activity-metrics]` Section", VAM-M1): whether the daemon
+    /// counts every author's commits and lines from the fetcher's mirrors.
+    /// `host` scope (`specs/VCS-Activity-Metrics.md` § "Configuration"): the
+    /// daemon computes one set of counts for the whole host, so a repository
+    /// must neither switch counting on (it reads private repositories and
+    /// named people) nor off. Read by the daemon only from the system,
+    /// managed and user files (`crate::host_section`).
+    VcsActivityMetricsEnabled => "vcs-activity-metrics.enabled",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (off) stands.
+        AbsentFloor::LowerScopeStands,
+        // The counts are the user's own; a third-party grant adds nothing.
+        GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] include-repos`: the repositories counted. A
+    /// repository must not widen it.
+    VcsActivityMetricsIncludeRepos => "vcs-activity-metrics.include-repos",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (every repository) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] exclude-repos`: the repositories never
+    /// counted. A repository must not empty the user's exclusions.
+    VcsActivityMetricsExcludeRepos => "vcs-activity-metrics.exclude-repos",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (none) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] max-commits-per-pass`: the most commits one
+    /// pass reads. A repository must not raise the load a pass puts on the
+    /// machine.
+    VcsActivityMetricsMaxCommitsPerPass => "vcs-activity-metrics.max-commits-per-pass",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (2000) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics] min-pass-interval`: the least time between
+    /// passes. A repository must not make passes run at the floor.
+    VcsActivityMetricsMinPassInterval => "vcs-activity-metrics.min-pass-interval",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (5m) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
     /// `[intents.from-links] session-popup` (`specs/Intents.md` § Open a
     /// session popup, INT-AREQ4's one named exception): whether a
     /// `session/<id>/popup/<popup>` link from the operating system's URL
@@ -3030,7 +3073,9 @@ mod tests {
         // and 14 repository-fetcher keys (the whole `[repository-fetcher]`
         // section — Repository-State-Fetcher RSF-M1 stage 4) and 2 badge
         // detector keys (the whole `[badges]` section — badge M6, D7) and 1
-        // intents key (`intents.from-links.session-popup` — Intents D3).
+        // intents key (`intents.from-links.session-popup` — Intents D3) and
+        // 5 VCS activity metrics keys (the `[vcs-activity-metrics]` keys
+        // VAM-M1 reads).
         assert_eq!(
             10 + 3
                 + 5
@@ -3056,10 +3101,11 @@ mod tests {
                 + 2
                 + 14
                 + 2
-                + 1,
-            113
+                + 1
+                + 5,
+            118
         );
-        assert_eq!(SecurityCriticalKey::ALL.len(), 113);
+        assert_eq!(SecurityCriticalKey::ALL.len(), 118);
 
         let mut seen: Vec<&str> = Vec::new();
         for key in SecurityCriticalKey::ALL {
@@ -3853,6 +3899,24 @@ mod tests {
             ),
             (
                 K::BadgesMergeDetectorLookback,
+                AbsentFloor::LowerScopeStands,
+            ),
+            // VAM-M1: as the fetcher's keys.
+            (K::VcsActivityMetricsEnabled, AbsentFloor::LowerScopeStands),
+            (
+                K::VcsActivityMetricsIncludeRepos,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::VcsActivityMetricsExcludeRepos,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::VcsActivityMetricsMaxCommitsPerPass,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::VcsActivityMetricsMinPassInterval,
                 AbsentFloor::LowerScopeStands,
             ),
             // Intents D3: the default `open` is the weaker rung.
