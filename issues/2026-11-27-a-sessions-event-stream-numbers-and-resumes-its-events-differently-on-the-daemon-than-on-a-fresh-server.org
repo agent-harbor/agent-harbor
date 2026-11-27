@@ -1,0 +1,49 @@
+#+TITLE: A session's event stream numbers and resumes its events differently on the daemon than on a fresh server
+
+* Issue
+  :PROPERTIES:
+  :status: open -- observed; root cause not determined
+  :recorded: 2026-11-27
+  :observed_in: home-pc, the per-user daemon (ah 0.6.17-dev, release channel), against a fresh server of the same build; measured by ctf-live via the ctf-proto manager (Note 455)
+  :area: crates/ah-rest-server/src/handlers/sessions.rs (=/sessions/{id}/events=, =/events/history=), the session event hub and its ring buffer
+  :milestone: milestones/2026-11-03-Front-End-Surfaces.milestones.org (FES-AREQ9)
+  :spec: specs/REST-Service/API.md (the event hub's "Late joiners" rule; § Paginated Event History)
+  :END:
+
+* Observed
+
+  - *On a fresh server* a session numbers its events from 1, and a resume
+    (=Last-Event-ID= = n) resends nothing at or before n.
+  - *On home-pc's daemon* each session starts with one event that carries no
+    =id= but is counted by =/events/history=, and a resume resends the
+    cursor's own event, again without an =id=.
+
+* Expected
+
+  =specs/REST-Service/API.md=, "Late joiners", already decides this:
+  - a subscriber names the last sequence number it holds (SSE
+    =Last-Event-ID=);
+  - the handover from history to live has "no gap and no duplicate";
+  - events are de-duplicated by sequence number.
+
+  So every event of a session's stream carries its sequence number as its
+  =id=, history counts exactly the events the stream numbers, and a resume
+  after =n= delivers =n+1= onwards. The fresh server's behaviour is the
+  intended one. What the spec does not say outright, and should, is that no
+  event is ever sent without an =id=, the first one included. A client
+  cannot de-duplicate an event it cannot name.
+
+* Evidence
+
+  - Observed by ctf-live, 2026-11-27, on home-pc's daemon at =127.0.0.1:3005=
+    and on a fresh server of the same build, and relayed as Note 455.
+  - The daemon runs the release 0.6.17 build of 2026-11-25. Before fixing,
+    reproduce on current =agents=: the event hub may have changed since.
+
+* Hypotheses
+
+  1. The daemon's sessions begin with an event written before the session's
+     sequence counter starts (a launch-time =session_metadata= or status
+     event), which the stream sends without an id while history counts it.
+  2. The resume path treats =Last-Event-ID= as inclusive, re-sending the
+     cursor's event, and drops the id it re-sends.

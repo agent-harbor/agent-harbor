@@ -112,5 +112,21 @@
 
     The index keeps them, and =session_from_fleet= lists them, so a fleet
     session shows what its server shows and says what is withheld.
+  - *A fleet session's history (item 7):*
+    - Observed by ctf-live on home-pc's daemon, 2026-11-27, and relayed as
+      Note 455. Completed session =30c21805-7db7-4b6e-96be-3fa05d1657d7= is
+      listed by =GET /api/v1/sessions=, but =/events/history= answers =404=
+      and its event stream sends one frame.
+    - It is a fleet session (=agentHarbor.server: macbook-2012=). The daemon
+      answers its =/events= from the index alone, one =status= frame per
+      change, and has no relay for =/events/history=.
+    - The REST API says a historic session's history is rebuilt from its
+      recordings, and those recordings are on the hub.
+    - Fix: on the daemon, =/events/history= of a fleet session is the
+      server's own, read over the daemon's connection, as
+      =GET /api/v1/sessions/{id}= already is.
+    - Fix: its =/events= replays the server's stream while a local surface
+      follows it, the session raised to its full stream (the elevation the
+      terminal panel already uses), instead of index-only status frames.
   - *A stale index (hypothesis 1):* waits for the operator's approval of a
     resync that reads only active and recently changed sessions.
