@@ -18,10 +18,12 @@ Spec: [WebUI-PRD.md → Home: the Conversation Page](../../WebUI-PRD.md#home-the
 (WHOME-AREQ1–9),
 [TDP-AREQ17](../../WebUI-Task-Details-Page.md#tdp-areq17-a-manager-conversation-is-a-chat-with-the-changes-sidebar),
 [Header model](../../WebUI-Task-Details-Page.md#header-model-shared-by-tdp-areq2-5-6-8-9).
-Code: `pages/home/HomePageView.tsx`, `home-page-vm.ts`,
-`components/task-details/ConversationTurnCard.tsx`. Stories:
-`src/stories/pages/Home.stories.tsx` (`Pages/Home`, 14 stories) and
-`ConversationTurnCard.stories.tsx` (`Home/Conversation turn`).
+Code: `pages/home/HomePageView.tsx`, `home-page-vm.ts` (`feedTurns`: the
+turns as the feed draws them), `components/task-details/ConversationFeed.tsx`
+and `lib/conversation-events.ts` (a conversation drawn by the agent activity
+feed, [activity-feed.md](activity-feed.md)). Stories:
+`src/stories/pages/Home.stories.tsx` (`Pages/Home`, 14 stories). The turns
+have no component or story of their own: they are the feed's rows.
 
 ## 1. Purpose and top workflows
 
@@ -104,9 +106,19 @@ bar and Go's tooltip, and added completion and rapid fire, HOME-48/49.)
 
 ### 2.3 Manager conversation (`pages-home--conversation`, `…--with-changes-sidebar`)
 
-Turns are the feed's rows (`ConversationTurnCard` → `ActivityCard`): avatar
-(Y in the user colour, M for the Manager), the speaker in bold, the serving
-fork in mono, the Markdown text; every other row has a faint tint.
+The conversation is drawn by the agent activity feed itself, the one the
+task page uses (`ConversationFeed` → `ActivityFeed`, the operator 2026-11-26:
+retire the alternatives, one agent activity interface): the operator's turns
+are the feed's `self` bubbles, the Manager's turns its agent prose, a
+`system` turn (a notice the server writes, such as "The Manager could not
+answer turn 3") its centred system divider. Times, author marks, Markdown,
+clamping, follow-the-bottom, Jump to latest and the row menu are the feed's
+(FEED-\*). The Manager's last reply is a message, never the feed's
+"Completed" summary. The feed scrolls inside the centre column; the event
+row (HOME-22) leads it, and "The Manager is working on it…" (HOME-18) sits
+under it, above the input. The fork that served a turn is not shown on the
+turn: the conversation's forks are in the tree and the top bar's live-fork
+link (`home-live-fork`).
 
 - **HOME-12** Authors are told apart by the feed's author colour coding
   ([activity-feed.md](activity-feed.md); operator, 2026-11-21): you, the
@@ -124,7 +136,9 @@ fork in mono, the Markdown text; every other row has a faint tint.
   blocks and tables may use the full width.
 - **HOME-16** Turns from two forks read as one chat: no separator or header
   per fork beyond the quiet fork id (TDP-AREQ17).
-- **HOME-17** Citations (`home-conversation-turn--with-citations`) are chips
+- **HOME-17** Citations (the feed's `CitationChips`, under a message's text;
+  the Manager API sends none yet, provider chats in the task page's chat
+  history view do) are chips
   under the text, 12 px, wrapping, each ≥ 24 px high, with the spec/file name
   readable and a hover state.
 - **HOME-18** Awaiting a reply: "The Manager is working on it…" as a feed
@@ -306,9 +320,6 @@ Launch, from [modals-and-popups.md](modals-and-popups.md)).
 | `pages-home--left-sidebar-maximized`           | tree maximized to cards, top/status bar unchanged | 1600, 1920            | dark, light |
 | `pages-home--changes-sidebar-maximized`        | changes sidebar maximized                         | 1600, 1920            | dark, light |
 | `pages-home--no-changes-sidebar`               | right-column placeholder in user language         | 1280                  | dark, light |
-| `home-conversation-turn--yours`                | your turn: user colour, no wasted header row      | component             | dark, light |
-| `home-conversation-turn--manager`              | Manager turn with model mark                      | component             | dark, light |
-| `home-conversation-turn--with-citations`       | citation chips                                    | component             | dark, light |
 
 Stories needed (names proposed; the capture-tooling agent adds them):
 

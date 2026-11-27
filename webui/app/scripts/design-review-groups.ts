@@ -165,8 +165,6 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
       'pages-home--advanced-launch-open',
       { id: 'components-workspaceswitcher--dropdown-open', sizes: COMPONENT },
       { id: 'components-workspaceswitcher--with-index-counters', sizes: COMPONENT },
-      { id: 'components-layout-accountmenu--local-mode-open', sizes: COMPONENT },
-      { id: 'components-layout-accountmenu--platform-mode-open', sizes: COMPONENT },
       { id: 'task-feed-launchoptionsmodal--with-extras', sizes: COMPONENT },
       { id: 'task-details-sessionbreadcrumbs--dropdown-open', sizes: COMPONENT },
       { id: 'task-details-outputinspectionmodal--build-failure', sizes: COMPONENT },
@@ -282,8 +280,8 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
       // Avatars and model marks.
       'shell-top-bar--task-page-six-agents',
       'task-details-sessionbreadcrumbs--with-active-agents',
-      'home-conversation-turn--yours',
-      'home-conversation-turn--manager',
+      // A conversation's turns are the activity feed's rows (its bubbles and marks).
+      'pages-home--conversation',
       // Buttons, icon buttons and inputs.
       'task-details-instructionscard--full-featured-session',
       'shell-top-bar--status-bar-row',
@@ -472,7 +470,7 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
   'states-home': {
     description: 'the home page: new, open, loading, empty, error, not found, notices, sidebars',
     sizes: ALL,
-    entries: [{ title: 'Pages/Home' }, { title: 'Home/Conversation turn', sizes: COMPONENT }],
+    entries: [{ title: 'Pages/Home' }],
   },
 
   // specs/Design-System/WebUI/workspace-index.md section 9.
@@ -527,17 +525,15 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
       { id: 'pages-home--advanced-launch-open', sizes: PAGE_SIZES },
       { title: 'Task Feed/LaunchOptionsModal' },
       { title: 'Task Details/OutputInspectionModal' },
-      { title: 'Components/Layout/ChannelOnboardingWizard' },
     ],
   },
 
   'states-settings': {
-    description: 'Settings, the account limits, extras editors, channel settings',
+    description: 'Settings, the account limits, extras editors',
     sizes: PAGE_SIZES,
     entries: [
       { title: 'Pages/Settings' },
       { title: 'Components/Settings/ExtrasDefaultEditors', sizes: COMPONENT },
-      { title: 'Components/Portal/ChannelSettings', sizes: COMPONENT },
     ],
   },
 
@@ -550,11 +546,7 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
   'states-arena-leaderboard': {
     description: 'Arena mode and the Leaderboard',
     sizes: PAGE_SIZES,
-    entries: [
-      { title: 'Pages/Arena' },
-      { title: 'Pages/Leaderboard' },
-      { title: 'Components/ArenaModePicker', sizes: COMPONENT },
-    ],
+    entries: [{ title: 'Pages/Arena' }, { title: 'Pages/Leaderboard' }],
   },
 
   'states-portal-admin': {

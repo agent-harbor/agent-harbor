@@ -321,6 +321,7 @@ import type {
   ActivityLink,
 } from '@agent-harbor/webui-shared/viewmodel/activity-strip-vm';
 import type { ChatHistorySessionDetailDto } from './history-types';
+import { chatHistoryTurns } from './chat-history-turns';
 import { createWorkspaceSidebarVM } from '../../components/sidebar/workspace-sidebar-vm';
 import type { TaskDetailsServices } from './services';
 import type { SidebarTabId } from '../../components/changes-sidebar/changes-vm';
@@ -1390,6 +1391,8 @@ export function createTaskDetailsPageVM(
   const [historyReadGeneration, setHistoryReadGeneration] = createSignal(0);
   const [activeChatSession, setActiveChatSession] =
     createSignal<ChatHistorySessionDetailDto | null>(null);
+  /** The chat's turns as the activity feed draws them (`ConversationFeed`). */
+  const activeChatTurns = createMemo(() => chatHistoryTurns(activeChatSession()?.turns ?? []));
 
   // Fetch the decrypted chat session when the route id resolves to a chat session.
   createEffect(() => {
@@ -2644,6 +2647,7 @@ export function createTaskDetailsPageVM(
     api: services.api,
     events: services.events,
     activeChatSession,
+    activeChatTurns,
     branchOptions,
     forkTitleName,
     capabilities,

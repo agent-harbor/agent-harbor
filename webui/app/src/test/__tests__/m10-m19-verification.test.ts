@@ -17,12 +17,10 @@
  * - test_click_to_branch_hover: Branch point hover detection
  * - test_edit_previous_prompt: Edit previous prompt functionality
  *
- * **M15 - Context Indicator, Model Performance, File Context, Tool Config, Attachments**
+ * **M15 - Context Indicator, Model Performance, Tool Config**
  * - test_context_indicator_updates_on_fork: Context indicator fork updates
  * - test_model_performance_tps_calculation: TPS and response time metrics
- * - test_file_context_line_range_selection: Line range selection for file context
  * - test_tool_config_preset_save_load: Tool configuration preset persistence
- * - test_attachment_drag_drop_state: Attachment manager drag/drop state
  *
  * **M16 - Auto-Follow Pause/Resume Behavior**
  * - test_auto_follow_pauses_on_scroll_up: Auto-follow pauses when user scrolls
@@ -54,22 +52,11 @@ import {
 } from '@agent-harbor/webui-shared/viewmodel/activity-timeline-vm';
 
 import {
-  FileContextSelectorVM,
-  type FileContextConfig,
-  type FileEntry,
-} from '@agent-harbor/webui-shared/viewmodel/file-context-selector-vm';
-
-import {
   ToolConfigurationVM,
   type ToolConfigurationConfig,
   type Tool,
   type ToolCategory,
 } from '@agent-harbor/webui-shared/viewmodel/tool-configuration-vm';
-
-import {
-  AttachmentManagerVM,
-  type AttachmentManagerConfig,
-} from '@agent-harbor/webui-shared/viewmodel/attachment-manager-vm';
 
 // =============================================================================
 // Test Fixtures
@@ -118,38 +105,6 @@ function createTimelineConfig(overrides?: Partial<ActivityTimelineConfig>): Acti
 }
 
 /**
- * Creates a file entry for testing.
- */
-function createFile(
-  path: string,
-  sizeBytes: number,
-  options?: { lineCount?: number; content?: string },
-): FileEntry {
-  return {
-    path,
-    sizeBytes,
-    lineCount: options?.lineCount,
-    content: options?.content,
-  };
-}
-
-/**
- * Creates a file context config.
- */
-function createFileContextConfig(overrides?: Partial<FileContextConfig>): FileContextConfig {
-  return {
-    availableFiles: [
-      createFile('src/main.ts', 4000, { lineCount: 100 }),
-      createFile('src/utils/helpers.ts', 2000, { lineCount: 50 }),
-      createFile('README.md', 8000, { lineCount: 200 }),
-    ],
-    onSelectionChange: () => {},
-    tokenEstimationFactor: 4,
-    ...overrides,
-  };
-}
-
-/**
  * Creates a tool for testing.
  */
 function createTool(
@@ -180,21 +135,6 @@ function createToolConfig(overrides?: Partial<ToolConfigurationConfig>): ToolCon
     ],
     onEnabledToolsChange: () => {},
     defaultEnabledTools: ['read', 'bash'],
-    ...overrides,
-  };
-}
-
-/**
- * Creates an attachment manager config.
- */
-function createAttachmentManagerConfig(
-  overrides?: Partial<AttachmentManagerConfig>,
-): AttachmentManagerConfig {
-  return {
-    maxTotalSizeBytes: 10 * 1024 * 1024, // 10MB
-    maxAttachmentCount: 10,
-    allowedTypes: ['image/png', 'image/jpeg', 'text/plain'],
-    onAttachmentsChange: () => {},
     ...overrides,
   };
 }
@@ -547,7 +487,7 @@ describe('M14: Click-to-Branch and Edit Previous Prompt', () => {
 // M15: Context Indicator, Model Performance, File Context, Tool Config Tests
 // =============================================================================
 
-describe('M15: Context Indicator, Model Performance, File Context, Tool Config, Attachments', () => {
+describe('M15: Context Indicator, Model Performance, Tool Config', () => {
   describe('Context Indicator Updates on Fork', () => {
     it('test_context_indicator_updates_on_fork: verifies context recalculates with fork', () => {
       // Note: The context indicator itself doesn't directly track fork state,
@@ -578,52 +518,6 @@ describe('M15: Context Indicator, Model Performance, File Context, Tool Config, 
         'card-4',
         'card-5',
       ]);
-    });
-  });
-
-  describe('File Context Line Range Selection', () => {
-    it('test_file_context_line_range_selection: verifies line range selection and token impact', () => {
-      // Arrange
-      const vm = new FileContextSelectorVM(
-        createFileContextConfig({
-          maxTokenBudget: 10000,
-        }),
-      );
-
-      // Select a file
-      vm.toggleFile('src/main.ts');
-      expect(vm.getInclusionMode('src/main.ts')).toBe('full');
-
-      // Act: Enable line range mode and set a range
-      vm.setLineRangeSelectionEnabled(true);
-      vm.openLineRangePicker('src/main.ts');
-      expect(vm.activeLineRangePicker).toBe('src/main.ts');
-
-      vm.setLineRange('src/main.ts', 10, 50);
-
-      // Assert: Inclusion mode changed to range
-      const strategy = vm.getInclusionStrategy('src/main.ts');
-      expect(strategy?.mode).toBe('range');
-      expect(strategy?.lineRange?.start).toBe(10);
-      expect(strategy?.lineRange?.end).toBe(50);
-
-      // Verify token impact calculation
-      const impact = vm.calculateTokenImpact('src/main.ts');
-      expect(impact.fullFileTokens).toBe(1000); // 4000 bytes / 4
-      // 41 lines of 100 = 41% of file = 410 tokens
-      expect(impact.selectedTokens).toBe(410);
-    });
-
-    it('test_file_context_invalid_line_range: verifies validation of line ranges', () => {
-      // Arrange
-      const vm = new FileContextSelectorVM(createFileContextConfig());
-      vm.toggleFile('src/main.ts');
-
-      // Act & Assert: Invalid start line (< 1)
-      expect(() => vm.setLineRange('src/main.ts', 0, 50)).toThrow();
-
-      // Act & Assert: Invalid range (end < start)
-      expect(() => vm.setLineRange('src/main.ts', 50, 10)).toThrow();
     });
   });
 
@@ -699,75 +593,6 @@ describe('M15: Context Indicator, Model Performance, File Context, Tool Config, 
       // Assert: Cannot delete built-in
       expect(deleted).toBe(false);
       expect(vm.getPreset('builtin-1')).toBeDefined();
-    });
-  });
-
-  describe('Attachment Drag Drop State', () => {
-    it('test_attachment_drag_drop_state: verifies drag/drop state transitions', () => {
-      // Arrange
-      const vm = new AttachmentManagerVM(createAttachmentManagerConfig());
-
-      // Initially not in drag mode
-      expect(vm.dragActive).toBe(false);
-
-      // Act: Activate drag mode (simulating drag enter)
-      vm.setDragActive(true);
-
-      // Assert: Drag mode active
-      expect(vm.dragActive).toBe(true);
-
-      // Act: Deactivate drag mode (simulating drag leave or drop)
-      vm.setDragActive(false);
-
-      // Assert: Drag mode inactive
-      expect(vm.dragActive).toBe(false);
-    });
-
-    it('test_attachment_batch_selection: verifies batch selection mode', () => {
-      // Arrange: Use a config that allows text/plain
-      const vm = new AttachmentManagerVM(
-        createAttachmentManagerConfig({
-          allowedTypes: ['image/png', 'image/jpeg', 'text/plain'],
-        }),
-      );
-
-      // Add some attachments using addPastedImage (which adds with preview)
-      // We'll use an image type since it's simpler for synchronous testing
-      const result1 = vm.addPastedImage('data:image/png;base64,abc123', 'image/png');
-      const result2 = vm.addPastedImage('data:image/png;base64,def456', 'image/png');
-      const result3 = vm.addPastedImage('data:image/png;base64,ghi789', 'image/png');
-
-      expect(result1.success).toBe(true);
-      expect(result2.success).toBe(true);
-      expect(result3.success).toBe(true);
-
-      // Get the attachment IDs
-      const attachments = vm.attachments;
-      expect(attachments).toHaveLength(3);
-      const att1Id = attachments[0]!.id;
-      const att2Id = attachments[1]!.id;
-      const att3Id = attachments[2]!.id;
-
-      // Act: Enable batch selection mode
-      vm.setBatchSelectMode(true);
-      expect(vm.batchSelectMode).toBe(true);
-
-      // Select some attachments
-      vm.toggleSelection(att1Id);
-      vm.toggleSelection(att3Id);
-
-      // Assert: Selected items tracked
-      expect(vm.selectedAttachmentIds).toContain(att1Id);
-      expect(vm.selectedAttachmentIds).toContain(att3Id);
-      expect(vm.selectedAttachmentIds).not.toContain(att2Id);
-      expect(vm.selectedCount).toBe(2);
-
-      // Act: Remove selected
-      vm.removeSelected();
-
-      // Assert: Only unselected remains
-      expect(vm.attachments).toHaveLength(1);
-      expect(vm.attachments[0]?.id).toBe(att2Id);
     });
   });
 });
@@ -919,7 +744,6 @@ describe('M17: Storybook Build and Visual Testing', () => {
       // - Activity cards (ThoughtCard, RanCard, EditedCard, etc.)
       // - HeroCard
       // - InstructionsCard
-      // - AttachmentManager
       // - CodeBlock
       // - And more...
       //
@@ -991,30 +815,6 @@ describe('M10-M19 Integration Tests', () => {
     // Navigate through matches
     vm.nextSearchMatch();
     expect(vm.currentMatchCardId).toBe('b');
-  });
-
-  it('file context selection integrates with token budget tracking', () => {
-    // Arrange
-    const vm = new FileContextSelectorVM(
-      createFileContextConfig({
-        maxTokenBudget: 2000,
-      }),
-    );
-
-    // Select files and check budget
-    vm.toggleFile('src/main.ts'); // 1000 tokens
-    expect(vm.totalTokens).toBe(1000);
-    expect(vm.remainingTokenBudget).toBe(1000);
-
-    // Set line range to reduce tokens
-    vm.setLineRange('src/main.ts', 1, 25); // 25% of file
-
-    // Token impact should reflect the range
-    const impact = vm.calculateTokenImpact('src/main.ts');
-    expect(impact.selectedTokens).toBe(250);
-
-    // Would exceed budget check
-    expect(vm.wouldExceedBudget('README.md')).toBe(true); // 2000 tokens > remaining 1750
   });
 
   it('auto-follow integrates with new event notifications', () => {

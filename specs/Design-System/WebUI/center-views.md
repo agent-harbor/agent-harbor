@@ -10,7 +10,10 @@ session viewer component · **Inherits:**
 [Theme-Dark-NeonCyan.md](../Theme-Dark-NeonCyan.md),
 [Theme-Light-Figma.md](../Theme-Light-Figma.md). The bottom row under both
 views is [instruction-card.md](instruction-card.md); the GUI view is
-[activity-feed.md](activity-feed.md).
+[activity-feed.md](activity-feed.md). A provider chat opened from the history
+(the Conversation History Viewer of the PRD) replaces the three views with
+its header and the same activity feed drawing its turns
+([activity-feed.md → FEED-41](activity-feed.md)); it has no TUI or LLM view.
 
 **Implements:**
 

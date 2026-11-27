@@ -51,7 +51,9 @@ DomainApproval, LoginRequired, Suggestion, StartingPoint),
 `webui/shared/src/lib/activity-presentation.ts` (the rows: kinds, coalescing,
 clamps, verbosity), `webui/shared/src/lib/model-display-name.ts` (friendly
 model names), `webui/app/src/components/task-details/VerbosityControl.tsx`,
-`ConversationTurnCard.tsx` (the Manager conversation's turn on the home page).
+`ConversationFeed.tsx` with `webui/app/src/lib/conversation-events.ts` (a
+conversation, the home page's Manager conversation and the task page's chat
+history view, drawn by this feed: its turns become the feed's events).
 
 ## 1. Purpose and top workflows
 
@@ -217,7 +219,7 @@ row's bounding box (`~/wt/.tmp-ux-home/dc-center/measure-feed.mjs`).
 | Starting point (`StartingPointCard`, the feed's `leading`)                                                                            | Session-Starting-Points                | card above the first row                                                            |
 | Hero (the active row, `HeroCard` wrapper)                                                                                             | PRD Hero Card                          | running bullet (no left accent), elapsed and Stop on hover                          |
 | Branch insertion point (`BranchInsertionPoint`) and fork state                                                                        | PRD Forking                            | hover line "Branch here"; dimmed rows with a "Forked" badge; "Fork Point" separator |
-| Manager conversation turn (`ConversationTurnCard`, home page)                                                                         | WHOME, TDP-AREQ17                      | `home-conversation-turn--*`                                                         |
+| Conversation turn (a `user_input`, message or `conversation_note` event; `ConversationFeed`, home page and chat history)              | WHOME, TDP-AREQ17, FEED-41             | the user bubble, agent prose or system divider                                      |
 | Plain row (`ActivityPlainRow`, a lone diff)                                                                                           | AFP-AREQ3b                             | ~32–48 px                                                                           |
 
 Requirements per kind (all styles):
@@ -365,9 +367,15 @@ Requirements per kind (all styles):
   [instruction-card.md](instruction-card.md)). Dismissing it (the card's ×,
   inline or in the strip, or Esc in the composer) restores every row and returns the card to
   the bottom.
-- **FEED-41 Manager conversation turns** (`home-conversation-turn--*`) use
-  the same author marks, colours and row grammar as the task feed; a
-  citation list is muted links, one per line.
+- **FEED-41 Conversations** (the home page's Manager conversation,
+  `pages-home--conversation`; the task page's chat history view) are drawn
+  by this feed, not by a component of their own (`ConversationFeed`): a turn
+  of the operator is a `user_input` event (the `self` bubble), a turn of the
+  other side a message (`thought` with the turn's `model`), a system turn a
+  `conversation_note` (the system divider, titled by its text). A
+  conversation has no completion summary (`toFeedItems(…, { completion:
+false })`, `ActivityFeed`'s `conversation`). A message or user row whose
+  event carries `citations` shows them as `CitationChips` under its text.
 - **FEED-42 File and session links** anywhere in text (Clickable-Identifiers)
   look like links (underline on hover at least, link colour ≥ 4.5:1), open
   in the right sidebar on click, and show what they do in a tooltip.
@@ -684,7 +692,6 @@ Row-kind stories (1280, dark and light, each at its default story width):
 - `task-details-herocard--{running,docked-running,docked-completed,long-elapsed-time,without-stop-button}`
 - `task-details-activitytimeline--complete-activity-feed`
 - `components-agentactivity--{mixed-activity-types,empty-activity,long-content,activity-with-overflow}`
-- `home-conversation-turn--{yours,manager,with-citations}`
 - `task-details-timelinesearchoverlay--{active-with-matches,no-matches,many-matches}`
 - `task-details-outputinspectionmodal--{long-output,mixed-stdout-stderr}`
   (also in `popups`)
