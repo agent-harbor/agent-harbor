@@ -27,7 +27,7 @@ candidates, and cheaply enough to run on the endpoint?
 | I | 16 | yes | no (later, a question, the past, a negation) | spotter recall; verifier negatives |
 | W | 20 | yes, as an ordinary noun (a guesthouse) | no | spotter recall; verifier negatives |
 | S | 20 | no: sound-alikes (пенсия, пенсионер, пасианс, павилион, …) | no | spotter false accepts |
-| U | 885, about an hour | no | no | false alarms per hour |
+| U | 885, 49.4 min | no | no | false alarms per hour (normalised by U's measured duration) |
 
 U is a seeded sample (seed 20261127) of Common Voice's CC0 Bulgarian sentences
 (`server/data/bg/more-sentences.txt` at commit `0962d724d8b5179ea3067fa9cb2f81b41c49a56f`, its

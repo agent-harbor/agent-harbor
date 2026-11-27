@@ -25,7 +25,7 @@ spoken, and `start_intent`, whether the utterance starts the game now):
 - S  (20): sound-alikes without the word (пенсия, пенсионер, пасианс, ...).
            Spotter negatives.
 - U  (neutral): Common Voice's CC0 Bulgarian sentences (the pinned
-           more-sentences.txt), seeded sample of about an hour of speech,
+           more-sentences.txt), seeded sample of about 50 minutes of speech (49.4 min as frozen),
            every sentence containing a sound-alike stem removed. False alarms
            per hour are counted on these.
 
