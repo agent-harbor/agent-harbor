@@ -529,9 +529,10 @@ async fn an_adopted_baseline_is_forked_without_feeds() {
     let f = fixture();
     let slot = AdoptedBaselineSlot::default();
     let host = f.host.with_adopted(slot.clone());
+    let adopted_state = tempfile::tempdir().expect("tempdir");
     let adopted = AdoptedBaseline {
         conversation: "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f".to_string(),
-        state_dir: PathBuf::from("/state/manager-seed/s/feed"),
+        state_dir: adopted_state.path().to_path_buf(),
         launch_config: ManagerLaunchConfig {
             workdir: Some(PathBuf::from("/home/op/dotfiles")),
             env: std::collections::BTreeMap::from([("PATH".to_string(), "/tools/bin".to_string())]),
@@ -553,7 +554,10 @@ async fn an_adopted_baseline_is_forked_without_feeds() {
     assert_eq!(fork.parent, None);
     assert_eq!(fork.feed()["launch"], "fork");
     assert_eq!(fork.feed()["conversation"], adopted.conversation.as_str());
-    assert_eq!(fork.feed()["stateDir"], "/state/manager-seed/s/feed");
+    assert_eq!(
+        fork.feed()["stateDir"],
+        adopted_state.path().to_str().expect("a UTF-8 path")
+    );
     assert_ne!(
         fork.feed()["forkConversation"],
         adopted.conversation.as_str()
@@ -572,4 +576,55 @@ async fn an_adopted_baseline_is_forked_without_feeds() {
         Some(adopted),
         "a re-registration replaces it"
     );
+}
+
+/// An adopted S whose state directory is gone is let go: the event runs on
+/// the host's own baseline (a start, its feeds, then a fork of it), and the
+/// slot is empty after.
+#[tokio::test]
+async fn an_adopted_baseline_without_its_state_is_let_go() {
+    let f = fixture();
+    let slot = AdoptedBaselineSlot::default();
+    let host = f.host.with_adopted(slot.clone());
+    slot.adopt(AdoptedBaseline {
+        conversation: "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f".to_string(),
+        state_dir: PathBuf::from("/nonexistent/manager-seed/s/feed"),
+        launch_config: ManagerLaunchConfig::default(),
+    });
+    host.spawn(&spawn_of("role", 1, "event A")).await.expect("spawned");
+    let kinds: Vec<serde_json::Value> = f
+        .launcher
+        .launches()
+        .iter()
+        .map(|launch| launch.feed()["launch"].clone())
+        .collect();
+    assert_eq!(kinds, ["start", "resume", "fork"]);
+    assert_eq!(slot.get(), None);
+}
+
+/// A fork of an adopted S that fails to launch lets it go, and a later
+/// registration is not let go by an earlier one's failure.
+#[tokio::test]
+async fn a_failed_fork_of_an_adopted_baseline_lets_it_go() {
+    let f = fixture();
+    f.launcher.failing.lock().unwrap().insert(0);
+    let slot = AdoptedBaselineSlot::default();
+    let host = f.host.with_adopted(slot.clone());
+    let state = tempfile::tempdir().expect("tempdir");
+    let adopted = AdoptedBaseline {
+        conversation: "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f".to_string(),
+        state_dir: state.path().to_path_buf(),
+        launch_config: ManagerLaunchConfig::default(),
+    };
+    slot.adopt(adopted.clone());
+    assert!(host.spawn(&spawn_of("role", 1, "event A")).await.is_err());
+    assert_eq!(slot.get(), None);
+
+    let later = AdoptedBaseline {
+        conversation: "0e9d7c6b-5a49-4382-a170-ffeeddccbbaa".to_string(),
+        ..adopted
+    };
+    slot.adopt(later.clone());
+    slot.let_go("4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f");
+    assert_eq!(slot.get(), Some(later));
 }
