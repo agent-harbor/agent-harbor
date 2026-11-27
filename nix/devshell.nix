@@ -934,7 +934,7 @@
         # records which units of the target directory a build keeps live, so
         # `repro cargo gc` (the daily timer) can free the rest. Without a
         # recorded live set gc never touches a target directory. See
-        # reprobuild docs/cargo-gc.md and reprobuild-pm's CG2 plan, D3.
+        # reprobuild docs/cargo-gc.md.
         #
         # It goes AFTER dev-bin, not before: dev-bin/cargo finds the real cargo
         # by taking the first `cargo` on PATH that is not itself, so with the
