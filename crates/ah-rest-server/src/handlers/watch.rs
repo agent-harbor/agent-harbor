@@ -221,7 +221,7 @@ async fn topic_card(
 }
 
 /// The card of `topic`'s session now: its status from the topic (with the
-/// list's live-recorder revival), its cost from the usage fold, and its
+/// list's live-recorder revival, over the recorder table walked last), its cost from the usage fold, and its
 /// awaits-input from its wait row, or `awaits_input` when given (the last
 /// one read).
 async fn read_topic_card(
@@ -232,7 +232,10 @@ async fn read_topic_card(
 ) -> ah_rest_api_contract::SessionWatchCard {
     let meta = topic.meta();
     let mut session = ah_rest_api_contract::Session::clone(&meta.session);
-    let live = crate::handlers::sessions::recorder_processes().await.session_ids();
+    // The last table walked: a card never waits for a walk nor adds one, so
+    // the session and history reads that need a current table don't wait
+    // behind walks the cards would cause (HHP-M4 F8.1).
+    let live = crate::handlers::sessions::last_recorder_processes().session_ids();
     crate::handlers::sessions::reconcile_with_live_recorder(
         &mut session,
         &live,
@@ -383,6 +386,64 @@ pub async fn watch_session(
 #[cfg(test)]
 mod facts_tests {
     use std::sync::Arc;
+
+    /// HHP-M4 F8.1: a card read never walks the process table, even when the
+    /// table is too old for a reader that needs a current one (none was
+    /// walked yet here), so no session or history read waits behind a walk a
+    /// card caused.
+    ///
+    /// @tag ah-rest-server
+    /// @tag performance
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_card_read_walks_no_process_table() {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies");
+        let state = deps.into_state();
+        let topics = crate::active_session::ActiveSessions::new(Default::default());
+        let session_id = "hhp-m4-f81-card";
+        let mut session = crate::active_session::tests::session(
+            session_id,
+            ah_rest_api_contract::SessionStatus::Running,
+        );
+        session.activity.awaiting_input = true;
+        let topic = topics.get_or_enter(session_id, || {
+            (crate::active_session::ActiveSessionMeta::new(session), 0)
+        });
+        let walks = || {
+            crate::handlers::sessions::RECORDER_TABLE_WALKS
+                .load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let before = walks();
+        for _ in 0..5 {
+            let card = read_topic_card(&state, &topic, session_id, Some(true)).await;
+            assert_eq!(
+                card.status,
+                Some(ah_rest_api_contract::SessionStatus::Running)
+            );
+            assert!(card.awaits_input, "the awaits-input the card was given");
+        }
+        // The session's recorder exits: its terminal publication reaches the
+        // topic (as the store's write feeds the roster), and the card shows
+        // the end without a walk.
+        topic.set_session(crate::active_session::tests::session(
+            session_id,
+            ah_rest_api_contract::SessionStatus::Completed,
+        ));
+        let card = read_topic_card(&state, &topic, session_id, Some(false)).await;
+        assert_eq!(
+            card.status,
+            Some(ah_rest_api_contract::SessionStatus::Completed),
+            "the recorder's exit reaches the card through the topic"
+        );
+        assert_eq!(walks(), before, "a card read walks no process table");
+        // Negative control: a reader that needs a current table walks it.
+        drop(crate::handlers::sessions::recorder_processes().await);
+        assert!(walks() > before, "the counter sees a walk");
+    }
 
     use ah_rest_api_contract::{SessionAgentQuestionKind, SessionStatus};
 

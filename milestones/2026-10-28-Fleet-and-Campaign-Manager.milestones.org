@@ -1931,11 +1931,24 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
    The seeded start, the proxy's side (operator, 2026-11-24; =specs/Manager-Agent.md= =FM-AREQ36=, =specs/Active-Proxy.md= § Journal-feed turns). Today the feed stage (=crates/llm-api-proxy/src/manager_feed.rs=) answers every turn of a baseline with the fixed reply. A baseline launched with a **seed script** is instead answered with the script's assistant turns, which carry Claude Code tool calls the real agent executes, one turn per request, until the script's hand-off turn; from then on the baseline is an ordinary one (its turns get the fixed reply), and its forks, the operator's conversation and every event fork, are forwarded upstream. The script format is defined by FM21 (the seeded launch, =mgr-seed-launch=; =ah_domain_types::manager_seed=), agreed 2026-11-24. The bridge plan is dotfiles =docs/manager-bridge.md= § 2.2 (BRM5a).
 
 *** Spec Changes
-    - =specs/Active-Proxy.md= (§ Journal-feed turns: the seed script, the step rule, failure and hand-off, the ledger records)
-    - =specs/Manager-Agent.md= (=FM-AREQ36= § The seeded start: a pointer to the proxy's rules)
+    - spec: specs/Active-Proxy.md
+      sections: Journal-feed turns (The seed script (the seeded start): its opening statement)
+      summary: A Manager baseline may carry a seed script; the proxy answers its turns with the script's assistant turns, whose tool calls the real agent executes, then with a hand-off turn; the baseline itself is never forwarded, and its forks, the operator's conversation and each event's evaluation, are. This restates the operator's decision of 2026-11-24 (the seeded launch, a proxy-scripted seed with real tool calls, forks at events).
+      commits: 85c20fb079 e2edbd5286
+      approval: approved 2026-11-24 by operator (relayed by agent-upgrades)
+    - spec: specs/Active-Proxy.md
+      sections: Journal-feed turns (The seed script (the seeded start): its rules)
+      summary: Proposed, beyond the 2026-11-24 decision: the script only on role baseline, a launch failing on an invalid script or one over 64 KiB; the step read from the request (positional ids =toolu_ahseed_<step>_<call>=, a retry gets the same turn, a request offering no tools gets the fixed reply); a failure on an error, a missing result, a tool not offered or an interrupted turn, answered once and then refused with =400=; the hand-off and failure kept in =state_dir=, an unreadable state counting as failed; the fed blocks set at the hand-off; the ledger records =manager_seed_turn=, =manager_seed_handoff=, =manager_seed_failed=; seed turns never warmed; =watches= refused.
+      commits: 85c20fb079 e2edbd5286
+      approval: pending
+    - spec: specs/Manager-Agent.md
+      sections: The seed script (Which request gets which step; Failure; What the launcher reads)
+      summary: Proposed, beyond the 2026-11-24 decision: the proxy's step and failure rules as the launcher sees them (the step read from the request, a failed S refused with =400= and never fed or forked, S forked only after =manager_seed_handoff=). Written by FM21 (mgr-seed-launch), which FM20 implements; FM20 made no commit to this spec.
+      commits: 3d8f72959e
+      approval: pending
 
 *** Deliverables
-    - [X] The feed spec carries the seed script inline (fleet mode included); a spec with a script that does not parse or validate fails the launch. (Fleet mode carries the same =ManagerFeedSpec=; ☐ not yet shown end to end there.)
+    - [X] The feed spec carries the seed script inline (fleet mode included); a spec with a script that does not parse or validate fails the launch. Shown in local mode; fleet mode is a follow-up (Follow-ups 1).
     - [X] Scripted turns on the Anthropic Messages wire, streamed and not: text, then =tool_use= blocks with ids derived from their position (=toolu_ahseed_<step>_<call>=), so one script gives byte-identical turns; =stop_reason: tool_use=, zero usage, a =msg_agentharbor_seed_= id.
     - [X] The step is read from the request, never from a counter: the first main-loop turn gets step 1, and a turn whose last user message answers step k's calls gets step k+1, so a retried request gets the same answer. A step whose tool the request does not offer fails the seed.
     - [X] A step fails when any of its calls' results is an error or missing: the stage records it, never plays further steps, and refuses the baseline's later turns, so a session that believes something false is never handed off.
@@ -1956,7 +1969,11 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       status: passing
 
 *** Hand-off (2026-11-26)
-    Landed on =agents= as b1366a7c72 (branch =mgr-seed-proxy= at ffff6a4118); the plan section as f1d3fbea1c. The stage is =llm_api_proxy::manager_seed= (step rule, wire form, kept state, ledger records), entered from =FeedStage::seed_answer= in =apply_manager_feed_stage= (=mitm.rs=). The launcher contract is in =specs/Active-Proxy.md= § Journal-feed turns: the script rides the baseline's spec only; fork S only after =manager_seed_handoff=; after =manager_seed_failed= every S turn is refused with =400= (not =409=, which the Anthropic SDK retries). Open: playing =watches= (refused in v1); fleet mode not yet shown end to end; a ledger write failure is refused with =500=, which Claude Code retries, as it does the stage's existing feed refusals.
+    Landed on =agents= as b1366a7c72 (branch =mgr-seed-proxy= at ffff6a4118); the plan section as f1d3fbea1c. The stage is =llm_api_proxy::manager_seed= (step rule, wire form, kept state, ledger records), entered from =FeedStage::seed_answer= in =apply_manager_feed_stage= (=mitm.rs=). The launcher contract is in =specs/Active-Proxy.md= § Journal-feed turns: the script rides the baseline's spec only; fork S only after =manager_seed_handoff=; after =manager_seed_failed= every S turn is refused with =400= (not =409=, which the Anthropic SDK retries). Open: playing =watches= (refused in v1); fleet mode (Follow-ups 1); a ledger write failure is refused with =500=, which Claude Code retries, as it does the stage's existing feed refusals.
+
+*** Follow-ups
+    Found by fm-mgr's audit of FM20 (2026-11-27).
+    1. Not yet shown: a seed script in a fleet-mode baseline's feed spec. Fleet mode carries the same =ManagerFeedSpec=, but no test launches a seeded baseline through the fleet path and checks that it plays and hands off.
 
 ** FM21: The Seeded Launch: ah manager tui --workspace, Seed Assembly, Hand-off, Forks in the Launch Environment
    :PROPERTIES:

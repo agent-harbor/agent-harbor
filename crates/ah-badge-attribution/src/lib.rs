@@ -63,6 +63,36 @@ pub use merge::{
     session_less_observation,
 };
 
+/// The `git log` options (after `log`, before the commit ids and a closing
+/// `--`) that print each named commit's patch as `git diff-tree -p -r -M
+/// --root` prints it, for `git patch-id --stable` to read
+/// (`ah_repository_fetcher::MirrorReader::patch_ids`, which adds
+/// `--no-ext-diff --no-textconv --no-color`). The porcelain `log` reads the
+/// user's diff settings that the plumbing `diff-tree` ignores
+/// (`diff.noprefix`, `diff.relative`, `diff.algorithm`, `diff.context`,
+/// `diff.interHunkContext`;
+/// <https://git-scm.com/docs/git-config#Documentation/git-config.txt-diffalgorithm>),
+/// so each is named at its default here and no user setting changes the
+/// patch and its id. One list for every reader of a mirror's patch ids: the
+/// periodic merge detector and the VCS activity metrics
+/// (`specs/VCS-Activity-Metrics.md` § "Deduplication") must compute the same
+/// id for the same commit.
+pub const MIRROR_PATCH_LOG_OPTIONS: [&str; 13] = [
+    "--no-walk=unsorted",
+    "--format=%H",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "--no-relative",
+    "--diff-algorithm=myers",
+    "--unified=3",
+    "--inter-hunk-context=0",
+    "--ignore-submodules=all",
+    "-r",
+    "-M",
+    "--root",
+    "-p",
+];
+
 /// The blinded identities one repository's events carry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoFingerprints {
