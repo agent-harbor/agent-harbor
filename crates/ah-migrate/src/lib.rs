@@ -862,6 +862,15 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///   sources (migration `20261127000100_vcs_activity_authors`), which only
 ///   that consumer and the local `ah vcs-activity authors` read and write.
 ///
+/// Each organization's owner grants record (Extensions.md "Capability-bearing
+/// parts and grants"; migration `20261127000200_extension_owner_grants`),
+/// which the server's Extension install, approve and revoke routes write.
+/// Installing an Extension on a multi-tenant server is not offered yet, so no
+/// hosted path reads or writes it:
+///
+/// * `extension_owner_grants`: one organization's approvals and install
+///   records.
+///
 /// The feed log itself, `workspace_feed_events`, has hosted writers and is
 /// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
 /// as are the commit sweep's own tables (see
@@ -869,7 +878,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 49] = [
+const UNSERVED_TENANT_TABLES: [&str; 50] = [
     "agents",
     "runtimes",
     "operations",
@@ -919,6 +928,7 @@ const UNSERVED_TENANT_TABLES: [&str; 49] = [
     "vcs_activity_reports",
     "vcs_authors",
     "vcs_author_features",
+    "extension_owner_grants",
 ];
 
 /// The workspace feed's commit sweep (Coordinator-Agent.md "What it is fed";

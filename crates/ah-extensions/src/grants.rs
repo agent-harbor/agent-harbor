@@ -48,6 +48,7 @@
 //! See [Extras](https://github.com/agent-harbor/agent-harbor/blob/dev/specs/Public/Extras.md#capability-bearing-parts-and-grants).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 use config_core::Scope;
 use serde::{Deserialize, Serialize};
@@ -165,13 +166,38 @@ impl GrantBinding {
     }
 }
 
-/// Proof that a configuration layer is permitted to carry approvals at all.
+/// Where a grant record is kept.
+///
+/// Most records live in a configuration layer's `extensions` fragment. A
+/// server organization has no configuration layer of its own that may approve
+/// (every database scope is an administrator ceiling), so its owner approvals
+/// live in a record of their own, the organization's owner grants record,
+/// which only the server's approve and revoke routes write
+/// (`specs/Extensions.md` § "Capability-bearing parts and grants").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrantLayer {
+    /// A configuration layer's `extensions` fragment.
+    Config(Scope),
+    /// A server organization's owner grants record.
+    OrgOwnerRecord,
+}
+
+impl fmt::Display for GrantLayer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Config(scope) => write!(f, "{scope:?}"),
+            Self::OrgOwnerRecord => f.write_str("the organization's owner grants record"),
+        }
+    }
+}
+
+/// Proof that a layer is permitted to carry approvals at all.
 ///
 /// There is deliberately no constructor that yields this token for a repository
 /// (or any other untrusted) scope; see the module-level invariant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrustedScope {
-    scope: Scope,
+    layer: GrantLayer,
     role: GrantRole,
 }
 
@@ -207,12 +233,31 @@ impl TrustedScope {
                 return Err(GrantError::UntrustedApprovalScope(scope));
             }
         };
-        Ok(Self { scope, role })
+        Ok(Self {
+            layer: GrantLayer::Config(scope),
+            role,
+        })
     }
 
-    /// The classified configuration layer.
-    pub fn scope(&self) -> Scope {
-        self.scope
+    /// The organization's owner grants record, which approves.
+    pub fn org_owner_record() -> Self {
+        Self {
+            layer: GrantLayer::OrgOwnerRecord,
+            role: GrantRole::Owner,
+        }
+    }
+
+    /// Classify `layer`, or refuse it.
+    pub fn classify(layer: GrantLayer) -> Result<Self, GrantError> {
+        match layer {
+            GrantLayer::Config(scope) => Self::of(scope),
+            GrantLayer::OrgOwnerRecord => Ok(Self::org_owner_record()),
+        }
+    }
+
+    /// The classified layer.
+    pub fn layer(&self) -> GrantLayer {
+        self.layer
     }
 
     /// Whether this layer approves or constrains.

@@ -6163,6 +6163,7 @@ updates. Interventions record consent-aware proposed actions; consented
 - `GET /api/v1/voice/notes/proposals`, `POST /api/v1/voice/notes/proposals/{proposalId}/accept`, `POST /api/v1/voice/notes/proposals/{proposalId}/drop`, `PATCH /api/v1/voice/notes/proposals/{proposalId}` — review the proposals; accept returns the committed id as [What OK Commits](../Voice-Dictation-Intents.md#what-ok-commits) says.
 
 _Approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr; the phone proposal, rough notes)._
+
 - `DELETE /api/v1/voice/calls/{callId}` — finalize a persistent call and return final events.
 - `POST /api/v1/manager/call-requests` — publish a call request with its brief and questions; returns a request id ([Voice-Channel.md → The Prepared Call](../Voice-Channel.md#the-prepared-call)).
 - `GET /api/v1/manager/call-requests/{requestId}/brief` — the call brief as a context resource.
@@ -8711,10 +8712,79 @@ allowed_egress_hosts` name, in the sealed list's order; a static
   keyed by identity, never by the catalog's internal integer id. (The server
   serves this pair as `/api/v1/extras/defaults` today.)
 
-- `POST /api/v1/extensions` (add-from-file / install) and `POST
-/api/v1/extensions/publish` (gated by `publication.approve`) — install a verified
-  Extension and publish one outward, as specified in EX5/EX6. Installing lands both
-  the Extension's agent pieces and its `[[ui_plugins]]` under the one install path.
+- `POST /api/v1/extensions/install/plan` → what installing an Extension would
+  request, without installing it. Body `{ "name": "<name>[@<version>]",
+"marketplace": "<registry root>" }`. The artifact is fetched from the signed
+  registry and verified first (`400` when it does not verify). Response `200`:
+  the `extension`, `version`, `revision` (content hash) and signing `publisher`,
+  and `parts`, one per capability-bearing part: `partType`, `partId`, for a
+  `ui-plugin` part its `pluginId` (the `ah-plugin.json` id the plugin host runs
+  it under), `requested` and `required` (each a list of `{ name, scope }`
+  capability accesses, a UI plugin's intent forms among them).
+
+- `POST /api/v1/extensions/install` → install an Extension for the caller's
+  organization through the one install path. Organization owner or operator
+  only (`403` otherwise). Body: `name`, `marketplace`, `approvals` (one
+  `{ partType, partId, approved: [{ name, scope }] }` per part; anything a part
+  requests and its approval does not list is denied, and a part not listed is
+  denied whole) and `scope` (`user` default, `repo`, `repo-user`: the
+  `[extensions] default` set the Extension joins). The verified artifact is
+  installed by the EX18 transaction into the organization's owner grants record
+  ([Extensions](../Extensions.md) § Capability-bearing parts and grants), with
+  the organization's `extensions` configuration fragment as the administrator
+  ceiling; each `[[ui_plugins]]` part is staged into the plugin host under its
+  `ah-plugin.json` id and the host reloads. Response `200`: `extension`,
+  `version`, `revision`, `publisher`, `parts` (each part's `state`: `granted`,
+  `grant-blocked` with its `missingRequired`, or `not-selected`),
+  `stagedPlugins`, `default` and `floorWarning`. `400` for an artifact that does
+  not verify, is not signed by an authenticated publisher account, or fails an
+  activation check; `409` when another installed Extension already runs a plugin
+  under one of its plugin ids, or the record moved underneath the install.
+
+- `POST /api/v1/extensions/update` → update an installed Extension under its
+  update policies ([Extensions](../Extensions.md) § Per-plugin update
+  authorization). Organization owner or operator only. Body `{ "name":
+"<name>[@<version>]", "marketplace": "<registry root>" }`. A candidate the
+  policies permit installs with the approvals carried to its revision (under
+  `auto-update-always`, everything its plugins request, within the
+  administrator's ceiling): `outcome: "installed"` with the `parts` and
+  `stagedPlugins`. A candidate they refuse, such as one whose plugin asks for
+  a new intent form under `only-manual-update` or
+  `auto-update-only-with-the-same-capabilities`, changes nothing and is
+  `outcome: "pending"` with the `detail` naming what blocks it, until an
+  install of it with approvals approves it. `outcome: "current"` when it is
+  installed already.
+
+- `GET /api/v1/extensions/{name}/grants` → the installed Extension's parts in
+  the caller's organization: for each, `partType`, `partId`, `pluginId`,
+  `requested` and `required` (intent forms included), `approved`, `state`,
+  `effective` and `missingRequired`. `404` when the organization has not
+  installed it.
+
+- `PUT /api/v1/extensions/{name}/grants` → approve, narrow or deny parts.
+  Organization owner or operator only. Body `{ "approvals": [{ partType,
+partId, approved }] }`: each listed part's approval becomes exactly its
+  `approved` set (an empty set denies it); parts not listed keep theirs. The
+  parts' recorded states are re-resolved in the same write, so the next use
+  sees the change. Response: the grants, as `GET` returns them.
+
+- `POST /api/v1/extensions/{name}/grants/revoke` → revoke one grant.
+  Organization owner or operator only. Body `{ partType, partId, access }`:
+  the access leaves the part's approval and the next use of it is refused.
+  Response: the grants, as `GET` returns them.
+
+- `POST /api/v1/extensions/uninstall` → remove an Extension from the caller's
+  organization. Organization owner or operator only. Body `{ "name": "<name>" }`.
+  Its install record, approvals and part states leave the owner grants record;
+  once no organization has it installed, its plugins leave the plugin host.
+  Response `200` `{ extension, removed }`.
+
+- `POST /api/v1/extensions` (add-from-file) and `POST
+/api/v1/extensions/publish` (gated by `publication.approve`) — add an unsigned
+  local Extension to a scope's default set and publish one outward, as
+  specified in EX5/EX6. An add-from-file records no approvals and stages no UI
+  plugin: only an install through `POST /api/v1/extensions/install` does. (The
+  server serves these as `/api/v1/extras` and `/api/v1/extras/publish` today.)
 
 Enablement/resolution response shape (as returned when a session is created or
 inspected):

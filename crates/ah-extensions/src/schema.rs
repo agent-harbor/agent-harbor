@@ -3011,6 +3011,9 @@ pub struct Extra {
     /// `ah-plugin.json` (`crate::intent_requests`).
     ui_plugin_intents:
         std::collections::BTreeMap<String, Vec<crate::capability::CapabilityRequest>>,
+    /// Each UI plugin's `ah-plugin.json` `id`, by its `path`: the id the
+    /// plugin host runs it under.
+    ui_plugin_ids: std::collections::BTreeMap<String, String>,
 }
 
 impl Extra {
@@ -3023,6 +3026,7 @@ impl Extra {
             String,
             Vec<crate::capability::CapabilityRequest>,
         >,
+        ui_plugin_ids: std::collections::BTreeMap<String, String>,
     ) -> Self {
         Self {
             manifest,
@@ -3030,7 +3034,14 @@ impl Extra {
             content_address,
             active_proxy_inspection,
             ui_plugin_intents,
+            ui_plugin_ids,
         }
+    }
+
+    /// Each UI plugin's `ah-plugin.json` `id`, keyed by the plugin's `path`
+    /// (its part id); empty for a manifest-only parse.
+    pub fn ui_plugin_ids(&self) -> &std::collections::BTreeMap<String, String> {
+        &self.ui_plugin_ids
     }
 
     /// The intent-form requests the UI plugin at `path` declares in its
@@ -3056,6 +3067,7 @@ impl Extra {
             raw_manifest: toml_str.to_string(),
             active_proxy_inspection: Vec::new(),
             ui_plugin_intents: std::collections::BTreeMap::new(),
+            ui_plugin_ids: std::collections::BTreeMap::new(),
         })
     }
 

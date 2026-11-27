@@ -2900,7 +2900,7 @@ export interface ExtrasListResponse {
 }
 
 /**
- * Request for `POST /api/v1/extras` (add) and `POST /api/v1/extras/install`.
+ * Request for `POST /api/v1/extras` (add).
  */
 export interface AddExtraRequest {
   /** The Extra reference to add: `name` (add) or `name[@version]` (install). */
@@ -2925,6 +2925,139 @@ export interface ExtrasMutationResponse {
   default: string[];
   /** An honest warning when a privileged Extra is added at an untrusted scope. */
   floorWarning?: string;
+}
+
+// =============================================================================
+// Extension install and grants (`/api/v1/extensions/install`,
+// `/api/v1/extensions/{name}/grants`): the one install path
+// =============================================================================
+
+/** The type of a capability-bearing part of an Extension. */
+export type ExtensionPartType =
+  | 'credential'
+  | 'mcp-server'
+  | 'agent-native'
+  | 'ui-plugin'
+  | 'active-proxy'
+  | 'payload';
+
+/**
+ * One capability access, `{ name, scope }`, as `extensions.<name>.grants`
+ * records it: e.g. `{ name: 'intent.session.open-popup', scope: { kind:
+ * 'intent-sessions', sessions: 'viewed' } }`.
+ */
+export interface CapabilityAccessDocument {
+  /** The capability's name. */
+  name: string;
+  /** Its scope, tagged by `kind`. */
+  scope: { kind: string; [field: string]: unknown };
+}
+
+/** Request for `POST /api/v1/extensions/install/plan`. */
+export interface ExtensionInstallPlanRequest {
+  /** `name[@version]`. */
+  name: string;
+  /** The signed registry root to fetch and verify from. */
+  marketplace: string;
+}
+
+/** One capability-bearing part of an Extension and what it requests. */
+export interface ExtensionPartRequests {
+  partType: ExtensionPartType;
+  /** The part's id (a `ui_plugin`'s `path`). */
+  partId: string;
+  /** For a `ui-plugin` part, the `ah-plugin.json` id the plugin host runs it under. */
+  pluginId?: string;
+  /** Everything the part requests, intent forms included. */
+  requested: CapabilityAccessDocument[];
+  /** The requests it cannot load without. */
+  required: CapabilityAccessDocument[];
+}
+
+/** Response of `POST /api/v1/extensions/install/plan`. */
+export interface ExtensionInstallPlanResponse {
+  extension: string;
+  version: string;
+  /** The revision every approval binds to. */
+  revision: string;
+  /** The account that signed it; absent for a legacy artifact, which cannot install. */
+  publisher?: string;
+  parts: ExtensionPartRequests[];
+}
+
+/** One part's approval: anything it requests and this does not list is denied. */
+export interface ExtensionPartApproval {
+  partType: ExtensionPartType;
+  partId: string;
+  approved: CapabilityAccessDocument[];
+}
+
+/** Request for `POST /api/v1/extensions/install`. */
+export interface ExtensionInstallRequest {
+  name: string;
+  marketplace: string;
+  /** A part not listed is denied whole. */
+  approvals: ExtensionPartApproval[];
+  /** The scope whose `[extensions] default` set the Extension joins (`user` default). */
+  scope?: string;
+}
+
+/** One part's state after an install. */
+export interface ExtensionPartState {
+  partType: ExtensionPartType;
+  partId: string;
+  state: 'granted' | 'grant-blocked' | 'not-selected';
+  missingRequired: CapabilityAccessDocument[];
+}
+
+/** Response of `POST /api/v1/extensions/install`. */
+export interface ExtensionInstallResponse {
+  extension: string;
+  version: string;
+  revision: string;
+  publisher: string;
+  parts: ExtensionPartState[];
+  /** The `ah-plugin.json` ids staged into the plugin host. */
+  stagedPlugins: string[];
+  default: string[];
+  floorWarning?: string;
+}
+
+/** One part of an installed Extension, its requests, approval and grant. */
+export interface ExtensionPartGrant {
+  partType: ExtensionPartType;
+  partId: string;
+  pluginId?: string;
+  requested: CapabilityAccessDocument[];
+  required: CapabilityAccessDocument[];
+  /** What the organization approved. */
+  approved: CapabilityAccessDocument[];
+  state?: 'granted' | 'grant-blocked' | 'not-selected';
+  /** The approvals within the administrator ceiling. */
+  effective: CapabilityAccessDocument[];
+  missingRequired: CapabilityAccessDocument[];
+}
+
+/** Response of `GET /api/v1/extensions/{name}/grants` and the routes that change them. */
+export interface ExtensionGrantsResponse {
+  extension: string;
+  version: string;
+  revision: string;
+  publisher: string;
+  parts: ExtensionPartGrant[];
+}
+
+/** Request for `PUT /api/v1/extensions/{name}/grants`. */
+export interface ExtensionApprovalsRequest {
+  /** Each listed part's approval becomes exactly its `approved` set. */
+  approvals: ExtensionPartApproval[];
+}
+
+/** Request for `POST /api/v1/extensions/{name}/grants/revoke`. */
+export interface ExtensionRevokeRequest {
+  partType: ExtensionPartType;
+  partId: string;
+  access: CapabilityAccessDocument;
 }
 
 // =============================================================================

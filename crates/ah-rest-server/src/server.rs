@@ -994,11 +994,12 @@ impl Server {
         let plugin_host_supervisor = crate::plugin_host_supervisor::PluginHostConfig::from_env()
             .and_then(crate::plugin_host_supervisor::PluginHostSupervisor::spawn_if_enabled)
             .map(std::sync::Arc::new);
-        // X8d: register the running host so the flag-gated plugin install / disable
-        // endpoints can activate a plugin against THIS supervised host. Registered
-        // via a `Weak`, so it never keeps the child alive past `serve()` teardown.
+        // Register the running host so installing an Extension can stage its
+        // UI plugins into THIS supervised host and reload it, and the
+        // per-tenant enablement routes can reload it. Registered via a `Weak`,
+        // so it never keeps the child alive past `serve()` teardown.
         if let Some(supervisor) = &plugin_host_supervisor {
-            crate::plugin_install::register_host_supervisor(supervisor);
+            crate::plugin_host_supervisor::register_host_supervisor(supervisor);
         }
 
         Ok(Self {
@@ -1399,7 +1400,35 @@ impl Server {
                 "/extensions/:name/credential-status",
                 get(handlers::connector_credentials::extension_credential_status),
             )
-            // Extras management (EX5) — list/info/add/remove/install/publish
+            // Installing an Extension: the one install path (verified, into
+            // the organization's owner grants record, its UI plugins staged
+            // into the plugin host). See extension_install.rs.
+            .route(
+                "/extensions/install/plan",
+                post(handlers::extension_install::plan_install),
+            )
+            .route(
+                "/extensions/install",
+                post(handlers::extension_install::install),
+            )
+            .route(
+                "/extensions/uninstall",
+                post(handlers::extension_install::uninstall),
+            )
+            .route(
+                "/extensions/update",
+                post(handlers::extension_install::update),
+            )
+            .route(
+                "/extensions/:name/grants",
+                get(handlers::extension_install::get_grants)
+                    .put(handlers::extension_install::set_approvals),
+            )
+            .route(
+                "/extensions/:name/grants/revoke",
+                post(handlers::extension_install::revoke_grant),
+            )
+            // Extras management (EX5) — list/info/add/remove/publish
             .route(
                 "/extras",
                 get(handlers::extras::list_extras).post(handlers::extras::add_extra),
@@ -1408,7 +1437,6 @@ impl Server {
                 "/extras/:name",
                 get(handlers::extras::get_extra).delete(handlers::extras::remove_extra),
             )
-            .route("/extras/install", post(handlers::extras::install_extra))
             .route("/extras/publish", post(handlers::extras::publish_extra))
             // Per-scope Extras-default editors (EX17) — read/write a scope's
             // enabled Extra set + option overrides in the EX11 `extras` config
@@ -1434,14 +1462,6 @@ impl Server {
             // contribution/event round-trip). Both 404 unless
             // `experimental.plugins` is enabled. See plugin_frames.rs.
             .merge(crate::plugin_frames::routes())
-            // Plugin Framework (EXPERIMENTAL) X8d: the flag-gated production install
-            // activation endpoints — `POST /plugin/extras/install` (resolve an extra
-            // bundle, stage + activate its plugin in the RUNNING supervised host, land
-            // its agent skills) and `POST /plugin/extras/disable` (reverse it). Both
-            // 404 unless `experimental.plugins` is enabled. This is DISTINCT from the
-            // legacy env-setup `/extras/install` installer above, which is untouched.
-            // See plugin_install.rs.
-            .merge(crate::plugin_install::routes())
             // Plugin Framework (EXPERIMENTAL) X9b-2: per-tenant enablement control
             // plane — `POST /plugin/{enable,disable}` scope a plugin to a tenant on
             // the running host (rewrite the enablement file + reload), so a plugin

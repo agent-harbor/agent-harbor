@@ -10883,7 +10883,7 @@ pub struct ExtrasListResponse {
     pub clamped: Vec<String>,
 }
 
-/// Request for `POST /api/v1/extras` (add) and `POST /api/v1/extras/install`.
+/// Request for `POST /api/v1/extras` (add).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
@@ -10955,6 +10955,276 @@ pub struct ExtrasMutationResponse {
     /// (the monotonic policy floor may clamp it at launch).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub floor_warning: Option<String>,
+}
+
+// =============================================================================
+// Extension install (`/api/v1/extensions/install`): the one install path
+// =============================================================================
+// An Extension is fetched from a signed registry, verified, and installed
+// through the EX18 transaction into the organization's owner grants record;
+// each `[[ui_plugins]]` part is staged into the plugin host under its
+// `ah-plugin.json` id (`specs/Extensions.md` § "Capability-bearing parts and
+// grants"; `specs/Plugin-Framework.md` § "Packaging: Plugins and Extensions").
+
+/// Request for `POST /api/v1/extensions/install/plan`: what installing an
+/// Extension would request, without installing it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionInstallPlanRequest {
+    /// `name[@version]`.
+    pub name: String,
+    /// The signed registry root to fetch and verify from.
+    pub marketplace: String,
+}
+
+/// One capability access: `{ "name": "<capability>", "scope": <scope> }`, as
+/// `extensions.<name>.grants` records it.
+pub type CapabilityAccessDocument = serde_json::Value;
+
+/// One capability-bearing part of an Extension.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionPartRequests {
+    /// The part's type.
+    pub part_type: ah_domain_types::extra_capability::PartType,
+    /// The part's id within the Extension (a `ui_plugin`'s `path`).
+    pub part_id: String,
+    /// For a `ui_plugin` part, the `ah-plugin.json` id the plugin host runs it
+    /// under.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_id: Option<String>,
+    /// Everything the part requests, intent forms included.
+    #[cfg_attr(feature = "utoipa", schema(value_type = Vec<Object>))]
+    pub requested: Vec<CapabilityAccessDocument>,
+    /// The requests the part cannot load without.
+    #[cfg_attr(feature = "utoipa", schema(value_type = Vec<Object>))]
+    pub required: Vec<CapabilityAccessDocument>,
+}
+
+/// Response of `POST /api/v1/extensions/install/plan`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionInstallPlanResponse {
+    /// The Extension's name.
+    pub extension: String,
+    /// The version that would install.
+    pub version: String,
+    /// Its revision (content hash); every approval binds to it.
+    pub revision: String,
+    /// The account that signed it; absent for a legacy artifact, which cannot
+    /// be installed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher: Option<String>,
+    /// Each capability-bearing part and what it requests.
+    pub parts: Vec<ExtensionPartRequests>,
+}
+
+/// One part's approval in an install request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionPartApproval {
+    /// The part's type.
+    pub part_type: ah_domain_types::extra_capability::PartType,
+    /// The part's id.
+    pub part_id: String,
+    /// The accesses approved; anything requested and not listed is denied.
+    #[cfg_attr(feature = "utoipa", schema(value_type = Vec<Object>))]
+    pub approved: Vec<CapabilityAccessDocument>,
+}
+
+/// Request for `POST /api/v1/extensions/install`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionInstallRequest {
+    /// `name[@version]`.
+    pub name: String,
+    /// The signed registry root to fetch and verify from.
+    pub marketplace: String,
+    /// The owner's approval of each part. A part not listed is denied, so a
+    /// part with required requests is installed `grant-blocked`.
+    #[serde(default)]
+    pub approvals: Vec<ExtensionPartApproval>,
+    /// The configuration scope whose `[extensions] default` set the Extension
+    /// joins: `user` (default), `repo`, or `repo-user`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+}
+
+/// One part's state after an install.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionPartState {
+    /// The part's type.
+    pub part_type: ah_domain_types::extra_capability::PartType,
+    /// The part's id.
+    pub part_id: String,
+    /// `granted`, `grant-blocked` or `not-selected`.
+    pub state: String,
+    /// The required requests the approvals left out.
+    #[cfg_attr(feature = "utoipa", schema(value_type = Vec<Object>))]
+    pub missing_required: Vec<CapabilityAccessDocument>,
+}
+
+/// Response of `POST /api/v1/extensions/install`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionInstallResponse {
+    /// The Extension's name.
+    pub extension: String,
+    /// The installed version.
+    pub version: String,
+    /// The installed revision.
+    pub revision: String,
+    /// The account that signed it.
+    pub publisher: String,
+    /// Each capability-bearing part's state.
+    pub parts: Vec<ExtensionPartState>,
+    /// The `ah-plugin.json` ids staged into the plugin host.
+    pub staged_plugins: Vec<String>,
+    /// The resulting `[extensions] default` list at the edited scope.
+    pub default: Vec<String>,
+    /// A warning when a privileged Extension joins an untrusted scope's set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor_warning: Option<String>,
+}
+
+/// One part of an installed Extension in `GET /api/v1/extensions/{name}/grants`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionPartGrant {
+    /// The part's type.
+    pub part_type: ah_domain_types::extra_capability::PartType,
+    /// The part's id.
+    pub part_id: String,
+    /// For a `ui_plugin` part, its `ah-plugin.json` id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_id: Option<String>,
+    /// Everything the installed revision of the part requests, intent forms
+    /// included.
+    #[cfg_attr(feature = "utoipa", schema(value_type = Vec<Object>))]
+    pub requested: Vec<CapabilityAccessDocument>,
+    /// The requests it cannot load without.
+    #[cfg_attr(feature = "utoipa", schema(value_type = Vec<Object>))]
+    pub required: Vec<CapabilityAccessDocument>,
+    /// What the organization approved for it.
+    #[cfg_attr(feature = "utoipa", schema(value_type = Vec<Object>))]
+    pub approved: Vec<CapabilityAccessDocument>,
+    /// `granted`, `grant-blocked` or `not-selected`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// The effective grant: the approvals within the administrator ceiling.
+    #[cfg_attr(feature = "utoipa", schema(value_type = Vec<Object>))]
+    pub effective: Vec<CapabilityAccessDocument>,
+    /// The required requests the approvals leave out.
+    #[cfg_attr(feature = "utoipa", schema(value_type = Vec<Object>))]
+    pub missing_required: Vec<CapabilityAccessDocument>,
+}
+
+/// Response of `GET /api/v1/extensions/{name}/grants`, and of the routes that
+/// change them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionGrantsResponse {
+    /// The Extension's name.
+    pub extension: String,
+    /// The installed version.
+    pub version: String,
+    /// The installed revision; every approval binds to it.
+    pub revision: String,
+    /// The account that signed it.
+    pub publisher: String,
+    /// Each capability-bearing part.
+    pub parts: Vec<ExtensionPartGrant>,
+}
+
+/// Request for `PUT /api/v1/extensions/{name}/grants`: each listed part's
+/// approval becomes exactly its `approved` set (approve, narrow, or deny with
+/// an empty set). Parts not listed keep their approval.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionApprovalsRequest {
+    /// The parts' new approvals.
+    pub approvals: Vec<ExtensionPartApproval>,
+}
+
+/// Request for `POST /api/v1/extensions/{name}/grants/revoke`: one access
+/// leaves one part's approval.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionRevokeRequest {
+    /// The part's type.
+    pub part_type: ah_domain_types::extra_capability::PartType,
+    /// The part's id.
+    pub part_id: String,
+    /// The access revoked, `{ name, scope }`.
+    #[cfg_attr(feature = "utoipa", schema(value_type = Object))]
+    pub access: CapabilityAccessDocument,
+}
+
+/// Request for `POST /api/v1/extensions/update`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionUpdateRequest {
+    /// `name[@version]`; without a version, the registry's latest.
+    pub name: String,
+    /// The signed registry root to fetch and verify from.
+    pub marketplace: String,
+}
+
+/// Response of `POST /api/v1/extensions/update`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionUpdateResponse {
+    /// The Extension's name.
+    pub extension: String,
+    /// `installed` (the policies permitted it and the approvals carried to
+    /// it), `current` (already installed) or `pending` (it waits for an
+    /// install with approvals).
+    pub outcome: String,
+    /// The version installed now.
+    pub version: String,
+    /// For `pending`, what blocks it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// For `installed`, each part's state.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<ExtensionPartState>,
+    /// For `installed`, the plugin ids staged into the plugin host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub staged_plugins: Vec<String>,
+}
+
+/// Request for `POST /api/v1/extensions/uninstall`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionUninstallRequest {
+    /// The Extension's name.
+    pub name: String,
+}
+
+/// Response of `POST /api/v1/extensions/uninstall`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionUninstallResponse {
+    /// The Extension's name.
+    pub extension: String,
+    /// Whether the organization had it installed.
+    pub removed: bool,
 }
 
 // =============================================================================

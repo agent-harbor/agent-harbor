@@ -550,6 +550,31 @@ grant and remediation are visible. Optional denied capabilities are omitted
 from the runtime handle. This lets a user approve only the access they intend
 without turning `privileged` into an indivisible trust decision.
 
+**Where the owner grant lives.** On a machine, the installer/owner grant is the
+machine owner's own configuration (the user scope); every other configuration
+layer either sets the administrator ceiling (the system scope and the database
+organization, team, workspace and repository scopes) or can approve nothing
+(repository files, the environment, flags). A server organization has no
+configuration layer of its own that may approve: every database scope is an
+administrator ceiling. Its owner grant therefore lives in the **organization's
+owner grants record**, one `extensions`-rooted document per organization in the
+server's database, holding the install record (`extensions.<name>.installed`,
+`.parts`) and the approvals (`extensions.<name>.grants`) of each Extension the
+organization installed. Only the server's install, approve and revoke routes
+write it, each authorized as an organization owner or operator; it is the owner
+layer the runtime grant broker reads for that organization. The organization's
+`extensions` configuration fragment stays the administrator ceiling over it.
+(Operator decision, 2026-11-27.)
+
+The install record also names each UI plugin it installed by its
+`ah-plugin.json` id (`extensions.<name>.installed.ui-plugins`, id → part id).
+That is the **link** from a plugin the plugin host runs to its installed
+Extension, its part and its publisher: a plugin whose id no installed
+Extension of the organization names has no link, and nothing it asks for is
+granted ([Intents](Intents.md) § Capabilities, "Whose grant"). The plugin host
+runs one plugin per id, so an install whose UI plugin's id another installed
+Extension already uses is refused.
+
 ☐ _Proposed, approval pending (2026-11-16, revised 2026-11-24):_ the capability
 a connector's tool entry names (`ledger.read`, `cms.publish.public`,
 `contracts.send`) is not a

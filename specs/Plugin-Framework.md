@@ -261,13 +261,14 @@ extension may bundle:
 
 - one or more **plugins** — UI contributions, services, capabilities (this spec);
 - **skills and plugin files for the third-party coding agents** (e.g. a Claude
-  Code skill or an agent plugin) that Agent Harbor installs into the relevant
-  agent when the extension is installed;
+  Code skill or an agent plugin) that Agent Harbor delivers to the relevant
+  agent when a session starts with the extension enabled;
 - supporting assets (icons, docs, default config).
 
 Installing an extension installs each part into the right place: plugins into the
-Plugin Host, agent skills/plugins into the agent adapter layer
-([`ah-agents`](../crates/ah-agents)). So one marketplace entry — say a
+Plugin Host, agent skills/plugins into the installed store, from which the agent
+adapter layer ([`ah-agents`](../crates/ah-agents)) delivers them to each session
+that enables the extension. So one marketplace entry — say a
 `repo-stats` extension — can ship both the repo-stats UI plugin _and_ a companion
 agent skill that teaches a coding agent to query those stats. This spec covers
 the plugin part; the extension manifest that lists an extension's parts is the unified
@@ -275,7 +276,12 @@ the plugin part; the extension manifest that lists an extension's parts is the u
 plugin via a `[[ui_plugins]]` entry (`path = "<dir with ah-plugin.json>"`)
 alongside its `[[skills]]` / `[[mcp_servers]]` / `[[credentials]]`. The
 standalone `ah-extra.json` envelope is retired into that superset, so a plugin
-and its agent pieces install and enable under **one** path. Whether the extension
+and its agent pieces install and enable under **one** path: the server fetches
+the signed extension, verifies it, records its install and the approved grants
+in the installing organization's owner grants record, and stages each
+`[[ui_plugins]]` directory into the Plugin Host under its `ah-plugin.json` id
+(`POST /api/v1/extensions/install`, [REST API](REST-Service/API.md) §
+Extensions; [Extensions](Extensions.md) § Capability-bearing parts and grants). Whether the extension
 _affects agent sessions_ is the `extension.toml` `affects_sessions` classification;
 a pure `[[ui_plugins]]` extension is workspace-surface-only.
 
