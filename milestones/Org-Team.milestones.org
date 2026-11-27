@@ -584,7 +584,42 @@
       lane's three, each selected by name with a zero-select control) and the
       lane's two build arms and smoke check, all recorded in
       =platform/specs/Third-Party-Web-Integration.part8-M30.milestones.org=
-      D5.  The lock, the three contract oracles and this record move with it.)
+      D5.  **That qualification STANDS and is narrowed rather than removed,
+      2026-11-27.** The session that dispatched M30 D6 read the range
+      =703a4728..34727d0e= and records what it checked: that
+      =platform/crates/ah-platform-dev-serve/src/bin/tpwi-local-lane.rs='s two
+      refusals are deliberately **not** =#[cfg]= gates, so
+      =cargo build --workspace= type-checks the file in both feature
+      configurations and §8.3's textual guard scanner is not defeated by a
+      branch the compiler never sees; that the binary refuses at **runtime**
+      with exit 1 unless it was built =--features dev-origin-retarget=
+      (=main= returns =ExitCode::FAILURE= on the =Err= arm, and
+      =serving_origins= is where both refusals are produced); that the refusal
+      text is a single constant, =REFUSAL_WITHOUT_RETARGET=, so it cannot drift
+      from what asserts it; that a non-=.test= origin is refused by a second
+      guard that does not depend on the feature's spelling at all, so nothing
+      can satisfy both guards while naming a production origin; and that the
+      three listeners compose every router the crate has — 7 merged into
+      =authorization_server_router=, 6 + the WebSocket upgrade into
+      =relay_router_with_socket=, and 1 in =callback_router=, summing to the
+      **15** modules that export =pub fn router= — so no surface is composed
+      into nothing, which is the defect D2b existed to fix.
+      **Two of the five claims this review was handed were INACCURATE and are
+      corrected above rather than repeated.** (a) The refusal constant is
+      matched by =assert_eq!(refusal, REFUSAL_WITHOUT_RETARGET)= in the crate's
+      own unit arm =t_a_default_build_refuses_to_serve=, **not** by
+      =scripts/tpwi-local-lane-smoke.sh=, which carries no occurrence of the
+      refusal text at all; what the smoke check asserts is the =.test= property
+      read off the RUNNING lane's =serving= log lines, a different and
+      complementary instrument. (b) The arithmetic is not "7 + (6 + the embed
+      document) + 1": the embed document is one OF the six =relay_router=
+      merges, and the seventh relay router is the upgrade.
+      **This does NOT upgrade "reviewed" to an approval.** An
+      agent reviewing another agent's range is not independent human review,
+      and this workspace's own rule is that a status reading "approved" must
+      name the person who approved it.  No person has reviewed this range: it
+      is now two agent sessions rather than one, and still zero humans.
+      The lock, the three contract oracles and this record move with it.)
       (2026-11-26: the gitlink moves to =703a472=, the M30 D2b landing on top
       of =ff3ae0f1=, which mounts every third-party contract row on its own
       origin's entry point (=37b843b8=) and then widens platform's own test
