@@ -231,6 +231,27 @@
       file: tests/vcs-activity/recording_rules_test.yaml
       description: promtool test rules over two instances' expositions of one repository.
       status: pending
+    - test_name: vam_a_label_the_scrubber_would_change_drops_its_pair
+      file: crates/ah-rest-server/tests/vcs_activity_export.rs
+      description: Added in VAM-M2. A pair whose author label the daemon emitter's shield would redact is not exported (no secret and no placeholder in any request) and its series are counted in ah.vcs.activity.series_dropped.
+      status: pending
+
+*** Spec Changes
+    - spec: specs/VCS-Activity-Metrics.md
+      sections: Status; Implementation Status; Series (the info gauge's unit; Zeros; Freshness); Cardinality; Grafana recipes; Where the series are exported item 1; Configuration; Implementation; Key Integration Tests
+      summary: As implemented in VAM-M2. (1) ah.vcs.activity.info has the unit {info}, not 1, since a Prometheus backend receiving OTLP appends _ratio to a unit-1 gauge. (2) Every per-author series the export recorded before and the report no longer holds is retired (0 once, then forgotten), whatever the reason. (3) The consumer records each pass's report at once and again on a refresh-interval timer, only while it exports. (4) "While their series fit" stops at the first pair that does not fit; the ranking uses the window="90d" lines and commits; max-series counts the per-author series, not the 8 fixed ones; the bound and the author keys apply in the pass, so the local report holds exactly the exported series. (5) The pipeline budget is max-series plus the 8 fixed series; a retiring series counts against no limit. (6) service.instance.id is the host's device id (ah_device_id); without one the daemon exports with none. (7) The rules, dashboard and guide live in docs/guides/vcs-activity/ and docs/guides/vcs-activity-metrics.md; the rules test in tests/vcs-activity/. (8) The instruments are in ah-vcs-activity (export); the scrubber check runs on the bounded report and its drops are added to the exported series_dropped only; the daemon hands its host emitter through the server configuration; export without a [telemetry.otel] exporter exports nothing. (9) The VAM-M2 keys and their bounds: refresh-interval at least 5s and below 5m, max-series at least 1, export = ["prometheus"] refused until VAM-M5, a repeated surface counted once, author globs matching any character over the label after unresolved-authors; forge-import and the authors tables still refused.
+      commits: pending
+      approval: pending; awaits the operator's review
+    - spec: specs/Configuration.md, specs/configuration-keys-inventory.md
+      sections: "[vcs-activity-metrics] Section"; §6i
+      summary: The VAM-M2 keys (export, refresh-interval, max-series, unresolved-authors, include-authors, exclude-authors), TrustedScopesOnly and host scope like the VAM-M1 keys, their bounds, the author glob syntax and the export rule (the daemon's [telemetry.otel] exporter, nothing without one).
+      commits: pending
+      approval: pending; awaits the operator's review
+    - spec: specs/OpenTelemetry-Observability-Export.md
+      sections: Exporter Lifecycle (Daemon); Exporter Pipeline
+      summary: The daemon's resource carries service.instance.id (the host's device id) and its producers record through DaemonTelemetry::emitter; named series budgets apart from max_queue_size; retired gauge series exported once more and then removed.
+      commits: pending
+      approval: pending; awaits the operator's review
 
 ** VAM-M3: Author registry from local features
    :PROPERTIES:
