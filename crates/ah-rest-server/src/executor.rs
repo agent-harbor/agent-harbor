@@ -13361,6 +13361,7 @@ pub(crate) fn executor_branch_create(
 ) -> ah_core::branch_ops::BranchCreate {
     ah_core::branch_ops::BranchCreate {
         branch_id: Some(branch_id.to_string()),
+        name: None,
         working_copy: Some(working_copy.to_string()),
         fs_snapshots: fs_snapshots.map(str::to_string),
         cwd: Some(source.to_path_buf()),
