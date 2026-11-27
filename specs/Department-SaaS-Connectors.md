@@ -1396,6 +1396,10 @@ field yet.
 > `shield_patterns` in the live LLM proxy path for a local `ah <agent>`
 > launch. See
 > [Delivered by M2, and what is not](#delivered-by-m2-and-what-is-not).
+> ☐ (M8, agent-proposed, `approval: pending`; not in effect) the out-of-uid
+> credential broker serving connector hosts with a tenant-vault handoff, which
+> would lift the `third_party_no_store` refusal below; see
+> [The out-of-uid broker for connector hosts (proposed, M8)](#the-out-of-uid-broker-for-connector-hosts-proposed-m8).
 
 ### Vault Sealing & OAuth2 Flows (`ah credentials`)
 
@@ -1487,6 +1491,15 @@ two CLI flows and the WebUI **Credentials → Service Connectors** panel:
    function `gateway_launch::refuse_credentialed_connectors_in_third_party_session`
    with the launching process's grant marker. A connector without credentials,
    and every connector in a trusted-local session, launches as before.
+   _(Proposed, M8, agent-proposed, `approval: pending`; not in effect: this
+   refusal is lifted for a launch only under the conditions of
+   [The out-of-uid broker for connector hosts](#the-out-of-uid-broker-for-connector-hosts-proposed-m8),
+   and stands everywhere else. The function checks `[[credentials]]` only, so
+   a connector that declares only `[[executor_credentials]]` (the built-in
+   `quickbooks-accounting`) is not refused by it, and its approved calls bind
+   the write credential in a broker under the REST server's uid; that gap is
+   recorded in the issues folder and is the platform proposal's open
+   question 5.)_
    ✓ The brokered launch is built (M7d; see
    [Delivered by M2, and what is not](#delivered-by-m2-and-what-is-not), items
    1 and 2): each connector credential's declared `inject_as` target (an
@@ -1747,6 +1760,72 @@ and M7f); what each has delivered so far is stated in the item:
 5. _Live provider verification_ needs a registered OAuth application per provider.
 
 These are recorded in the milestone file.
+
+#### The out-of-uid broker for connector hosts (proposed, M8)
+
+> **Status:** ☐ Proposed, agent-proposed 2026-11-27, `approval: pending`
+> (M8 Spec Changes). Nothing here is in effect or built. The governing text
+> is the platform's
+> [Third-Party-Web-Integration.md → Department SaaS connector hosts through the out-of-uid broker](../platform/specs/Third-Party-Web-Integration.md#department-saas-connector-hosts-through-the-out-of-uid-broker-proposed),
+> which only a human can approve and which lands through the platform
+> repository's own process. This subsection states what it means for this
+> document's connectors and adds no rule of its own.
+
+The launcher broker (item 2) runs under the launcher's uid. Under a
+third-party grant that is the session's uid, which the platform's credential
+isolation profile forbids for a broker that holds a credential. So until this
+proposal is approved and built, a `third_party_no_store` session refuses every
+credentialed connector (decision F3), and a launch path without a broker keeps
+decision C. Once approved, the proposal makes these changes:
+
+1. **The out-of-uid broker serves the session's connector bindings.** The TPWI
+   credential broker (`llm-api-proxy credential-broker-serve`,
+   `crates/llm-api-proxy/src/credential_broker.rs`) runs under a dedicated
+   service account and today serves only the four LLM provider hosts
+   (`ProviderEndpoint`) with one secret read from `--secret-file`. It also
+   runs this document's `ConnectorEgressBroker` on a connector listener of its
+   own. The bindings are exactly those of item 2's "The bindings": one per
+   `[[credentials]]` entry, keyed on the declared `service`, released to the
+   intersection of sealed and manifest hosts, the whole load refused on any
+   failure. The provider allowlist is not widened.
+2. **The same lock.** The [Destination lock](#destination-lock) and every
+   step of item 2 apply unchanged: the tunnel gate, the per-session CA (its key
+   generated inside the broker account), the tunnel's lock,
+   `ConnectorRelay::substitute` before any upstream connection, forwarding
+   verified against the platform roots, the redirect rule, one relay owner
+   and the per-session proxy secret.
+3. **The tenant-vault handoff.** The vault holding the connector credentials
+   (personal or organization) hands each one to the broker as ciphertext and a
+   DEK wrapped to a key only the broker account holds, never through
+   `--secret-file` and never as plaintext. The broker decrypts only after it
+   has hardened itself. Nothing at the session's uid unlocks the vault for a
+   connector credential: not the launcher, the gateway or the connector's
+   server. The launcher hands the broker only the non-secret binding specs
+   (`connector_binding_specs`), before the agent starts, through the TPWI
+   handshake directory, and only once the launch holds the broker's isolation
+   witness (`resolve_credential_broker`). The bindings are then frozen for the
+   session. Refreshes run in the broker, and a rotated grant is re-sealed into
+   the tenant vault as `VaultTokenService` does today, subject to the
+   platform proposal's open question 3.
+4. **Lifting the refusals.** The F3 refusal
+   (`refuse_credentialed_connectors_in_third_party_session`) is lifted for a
+   launch only when all of these hold: the out-of-uid broker has an isolation
+   witness; it has bound every connector credential of the session from the
+   tenant vault; the connector's server can reach its listener and nothing
+   else; shielding is active (M7f); and the grant's consent covers the
+   connectors. Otherwise the refusal stands, and the launcher broker is never
+   a fallback under a third-party grant. Decision C's refusal where nothing
+   brokers (`ConnectorCredentialDelivery::Cleartext`) is lifted on a path only
+   once that path runs the out-of-uid broker. Which paths M8 covers is open
+   question 7 of the platform proposal. A connector credential is still never
+   materialized in cleartext (decision G).
+
+The platform proposal leaves nine open questions to the approver: the broker's
+vault recipient key and who rewraps; whose authority fixes the binding set;
+re-seal authority; the confinement profile's second port; executor
+credentials in third-party sessions; consent and data-flow classes;
+the launch paths covered; query strings to connector hosts; and the process
+model. Nothing in this subsection decides any of them.
 
 ### Outbound Secret Shielding for Department Data
 
@@ -3670,6 +3749,13 @@ the built-ins) and the same expansion
    (operator decision F3; see
    [Vault Sealing & OAuth2 Flows](#vault-sealing--oauth2-flows-ah-credentials)
    item 3).
+   _(Proposed, M8, agent-proposed, `approval: pending`; not in effect: once the
+   out-of-uid broker serves connector hosts from the tenant vault, a
+   `third_party_no_store` launch whose conditions in
+   [The out-of-uid broker for connector hosts](#the-out-of-uid-broker-for-connector-hosts-proposed-m8)
+   item 4 hold materializes its connectors as above, with the placeholders
+   substituted by that broker instead of the launcher's. A launch that does
+   not meet them is still refused before anything is materialized.)_
 
 The four finance connectors (M4), the four marketing and CRM connectors
 (M5) and the three legal and knowledge connectors (M6) are packaged as

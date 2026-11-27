@@ -3927,7 +3927,7 @@
    and which lands through the platform repository's own process.
 
 *** Deliverables
-    - [ ] Propose the platform spec change (Third-Party-Web-Integration.md: the out-of-uid broker serves the hosts of a session's connector bindings, and how the tenant vault hands their credentials to it) and the matching amendments of `specs/Department-SaaS-Connectors.md` § Credential Vault Acquisition and Egress Brokering and § `--with` Selection; get a human's approval before any implementation (Spec Changes entries, `approval: pending`).
+    - [ ] Propose the platform spec change (Third-Party-Web-Integration.md: the out-of-uid broker serves the hosts of a session's connector bindings, and how the tenant vault hands their credentials to it) and the matching amendments of `specs/Department-SaaS-Connectors.md` § Credential Vault Acquisition and Egress Brokering and § `--with` Selection; get a human's approval before any implementation (Spec Changes entries, `approval: pending`). Drafted 2026-11-27 (agent-proposed; the two Spec Changes entries below, both `approval: pending`, with nine open questions in the platform text); not done until a human approves it.
     - [ ] Extend the out-of-uid broker beyond its four LLM hosts: bind connector credentials handed over from the tenant vault (not a `--secret-file`), apply `ConnectorRelay::substitute` and the destination lock to connector hosts exactly as the M7c launcher broker does, and keep the secrets outside the session's uid.
     - [ ] Lift the refusals this milestone gates: the platform's refusal of credentialed write-gated connectors and the `third_party_no_store` refusal of credentialed connectors (M7d), once the out-of-uid broker serves the connector's hosts.
 
@@ -3936,3 +3936,15 @@
       description: A third_party_no_store session with a credentialed connector: the out-of-uid broker, given the credential by the tenant-vault handoff, releases it only to the connector's allowlisted host; nothing under the session's uid holds the secret
       status: pending
       negative_control: M7d's a_third_party_no_store_session_follows_the_decided_broker_rule keeps the refusal while the broker does not serve the connector's hosts
+
+*** Spec Changes
+    - spec: platform/specs/Third-Party-Web-Integration.md
+      sections: Department SaaS connector hosts through the out-of-uid broker (proposed) (new, after Third-party grant credential isolation profile); Which refusals this lifts, and when; Open questions for the approver (connector hosts)
+      summary: Agent-proposed, not in effect. The out-of-uid credential broker also serves the hosts of the session's connector bindings, on a connector listener of its own, without widening the four-host provider allowlist. It applies the M7c broker's tunnel gate, destination lock and `ConnectorRelay::substitute`. The tenant vault hands each credential over as ciphertext with its DEK wrapped to the broker account's key (no `--secret-file`), and the broker decrypts only after hardening. The binding specs reach it before the agent starts, only with an isolation witness, and are frozen for the session. No connector secret exists under the session's uid. Lists the conditions that lift the F3 and decision C refusals, the approved sentences the section would change (the broker-API and query-free rules), and nine open questions.
+      commits: 9b3590d
+      approval: pending
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Credential Vault Acquisition and Egress Brokering (status; Vault Sealing & OAuth2 Flows item 3, a proposed note; new "The out-of-uid broker for connector hosts (proposed, M8)"); `--with` Selection (item 4, a proposed note)
+      summary: Agent-proposed, not in effect; mirrors the platform proposal. A third_party_no_store session may run credentialed connectors once the out-of-uid broker binds them from the tenant vault under the M7c destination lock, holds an isolation witness, is the only listener the connector's server reaches, shielding is active and consent covers the connectors; otherwise the F3 refusal stands and the launcher broker is never a fallback. Decision C's refusal is lifted only on paths that run that broker. Notes that F3 does not cover connectors declaring only `[[executor_credentials]]` (issues/2026-11-27-a-third-party-session-launches-a-connector-that-declares-only-executor-credentials.org).
+      commits: pending
+      approval: pending
