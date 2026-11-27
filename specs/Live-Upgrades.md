@@ -1129,6 +1129,28 @@ holds_since }` whenever the blockers of its activity record change (at
 >   replaced by one that publishes none) is not reached either. The runner's
 >   and the daemon's clocks are compared, so a runner on another host whose
 >   clock runs behind shortens the quiet period by the skew.
+>
+>   _Amendment (RA-M1a, agreed with the Single-Instance Work plan's verifier
+>   ah-redundancy-audit on 2026-11-25, under AD-AREQ9 and
+>   [Auto-Daemonization.md § Work that runs once per host](Auto-Daemonization.md#work-that-runs-once-per-host), R1):_
+>   the daemon holding the runner's link records a report only when its
+>   payload changes. It notes each unchanged repetition in memory
+>   (`ah_rest_server::checkpoint_liveness`) and lays that time over the
+>   recording's `checkpoint_reported_at` on its own session list and detail
+>   responses. It records the latest repetition when the recorder disconnects
+>   and when the daemon shuts down, so `holds_since` and a fresh report time
+>   survive a daemon restart. Before, every repetition was an append to the
+>   recording and a durable commit of the daemon's database, one per session
+>   every 15 s on an idle host. **So the report is current only in the daemon
+>   that holds the runner's link.** Everything else that reads the recording
+>   sees `checkpoint_reported_at` move only on a change, at a disconnect and
+>   at a shutdown: a server the session is streamed to (direct upstream reads
+>   the recording) and a later reader of the file. 45 s after the last change,
+>   such a reader finds an idle session's checkpoint not reached. A remote
+>   consumer that needs the checkpoint asks the daemon holding the link. No
+>   production path other than that daemon's reads it today. The repetitions
+>   still go to the AHR uploader, whose sequence numbers must run on.
+>
 > - The runner samples its record once a second, so a blocker that appears and
 >   ends between two samples does not restart the quiet period. A new runner
 >   starts with the turn unobservable and reaches a checkpoint only after its
@@ -3258,7 +3280,13 @@ cannot be ordered. "Current" is a separate fact, implemented in LU-M2
     [Auto-Daemonization.md](Auto-Daemonization.md) § Sockets and ports).
     A successor takes the task-manager socket its predecessor's PID file
     names, so a dev daemon of an older build that holds the per-user socket
-    keeps it across a hot upgrade; only a restart moves it.
+    keeps it across a hot upgrade; only a restart moves it. An `AH_HOME`
+    daemon's socket moved to `$AH_HOME/run/task-manager/` on 2026-11-25
+    (AD-AREQ10): a successor handed the transition path
+    `$AH_HOME/task-manager.sock` serves it and binds the
+    `run/task-manager/` socket too, and keeps the transition path in its
+    PID file's `task_manager_sock`, so a rollback successor of an older
+    build is handed the path it serves.
   - A stale row (a session whose recorder died) keeps its daemon running
     and reported on every rollout. No release build starts that daemon
     again, so an operator stops it.

@@ -498,7 +498,7 @@ mod recorder_turn_handoff {
         let mut server = NotificationSocketServer::bind(&socket).await.unwrap();
         let turn = RecorderTurn::default();
         server.set_recorder_turn(turn.clone());
-        let shutdown = server.shutdown_flag();
+        let shutdown = server.shutdown_token();
         tokio::spawn(server.run());
 
         // The recorder side: its turn model, connected as the recorder's
@@ -576,6 +576,6 @@ mod recorder_turn_handoff {
 
         delivery.abort();
         drop(client);
-        shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+        shutdown.cancel();
     }
 }

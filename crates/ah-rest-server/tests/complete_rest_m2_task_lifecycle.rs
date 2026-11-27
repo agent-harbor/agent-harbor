@@ -283,6 +283,7 @@ async fn spawn_m2_server_with_recordings_dir_inline(
         server_port: None,
         ahr_event_writers,
         tray_metrics: None,
+        fleet_balance: None,
         multi_server_tray: None,
         servers_catalog_observer: None,
         task_context_files: Arc::new(TaskContextFileRegistry::new()),
@@ -302,6 +303,7 @@ async fn spawn_m2_server_with_recordings_dir_inline(
         cache_warmth: Default::default(),
         proxy_usage: Default::default(),
         reconnect_window: Default::default(),
+        checkpoint_liveness: Default::default(),
         upgrade_marks: Default::default(),
         inbox: Default::default(),
         voice_always_on: Arc::new(ah_rest_server::state::VoiceAlwaysOnStore::new()),
@@ -457,8 +459,11 @@ async fn spawn_m2_server_with_recordings_dir_inline(
         grantee_resolver: std::sync::Arc::new(
             ah_rest_server::grantee_resolver::StubGranteeResolver::owner(),
         ),
+        // The server's registry: the step and the connector capabilities.
         capability_registry: std::sync::Arc::new(
-            ah_rest_api_contract::CapabilityRegistry::default(),
+            ah_rest_server::handlers::connector_catalog::load_capability_registry()
+                .await
+                .expect("the capability registry"),
         ),
         daemon_channels: Default::default(),
         session_presence: Default::default(),
@@ -555,6 +560,7 @@ fn sample_task_request(session_count: usize) -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     }
 }

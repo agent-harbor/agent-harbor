@@ -762,6 +762,56 @@ fn test_trigger_credential_and_credential_refs_not_interchangeable() {
     assert!(contract.is_launchable(), "the run itself is fine");
 }
 
+/// A task's read-only carve-outs (`sandbox.ro-paths`) are admitted and survive
+/// the admission rebuild. They are a per-launch setting, not a profile key, so
+/// the profile schema does not know them; left in the anonymous profile they
+/// failed it and every such task was refused as a schema violation. The hidden
+/// paths beside them (a profile key) still travel through the profile.
+#[test]
+fn test_sandbox_ro_paths_are_admitted_and_survive_the_admission_rebuild() {
+    let launch = inline_request(json!({
+        "sandbox": {
+            "mode": "static",
+            "blacklist-paths": ["/srv/traces"],
+            "ro-paths": ["/srv/traces/own"],
+        }
+    }));
+    let normalized =
+        normalize_create_task_request(&launch, Tenancy::SingleTenant).expect("normalizes");
+    assert_eq!(
+        normalized.input.sandbox_ro_paths,
+        vec!["/srv/traces/own".to_string()]
+    );
+    let contract = resolve_contract(&LaunchSettings {
+        inline: Some(normalized.profile.clone()),
+        ..LaunchSettings::default()
+    });
+    assert!(contract.is_launchable(), "{:?}", contract.diagnostics);
+    let rebuilt = contract.launch_request(&normalized.input).expect("launches");
+    let sandbox = rebuilt.sandbox.expect("the rebuilt request keeps its sandbox");
+    assert_eq!(
+        sandbox.ro_paths,
+        vec!["/srv/traces/own".to_string()],
+        "the carve-out was dropped"
+    );
+    assert_eq!(
+        sandbox.blacklist_paths,
+        vec!["/srv/traces".to_string()],
+        "the hidden path was dropped"
+    );
+
+    // Control: a task without one rebuilds without one.
+    let launch = inline_request(json!({ "sandbox": { "mode": "static" } }));
+    let normalized =
+        normalize_create_task_request(&launch, Tenancy::SingleTenant).expect("normalizes");
+    let contract = resolve_contract(&LaunchSettings {
+        inline: Some(normalized.profile.clone()),
+        ..LaunchSettings::default()
+    });
+    let rebuilt = contract.launch_request(&normalized.input).expect("launches");
+    assert!(rebuilt.sandbox.expect("sandbox").ro_paths.is_empty());
+}
+
 /// A task's tool allow-list survives admission: the request is split into a
 /// profile and caller input and rebuilt from them, and the rebuilt request is
 /// what the server launches. Dropping the list there would launch the agent

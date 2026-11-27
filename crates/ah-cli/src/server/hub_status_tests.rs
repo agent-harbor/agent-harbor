@@ -78,6 +78,9 @@ impl Hub {
             state_dir: self.state(),
             runtime_dir: self.root.join("run"),
             mountinfo: self.root.join("mountinfo"),
+            meminfo: self.root.join("meminfo-absent"),
+            // These tests are about the status, not the memory minimum.
+            postgres_min_memory_mib: 0,
             owner: None,
             postgres_url: Some(PG_URL.to_string()),
             now: NOW.to_string(),

@@ -745,7 +745,18 @@ pub async fn catch_up_statuses(
 pub async fn drifted_waits(
     pool: &sqlx::AnyPool,
 ) -> anyhow::Result<std::collections::HashMap<String, Option<Waiting>>> {
-    let drift = SessionWaitStateStore::status_drift(pool, None).await?;
+    drifted_waits_of(pool, None).await
+}
+
+/// [`drifted_waits`] for the rows of `session_ids` only (every row with
+/// `None`): the inbox over the roster of active sessions reads the drift of
+/// the waiting rows whose sessions the roster does not hold, by id, instead
+/// of joining every row with its session (HHP-M3, L6).
+pub async fn drifted_waits_of(
+    pool: &sqlx::AnyPool,
+    session_ids: Option<&[String]>,
+) -> anyhow::Result<std::collections::HashMap<String, Option<Waiting>>> {
+    let drift = SessionWaitStateStore::status_drift(pool, session_ids).await?;
     if drift.is_empty() {
         return Ok(std::collections::HashMap::new());
     }
@@ -1057,6 +1068,31 @@ pub async fn copy_rows_from_pool_into<'a>(
             &mut session.activity,
             by_id.get(session.id.as_str()).copied(),
         );
+    }
+}
+
+/// The wait `record` says once re-projected with `status`, its session's
+/// status in the `sessions` table now (`None`: the session has no row, or
+/// it is not known): what [`catch_up_status`] would write, read without
+/// writing it (Hub Hot-Path Performance HHP-M3; the drift repair itself
+/// runs off the request path, [`crate::inbox_upkeep`]).
+pub fn waiting_at_status(
+    record: &SessionWaitStateRecord,
+    status: Option<&SessionStatus>,
+) -> Option<Waiting> {
+    let Some(status) = status else {
+        return waiting_of(record);
+    };
+    let row = match WaitStateRow::from_record(record) {
+        Ok(row) => row,
+        Err(error) => {
+            tracing::warn!(session_id = %record.session_id, "an unreadable wait-state row: {error:#}");
+            return None;
+        }
+    };
+    match set_status(row, status.clone()) {
+        None => waiting_of(record),
+        Some(row) => waiting_of(&row.to_record().ok()?),
     }
 }
 

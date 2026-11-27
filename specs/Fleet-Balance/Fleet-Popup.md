@@ -1,6 +1,6 @@
 ---
 status: Approved
-last_updated: 2026-11-24
+last_updated: 2026-11-26
 ---
 
 <!-- cspell:ignore shuold -- verbatim operator quotes keep their typos -->
@@ -193,7 +193,11 @@ its own "Going to waste" line under them, in every state
 - **Perishable surplus.** The largest
   [perishable surplus](Balance-Model.md#perishable-surplus) in amber, with its
   deadline. Quota that resets within 24 hours, and rented executors idle for more
-  than an hour, qualify.
+  than an hour, qualify. _Amended 2026-11-26:_ the line is the first of the
+  summary's Going to waste list: with no perishable entry, the first entry
+  of what the away hours left unused ("Machine capacity unused while you're
+  away, about 45 session-hours a night",
+  [Away-Hours.md → Going to waste](Away-Hours.md#going-to-waste)).
 
 ### Fleet
 
@@ -301,6 +305,9 @@ never disagree.
   perishable surplus, no remedies, a stale snapshot and the daemon asleep, in
   both themes. Captures are added to the visual gallery for review with
   [Visual-Design-Iteration.md](../../ah-lib/guides/Visual-Design-Iteration.md).
+  _Amended 2026-11-25 (proposed):_ the fixtures are
+  `fixtures/fleet-balance/` (`scenarios.json` names each case, its snapshot,
+  its remedies and its render time), shared with the daemon's contract test.
 - **Opening.** On Linux, a test StatusNotifierItem host sends `Activate` and
   `ContextMenu` and asserts popup and menu respectively. The menu's **Fleet
   overview…** item opens the popup. macOS and Windows activation are checked by

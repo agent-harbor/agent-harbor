@@ -27,6 +27,7 @@
           #   opencode         1.14.31 -> 1.17.9
           #   goose-cli        1.28.0 -> 1.28.0 (unchanged upstream in nixpkgs)
           #   amp-cli          (absent in pin) -> 0.0.1782120930 (Sourcegraph agent)
+          #   minimax-code     (absent in pin) -> llm-agents.nix's 0.7.6 (below)
           #
           # `amp-cli` is the REAL Sourcegraph coding agent (`bin/amp`, a Bun
           # single-executable). It is NOT present in the nixos-modules-pinned
@@ -50,6 +51,63 @@
                 opencode
                 amp-cli
                 ;
+
+              # MiniMax Code (`mcode`, specs/3rd-Party-Agents/MiniMax-Code.md),
+              # built from llm-agents.nix's expression (flake.nix
+              # `llm-agents-minimax-code`) with nixpkgs-agents, which carries the
+              # npm fetcher it needs. The expression takes three llm-agents-only
+              # arguments: `versionCheckHomeHook` (a writable HOME for its
+              # `mcode --version` install check), taken from the same source,
+              # and `flake` (its maintainer list) and `mkUpdater` (its update
+              # script), which do not affect the build and are stubbed.
+              minimax-code =
+                agentsPkgs.callPackage "${inputs.llm-agents-minimax-code}/packages/minimax-code/package.nix"
+                  {
+                    versionCheckHomeHook =
+                      agentsPkgs.callPackage "${inputs.llm-agents-minimax-code}/packages/versionCheckHomeHook/package.nix"
+                        { };
+                    flake.lib.maintainers._74k1 = { };
+                    mkUpdater = _: { };
+                  };
+
+              # One version of MiniMax Code's rolling window (nix/agent-versions.nix
+              # `minimax-code`, MiniMax Code campaign M21): `minimax-code` with that
+              # version's npm tarball, its lock file (nix/npm/minimax-code/) and
+              # the fetched dependencies that lock pins. The build itself (the
+              # `better-sqlite3` rebuild and the `mcode --version` install check)
+              # is the expression's.
+              minimax-code-version =
+                {
+                  version,
+                  sourceHash,
+                  npmDepsHash,
+                  lockFile,
+                }:
+                let
+                  src = agentsPkgs.runCommand "minimax-code-src-with-lock-${version}" { } ''
+                    mkdir -p $out
+                    tar -xzf ${
+                      agentsPkgs.fetchurl {
+                        url = "https://registry.npmjs.org/@minimax-ai/code/-/code-${version}.tgz";
+                        hash = sourceHash;
+                      }
+                    } -C $out --strip-components=1
+                    cp ${lockFile} $out/package-lock.json
+                  '';
+                in
+                final.minimax-code.overrideAttrs (_: {
+                  inherit version src;
+                  name = "minimax-code-${version}";
+                  npmDeps = agentsPkgs.fetchNpmDeps {
+                    name = "minimax-code-${version}-npm-deps";
+                    inherit src;
+                    hash = npmDepsHash;
+                    fetcherVersion = 2;
+                  };
+                  passthru = (final.minimax-code.passthru or { }) // {
+                    agentHarborVersionOverride = true;
+                  };
+                });
             }
           )
         ];

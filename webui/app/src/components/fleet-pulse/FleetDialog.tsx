@@ -43,6 +43,7 @@ import {
   type SeriesPoint,
 } from '@agent-harbor/webui-shared/lib/charts/series-geometry';
 import { intersectSpans, spanHours } from '@agent-harbor/webui-shared/lib/fleet-summary/accounts';
+import { aboutSessionHours } from '@agent-harbor/webui-shared/lib/fleet-summary/away-capacity';
 import { sampleSeries } from '@agent-harbor/webui-shared/lib/fleet-summary/activity-buffer';
 import { formatRate } from '@agent-harbor/webui-shared/lib/fleet-summary/burn-grade';
 import { fmtLoad } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-series';
@@ -226,12 +227,15 @@ function supplyOf(pool: BalancePool | undefined, factor: Factor): number | null 
 }
 
 /**
- * What goes to waste, in words: quota resetting unused within 24 h, and
- * rented compute idle over an hour (Balance-Model.md § Perishable surplus),
- * each with the rented machine it names. One list feeds Capacity and
- * waste's row summary and its "Going to waste" section.
+ * What goes to waste, in words, in this order: quota resetting unused
+ * within 24 h and rented compute idle over an hour (Balance-Model.md §
+ * Perishable surplus), each with the rented machine it names; then the
+ * machine capacity and the inference quota that went unused while the
+ * operator was away, per night (Away-Hours.md § Going to waste: what raised
+ * the away-hours remedy is what was wasted). One list feeds Capacity and
+ * waste's row summary, its "Going to waste" section and the tray's one line.
  */
-export function perishableLines(
+export function wasteLines(
   snapshot: BalanceSnapshot | null,
   now: number,
 ): Array<{ text: string; executor: string | null }> {
@@ -251,12 +255,24 @@ export function perishableLines(
       });
     }
   }
+  const away = snapshot?.away_waste;
+  const night = (n: number) => `${aboutSessionHours(n)} session-hours a night`;
+  if (away?.compute != null)
+    out.push({
+      text: `Machine capacity unused while you're away, ${night(away.compute)}`,
+      executor: null,
+    });
+  if (away?.inference != null)
+    out.push({
+      text: `Inference quota unused while you're away, ${night(away.inference)}`,
+      executor: null,
+    });
   return out;
 }
 
-/** The popup's one perishable line (the tray has room for one). */
-export function firstPerishable(snapshot: BalanceSnapshot | null, now: number): string | null {
-  return perishableLines(snapshot, now)[0]?.text ?? null;
+/** The popup's one waste line (the tray has room for one): the list's first. */
+export function firstWaste(snapshot: BalanceSnapshot | null, now: number): string | null {
+  return wasteLines(snapshot, now)[0]?.text ?? null;
 }
 
 function cpuRows(vm: FleetPulseVM): ExecutorCpu[] | null {
@@ -2038,14 +2054,14 @@ function OtherPools(props: { vm: FleetPulseVM }): JSX.Element {
   );
 }
 
-/** What goes to waste: the perishable surplus, the list the row's summary is made of. */
+/** What goes to waste: the perishable surplus and the away hours' unused capacity, the list the row's summary is made of. */
 function Waste(props: { vm: FleetPulseVM }): JSX.Element {
   const vm = props.vm;
   const snapshot = () => {
     const b = vm.balance();
     return b.state === 'ready' ? b.value : null;
   };
-  const lines = () => perishableLines(snapshot(), vm.now());
+  const lines = () => wasteLines(snapshot(), vm.now());
   return (
     <section data-testid="fleet-waste">
       <h3 class={`${LABEL} mb-1`}>Going to waste</h3>
@@ -2061,7 +2077,7 @@ function Waste(props: { vm: FleetPulseVM }): JSX.Element {
             {line => (
               <p
                 class="flex items-center gap-1.5 text-xs text-status-waiting-text"
-                data-testid="fleet-perishable"
+                data-testid="fleet-waste-line"
               >
                 <span aria-hidden="true">⚠</span>
                 {line.text}
@@ -3566,7 +3582,7 @@ function agoWords(seconds: number): string {
 
 /**
  * Capacity and waste's row summary: the "Going to waste" section's own list
- * (`perishableLines`), so the two never disagree, never the verdict again
+ * (`wasteLines`), so the two never disagree, never the verdict again
  * ("rent-01 (rented) idle 1h24m · team-pool-b's quota resets in 21h, 32
  * session-hours unused", "Nothing is going to waste", the section's own
  * words). A rented machine whose
@@ -3591,7 +3607,7 @@ function capacitySummary(vm: FleetPulseVM): string {
         ),
       ),
   );
-  const all = perishableLines(b.value, vm.now());
+  const all = wasteLines(b.value, vm.now());
   const rest = all.filter(l => l.executor === null || !released.has(l.executor));
   if (rest.length === 0)
     return all.length > 0 ? 'Nothing else is going to waste' : 'Nothing is going to waste';

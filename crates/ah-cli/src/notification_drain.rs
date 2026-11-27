@@ -418,6 +418,19 @@ pub struct NotificationDrainScope {
     last_claim: Arc<Mutex<Option<(u64, u64)>>>,
     /// The last batch this endpoint showed: the only one a claim may take.
     last_peek: Arc<Mutex<Option<ShownBatch>>>,
+    /// The change signals of the process that writes the session's queue,
+    /// when this endpoint runs in it ([`Self::with_change_signals`]): then a
+    /// monitor's wait is held here. A launcher's endpoint has none (the
+    /// daemon writes the queue) and refuses a wait, so its monitor polls.
+    signals: Option<&'static ah_notification_routing::queue_signal::QueueSignals>,
+    /// The store's pool, kept between requests by an endpoint with change
+    /// signals. That endpoint runs in the process that writes the database,
+    /// as the daemon's route does, so it holds the database open anyway and
+    /// writes directly. A launcher's endpoint opens the database per request
+    /// and holds nothing between them.
+    kept_pool: Arc<tokio::sync::OnceCell<sqlx::SqlitePool>>,
+    /// How many monitor reads of the queue this endpoint answered.
+    queue_reads: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// A batch a peek showed: the reader's position it was read from, where it
@@ -446,7 +459,27 @@ impl NotificationDrainScope {
             reader,
             last_claim: Arc::default(),
             last_peek: Arc::default(),
+            signals: None,
+            kept_pool: Arc::default(),
+            queue_reads: Arc::default(),
         }
+    }
+
+    /// The same scope, answering a monitor's wait on `signals`: for an
+    /// endpoint that runs in the process writing the session's queue.
+    #[must_use]
+    pub fn with_change_signals(
+        mut self,
+        signals: &'static ah_notification_routing::queue_signal::QueueSignals,
+    ) -> Self {
+        self.signals = Some(signals);
+        self
+    }
+
+    /// How many monitor reads of the queue this endpoint has answered.
+    #[must_use]
+    pub fn queue_reads(&self) -> u64 {
+        self.queue_reads.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The same scope for another reader, with no claim of its own yet.
@@ -493,6 +526,9 @@ impl NotificationDrainScope {
                 Ok(phase) => phase,
                 Err(reason) => return refuse(reason),
             };
+            if matches!(phase, session_reader::ReaderPhase::Read(_)) {
+                self.queue_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             let answered = async {
                 let (queue, target, pool) = self.queue().await?;
                 let presence = self.presence(pool);
@@ -501,6 +537,9 @@ impl NotificationDrainScope {
                         queue: &queue,
                         presence: &presence,
                         target: &target,
+                        // A launcher does not see the daemon's writes: a
+                        // monitor's wait is refused here, and it polls.
+                        signals: self.signals,
                     },
                     stateless,
                     phase,
@@ -557,6 +596,11 @@ impl NotificationDrainScope {
     /// that owns the database (`specs/Agent-Notification-Channel.md` § "The
     /// daemon is the single writer").
     fn presence(&self, pool: sqlx::SqlitePool) -> MonitorPresence {
+        if self.signals.is_some() {
+            // In the writing process, which owns the file (as the daemon's
+            // route does): written directly.
+            return MonitorPresence::new(pool);
+        }
         MonitorPresence::new(pool).with_forwarder(daemon_forwarder(&self.database))
     }
 
@@ -586,7 +630,15 @@ impl NotificationDrainScope {
         ),
         String,
     > {
-        match open_session_queue(&self.database, &self.org_id, &self.session_id).await {
+        let lookup = if self.signals.is_none() {
+            open_session_queue(&self.database, &self.org_id, &self.session_id).await
+        } else {
+            // In the writing process: no forwarder to itself, and no reopen
+            // (and migration pass) per request, which would delay every held
+            // wait's renewal by the open.
+            self.kept_session_queue().await
+        };
+        match lookup {
             Ok(SessionQueue::Found {
                 queue,
                 target,
@@ -602,6 +654,30 @@ impl NotificationDrainScope {
             )),
             Err(error) => Err(format!("the session queue cannot be read: {error:#}")),
         }
+    }
+
+    /// The session's queue on the kept pool, opened (and migrated) by the
+    /// first request that finds the session, then only resolved.
+    async fn kept_session_queue(&self) -> Result<SessionQueue> {
+        if let Some(pool) = self.kept_pool.get() {
+            return Ok(ah_notification_routing::resolve_session_queue_in(
+                pool.clone(),
+                &self.org_id,
+                &self.session_id,
+            )
+            .await?);
+        }
+        let lookup = ah_notification_routing::open_session_queue(
+            &self.database,
+            &self.org_id,
+            &self.session_id,
+        )
+        .await?;
+        if let SessionQueue::Found { pool, .. } = &lookup {
+            // Two first requests may both open; the second pool is dropped.
+            let _ = self.kept_pool.set(pool.clone());
+        }
+        Ok(lookup)
     }
 
     /// The next batch for this endpoint's reader, after what it and the

@@ -612,6 +612,14 @@ pub struct ServerConfig {
     /// production dependencies build the history key source from it.
     pub chat_history_key_storage: ah_local_db::ChatHistoryKeyStorage,
 
+    /// `[history] index-features`: the indexing and search features the
+    /// history store builds (`specs/Encrypted-Chat-History-Database.md`,
+    /// "Index features are configurable"). `None` keeps what the store was
+    /// built with; a different set rebuilds the affected index tables when
+    /// the server opens the store.
+    pub history_index_features:
+        Option<ah_domain_types::history_index_features::HistoryIndexFeatures>,
+
     /// SDS6: the human data-access policy: `[data-sources.<kind>]`
     /// `human-access`, `masking`, `read-budget`, and `[step-up]`, resolved by
     /// the embedding daemon with untrusted layers only narrowing
@@ -787,6 +795,18 @@ pub struct ServerConfig {
     /// handle, like [`Self::fleet_upstream`], read when the server starts.
     /// Empty by default: a server with no Manager LLM evaluates nothing.
     pub manager_evaluation: crate::evaluation_scheduler::ManagerEvaluationSlot,
+
+    /// The Managers of the other tenants of a multi-tenant server
+    /// (`specs/Manager-Agent.md` FM-AREQ51, "Any server"): one slot per
+    /// tenant, installed when the tenant first needs its Manager
+    /// ([`crate::manager_fresh_spawn::ensure_installed`]).
+    /// [`Self::manager_evaluation`] stays the default tenant's slot, the
+    /// single-user server's one tenant.
+    pub manager_tenants: crate::manager_fresh_spawn::ManagerTenantSlots,
+    /// The baseline `ah manager tui` registered with this server, which the
+    /// default organization's proxy-fed Manager forks at events
+    /// (`POST /api/v1/manager/baseline`).
+    pub manager_adopted: crate::manager_proxy_fed::AdoptedBaselineSlot,
 
     /// What the server's configuration resolved `manager.agent` and
     /// `manager.model` to (`specs/Configuration.md` → `[manager]` Section),
@@ -1243,6 +1263,26 @@ pub struct ServerConfig {
     /// runs.
     pub badge_merge_detector: Option<crate::badge_periodic_merge::DetectorSettings>,
 
+    /// `[vcs-activity-metrics]`: the VCS activity metrics consumer's settings
+    /// (`specs/Configuration.md` § "`[vcs-activity-metrics]` Section",
+    /// VAM-M1). The default is the built-in one (counting off), with the
+    /// section of the server's TOML file laid over it
+    /// ([`Self::load_toml_file`]); the per-user daemon and `ah server start`
+    /// lay the section of the user's own host files over it instead. `None`
+    /// when that section was refused: the consumer does not start, and the
+    /// rest of the server runs. A multi-tenant server refuses
+    /// `enabled = true` ([`crate::vcs_activity_consumer::check_vcs_activity_deployment`]).
+    pub vcs_activity_metrics: Option<ah_vcs_activity::EngineSettings>,
+
+    /// The daemon's host OTLP emitter (`ah_cli::telemetry::DaemonTelemetry`,
+    /// from the host's own `[telemetry.otel]` layers; never a session's
+    /// table), through which the VCS activity metrics consumer exports when
+    /// `vcs-activity-metrics.export` includes `otlp`
+    /// (`specs/VCS-Activity-Metrics.md` § "Where the series are exported",
+    /// VAM-M2). `None` (the default, and whenever the host configures no
+    /// exporter): nothing is exported.
+    pub vcs_activity_telemetry: Option<ah_otel::TelemetryEmitter>,
+
     /// `[named-starting-points]`: keep the named starting points of enrolled
     /// workspaces prepared and current on this server
     /// (`specs/Named-Starting-Points.md` § "Preparation", "Tracked-ref
@@ -1590,6 +1630,7 @@ impl Default for ServerConfig {
             platform: PlatformConfig::default(),
             sharing: SharingConfig::default(),
             chat_history_key_storage: ah_local_db::ChatHistoryKeyStorage::default(),
+            history_index_features: None,
             data_access_policy: Default::default(),
             endpoint_credentials: None,
             session_credentials: None,
@@ -1615,6 +1656,8 @@ impl Default for ServerConfig {
             fleet_upstream: Default::default(),
             badge_observation_delivery: Default::default(),
             manager_evaluation: Default::default(),
+            manager_tenants: Default::default(),
+            manager_adopted: Default::default(),
             manager_agent: None,
             inbox_claims: Default::default(),
             areq_ledger: crate::areq_ledger::AreqLedgerService::new(Default::default()),
@@ -1699,6 +1742,8 @@ impl Default for ServerConfig {
             workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList::none(),
             repository_fetcher: ah_repository_fetcher::FetcherConfig::server(),
             badge_merge_detector: Some(Default::default()),
+            vcs_activity_metrics: Some(ah_vcs_activity::EngineSettings::default()),
+            vcs_activity_telemetry: None,
             named_starting_points: None,
             llm_proxy_allow_plain_http: false,
             usage_summary_keep_alive_millis: crate::usage_summary::DEFAULT_KEEP_ALIVE_MILLIS,
@@ -2537,6 +2582,13 @@ pub struct TomlConfig {
     #[serde(default)]
     pub badges: Option<ah_config_types::badges::BadgesConfig>,
 
+    /// `[vcs-activity-metrics]`: the VCS activity metrics consumer
+    /// (`specs/Configuration.md` § "`[vcs-activity-metrics]` Section"), the
+    /// section type the daemon's configuration uses too, unknown keys refused.
+    #[serde(default, rename = "vcs-activity-metrics")]
+    pub vcs_activity_metrics:
+        Option<ah_config_types::vcs_activity_metrics::VcsActivityMetricsConfig>,
+
     /// `[named-starting-points]`: named starting-point maintenance.
     #[serde(default, rename = "named-starting-points")]
     pub named_starting_points: Option<TomlNamedStartingPointsConfig>,
@@ -3244,8 +3296,34 @@ impl ServerConfig {
                     .with_badges_settings(&settings),
             );
         }
+        // `[vcs-activity-metrics]`: a malformed or out-of-range entry stops the
+        // server, as for `[badges]` (`specs/Configuration.md`
+        // § "`[vcs-activity-metrics]` Section").
+        if let Some(section) = &toml_config.vcs_activity_metrics {
+            let settings = section.validate().map_err(|error| ConfigError::InvalidValue {
+                path: path.to_string(),
+                key: error.key,
+                message: error.message,
+            })?;
+            let settings =
+                config.vcs_activity_metrics.clone().unwrap_or_default().with_config(&settings);
+            settings.check_globs().map_err(|(key, message)| ConfigError::InvalidValue {
+                path: path.to_string(),
+                key,
+                message,
+            })?;
+            config.vcs_activity_metrics = Some(settings);
+        }
         crate::repository_fetcher::check_repository_fetcher_deployment(
             &config.repository_fetcher,
+            config.deployment_mode,
+        )
+        .map_err(|message| ConfigError::Invalid {
+            path: path.to_string(),
+            message,
+        })?;
+        crate::vcs_activity_consumer::check_vcs_activity_deployment(
+            config.vcs_activity_metrics.as_ref(),
             config.deployment_mode,
         )
         .map_err(|message| ConfigError::Invalid {

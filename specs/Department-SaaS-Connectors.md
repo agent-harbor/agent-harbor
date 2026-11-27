@@ -286,7 +286,12 @@ Every built-in connector with write-gated tools declares one (M4/M5; the
 list approved 2026-11-23 by operator (relayed by fm-mgr)): `stripe-write-key`,
 `qbo-write-oauth` (`com.intuit.quickbooks.accounting`), `xero-write-oauth`
 (`accounting.transactions`), `hubspot-write-oauth`, and one per provider of
-`cms-social-publisher`.
+`cms-social-publisher`. _(M6, agent-proposed, pending: the three legal and
+knowledge connectors join the list with `google-workspace-write-oauth`
+(`https://www.googleapis.com/auth/drive`), `notion-write-token`,
+`pandadoc-write-oauth` (`read`, `write`) and `docusign-write-oauth`
+(`signature`) once their write tiers are approved; § Legal and knowledge
+connector handlers, "Write tools".)_
 
 **QuickBooks gives the session no credential** (operator decision on the M4
 QuickBooks question, option 4, approved 2026-11-21 by operator, relayed by
@@ -781,10 +786,15 @@ and the server writing no file, with these differences and additions:
 > **Status (M6, agent-proposed, pending human approval):** ✓ the read tools
 > of the three legal and knowledge connectors and the clause diff; ✓ the
 > `legal-suite` preset; ☐ DocuSign reached (the per-tenant host template,
-> § Manifest Validation Rules); ☐ every write tool, each of whose approval
-> category is conditional, two-category or unstated (operator decision O:
-> in no tier until it is decided); ☐ webhook and polling triggers
-> (decisions L, N).
+> § Manifest Validation Rules); ☐ the write-gated mode, executor
+> credentials and write functions of seven of the eight write tools that
+> waited on decision O ("Write tools" below: agent-proposed,
+> `approval: pending`, M6 Spec Changes; they follow
+> [Capabilities and Grant Bundles for Connector Tool Calls](#capabilities-and-grant-bundles-for-connector-tool-calls),
+> itself pending, and are not built); ☐ `gdocs.suggestions.create`, which
+> has no request to send and stays in no tier until the operator answers
+> "What `gdocs.suggestions.create` sends" below; ☐ webhook and polling
+> triggers (decisions L, N).
 
 `ah-mcp-connector` serves the Extensions `google-workspace-docs`
 (`google-workspace`), `notion-knowledge` (`notion`) and
@@ -794,12 +804,36 @@ handler's tools are exactly the tools its manifest's tiers name. They follow
 § Finance connector handlers for modes, arguments, provider errors and the
 server writing no file, with these differences and additions:
 
-- **Modes.** None of the three has a write tier (below), so their
-  manifests fix `--mode read-only` and both modes list the same read tools.
-  They do **not** declare `forbidden_tools = ["*"]`: the catch-all would
-  classify the tools that wait on decision O as forbidden rather than leave
-  them unclassified. Having no write tier, none is refused at launch by
-  operator decision C.
+- **Modes** _(as built: the manifests below replace this item once the
+  write tools are approved and built)_. None of the three has a write tier
+  yet, so their manifests fix `--mode read-only` and both modes list the
+  same read tools. They do **not** declare `forbidden_tools = ["*"]`: the
+  catch-all would classify the tools that wait on decision O as forbidden
+  rather than leave them unclassified. Having no write tier, none is refused
+  at launch by operator decision C.
+- **The write-gated mode** _(M6, agent-proposed, `approval: pending`)_.
+  Each of the three manifests declares the option `access_mode`
+  (`type = "enum"`, `enum = ["read-only", "write-gated"]`,
+  `default = "write-gated"`, label "Connector access policy mode"), exactly
+  as `stripe-finance` and `hubspot-crm` do, and starts its server with
+  `args = ["<handler>", "--mode", "${options.access_mode}"]`. The modes are
+  the finance ones: `read-only` lists the read tier only, so an approved
+  call of a write tool is an unknown tool (`-32602`) that the executor
+  records as `execution_failed`; `write-gated` also lists the write tools,
+  after the read tier, and runs one only as an approved execution
+  (§ Finance connector handlers, "Approved execution"), any other call of
+  one being the not-executed tool error that sends nothing. The manifests
+  still do not forbid `"*"`, because `gdocs.suggestions.create` stays
+  unclassified. Each connector then has a write tier and declares
+  credentials, so operator decision C applies as M7d left it (§ The
+  interceptor, "Write-gated connectors with credentials are refused where
+  they would be cleartext"): a local launch or a REST task launch, which
+  broker every connector credential, launches it; a launch path that cannot
+  broker (no broker on the platform, a REST task's role set) refuses it,
+  naming the connector and the credential, whatever `access_mode` says,
+  because the refusal is about the declared write tier. That path therefore
+  refuses `legal-suite` too, as it refuses `finance-suite` and
+  `marketing-suite` (§ Department Preset Bundles).
 - **Credentials and hosts.** `GOOGLE_WORKSPACE_ACCESS_TOKEN` (one Google
   token) goes to `www.googleapis.com` (Drive v3 under `/drive/v3`),
   `docs.googleapis.com` and `sheets.googleapis.com`; `NOTION_ACCESS_TOKEN`
@@ -816,7 +850,12 @@ server writing no file, with these differences and additions:
   check their arguments (`-32602` as usual), and every other call is a tool
   error stating that nothing was sent. Its listing function exists and is
   tested in process. `DOCUSIGN_ACCESS_TOKEN` is independent of the
-  PandaDoc token.
+  PandaDoc token. The same holds for the two DocuSign write tools ("Write
+  tools" below; agent-proposed, pending): they enter the write tier, are
+  listed in `write-gated` mode and check their arguments, and an approved
+  call of either is the same tool error, stating that nothing was sent,
+  which the executor records as `execution_failed`. Their write functions
+  exist and are tested in process against the fixture-replay server.
 - **Google Docs as Markdown.** `gdocs.documents.markdown` reads a document
   with `suggestionsViewMode=SUGGESTIONS_INLINE` and renders CommonMark: the
   `TITLE` style is a level-1 heading and `HEADING_1` to `HEADING_5` levels 2
@@ -869,19 +908,334 @@ server writing no file, with these differences and additions:
   `diffed: false` past 1500 lines) or `missing`; each unpaired document
   clause is `extra`. The diff reports structure and wording; judging a
   deviation is the agent's and the approver's work.
-- **Unclassified write tools (decision O).** A `write_gated_tools` rule
-  names one approval category, but the catalog routes Google Docs comment
-  replies and suggestions to "`legal.approve` for legal folders", gives
-  every DocuSign and PandaDoc write (a draft envelope or document from an
-  approved template, a redlined response, a signature request) the column
-  "`legal.approve` / `publication.approve`", and states none for the Notion
-  writes. Until decision O settles this, `gdocs.comments.reply`,
-  `gdocs.suggestions.create`, `pandadoc.documents.create_from_template`,
-  `docusign.envelopes.create_draft`, `pandadoc.documents.send`,
-  `docusign.envelopes.send`, `notion.pages.update` and
-  `notion.databases.create_row` are in no manifest tier (the gateway
-  refuses them as unclassified), listed by no handler in any mode (a call
-  is `-32602`), and sent by no function.
+
+#### Write tools
+
+> **Status (M6, agent-proposed, `approval: pending`, M6 Spec Changes):**
+> ☐ not built. Decision O asked which single approval category each of
+> these tools routes to. The capability model answers it: each tool names a
+> capability, and the Google Docs tools escalate on their target folder
+> (§ Capabilities and Grant Bundles for Connector Tool Calls, "Write
+> capabilities" and "Argument-conditioned selection", approval pending).
+> This subsection gives each tool its rule, arguments, request, result and
+> credential under that model. Until it is approved and built, the eight
+> tools stay as built: in no manifest tier (the gateway refuses them as
+> unclassified), listed by no handler in any mode (a call is `-32602`) and
+> sent by no function.
+
+**The rules.** Each tool is one `write_gated_tools` rule. None names an
+`amount_field`, because none moves money. `idempotent = true` only where a
+second send of the same request changes nothing at the provider.
+
+| Connector                 | Tool                                      | `capability`                                                                             | `artifact_dir`                                | `idempotent` |
+| ------------------------- | ----------------------------------------- | ---------------------------------------------------------------------------------------- | --------------------------------------------- | ------------ |
+| `google-workspace-docs`   | `gdocs.comments.reply`                    | `docs.suggest`, escalated on `$.folder_id` in `legal_folder_ids` to `docs.suggest.legal` | `departments/legal/outbox/comment-replies`    | `false`      |
+| `google-workspace-docs`   | `gdocs.suggestions.create`                | no rule while the operator question below is open                                        |                                               |              |
+| `docusign-pandadoc-legal` | `pandadoc.documents.create_from_template` | `contracts.draft`                                                                        | `departments/legal/outbox/contract-drafts`    | `false`      |
+| `docusign-pandadoc-legal` | `docusign.envelopes.create_draft`         | `contracts.draft`                                                                        | `departments/legal/outbox/contract-drafts`    | `false`      |
+| `docusign-pandadoc-legal` | `pandadoc.documents.send`                 | `contracts.send`                                                                         | `departments/legal/outbox/signature-requests` | `false`      |
+| `docusign-pandadoc-legal` | `docusign.envelopes.send`                 | `contracts.send`                                                                         | `departments/legal/outbox/signature-requests` | `false`      |
+| `notion-knowledge`        | `notion.pages.update`                     | `knowledge.write`                                                                        | `departments/ops/outbox/notion-page-updates`  | `true`       |
+| `notion-knowledge`        | `notion.databases.create_row`             | `knowledge.write`                                                                        | `departments/ops/outbox/notion-rows`          | `false`      |
+
+`gdocs.comments.reply`'s rule carries
+`escalate = [{ field = "$.folder_id", in_option = "legal_folder_ids", capability = "docs.suggest.legal" }]`,
+and `google-workspace-docs` declares that option: `key = "legal_folder_ids"`,
+`type = "json"`,
+`schema = { type = "array", items = { type = "string", pattern = "^[A-Za-z0-9_-]{1,255}$" } }`,
+no `default` (a `json` option takes none yet, [Extensions](Extensions.md)),
+label "Drive folders whose documents are legal documents". An operator who
+has not set it gets every reply under `docs.suggest.legal`, as § The manifest
+rule states.
+
+**What every write function does.** The finance and marketing rules hold
+(§ Finance connector handlers, "Write functions"; § Marketing and CRM
+connector handlers, "Write functions"):
+
+- Each tool is a transport-independent function taking the call's arguments
+  and an idempotency key, the proposal id, checked as for finance. The
+  handler calls it only for an approved execution.
+- None of the four providers takes an idempotency key, so the key is not
+  sent. Each result is the marketing write result: `connector`, `kind`,
+  the normalised `record`, the provider's `raw` answer and
+  `idempotency: {key, provider_deduplicates: false}`.
+- Each `inputSchema` rejects unknown keys and the function checks the same
+  rules. Ids follow the path-segment rule of § Finance connector handlers
+  (ASCII letters, digits, `_` and `-`, 1 to 255 bytes), which Drive, Notion
+  (with or without hyphens), PandaDoc and DocuSign ids all fit. Text
+  arguments have the stated character bounds and may not be blank. An email
+  address must be a plain `local@domain` address with a dotted domain. A
+  violation is `-32602` and sends nothing.
+- A provider's non-`2xx` answer is a tool error carrying the status and the
+  provider's JSON body under `details`.
+- No function sends a field the tool's arguments do not name, and every
+  fixed field is a constant of the function, never an argument.
+
+**`gdocs.comments.reply`** (`reply_to_comment`). It replies to one comment
+thread of a Google Docs document.
+
+- Arguments:
+  - `document_id`, `folder_id` and `comment_id`, ids;
+  - `content`, the reply as plain text, 1 to 4096 characters.
+- The folder check comes first, as the capability section requires
+  ("Argument-conditioned selection", item 2). The function reads the file:
+  `GET https://www.googleapis.com/drive/v3/files/{document_id}?fields=id,mimeType,parents,trashed&supportsAllDrives=true`
+  ([files.get](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/get)).
+  It refuses the call with `-32602`, writing nothing, unless all of these
+  hold: the `mimeType` is `application/vnd.google-apps.document`; `trashed`
+  is not `true`; `parents` is exactly `[folder_id]`. A Drive item has at most
+  one parent
+  ([single-parent model](https://developers.google.com/workspace/drive/api/guides/ref-single-parent)),
+  and only the direct parent is compared (open question 6). The read runs
+  in the executor with the executor credential, like the write. A `404` is
+  the provider error, and nothing is written.
+- The request:
+  `POST https://www.googleapis.com/drive/v3/files/{document_id}/comments/{comment_id}/replies?fields=id,content,createdTime,author(displayName,emailAddress)`
+  with the body `{"content": <content>}`
+  ([replies.create](https://developers.google.com/workspace/drive/api/reference/rest/v3/replies/create);
+  Drive requires `fields` on comment methods,
+  [Manage comments and replies](https://developers.google.com/workspace/drive/api/guides/manage-comments)).
+  It never sends `action`, so a reply neither resolves nor reopens a thread.
+- The result: `kind` `comment_reply`, with the record
+  `{source: "google-docs", kind, source_id, document_id, comment_id, content, author: {full_name, email}, created_at}`.
+- Not idempotent: a second send adds a second reply.
+
+**`pandadoc.documents.create_from_template`**
+(`create_document_from_template`). It creates a PandaDoc document from a
+template.
+
+- Arguments:
+  - `template_id`, an id;
+  - `name`, 1 to 255 characters;
+  - `recipients`, 1 to 50 entries `{email, role, first_name?, last_name?}`,
+    with a plain address, `role` of 1 to 100 characters (required, because
+    PandaDoc adds a recipient with no role as a CC), and names of at most
+    100 characters;
+  - `tokens`, optional, at most 100 entries `{name, value}`, with unique
+    names of 1 to 100 characters and values of at most 4000;
+  - `folder_id`, optional, an id.
+- The request: `POST https://api.pandadoc.com/public/v1/documents` with the
+  body
+  `{"name", "template_uuid": <template_id>, "recipients": [{"email", "role", "first_name"?, "last_name"?}], "tokens"?: [{"name", "value"}], "folder_uuid"?: <folder_id>}`
+  ([Create document from template](https://developers.pandadoc.com/reference/create-document-from-pandadoc-template)).
+  It never sends pricing tables, fields, images, content placeholders or
+  metadata.
+- The result: `kind` `contract`, with the record of `pandadoc.documents.list`
+  (its status is usually `uploaded`). PandaDoc creates the document
+  asynchronously, and it reaches `draft` later. The skill has the agent read
+  `pandadoc.documents.details` before it proposes a send.
+- Not idempotent: a second send creates a second document.
+
+**`pandadoc.documents.send`** (`send_document`). It sends a PandaDoc
+document to its recipients for signature.
+
+- Arguments:
+  - `document_id`, an id;
+  - `subject`, optional, 1 to 255 characters;
+  - `message`, optional, 1 to 5000 characters.
+- The request: `POST https://api.pandadoc.com/public/v1/documents/{document_id}/send`
+  with the body `{"subject"?, "message"?}`
+  ([Send document](https://developers.pandadoc.com/reference/send-document)).
+  It never sends `silent`, so PandaDoc emails the recipients as its default
+  does. It never sends `sender`, `reply_to`, `forwarding_settings` or
+  `selected_approvers`.
+- PandaDoc sends only a document in `document.draft`. A document in any
+  other status, a send repeated after a lost answer included, is PandaDoc's
+  refusal (a tool error with its status).
+- The result: `kind` `contract`, with the listing's record and `recipients`
+  as `{signer_name, email}`.
+- Not idempotent: the documentation does not say what a second send of a
+  sent document answers, so the rule does not claim it.
+
+**`docusign.envelopes.create_draft`** (`create_draft_envelope`). It creates
+a DocuSign draft envelope from a template.
+
+- Arguments:
+  - `account_id` and `template_id`, ids;
+  - `email_subject`, 1 to 100 characters (DocuSign's limit, not truncated);
+  - `email_blurb`, optional, 1 to 10000 characters;
+  - `template_roles`, 1 to 50 entries `{role_name, name, email}`, with
+    unique role names of 1 to 100 characters, names of 1 to 100 characters
+    and a plain address.
+- The request:
+  `POST https://<account base URI host>/restapi/v2.1/accounts/{account_id}/envelopes`
+  with the body
+  `{"templateId", "templateRoles": [{"roleName", "name", "email"}], "emailSubject", "emailBlurb"?, "status": "created"}`
+  ([Envelopes: create](https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/create/)).
+  `status` is the constant `created`, which saves a draft and sends nothing
+  to a recipient. It never sends `transactionId`, documents or any other
+  field.
+- The result: `kind` `envelope`, with the record
+  `{source: "docusign", kind, source_id: envelopeId, status, status_changed_at: statusDateTime}`.
+- Not idempotent: a second send creates a second draft.
+
+**`docusign.envelopes.send`** (`send_envelope`). It sends a DocuSign draft
+envelope.
+
+- Arguments: `account_id` and `envelope_id`, ids.
+- The function first reads the envelope with
+  `GET https://<account base URI host>/restapi/v2.1/accounts/{account_id}/envelopes/{envelope_id}`.
+  When its status is not `created`, the call is a tool error naming the
+  status, and nothing is written.
+- The request: `PUT https://<account base URI host>/restapi/v2.1/accounts/{account_id}/envelopes/{envelope_id}`
+  with the body `{"status": "sent"}`
+  ([Envelopes: update](https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/update/),
+  "To send a draft envelope").
+- The result: `kind` `envelope`, with the record's `source_id` from the
+  answer's `envelopeId` and `status` `sent`.
+- Not idempotent. The status read makes a repeated send a tool error rather
+  than a second send, but the read and the `PUT` are two requests, so the
+  rule does not claim it.
+- Both DocuSign functions take the account base URI from the handler's
+  DocuSign client. No production build has one (the DocuSign item above),
+  so an approved call is the tool error that states that nothing was sent.
+
+**`notion.pages.update`** (`update_page_properties`). It sets property values
+of one Notion page.
+
+- Arguments:
+  - `page_id`, an id;
+  - `properties`, an object of 1 to 100 entries. Each key is a property
+    name or id of 1 to 200 characters. Each value is a Notion property value
+    object of API version `2022-06-28` with exactly one key, which is one of
+    `title`, `rich_text`, `number`, `select`, `multi_select`, `status`,
+    `date`, `checkbox`, `url`, `email`, `phone_number`, `people` and
+    `relation`. Any other type (`files`, `formula`, `rollup`,
+    `created_time`, `created_by`, `last_edited_time`, `last_edited_by`,
+    `unique_id`, `verification`, `button`) is `-32602`. The value inside
+    that key is sent as given, and Notion validates it: a refusal is a
+    provider error.
+- The request: `PATCH https://api.notion.com/v1/pages/{page_id}` with
+  `Notion-Version: 2022-06-28` and the body `{"properties": <properties>}`
+  ([Update page properties](https://developers.notion.com/reference/patch-page)).
+  It never sends `archived`, `in_trash`, `icon` or `cover`
+  (`notion.pages.archive` stays forbidden). It changes no block: a page's
+  content is not offered as a write.
+- The result: `kind` `page`, with the record
+  `{source: "notion", kind, source_id, url, last_edited_at, properties}`,
+  the properties flattened as `notion.pages.get` flattens them.
+- Idempotent: the `PATCH` sets the given values, and a second send sets the
+  same values again. M5's `hubspot` handler lists its stage `PATCH` as
+  naturally idempotent for the same reason, but `hubspot-crm`'s rule does
+  not declare `idempotent = true`, so this rule is the first write rule to
+  declare it on that ground. A resend can overwrite an edit a person made in
+  between, as any late send of the approved values would.
+
+**`notion.databases.create_row`** (`create_database_row`). It adds one row,
+a page, to a Notion database.
+
+- Arguments:
+  - `database_id`, an id;
+  - `properties`, under the rule of `notion.pages.update`. Notion requires
+    the database's title property.
+- The request: `POST https://api.notion.com/v1/pages` with
+  `Notion-Version: 2022-06-28` and the body
+  `{"parent": {"database_id": <database_id>}, "properties": <properties>}`.
+  This is the database parent of that version
+  ([Create a page](https://developers.notion.com/reference/post-page);
+  [Upgrading to 2025-09-03](https://developers.notion.com/docs/upgrade-guide-2025-09-03)).
+  It never sends `children`, `icon`, `cover` or a template.
+- A database with more than one data source refuses this request under
+  `2022-06-28`. That is a provider error, and M6's Outstanding Tasks track
+  the version.
+- The result: `kind` `page`, as above.
+- Not idempotent: a second send adds a second row.
+
+**Credentials** (the write-scopes decision, § The executor's write
+credential). The session's `[[credentials]]` are unchanged: Google's three
+`.readonly` scopes, Notion's `read_content`, PandaDoc's `read` and DocuSign's
+`signature`. Each connector gains one `[[executor_credentials]]` entry,
+which only the approved-call executor binds. It is injected into the session
+credential's own variable, so the code reads one name:
+
+| Connector                 | `name`                         | `service`          | `kind`               | `scopes`                                | `inject_as`                     |
+| ------------------------- | ------------------------------ | ------------------ | -------------------- | --------------------------------------- | ------------------------------- |
+| `google-workspace-docs`   | `google-workspace-write-oauth` | `google-workspace` | `oauth_subscription` | `https://www.googleapis.com/auth/drive` | `GOOGLE_WORKSPACE_ACCESS_TOKEN` |
+| `notion-knowledge`        | `notion-write-token`           | `notion`           | `bearer_token`       | `update_content`, `insert_content`      | `NOTION_ACCESS_TOKEN`           |
+| `docusign-pandadoc-legal` | `pandadoc-write-oauth`         | `pandadoc`         | `bearer_token`       | `read`, `write`                         | `PANDADOC_ACCESS_TOKEN`         |
+| `docusign-pandadoc-legal` | `docusign-write-oauth`         | `docusign`         | `oauth_subscription` | `signature`                             | `DOCUSIGN_ACCESS_TOKEN`         |
+
+The reasons for each scope:
+
+- **Google.** `replies.create` accepts only `drive` or `drive.file`.
+  `drive.file` reaches only files the application created or the user
+  opened with it, so it cannot reach an arbitrary contract. `drive` also
+  covers the folder check's `files.get`. Google lists `drive` as a
+  restricted scope: an OAuth client used beyond its owner's organization
+  needs Google's verification. The `google-workspace` sign-in profile must
+  allow requesting it for this credential.
+- **Notion.** A Notion token's capabilities belong to its integration, not
+  to a scope requested at sign-in
+  ([Integration capabilities](https://developers.notion.com/reference/capabilities)).
+  `PATCH /v1/pages` needs "update content" and `POST /v1/pages` "insert
+  content". The executor's token is therefore an integration separate from
+  the session's read-only one, configured with exactly those two
+  capabilities and shared with the pages and databases it may change.
+  `scopes` records that configuration, and nothing checks it.
+- **PandaDoc.** `write` covers creating and sending documents, and `read`
+  covers templates and details
+  ([Create access token](https://developers.pandadoc.com/reference/access-token):
+  "`read` to view templates and document details, `write` to create, send,
+  delete, and download documents"). PandaDoc deprecates the combined
+  `read+write` spelling for the space-separated `read write`, which the two
+  list entries express.
+- **DocuSign.** `signature` is the only eSignature scope
+  ([OAuth scopes](https://developers.docusign.com/platform/auth/reference/scopes/)).
+  So the executor's credential is no wider than the session's, and the
+  session's DocuSign credential is not read-only (M6's Outstanding Tasks).
+  The executor credential still keeps one rule for every connector: a write
+  runs only with a credential the session never holds.
+
+The PandaDoc and Notion executor tokens are operator-sealed tokens, like the
+session ones: `ah credentials` has no PandaDoc or Notion sign-in (M6's
+Outstanding Tasks). With these four entries the three connectors join the
+list of § The executor's write credential.
+
+**What `gdocs.suggestions.create` sends (open operator question; M6's
+Outstanding Tasks).** The catalog's Google Docs write is "Propose
+tracked-change replies/suggestions". The Google Docs API reads suggestions
+(`suggestionsViewMode`,
+[Suggestions](https://developers.google.com/workspace/docs/api/how-tos/suggestions)),
+but it documents no request that creates one, and `documents.batchUpdate`
+edits a document directly. The Drive API creates comments, but the Docs
+editors show a comment created through the API as unanchored
+([Manage comments and replies](https://developers.google.com/workspace/drive/api/guides/manage-comments)).
+Options:
+
+- (a) **A comment that carries the proposed text.** The tool takes
+  `document_id`, `folder_id`, the text to change (`quoted_text`) and the
+  replacement (`proposed_text`). The connector applies the same folder
+  check and creates one unanchored Drive comment
+  (`POST /drive/v3/files/{document_id}/comments?fields=…` with `content`
+  quoting both). A person in the document then applies the change or
+  rejects it. The capability stays `docs.suggest`, escalated as for replies,
+  and the executor credential is `google-workspace-write-oauth`. The cost:
+  it is a comment, not a tracked change, so nothing in the document marks
+  the place.
+- (b) **A direct edit.** `documents.batchUpdate` with `replaceAllText` or
+  delete and insert requests at checked ranges. This changes the document
+  itself, which is a stronger write than a suggestion, so it needs its own
+  capability (for example `docs.edit`, refined by `docs.edit.legal`), a
+  registry entry and Google's `documents` scope. Both widen the capability
+  section and need its approval.
+- (c) **Drop suggestion creation from the catalog row.** The row then reads
+  "Propose replies on Google Docs comment threads", and the tool is removed
+  from the registry's `docs.suggest` row.
+
+Recommended: (a). It is the only option that leaves the document unchanged
+until a person acts, which is what "propose" means in the catalog. It needs
+no new capability or scope. It renames nothing the capability section
+already lists.
+
+Until the question is answered, `gdocs.suggestions.create` stays as built:
+in no manifest tier (the gateway refuses it as unclassified, before any
+policy is consulted), listed by no handler in any mode (a call is
+`-32602`), and sent by no function. It is not put into the write tier
+ahead of the answer. An approved call of a tool with no write function could
+only end as `execution_failed`, and § The tier attribute keeps a tool that
+no handler implements out of every tier. The registry's `docs.suggest` and
+`docs.suggest.legal` rows still name it, as they name the tools of decision
+P that no installed connector runs.
 
 ### Manifest Validation Rules
 
@@ -2160,7 +2514,110 @@ task operations). _(Amended in M3: decision A.)_
 > and the default `artifact_dir` of a read entry (nothing consumes it yet). A
 > proposal still routes to one request category, now the bundle of its rule's
 > capability, which equals the `approval_category` each built-in rule named
-> before. Nothing else here is implemented. Until a human approves it,
+> before. Slice 2, built the same way, adds those entries to AQ11's shared
+> `CapabilityRegistry` (`connector_registry_entries`, the
+> `CapabilityRegistry::steps().with(..)` the server builds at start from the
+> connectors its Extension store serves), so the policy routes accept a
+> connector key. Slice 3, built the same way, uses that registry in the two
+> server paths that still used the built-in one (the org configuration's
+> `[org.capability_policy.cap]`, whose unknown or malformed key now fails the
+> cap closed, and the captcha cover the daemon's browser host reads), and
+> gives the gateway its copy of the effective policy (§ How the gateway learns
+> the effects): read at start and before a decision once 30 seconds old or
+> once a proposal answer carried a newer revision, failing closed for
+> read-tier tools when it cannot be read. A `read_only` call is decided from
+> the copy: `unattended` is forwarded and recorded in the call log
+> (`connector-calls.jsonl` in the directory the gateway's
+> `--session-state-dir` flag names, otherwise
+> `<Agent Harbor state>/connector-gateway/<session>/`, and at `ah_audit`;
+> both are written as the agent's uid, so a hostile agent can alter them, the
+> limit § Credential withholding records),
+> `denied` is hidden from `tools/list` and refused, and `approval` is refused
+> with a tool error saying that holding reads is not built yet, never
+> forwarded. A gateway without a session id keeps today's behaviour for
+> read-tier tools (forwarded, logged with no revision); whether it should be
+> refused instead is open question 13. Slice 4, built the same way, adds
+> the `denied` effect of a `write_gated` call. `POST /api/v1/proposals`
+> re-reads the rule from the server's Extension store, selects the
+> capability with `select_capability`, resolves `(capability, write_gated)`
+> in the `session` context as the session's effective policy does, and
+> refuses a `denied` call with `403` `capability-denied`, holding nothing.
+> The problem's `errors` name the capability (`capability`), the key (`key`)
+> and the policy revision (`policy_revision`, the spelling of the `201`
+> answer's own field). The server resolves no `json` option from a trusted
+> scope yet, so it cannot tell whether an `escalate` condition matches. It
+> resolves the rule's capability and every `escalate` capability, and the
+> call takes the strictest effect (§ The manifest rule). The gateway refuses a write-gated call
+> whose rule's own capability its copy makes `denied`, naming the capability
+> and the key, sends nothing, and hides the tool from `tools/list` as it
+> hides a denied read. It does not evaluate `escalate`, which the server's
+> check covers. A gateway with no copy still sends write-gated calls to the
+> server, and the revision of a refusal also makes it read the policy
+> again. An `unattended` write is still held for a person. Slice 5, built
+> the same way, runs slice 4's check again at the two points where a held
+> call can still be sent, with the rule re-read from the server's Extension
+> store and the same candidates and strictest effect:
+>
+> - **Before a person's approval takes effect.** When the effect is now
+>   `denied`, the approval does not take effect. The proposal is rejected
+>   with the note "denied by policy, revision N" (APR-AREQ10), recorded with
+>   no person and the subject `policy:<policy id>@<revision>`, or
+>   `policy:default@<revision>` when the workspace has no policy record.
+>   That `default` spelling is the implementer's choice and awaits
+>   confirmation. The decider gets `403` `capability-denied` naming the
+>   capability, the key and the revision. A rejection is not checked, so a
+>   person may always reject.
+> - **Before the executor sends an approved call.** The check runs after the
+>   approval has claimed the call and before the server sends it. The server
+>   sends it to the integration action or to the connector's stdio server,
+>   which its own `ah extensions connector-call` starts and which cannot
+>   reach the policy, so the check is in the server. When the effect is now
+>   `denied`, nothing is sent and the decider gets `403`
+>   `capability-denied`. A call no earlier attempt may have sent is a step
+>   not yet run (APR-AREQ10), so the approved proposal is rejected with the
+>   same note and subject as above, its execution `not_started`, and a later
+>   loosening does not run it. A call an earlier attempt may have sent is
+>   not a step not yet run. That is any earlier claim in the proposal's
+>   effect log that never closed, or that closed as anything but a
+>   `failed` nothing reached, even when a later claim left the record
+>   `failed` and retryable. Its execution is recorded as `ambiguous`, with
+>   a reason naming the capability, the key and the revision, and it is
+>   never sent again. When
+>   the policy cannot be read at this point, nothing is sent either: a call
+>   no attempt may have sent is recorded as `failed`, retryable, with a
+>   `dispatch_failed` receipt saying why, and the decider gets the error.
+>
+> A proposal whose connector, or whose tool as a write-gated tool, the
+> store no longer holds is refused before anything is claimed. This also
+> holds before every retry of an approved proposal, so an approved,
+> retryable proposal whose connector or rule was removed is stuck: each
+> approval gets `404` or `422`, and a person cannot reject an approved
+> proposal. That is the fail-closed consequence of judging no call without
+> its rule.
+>
+> Known gap: when the policy rejects an approved call that was never sent,
+> the rejection replaces the person's approval in the record's single
+> `decision`, so the authoritative store no longer holds who approved it or
+> with which credential (`decision.credential`). The effect log's entries
+> name no approver. The approval survives only in the artifact's decision
+> section and in the audit events (`approved_by` on
+> `connector_approved_call_rejected_by_policy`, and the would-be approver
+> and credential on `connector_proposal_rejected_by_policy` for a pending
+> proposal). Not built:
+> the policy's decision record of APR-AREQ9 (`decision.kind = policy` and
+> `decision.policy`, which a rejection by the policy records only through its
+> subject and note), holding a read (`POST /api/v1/proposals` still answers `422` for a
+> read-tier tool, open question 4), policy settlement of `write_gated` calls
+> and the `proposals.policy-settlement` answers, routing a proposal to the
+> bundle of an escalated capability (it still routes to the bundle of the
+> rule's own, open question 14), the re-routing of re-selection (a
+> different selection re-routed to the new capability's chain with reason
+> `capability_reselected`, which needs trusted option values), the re-check
+> when a settled call's cancel window ends, rejecting a pending proposal
+> when a tightening is written rather than when a person next approves it,
+> credential withholding, escalation and bundle resolution in
+> `ah-org-context`, and the server's collection of the call log (open
+> question 7). Until a human approves it,
 > [Approval Proposals](#approval-proposals) stands as written, and
 > [Manifest Validation Rules](#manifest-validation-rules) keeps its approved
 > text, whose `read_only_tools` and `approval_category` rows no longer
@@ -2282,6 +2739,16 @@ window is APR-AREQ9's: `0` seconds for `read` and `local`, `600` otherwise.
 
 A policy entry that names a field its capability cannot take is refused (`400`)
 by the generic layer.
+
+**Entries no installed connector runs.** Every connector entry is registered
+whichever connectors are installed, because the registry is closed and Agent
+Harbor's (APR-AREQ7), so a policy key means the same before and after a
+connector is installed. An entry's tiers are the tiers the installed
+connectors run its operations in (an `escalate` capability runs in its rule's
+tier, and a webhook dispatch in `read_only`); an entry that no installed
+connector runs in any tier, including one whose tools wait on decisions P and
+O, carries the tiers the tables below give it. It has a trigger operation only when an installed connector's
+`[[trigger_adapters]]` entry names it.
 
 **Bundles.** A read capability's bundle is the approval category of its
 connector's department, so a held read is decided by the people who decide
@@ -2447,7 +2914,11 @@ stricter capability when the call targets an object the operator listed:
   agent cannot write: the user or organization scope, or the team scope of a
   hosted deployment.
 - `capability` must refine the rule's `capability`, directly or through a chain
-  of `refines`, so a condition can only make a call stricter.
+  of `refines`. A refinement inherits the stricter effect of the capability it
+  refines only when it has no admin entry of its own (APR-AREQ7), and an
+  organization cap on a capability names that capability alone. So an admin
+  can make a refinement looser than the rule's capability, and a condition
+  does not by itself make a call stricter.
 
 The server evaluates the entries in order, and the first that matches selects
 its capability; if none matches, the rule's applies. An entry matches when the
@@ -2455,9 +2926,18 @@ field's value is a string in the option's list, or an array of strings any of
 which is in it. It also matches when the field is missing, `null` or neither,
 and when the option has no trusted value or one that is not an array of
 strings. An argument the server cannot read, or a list it cannot trust,
-therefore selects the stricter capability: an operator who has not configured
-`legal_folder_ids` gets every Google Docs suggestion under `docs.suggest.legal`
-(decision O's option (c)).
+therefore selects the condition's capability: an operator who has not
+configured `legal_folder_ids` gets every Google Docs suggestion under
+`docs.suggest.legal` (decision O's option (c)).
+
+**While the server has no trusted option values**, it cannot tell whether a
+condition matches, so it does not select. It resolves the effect of the rule's
+capability and of every `escalate` capability, and the call takes the
+strictest: `denied`, then `approval`, then `unattended`. A refusal names the
+capability and the key that produced `denied`. Taking the condition's
+capability alone would let an entry that loosens the refinement, or a cap on
+the rule's capability only, hold a call that the rule's capability denies.
+Once trusted option values exist, `select_capability` decides as above.
 
 The agent can neither choose nor dodge the selection:
 
@@ -2522,7 +3002,16 @@ its own Extension store, selects the capability and resolves the effect:
   (APR-AREQ9 item 4), as today.
 - `denied`: refused with `403` `capability-denied`, and no proposal is held.
   The gateway already refuses it from its copy; this is the server's own
-  check.
+  check. The gateway judges only the rule's own capability: when its copy
+  makes that capability `denied`, the gateway refuses the call with an MCP
+  tool error naming the capability and the key, sends nothing, and removes
+  the tool from `tools/list`, as for a denied read. A capability that an
+  `escalate` condition could select is judged by the server alone: while it
+  has no trusted option values, the call takes the strictest effect of the
+  rule's capability and every `escalate` capability, so a call that the
+  gateway refuses is one that the server refuses too. The problem's
+  `errors` name the capability (`capability`), the key (`key`) and the policy
+  revision (`policy_revision`).
 
 **The answer to the gateway.** A client whose `AH-Api-Revision` lists the server
 capability `proposals.policy-settlement` gets one of:
@@ -2545,9 +3034,17 @@ An older client gets `proposal_queued`, and the call is settled all the same.
   and tier of its connectors' tools, with a revision.
 - It reads it again when any server answer carries a newer revision
   (APR-AREQ11), and at most 30 seconds after its last read.
-- A gateway launched without a session id has no copy. It is refused for a
-  connector with a read-tier tool whose effect is not `unattended`, as it is
-  refused today for a connector with write-gated tools.
+- A gateway launched without a session id has no copy, so it cannot tell
+  whether a read-tier tool's effect is `unattended`. Whether it is refused for
+  a connector with a read-tier tool, as it is refused today for a connector
+  with write-gated tools, is open question 13. Until that is answered, such a
+  gateway keeps today's behaviour for read-tier tools: it forwards them, and
+  records each in the call log with no session and no policy revision
+  (`null`).
+- A read that fails leaves the gateway with no copy: a copy it held is
+  discarded (it is too old or known to be outdated), and no read-tier call is
+  forwarded until a read succeeds. A `tools/list` answer then hides no
+  read-tier tool, since none is known to be `denied`.
 
 **Credential withholding.** The gateway and the connector server run in the
 agent's sandbox under the agent's uid
@@ -2585,6 +3082,13 @@ log**. A record holds:
   the copy that decided;
 - the time and the call's outcome (`ok`, `tool_error`, `transport_error`).
 
+The fields are spelled `session`, `extension`, `tool`, `capability`, `tier`,
+`context`, `effect`, `policy_revision`, `time` (RFC 3339, UTC) and `outcome`.
+A record is written when the call ends: `ok` for a tool result, `tool_error`
+for a result flagged `isError` or a JSON-RPC error answer (the connector
+received the call), and `transport_error` when no answer reached the gateway
+(the connector's server exited, or the answer could not be read). A call is
+matched with its answer by the JSON value of its id.
 It holds no argument, result or credential. The log is a JSON Lines file in the
 session's state directory, outside the workspace the agent writes. It is also
 emitted at the `ah_audit` log target. The server collects it with the session's
@@ -2851,14 +3355,19 @@ only a drafting bundle cannot approve `wordpress.posts.publish`.
 
 **M6 (legal and knowledge, decision O, and the WebUI).**
 
-- The eight O tools enter the write tier with the capabilities above.
+- The eight O tools enter the write tier with the capabilities above,
+  `gdocs.suggestions.create` only once its request is settled (next item).
   `gdocs.suggestions.create` and `gdocs.comments.reply` (`docs.suggest`,
   escalated to `docs.suggest.legal` on `$.folder_id` in `legal_folder_ids`) take
   `folder_id`, and the connector checks the document's parent.
 - The three legal connectors gain a write-gated mode. A credentialed
   write-gated connector launches only where its credential is brokered
   (decision C as M7d left it). `gdocs.suggestions.create` still has no request
-  to send (M6's Outstanding Tasks), whatever its capability.
+  to send (M6's Outstanding Tasks), whatever its capability, so it stays in
+  no tier until the operator answers "What `gdocs.suggestions.create`
+  sends" in § Legal and knowledge connector handlers, which specifies the
+  other seven tools' requests, results and executor credentials (M6,
+  agent-proposed, pending).
 - The reads `docs.read`, `knowledge.read` and `contracts.read`, and the local
   `contracts.diff`.
 - The Notion poll, the Drive intake trigger (it needs a change read tool) and
@@ -2938,6 +3447,29 @@ webhooks under `approve-all` (APR-AREQ8 holds their dispatch).
     proposed here. Confirm them, or ask for others.
 12. **Grants to people.** Capabilities and bundles are granted to roles only.
     Should `[[org.people]]` also take `grants`? Recommended: no.
+13. **A gateway without a session id and read-tier tools.** Such a gateway
+    has no copy of a session's effective policy, so it cannot tell whether a
+    read is `unattended`. Today it forwards every read-tier call, and slice 3
+    keeps that, recording each read with no session and no policy revision.
+    Options:
+    - (a) keep today's behaviour: read-tier tools run without a session;
+    - (b) refuse every connector with a read-tier tool when there is no
+      session, at launch and in the gateway, as a connector with write-gated
+      tools is refused today;
+    - (c) refuse only when the deployment's default preset would not run its
+      read-tier tools `unattended`.
+14. **The bundle an escalated call routes to while the server has no
+    trusted option values.** The server cannot tell whether an `escalate`
+    condition matches, so it does not select a capability, and nothing
+    settles which capability's chain and bundle the held call routes to. A
+    `docs.suggest.legal` call still goes to `publication.approve`, the
+    bundle of the rule's own `docs.suggest`, not to `legal.approve`.
+    Options:
+    - (a) route to the bundle of the rule's own capability, as today;
+    - (b) route to the bundle of every candidate capability, so a person of
+      each must approve;
+    - (c) route to the bundle of the candidate whose effect is strictest,
+      the rule's own when they are equally strict.
 
 ### Inconsistencies found in the existing specs and manifests
 
@@ -3021,7 +3553,10 @@ The write-gated columns name each group's approval category. The proposed
 capability for every write tool, including the ones that wait on decisions P
 and O, is in the table of
 [Capabilities and Grant Bundles for Connector Tool Calls](#capabilities-and-grant-bundles-for-connector-tool-calls)
-(approval pending).
+(approval pending). The legal group's write tools are specified in
+§ Legal and knowledge connector handlers, "Write tools" (M6,
+agent-proposed, pending); `gdocs.suggestions.create` waits there on an
+operator question.
 
 ### Department Preset Bundles
 
@@ -3058,7 +3593,10 @@ path that cannot broker (§ The interceptor, "Write-gated connectors with
 credentials are refused where they would be cleartext") still refuses it,
 because each includes a credentialed write-gated connector, and `--without`
 cannot avoid that, since a preset whose member was removed is refused
-(§ `--with` Selection item 3).
+(§ `--with` Selection item 3). Once the legal write tiers are built
+(§ Legal and knowledge connector handlers, "The write-gated mode"; M6,
+agent-proposed, pending), the same holds for `legal-suite`, whose three
+connectors then each have a write tier and credentials.
 
 ## CLI, REST, and WebUI Surface
 
@@ -3361,7 +3899,7 @@ and M6, and the department presets; the triggers are later):
 - The connector server framework (M4): [`crates/ah-mcp-connector/`](../crates/ah-mcp-connector/) (`server.rs` the stdio MCP server, `handler.rs` the handler trait, `http.rs` the proxy-aware client, `cli.rs` the command line; `test_support.rs`, built only with `test-hooks`, holds the fixture-replay server and the intercepting proxy fixture)
 - The finance connectors (M4): [`crates/ah-mcp-connector/src/connectors/`](../crates/ah-mcp-connector/src/connectors/) (one module per connector; `normalize.rs` the record shapes); the packages: [`ah-lib/extensions/stripe-finance/`](../ah-lib/extensions/stripe-finance/), [`quickbooks-accounting/`](../ah-lib/extensions/quickbooks-accounting/), [`xero-accounting/`](../ah-lib/extensions/xero-accounting/), [`mercury-brex-treasury/`](../ah-lib/extensions/mercury-brex-treasury/)
 - The marketing and CRM connectors (M5): `hubspot.rs`, `salesforce.rs` (bounded SOQL), `google_analytics.rs` (CTR anomaly detection) and `cms_social.rs` (local preview) in the same directory, with the shared JSON client `JsonApi` in `support.rs`; the packages: [`ah-lib/extensions/hubspot-crm/`](../ah-lib/extensions/hubspot-crm/), [`salesforce-crm/`](../ah-lib/extensions/salesforce-crm/), [`google-analytics-search-console/`](../ah-lib/extensions/google-analytics-search-console/), [`cms-social-publisher/`](../ah-lib/extensions/cms-social-publisher/)
-- The legal and knowledge connectors (M6): `google_workspace.rs` (Docs as Markdown), `notion.rs` (the one-way mirror), `docusign_pandadoc.rs` and `contract_clauses.rs` (the clause diff), with the Markdown rendering in `markdown.rs`; the packages: [`ah-lib/extensions/google-workspace-docs/`](../ah-lib/extensions/google-workspace-docs/), [`notion-knowledge/`](../ah-lib/extensions/notion-knowledge/), [`docusign-pandadoc-legal/`](../ah-lib/extensions/docusign-pandadoc-legal/), and the preset [`legal-suite/`](../ah-lib/extensions/legal-suite/)
+- The legal and knowledge connectors (M6): `google_workspace.rs` (Docs as Markdown), `notion.rs` (the one-way mirror), `docusign_pandadoc.rs` and `contract_clauses.rs` (the clause diff), with the Markdown rendering in `markdown.rs`; the packages: [`ah-lib/extensions/google-workspace-docs/`](../ah-lib/extensions/google-workspace-docs/), [`notion-knowledge/`](../ah-lib/extensions/notion-knowledge/), [`docusign-pandadoc-legal/`](../ah-lib/extensions/docusign-pandadoc-legal/), and the preset [`legal-suite/`](../ah-lib/extensions/legal-suite/). Not built: the write-gated mode, the executor credentials and the write functions of § Legal and knowledge connector handlers, "Write tools" (M6, agent-proposed, pending), which go in the same modules and manifests
 - The finance and marketing presets and their practices (decision K): [`ah-lib/extensions/finance-suite/`](../ah-lib/extensions/finance-suite/), [`marketing-suite/`](../ah-lib/extensions/marketing-suite/), [`accounting-operations/`](../ah-lib/extensions/accounting-operations/) and [`marketing-operations/`](../ah-lib/extensions/marketing-operations/); each practice's skill is a copy of its `ah-lib/skills/` file with the links re-rooted
 - The Department Connector catalog (M6): [`crates/ah-rest-server/src/handlers/connector_catalog.rs`](../crates/ah-rest-server/src/handlers/connector_catalog.rs) (served by `list_extensions` in `workspace_templates.rs`), its wire types in [`crates/ah-rest-api-contract/src/connector_catalog.rs`](../crates/ah-rest-api-contract/src/connector_catalog.rs); the WebUI tab in [`webui/app/src/components/marketplace/DepartmentConnectors.tsx`](../webui/app/src/components/marketplace/DepartmentConnectors.tsx) and `ConnectorProposalCard.tsx`, over the view-models `department-connectors-vm.ts` and `connector-proposal-card-vm.ts` in `webui/app/src/viewmodel/`
 - The credential status (M6, decision R): [`crates/ah-rest-server/src/handlers/connector_credentials.rs`](../crates/ah-rest-server/src/handlers/connector_credentials.rs) (the projection of the session and the executor credentials, each with its `role`, in `credential_status`, and the handler), the secret-free vault read and its cache in [`crates/ah-rest-server/src/service_credential_status.rs`](../crates/ah-rest-server/src/service_credential_status.rs), the release rule it shares with the broker binding in [`crates/ah-domain-types/src/egress_host.rs`](../crates/ah-domain-types/src/egress_host.rs) (`credential_release_hosts`); the badges in `connector-credential-health-vm.ts` and the role spend envelope in `connector-proposal-card-vm.ts` (`spendEnvelope`)
@@ -3414,6 +3952,7 @@ and M6, and the department presets; the triggers are later):
 - [`legal_docusign_in_process.rs`](../crates/ah-mcp-connector/tests/legal_docusign_in_process.rs): the DocuSign listing sends exactly the documented request and pages by position, refusals send nothing, and a handler given a DocuSign client lists and runs no write tool
 - [`legal_gateway_policy.rs`](../crates/ah-mcp-connector/tests/legal_gateway_policy.rs): the production gateway proxy with the packaged `docusign-pandadoc-legal` policy in front of the binary passes a read, refuses a deletion, and refuses an unclassified draft and send with no proposal held on a real server
 - [`builtin.rs`](../crates/ah-extensions/src/builtin.rs) `legal_connector_tests`: the three packages and `legal-suite` validate, all three connectors are read-only with a fixed mode and no catch-all, the decision-O tools are unclassified, egress hosts are the fixed hosts, shield patterns resolve, `--with` expands each and the preset, and decision C lets each launch
+- ☐ Planned with the legal write tools (M6, agent-proposed, pending; the names are M6's Verification entries): `legal_connector_tiers_capabilities_and_modes` in [`builtin.rs`](../crates/ah-extensions/src/builtin.rs) (each manifest's rules, capabilities, `escalate`, `artifact_dir`s, `idempotent` flags, `access_mode` option, executor credentials and scopes, `gdocs.suggestions.create` still unclassified, and decision C refusing each connector and `legal-suite` only where nothing brokers); `legal_write_functions.rs` in `crates/ah-mcp-connector/tests/` (through the binary and the intercepting proxy, each write function sends exactly the specified request, a malformed argument and a folder mismatch send no write, and only an approved execution runs one); `legal_docusign_in_process.rs` (the DocuSign write functions' requests, and the production build sending nothing); `connector_builtin_approved_call.rs` (an approved legal write runs once with its executor credential and no session credential); and `legal_gateway_policy.rs` (the packaged policies hold each of the seven writes under its capability, and still refuse `gdocs.suggestions.create` as unclassified)
 - [`connector_catalog.rs`](../crates/ah-rest-server/tests/connector_catalog.rs): over a real server and the real `ah-rest-client`, the connector catalog lists every built-in connector with its manifest's policy, access mode and declared session and executor credentials (each with the `ah credentials add` command the `ah workspace init --with` hint prints; QuickBooks with only its executor sign-in), the preset catalog lists `legal-suite` with its members, the template listing keeps its shape, and an unserved category is `400`
 - [`connector_credentials.rs`](../crates/ah-rest-server/tests/connector_credentials.rs) `test_credential_status_reports_sealed_credentials_without_any_secret`: over a real server and a real vault holding an OAuth bundle and a static key sealed with known secrets, the credential status reports each declared credential as sealed or missing, the OAuth expiry and refresh-token presence, and the hosts both the sealed list and the manifest name, and no sealed secret, token or client secret appears in any response body; `test_credential_status_refusals_and_a_locked_vault`: a vault the daemon cannot unlock leaves every credential unknown, an unknown Extension is `404`, a malformed name `400`, and a server with no device vault `404`; `test_credential_status_reports_executor_credentials_with_their_role` (the operator's ruling of 2026-11-23 on M4's QuickBooks credential-card question): read through `ah-rest-client`, `stripe-finance` with its session key sealed and its write key not sealed lists `stripe-restricted-key` (`session`, `sealed`) and then `stripe-write-key` (`executor`, `missing`), which makes the card _Needs Setup_, and `quickbooks-accounting` lists only `qbo-write-oauth` (`executor`, `missing`), not an empty list; `test_credential_status_reports_a_sealed_executor_credential`: `stripe-write-key` sealed under `stripe` as `ah credentials add` seals it is `sealed`, `executor`, with the hosts the approved-call executor's broker releases it to, and its secret appears in no body; `test_credential_status_locked_vault_leaves_both_roles_unknown`: a vault the daemon cannot unlock leaves the session and the executor credentials `unknown`, each with its role. The contract test `credential_status_wire_shape_round_trips` pins `role` on the wire and reads an entry without it as `session`
 - [`marketplace-connectors.test.tsx`](<../webui/app/src/routes/(app)/__tests__/marketplace-connectors.test.tsx>): the Marketplace route's Department Connectors tab groups the catalog by department with each card's mode, hosts, tiers and vault credential health badge (`Connected`, `Token Expired`, `Needs Setup`, or none with the reason), and renders held proposals read-only (parameters, authority, role spend envelope, route, decision, receipt) with no decision control; each card's Configure Credentials wizard lists the session and the executor-only credentials with their commands and their reported states, copies a command, and re-checks the status, refreshing the badge; a missing executor credential makes the card _Needs Setup_, QuickBooks included, whose only credential is the executor's; with [`connector-credential-health-vm.test.ts`](../webui/app/src/viewmodel/__tests__/connector-credential-health-vm.test.ts) and [`configure-credentials-vm.test.ts`](../webui/app/src/viewmodel/__tests__/configure-credentials-vm.test.ts), which also read an entry without `role` (an older server) as a session credential

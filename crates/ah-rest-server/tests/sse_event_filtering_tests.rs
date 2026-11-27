@@ -116,6 +116,7 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
         server_port: None,
         ahr_event_writers: None,
         tray_metrics: None,
+        fleet_balance: None,
         multi_server_tray: None,
         servers_catalog_observer: None,
         task_context_files: std::sync::Arc::new(
@@ -137,6 +138,7 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
         cache_warmth: Default::default(),
         proxy_usage: Default::default(),
         reconnect_window: Default::default(),
+        checkpoint_liveness: Default::default(),
         upgrade_marks: Default::default(),
         inbox: Default::default(),
         voice_always_on: Arc::new(ah_rest_server::state::VoiceAlwaysOnStore::new()),
@@ -292,8 +294,11 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
         grantee_resolver: std::sync::Arc::new(
             ah_rest_server::grantee_resolver::StubGranteeResolver::owner(),
         ),
+        // The server's registry: the step and the connector capabilities.
         capability_registry: std::sync::Arc::new(
-            ah_rest_api_contract::CapabilityRegistry::default(),
+            ah_rest_server::handlers::connector_catalog::load_capability_registry()
+                .await
+                .expect("the capability registry"),
         ),
         daemon_channels: Default::default(),
         session_presence: Default::default(),
@@ -387,6 +392,7 @@ fn sample_task_request(prompt: &str) -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     }
 }
@@ -624,6 +630,8 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::LlmUsage(_) => "LlmUsage",
         SessionEvent::AgentSessionReport(_) => "AgentSessionReport",
         SessionEvent::LlmUsageTiming(_) => "LlmUsageTiming",
+        // The derived prevented-halts level the hub publishes (PHM-AREQ1).
+        SessionEvent::PreventedHalts(_) => "PreventedHalts",
     }
 }
 
@@ -1600,5 +1608,123 @@ async fn test_sse_combined_filtering() {
     // 3. Verify the intersection of all filters is correctly applied
     // 4. Test various combinations
 
+    handle.abort();
+}
+
+// =============================================================================
+// Test Case: the prevented-halts count the hub publishes (PHM-AREQ1)
+// =============================================================================
+
+/// The hub computes a session's prevented-halts count itself and publishes it
+/// on the session event stream the WebUI and the TUI already consume
+/// (`specs/Prevented-Halts-Metric.md` PHM-AREQ1,
+/// `ah_rest_server::handlers::sessions::build_session_event_sse`).
+///
+/// Two things are asserted over a real SSE connection to a real server:
+///
+/// 1. **History.** A session whose stored events already hold two
+///    prevented-halt episodes (one of them recorded twice) is published as
+///    `count = 2` when the stream opens — a surface joining a running or a
+///    recorded session is told the count, never left at zero.
+/// 2. **Live.** A further episode arriving afterwards is published as
+///    `count = 3`, and a retried record of that same episode publishes
+///    nothing, because the dedup lives in the one computation.
+///
+/// The publication frames carry no SSE id, so the client's timeline cursor is
+/// untouched; that is checked by the `id:`-less frame the parser accepts here
+/// and by the ordering tests in this file, which still pass.
+///
+/// This fails if `build_session_event_sse` stops folding and publishing, if it
+/// publishes a constant, or if the dedup is lost on the publication path.
+///
+/// @tag ah-rest-server sse
+#[tokio::test]
+#[serial(sse_filtering)]
+async fn e2e_sse_publishes_the_sessions_prevented_halts_count() {
+    let (base_url, session_store, handle) = spawn_test_server().await;
+
+    let request = sample_task_request("Prevented halts publication test");
+    let session_ids = session_store.create_session(&request).await.expect("create session");
+    let session_id = session_ids.first().expect("session id").clone();
+
+    // --- The session's stored history: two episodes, one recorded twice. ---
+    for event in [
+        SessionEvent::anti_halting_resume_confirmed("iv-1", "interactive", 10),
+        SessionEvent::anti_halting_resume_confirmed("iv-1", "interactive", 11),
+        SessionEvent::proxy_rate_limit_absorbed("req-1", 1, 1_000, 12),
+    ] {
+        session_store.add_session_event(&session_id, event).await.expect("add event");
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let (connected_tx, mut connected_rx) = mpsc::channel(1);
+    let (event_tx, event_rx) = mpsc::channel(64);
+    let client_handle = spawn_sse_client_streaming(
+        base_url.clone(),
+        session_id.clone(),
+        connected_tx,
+        event_tx,
+        60,
+        10,
+    )
+    .await;
+    let connected = timeout(SSE_CLIENT_CONNECT_TIMEOUT, connected_rx.recv())
+        .await
+        .expect("connection timeout")
+        .unwrap_or(false);
+    assert!(connected, "Client should connect successfully");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // --- A live episode, then a retried record of the same episode. ---
+    for event in [
+        SessionEvent::dispatcher_restarted("camp-1", 1, 13),
+        SessionEvent::dispatcher_restarted("camp-1", 1, 14),
+    ] {
+        session_store.add_session_event(&session_id, event).await.expect("add event");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let events = collect_events_from_channel(event_rx, Duration::from_millis(600)).await;
+    let published: Vec<u64> = events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::PreventedHalts(level) => Some(level.count),
+            _ => None,
+        })
+        .collect();
+
+    assert!(
+        !published.is_empty(),
+        "the hub published no prevented-halts count; it received {:?}",
+        events.iter().map(event_type_name).collect::<Vec<_>>()
+    );
+    // The history's publication comes first: the two stored episodes, with the
+    // repeated record of `iv-1` folded into one.
+    assert_eq!(
+        published.first().copied(),
+        Some(2),
+        "the first publication is the fold over the stored history: {published:?}"
+    );
+    // The live episode raised it to three, and its retry published nothing, so
+    // the levels are strictly increasing and end at three.
+    assert_eq!(
+        published.last().copied(),
+        Some(3),
+        "the live episode is published: {published:?}"
+    );
+    assert_eq!(
+        published,
+        published
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>(),
+        "each publication is a distinct, increasing level — a retried record publishes none: \
+         {published:?}"
+    );
+
+    client_handle.abort();
     handle.abort();
 }

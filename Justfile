@@ -1158,6 +1158,17 @@ test-rust-package pkg *args: clean-ci-skipped-tests build-rust-test-binaries bui
 test-packer-session-image:
     ./tests/packer-session-image/run.sh
 
+# AWP4: the reference AWS account module's local checks
+# (contrib/terraform/aws-session-provisioning/tests/run.sh): the reaper's
+# decisions and its code against Moto's EC2, the rendered IAM policies through
+# a local policy evaluator, validate and plans with a secret scan, and the
+# credential minting script. Runs in a network namespace with only loopback,
+# so nothing reaches AWS. Pass check names (unit reaper policies plans mint)
+# to run a subset. Builds Terraform and its providers through Nix on first use.
+[positional-arguments]
+test-aws-session-provisioning-module *checks:
+    ./contrib/terraform/aws-session-provisioning/tests/run.sh "$@"
+
 # The AWS session image's agent CLI step (infra/packer/scripts/install-agents.sh)
 # run for real against local release archives: the pinned agent installs only
 # after its SHA-256 and version match (specs/Cloud-VM-Base-Images.md §3.0,
@@ -1287,10 +1298,19 @@ test-incremental-migration-embedding *args:
 # (`.config/nextest.toml`, e.g. `scripts/build-workspace-binaries-for-tests.sh`)
 # gets them built fresh here too: nextest runs the setup for the selected
 # tests, whichever recipe started it.
+#
+# A `-E` filter alone does not narrow the BUILD: nextest builds every test
+# target of the package first (for ah-cli about 470 binaries, 54 GiB) and
+# filters only when it runs them. When the filter names its binaries exactly
+# (`binary_id(=<pkg>::<test>)`, `binary(=<test>)`, ...), the recipe adds the
+# matching `--test`/`--lib`/`--bin` options, so only those are built
+# (scripts/focused_test_targets.py says which filters it can bound, and
+# prints what it did). They precede the caller's arguments, inside the
+# `bash -c` string, so run-test-suite.sh's `--no-run` pre-build is bounded too.
 [doc("Run one package's tests, building only that package (the fastest single-test loop)")]
 [positional-arguments]
 test-rust-package-focused pkg *args: clean-ci-skipped-tests
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single'"$(shift; {{quote-args}})"
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single'"$(python3 "{{root-dir}}/scripts/focused_test_targets.py" "$@")$(shift; {{quote-args}})"
 
 [doc("Run the LU-M3 and LU-M6 attached-viewer tests (they need the attach-tui-seam feature)")]
 [positional-arguments]
@@ -1428,7 +1448,7 @@ test-sandboxed-session-suites-linux *args:
 # prerequisites (`just create-test-filesystems`,
 # `just start-ah-fs-snapshots-daemon`), so only this recipe runs them, on a
 # host that has them; the Git cells of the same file run anywhere.
-BRANCH_TREE_HOST_FS_TESTS := "tree_deleting_a_parent_keeps_its_children_zfs|tree_deleting_a_parent_keeps_its_children_btrfs|tree_deleting_a_parent_keeps_its_children_agentharborfs_fuse"
+BRANCH_TREE_HOST_FS_TESTS := "tree_deleting_a_parent_keeps_its_children_zfs|tree_deleting_a_parent_keeps_its_children_btrfs|tree_deleting_a_parent_keeps_its_children_agentharborfs_fuse|tree_deleting_a_parent_charges_its_moved_retained_snapshots_zfs|wa3b_snapshot_create_without_rest_target_captures_locally_zfs|wa3b_snapshot_create_without_rest_target_captures_locally_btrfs|wa3b_snapshot_create_without_rest_target_captures_locally_agentharborfs_fuse"
 
 [positional-arguments]
 test-branch-tree-host-fs *args: clean-ci-skipped-tests
@@ -1522,9 +1542,14 @@ active-proxy-m0-baseline output:
 #
 # The walk needs `unshare`, the setuid `newuidmap`/`newgidmap` helpers, and an
 # `/etc/subuid` range for the invoking user. It does NOT need root.
+#
+# Its filter selects `test(/credential_storage::/)`-style unit tests across
+# four packages, which no `--test` list bounds, so it builds every test target
+# of ah-cli on purpose (`AH_ALLOW_FULL_PACKAGE_BUILD=1`, see dev-bin/cargo's
+# nextest guard); `build-rust-test-binaries` builds them anyway.
 [positional-arguments]
 test-tpwi-m18-credential-isolation *args: clean-ci-skipped-tests build-rust-test-binaries
-    AH_REQUIRE_UID_ISOLATION_FIXTURE=1 "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-credential-broker -p ah-cli -p ah-config-types -p config-core --profile single -E "package(ah-credential-broker) | binary(tpwi_m18_credential_isolation) | test(/credential_storage::/) | test(/paths::tests::/) | test(/policy_floor::tests::/)"'"$({{quote-args}})"
+    AH_ALLOW_FULL_PACKAGE_BUILD=1 AH_REQUIRE_UID_ISOLATION_FIXTURE=1 "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-credential-broker -p ah-cli -p ah-config-types -p config-core --profile single -E "package(ah-credential-broker) | binary(tpwi_m18_credential_isolation) | test(/credential_storage::/) | test(/paths::tests::/) | test(/policy_floor::tests::/)"'"$({{quote-args}})"
 
 # M68 live dependency-first OCI cache regression. This is deliberately an
 # explicit daemon-backed suite: it never skips or degrades when Docker,
@@ -1571,6 +1596,8 @@ test-just-variadic-args:
     #!/usr/bin/env bash
     set -euo pipefail
     AH_TEST_JUST="{{just_executable()}}" python3 -m unittest "{{root-dir}}/scripts/test_just_variadic_args.py"
+    # The filter reasoning the focused recipe's build bound rests on.
+    python3 -m unittest "{{root-dir}}/scripts/test_focused_test_targets.py"
 
 # Shared implementation. `profile` picks the nextest profile from
 # .config/nextest-platform.toml; remaining args go to nextest.
@@ -5186,6 +5213,11 @@ test-check-nfpm-packages:
 test-verify-electron-linux-staging:
     @python3 -I "{{root-dir}}/tests/verify_electron_linux_staging_test.py"
 
+# The Linux release CLI recipes build exactly the binaries the release ships
+# (release dry run 45768959783: an unshipped binary failed to link on arm64).
+test-release-cli-build-bins:
+    @python3 -I "{{root-dir}}/tests/release_cli_build_bins_test.py"
+
 # Validate that the Nix-bundler agent-harbor-fs .deb and .rpm link the same
 # executables beside the bundler's own link, and that the whole agent-harbor
 # package is refused.
@@ -6728,6 +6760,10 @@ test-mitm-grok mode="ah":
 test-mitm-agy mode="ah":
     just test-mitm-agent agy "{{mode}}"
 
+# Manual MiniMax Code MITM smoke test (needs a MiniMax login or Token Plan key).
+test-mitm-minimax-code mode="ah":
+    just test-mitm-agent minimax-code "{{mode}}"
+
 
 
 # Manual Outbound Secret Shielding placeholder-format bake-off (needs a live model).
@@ -7355,6 +7391,72 @@ smoke-hosted-local-with-negative-control:
     @echo "=== positive arm: dev services UP, the check must report UP ==="
     @just hosted-local-bootstrap
     @bash "{{root-dir}}/scripts/hosted-local-smoke.sh" --expect-up
+
+# ----------------------------------------------------------------------------
+# Local TPWI THIRD-PARTY lane (TPWI M30 D5)
+# ----------------------------------------------------------------------------
+# The three third-party ingresses M30 D2 declared, serving the contract rows
+# D2b mounted, on the three `.test` origins D4's retarget produces, behind the
+# workspace's one development TLS edge. Three recipes, in the order the
+# hosted-local bring-up above establishes:
+#
+#   just start-tpwi-local-lane                        # foreground, Ctrl-C to stop
+#   just smoke-tpwi-local-lane                        # assert, from the running processes
+#   just smoke-tpwi-local-lane-with-negative-control  # both arms, one command
+#
+# WHAT IS NOT IN THIS REPOSITORY. These recipes start three PLAIN-HTTP
+# listeners on loopback. They do not terminate TLS, hold a certificate or own
+# a hostname: `infra`'s `edge` activity fronts `agent-harbor.test`,
+# `embed.agent-harbor.test` and `callback.agent-harbor.test` on one listener
+# with one wildcard leaf, and proxies each to the port
+# `scripts/tpwi-local-lane-env.sh` declares here. Bring it up from the infra
+# checkout with `REPRO_ENVIRONMENT=development repro up --activity edge`; that
+# repository's `tests/unit/test-dev-edge-route-table.sh` asserts its committed
+# route table against this repository's port declaration, and its
+# `tests/integration-real/dev-edge-routes-what-it-declares.sh` asserts, against
+# the real nginx and the real certificates, which backend each hostname
+# reaches.
+#
+# WHY THE BUILD CARRIES A FEATURE. The three `serve_*` entry points classify
+# the origin they are handed against `PLATFORM_ORIGINS`, and a DEFAULT platform
+# build compiles the PRODUCTION origin constants -- so a bind would be accepted
+# and a developer's loopback would be serving `agent-harbor.com`. D4's
+# `dev-origin-retarget` feature is what makes those constants `.test` names
+# (M30 Decision 2 option A, ruled 2026-11-14), the lane refuses to serve
+# without it before opening any socket, and the serving script passes it.
+
+# Run the three third-party ingresses behind the shared dev TLS edge
+start-tpwi-local-lane:
+    @bash "{{root-dir}}/scripts/tpwi-local-lane-serve.sh"
+
+# The check asserts that each of the three listeners answers, that a declared
+# contract row on each is answered by its own HANDLER rather than by the router
+# (not 404, not 405, each paired with an undeclared path that must be 404), and
+# that the embed document is 200 for the registered client and 404 for an
+# unregistered one. Defaults to `--expect-up`; pass `--expect-down` for the
+# negative control, or use the recipe below to run both arms in one command.
+
+# Smoke-check the local third-party lane from the running processes
+[positional-arguments]
+smoke-tpwi-local-lane *args:
+    @bash "{{root-dir}}/scripts/tpwi-local-lane-smoke.sh" "$@"
+
+# This is the recipe to run when reporting a green. The down arm requires the
+# check to REPORT the three ports as unserved; the up arm then starts the lane
+# and requires a pass. A smoke check only ever observed in its passing arm
+# cannot be distinguished from one that asserts nothing.
+#
+# The down arm runs FIRST and is also the collision check: if something is
+# already listening on the three ports, it fails there and names them, rather
+# than letting the up arm pass against someone else's lane.
+
+# The local third-party lane smoke check AND its negative control, in one command
+smoke-tpwi-local-lane-with-negative-control:
+    @echo "=== negative control: the lane is DOWN, the check must report it unserved ==="
+    @bash "{{root-dir}}/scripts/tpwi-local-lane-smoke.sh" --expect-down
+    @echo ""
+    @echo "=== positive arm: the lane is started here, the check must pass ==="
+    @bash "{{root-dir}}/scripts/tpwi-local-lane-smoke.sh" --expect-up
 
 # ----------------------------------------------------------------------------
 # TPWI M29 Phase C1: a scenario task end to end, nothing mocked but the LLM
@@ -9101,13 +9203,27 @@ build-cli-linux: build-cli-linux-x64 build-cli-linux-arm64
 
 # Build CLI binaries for Linux x64 only
 build-cli-linux-x64:
-    cargo build --release --target x86_64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy --package ah-mcp-connector
+    # Only the binaries stage-linux-cli-binaries.sh ships (oq is built by its own
+    # script below). `--package` alone also builds every other binary of those
+    # packages: ah-cli's probes, ah-fs-snapshots-daemonctl and llm-api-proxy's
+    # capture-agent-request-fixtures and probes. Nothing ships them, and linking
+    # them on a Linux arm64 guest failed with `Argument list too long` (release
+    # dry run 45768959783). tests/release_cli_build_bins_test.py keeps this list
+    # equal to the staged one.
+    cargo build --release --target x86_64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy --package ah-mcp-connector --bin ah --bin ah-fs-snapshots-daemon --bin llm-api-proxy --bin ah-mcp-connector
     python3 "{{root-dir}}/scripts/build-oq-from-cargo-lock.py" --target x86_64-unknown-linux-gnu
     bash "{{root-dir}}/scripts/stage-linux-cli-binaries.sh" x64
 
 # Build CLI binaries for Linux arm64 only
 build-cli-linux-arm64:
-    cargo build --release --target aarch64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy --package ah-mcp-connector
+    # Only the binaries stage-linux-cli-binaries.sh ships (oq is built by its own
+    # script below). `--package` alone also builds every other binary of those
+    # packages: ah-cli's probes, ah-fs-snapshots-daemonctl and llm-api-proxy's
+    # capture-agent-request-fixtures and probes. Nothing ships them, and linking
+    # them on a Linux arm64 guest failed with `Argument list too long` (release
+    # dry run 45768959783). tests/release_cli_build_bins_test.py keeps this list
+    # equal to the staged one.
+    cargo build --release --target aarch64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy --package ah-mcp-connector --bin ah --bin ah-fs-snapshots-daemon --bin llm-api-proxy --bin ah-mcp-connector
     python3 "{{root-dir}}/scripts/build-oq-from-cargo-lock.py" --target aarch64-unknown-linux-gnu
     bash "{{root-dir}}/scripts/stage-linux-cli-binaries.sh" arm64
 

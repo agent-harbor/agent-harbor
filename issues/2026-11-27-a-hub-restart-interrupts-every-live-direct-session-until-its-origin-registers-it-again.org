@@ -1,0 +1,68 @@
+#+TITLE: A hub restart interrupts every live direct session until its origin registers it again
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: the fleet hub (catalog name =macbook-2012=), 2026-11-25 to 2026-11-26: about a dozen hub restarts
+  :area: =crates/ah-server/src/session_adoption.rs= (=interrupt_persisted_running_sessions=), called by the hub's start (=crates/ah-cli/src/daemon/runtime.rs=, =run_unified_server_inner=)
+  :END:
+
+* Observed
+
+  Every restart of the hub marks every live direct session =interrupted=. A
+  direct session is one another machine runs and its daemon registered with the
+  hub (=ai --ah-lite=, =ah claude= on a fleet host). The session goes on running
+  on its host, but the hub reads it =interrupted= until the host's daemon
+  registers it again.
+
+  On 2026-11-25 and 2026-11-26 the hub was restarted about a dozen times. Work
+  placed on a live session in those windows failed. agent-upgrades names this
+  as the main cause of that day's failed placed sessions. On a slow hub the
+  re-registration took hours (issue
+  =2026-11-26-live-sessions-sorted-after-a-timed-out-upload-are-never-registered-with-the-hub=).
+  Live sessions such as templates-saas and mcr-stege0 read =interrupted= there
+  although their panes were live.
+
+* Why
+
+  The start's pass over the persisted rows (=specs/Auto-Daemonization.md=
+  § Foreground reconnection (daemon restart), "Adoption", step 1) marks every
+  =running= row =interrupted=. It spares only a session whose local recording
+  still awaits its recorder, or whose runner lives. A direct session has
+  neither on the hub: its recorder runs on its origin. The spec chose to stop
+  it "as before" and to rely on its origin to register it again.
+
+* Expected
+
+  The operator's decision of 2026-11-26, relayed by agent-upgrades: "KEEP live
+  direct sessions running across a hub restart ('Keep them running'). A hub
+  restart no longer stops them; they keep working, reconnect and re-register
+  when the hub is back."
+
+* Fix
+
+  - The start's pass never marks a direct session's row. Its origin's
+    re-registration on the new connection carries the status the session has
+    there.
+  - =specs/Auto-Daemonization.md= § Foreground reconnection, "Adoption",
+    step 1, is amended with the decision, quoted and dated.
+  - Tests:
+    - =a_restart_stops_no_direct_session= in
+      =crates/ah-server/tests/daemon_restart_adoption.rs=: three direct
+      sessions stay =running=, with no end, through the start's pass and the
+      grace. A session of the hub's own whose agent exited is still interrupted
+      (control).
+    - =a_hub_restart_stops_no_live_direct_session_and_each_is_registered_again=
+      in =crates/ah-cli/tests/direct_sessions_reach_hub_m20.rs=: a real hub with
+      two live direct sessions is killed and restarted on the same database.
+      Its start marks neither, each is registered again, both read =running=
+      and both end normally through the hub.
+
+* Consequence
+
+  A direct session whose origin never comes back (its host was wiped while the
+  hub was down) now stays =running= on the hub. That was already so when the
+  origin went away while the hub ran: only the hub's start ever interrupted a
+  direct session. The hub's reverse stream for that origin stays closed, so
+  attach, diff, logs and files answer =503 origin_unreachable= for it.

@@ -65,6 +65,7 @@ pub mod queue_writer;
 pub mod runtime;
 pub mod serve;
 pub mod server_pool;
+pub mod session_writer;
 pub(crate) mod shutdown;
 pub(crate) mod startup_progress;
 pub mod status;

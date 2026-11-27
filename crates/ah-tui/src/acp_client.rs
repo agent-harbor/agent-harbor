@@ -511,7 +511,8 @@ fn format_task_event_as_text(event: &CoreSessionEvent) -> Option<String> {
         // not output.
         CoreSessionEvent::LlmUsage { .. }
         | CoreSessionEvent::AgentSessionReport { .. }
-        | CoreSessionEvent::CostLineage { .. } => None,
+        | CoreSessionEvent::CostLineage { .. }
+        | CoreSessionEvent::PreventedHalts { .. } => None,
     }
 }
 
@@ -1257,7 +1258,8 @@ pub(crate) fn task_event_to_activity_row(
         // the agent's session report.
         | CoreSessionEvent::LlmUsage { .. }
         | CoreSessionEvent::AgentSessionReport { .. }
-        | CoreSessionEvent::CostLineage { .. } => None,
+        | CoreSessionEvent::CostLineage { .. }
+        | CoreSessionEvent::PreventedHalts { .. } => None,
     }
 }
 
@@ -1515,7 +1517,9 @@ fn task_event_to_session_event(session_id: &str, event: &CoreSessionEvent) -> Op
             ))
         }
         // Resolved in the viewing process; it has no wire form.
-        CoreSessionEvent::CostLineage { .. } => None,
+        CoreSessionEvent::CostLineage { .. }
+        // Published by a host TO a view; a view never emits it upstream.
+        | CoreSessionEvent::PreventedHalts { .. } => None,
     }
 }
 
@@ -2346,11 +2350,12 @@ impl DirectSocketWait {
         match &daemon {
             DaemonStartState::Running {
                 published: Some(published),
-            } if !published.task_manager_sock.as_deref().is_some_and(|served| {
+            } if !published.task_manager_socks().iter().any(|served| {
+                // Either socket of an `AH_HOME` daemon (AD-AREQ10).
                 ah_core::task_manager_wire::same_socket_path(served, socket)
             }) =>
             {
-                return waited_for(match &published.task_manager_sock {
+                return waited_for(match published.preferred_task_manager_sock() {
                     Some(served) => format!(
                         "the running daemon (pid {}) serves task-manager socket {} instead",
                         published.pid,

@@ -1330,6 +1330,23 @@
         "type": "github"
       }
     },
+    "llm-agents-minimax-code": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1794397294,
+        "narHash": "sha256-ldRd1UWymZ+B1ngo5vNM2WYUbUYE0p8yTY6XIZJoc7A=",
+        "owner": "numtide",
+        "repo": "llm-agents.nix",
+        "rev": "3c4f3e7ccf54c7279659536160f9c58de38073c1",
+        "type": "github"
+      },
+      "original": {
+        "owner": "numtide",
+        "repo": "llm-agents.nix",
+        "rev": "3c4f3e7ccf54c7279659536160f9c58de38073c1",
+        "type": "github"
+      }
+    },
     "llm-agents_2": {
       "inputs": {
         "blueprint": "blueprint_2",
@@ -1361,11 +1378,11 @@
     },
     "metacraft-github-actions": {
       "locked": {
-        "lastModified": 1795604956,
-        "narHash": "sha256-7r1SPxO7C2WFHhRvelxtcN1zVC3EYt2W+6tRG6xSYF8=",
+        "lastModified": 1795635657,
+        "narHash": "sha256-sU2YUNKEwnNhFe7+PKWC11HuOXay7muGnQfxRautXeo=",
         "owner": "metacraft-labs",
         "repo": "metacraft-github-actions",
-        "rev": "7dafba8448c91565e4975c4e8b9a61c7d02d9302",
+        "rev": "186926e295d5aa74020e547ec9b9062d6ce9f5fb",
         "type": "github"
       },
       "original": {
@@ -2321,11 +2338,11 @@
     "platform": {
       "flake": false,
       "locked": {
-        "lastModified": 1795604379,
-        "narHash": "sha256-RQt557ktN4SEOhM94dF1YzzTXJrq/M3GQC6AbCcdIp8=",
+        "lastModified": 1795775408,
+        "narHash": "sha256-Vd2a9mCXmN6D/vkpyzPHXQwyO7vsTGTExVysMeUGDRs=",
         "owner": "agent-harbor",
         "repo": "platform",
-        "rev": "ff3ae0f1355fb13dd2e2cba66180a658a0da167b",
+        "rev": "ad3f71b8d4f9bc1b5a14d2cc88c2cf00f992ba6a",
         "type": "github"
       },
       "original": {
@@ -2412,6 +2429,7 @@
         ],
         "guiassert": "guiassert",
         "llm-agents": "llm-agents",
+        "llm-agents-minimax-code": "llm-agents-minimax-code",
         "metacraft-github-actions": "metacraft-github-actions",
         "nixos-modules": "nixos-modules",
         "nixpkgs": [

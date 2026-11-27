@@ -283,6 +283,7 @@ fn session_record_with(status: &str, role: Option<&str>) -> SessionRecord {
         effective_allowed_accounts: None,
         history_exposed_repositories: Vec::new(),
         priority: Default::default(),
+        origin_front_end: Default::default(),
         governing_data_sources: Vec::new(),
     }
 }
@@ -505,8 +506,8 @@ fn resumed_runtime_uses_exact_native_resume_args_without_nested_workspace_creati
 
 /// A dormant session resumes under the agent CLI it was launched with: the
 /// canonical software-to-type conversion and the relaunch's launcher word
-/// (the registry recipe's program) agree for every agent with a session
-/// writer.
+/// (the registry recipe's program, in its canonical spelling) agree for
+/// every agent with a session writer.
 #[test]
 #[serial_test::parallel(env)]
 fn resumed_agent_cli_name_round_trips_the_resume_mapping() {
@@ -520,6 +521,8 @@ fn resumed_agent_cli_name_round_trips_the_resume_mapping() {
         AgentSoftware::Qwen,
         AgentSoftware::Grok,
         AgentSoftware::AntiGravity,
+        // The recipe's program is `mcode`, the alias of `ah minimax-code`.
+        AgentSoftware::MinimaxCode,
     ] {
         let agent_type = AgentType::for_software(software);
         assert_eq!(
@@ -1627,6 +1630,7 @@ fn workspace_provisioning_retains_cleanup_ownership() -> anyhow::Result<()> {
         cleanup_token: Some("zfs:cow:zpool/test@ah_snapshot_1:zpool/test-ah_clone_1".to_string()),
         task_branch: None,
         branch_id: None,
+        interpose: None,
     };
 
     let cleanup = ProvisionedWorkspaceCleanup::from_output(&output)
@@ -2295,6 +2299,7 @@ async fn recorder_session_events_are_persisted_and_broadcast() -> anyhow::Result
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     };
     let session_id = store.create_session(&request).await?.pop().unwrap();
@@ -2425,6 +2430,7 @@ async fn test_ah_serve_emits_link_spans_for_agent_thought_text() -> anyhow::Resu
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     };
     let session_id = store.create_session(&request).await?.pop().unwrap();
@@ -2617,6 +2623,7 @@ async fn test_terminal_link_spans_emitted_for_webui_session() -> anyhow::Result<
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     };
     let session_id = store.create_session(&request).await?.pop().unwrap();
@@ -2818,6 +2825,7 @@ async fn recorder_register_runner_session_events_are_persisted() -> anyhow::Resu
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     };
     let session_id = store.create_session(&request).await?.pop().unwrap();
@@ -2931,6 +2939,7 @@ async fn stop_task_aborts_running_handle_and_marks_session_stopped() -> anyhow::
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     };
     let session_id = store.create_session(&request).await?.pop().unwrap();
@@ -5626,6 +5635,7 @@ fn make_request() -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     }
 }
@@ -10188,6 +10198,7 @@ async fn e2e_rest_task_creation_with_starting_point() {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     };
 
@@ -10402,6 +10413,7 @@ fn m64_request_with_runtime(
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     }
 }
@@ -15473,6 +15485,7 @@ async fn the_launch_environment_carries_the_sessions_telemetry() -> anyhow::Resu
             origin: None,
             sub_session_launch: None,
             priority: None,
+            origin_front_end: None,
             allowed_tools: None,
         };
     let root = store.create_session(&request(None, "manager", None)).await?.pop().unwrap();

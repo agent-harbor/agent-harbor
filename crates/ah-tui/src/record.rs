@@ -6471,14 +6471,36 @@ impl SessionEventSink for Option<DaemonEventForwarder> {
 struct RecorderEventSinks {
     daemon: Option<DaemonEventForwarder>,
     live_view: Option<mpsc::UnboundedSender<SessionEvent>>,
+    /// The session's prevented-halts count, folded once here — the recorder is
+    /// the process that hosts the session and sees every event it records, so
+    /// this is where `specs/Prevented-Halts-Metric.md` PHM-AREQ1 puts the one
+    /// computation for a locally-hosted session.
+    ///
+    /// Its publication goes to the live view only, not to the daemon: the
+    /// count is derived state, never part of the durable timeline, and a
+    /// daemon serving this session computes and publishes its own on the
+    /// stream it serves (the counterpart in
+    /// `ah_rest_server::handlers::sessions::build_session_event_sse`).
+    prevented_halts: ah_analytics::SessionPreventedHalts,
 }
 
 impl SessionEventSink for RecorderEventSinks {
     fn deliver(&mut self, event: SessionEvent) {
+        // Publish the count the event moved, immediately after it, so the
+        // viewer's indicator is live and never trails the episode that
+        // changed it.
+        let publication = self.prevented_halts.publish_after(&event);
         if let Some(tx) = &self.live_view {
             // A closed receiver means the viewer is gone; nothing to tell it.
             if tx.send(event.clone()).is_err() {
                 self.live_view = None;
+            }
+        }
+        if let Some(publication) = publication {
+            if let Some(tx) = &self.live_view {
+                if tx.send(publication).is_err() {
+                    self.live_view = None;
+                }
             }
         }
         self.daemon.deliver(event);
@@ -6488,6 +6510,110 @@ impl SessionEventSink for RecorderEventSinks {
 async fn send_sse_event(sink: &mut impl SessionEventSink, event: SessionEvent) -> Result<()> {
     sink.deliver(event);
     Ok(())
+}
+
+#[cfg(test)]
+mod prevented_halts_publication_tests {
+    //! The recorder's prevented-halts publication
+    //! (`specs/Prevented-Halts-Metric.md` PHM-AREQ1): the recorder is the
+    //! process that hosts a local session, so it is where the count is
+    //! computed — once, by `ah_analytics::SessionPreventedHalts` — and
+    //! published to the viewer it hosts.
+    //!
+    //! Layer: the real [`RecorderEventSinks`] fan-out, fed the real contract
+    //! events the source subsystems record, with the live view's own
+    //! unbounded channel on the other end. Nothing is mocked: the daemon
+    //! side is simply absent (`daemon: None`), as it is when `ah agent
+    //! record` runs without a daemon.
+
+    use super::*;
+
+    /// A sink whose live view is an unbounded channel, and its receiver.
+    fn sinks(session_id: &str) -> (RecorderEventSinks, mpsc::UnboundedReceiver<SessionEvent>) {
+        let (tx, rx) = mpsc::unbounded_channel::<SessionEvent>();
+        (
+            RecorderEventSinks {
+                daemon: None,
+                live_view: Some(tx),
+                prevented_halts: ah_analytics::SessionPreventedHalts::new(session_id.to_string()),
+            },
+            rx,
+        )
+    }
+
+    /// Every publication the live view received, in order.
+    fn published(rx: &mut mpsc::UnboundedReceiver<SessionEvent>) -> Vec<u64> {
+        let mut counts = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let SessionEvent::PreventedHalts(publication) = event {
+                counts.push(publication.count);
+            }
+        }
+        counts
+    }
+
+    #[test]
+    fn the_recorder_publishes_the_count_after_the_episode_that_moved_it() {
+        let (mut sinks, mut rx) = sinks("sess-record-1");
+        sinks.deliver(SessionEvent::anti_halting_resume_confirmed(
+            "iv-1",
+            "interactive",
+            10,
+        ));
+        assert_eq!(published(&mut rx), vec![1]);
+    }
+
+    #[test]
+    fn an_episode_retried_stays_one_two_distinct_episodes_give_two() {
+        let (mut sinks, mut rx) = sinks("sess-record-2");
+        // One stall incident whose intervention was recorded twice.
+        sinks.deliver(SessionEvent::anti_halting_resume_confirmed(
+            "iv-1",
+            "interactive",
+            10,
+        ));
+        sinks.deliver(SessionEvent::anti_halting_resume_confirmed(
+            "iv-1",
+            "interactive",
+            11,
+        ));
+        // A second, distinct incident.
+        sinks.deliver(SessionEvent::anti_halting_resume_confirmed(
+            "iv-2", "deadlock", 12,
+        ));
+        // The dedup lives in the host: the retry publishes nothing at all,
+        // rather than republishing the same number.
+        assert_eq!(published(&mut rx), vec![1, 2]);
+    }
+
+    #[test]
+    fn events_that_are_not_prevented_halts_publish_nothing() {
+        let (mut sinks, mut rx) = sinks("sess-record-3");
+        sinks.deliver(SessionEvent::status(
+            ah_rest_api_contract::SessionStatus::Running,
+            1,
+        ));
+        // A human-answered resume is a halt that happened, not one prevented.
+        sinks.deliver(SessionEvent::session_resumed(
+            ah_rest_api_contract::SessionDeliverer::Human,
+            2,
+        ));
+        assert_eq!(published(&mut rx), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn the_publication_follows_the_event_it_was_derived_from() {
+        let (mut sinks, mut rx) = sinks("sess-record-4");
+        sinks.deliver(SessionEvent::anti_halting_resume_confirmed(
+            "iv-1",
+            "interactive",
+            10,
+        ));
+        let first = rx.try_recv().expect("the source event");
+        assert!(matches!(first, SessionEvent::AntiHaltingResumeConfirmed(_)));
+        let second = rx.try_recv().expect("its publication");
+        assert_eq!(second, SessionEvent::prevented_halts(1, 10));
+    }
 }
 
 /// Applies the agent's hook boundary (turn ended, or prompt resumed) to the
@@ -9619,8 +9745,15 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     // FM1 (passthrough): a local native watcher forwards parsed events into the
     // recorder's fusion buffer. The remote path never enters this branch.
     let session_watcher_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Notified whenever `session_watcher_stop` is set, so native-session
+    // discovery learns it without polling the flag (AHR-Event-Fusion.md
+    // § "Tail wakeups").
+    let session_watcher_stop_notice = std::sync::Arc::new(tokio::sync::Notify::new());
     let feed_tx = PassthroughFeed::new(
-        recorder.session_event_feed_sender_with_source_stop(session_watcher_stop.clone()),
+        recorder.session_event_feed_sender_with_source_stop(
+            session_watcher_stop.clone(),
+            Some(session_watcher_stop_notice.clone()),
+        ),
         passthrough_telemetry.clone(),
     );
     // The start profile above claims no request capture, because none is
@@ -9875,7 +10008,13 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             let watcher_attribution = NativeAttributionRecorder::new(Some(&watcher_plan), false);
             if let Some(mut session_file_event_rx) = ah_agents::spawn_recorder_session_watcher(
                 agent_type,
-                watcher_plan.with_agent_pid(recorder.child_pid()),
+                watcher_plan
+                    .with_agent_pid(recorder.child_pid())
+                    // The daemon this recording records to watches its
+                    // native session roots for it (AHR-Event-Fusion.md
+                    // § "Discovery wakeups through the daemon").
+                    .with_native_watch_socket(args.task_manager_socket.as_ref().map(PathBuf::from))
+                    .with_stop_notice(Some(session_watcher_stop_notice.clone())),
                 session_watcher_stop.clone(),
             ) {
                 let feed_tx = feed_tx.clone();
@@ -10307,6 +10446,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         }
     }
     session_watcher_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    session_watcher_stop_notice.notify_waiters();
     hook_server.shutdown().await;
     let _ = hook_task.await;
     #[cfg(unix)]
@@ -10320,6 +10460,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     // (its send loop breaks once the recorder's feed receiver is dropped).
     if session_watcher_active {
         session_watcher_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        session_watcher_stop_notice.notify_waiters();
         if let Some(mut handle) = watcher_forward_handle.take() {
             if tokio::time::timeout(std::time::Duration::from_secs(12), &mut handle)
                 .await
@@ -11708,6 +11849,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     let mut daemon_client = RecorderEventSinks {
         daemon,
         live_view: live_view_event_tx,
+        prevented_halts: ah_analytics::SessionPreventedHalts::new(
+            args.session_id.as_deref().unwrap_or("unknown"),
+        ),
     };
 
     if let Some(event) = session_metadata_event(&args) {
@@ -12876,6 +13020,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // when we are recording to a file, monitoring is enabled, and the agent has
     // a native session-file watcher we know how to parse.
     let session_watcher_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Notified whenever `session_watcher_stop` is set, so native-session
+    // discovery learns it without polling the flag (AHR-Event-Fusion.md
+    // § "Tail wakeups").
+    let session_watcher_stop_notice = std::sync::Arc::new(tokio::sync::Notify::new());
     let mut session_file_event_rx: Option<
         tokio::sync::mpsc::Receiver<ah_agents::SessionFileEvent>,
     > = None;
@@ -12987,7 +13135,13 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             );
             session_file_event_rx = ah_agents::spawn_recorder_session_watcher(
                 agent_type,
-                session_watcher_plan.with_agent_pid(agent_pid),
+                session_watcher_plan
+                    .with_agent_pid(agent_pid)
+                    // The daemon this recording records to watches its
+                    // native session roots for it (AHR-Event-Fusion.md
+                    // § "Discovery wakeups through the daemon").
+                    .with_native_watch_socket(args.task_manager_socket.as_ref().map(PathBuf::from))
+                    .with_stop_notice(Some(session_watcher_stop_notice.clone())),
                 session_watcher_stop.clone(),
             );
         }
@@ -16081,6 +16235,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // RecAgentEvent is lost from the durable AHR stream.
     if session_watcher_active {
         session_watcher_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        session_watcher_stop_notice.notify_waiters();
         if let Some(rx) = session_file_event_rx.as_mut() {
             let drain_deadline = std::time::Instant::now() + Duration::from_secs(12);
             let mut closed = false;

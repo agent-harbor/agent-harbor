@@ -56,3 +56,8 @@ export const Empty: Story = {
     />
   ),
 };
+
+/** The registry could not be read: the catalog's error. */
+export const CatalogError: Story = {
+  render: () => <MarketplaceFramework api={createStandInMarketplaceApi({ browse: 'fails' })} />,
+};

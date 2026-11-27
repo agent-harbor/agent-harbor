@@ -393,3 +393,62 @@ fn test_inspector_system_info() {
         );
     }
 }
+
+/// RA-M6 (R11): the tree of a process is found through its threads'
+/// `children` files: a real shell with two background sleeps (one with a
+/// grandchild of its own) is returned whole, root first, and nothing outside
+/// it is included.
+#[test]
+fn test_linux_process_tree_descends_through_children_files() {
+    let mut shell = Command::new("sh")
+        .arg("-c")
+        .arg("sleep 30 & (sleep 30 & wait) & wait")
+        .stdin(Stdio::null())
+        .spawn()
+        .expect("spawn the tree");
+    let root = shell.id();
+    let inspector = LinuxProcessInspector::new();
+    // The shell forks its children after it starts; wait for all of them.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let tree = loop {
+        let tree = inspector.get_process_tree(root).expect("the tree");
+        let sleeps = tree.iter().filter(|p| is_sleep(p)).count();
+        if sleeps == 2 || std::time::Instant::now() > deadline {
+            break tree;
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    // Every member was started by this test.
+    for member in tree.iter().skip(1) {
+        // SAFETY: a signal to a pid this test's own shell started.
+        unsafe {
+            libc::kill(member.pid as libc::pid_t, libc::SIGKILL);
+        }
+    }
+    let _ = shell.kill();
+    let _ = shell.wait();
+
+    assert_eq!(
+        tree.first().map(|p| p.pid),
+        Some(root),
+        "the root comes first"
+    );
+    assert_eq!(tree.iter().filter(|p| is_sleep(p)).count(), 2, "{tree:?}");
+    // The subshell that runs the second sleep is in the tree as well.
+    assert!(tree.len() >= 4, "root, subshell and two sleeps: {tree:?}");
+    let pids: std::collections::HashSet<u32> = tree.iter().map(|p| p.pid).collect();
+    for member in tree.iter().skip(1) {
+        assert!(
+            pids.contains(&member.ppid),
+            "{member:?} descends from the tree"
+        );
+    }
+    assert!(
+        !pids.contains(&std::process::id()),
+        "the test itself is not in the tree"
+    );
+}
+
+fn is_sleep(process: &crate::types::ProcessInfo) -> bool {
+    process.cmdline.first().is_some_and(|program| program.ends_with("sleep"))
+}

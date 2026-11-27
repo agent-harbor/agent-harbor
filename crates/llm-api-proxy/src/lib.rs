@@ -31,6 +31,9 @@ pub mod converters;
 #[cfg(unix)]
 pub mod credential_broker;
 pub mod cursor_proto;
+/// RAR5: the wait-out policy, client hold limits, session binding and the
+/// durable session-account ledger of the automated credential switcher.
+pub mod daemon_access;
 pub mod device_ca;
 pub mod error;
 pub mod expected_events;
@@ -43,6 +46,7 @@ pub mod manager_feed;
 pub mod manager_feed_poc;
 #[cfg(feature = "manager-feed-poc")]
 pub mod manager_prefix_norm_poc;
+pub mod manager_seed;
 pub mod metrics;
 pub mod mitm;
 /// Agent Notification Channel M9: the first-response `ah agent monitor`
@@ -61,8 +65,6 @@ pub mod pattern_backstop;
 pub mod prefix_normalization;
 pub mod proxy;
 pub mod proxy_admin;
-/// RAR5: the wait-out policy, client hold limits, session binding and the
-/// durable session-account ledger of the automated credential switcher.
 pub mod rate_limit_wait;
 pub mod remote;
 pub mod request_log;
@@ -75,6 +77,7 @@ pub mod scenario;
 /// starts (the remote relay's credential, the device CA key).
 pub mod secret_fifo;
 pub mod secret_shielding;
+pub mod session_ledger_wire;
 pub mod shielding_launch;
 /// Halt Discovery HD-AREQ2: a session that stops making LLM requests is
 /// noticed, and the silence is classified by how its last exchange ended.

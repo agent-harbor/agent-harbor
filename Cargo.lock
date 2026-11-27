@@ -25,6 +25,7 @@ dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-schema",
  "agentharborfs",
+ "ah-account-limits",
  "ah-agent-activity",
  "ah-agents",
  "ah-analytics",
@@ -64,8 +65,10 @@ dependencies = [
  "ah-scenario-format",
  "ah-scheduled-tasks-runtime",
  "ah-server",
- "ah-session-view",
+ "ah-session-subset",
  "ah-sudo-broker",
+ "ah-test-paths",
+ "ah-test-private-daemon",
  "ah-tui",
  "ah-tui-multiplexer",
  "ah-vault",
@@ -110,6 +113,7 @@ dependencies = [
  "toml 0.8.2",
  "tracing",
  "tracing-subscriber",
+ "tui-testing",
  "url",
  "uuid",
  "vt100",
@@ -272,6 +276,7 @@ dependencies = [
  "anti-halting-recorded-harness",
  "anyhow",
  "async-trait",
+ "ci-skip-tracker",
  "regex",
  "serde",
  "serde_json",
@@ -684,6 +689,7 @@ dependencies = [
  "agentharborfs-proto",
  "ah-ipc",
  "ah-process-output",
+ "ah-unix-image",
  "ah-win-device-map",
  "ah-win-image",
  "ah-win-short-names",
@@ -1217,6 +1223,7 @@ dependencies = [
  "ashpd",
  "async-trait",
  "block2 0.6.2",
+ "chrono",
  "config-core",
  "dirs 5.0.1",
  "futures",
@@ -1461,6 +1468,7 @@ dependencies = [
  "ah-bot-manager",
  "ah-breakage-report",
  "ah-browser-detect",
+ "ah-cache-algebra",
  "ah-claude-cloud",
  "ah-cloud-bootstrap",
  "ah-cloud-vm",
@@ -1556,6 +1564,7 @@ dependencies = [
  "ah-secret-prompt",
  "ah-semantic-index",
  "ah-server",
+ "ah-session-subset",
  "ah-session-supervision",
  "ah-snapshot-service",
  "ah-spend-gate",
@@ -1568,9 +1577,11 @@ dependencies = [
  "ah-test-process-tree",
  "ah-tui",
  "ah-tui-multiplexer",
+ "ah-unix-image",
  "ah-vault",
  "ah-vault-crypto",
  "ah-vault-sync-client",
+ "ah-vcs-activity",
  "ah-vm",
  "ah-vm-recipe",
  "ah-voice",
@@ -2510,6 +2521,7 @@ dependencies = [
  "ah-lib-loader",
  "ah-org-context",
  "ah-process-output",
+ "ah-rest-api-contract",
  "ah-vault-crypto",
  "anyhow",
  "blake3",
@@ -2543,6 +2555,17 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "ah-fleet-balance"
+version = "0.6.17"
+dependencies = [
+ "ah-domain-types",
+ "ah-rest-api-contract",
+ "chrono",
+ "serde_json",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -2762,7 +2785,8 @@ dependencies = [
  "ah-project-materializer",
  "ah-repo",
  "ah-rest-api-contract",
- "ah-session-view",
+ "ah-rest-server",
+ "ah-session-subset",
  "ah-starting-point",
  "ah-test-paths",
  "ci-skip-tracker",
@@ -3510,7 +3534,7 @@ dependencies = [
  "ah-process-output",
  "ah-project-materializer",
  "ah-rest-api-contract",
- "ah-session-view",
+ "ah-session-subset",
  "ah-vm",
  "hex",
  "jsonschema 0.29.1",
@@ -3635,6 +3659,7 @@ dependencies = [
 name = "ah-output-guard"
 version = "0.6.17"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
@@ -4125,7 +4150,7 @@ dependencies = [
  "ah-process-output",
  "ah-project-materializer",
  "ah-repo",
- "ah-session-view",
+ "ah-session-subset",
  "ah-test-paths",
  "serde",
  "serde_json",
@@ -4296,6 +4321,7 @@ dependencies = [
  "ah-history-adapters",
  "ah-hub-metrics",
  "ah-inbox",
+ "ah-intents",
  "ah-ipc",
  "ah-lib-loader",
  "ah-llm-cost",
@@ -4332,8 +4358,8 @@ dependencies = [
  "ah-screen-activity",
  "ah-screen-archive",
  "ah-semantic-index",
+ "ah-session-subset",
  "ah-session-supervision",
- "ah-session-view",
  "ah-snapshot-service",
  "ah-spend-gate",
  "ah-starting-point",
@@ -4345,6 +4371,7 @@ dependencies = [
  "ah-user-presence",
  "ah-vault",
  "ah-vault-sync-client",
+ "ah-vcs-activity",
  "ah-vm",
  "ah-voice",
  "ah-workflows",
@@ -4573,6 +4600,7 @@ dependencies = [
 name = "ah-scenario-format"
 version = "0.6.17"
 dependencies = [
+ "ah-domain-types",
  "pretty_assertions",
  "serde",
  "serde_json",
@@ -4738,6 +4766,8 @@ name = "ah-server"
 version = "0.6.17"
 dependencies = [
  "ah-activation-store",
+ "ah-agent-activity",
+ "ah-agents",
  "ah-badge-attribution",
  "ah-config-types",
  "ah-connectivity",
@@ -4748,6 +4778,7 @@ dependencies = [
  "ah-ipc",
  "ah-local-db",
  "ah-logging",
+ "ah-manager-agent",
  "ah-memory-guard",
  "ah-notification-routing",
  "ah-passthrough-protocol",
@@ -4784,6 +4815,7 @@ dependencies = [
  "serde_json",
  "serial_test",
  "sha2 0.10.9",
+ "sqlx",
  "sysinfo",
  "tempfile",
  "tokio",
@@ -4791,6 +4823,25 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "windows-sys 0.60.2",
+]
+
+[[package]]
+name = "ah-session-subset"
+version = "0.6.17"
+dependencies = [
+ "ah-domain-types",
+ "ah-execution-profiles",
+ "ah-fs-snapshots-daemon",
+ "ah-process-output",
+ "ci-skip-tracker",
+ "nix 0.30.1",
+ "proptest",
+ "sandbox-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
 ]
 
 [[package]]
@@ -4820,25 +4871,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "uuid",
-]
-
-[[package]]
-name = "ah-session-view"
-version = "0.6.17"
-dependencies = [
- "ah-domain-types",
- "ah-execution-profiles",
- "ah-fs-snapshots-daemon",
- "ah-process-output",
- "ci-skip-tracker",
- "nix 0.30.1",
- "proptest",
- "sandbox-core",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 1.0.69",
- "tokio",
 ]
 
 [[package]]
@@ -5087,6 +5119,7 @@ dependencies = [
  "ah-egress-broker",
  "ah-fs-snapshots-traits",
  "ah-hang-diag",
+ "ah-intents",
  "ah-ipc",
  "ah-llm-cost",
  "ah-llm-traffic",
@@ -5201,6 +5234,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-unix-image"
+version = "0.6.17"
+dependencies = [
+ "tempfile",
+]
+
+[[package]]
 name = "ah-user-presence"
 version = "0.6.17"
 dependencies = [
@@ -5298,6 +5338,29 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "ah-vcs-activity"
+version = "0.6.17"
+dependencies = [
+ "ah-badge-attribution",
+ "ah-config-types",
+ "ah-domain-types",
+ "ah-local-db",
+ "ah-otel",
+ "ah-process-output",
+ "ah-repository-fetcher",
+ "anyhow",
+ "base64 0.22.1",
+ "glob",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "toml 0.8.2",
+ "tracing",
 ]
 
 [[package]]
@@ -20968,7 +21031,7 @@ checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 [[package]]
 name = "vt100"
 version = "0.16.2"
-source = "git+https://github.com/blocksense-network/vt100-rust?branch=agent-harbor#9a86ff9e45be3cf68e7b20f18f6c59362525d688"
+source = "git+https://github.com/blocksense-network/vt100-rust?branch=agent-harbor#7f8e9d61d4eb64f7e676505f66f99fd95751977d"
 dependencies = [
  "itoa",
  "unicode-segmentation",

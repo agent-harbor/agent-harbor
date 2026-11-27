@@ -52,7 +52,10 @@ fn test_v1_contracts_frozen_and_documented() {
     // Minor 4: `session` and `view` on `contribution/open` and `viewer` on
     // `contribution/close`, a status row widget's viewer, re-frozen additive
     // over every recorded minor (below).
-    assert_eq!(PROTOCOL_MINOR, 4, "protocol frozen at minor 4");
+    // Minor 5: the intents layer, the `intent/run` / `intent/result` pair
+    // (`tests/intent_run.rs`) and the `intent` slot action, re-frozen
+    // additive over every recorded minor (below).
+    assert_eq!(PROTOCOL_MINOR, 5, "protocol frozen at minor 5");
     assert_eq!(CONTRACT_MAJOR, PROTOCOL_MAJOR);
     assert_eq!(CONTRACT_MINOR, PROTOCOL_MINOR);
 
@@ -79,7 +82,7 @@ fn test_v1_contracts_frozen_and_documented() {
          intended and back-compatible it still requires a deliberate re-freeze \
          (BLESS_GOLDENS=1) and a review"
     );
-    assert_eq!(recorded.protocol, "1.4");
+    assert_eq!(recorded.protocol, "1.5");
     assert_eq!(recorded.extension_points.len(), 4);
     assert_eq!(recorded.schema_sha256.len(), 64);
     assert!(
@@ -480,13 +483,15 @@ fn test_minor_1_3_is_additive_over_the_1_2_1_1_and_1_0_freezes() {
 /// viewer, session and view, its close for that viewer, and an upsert
 /// addressed to that viewer; a 1.4 host accepts them and enforces the view's
 /// names, and every older host accepts them (to it `session` and `view` are
-/// unknown fields, which it keeps).
+/// unknown fields, which it keeps). (Until 1.5 was frozen this checked the
+/// current contract as 1.4; since then 1.4 is a recorded minor, and
+/// [`test_minor_1_5_is_additive_over_every_recorded_minor`] checks the current
+/// contract.)
 #[test]
 fn test_minor_1_4_is_additive_over_every_recorded_minor() {
     let recorded: Vec<(FrozenBaseline, serde_json::Value)> = (0..=3).map(recorded_minor).collect();
-    let current = compute_baseline();
+    let (current, current_schema) = recorded_minor(4);
     assert_eq!(current.protocol, "1.4");
-    let current_schema = schema::schema_value();
 
     // The recorded 1.3 kept every golden of 1.2, and every recorded golden
     // is still in the tree with its frozen hash.
@@ -534,7 +539,9 @@ fn test_minor_1_4_is_additive_over_every_recorded_minor() {
     // one widget and one viewer.
     let new_goldens: Vec<(String, serde_json::Value)> = all_goldens
         .into_iter()
-        .filter(|(name, _)| !recorded[3].0.goldens.contains_key(name))
+        .filter(|(name, _)| {
+            current.goldens.contains_key(name) && !recorded[3].0.goldens.contains_key(name)
+        })
         .collect();
     let new_names: Vec<&str> = new_goldens.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(
@@ -602,6 +609,113 @@ fn test_minor_1_4_is_additive_over_every_recorded_minor() {
         host_1_3.accepts(&unknown_view).is_ok() && host_1_3.accepts(&numeric_session).is_ok(),
         "a 1.3 host keeps session and view as unknown fields"
     );
+}
+
+/// The 2026-11-25 minor, 1.5 (the intents layer, `specs/Intents.md` §
+/// Capabilities and § A status row widget's `intent` action), is additive
+/// over every recorded minor: the kit classifies the current contract against
+/// the recorded 1.4 to 1.0; every golden those froze is still in the tree,
+/// byte for byte; the 1.5 goldens are exactly an `intent/run`, its two kinds
+/// of `intent/result` and an upsert whose action is an intent. A 1.5 host
+/// accepts them and enforces their shape. An older host accepts the request
+/// and the result as unknown methods (a core of an older minor drops the
+/// request, and the host answers the plugin itself). A 1.1 to 1.4 host
+/// refuses the new action kind, which its `kind` enum does not list (the
+/// viewer of such a minor shows the widget with no action); a 1.0 host has no
+/// `slot/upsert` at all and accepts the line as an unknown method.
+#[test]
+fn test_minor_1_5_is_additive_over_every_recorded_minor() {
+    let recorded: Vec<(FrozenBaseline, serde_json::Value)> = (0..=4).map(recorded_minor).collect();
+    let current = compute_baseline();
+    assert_eq!(current.protocol, "1.5");
+    let current_schema = schema::schema_value();
+
+    for (frozen, _) in &recorded {
+        for (name, hash) in &frozen.goldens {
+            assert_eq!(
+                current.goldens.get(name),
+                Some(hash),
+                "frozen {} golden `{name}` changed or disappeared",
+                frozen.protocol
+            );
+        }
+        assert_eq!(
+            frozen.interfaces, current.interfaces,
+            "{} interfaces",
+            frozen.protocol
+        );
+        assert_eq!(
+            frozen.extension_points, current.extension_points,
+            "{} extension points",
+            frozen.protocol
+        );
+    }
+    let all_goldens = conformance::load_goldens();
+    for (frozen, schema) in &recorded {
+        let verdict =
+            check_compatibility(schema, &goldens_of(frozen, &all_goldens), &current_schema);
+        assert_eq!(
+            verdict,
+            Compatibility::Compatible,
+            "protocol 1.5 over {} must be additive: {:?}",
+            frozen.protocol,
+            verdict.changes()
+        );
+    }
+
+    let new_goldens: BTreeMap<String, serde_json::Value> = all_goldens
+        .into_iter()
+        .filter(|(name, _)| !recorded[4].0.goldens.contains_key(name))
+        .collect();
+    let new_names: Vec<&str> = new_goldens.keys().map(String::as_str).collect();
+    assert_eq!(
+        new_names,
+        [
+            "intent_result",
+            "intent_result_refused",
+            "intent_run",
+            "slot_upsert_intent"
+        ],
+        "the 1.5 goldens"
+    );
+    let plugin = MockPlugin::from_packets(new_goldens.clone().into_iter().collect());
+    let report = run_conformance(&plugin, &MockHost::at_v1());
+    assert!(report.passed(), "a 1.5 host: {:?}", report.failures);
+    for (frozen, schema) in &recorded {
+        let host = MockHost::from_schema(schema);
+        for (name, packet) in &new_goldens {
+            let accepted = host.accepts(packet).is_ok();
+            assert_eq!(
+                accepted,
+                name != "slot_upsert_intent" || frozen.protocol == "1.0",
+                "a {} host and the 1.5 golden `{name}`",
+                frozen.protocol
+            );
+        }
+    }
+
+    // A 1.5 host enforces the new shapes (not vacuous: each mutation of a
+    // golden it accepts is refused).
+    let host = MockHost::at_v1();
+    let mut no_url = new_goldens["intent_run"].clone();
+    no_url["params"].as_object_mut().unwrap().remove("url");
+    let mut long_url = new_goldens["intent_run"].clone();
+    long_url["params"]["url"] = json!(format!("agent-harbor://task/{}", "a".repeat(2049)));
+    let mut ok_word = new_goldens["intent_result"].clone();
+    ok_word["params"]["ok"] = json!("yes");
+    let mut long_action = new_goldens["slot_upsert_intent"].clone();
+    long_action["params"]["action"]["url"] = json!("x".repeat(2049));
+    let mut unknown_kind = new_goldens["slot_upsert_intent"].clone();
+    unknown_kind["params"]["action"]["kind"] = json!("shell");
+    for (label, packet) in [
+        ("a run without its url", &no_url),
+        ("a url over 2048 bytes", &long_url),
+        ("a non-boolean ok", &ok_word),
+        ("an action url over 2048 bytes", &long_action),
+        ("an action kind no minor defines", &unknown_kind),
+    ] {
+        assert!(host.accepts(packet).is_err(), "a 1.5 host refuses {label}");
+    }
 }
 
 // ===========================================================================
@@ -747,8 +861,8 @@ fn test_marketplace_install_enforces_version_and_capabilities() {
 
     // A plugin needing a protocol minor newer than the host is rejected too.
     let mut future_minor = github_manifest();
-    future_minor["id"] = json!("github-1_5");
-    future_minor["protocol"] = json!("1.5");
+    future_minor["id"] = json!("github-1_6");
+    future_minor["protocol"] = json!("1.6");
     assert!(matches!(
         plan_install(&host, &future_minor),
         Err(InstallError::IncompatibleProtocol { .. })

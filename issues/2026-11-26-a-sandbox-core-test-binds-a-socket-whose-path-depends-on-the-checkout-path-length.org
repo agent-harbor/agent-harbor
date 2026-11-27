@@ -1,0 +1,46 @@
+#+TITLE: A sandbox-core test binds a socket whose path depends on the checkout path length
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-11-26
+  :observed_in: agent-harbor =wa3b-impl-6= (WA3b), home-pc, checkout =/home/zahary/ah/bg-packaging/agent-harbor-wa3b6-wt=, =just test-rust-package-focused sandbox-core --lib=
+  :area: =crates/sandbox-core/src/tests.rs= (=test_sandbox_hides_the_daemon_endpoints_of_a_visible_state_root=)
+  :owner: =specs/Sandboxing/Local-Sandboxing-on-Linux.md= (the sandbox-core test suite)
+  :severity: low (a test fails in a checkout with a long path; nothing in the product is affected)
+  :END:
+
+* Observed
+
+  The test builds its fixture under =<checkout>/target/sandbox-core-tests/e<random>/=
+  and binds =run/task-manager/task-manager.sock= there. In this checkout the
+  path is 119 bytes, and =UnixListener::bind= fails with "path must be
+  shorter than SUN_LEN" before the sandbox is started. The same test passes
+  in a checkout whose path is about 10 bytes shorter.
+
+* Expected
+
+  A test's outcome does not depend on where the checkout is. =sun_path= holds
+  at most 107 bytes plus the terminator on Linux (=unix(7)=,
+  <https://man7.org/linux/man-pages/man7/unix.7.html>), so a test that binds a
+  socket keeps its fixture under a short root (a =tempfile= directory under
+  =/tmp=, as other socket tests do), or binds relative to a directory
+  descriptor.
+
+* Fix plan
+
+  Build the fixture under a short temporary root, keeping the layout the
+  test asserts on (=daemon.sock=, =acp.sock=, =run/task-manager/task-manager.sock=).
+
+* Resolution
+
+  Fixed 2026-11-26 (WA3b slice 9, =wa3b-impl-9=). The fixture stays under
+  =target/= (a =/tmp= root is hidden whole by the sandbox and would pass
+  vacuously), and every socket is bound and connected by a name relative
+  to the fixture root, on both sides of the sandbox: the test enters the
+  root before binding, and the sandboxed probe =cd=s there (and reports
+  that it did) before connecting. A relative name resolves through the same
+  mounts, so the sandbox's hiding is still what is tested. Passing on
+  home-pc in =/home/zahary/ah/bg-packaging/agent-harbor-wa3b9-wt=, whose
+  absolute =run/task-manager/task-manager.sock= is 119 bytes
+  (=just test-rust-package-focused sandbox-core --lib=).

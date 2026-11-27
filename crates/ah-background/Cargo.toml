@@ -38,6 +38,8 @@ ah-tui-multiplexer = { workspace = true, features = ["tmux"] }
 ah-voice = { workspace = true }
 ah-workflows = { workspace = true }
 anyhow = { workspace = true }
+# RFC 3339 times of the fleet summary reads (src/fleet_popup/reads.rs).
+chrono = { workspace = true }
 config-core = { workspace = true }
 dirs = { workspace = true }
 futures = { workspace = true }

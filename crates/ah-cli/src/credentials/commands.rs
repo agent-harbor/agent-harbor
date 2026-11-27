@@ -5433,43 +5433,40 @@ async fn verify_usage(
     if health.limit_windows.is_empty() && !path.is_file() {
         return Ok(None);
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let database =
-        ah_local_db::Database::open_sqlite_path(&path, &ah_local_db::PoolConfig::default()).await?;
-    let store = ah_local_db::AccountLimitStore::for_database(&database);
-    let read = async {
-        if !health.limit_windows.is_empty() {
-            let device_id = crate::daemon::account_limits_import::daemon_device_id()?;
-            let now_ms = Utc::now().timestamp_millis();
-            for observation in ah_credentials::account_limits::probe_observations(
-                account,
-                &health.limit_windows,
-                &device_id,
-                now_ms,
-            ) {
-                store
-                    .record_observation(ah_local_db::DEFAULT_TENANT_ID, &observation, None, now_ms)
-                    .await?;
-            }
-        }
-        let id = ah_account_limits::account_id(account.agent, &account.name);
-        let limits = ah_credentials::StoreLimitSnapshots::load_account(
-            &store,
+    // RA-M1b S4c: the probe's windows are recorded through the daemon while
+    // one runs; the read-back below opens the file read-only.
+    if !health.limit_windows.is_empty() {
+        let device_id = crate::daemon::account_limits_import::daemon_device_id()?;
+        let now_ms = Utc::now().timestamp_millis();
+        let observations = ah_credentials::account_limits::probe_observations(
+            account,
+            &health.limit_windows,
+            &device_id,
+            now_ms,
+        );
+        crate::limit_write::record_observations(
+            &path,
             ah_local_db::DEFAULT_TENANT_ID,
-            &id,
+            &observations,
         )
         .await?;
-        Ok::<_, anyhow::Error>(
-            limits.account_limits(account).usage_window().cloned().or_else(|| {
-                limits.window(&id, ah_account_limits::WindowKind::PerMinute, "requests")
-            }),
-        )
     }
-    .await;
-    database.close().await;
-    read
+    let pool = ah_local_db::connection::open_sqlite_read_only(&path).await?;
+    let store = ah_local_db::AccountLimitStore::new(&pool);
+    let id = ah_account_limits::account_id(account.agent, &account.name);
+    let limits = ah_credentials::StoreLimitSnapshots::load_account(
+        &store,
+        ah_local_db::DEFAULT_TENANT_ID,
+        &id,
+    )
+    .await?;
+    let usage = limits
+        .account_limits(account)
+        .usage_window()
+        .cloned()
+        .or_else(|| limits.window(&id, ah_account_limits::WindowKind::PerMinute, "requests"));
+    pool.close().await;
+    Ok(usage)
 }
 
 /// The daemon database `verify` records the probe's windows in and reads the

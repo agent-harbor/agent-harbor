@@ -52,11 +52,11 @@ There are three ways to find a session's directory:
 
 A headless `exec` turn writes three files:
 
-| File             | Content                                                                   |
-| ---------------- | ------------------------------------------------------------------------- |
-| `manifest.json`  | Session metadata and the absolute paths of its other files               |
-| `messages.jsonl` | Canonical message history, one record per message                        |
-| `llm-call.json`  | The last model request's envelope (system prompt, tools, limits)          |
+| File             | Content                                                          |
+| ---------------- | ---------------------------------------------------------------- |
+| `manifest.json`  | Session metadata and the absolute paths of its other files       |
+| `messages.jsonl` | Canonical message history, one record per message                |
+| `llm-call.json`  | The last model request's envelope (system prompt, tools, limits) |
 
 `manifest.json` also names `ledger.jsonl`, `display.jsonl`, `snapshot.json`
 and `reports/`. A headless turn creates none of them; whether TUI and ACP
@@ -103,7 +103,9 @@ is also the `turnId` in the `exec` result.
 ```json
 {
   "role": "user",
-  "content": [{ "type": "text", "text": "<system-reminder>…</system-reminder>\n\nrun the marker command" }],
+  "content": [
+    { "type": "text", "text": "<system-reminder>…</system-reminder>\n\nrun the marker command" }
+  ],
   "timestamp": 1795542345843,
   "canonicalTextRange": { "startOffset": 1346, "endOffset": 1368 }
 }
@@ -172,22 +174,79 @@ the data dir is.
 ### Final assistant message
 
 `content: [{ "type": "text", "text": "done after tool" }]` with
-`stopReason: "stop"`. An error turn has not been captured yet. The `exec`
-result reports a failure as `status` other than `succeeded` (see the adapter's
-`parse_output`).
+`stopReason: "stop"`.
+
+### Thinking block
+
+Measured 2026-11-25 with a responder that streams a `thinking` block (with
+`signature_delta`) before the text. The assistant message keeps both blocks,
+in order, and renames the signature:
+
+```json
+{
+  "role": "assistant",
+  "api": "anthropic-messages",
+  "provider": "custom_provider:agent-harbor",
+  "model": "poc-model",
+  "stopReason": "stop",
+  "responseId": "msg_t",
+  "content": [
+    { "type": "thinking", "thinking": "M4 probe reasoning", "thinkingSignature": "sig-m4" },
+    { "type": "text", "text": "after thinking" }
+  ]
+}
+```
+
+The `exec.result` `output` carries the text only (`"after thinking"`).
+
+### Error turn
+
+Measured 2026-11-25 with a responder that answers every `/v1/messages` with an
+Anthropic error body: HTTP 500 `api_error`, and HTTP 400
+`invalid_request_error`. Both behave the same:
+
+- `mcode` **retries** the request (five `/v1/messages` requests after one
+  `count_tokens` for the 500), even for the 400, for about 20–27 s in all.
+- **`messages.jsonl` records nothing of the failure.** It holds the user
+  message only: no assistant message and no error record. A reader that
+  needs to know that the turn failed cannot learn it from the history.
+- The failure is in `runtime-state.sqlite`: the session's
+  `local_runtime_sessions.status` becomes `Error`;
+  `local_runtime_session_agent_state` holds the turn with the terminal
+  outcome `failed` (event `evt_<turn>_coding_failed_status_<n>`); and
+  `local_runtime_turn_ingress` marks the turn `failed`.
+  `local_runtime_message_rows` keeps the one user row.
+- The `exec` result reports it (`--output-format json`):
+
+  ```json
+  {
+    "type": "exec.result",
+    "status": "failed",
+    "error": {
+      "category": "runtime",
+      "message": "BYOK provider custom_provider:agent-harbor upstream error: 500 M4 probe: internal error",
+      "retryable": true
+    },
+    "usageSource": "unavailable",
+    "usageIncomplete": true
+  }
+  ```
+
+  with `retryable: true` for the 400 as well; the adapter's `parse_output`
+  turns a `status` other than `succeeded` into an error event.
 
 ## `runtime-state.sqlite`
 
 The database has 85 tables (0.7.6). The ones a session pipeline touches:
 
-| Table                         | Role                                                                       |
-| ----------------------------- | -------------------------------------------------------------------------- |
-| `local_runtime_sessions`      | One row per session: `session_id`, `workspace_dir`, `status`, `title`, `created_at_ms`, `record_json` |
-| `local_runtime_message_rows`  | The displayed messages (one row each; 3 for the tool-call turn above)      |
-| `local_runtime_sessions_fts*` | Full-text search over session metadata                                    |
-| `local_runtime_turn_ingress`  | One row per accepted turn                                                  |
-| `local_runtime_token_usage`   | Per-call token usage                                                       |
-| `local_runtime_session_agent_state` | The last turn and its terminal outcome                               |
+| Table                               | Role                                                                                                  |
+| ----------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `local_runtime_sessions`            | One row per session: `session_id`, `workspace_dir`, `status`, `title`, `created_at_ms`, `record_json` |
+| `local_runtime_message_rows`        | The displayed messages (one row each; 3 for the tool-call turn above)                                 |
+| `local_runtime_sessions_fts*`       | Full-text search over session metadata                                                                |
+| `local_runtime_turn_ingress`        | One row per accepted turn                                                                             |
+| `local_runtime_token_usage`         | Per-call token usage                                                                                  |
+| `local_runtime_session_agent_state` | The last turn and its terminal outcome                                                                |
 
 So the history exists twice: `messages.jsonl` for the model, and
 `local_runtime_message_rows` for display. A writer that trims a session
@@ -218,6 +277,7 @@ resuming them with `mcode exec --session <id>` against a local responder:
   Harbor's hardened foreign-SQLite open refuses this store (its schema calls
   `json_valid()` in a `CHECK`), so writing these rows waits for a decision:
   `issues/2026-11-25-the-foreign-sqlite-hardening-refuses-minimax-codes-runtime-state-store.org`.
+
 - **Crashed runs leave leases.** Each aborted run
   (`issues/2026-11-24-mcode-0-7-6-aborts-in-better-sqlite3-teardown-in-a-third-of-runs.org`)
   leaves a `v2/runtime-owner-leases/<uuid>.owner` file behind. The startup
@@ -227,10 +287,10 @@ resuming them with `mcode exec --session <id>` against a local responder:
 
 ## Measurement gaps carried forward
 
-
 - Whether TUI and ACP sessions write `ledger.jsonl`, `display.jsonl`, `snapshot.json` and `reports/`.
-- Whether a trimmed `messages.jsonl` resumes without matching
-  `local_runtime_message_rows` and `local_runtime_session_agent_state`
-  changes.
-- The record shape of an error turn, and of a thinking block (`#thinking`
-  model variants).
+- The thinking block of MiniMax's own `#thinking` model variants (the shape
+  above is the Anthropic-compatible stream's).
+
+(A trimmed `messages.jsonl` resumes with `local_runtime_message_rows`
+unchanged — § Writing a session — and the error and thinking records are
+above.)

@@ -1974,7 +1974,16 @@ waits also have deadlines. No inspection locks or manifests are
 created in the workspace. Obsolete `.ah/session-git` artifacts are removed without
 reading or locking them; they are never imported as trusted endpoints.
 
-Private Git refs retain the objects, but are not the source of truth. Before
+Private Git refs retain the objects, but are not the source of truth. Each
+repository's refs are named for the session and for the repository's path in
+the workspace. Linked worktrees of one repository share a ref store, and a
+workspace often holds several (sibling workspaces). A name shared by every
+repository made two worktrees pin the same ref: pinned at once, one failed on
+the other's ref lock; pinned in turn, the second replaced the first's
+targets (pin 25.1 trial). Refs recorded under the old shared name are still
+verified and removed. A repository that cannot be pinned is logged and
+skipped: the others are pinned, the end is still recorded, and that
+repository reads as unavailable. Before
 inspection, their targets must match the host-stored tree ids. Replacement refs
 are disabled. Missing or altered refs/objects produce an explicit inspection
 error, never a successful empty diff. Session deletion removes the host record

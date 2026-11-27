@@ -146,6 +146,7 @@ export type {
   Session,
   SessionCacheWarmth,
   SessionPriority,
+  OriginFrontEnd,
   InboxItem,
   InboxItemKind,
   InboxBoostReason,

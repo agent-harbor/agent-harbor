@@ -654,10 +654,11 @@ platform's notification service carries each change once per host, not once
 per recorder; a recorder whose daemon cannot be reached keeps the narrow
 watch below (or its low-rate rescan) as the fallback. A recorder's watching
 cost MUST be proportional to its own session's changes, not to every
-session's. **Status:** direction, not implemented yet; the design below is the
-stopgap that meets the requirement above it on its own and stays as the
-daemon design's fallback. The daemon design will amend this section when it
-lands.
+session's. **Status:** implemented ([§ Discovery wakeups through the
+daemon](#discovery-wakeups-through-the-daemon)): a recording whose daemon
+serves it subscribes to the daemon's hub. The design below is the stopgap
+that meets the requirement above it on its own, and is what a recording does
+whenever the daemon cannot watch for it.
 
 Design (serves the requirements above):
 
@@ -769,17 +770,60 @@ Design (serves the requirements above):
   candidates whose verdict can change with nothing under a root changing (a
   session the map does not name yet, an ambiguous set) after 1 s, 2 s, 4 s
   and so on up to the safety rescan, again from 1 s after any change that
-  starts a pass; and passes at 150 ms for 5 s after a change of a file the
-  pass then proved for now only (its first record still being written), of
-  a directory (one created under a root may gain files before its own watch
-  is added), or after lost changes. Another's session keeps none of these
+  starts a pass; and one more full walk 1 s after the watch began to cover
+  something new (`DISCOVERY_CONFIRM_WALK_DELAY`), for what was written while
+  the new coverage took effect where that is not synchronous (the daemon's
+  hub learns a widened subscription from a frame). Until 2026-11-26 passes
+  also ran at 150 ms for 5 s after a change of a file proved for now only,
+  of a directory, or after lost changes. They are gone: the file's further
+  writes and the directory's new files are changes the watch reports, a
+  directory's own watch is added before the pass reads it, and lost changes
+  start a full walk. Another's session keeps none of these
   going; an unmapped one this recording may not take keeps only the decaying
   recheck, since its verdict can change with nothing under a root changing
   (the grace of a lease that names no agent, another recording ending). A **safety rescan** runs every 2 minutes as the backstop for
   a change the platform did not report, and forgets every settled
-  rejection. A discovery that waits for changes checks every 150 ms whether
-  its recording stops, which reads a flag and scans nothing. No two passes
+  rejection. A discovery learns that its recording stops from the
+  recording's stop notice (`NativeSessionWatchPlan::with_stop_notice`,
+  notified with the stop flag by `ah agent record` and the passthrough
+  recorder), that a forwarder failed the source closed from a notice of its
+  own, and that the recorder's receiver is gone from the channel; it wakes
+  for none of them on a clock. Only a recording that gives no stop notice
+  has its flag looked at every 150 ms while discovery waits. No two passes
   start less than 150 ms apart, so a burst of changes is one pass.
+- **A shared store's cursor.** A shared store (OpenCode's `opencode.db`,
+  Goose's `sessions.db`) gains its sessions as rows, so a write to it or to
+  its write-ahead log can matter, and every session's every message is such
+  a write. Once the recording's session is pinned and no candidate waits to
+  be proven (none unsettled, proven for now only or awaiting its consecutive
+  pass), all a pass reads of a store is its identity and its session rows:
+  each session, its workspace, its parent and its creation time. A change
+  that wakes discovery and names only shared stores and their `-wal`,
+  `-shm` and `-journal` files then reads each store's cursor first, a digest
+  of exactly that (`SharedStoreCursors`, `shared_store_cursor`), and starts
+  a pass only when the cursor moved since the last look: a new row (a
+  sub-agent's session, a second launch-valid session, which fails closed), a
+  removed or edited one, a replaced store. Another session's messages, and
+  the `time_updated` each message moves, are no pass. The cursor is read at
+  most once per 150 ms, before the pass it may start, so that pass reads at
+  least what the cursor saw; a store whose cursor cannot be read is passed
+  as before. Before the pin a store's every write still starts a pass: the
+  session a launch continues is found by being written to.
+- **The index of native files.** A pass does not walk the roots to learn
+  which session files they hold. Discovery keeps the files its last full
+  walk found and amends them with every change its watch reports: a changed
+  path that is now a session file is added, one that is gone (or is no
+  longer a regular file) is dropped with everything under it, and a changed
+  directory is walked by itself. A pass woken by its own session's write
+  therefore reads that path, not every project directory of the home. The
+  roots are walked whole on the first pass, after lost changes, whenever
+  the watch begins to cover something it did not (a watch added or walked
+  again, a wider interest, the daemon taking over or giving back the watch:
+  a change made there before was not reported), on every pass of a
+  discovery that runs on its timer, and with the safety rescan. A file
+  under a root that the watch does not cover (another workspace's project
+  directory in Claude Code's narrowed `projects`) is found by the safety
+  rescan, as its changes never woke a pass either.
 - **Lost changes.** A queue overflow the platform reports (inotify
   `IN_Q_OVERFLOW`, FSEvents `MustScanSubDirs`), or more distinct changed
   paths than the recorder keeps (4096), starts a full pass, and on Linux the
@@ -818,6 +862,116 @@ Design (serves the requirements above):
   every 250 ms, 30 s): `fseventsd` 86.6 % CPU and 70,795 deliveries/s to the
   recorders with the whole-tree watch, 4.6 % and 100/s (one coalesced
   delivery per recorder per second) with this design.
+
+#### Discovery wakeups through the daemon
+
+Design (serves the operator decision of 2026-11-25 above, and
+[Auto-Daemonization.md AD-AREQ9](Auto-Daemonization.md)):
+
+- **One watcher per host.** The per-user daemon holds a native-watch hub: one
+  file-system watcher (the backends of [§ Discovery
+  wakeups](#discovery-wakeups): inotify, kqueue and FSEvents, or
+  `ReadDirectoryChangesW`) over every root and side directory its subscribers
+  ask for, each once, released when the last of them leaves. A root is
+  watched whole even when every subscriber narrows it: the hub is the host's
+  only watcher, so each change is delivered once whatever it watches, while a
+  watch narrowed to the union of the subscribers' project directories changes
+  with every new project directory (an FSEvents stream whose paths change is
+  replaced, and replays its history). Measured with 100 subscribers, that
+  replacement cost `fseventsd` more than the changes did. The subscribers'
+  narrowing is applied when changes are routed.
+- **A subscription is a connection.** A recorder opens its own connection to
+  the daemon's `task_manager_sock` and sends `RegisterNativeWatchSubscriber`
+  as the first frame, as a prompt subscriber does with
+  `RegisterPromptSubscriber`. It names the recording's session, its roots
+  (each whole, or narrowed to the entries that can hold the launch's sessions,
+  as [§ Discovery wakeups](#discovery-wakeups) narrows Claude Code's
+  `projects`) and its side directories. The daemon answers
+  `NativeWatchAccepted`, or `NativeWatchUnavailable` with a reason when it
+  cannot watch them. Closing the connection ends the subscription. The
+  recorder's control connection carries none of this, so a recorder or daemon
+  of another version never sees a frame it cannot decode on the connection
+  that controls the session.
+- **Nudges carry only the subscriber's changes.** The daemon sends a
+  subscriber `NativeSessionFilesChanged`: the changed paths its subscription
+  covers, each with its kind (data or structure), or `rescan` after lost
+  events. Each change is matched against every subscription's interest by
+  path once, in the daemon. A subscriber receives nothing for another
+  session's writes, so its cost is proportional to its own session's changes.
+  Nudges are coalesced: at most one per subscriber per
+  `NATIVE_WATCH_NUDGE_INTERVAL` (1 s), after the platform's own coalescing.
+  A subscriber that falls behind gets one `rescan` in place of its backlog.
+- **The recorder judges, the daemon routes.** What a change means
+  (`discovery_interest`, settled rejections, followed sources) stays in the
+  recorder's discovery loop, which treats a nudge exactly as a change its own
+  watcher reported. The daemon keeps no per-session discovery state beyond the
+  subscription.
+- **Fallback.** A recorder whose daemon is not running, cannot be reached,
+  predates this protocol (it fails to decode the first frame and drops the
+  connection), or answers `NativeWatchUnavailable`, watches for itself as
+  [§ Discovery wakeups](#discovery-wakeups) describes. A connection lost
+  later returns the recorder to its own watch until it subscribes again. A
+  recorder never runs both at once.
+- **Measured.** The hub counts its OS watches and its deliveries per
+  subscriber. Its tests hold N subscribers to one watcher, and a subscriber
+  to zero deliveries from other sessions' writes.
+
+#### Tail wakeups
+
+Requirement (operator, 2026-11-26, the redundancy audit's residue): a
+recording whose agent waits for input costs nothing on a clock. A followed
+file's watcher had polled it every 50 ms (`DEFAULT_POLL_INTERVAL`, several
+blocking-pool file operations per tick), and each forwarder had looked at its
+flags 20 times a second. Together they were most of an idle wrapper's timer
+wakeups.
+
+Design:
+
+- **The discovery watch nudges the followed files' watchers.** Discovery
+  already watches every followed file's directory, with its own watch or the
+  daemon's ([§ Discovery wakeups](#discovery-wakeups), [§ Discovery wakeups
+  through the daemon](#discovery-wakeups-through-the-daemon)), and every change
+  it takes names its path. The recorder starts each followed file's watcher
+  with a nudged wake (`TailWake`, `SessionFileWatcher::set_tail_wake`) and
+  passes every change to that path (under the spelling discovery found, or the
+  file system's canonical one) to the watcher. After lost events (`rescan`) it
+  passes the change to every watcher. At the end of its file, a watcher waits
+  for a nudge. A nudge given while the watcher reads is kept, so no change is
+  missed between the end of a read and the next wait.
+- **Fallback.** A nudged watcher also looks again after
+  `TAIL_NUDGE_FALLBACK` (2 s) without a nudge. That bounds the delay on a
+  change the watch did not report. While discovery runs on its timer (the
+  roots cannot be watched), a watcher started then polls every 50 ms as
+  before, and each discovery pass nudges every watcher. A watcher nothing
+  nudges (any consumer other than the recorder, a one-shot read) keeps the
+  50 ms poll.
+- **Holds still keep their clock.** While Claude Code's causal gate holds a
+  record for a parent, the watcher's wait is bounded by the poll interval so
+  that `CAUSAL_HOLD_LIMIT` still releases it.
+- **Forwarders wait for an event or a word from discovery.** Discovery raises
+  a forwarder attention signal once the recording stops or fails closed, and
+  whenever discovery ends. A forwarder ticks (`FORWARDER_TICK`, 50 ms) only for
+  what no event announces: until its main transcript is first read to its end,
+  and while it drains a stopped recording. During a drain each tick nudges its
+  watcher, which then reads the agent's last writes as quickly as polling did.
+- **Latency.** A line the agent appends is read when its nudge arrives:
+  immediately after the platform's own coalescing with the recorder's own
+  watch, and at most `NATIVE_WATCH_NUDGE_INTERVAL` (1 s) after the previous
+  nudge through the daemon. The first nudge after a quiet second is sent at
+  once.
+- **Scope.** The watchers of one append-only file take the wake: Claude Code,
+  Codex, Gemini, Qwen, Grok and Copilot. So do the watchers of the shared
+  SQLite stores a recording follows, OpenCode's and Goose's: a store is written
+  through its write-ahead log, so a change of `<store>-wal` (or `-shm`) is
+  routed to the watcher of `<store>`, which then runs its session's queries
+  once instead of every 50 ms. The other watchers still poll; none of them
+  follows a recording (Cursor's store watcher serves `ah session file`).
+- **Measured.** `DiscoveryStats::tail_wakeups` counts the waits nudged
+  watchers ended and `forwarder_wakeups` the forwarders' ticks. The tests hold
+  an idle followed session to at most two of each and fewer than 20 read
+  syscalls in 3 s, against 60 of each when polling. They also require a line
+  appended afterwards to be forwarded within 1.5 s while the fallback is
+  60 s, with the recording's own watch and through the daemon.
 
 The default local discovery root is the AH-managed agent home. A recorder may
 also inspect an explicit native home or child `HOME`/`XDG_DATA_HOME` supplied to

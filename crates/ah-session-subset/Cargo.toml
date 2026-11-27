@@ -1,0 +1,39 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-session-subset"
+description = "Full workspace baselines and parked-repository session subsets (WA3)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+ah-domain-types = { workspace = true }
+# Parking (`park_repository_at`, `.ah-parked`) is shared with the repository
+# LLM policy, which reads the parked set (RAR3).
+ah-execution-profiles = { workspace = true }
+ah-process-output = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+ci-skip-tracker = { workspace = true }
+nix = { workspace = true, features = ["sched"] }
+proptest = "1.6"
+tempfile = { workspace = true }
+tokio = { workspace = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+# The shared test fixtures validate the ZFS test dataset's snapshots daemon
+# (`tests/common/mod.rs`, `zfs_test_environment`), for the per-provider tests
+# that include them.
+ah-fs-snapshots-daemon = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The first sandboxed command of a published view runs in the Linux session
+# sandbox with the view's hidden paths.
+sandbox-core = { workspace = true }

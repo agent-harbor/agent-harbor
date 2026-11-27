@@ -121,15 +121,15 @@ pub use runtime_grant_projection::{
     UseDecision,
 };
 pub use schema::{
-    AH_LIB_INCLUDE_MARKER, ActiveProxyPlugin, AutonomyMode, CONNECTOR_APPROVAL_CATEGORIES,
-    ConnectorPolicy, Credential, CredentialKind, DEPARTMENT_PRESET_CATEGORY, Extension,
-    ExtensionError, ExtensionManifest, ExtensionOption, Extra, ExtraError, ExtraManifest,
-    ExtraOption, FORBID_ALL_TOOLS, InjectTarget, McpServer, OptionType, OptionValue, PROMPT_TIERS,
-    Plugin, Pricing, ProjectMaterializerPart, PromptFragment, PromptFragmentTarget, Requires,
-    SAAS_CONNECTOR_CATEGORY, Skill, TemplateDirectorySpec, TemplateRoleSpec, TemplateScheduleSpec,
-    TemplateTriggerSpec, TriggerAdapterSpec, UiPlugin, VersionIdentity,
-    WORKSPACE_TEMPLATE_CATEGORY, WorkspaceTemplateSpec, WriteGatedToolRule, interpolate_options,
-    load_extension, load_extension_payload, load_extra, validate_egress_host,
+    AH_LIB_INCLUDE_MARKER, ActiveProxyPlugin, AutonomyMode, ConnectorPolicy, Credential,
+    CredentialKind, DEPARTMENT_PRESET_CATEGORY, Extension, ExtensionError, ExtensionManifest,
+    ExtensionOption, Extra, ExtraError, ExtraManifest, ExtraOption, FORBID_ALL_TOOLS, InjectTarget,
+    McpServer, OptionType, OptionValue, PROMPT_TIERS, Plugin, Pricing, ProjectMaterializerPart,
+    PromptFragment, PromptFragmentTarget, Requires, SAAS_CONNECTOR_CATEGORY, Skill,
+    TemplateDirectorySpec, TemplateRoleSpec, TemplateScheduleSpec, TemplateTriggerSpec,
+    TriggerAdapterSpec, UiPlugin, VersionIdentity, WORKSPACE_TEMPLATE_CATEGORY,
+    WorkspaceTemplateSpec, WriteGatedToolRule, interpolate_options, load_extension,
+    load_extension_payload, load_extra, validate_egress_host,
 };
 pub use store::{
     DirExtensionStore, DirExtraStore, ExtensionStore, ExtraStore, extensions_store_root,
