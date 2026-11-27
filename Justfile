@@ -5197,6 +5197,11 @@ test-check-nfpm-packages:
 test-verify-electron-linux-staging:
     @python3 -I "{{root-dir}}/tests/verify_electron_linux_staging_test.py"
 
+# The Linux release CLI recipes build exactly the binaries the release ships
+# (release dry run 45768959783: an unshipped binary failed to link on arm64).
+test-release-cli-build-bins:
+    @python3 -I "{{root-dir}}/tests/release_cli_build_bins_test.py"
+
 # Validate that the Nix-bundler agent-harbor-fs .deb and .rpm link the same
 # executables beside the bundler's own link, and that the whole agent-harbor
 # package is refused.
@@ -9116,13 +9121,27 @@ build-cli-linux: build-cli-linux-x64 build-cli-linux-arm64
 
 # Build CLI binaries for Linux x64 only
 build-cli-linux-x64:
-    cargo build --release --target x86_64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy --package ah-mcp-connector
+    # Only the binaries stage-linux-cli-binaries.sh ships (oq is built by its own
+    # script below). `--package` alone also builds every other binary of those
+    # packages: ah-cli's probes, ah-fs-snapshots-daemonctl and llm-api-proxy's
+    # capture-agent-request-fixtures and probes. Nothing ships them, and linking
+    # them on a Linux arm64 guest failed with `Argument list too long` (release
+    # dry run 45768959783). tests/release_cli_build_bins_test.py keeps this list
+    # equal to the staged one.
+    cargo build --release --target x86_64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy --package ah-mcp-connector --bin ah --bin ah-fs-snapshots-daemon --bin llm-api-proxy --bin ah-mcp-connector
     python3 "{{root-dir}}/scripts/build-oq-from-cargo-lock.py" --target x86_64-unknown-linux-gnu
     bash "{{root-dir}}/scripts/stage-linux-cli-binaries.sh" x64
 
 # Build CLI binaries for Linux arm64 only
 build-cli-linux-arm64:
-    cargo build --release --target aarch64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy --package ah-mcp-connector
+    # Only the binaries stage-linux-cli-binaries.sh ships (oq is built by its own
+    # script below). `--package` alone also builds every other binary of those
+    # packages: ah-cli's probes, ah-fs-snapshots-daemonctl and llm-api-proxy's
+    # capture-agent-request-fixtures and probes. Nothing ships them, and linking
+    # them on a Linux arm64 guest failed with `Argument list too long` (release
+    # dry run 45768959783). tests/release_cli_build_bins_test.py keeps this list
+    # equal to the staged one.
+    cargo build --release --target aarch64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy --package ah-mcp-connector --bin ah --bin ah-fs-snapshots-daemon --bin llm-api-proxy --bin ah-mcp-connector
     python3 "{{root-dir}}/scripts/build-oq-from-cargo-lock.py" --target aarch64-unknown-linux-gnu
     bash "{{root-dir}}/scripts/stage-linux-cli-binaries.sh" arm64
 
