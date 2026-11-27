@@ -165,6 +165,48 @@ def wants_to_end(text: str) -> bool:
     return bool(text) and _END.search(text.strip()) is not None
 
 
+# The inbox call (specs/Voice-Channel.md § The Inbox Voice Mode): the user may
+# skip an item or move on. Only an utterance that is the phrase itself counts,
+# so "what happens next?" or "the next step" does not move the call on.
+_NEXT = re.compile(
+    r"^\s*(?:(?:ok(?:ay)?|alright|right|so|fine|good)[,.!]?\s*)?(?:let'?s\s+)?(?:go\s+(?:on\s+)?to\s+the\s+)?"
+    r"(?:next(?:\s+(?:item|one|question))?|skip(?:\s+(?:it|this(?:\s+one)?))?|move\s+on"
+    r"(?:\s+to\s+the\s+next(?:\s+(?:item|one))?)?)(?:\s*,?\s*please)?\s*[.!]?\s*$",
+    re.IGNORECASE,
+)
+
+
+def wants_next(text: str) -> bool:
+    """Whether the user's words move an inbox call on to its next item."""
+    return bool(text) and _NEXT.match(text.strip()) is not None
+
+
+def next_item_text(n: int, of: int) -> str:
+    """The system item that opens item `n` of `of` (the opening rule, Voice-Channel.md
+    S3 (iii), approved 2026-11-26: who and what, why it matters, then the question)."""
+    return (f"[next item] The previous item is finished. The call now turns to item {n} of {of}; its brief is "
+            "the latest \"[call brief]\" note, which replaces the earlier one. Speak first, now: in a few words, "
+            "say you are moving on to the next item; then, in plain words, what this item is about, with no "
+            "question in that sentence; then why it matters; then ask its first question in one short sentence. "
+            "Name no identifier.")
+
+
+def so_far_text(done: list[dict], next_n: int, of: int) -> str:
+    """The "so far" stitch at the head of a reset item (Voice-Channel.md § The Inbox
+    Voice Mode): the items done, their decisions and what stayed open.
+
+    done: [{"title", "decisions": [text], "open": [text]}], in the call's order."""
+    parts = []
+    for item in done:
+        line = f"{item['title']}: " + (f"decided: {' '.join(item['decisions'])}" if item.get("decisions")
+                                       else "no decision")
+        if item.get("open"):
+            line += f"; open: {' '.join(item['open'])}"
+        parts.append(line)
+    return (f"[so far] This call has covered {len(done)} item(s): " + " | ".join(parts)
+            + f". Now comes item {next_n} of {of}. Mention what was decided only if the user asks.")
+
+
 LATE_SECS = 0.1  # a chunk counts as late when it comes more than this after the audio before it ran out
 
 
@@ -232,7 +274,7 @@ class CallConductor(Conductor):
 
     def __init__(self, args, talker, stt, brain, timeline, detector, *, kind, summary, emit,
                  max_duration=DEFAULT_MAX_DURATION_SECS, stt_ids=(), record=None, screen_sources=None,
-                 primed=False):
+                 primed=False, multi=False, opening=None, stitch=None):
         if kind not in KINDS:
             raise ValueError(f"kind {kind!r} is not one of {', '.join(KINDS)}")
         if not summary or not summary.strip():
@@ -243,6 +285,21 @@ class CallConductor(Conductor):
         # The brief item is already in the talker's conversation (call_server.py
         # prepared and warmed the talker while the call rang): Answer sends the opening only.
         self.primed = primed
+        # An inbox call (call_server.py): this conductor runs one item of several
+        # (the reset arm) or all of them (the long arm). It reports an item as
+        # done ({"type": "item_done", "reason": "decided" | "user_next"}) once the
+        # user has confirmed a decision on it or asked to move on, and the reply
+        # has been heard; the server moves the call on. `opening` replaces the
+        # call's opening item (a later item's, next_item_text); `stitch` is the
+        # "so far" item sent before it.
+        self.multi = multi
+        self.opening = opening
+        self.stitch = stitch
+        self.next_turn = None  # the turn whose words were a "next" phrase
+        self.item_decided = False
+        self.item_done_sent = False
+        self.item_decisions: list[str] = []
+        self.opening_from = None  # when this item's opening was asked for (its timing counts from it)
         self._page_emit = emit
         self.answered_at = None
         self.kind = kind
@@ -303,13 +360,48 @@ class CallConductor(Conductor):
             return
         self.answered = True
         self.answered_at = time.time() if at is None else at
+        self.opening_from = self.answered_at
         self._set_state("connected")
         if not self.primed:
             await self.talker.inject_text(brief_item(self.summary), role="system", respond=False)
+        if self.stitch:
+            await self.talker.inject_text(self.stitch, role="system", respond=False)
         self.requests.append({"kind": "opening", "turn": 0})
-        await self.talker.inject_text(opening_text(self.kind), role="system", respond=True)
+        await self.talker.inject_text(self.opening or opening_text(self.kind), role="system", respond=True)
         if self.max_duration:
             self._timers.append(asyncio.create_task(self._end_after(self.max_duration, "max_duration")))
+
+    async def next_item(self, summary, n, of):
+        """The long arm: the same talker conversation moves to item `n` of `of`:
+        its brief as a new brief item, then its opening (next_item_text)."""
+        if self.ended:
+            return
+        self.summary = summary
+        self.next_turn, self.item_decided, self.item_done_sent = None, False, False
+        self.item_decisions = []
+        self.opening_from = time.time()
+        await self.talker.inject_text(brief_item(summary), role="system", respond=False)
+        self.requests.append({"kind": "opening", "turn": self.turn_no})
+        await self.talker.inject_text(next_item_text(n, of), role="system", respond=True)
+
+    def _maybe_item_done(self):
+        """An inbox item is done once its decision is confirmed or the user asked to
+        move on, and nothing more is being said: no reply pending, nothing playing."""
+        if not self.multi or self.item_done_sent or self.ended:
+            return
+        if self.next_turn is not None:
+            replies = [r for r in self.responses.values() if r["kind"] == "reply" and r["turn"] == self.next_turn]
+            if not (replies and all(r.get("done") for r in replies)) or self.player.playing:
+                return
+            reason = "user_next"
+        elif self.item_decided:
+            if self.player.playing or self.requests or self.talker_busy:
+                return
+            reason = "decided"
+        else:
+            return
+        self.item_done_sent = True
+        self.emit({"type": "item_done", "reason": reason, "decisions": list(self.item_decisions)})
 
     async def end(self, reason: str):
         """End the call with `reason`; a call ends once."""
@@ -397,6 +489,9 @@ class CallConductor(Conductor):
                 self._timers.append(asyncio.create_task(
                     self._end_after(END_REPLY_GRACE_SECS, "user_requested")))
                 self._maybe_end_after_reply()
+            elif self.multi and wants_next(text) and self.next_turn is None:
+                self.next_turn = event.get("turn")
+                self._maybe_item_done()
         elif stage == "talker_response_done":
             text = (event.get("text") or "").strip()
             if text:
@@ -408,8 +503,9 @@ class CallConductor(Conductor):
             # Per-turn latency (what the demo is for: the pace of the conversation):
             # end of speech (the VAD's) -> the first audible sample of the reply or the finding.
             turn, kind = event.get("turn"), event.get("kind")
-            if kind == "opening" and self.answered_at:
-                self.emit({"type": "timing", "turn": 0, "what": "opening", "secs": round(event["t"] - self.answered_at, 3)})
+            if kind == "opening" and self.opening_from:
+                self.emit({"type": "timing", "turn": 0, "what": "opening",
+                           "secs": round(event["t"] - self.opening_from, 3)})
             elif kind in ("reply", "note"):
                 eos = (self.turns.get(turn) or {}).get("eos")
                 if eos:
@@ -466,6 +562,10 @@ class CallConductor(Conductor):
             decision = {"turn": event.get("turn"), "text": event["decision"], "t": event["t"]}
             self.decisions.append(decision)
             self.emit({"type": "decision", "turn": decision["turn"], "text": decision["text"]})
+            if self.multi:
+                self.item_decisions.append(decision["text"])
+                self.item_decided = True
+                self._maybe_item_done()
 
     def _on_play_drained(self, tag, now):
         super()._on_play_drained(tag, now)
@@ -473,6 +573,7 @@ class CallConductor(Conductor):
         if resp is not None and resp.get("done") and self.answered and not self.ended:
             self._set_state("listening")
             self._maybe_end_after_reply()
+            self._maybe_item_done()
 
     def _maybe_end_after_reply(self):
         """After an end phrase: end once the talker's reply to it has been heard."""

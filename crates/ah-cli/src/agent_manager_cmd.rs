@@ -500,6 +500,20 @@ fn entry_line(entry: &AreqEntry) -> String {
     )
 }
 
+/// Append the journal entry a write leaves for the Manager's next fork. A
+/// failure is reported on stderr: the write itself stands.
+fn journal_write(root: &std::path::Path, prepared: &writes::Prepared) {
+    let slug = format!("areq-{}-{}", prepared.kind.as_str(), prepared.id);
+    if let Err(error) = ah_areq_ledger::journal::append_entry(
+        root,
+        &prepared.journal_entry(),
+        &slug,
+        chrono::Utc::now(),
+    ) {
+        tracing::warn!(areq = %prepared.id, %error, "the journal entry for this AREQ write was not written");
+    }
+}
+
 /// Push the write just prepared on `key` along its route, when a landing
 /// queue handle is given; otherwise leave it prepared, as the result says.
 fn push_write(
@@ -618,16 +632,17 @@ pub async fn run_areq(command: AreqCommands, config: &Config, json: bool) -> Res
                     .with_context(|| format!("reading {}", file.display()))?,
                 (None, None) => bail!("give --text or --text-file"),
             };
+            let policy =
+                crate::areq_ledger_settings::configured_approval_policy_for(&args.repo, &args.spec);
             let status = match args.status {
                 ProposeStatus::Proposed => CardStatus::Proposed,
                 ProposeStatus::Approved => {
-                    let policy = crate::areq_ledger_settings::configured_approval_policy();
                     if policy == "manual" {
                         bail!(
                             "the approval policy is `manual` ([areq-ledger] approval): every AREQ an agent writes waits for the operator; propose it without --status approved"
                         );
                     }
-                    CardStatus::ApprovedByPolicy(policy)
+                    CardStatus::ApprovedByPolicy(policy.clone())
                 }
             };
             let input = WorkspaceReader::new(&root, RolesSource::Repro).read();
@@ -644,9 +659,11 @@ pub async fn run_areq(command: AreqCommands, config: &Config, json: bool) -> Res
                     conversation: args.conversation,
                     status,
                     by: session,
+                    policy: Some(policy),
                 },
                 chrono::Utc::now(),
             )?;
+            journal_write(&root, &prepared);
             let key = format!("{}:{}", prepared.repo, prepared.id);
             let landed = push_write(&root, &key, args.session.as_deref())?;
             refresh_daemon(&args.rest, config).await;
@@ -706,6 +723,7 @@ pub async fn run_areq(command: AreqCommands, config: &Config, json: bool) -> Res
                 &session,
                 chrono::Utc::now(),
             )?;
+            journal_write(&root, &prepared);
             let landed = push_write(&root, &args.key, args.session.as_deref())?;
             refresh_daemon(&args.rest, config).await;
             show_write_result(json, &args.key, &prepared, landed.as_ref(), "withdrawn")

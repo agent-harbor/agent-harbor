@@ -266,6 +266,17 @@ impl DrainRequest {
             max_ms: Some(max.min(MAX_WAIT).as_millis() as u64),
         }
     }
+
+    /// A waiter's wait (`tui-inject` on the daemon's route): wait for the
+    /// session's queue to change past `version`, at most `max` (capped at
+    /// [`MAX_WAIT`]), naming no position and recording nothing.
+    #[must_use]
+    pub fn watch(version: u64, max: Duration) -> Self {
+        Self {
+            through: None,
+            ..Self::wait(0, version, max)
+        }
+    }
 }
 
 /// What a claim did.

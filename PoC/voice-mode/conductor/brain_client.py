@@ -103,15 +103,29 @@ class BrainClient:
         done.setdefault("elapsed", time.time() - started)
         return done
 
-    async def verdict(self, transcript, decisions, timeout=120.0, open_items=()):
-        """The call's final verdict (POST /v1/brain/verdict): {"status", "verdict", "elapsed", "error"?}."""
+    async def verdict(self, transcript, decisions, timeout=120.0, open_items=(), item=None):
+        """The call's final verdict (POST /v1/brain/verdict): {"status", "verdict", "elapsed", "error"?}.
+        With `item`, the verdict of that item of an inbox call, asked in its own session."""
+        body = {"name": self.name, "transcript": transcript, "decisions": decisions, "open": list(open_items)}
+        if item is not None:
+            body["item"] = item
+        return await self._post("/v1/brain/verdict", body, timeout)
+
+    async def item(self, n, brief, fresh, history=None, timeout=60.0):
+        """An inbox call moves to item `n` (POST /v1/brain/item): its brief, in the
+        same session (the long arm) or a fresh one (the reset arm)."""
+        return await self._post("/v1/brain/item", {"n": n, "brief": brief, "fresh": bool(fresh),
+                                                   "history": history}, timeout)
+
+    async def prepare_session(self, timeout=60.0):
+        """A fresh session made ahead for the next item (POST /v1/brain/session)."""
+        return await self._post("/v1/brain/session", {}, timeout)
+
+    async def _post(self, path, body, timeout):
         import aiohttp
 
         session = await self._http()
-        async with session.post(self.url + "/v1/brain/verdict",
-                                json={"name": self.name, "transcript": transcript, "decisions": decisions,
-                                      "open": list(open_items)},
-                                timeout=aiohttp.ClientTimeout(total=timeout)) as r:
+        async with session.post(self.url + path, json=body, timeout=aiohttp.ClientTimeout(total=timeout)) as r:
             if r.status != 200:
                 raise RuntimeError(f"brain {r.status}: {(await r.text())[:200]}")
             return await r.json()
@@ -138,10 +152,21 @@ class FakeBrainClient:
         self.requests = []
         self.verdict_reply = verdict  # the verdict text, or an exception to raise
         self.verdicts = []  # what verdict() was asked with
+        self.items = []  # what item() was told: {"n", "brief", "fresh", "history"}
+        self.prepared = 0  # sessions prepared ahead
         self.closed = False
 
-    async def verdict(self, transcript, decisions, timeout=120.0, open_items=()):
-        self.verdicts.append({"transcript": transcript, "decisions": decisions, "open": list(open_items)})
+    async def item(self, n, brief, fresh, history=None, timeout=60.0):
+        self.items.append({"n": n, "brief": brief, "fresh": bool(fresh), "history": history})
+        return {"status": "completed", "session": f"fake-{len(self.items)}", "elapsed": 0.0}
+
+    async def prepare_session(self, timeout=60.0):
+        self.prepared += 1
+        return {"status": "completed", "session": f"spare-{self.prepared}", "elapsed": 0.0}
+
+    async def verdict(self, transcript, decisions, timeout=120.0, open_items=(), item=None):
+        self.verdicts.append({"transcript": transcript, "decisions": decisions, "open": list(open_items),
+                              "item": item})
         await asyncio.sleep(min(self.delay, 0.05))
         if isinstance(self.verdict_reply, BaseException):
             raise self.verdict_reply

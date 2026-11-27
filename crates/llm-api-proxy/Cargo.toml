@@ -164,6 +164,15 @@ tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "request-id"] }
 
 # Logging and tracing
+# RA-M7b: `daemon_access` (the read-only pool the proxy reads the daemon's
+# notification data through, and the queue forwarder that writes it only when no
+# daemon is reached). Already in this crate's dependency closure through
+# ah-notification-routing, so this adds no build.
+async-trait = { workspace = true }
+sqlx = { version = "0.8", default-features = false, features = [
+  "runtime-tokio",
+  "sqlite",
+] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 # NFKC normalisation before the legacy Claude BPE, as `@anthropic-ai/tokenizer` does.

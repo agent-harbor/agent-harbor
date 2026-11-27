@@ -240,6 +240,80 @@ class WorkloadTests(unittest.TestCase):
         self.assertEqual(ci_gate.workload_changes({"workload": {"scale": 0.05}}, {"scale": 0.05}), [])
 
 
+class CpuPolicyTests(unittest.TestCase):
+    def fake_sysfs(self, root: Path, governor: str = "performance", no_turbo: str = "1", cpus: int = 2) -> Path:
+        for i in range(cpus):
+            freq = root / f"cpu{i}" / "cpufreq"
+            freq.mkdir(parents=True)
+            (freq / "scaling_driver").write_text("intel_pstate\n")
+            (freq / "scaling_governor").write_text(f"{governor}\n")
+            (freq / "energy_performance_preference").write_text("performance\n")
+            (freq / "scaling_min_freq").write_text("800000\n")
+            (freq / "scaling_max_freq").write_text("2900000\n")
+            (freq / "scaling_cur_freq").write_text(f"{2899000 + i}\n")
+        (root / "intel_pstate").mkdir()
+        (root / "intel_pstate" / "no_turbo").write_text(f"{no_turbo}\n")
+        return root
+
+    def test_snapshot_reads_the_policy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            policy = ci_gate.snapshot_cpu_policy(self.fake_sysfs(Path(tmp)))
+        self.assertEqual(policy["governor"], "performance")
+        self.assertEqual(policy["turbo"], "off")
+        self.assertEqual(policy["max_khz"], "2900000")
+        self.assertEqual(policy["cur_khz"], {"min": 2899000, "max": 2899001})
+
+    def test_mixed_governors_are_listed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.fake_sysfs(Path(tmp))
+            (root / "cpu1" / "cpufreq" / "scaling_governor").write_text("powersave\n")
+            self.assertEqual(ci_gate.snapshot_cpu_policy(root)["governor"], "performance,powersave")
+
+    def gate(self, d: Path, policy: dict, p99: float, *extra: str) -> int:
+        rep = report(inbox=(p99, 500))
+        path = d / f"report-{len(list(d.glob('report-*')))}.json"
+        path.write_text(json.dumps(rep))
+        pol = d / "cpu.json"
+        pol.write_text(json.dumps(policy))
+        return ci_gate.main(
+            ["--baseline-dir", str(d / "b"), "--host", "h", "--mode", "enforce", "--cpu-policy", str(pol), *extra]
+            + [str(path)]
+        )
+
+    def test_a_run_under_another_cpu_policy_is_not_gated_nor_stored(self) -> None:
+        fixed = {"driver": "intel_pstate", "governor": "performance", "turbo": "off", "max_khz": "2900000"}
+        loose = dict(fixed, governor="powersave", turbo="on", cur_khz={"min": 1, "max": 2})
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            self.assertEqual(self.gate(d, fixed, 10.0), 0)
+            self.assertEqual(self.gate(d, loose, 30.0), 0, "different clocks: not a regression")
+            stored = json.loads((d / "b" / "h.json").read_text())
+            self.assertEqual(stored["cpu_policy"]["governor"], "performance")
+            self.assertEqual(self.gate(d, dict(fixed, cur_khz={"min": 5, "max": 6}), 30.0), 1, "cur_khz isn't compared")
+
+    def test_cpu_policy_changes_name_each_key(self) -> None:
+        changes = ci_gate.cpu_policy_changes(
+            {"cpu_policy": {"governor": "performance", "turbo": "off"}}, {"governor": "powersave", "turbo": "off"}
+        )
+        self.assertEqual(changes, ["cpu.governor: performance -> powersave"])
+        self.assertEqual(ci_gate.cpu_policy_changes({"paths": {}}, {"governor": "x"}), [], "an older baseline")
+
+    def test_snapshot_command_writes_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.fake_sysfs(Path(tmp) / "sys")
+            out = Path(tmp) / "cpu.json"
+            env_before = os.environ.get("AH_HUB_PERF_SYSFS_CPU")
+            os.environ["AH_HUB_PERF_SYSFS_CPU"] = str(root)
+            try:
+                self.assertEqual(ci_gate.main(["snapshot-cpu-policy", str(out)]), 0)
+            finally:
+                if env_before is None:
+                    del os.environ["AH_HUB_PERF_SYSFS_CPU"]
+                else:
+                    os.environ["AH_HUB_PERF_SYSFS_CPU"] = env_before
+            self.assertEqual(json.loads(out.read_text())["turbo"], "off")
+
+
 class ReportOnlyTests(unittest.TestCase):
     def gate(self, directory: Path, rep: dict, *extra: str) -> int:
         path = directory / f"report-{len(list(directory.glob('report-*')))}.json"

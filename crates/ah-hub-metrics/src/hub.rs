@@ -390,6 +390,8 @@ pub enum Job {
     Checkpoint,
     ScheduledTasks,
     Reconciler,
+    /// The sweep of ended active-session topics (HHP-M4 F5).
+    TopicEviction,
 }
 
 impl Job {
@@ -404,6 +406,7 @@ impl Job {
             Job::Checkpoint => "checkpoint",
             Job::ScheduledTasks => "scheduled_tasks",
             Job::Reconciler => "reconciler",
+            Job::TopicEviction => "topic_eviction",
         }
     }
 }

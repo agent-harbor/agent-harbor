@@ -1,0 +1,50 @@
+#+TITLE: A direct launch gets no browser session because the launch registered its session first
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-26
+  :observed_in: agent-harbor =session-archive= after merging =origin/agents= @ =87811053b05=, Linux, debug =ah=, a private daemon namespace (=ah server start=), =ah claude --non-interactive --no-viewer --working-copy in-place --data-source browser-profile:e2e= with a stand-in agent and the profile offered to agents (=[data-sources."browser-profile:e2e"] agent-access = "granted"=)
+  :area: =crates/ah-cli/src/agent/start.rs= (=start_direct_browser_session=, =direct_browser_profiles=), =crates/ah-cli/src/detach.rs= (=register_launch_session=), =crates/ah-rest-server/src/direct_sessions.rs= (=DirectSessions::start=)
+  :owner: =milestones/2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org= AQ6
+  :severity: high (no direct sandboxed launch gets the browser session AQ6 promises, so its agent's =ah browser= has no route, and the launch only prints a notice)
+  :END:
+
+* Observed
+
+  The launch prints, and the daemon's audit log records:
+
+  #+begin_example
+  ah: the agent's `ah browser` has no session of the local daemon (browser-profile:e2e): session fc650cbd-a40c-4519-aa92-53e0018888be is already a session of this daemon; its launch carries its own capability token
+  WARN ah_audit: refused a direct launch's browser session on the control socket event="browser_session_refused" reason=session fc650cbd-… is already a session of this daemon; its launch carries its own capability token
+  #+end_example
+
+  The agent then runs with no =AH_SESSION_TOKEN= and no =AH_DAEMON_SESSION_URL=.
+
+* Expected
+
+  =specs/Browser-Automation/Browser-Command.md= § "From inside a sandbox"
+  and =crates/ah-rest-server/src/direct_sessions.rs='s module docs: a
+  sandboxed agent launched directly (=ah claude=, =ah agent start= with the
+  local sandbox) gets, before its agent starts, a direct session of the
+  daemon for its granted =browser-profile:= sources, under "the launch's
+  own session id".
+
+* Cause (as read, not yet confirmed by a fix)
+
+  The direct launcher registers its session in =daemon.sqlite= before the
+  agent starts (=detach::register_launch_session=, the row the daemon's
+  session store reads). =ah agent start= then asks for the browser session
+  with that same id (=self.session_id=), and =DirectSessions::start= refuses
+  any id the session store already holds ("a launch never takes over another
+  session"). Every direct launch that registers its session (the default)
+  is therefore refused. The unit tests of =DirectSessions= start a session
+  for an id the store does not hold, and no end-to-end test launches
+  =ah claude --data-source browser-profile:…= against a real daemon.
+
+* Found by
+
+  SDS3 plan step 5 (=crates/ah-cli/tests/sds3_keying_end_to_end.rs=), which
+  needed a daemon-minted session token for a sandboxed agent's hooks and
+  plays the launcher's =MintBrowserSession= request itself (with an empty
+  id) because of this defect.

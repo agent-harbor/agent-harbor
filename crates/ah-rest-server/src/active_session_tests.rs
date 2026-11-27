@@ -78,12 +78,14 @@ pub(crate) fn session(id: &str, status: SessionStatus) -> Session {
         description: None,
         handle: None,
         withheld: Vec::new(),
+        manager: None,
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{id}"),
             events: format!("/api/v1/sessions/{id}/events"),
             logs: format!("/api/v1/sessions/{id}/logs"),
         },
         priority: Default::default(),
+        origin_front_end: Default::default(),
         allowed_tools: None,
     }
 }
@@ -334,6 +336,39 @@ async fn slow_consumer_is_told_it_lagged_and_resumes_from_the_ring() {
     assert_eq!(seqs(&resumed.backlog), (1..=10).collect::<Vec<_>>());
 }
 
+/// HHP-M4 2c (D1): a follower that never reads cannot grow what the topic
+/// holds for it: the channel stays at its capacity and the ring at its
+/// bound however many events are published, and the follower is told it
+/// lagged.
+#[tokio::test]
+async fn a_follower_that_never_reads_cannot_grow_the_topic_beyond_its_bounds() {
+    let t = topic(ActiveSessionConfig {
+        ring_max_events: 8,
+        channel_capacity: 4,
+        ..Default::default()
+    });
+    let mut stalled = t.subscribe(None);
+    for n in 1..=1000 {
+        t.publish(event(n), 1);
+        assert!(
+            t.queued_events() <= 4,
+            "the channel holds {} after {n}",
+            t.queued_events()
+        );
+        assert!(
+            t.subscribe(None).backlog.len() <= 8,
+            "the ring stays bounded"
+        );
+    }
+    let Some(Delivery::Lagged { .. }) = stalled.recv().await else {
+        panic!("the stalled follower is told it lagged");
+    };
+    assert_eq!(
+        seqs(&t.subscribe(None).backlog),
+        (993..=1000).collect::<Vec<_>>()
+    );
+}
+
 #[test]
 fn event_is_serialized_once_for_many_subscribers() {
     let t = topic(ActiveSessionConfig::default());
@@ -357,6 +392,55 @@ fn event_is_serialized_once_for_many_subscribers() {
     published.frame(RedactionPolicy::SecretsOnly, encode);
     published.frame(RedactionPolicy::SecretsOnly, encode);
     assert_eq!(encodes.load(Ordering::SeqCst), 2);
+}
+
+/// HHP-M4 2c.1: the sweep frees an evicted topic's ring outside the map's
+/// locks. The map gives the caller the last reference to each topic it
+/// evicts (so the ring is freed when the caller drops it, with no shard
+/// locked), and lookups of the other sessions answer meanwhile, including
+/// one on the same shard.
+#[test]
+fn an_evicted_topic_is_freed_outside_the_maps_locks() {
+    let map = ActiveSessions::new(ActiveSessionConfig {
+        linger_after_end: Duration::ZERO,
+        ..Default::default()
+    });
+    let enter = |id: &str, status| {
+        map.get_or_enter(id, || (ActiveSessionMeta::new(session(id, status)), 0))
+    };
+    let ending = enter("full", SessionStatus::Running);
+    // A full ring: the default bound, 4096 events.
+    for n in 1..=4096 {
+        ending.publish(event(n), 1024);
+    }
+    ending.set_session(session("full", SessionStatus::Completed));
+    // Sessions that stay, one of them on the evicted topic's shard: found
+    // as a key that cannot be read while that shard is write-locked.
+    let neighbour = {
+        let _shard = map.topics.get_mut("full").unwrap();
+        (0..)
+            .map(|n| format!("stay-{n}"))
+            .find(|id| map.topics.try_get(id.as_str()).is_locked())
+            .unwrap()
+    };
+    let staying = enter(&neighbour, SessionStatus::Running);
+    enter("other", SessionStatus::Running);
+    drop(ending);
+
+    let evicted = map.take_ended(Instant::now());
+    assert_eq!(evicted.len(), 1);
+    assert_eq!(
+        Arc::strong_count(&evicted[0]),
+        1,
+        "the caller holds the last reference: the ring is freed outside the map"
+    );
+    assert_eq!(evicted[0].subscribe(None).backlog.len(), 4096);
+    // No shard is locked while the caller holds the evicted ring.
+    assert!(map.topics.try_get(neighbour.as_str()).is_present());
+    assert!(Arc::ptr_eq(&map.get(&neighbour).unwrap(), &staying));
+    assert!(map.get("other").is_some() && map.get("full").is_none());
+    drop(evicted);
+    assert_eq!(map.len(), 2);
 }
 
 #[test]
@@ -695,4 +779,75 @@ async fn a_generation_change_invalidates_the_facts_and_restarts_the_producer() {
         "a store-numbered topic keeps its ring"
     );
     assert_eq!(seqs(&store.subscribe(None).backlog), [1]);
+}
+
+#[tokio::test]
+async fn the_eviction_task_sweeps_ended_topics() {
+    let topics = Arc::new(ActiveSessions::new(ActiveSessionConfig {
+        linger_after_end: Duration::ZERO,
+        ..ActiveSessionConfig::default()
+    }));
+    let ended = topics.get_or_enter("ended", || {
+        (
+            ActiveSessionMeta::new(session("ended", SessionStatus::Running)),
+            1,
+        )
+    });
+    topics.get_or_enter("running", || {
+        (
+            ActiveSessionMeta::new(session("running", SessionStatus::Running)),
+            1,
+        )
+    });
+    ended.update_meta(|meta| Arc::make_mut(&mut meta.session).status = SessionStatus::Completed);
+
+    let sweeper = topics.spawn_eviction(Duration::from_millis(10));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while topics.get("ended").is_some() {
+        assert!(Instant::now() < deadline, "the ended topic was swept");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(topics.get("running").is_some(), "a running topic stays");
+    sweeper.abort();
+}
+
+#[tokio::test]
+async fn warmth_updates_reach_their_sessions_topic_only() {
+    let topics = Arc::new(ActiveSessions::default());
+    let a = topics.get_or_enter("a", || {
+        (
+            ActiveSessionMeta::new(session("a", SessionStatus::Running)),
+            1,
+        )
+    });
+    let b = topics.get_or_enter("b", || {
+        (
+            ActiveSessionMeta::new(session("b", SessionStatus::Running)),
+            1,
+        )
+    });
+    let (updates, _) = tokio::sync::broadcast::channel(16);
+    let router = topics.spawn_warmth_router(updates.subscribe());
+    let mut a_changes = a.watch_warmth();
+    let b_changes = b.watch_warmth();
+
+    let update = ah_rest_api_contract::SessionCacheWarmthEvent {
+        session_id: "a".into(),
+        cache_warmth: serde_json::from_value(serde_json::json!({
+            "state": "warm",
+            "confidence": "estimated",
+        }))
+        .expect("a warmth estimate"),
+    };
+    updates.send(update.clone()).expect("a router listens");
+    tokio::time::timeout(Duration::from_secs(5), a_changes.changed())
+        .await
+        .expect("a's topic is told")
+        .expect("open");
+    assert_eq!(a_changes.borrow().as_deref(), Some(&update));
+    assert!(
+        !b_changes.has_changed().expect("open"),
+        "b's topic is not woken"
+    );
+    router.abort();
 }

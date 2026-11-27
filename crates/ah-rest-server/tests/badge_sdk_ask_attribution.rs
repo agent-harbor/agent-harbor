@@ -194,6 +194,7 @@ fn task_request(workspace: &Path, org_id: Option<&str>) -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     }
 }

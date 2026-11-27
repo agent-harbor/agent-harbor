@@ -1344,6 +1344,7 @@ impl TaskCreateArgs {
             // Resolved from --priority / AH_PRIORITY / [inbox] default-priority
             // by the caller (`crate::session_priority`).
             priority: Some(priority),
+            origin_front_end: Some(crate::origin_front_end::from_environment()),
             allowed_tools: None,
         }
     }
@@ -1854,6 +1855,7 @@ impl TaskCreateArgs {
                 &actual_branch_name,
             );
             let mut launch_params = TaskLaunchParams::builder()
+                .origin_front_end(crate::origin_front_end::from_environment())
                 .starting_point(resolved_sp)
                 .working_copy_mode(working_copy_mode)
                 .description(processed_prompt.clone())
@@ -2153,6 +2155,7 @@ impl TaskCreateArgs {
                 effective_allowed_accounts: None,
                 history_exposed_repositories: Vec::new(),
                 priority: session_priority,
+                origin_front_end: Default::default(),
                 governing_data_sources: Vec::new(),
             };
 

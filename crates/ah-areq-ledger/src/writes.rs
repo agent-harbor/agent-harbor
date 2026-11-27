@@ -28,12 +28,39 @@ use crate::spec_edit::{EditKind, branch_commit, branch_name, commit_on_new_branc
 /// A write prepared on its branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prepared {
+    pub kind: EditKind,
     pub repo: String,
     pub id: String,
     pub branch: String,
     pub commit: String,
     /// The branch the write lands on.
     pub target: String,
+    /// What the write did, in one sentence (its commit message's body).
+    pub what: String,
+}
+
+impl Prepared {
+    /// The Manager Journal entry the write appends, so the Manager's next
+    /// fork knows (`specs/Manager-Agent.md` § Approving, rewording and
+    /// rejecting: "Each action appends a journal entry"; `CLI/manager.md`:
+    /// `propose` "appends a journal entry naming the policy").
+    pub fn journal_entry(&self) -> crate::journal::Entry {
+        let key = format!("{}:{}", self.repo, self.id);
+        crate::journal::Entry {
+            title: format!("AREQ {}: {key}", self.kind.as_str()),
+            scope: "repo".to_string(),
+            campaign: None,
+            repos: vec![self.repo.clone()],
+            refs: vec![key, format!("branch:{}", self.branch)],
+            body: vec![
+                self.what.clone(),
+                format!(
+                    "Prepared on {} for {}; the ledger shows it now, and it lands when pushed (`ah agent areq land {}:{}`).",
+                    self.branch, self.target, self.repo, self.id
+                ),
+            ],
+        }
+    }
 }
 
 /// What the operator (or, for [`Decision::Withdraw`], the proposing
@@ -342,11 +369,13 @@ pub fn decide(
     )
     .map_err(OpError::Io)?;
     Ok(Prepared {
+        kind,
         repo: located.repo.roles.name.clone(),
         id,
         branch,
         commit,
         target: located.target,
+        what: why,
     })
 }
 
@@ -370,6 +399,9 @@ pub struct NewProposal {
     pub status: CardStatus,
     /// The proposing Manager's handle.
     pub by: String,
+    /// The approval policy in force (`[areq-ledger] approval`), named in the
+    /// journal entry the proposal appends.
+    pub policy: Option<String>,
 }
 
 /// The namespace most cards of `spec` use, ties to the alphabetically first.
@@ -461,7 +493,12 @@ pub fn propose(
         CardStatus::ApprovedByPolicy(policy) => {
             format!("A Manager added {id}, approved under the approval policy `{policy}`.")
         }
-        _ => format!("A Manager proposed {id}; it waits for the operator."),
+        _ => match &proposal.policy {
+            Some(policy) => format!(
+                "A Manager proposed {id} under the approval policy `{policy}`; it waits for the operator."
+            ),
+            None => format!("A Manager proposed {id}; it waits for the operator."),
+        },
     };
     let commit = commit_on_new_branch(
         &repo.roles.path,
@@ -481,11 +518,13 @@ pub fn propose(
     )
     .map_err(OpError::Io)?;
     Ok(Prepared {
+        kind: EditKind::Propose,
         repo: repo.roles.name.clone(),
         id,
         branch,
         commit,
         target: tree.branch.clone(),
+        what: why,
     })
 }
 
