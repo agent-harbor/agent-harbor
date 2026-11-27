@@ -467,9 +467,9 @@ pub fn start(state: &AppState) -> bool {
         return false;
     }
     let dropped = Arc::clone(&maintainer.dropped);
-    tokio::spawn(RecordingSummaryMaintainer::fill_usage(
-        Arc::downgrade(&maintainer),
-        Arc::clone(&dropped),
+    tokio::spawn(ah_hub_metrics::in_background(
+        ah_hub_metrics::Job::UsageFill,
+        RecordingSummaryMaintainer::fill_usage(Arc::downgrade(&maintainer), Arc::clone(&dropped)),
     ));
     let maintainer = Arc::downgrade(&maintainer);
     tokio::spawn(async move {
@@ -479,7 +479,15 @@ pub fn start(state: &AppState) -> bool {
             };
             // HHP-M1: timed as `summary_fold`, logged when over 1 s.
             if let Err(error) =
-                ah_hub_metrics::time_job(ah_hub_metrics::Job::SummaryFold, current.backfill()).await
+                ah_hub_metrics::time_job(
+                    ah_hub_metrics::Job::SummaryFold,
+                    // Its acquires are the backfill's (HHP-M6).
+                    ah_hub_metrics::in_background(
+                        ah_hub_metrics::Job::StartupBackfill,
+                        current.backfill(),
+                    ),
+                )
+                .await
             {
                 warn!("comparing the recordings with their summaries failed: {error:#}");
             }
@@ -726,7 +734,10 @@ impl RecordingSummaryMaintainer {
             session_id: session_id.to_string(),
             finished: false,
         };
-        self.runtime.spawn(async move { run.fold_until_current().await });
+        self.runtime.spawn(ah_hub_metrics::in_background(
+            ah_hub_metrics::Job::SummaryFold,
+            async move { run.fold_until_current().await },
+        ));
     }
 
     /// Take `session_id` out of [`Self::folding`], and tell [`Self::settle`]
@@ -940,7 +951,10 @@ impl RecordingSummaryMaintainer {
         };
         if start_writer {
             let maintainer = Arc::clone(self);
-            self.runtime.spawn(async move { maintainer.write_queued_rows().await });
+            self.runtime.spawn(ah_hub_metrics::in_background(
+                ah_hub_metrics::Job::SummaryFold,
+                async move { maintainer.write_queued_rows().await },
+            ));
         }
         written
             .await

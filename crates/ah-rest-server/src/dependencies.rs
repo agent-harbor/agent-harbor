@@ -5134,7 +5134,11 @@ impl DefaultServerDependencies {
                     spawn_recordings_index_backfill(Arc::clone(&background_db), recordings_dir);
                 background_abort_handles.push(handle.abort_handle());
             } else {
-                backfill_recordings_index_from_events_ahr(&background_db, &recordings_dir).await?;
+                ah_hub_metrics::in_background(
+                    ah_hub_metrics::Job::StartupBackfill,
+                    backfill_recordings_index_from_events_ahr(&background_db, &recordings_dir),
+                )
+                .await?;
             }
         }
 
@@ -6764,7 +6768,8 @@ fn spawn_recordings_index_backfill(
     db: Arc<Database>,
     recordings_dir: PathBuf,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    // HHP-M6: its acquires are labelled `startup_backfill`.
+    tokio::spawn(ah_hub_metrics::in_background(ah_hub_metrics::Job::StartupBackfill, async move {
         if let Err(err) = backfill_recordings_index_from_events_ahr(&db, &recordings_dir).await {
             tracing::warn!(
                 path = %recordings_dir.display(),
@@ -6772,7 +6777,7 @@ fn spawn_recordings_index_backfill(
                 "background recordings_index backfill failed"
             );
         }
-    })
+    }))
 }
 
 const RECORDINGS_INDEX_BACKFILL_YIELD_EVERY: usize = 32;

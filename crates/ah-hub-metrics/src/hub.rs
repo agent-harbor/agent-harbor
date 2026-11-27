@@ -392,6 +392,16 @@ pub enum Job {
     Reconciler,
     /// The sweep of ended active-session topics (HHP-M4 F5).
     TopicEviction,
+    /// The recording-summary maintainer's background usage (and warmth)
+    /// fills from a recording's start (HHP-M6). A context only
+    /// ([`crate::context::in_background`]): its acquires are attributed to
+    /// it, it records no job duration.
+    UsageFill,
+    /// The backfills that compare the recordings with their index rows and
+    /// summaries, at start and on each rescan (HHP-M5 X1). A context only,
+    /// as [`Self::UsageFill`]; the summary pass keeps its `summary_fold`
+    /// job duration.
+    StartupBackfill,
 }
 
 impl Job {
@@ -407,6 +417,8 @@ impl Job {
             Job::ScheduledTasks => "scheduled_tasks",
             Job::Reconciler => "reconciler",
             Job::TopicEviction => "topic_eviction",
+            Job::UsageFill => "usage_fill",
+            Job::StartupBackfill => "startup_backfill",
         }
     }
 }
@@ -445,6 +457,9 @@ mod tests {
             Job::Checkpoint,
             Job::ScheduledTasks,
             Job::Reconciler,
+            Job::TopicEviction,
+            Job::UsageFill,
+            Job::StartupBackfill,
         ];
         let labels: Vec<&str> = all.iter().map(|job| job.as_str()).collect();
         assert_eq!(
@@ -459,6 +474,9 @@ mod tests {
                 "checkpoint",
                 "scheduled_tasks",
                 "reconciler",
+                "topic_eviction",
+                "usage_fill",
+                "startup_backfill",
             ]
         );
     }
