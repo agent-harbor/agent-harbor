@@ -243,6 +243,11 @@
     - spec: specs/Session-Lifecycle.md
       sections: Every Session on the Lifecycle Feed (FES-M0)
       summary: Origins and front-end descriptors (Note 418). originFrontEnd values are origin kinds and descriptor ids name front-ends with presence. One mapping joins them: webui is ah-webui, tui is ah-tui, an extension's origin is its descriptor id, and cli, ah-lite, manager and unknown name none. ah-webui and ah-tui read as webui and tui.
+      commits: 16bdb6b6cd
+      approval: pending
+    - spec: specs/REST-Service/API.md
+      sections: List Sessions
+      summary: status takes one session status or several separated by commas, and an unknown value is refused with 400 rather than answered with an empty list. nextPage is a path with its query, the request's filters repeated (issue 2026-11-27-the-session-list-cannot-serve-a-large-fleet, defect 2).
       commits: this commit
       approval: pending
 

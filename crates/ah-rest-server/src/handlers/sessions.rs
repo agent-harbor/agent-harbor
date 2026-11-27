@@ -5524,7 +5524,9 @@ fn session_list_requests_full_reconciliation(filters: &FilterQuery) -> bool {
 
 fn apply_recording_reconciled_filters(sessions: &mut Vec<Session>, filters: &FilterQuery) {
     if let Some(status) = filters.status.as_deref() {
-        sessions.retain(|session| status.eq_ignore_ascii_case(&session.status.to_string()));
+        sessions.retain(|session| {
+            ah_rest_api_contract::session_status_filter_matches(status, &session.status)
+        });
     }
     if let Some(agent) = filters.agent.as_deref() {
         sessions.retain(|session| {
@@ -5909,10 +5911,9 @@ fn recording_only_session(
         live_recorder,
     )
     .session;
-    let excluded = filters
-        .status
-        .as_deref()
-        .is_some_and(|status| !status.eq_ignore_ascii_case(&session.status.to_string()));
+    let excluded = filters.status.as_deref().is_some_and(|status| {
+        !ah_rest_api_contract::session_status_filter_matches(status, &session.status)
+    });
     (!excluded).then_some(session)
 }
 
@@ -6063,11 +6064,15 @@ fn legacy_recording_events_metadata(events_path: &FsPath) -> Option<std::fs::Met
     None
 }
 
+/// Whether every status the filter names (one, or several separated by
+/// commas) is one a recent recording can still hold.
 fn active_legacy_recording_status_filter(status: &str) -> bool {
-    matches!(
-        status.to_ascii_lowercase().as_str(),
-        "queued" | "running" | "paused"
-    )
+    status.split(',').all(|entry| {
+        matches!(
+            entry.trim().to_ascii_lowercase().as_str(),
+            "queued" | "running" | "paused"
+        )
+    })
 }
 
 /// The oldest modification time of a recording a list under `filters` shows

@@ -1573,6 +1573,20 @@ organization's index from the cursor on, never the sessions before it.
 reader walks the pages moves no later page: it is either before the cursor
 or listed in order.
 
+`status` `[status:proposed]` (FES-AREQ9,
+[issue](../../issues/2026-11-27-the-session-list-cannot-serve-a-large-fleet-status-running-times-out-a-status-list-answers-nothing-and-page-1-takes-ten-seconds.org);
+proposed by the FES-M2 driver 2026-11-27, awaiting approval):
+
+- **Values.** One session status, or several separated by commas
+  (`status=running,queued`), each spelled as the session object spells it.
+  A session matches when its status is any of them.
+- **Unknown values.** A value that is not a session status, an empty entry
+  included, is refused with `400` naming it, never answered with an empty
+  list a client could not tell from "no such session".
+- **`nextPage`.** It is a path with its query, not a page number:
+  `/api/v1/sessions?after=<cursor>&perPage=50`, with the request's filters
+  repeated. A client follows it as given.
+
 Filters by who a session is `[status:proposed]`
 ([issue](../../issues/2026-11-17-a-cold-session-list-page-waits-on-every-listed-sessions-history-for-cache-warmth-and-the-list-has-no-handle-or-manager-filter.org)),
 each combinable with the others and with paging, the total counting only the
@@ -6163,6 +6177,7 @@ updates. Interventions record consent-aware proposed actions; consented
 - `GET /api/v1/voice/notes/proposals`, `POST /api/v1/voice/notes/proposals/{proposalId}/accept`, `POST /api/v1/voice/notes/proposals/{proposalId}/drop`, `PATCH /api/v1/voice/notes/proposals/{proposalId}` — review the proposals; accept returns the committed id as [What OK Commits](../Voice-Dictation-Intents.md#what-ok-commits) says.
 
 _Approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr; the phone proposal, rough notes)._
+
 - `DELETE /api/v1/voice/calls/{callId}` — finalize a persistent call and return final events.
 - `POST /api/v1/manager/call-requests` — publish a call request with its brief and questions; returns a request id ([Voice-Channel.md → The Prepared Call](../Voice-Channel.md#the-prepared-call)).
 - `GET /api/v1/manager/call-requests/{requestId}/brief` — the call brief as a context resource.
