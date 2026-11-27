@@ -536,6 +536,22 @@ impl Server {
             );
         }
 
+        // FM-AREQ43: a branch a live session works on is an active branch;
+        // the ledger reads the live sessions' branches at each recomputation.
+        {
+            let db = state.db.clone();
+            state.config.areq_ledger.set_session_branch_source(std::sync::Arc::new(move || {
+                let db = db.clone();
+                Box::pin(async move {
+                    ah_local_db::task_operations::live_session_branches(&db)
+                        .await
+                        .unwrap_or_else(|error| {
+                            tracing::warn!(%error, "could not read the live sessions' branches for the AREQ ledger");
+                            Vec::new()
+                        })
+                })
+            }));
+        }
         // FM-AREQ40: the AREQ ledger converges without events, recomputed
         // every `areq-ledger.refresh-interval`.
         let refresher = state.config.areq_ledger.start_refresher();
