@@ -1542,9 +1542,14 @@ active-proxy-m0-baseline output:
 #
 # The walk needs `unshare`, the setuid `newuidmap`/`newgidmap` helpers, and an
 # `/etc/subuid` range for the invoking user. It does NOT need root.
+#
+# Its filter selects `test(/credential_storage::/)`-style unit tests across
+# four packages, which no `--test` list bounds, so it builds every test target
+# of ah-cli on purpose (`AH_ALLOW_FULL_PACKAGE_BUILD=1`, see dev-bin/cargo's
+# nextest guard); `build-rust-test-binaries` builds them anyway.
 [positional-arguments]
 test-tpwi-m18-credential-isolation *args: clean-ci-skipped-tests build-rust-test-binaries
-    AH_REQUIRE_UID_ISOLATION_FIXTURE=1 "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-credential-broker -p ah-cli -p ah-config-types -p config-core --profile single -E "package(ah-credential-broker) | binary(tpwi_m18_credential_isolation) | test(/credential_storage::/) | test(/paths::tests::/) | test(/policy_floor::tests::/)"'"$({{quote-args}})"
+    AH_ALLOW_FULL_PACKAGE_BUILD=1 AH_REQUIRE_UID_ISOLATION_FIXTURE=1 "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-credential-broker -p ah-cli -p ah-config-types -p config-core --profile single -E "package(ah-credential-broker) | binary(tpwi_m18_credential_isolation) | test(/credential_storage::/) | test(/paths::tests::/) | test(/policy_floor::tests::/)"'"$({{quote-args}})"
 
 # M68 live dependency-first OCI cache regression. This is deliberately an
 # explicit daemon-backed suite: it never skips or degrades when Docker,
