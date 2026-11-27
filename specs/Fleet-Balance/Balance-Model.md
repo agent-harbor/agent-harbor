@@ -65,9 +65,16 @@ work requires
 - _Amended 2026-11-24:_ operator capacity is fleet-wide for the same reason: the
   operator answers a session whatever executor it runs on. It is computed once
   and shared across pools like inference.
-- The model reports every pool that has ready work or executors, and a fleet
-  total. A pool with no executors and ready work is a compute deficit of the
-  whole demand.
+- The model reports every pool that has ready, running or waiting work, or
+  executors, and a fleet total. _Decided by the operator 2026-11-27:_ a pool
+  whose only work waits on the operator is reported too, with no supply and
+  the state `balanced`, so the total's and `fleet.work`'s waiting counts stay
+  the sums over the pools.
+- A pool with ready work and no executors is a compute deficit. _Decided by
+  the operator 2026-11-27:_ its size follows [Deficits](#deficits) like any
+  other: the supply of the next resource to bind minus `throughput`, so the
+  popup's "next limit" stays `throughput + deficit_sessions`. It is the whole
+  demand only when no other resource is smaller.
 
 ## The common unit
 
@@ -136,6 +143,14 @@ I_account  = min(max_concurrent_per_account, min over windows w of sessions_w)
   `fleet.balance.footprint-window`. Without observations it uses the plan prior
   from `plan-capacity-priors.toml`
   ([Account-Limits-Dashboard.md → AL-AREQ12](../Account-Limits-Dashboard.md#al-areq12-what-each-plan-is-worth-from-the-operators-own-traffic)).
+  _Decided 2026-11-27 (agent-upgrades; the operator may overrule):_
+  `plan-capacity-priors.toml` gives dollars per window, which do not convert
+  to a window fraction per session-hour. So until `burn_per_session_w` is
+  measured, the prior is a configuration default, overridable per workspace:
+  `fleet.balance.burn-prior.five_hour` (default `0.10` per session-hour) and
+  `fleet.balance.burn-prior.weekly` (default `0.02`). These are **priors until
+  measured**, not measurements. A window kind with no configured prior has no
+  prior, and the account counts as `unknown`.
 - A window that resets before the horizon ends limits only the time until its
   reset, which is why `resets_in_w` enters the formula. After the reset the
   account's capacity is unbounded until the next window binds.
@@ -163,6 +178,25 @@ B = running_work + ready_work
   that are filed against a workspace the fleet manager manages, and whose
   priority is at or above `fleet.balance.issue-priority-floor` (default
   `normal`) ([Agentic-Issue-Tracking.md](../Agentic-Issue-Tracking.md)).
+
+_Decided 2026-11-27 (follows from the operator's 2026-11-27 scope decision, relayed by agent-upgrades):_ when the server has no source of ready work (it hosts no checkout of
+a workspace, so the daemon's index of its milestones and issues files is
+not there, [Fleet-Capacity.md → Signal 3](../Fleet-Capacity.md#signal-3-backlog-pressure)),
+`B` is unknown, listed under `unknown.backlog`, and the pools' `backlog` and
+`fleet.work.ready` are `null`. It is never counted as zero ready work, which
+would read as "no work".
+
+_Known limits of the ready-work count (FBAL-M2, 2026-11-27), documented and
+not yet solved:_
+
+- nothing links a live session to the milestone it works on, so a ready
+  milestone that a session is working on is counted as running and as
+  ready, and `B` can exceed the distinct work;
+- initiatives whose plan is approved and has no `:manager:` are not counted;
+- issue files carry no priority, so `fleet.balance.issue-priority-floor`
+  cannot apply, and every `open` issue counts;
+- "the plans the fleet manager oversees" is read as every plan in a checkout
+  the server hosts.
 
 Work that waits on the operator is not in `B`. The model reports it separately
 as **waiting on the operator** (and, _amended 2026-11-24_, it is the operator
@@ -231,12 +265,12 @@ O     = min(O_fit, demand × target_response / present_latency_p50)   when it is
 Per pool, with `T = min(C, I, B, O)` (_amended 2026-11-24_; the rules read
 the same for three or four resources):
 
-| State        | Rule                                                                                                                                   |
-| ------------ | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `balanced`   | `max(C, I, B, O) ≤ T × (1 + fleet.balance.tolerance)` (default 0.25): no resource has meaningful slack                                 |
-| `<resource>` | One resource is the strict minimum and the others exceed `T × (1 + tolerance)`. That resource is the **binding resource**              |
-| `<r1>+<r2>…` | Two or three resources are within the tolerance of `T` and at least one other exceeds it: all of them bind                             |
-| `unknown`    | More than `fleet.balance.unknown-limit` (default 30%) of the executors or accounts are `unknown`, or the operator verdict is `unknown` |
+| State        | Rule                                                                                                                                                                                     |
+| ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `balanced`   | `max(C, I, B, O) ≤ T × (1 + fleet.balance.tolerance)` (default 0.25): no resource has meaningful slack                                                                                   |
+| `<resource>` | One resource is the strict minimum and the others exceed `T × (1 + tolerance)`. That resource is the **binding resource**                                                                |
+| `<r1>+<r2>…` | Two or three resources are within the tolerance of `T` and at least one other exceeds it: all of them bind                                                                               |
+| `unknown`    | More than `fleet.balance.unknown-limit` (default 30%) of the executors or accounts are `unknown`, or the operator verdict is `unknown`, or the backlog is unknown (_decided 2026-11-27_) |
 
 A state is reported once it has held for `fleet.balance.window` (default 30
 minutes). Until then the previous state stands. This prevents a burst of
@@ -265,10 +299,21 @@ remedies are [Operator-Remedies.md](Operator-Remedies.md)'s.
 
 A surplus is **perishable** when its value is lost if it goes unused.
 
-| Surplus                | Measure                                                                                                                      |
-| ---------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| Quota resetting unused | Per account window, Fleet-Capacity's projected unused fraction at reset, divided by `burn_per_session_w`: session-hours lost |
-| Rented compute idling  | Per rented executor, the hours it has run with no session in the last `fleet.balance.window`, projected to its auto-stop     |
+| Surplus                | Measure                                                                                                                                                                         |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Quota resetting unused | Per account window, Fleet-Capacity's projected unused fraction at reset, divided by `burn_per_session_w`: session-hours lost                                                    |
+| Rented compute idling  | Per rented executor, the hours it has run with no session in the last `fleet.balance.window` (`idle_hours`), and separately projected to its auto-stop (`projected_idle_hours`) |
+
+_Decided by the operator 2026-11-27:_
+`idle_hours` is the elapsed idle time only. `projected_idle_hours` is
+`idle_hours` plus the time left until the auto-stop, and it is `null` without
+an auto-stop. The popup's "idle for more than an hour" reads `idle_hours`.
+
+_Known gap (FBAL-M2, 2026-11-27, accepted by agent-upgrades):_ nothing yet
+records when an executor last ran a session. So a live server has no
+`idle_since` for any executor and reports no `rented_compute_idling` entries.
+A "last session ended" record on executor presence, a follow-up milestone of
+the Fleet Balance plan, supplies it.
 
 Idle owned compute is reported as slack but is not perishable: its cost is the
 same whether it works or not. The exception is the away hours (_amended
@@ -486,7 +531,9 @@ for them.
   whose host-room verdict is `unknown`, offline ones included. `accounts` is
   fleet-wide, because inference is: it is the same in every pool and in the
   total, and the total's value is not a sum. In the total, `executors` counts
-  each executor once.
+  each executor once. _Decided 2026-11-27 (follows from the operator's 2026-11-27 scope decision, relayed by agent-upgrades):_ `backlog` (0 or 1) is 1 when the server has no
+  source of ready work ([Backlog supply `B`](#backlog-supply-b)); like
+  `accounts` it is fleet-wide, the same in every pool and the total.
 - **States** that name two resources join them with `+` in alphabetical order
   (`backlog+compute`), so each state has one spelling.
 - **`deficit_sessions`** is the supply of the next resource to bind minus
@@ -510,11 +557,14 @@ for them.
   because one account can have two windows resetting unused, and gives
   `session_hours` and `resets_at`. A `rented_compute_idling` entry names its
   `executor` and its `ownership` (`managed` or `cloud`) and gives
-  `idle_hours` and `auto_stop_at` (`null` without an auto-stop). The two
+  `idle_hours` (elapsed), `projected_idle_hours` (to the auto-stop) and
+  `auto_stop_at`, the last two `null` without an auto-stop
+  (_decided by the operator 2026-11-27_, [Perishable surplus](#perishable-surplus)). The two
   measures are in different units, so the list holds the quota entries first,
   largest `session_hours` first, then the compute entries, largest
   `idle_hours` first. The popup shows the first entry that qualifies (quota
-  resetting within 24 hours, or rented compute idle for more than an hour).
+  resetting within 24 hours, or rented compute whose elapsed `idle_hours`
+  exceed one hour).
 - **`away_waste`** (_proposed 2026-11-26_): present only while the
   `away-capacity-unused` evidence holds. `away_nights`, and `compute` and
   `inference`: the session-hours each left unused per night over the
