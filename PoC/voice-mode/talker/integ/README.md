@@ -11,7 +11,8 @@ the same server process. It measures three things:
 - RTF, stalls and first audio, in the CPU-weight A/B's terms.
 
 The pre-registration is [`preregistration.md`](preregistration.md) and
-[`prereg.json`](prereg.json). Its bars are **proposed** until the operator approves them.
+[`prereg.json`](prereg.json). Its bars are approved 2026-11-27 by Zahary Karadjov (relayed by
+voice-mgr; vuc-integ-study-answers-2026-11-27.md), as proposed.
 
 Nothing here changes `../minicpm.py`. Integrating the decode step into it is a separate approval
 after the study.

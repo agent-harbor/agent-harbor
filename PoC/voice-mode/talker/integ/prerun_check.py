@@ -12,6 +12,9 @@ the talker is stopped (prereg.json "image"; README.md, "Running it"):
 
 It needs no GPU and starts nothing. It prints one JSON object (every hash it
 computed, and the problems) and exits 1 unless every check holds:
+- the pre-registration is approved: its top-level `status`, `bars.status`
+  and `listening.status` each start with "approved " (an unapproved,
+  proposed pre-registration must never run);
 - the talker sources in /app (minicpm.py, server.py, onset.py) and the
   study's own files in /integ have the registered sha256;
 - the base image's id is the registered one, and the study image is that
@@ -48,11 +51,23 @@ def sha256_file(path: Path) -> str | None:
         return None
 
 
+def approval_problems(prereg: dict) -> list[str]:
+    """The statuses that do not read approved ("approved <date> by <name> ...")."""
+    out = []
+    for where, status in (("status", prereg.get("status")), ("bars.status", (prereg.get("bars") or {}).get("status")),
+                          ("listening.status", (prereg.get("listening") or {}).get("status"))):
+        if not isinstance(status, str) or not status.startswith("approved "):
+            out.append(f"prereg.json {where} is {str(status)[:60]!r}, not approved")
+    return out
+
+
 def check(prereg: dict, prereg_sha: str, env: dict, app: Path, study: Path, hf: Path) -> dict:
     """Every check above; returns {"ok", "problems", "observed"}."""
     reg = prereg["image"]
-    problems: list[str] = []
-    observed: dict = {"prereg_sha256": prereg_sha, "talker_sources": {}, "study_sources": {}}
+    problems: list[str] = approval_problems(prereg)
+    observed: dict = {"prereg_sha256": prereg_sha, "talker_sources": {}, "study_sources": {},
+                      "statuses": [prereg.get("status"), (prereg.get("bars") or {}).get("status"),
+                                   (prereg.get("listening") or {}).get("status")]}
     for name, want in reg["talker_sources"].items():
         got = observed["talker_sources"][name] = sha256_file(app / name)
         if got != want:

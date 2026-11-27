@@ -2,9 +2,10 @@
 
 <!-- cspell:ignore prereg minicpm cudagraph multinomial logits integ INTEG prerun replayer argmax -->
 
-> **Status:** proposed. Every bar here and in [`prereg.json`](prereg.json) waits for the
-> operator's approval, which the driver asks for. Nothing runs before it, and the approval is
-> recorded in both files with the approver's name.
+> **Status:** approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr; vuc-integ-study-answers-2026-11-27.md). The bars below are the ones
+> proposed, unchanged. The approval is recorded in [`prereg.json`](prereg.json) too (its top-level
+> `status`, `bars.status` and `listening.status`), and `prerun_check.py` refuses to pass unless all
+> three read approved.
 
 ## Why this study
 
@@ -51,7 +52,7 @@ separate approval after the study.
 
 ## The bars and why
 
-All bars are **proposed**.
+All bars were proposed and are **approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr; vuc-integ-study-answers-2026-11-27.md)**.
 
 ### 1. Perceptual: round-trip CER
 

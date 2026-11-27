@@ -11,8 +11,9 @@ while the study container serves (README.md, "Running it"):
     python3 listening.py sheet --raw RUN/raw.json                       # the operator's listening check
 
 `run`, everything prereg.json "run" registers, in order:
-1. refuses unless the pre-registration commit is an ancestor of HEAD and
-   every registered file is unchanged since it, and the driver holds the
+1. refuses unless the pre-registration is approved (prerun_check's rule),
+   its commit is an ancestor of HEAD and every registered file is
+   unchanged since it, and the driver holds the
    gpu2 lock (it is never taken, written or released here);
 2. runs the pre-run check inside the study image (prerun_check.py, no GPU)
    and refuses unless it passes;
@@ -70,6 +71,7 @@ for _p in (HERE, LATENCY):
 import talker_cpushares_ab as ab
 
 import integ_analysis as ia
+import prerun_check  # the approval rule, shared with the check in the image
 
 SR = 24000
 EVENTS = "integ-events.jsonl"  # integ_decode.EVENTS
@@ -316,7 +318,7 @@ async def context_checks(args, prereg: dict) -> list[dict]:
 
 async def run(args) -> dict:
     prereg, sha = ia.load_prereg()
-    problems = registration_problems(prereg, args.prereg_commit)
+    problems = prerun_check.approval_problems(prereg) + registration_problems(prereg, args.prereg_commit)
     if problems:
         raise SystemExit("refusing to run: " + "; ".join(problems))
     held, owner = ab.lock_held_by_driver()

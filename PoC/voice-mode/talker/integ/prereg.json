@@ -1,7 +1,7 @@
 {
  "schema": "vuc-integ-tts-decode-prereg/1",
  "title": "MiniCPM-o TTS decode integration study (variant 2 in the talker): perceptual bar, memory budget, RTF and stalls",
- "status": "proposed: every bar below is proposed and waits for the operator's approval, which the driver asks for; nothing runs before it, and the approval is recorded here by name",
+ "status": "approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr; vuc-integ-study-answers-2026-11-27.md): every bar below as proposed, no value changed; the run refuses a pre-registration whose statuses do not read approved (prerun_check.py)",
  "governing": [
   "~/.local/state/voice-mgr/vuc-first-wave-answers-2026-11-25-addendum.md, 'The spike rerun results (operator, Zahary Karadjov, 2026-11-27): (a)'",
   "~/.local/state/voice-mgr/vuc-spike-rerun-results-2026-11-27.md",
@@ -30,7 +30,7 @@
   "talker_sources_commit": "9481b863025 on vuc-chunk (fix(voice-poc): first talker delta holds first_chunk_secs after trim): the files in /app of the base image and in ~/voice-poc/talker-src on gpu-server-002 (read 2026-11-27)",
   "study_sources": {
    "integ_decode.py": "cd762eb7e526cb76b8dea0e0b72e44bdf145caabb3a1d410f383c8d5a7aa3546",
-   "prerun_check.py": "ef56e41d5c041a3e74fa14117ba958ddc128861dc4989fc4769f47a526d63d25"
+   "prerun_check.py": "b5af9175eefa71c536d2e5aab18a14b49b293049cea2cb39d00aca8077eda017"
   },
   "packages": {
    "torch": "2.8.0+cu128",
@@ -135,7 +135,7 @@
   "garbled_cer_min": 0.25
  },
  "bars": {
-  "status": "proposed",
+  "status": "approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr; vuc-integ-study-answers-2026-11-27.md)",
   "cer_margin_max": 0.03,
   "garbled_extra_max": 1,
   "memory_extra_bytes_max": 150000000,
@@ -155,7 +155,7 @@
   "reasoning": "preregistration.md, 'The bars and why'"
  },
  "listening": {
-  "status": "proposed",
+  "status": "approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr; vuc-integ-study-answers-2026-11-27.md)",
   "seed": 20261127,
   "pairs": "one per prompt: the first eager reply and the first graph reply the run recorded (blocks 1 and 2), 10 pairs, 20 clips under opaque codes in one seeded shuffle, X/Y order per pair seeded; rating-sheet.md and key.json written separately (listening.py)",
   "rater": "the operator, off the agent hosts; automated runs never play audio",

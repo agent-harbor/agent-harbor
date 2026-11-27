@@ -45,7 +45,10 @@ def test_prereg_registers_the_files_as_they_are():
     repo = HERE.parents[3]
     for rel in PREREG["registered_files"]:
         assert (repo / rel).is_file(), rel
-    assert PREREG["bars"]["status"] == "proposed" and PREREG["listening"]["status"] == "proposed"
+    approved = "approved 2026-11-27 by Zahary Karadjov"
+    for status in (PREREG["status"], PREREG["bars"]["status"], PREREG["listening"]["status"]):
+        assert status.startswith(approved), status
+    assert pc.approval_problems(PREREG) == []
     assert PREREG["decode"]["max_cache_len"] == idc.DEFAULT_MAX_CACHE_LEN
 
 
@@ -105,6 +108,27 @@ def test_prerun_negative_controls(image, monkeypatch, name, mutate, needle):
     mutate(image)
     r = run_check(image, monkeypatch)
     assert not r["ok"] and any(needle in p for p in r["problems"]), (name, r["problems"])
+
+
+@pytest.mark.parametrize("where", ["status", "bars", "listening"])
+def test_prerun_refuses_an_unapproved_prereg(image, monkeypatch, where):
+    """The negative control: the same image with a proposed (unapproved)
+    pre-registration fails the check, whichever status says so."""
+    proposed = json.loads(json.dumps(PREREG))
+    if where == "status":
+        proposed["status"] = "proposed: waits for the operator's approval"
+    else:
+        proposed[where]["status"] = "proposed"
+    r = run_check(image, monkeypatch, proposed)
+    assert not r["ok"] and any("not approved" in p for p in r["problems"]), r["problems"]
+
+
+def test_runner_refuses_an_unapproved_prereg():
+    proposed = json.loads(json.dumps(PREREG))
+    proposed["bars"]["status"] = "proposed"
+    assert any("bars.status" in p for p in pc.approval_problems(proposed))
+    del proposed["listening"]["status"]
+    assert len(pc.approval_problems(proposed)) == 2
 
 
 def test_prerun_needs_a_compiler(image, monkeypatch):
