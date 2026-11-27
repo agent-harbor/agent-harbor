@@ -191,6 +191,26 @@ whose sets also differ per command.
     in [Extensions milestones](../milestones/2026-09-25-Extensions.milestones.org). The full brokered-egress tier
     remains the transparent **SNI-inspecting proxy** in the netns, which closes the residual
     (DNS-based filtering does not verify the TLS SNI actually sent).
+    _(Proposed, Department SaaS Connectors M8, agent-proposed 2026-11-28,
+    `approval: pending`; not in effect. Operator decision of 2026-11-27 (relayed by
+    fm-mgr): "a second outbound port in the third-party profile for the connector
+    listener".)_ The Linux realization grants a confined process exactly one outbound TCP
+    connect port today, the provider credential broker's (`ProfileRequest::broker_tcp_port`
+    in `sandbox-third-party-profile`; `None` grants none). Under the proposal it grants
+    **at most two**: the provider broker's port and, only when the session has a brokered
+    department SaaS connector, the listener port of the connector broker service. Both
+    are listeners of the broker service account; no other port, host or address becomes
+    reachable, and a session with no brokered connector gets exactly
+    today's single port. The conformance probe proves the same denials with both ports
+    granted, and that a connect to any third port is refused. The connector listener's
+    own rules (frozen bindings, the destination lock, one session's placeholders only)
+    are in
+    [Third-Party-Web-Integration.md → Department SaaS connector hosts through the out-of-uid broker](../platform/specs/Third-Party-Web-Integration.md#department-saas-connector-hosts-through-the-out-of-uid-broker-proposed),
+    rule 7, which is the governing text and is pending with this note. Keeping the name
+    `third_party_native_minimal_v1` for the widened profile is a drafter's proposal awaiting
+    the operator's ruling, not part of the operator's decision: the profile is named and
+    versioned and the grant router matches its conformance artifact by exact name, so the
+    alternative is a `third_party_native_minimal_v2` with its own conformance artifact.
   - **No inherited credentials or ambient authority**; **no cross-process reach** — no
     `ptrace`, no shared PID/IPC/mount namespace with host or broker, no host clipboard,
     keychain/keyring, ssh-agent socket, or host D-Bus.
