@@ -71,6 +71,7 @@ A voice app declares:
   TTS), each named explicitly ([Backends](#backends));
 - **a prompt:** a file reference for the session's system prompt (for a call, the brain's prompt),
   and optionally the talker's instructions;
+- **an operating mode** ([Operating modes](#operating-modes)): `session` or `journal`;
 - **language and voices:** the STT language, pinned and never auto-detected, and the TTS voice or
   the [characters](#characters);
 - **the authority level it needs:** `ambient` or `explicit` ([Authority](#authority));
@@ -95,16 +96,34 @@ hosted one; [Child audiences](#child-audiences) forbid the hosted ones.
 Each workspace's Manager name
 ([Voice Activation → Several Manager names](Voice-Activation.md#several-manager-names)) is that
 workspace's **built-in Manager voice app**: its trigger is the name, of kind `leader`; its mode is
-`dictation`; its profile and prompt are the configured Manager's. Voice Activation's naming,
+`dictation`; its profile, prompt and operating mode are the configured Manager's. Voice Activation's naming,
 vetting, say-it check and wake stages stay authoritative for it, unchanged.
 
-Further named Managers, with sandbox profiles and system prompts of their own, are voice apps whose
-mode is `dictation` and whose execution profile and prompt are their own. Whether such a session
-also holds a Manager role (a journal, the inbox) is specified by
-[Manager Agent → Manager Roles](Manager-Agent.md#manager-roles), not here.
+There is no concept of several Managers. A voice app that should work the way the Manager works
+declares the `journal` [operating mode](#operating-modes); it holds no Manager role and no Manager
+claim.
 
 No two voice apps reachable from one endpoint share a trigger. This generalises Voice Activation's
 rule that two workspaces may not share a name (MN-Q8).
+
+### Operating modes
+
+Each voice app declares how its sessions are operated. The ways the Manager is operated are
+reusable ways to operate any agent session, a context-management strategy and not a role (the
+operator's ruling of 2026-11-27, relayed by fm-mgr):
+
+- **`session`:** each trigger starts an ordinary session, as
+  [Voice Apps](#voice-apps) describes. Its context is its prompt and what happens in it.
+- **`journal`:** the app's sessions are operated with the Manager's journal and fork-on-input
+  machinery: a seeded context with a journal, and short-lived forks that process each input. That
+  machinery is specified once, in [Manager Agent](Manager-Agent.md) (the three-part context, FM-AREQ22;
+  journal scoping, FM-AREQ23; event forks, FM-AREQ25; how a session is made from the seed), and is
+  not restated here.
+
+An app in `journal` mode is still not a Manager: it gets no Manager claim, its consent comes from
+its own execution profile as any session's does, and its sandbox is its profile's. An app with a
+[child audience](#child-audiences) uses `session`, because a journal is kept beyond the session,
+which rule c forbids.
 
 ### Trigger kinds
 
@@ -434,6 +453,7 @@ fleet     = "none"
 language  = "bg"
 prompt    = "prompts/brain.md"
 talker_instructions = "prompts/talker.md"
+operating_mode = "session"
 execution_profile = "${options.profile}"     # names the brain's agent and model
 characters = "${options.characters}"
 end_phrases = ["край на часа"]
