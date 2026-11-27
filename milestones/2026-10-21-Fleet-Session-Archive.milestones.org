@@ -5848,6 +5848,13 @@ the archived resume).
   the recorded shared crypto executor drift
   (=issues/2026-11-13-hosted-boot-pg-tests-fail-after-the-first-in-a-run-on-origin-agents.org=);
   clippy =-D warnings= clean. Remaining: the measurement run.
+  — 2026-11-27: a segment-format upgrade keeps search available (operator
+  decision 2026-11-26, Encrypted-Chat-History-Database.md "A segment-format
+  upgrade keeps search available", "As built"): a store of format 2 serves
+  at once from both formats' word tables while the server rebuilds it record
+  by record in the background (=history::fts_segment_upgrade=); tests
+  =sds3_segment_format_upgrade= and ah-rest-server's
+  =a_segment_format_upgrade_never_makes_the_index_still_opening=.
 - [ ] Backfill: =ah session import --upload --all= on every host except
   home-pc (home-pc too, if the operator approves). For each host, the
   server's session counts reconcile with the host's store census, with

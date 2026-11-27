@@ -851,7 +851,13 @@ impl Fts5HistoryStore {
             });
         }
         let probes = segments::word_probes(raw, &plan.words, features);
-        let mut conn = self.pool.acquire().await?;
+        let mut pooled = self.pool.acquire().await?;
+        // Every read of the index in one snapshot: while the store is
+        // upgraded from the previous segment format, a batch of the rebuild
+        // that commits between two reads could otherwise hide a record from
+        // both formats' rows (`super::fts_segment_upgrade`).
+        let mut conn = sqlx::Connection::begin(&mut *pooled).await?;
+        let previous = super::fts_segment_upgrade::upgrade_open(&mut conn).await?;
         if probes.is_empty() {
             let rows =
                 recent_entries(&mut conn, org_id, SESSION_SEARCH_SCAN_WITHOUT_TOKENS).await?;
@@ -874,7 +880,9 @@ impl Fts5HistoryStore {
         for probe in &probes {
             let expansion =
                 fts_segments::probe_expansion(&mut conn, features, org_id, probe).await?;
-            rows.push(fts_lookup::probe_rows(&mut conn, features, probe, &expansion).await?);
+            rows.push(
+                fts_lookup::probe_rows(&mut conn, features, probe, &expansion, previous).await?,
+            );
             expansions.push(expansion);
         }
         let scope = fts_lookup::LookupScope {
@@ -888,9 +896,9 @@ impl Fts5HistoryStore {
             Vec::new()
         };
         let phrase_rows = if rows.iter().all(|r| !r.segments().is_empty()) {
-            fts_lookup::phrase_rows(&mut conn, &plan.phrase).await?
+            fts_lookup::phrase_rows(&mut conn, &plan.phrase, previous).await?
         } else {
-            Vec::new()
+            fts_lookup::PhraseRows::default()
         };
         let found = fts_lookup::bounded_candidates(
             &mut conn,
@@ -999,7 +1007,7 @@ async fn suggestions_for_unfound(
     };
     let mut suggestions: Vec<String> = Vec::new();
     for (at, (probe, probe_rows)) in probes.iter().zip(rows).enumerate() {
-        if !fts_lookup::scope_holds_any(conn, &unscoped, &probe_rows.segments()).await? {
+        if !fts_lookup::scope_holds_any(conn, &unscoped, probe_rows).await? {
             if probe.has_trigrams() {
                 for term in fts_segments::suggestions(conn, scope.org_id, &probe.word).await? {
                     if !suggestions.contains(&term) {
@@ -1010,9 +1018,15 @@ async fn suggestions_for_unfound(
             break;
         }
         if at + 1 < probes.len()
-            && fts_lookup::bounded_candidates(conn, &unscoped, &rows[..=at], &[], 0)
-                .await?
-                .is_empty()
+            && fts_lookup::bounded_candidates(
+                conn,
+                &unscoped,
+                &rows[..=at],
+                &fts_lookup::PhraseRows::default(),
+                0,
+            )
+            .await?
+            .is_empty()
         {
             break;
         }

@@ -5480,7 +5480,11 @@ impl SessionStore for DatabaseSessionStore {
         // statement per active session).
         let uncached = {
             let cached = self.session_team_ids.read().await;
-            sessions.keys().filter(|id| !cached.contains_key(*id)).cloned().collect::<Vec<_>>()
+            sessions
+                .keys()
+                .filter(|id| !cached.contains_key(*id))
+                .cloned()
+                .collect::<Vec<_>>()
         };
         let mut read_teams = if uncached.is_empty() {
             HashMap::new()

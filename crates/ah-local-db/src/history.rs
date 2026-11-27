@@ -41,6 +41,7 @@
 
 mod adapter_store;
 pub(crate) mod fts_lookup;
+pub(crate) mod fts_segment_upgrade;
 pub(crate) mod fts_segments;
 pub(crate) mod fts_session_index;
 pub(crate) mod fts_sessions;
@@ -57,6 +58,7 @@ pub mod segments;
 pub mod sessions;
 
 pub use adapter_store::MAX_MESSAGES_PER_CONVERSATION;
+pub use fts_segment_upgrade::SegmentUpgradeStep;
 pub use fts_segments::SegmentIndexReport;
 pub use fts_sessions::OpenRepairReport;
 pub use fts_store::{

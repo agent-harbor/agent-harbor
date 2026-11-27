@@ -2239,8 +2239,8 @@ impl SessionStore {
         let mut scopes = HashMap::with_capacity(session_ids.len());
         let postgres = crate::db_time::conn_is_postgres(tx.as_mut());
         for chunk in session_ids.chunks(CHUNK_SIZE) {
-            let mut sql = "SELECT id, CAST(team_id AS TEXT) AS team_id FROM sessions WHERE "
-                .to_string();
+            let mut sql =
+                "SELECT id, CAST(team_id AS TEXT) AS team_id FROM sessions WHERE ".to_string();
             push_session_list_scope(&mut sql, None, postgres);
             sql.push_str(" AND id IN (");
             sql.push_str(&vec!["?"; chunk.len()].join(", "));
