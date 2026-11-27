@@ -4503,7 +4503,11 @@ the publish job does for an unsigned release.
 
 <!-- Amended 2026-11-26 (BPP-M2u implementation): what republish_tag does with
 a release that was never signed, which the rule left open; failing would fail
-every republish of the repositories until a certificate exists. -->
+every republish of the repositories until a certificate exists. The
+publish job's osslsigncode re-check against Microsoft Identity Verification
+Root 2020, and not republishing a release that was never signed (the job warns
+and uploads nothing): Approved by Zahary Karadjov, 2026-11-27
+(bpp-answers-2026-11-27-amendments.md). -->
 
 Only a release tag's build is configured with the production update feed; dry
 runs and every other build use `_staging/<run id>/windows/`, to which a dry run
@@ -4637,7 +4641,8 @@ with the signing gate's `AH_RELEASE_TAG_RUN`).
 
 <!-- Amended 2026-11-26 (BPP-M2u implementation): a build outside CI has no
 run id; it gets the fixed `_staging/local/` feed the design (question file
-§3.10) named but this paragraph left out. -->
+§3.10) named but this paragraph left out. Approved by Zahary Karadjov, 2026-11-27
+(bpp-answers-2026-11-27-amendments.md). -->
 
 **Checking and installing.** In the packaged app installed by this MSI, unless
 `DISABLE_AUTOUPDATER` is `1` or `true` in the process, user or machine
@@ -4691,7 +4696,9 @@ installed.
 records no InstallLocation, on which the updater's "the installation the
 running app belongs to" and the guard's "the installed product's directory"
 both depend; a deferred action reads only CustomActionData, so the
-directories are collected by an immediate action; and the DLL's package. -->
+directories are collected by an immediate action; and the DLL's package.
+Kept in this spec: Approved by Zahary Karadjov, 2026-11-27
+(bpp-answers-2026-11-27-amendments.md). -->
 
 The guard runs right after `RemoveExistingProducts`, which the MSI schedules
 `afterInstallInitialize`, so the old product is removed inside the same
@@ -4764,7 +4771,9 @@ continues) and Cancel; Cancel ends the uninstall with nothing removed (`1602`).
 "OK and Cancel": a custom action's message box is Windows Installer's
 (MsiProcessMessage, INSTALLMESSAGE_USER), whose button sets are the
 MessageBox ones it supports, and OK/Cancel is the one that fits
-(https://learn.microsoft.com/en-us/windows/win32/api/msiquery/nf-msiquery-msiprocessmessage). --> A silent
+(https://learn.microsoft.com/en-us/windows/win32/api/msiquery/nf-msiquery-msiprocessmessage).
+OK (which continues) and Cancel: Approved by Zahary Karadjov, 2026-11-27
+(bpp-answers-2026-11-27-amendments.md). --> A silent
 
 uninstall (`/qn`) logs the same text and continues. Stopping the processes is
 left to the user, or to a forced destructive uninstall, which this MSI does

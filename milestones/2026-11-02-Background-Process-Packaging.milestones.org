@@ -2841,7 +2841,9 @@
       nothing removed, a silent uninstall logs and continues (exit 0 with in-use files moved aside and removed at restart, 3010 only when a file cannot be moved; corrected to measured, approved by Zahary Karadjov, 2026-11-27), nothing killed.
       Added by the renamed =msiProject.cjs= hook. Implemented 2026-11-27
       (=crates/ah-windows-updater/msi-guard=, =AhGuardPrepare= collecting the
-      directories and the mode; =ARPINSTALLLOCATION= recorded); the hook's
+      directories and the mode; =ARPINSTALLLOCATION= recorded; these guard
+      internals stay in Packaging.md, and the warning's buttons are OK (which
+      continues) and Cancel, both approved by Zahary Karadjov, 2026-11-27); the hook's
       WiX is pinned by =windows_update_contracts= and the mode matrix and
       texts by the crate's tests; the DLL builds on Windows with both exports.
       Ticked when =windows_msi_update_e2e= passes.
@@ -2870,7 +2872,10 @@
       runs upload to =_staging/<run_id>/windows/= and probe it. Implemented
       2026-11-27 (=scripts/windows-update-feed.sh=, the publication rule in
       the upload script, =scripts/verify-windows-msi-authenticode.sh=, jobs
-      =republish-windows= and =stage-windows-dry-run=); ticked when a release
+      =republish-windows= and =stage-windows-dry-run=; the local-build feed
+      =_staging/local/windows=, and the osslsigncode re-check against
+      Microsoft Identity Verification Root 2020 with no republish of a
+      never-signed release, approved by Zahary Karadjov, 2026-11-27); ticked when a release
       dry run passes the staging half.
     - [ ] (i) Channel probe: the =windows/latest/SHA256SUMS= checks
       (=Cache-Control: no-cache=, every named file answers 200) and
