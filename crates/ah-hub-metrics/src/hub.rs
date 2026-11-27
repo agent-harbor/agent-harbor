@@ -74,6 +74,9 @@ pub struct HubMetrics {
     pub job_duration_seconds: Family<Histogram>,
     // The hot paths' known costs (HHP audit X1, X2).
     pub history_loads_total: Family<Counter>,
+    /// Whole-history reads by who made them (HHP-M6): the current task
+    /// context's name, a request's `METHOD /route` or a job's `job <name>`.
+    pub history_load_callers_total: Family<Counter>,
     pub history_load_events_total: Family<Counter>,
     pub process_walks_total: Family<Counter>,
     pub process_walk_duration_seconds: Family<Histogram>,
@@ -253,6 +256,13 @@ impl HubMetrics {
                 &["source"],
                 Counter::default,
             ),
+            history_load_callers_total: Family::new(
+                "ah_hub_history_load_callers_total",
+                "Whole-history reads of a session, by caller: the request (METHOD /route) or job \
+                 that made it, `untracked` outside any.",
+                &["caller"],
+                Counter::default,
+            ),
             topic_history_only_total: Family::new(
                 "ah_hub_topic_history_only_total",
                 "Active-session topics whose followers are served from history only, by reason \
@@ -323,6 +333,7 @@ impl HubMetrics {
             &self.runtime_worker_busy_seconds_total,
             &self.job_duration_seconds,
             &self.history_loads_total,
+            &self.history_load_callers_total,
             &self.history_load_events_total,
             &self.process_walks_total,
             &self.process_walk_duration_seconds,
