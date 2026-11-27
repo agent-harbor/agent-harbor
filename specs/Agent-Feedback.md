@@ -4,6 +4,8 @@ status: Draft
 last_updated: 2026-10-09
 ---
 
+<!-- cspell:ignore prenents implemneted configurators -->
+
 # Agent Feedback Subsystem
 
 This is the single source of truth for how Agent Harbor agents request human
@@ -81,6 +83,88 @@ Every structured type can OPTIONALLY include a content directory with
 images, videos, and rich HTML attachments — those supplement the standard
 controls. `custom_form` REQUIRES a content directory with at minimum an
 `index.html`.
+
+### Related options
+
+☐ Approved by the operator (Zahary Karadjov, 2026-11-27); not built.
+[milestones/2026-11-27-AH-Manager-Questions.milestones.org](../milestones/2026-11-27-AH-Manager-Questions.milestones.org)
+MQ5. The operator: "how the manager prenents a tree or matrix of interconnected options. Our
+own UI may be more sophisticated to what is currently being implemneted in the terminal agent
+harnesses since we have the full power of HTML", and "we should not overly complicate the
+system. We cannot afford to give very detailed instructions to the manager or the
+implementation agents. The system may be complex behind the scenes, but the surface needs to
+be simple."
+
+An `options` request may ask up to four questions together, written the way an agent's own
+question tool writes them: each question has a `header`, the `question` text, `multiSelect`
+and its options, each option a `label` and a `description`. One optional field relates them:
+
+- **`requires`** on an option: the choices it needs, as `"<header>: <label>"`, or a list of
+  them when any one will do. The option can be chosen only when such a choice is made.
+
+```json
+{
+  "type": "options",
+  "questions": [
+    {
+      "header": "Scope",
+      "question": "Where does the retry budget apply?",
+      "options": [
+        { "label": "Per run", "description": "No spec change; …" },
+        { "label": "Fleet-wide", "description": "Adds an FM-AREQ; …" }
+      ]
+    },
+    {
+      "header": "Store",
+      "question": "Where is the budget kept?",
+      "options": [
+        { "label": "In the RunSpec", "description": "…", "requires": "Scope: Per run" },
+        { "label": "On the hub", "description": "…", "requires": "Scope: Fleet-wide" }
+      ]
+    }
+  ]
+}
+```
+
+Everything else happens behind that surface:
+
+- **The server** reads the `requires` as constraints and refuses (`400`) a request in which
+  some option can never be chosen, naming it. It checks each response against them and
+  refuses one that breaks them, naming the requirement. The response gives the chosen
+  labels per header: `{ "answers": { "<header>": ["<label>", ...] } }`.
+- **The WebUI** draws the questions as one decision:
+  - An option whose requirement is not met is disabled, not hidden, with the reason ("needs
+    _Scope: Fleet-wide_"). Choosing it offers to make that choice.
+  - A question none of whose options is available yet is shown once an earlier choice opens
+    it, one level deep.
+  - Two questions in which every option of the second requires options of the first are
+    drawn as a matrix, rows by columns, with the cells that cannot be chosen greyed out.
+  - Each option's description (its implications) and its links show beside it. A
+    workspace path opens in the files sidebar
+    ([WebUI-Terminal-Links.md → TLINK-AREQ3](WebUI-Terminal-Links.md)).
+- **The CLI, the TUI, chat channels and voice** ask the questions in order as numbered
+  questions with lettered options. An option's requirement is read as part of its
+  description, and a question with no option available is skipped.
+- **Why this shape.** Prior art informed it without settling it.
+  - The terminal agents' question tools ask flat, independent questions: Claude Code's
+    `AskUserQuestion` asks 1–4 questions of 2–4 options
+    (<https://code.claude.com/docs/en/agent-sdk/user-input>), and Gemini CLI's `ask_user`
+    (<https://geminicli.com/docs/tools/ask-user/>) and Codex's `request_user_input`
+    (<https://raw.githubusercontent.com/openai/codex/main/codex-rs/protocol/src/request_user_input.rs>)
+    are alike. So `requires` is the one addition an agent learns.
+  - "Requires" is the cross-tree constraint of feature models
+    (<https://en.wikipedia.org/wiki/Feature_model>). A disabled option is explained by the
+    user's own choices, as product configurators explain it
+    (<https://research.ucc.ie/en/publications/explanation-in-product-configuration/>).
+  - The matrix is a two-dimension morphological box with its inconsistent cells removed
+    (<https://www.swemorph.com/ma.html>).
+  - Disable with a reason rather than hide
+    (<https://smart-interface-design-patterns.com/articles/hidden-vs-disabled/>), and reveal
+    follow-up questions one level deep (<https://www.nngroup.com/articles/progressive-disclosure/>,
+    <https://design-system.service.gov.uk/components/radios/>).
+- _Observed by:_ server tests of the impossible-option refusal and the response check;
+  component tests and stories of a two-question tree, a matrix with cells that cannot be
+  chosen, and a reframed question with links and citations; a CLI test of the numbered form.
 
 ## Rich media attachments (for structured types)
 
@@ -918,6 +1002,14 @@ expired    — Timeout reached without a response.
 withdrawn  — Agent or supervisor cancelled the request.
 ```
 
+☐ A withdrawn request records why (`withdrawReason`). `superseded` is the reason the
+server gives a Manager's reframed question (`reframes`, below) whose original question was
+answered another way, or disappeared, before the reframed one was answered: the operator
+answered it in the agent's session or through **Ask the agent's question instead**, or the
+agent moved on or its session ended
+([Manager-Agent.md → A sub-agent's question](Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-areq55);
+approved by the operator (Zahary Karadjov, 2026-11-27); not built).
+
 (`responded` and `answered` are synonyms; the implementation uses
 `answered`. The spec uses `answered` consistently. WebUI components
 treat them as one and the same.)
@@ -1186,6 +1278,16 @@ durable audit trail; the database row is the index.
    selectedOptions: [sidebar]
    Comment: Looks good, ship it.
 ```
+
+☐ A Manager's actions on a question add their own records (approved by the operator
+(Zahary Karadjov, 2026-11-27); not built): `Reframed as fb-…`, `Answered by the Manager`,
+`Passed on by the Manager`, `Proposal by the Manager` and
+`Withdrawn (superseded)`, each with the Manager's event fork's session id.
+
+☐ **A reframed question** is a request a Manager's event fork creates while it evaluates
+an inbox item. The server stamps it with `reframes` (`inboxItemId`, `sessionId`,
+`requestId`), naming that item, and refuses a `reframes` naming any other
+([REST-Service/API.md → Feedback](REST-Service/API.md#feedback)).
 
 A subsequent agent session that reads the milestone file sees the full
 history; the supervisor can quote it in its prompt; the WebUI can render
