@@ -2764,6 +2764,20 @@ test-webui-term-e2e *args: webui-build-libs webui-build-csr
         "{{root-dir}}/scripts/xvfb-run-test.sh" \
         node ../../node_modules/playwright/cli.js test --config=webui-term/playwright.config.ts "$@"
 
+# The phone PWA's fast loop on a real phone (scripts/phone-dev-loop.sh): a dev
+# hub on this host serving the CSR build from disk, reached by a USB phone on
+# another host through one ssh session and `adb reverse`; Playwright drives
+# Chrome on the phone through the forwarded adb server. No gates: they apply
+# when the work lands. Examples: `just phone-dev up --phone-host m4`,
+# `just phone-dev status`, `just phone-dev down`.
+[positional-arguments]
+phone-dev *args:
+    "{{root-dir}}/scripts/phone-dev-loop.sh" "$@"
+
+# Tests of the phone dev loop script (its hub lifecycle and exact commands).
+test-phone-dev-loop:
+    cd "{{root-dir}}" && python3 -m unittest tests/phone_dev_loop_test.py
+
 # M12c (WPAR-AREQ3, WPAR-AREQ4) against a real hub: the WebUI's account switch
 # in a real browser, with the in-process hub, the real remote LLM proxy with two
 # enrolled accounts, the replay provider and the WebUI sidecar that the Rust
