@@ -1051,24 +1051,31 @@ pub async fn awaits_input_of(
     status: SessionStatus,
 ) -> bool {
     let pool = state.db.read_pool().clone();
-    let record = WAIT_ROWS
-        .load(database_scope(state), session_id, move |ids| {
-            Box::pin(async move {
-                match SessionWaitStateStore::get_many(&pool, &ids).await {
-                    Ok(records) => Some(
-                        records
-                            .into_iter()
-                            .map(|record| (record.session_id.clone(), record))
-                            .collect(),
-                    ),
-                    Err(error) => {
-                        tracing::warn!("reading the sessions' wait states failed: {error:#}");
-                        None
-                    }
-                }
-            })
-        })
-        .await;
+    let record = match startup_wait(state, session_id) {
+        Some(known) => known,
+        None => {
+            WAIT_ROWS
+                .load(database_scope(state), session_id, move |ids| {
+                    Box::pin(async move {
+                        match SessionWaitStateStore::get_many(&pool, &ids).await {
+                            Ok(records) => Some(
+                                records
+                                    .into_iter()
+                                    .map(|record| (record.session_id.clone(), record))
+                                    .collect(),
+                            ),
+                            Err(error) => {
+                                tracing::warn!(
+                                    "reading the sessions' wait states failed: {error:#}"
+                                );
+                                None
+                            }
+                        }
+                    })
+                })
+                .await
+        }
+    };
     let Some(record) = record else {
         return false;
     };
@@ -1084,6 +1091,123 @@ pub async fn awaits_input_of(
         // A fold this build cannot read: the row as it is stored.
         Err(_) => record.needs_input,
     }
+}
+
+/// How long after the roster's seed its startup facts are trusted
+/// ([`take_startup_facts`]): the restart's reconnect batch arrives within it.
+pub(crate) const STARTUP_FACTS_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What the hub read of its seeded sessions at startup, for the restart's
+/// reconnect batch (HHP-M6): each card's first read answers from it with no
+/// read at all.
+struct StartupFacts {
+    until: std::time::Instant,
+    /// Each seeded session's wait row (`None`: it has none), dropped when
+    /// the row is written in this process.
+    waits: std::collections::HashMap<String, Option<ah_local_db::SessionWaitStateRecord>>,
+    /// Each seeded session's card cost from its stored usage fold.
+    costs: std::collections::HashMap<String, Option<ah_rest_api_contract::SessionListCost>>,
+    /// The sessions written while the facts were being read: left out.
+    written: std::collections::HashSet<String>,
+}
+
+static STARTUP_FACTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<usize, StartupFacts>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// [`ah_local_db::SessionWaitStateStore::on_row_written`]'s hook: a row
+/// written in this process is no longer a startup fact.
+fn wait_row_written(session_id: &str) {
+    let mut facts = STARTUP_FACTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    for facts in facts.values_mut() {
+        facts.waits.remove(session_id);
+        facts.written.insert(session_id.to_string());
+    }
+}
+
+/// Read the wait rows and card costs of `session_ids` (the roster's seeded
+/// sessions) once, in two reads on the read pool, and trust them for
+/// `window` (HHP-M6, approved by hub-perf-lead: the bounded fact). A row
+/// written in this process drops its fact ([`wait_row_written`], so the
+/// next read reads it). A row written by another process (the daemon, on
+/// the same database) is seen once the window ends, when the cards' reads
+/// go to the coalesced batch read again. A cost needs no hook: after a
+/// session's first fold, its ledger answers first.
+pub(crate) async fn take_startup_facts(
+    state: &crate::state::AppState,
+    session_ids: &[String],
+    window: std::time::Duration,
+) {
+    ah_local_db::SessionWaitStateStore::on_row_written(wait_row_written);
+    if session_ids.is_empty() {
+        return;
+    }
+    let scope = database_scope(state);
+    STARTUP_FACTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(
+        scope,
+        StartupFacts {
+            until: std::time::Instant::now() + window,
+            waits: Default::default(),
+            costs: Default::default(),
+            written: Default::default(),
+        },
+    );
+    let pool = state.db.read_pool();
+    let waits = match SessionWaitStateStore::get_many(pool, session_ids).await {
+        Ok(records) => {
+            let mut waits = session_ids
+                .iter()
+                .map(|id| (id.clone(), None))
+                .collect::<std::collections::HashMap<_, _>>();
+            for record in records {
+                waits.insert(record.session_id.clone(), Some(record));
+            }
+            waits
+        }
+        Err(error) => {
+            tracing::warn!("reading the seeded sessions' wait states failed: {error:#}");
+            Default::default()
+        }
+    };
+    let costs = match ah_local_db::RecordingSummaries::usage_folds(pool, session_ids).await {
+        Ok(folds) => folds
+            .into_iter()
+            .map(|fold| {
+                let cost = crate::recording_summaries::fold_list_cost(fold.usage_fold.as_deref());
+                (fold.session_id, cost)
+            })
+            .collect(),
+        Err(error) => {
+            tracing::warn!("reading the seeded sessions' usage folds failed: {error:#}");
+            Default::default()
+        }
+    };
+    let mut facts = STARTUP_FACTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(facts) = facts.get_mut(&scope) {
+        facts.waits = waits.into_iter().filter(|(id, _)| !facts.written.contains(id)).collect();
+        facts.costs = costs;
+    }
+}
+
+/// `session_id`'s wait row from the startup facts while they are trusted:
+/// `Some(None)` when it has none, `None` when they do not answer.
+fn startup_wait(
+    state: &crate::state::AppState,
+    session_id: &str,
+) -> Option<Option<ah_local_db::SessionWaitStateRecord>> {
+    let facts = STARTUP_FACTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let facts = facts.get(&database_scope(state))?;
+    (std::time::Instant::now() < facts.until).then(|| facts.waits.get(session_id).cloned())?
+}
+
+/// `session_id`'s card cost from the startup facts while they are trusted.
+pub(crate) fn startup_cost(
+    state: &crate::state::AppState,
+    session_id: &str,
+) -> Option<Option<ah_rest_api_contract::SessionListCost>> {
+    let facts = STARTUP_FACTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let facts = facts.get(&database_scope(state))?;
+    (std::time::Instant::now() < facts.until).then(|| facts.costs.get(session_id).cloned())?
 }
 
 /// The watch cards' wait-row reads, coalesced ([`awaits_input_of`]).
@@ -2038,5 +2162,159 @@ mod tests {
         assert!(!advance_recording_in_tx(&mut tx, "s", &stale, None).await.unwrap());
         tx.rollback().await.unwrap();
         assert!(SessionWaitStateStore::get(db.pool(), "s").await.unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod startup_facts_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use ah_rest_api_contract::SessionStatus;
+
+    use super::*;
+
+    /// A hub state on a file database (its read pool apart from its main
+    /// pool), in `dir`.
+    async fn file_state(dir: &std::path::Path) -> crate::state::AppState {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies");
+        let mut state = deps.into_state();
+        let url = format!("sqlite:{}", dir.join("hub.sqlite").display());
+        state.db = Arc::new(
+            ah_local_db::Database::open(&url, &Default::default())
+                .await
+                .expect("a file database"),
+        );
+        state.session_store = Arc::new(crate::models::DatabaseSessionStore::new(Arc::clone(
+            &state.db,
+        )));
+        state
+    }
+
+    /// A running session's wait row, written as another process would:
+    /// plain SQL, which no hook sees.
+    async fn write_row_elsewhere(state: &crate::state::AppState, id: &str, needs_input: bool) {
+        sqlx::query(
+            "INSERT INTO session_wait_state (session_id, org_id, needs_input, status, fold, \
+             fold_version, origin, updated_at) VALUES (?, ?, ?, 'running', '{}', 0, 'test', \
+             '2026-11-28T00:00:00Z') ON CONFLICT(session_id) DO UPDATE SET \
+             needs_input = excluded.needs_input",
+        )
+        .bind(id)
+        .bind(ah_local_db::DEFAULT_TENANT_ID)
+        .bind(i64::from(needs_input))
+        .execute(state.db.pool())
+        .await
+        .expect("a wait row");
+    }
+
+    async fn hold(pool: &sqlx::AnyPool) -> Vec<sqlx::pool::PoolConnection<sqlx::Any>> {
+        let mut held = Vec::new();
+        for _ in 0..pool.options().get_max_connections() {
+            held.push(pool.acquire().await.expect("a connection"));
+        }
+        held
+    }
+
+    const AT_ONCE: Duration = Duration::from_millis(100);
+
+    async fn waits(state: &crate::state::AppState, id: &str) -> bool {
+        awaits_input_of(state, id, SessionStatus::Running).await
+    }
+
+    /// HHP-M6: within the window, the seeded sessions' wait rows come from
+    /// the startup facts with no read: every connection of both pools held,
+    /// a waiting session and one without a row answer at once. Revert check:
+    /// a session the facts do not hold waits for the read pool.
+    ///
+    /// @tag ah-rest-server
+    /// @tag performance
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn startup_facts_answer_with_no_read_within_the_window() {
+        let tmp = tempfile::tempdir().expect("a temporary directory");
+        let state = file_state(tmp.path()).await;
+        write_row_elsewhere(&state, "facts-waiting", true).await;
+        write_row_elsewhere(&state, "facts-not-held", true).await;
+        let ids = vec!["facts-waiting".to_string(), "facts-no-row".to_string()];
+        take_startup_facts(&state, &ids, STARTUP_FACTS_WINDOW).await;
+        let _main = hold(state.db.pool()).await;
+        let _read = hold(state.db.read_pool()).await;
+        assert!(
+            tokio::time::timeout(AT_ONCE, waits(&state, "facts-waiting"))
+                .await
+                .expect("no read"),
+            "the waiting session's fact"
+        );
+        assert!(
+            !tokio::time::timeout(AT_ONCE, waits(&state, "facts-no-row"))
+                .await
+                .expect("no read"),
+            "no row: not waiting"
+        );
+        assert!(
+            tokio::time::timeout(AT_ONCE, waits(&state, "facts-not-held")).await.is_err(),
+            "a session the facts do not hold reads its row"
+        );
+    }
+
+    /// HHP-M6: a row written in this process (through `upsert_in_tx`) is no
+    /// longer a startup fact: the next read reads the row and sees the write.
+    ///
+    /// @tag ah-rest-server
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn an_in_process_write_drops_the_startup_fact() {
+        let tmp = tempfile::tempdir().expect("a temporary directory");
+        let state = file_state(tmp.path()).await;
+        write_row_elsewhere(&state, "facts-written", true).await;
+        take_startup_facts(&state, &["facts-written".to_string()], STARTUP_FACTS_WINDOW).await;
+        assert!(waits(&state, "facts-written").await, "the fact: waiting");
+        let mut record =
+            SessionWaitStateStore::get_many(state.db.pool(), &["facts-written".to_string()])
+                .await
+                .expect("read")
+                .pop()
+                .expect("the row");
+        record.needs_input = false;
+        let mut tx = state.db.pool().begin().await.expect("a transaction");
+        SessionWaitStateStore::upsert_in_tx(&mut tx, &record).await.expect("the write");
+        tx.commit().await.expect("commit");
+        assert!(
+            startup_wait(&state, "facts-written").is_none(),
+            "the fact is dropped"
+        );
+        assert!(!waits(&state, "facts-written").await, "the row as written");
+    }
+
+    /// HHP-M6: another process's write (plain SQL, no hook) may be served
+    /// stale within the window, and is seen once the window ends, when the
+    /// cards read their rows again.
+    ///
+    /// @tag ah-rest-server
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn after_the_window_another_connections_write_is_seen() {
+        let tmp = tempfile::tempdir().expect("a temporary directory");
+        let state = file_state(tmp.path()).await;
+        write_row_elsewhere(&state, "facts-elsewhere", true).await;
+        let window = Duration::from_millis(200);
+        take_startup_facts(&state, &["facts-elsewhere".to_string()], window).await;
+        write_row_elsewhere(&state, "facts-elsewhere", false).await;
+        assert!(
+            waits(&state, "facts-elsewhere").await,
+            "within the window, the fact (bounded staleness)"
+        );
+        tokio::time::sleep(window + Duration::from_millis(50)).await;
+        assert!(
+            !waits(&state, "facts-elsewhere").await,
+            "after the window, the row as the other connection wrote it"
+        );
     }
 }

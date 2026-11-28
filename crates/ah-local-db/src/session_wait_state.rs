@@ -145,6 +145,9 @@ const COLUMNS: &str = "session_id, org_id, team_id, state, state_source, state_s
     sources, status, fold, fold_version, origin, store_seq, recording_seq, route, alive, \
     runner_lease_until, manager_due_at, wait_source, version, updated_at";
 
+/// [`SessionWaitStateStore::on_row_written`]'s hook.
+static ROW_WRITTEN: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+
 /// How many ids one `IN (…)` lists: well under SQLite's default bound of 999
 /// parameters (<https://www.sqlite.org/limits.html#max_variable_number>).
 const IN_CHUNK: usize = 400;
@@ -215,12 +218,24 @@ impl SessionWaitStateStore {
         row.as_ref().map(Self::map).transpose()
     }
 
+    /// Call `hook` with the session id of every row written through
+    /// [`Self::upsert_in_tx`] from now on, before the write and whether or
+    /// not its transaction commits (HHP-M6: a reader that trusts a row it
+    /// read earlier drops it and reads the row again). The first hook set
+    /// is kept.
+    pub fn on_row_written(hook: fn(&str)) {
+        let _ = ROW_WRITTEN.set(hook);
+    }
+
     /// Write `record`, replacing the session's row, inside the caller's
     /// transaction. `updated_at` is set to the database's now.
     pub async fn upsert_in_tx(
         conn: &mut AnyConnection,
         record: &SessionWaitStateRecord,
     ) -> crate::Result<()> {
+        if let Some(hook) = ROW_WRITTEN.get() {
+            hook(&record.session_id);
+        }
         let now = crate::db_time::db_now_conn(conn).await?;
         // `version` only grows, across a delete and a re-insert too: an
         // update takes the larger of the old value plus one and now in

@@ -468,6 +468,13 @@ pub async fn seed(state: &crate::state::AppState) {
     topics.roster.begin_seeding();
     let seeded = seed_topics(state, &topics).await;
     topics.roster.end_seeding(seeded.is_some());
+    if seeded.is_some() {
+        // HHP-M6: the seeded sessions' wait rows and card costs, read once
+        // for the restart's reconnect batch.
+        let ids = topics.snapshot().iter().map(|topic| topic.id().to_string()).collect::<Vec<_>>();
+        crate::wait_state::take_startup_facts(state, &ids, crate::wait_state::STARTUP_FACTS_WINDOW)
+            .await;
+    }
     if let Some((rows, recordings)) = seeded {
         tracing::info!(
             rows,

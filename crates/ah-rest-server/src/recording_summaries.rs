@@ -2097,6 +2097,9 @@ pub(crate) async fn card_cost_of(
     if let Some(cost) = known {
         return cost;
     }
+    if let Some(cost) = crate::wait_state::startup_cost(state, session_id) {
+        return cost;
+    }
     // Coalesced with the other cards that open at once (the restart batch):
     // one usage_folds read on the read pool for all of them.
     let pool = state.db.read_pool().clone();
@@ -2134,7 +2137,9 @@ static CARD_COSTS: std::sync::LazyLock<
 > = std::sync::LazyLock::new(Default::default);
 
 /// The list cost of a stored usage fold (its totals), as [`row_list_cost`].
-fn fold_list_cost(usage_fold: Option<&str>) -> Option<ah_rest_api_contract::SessionListCost> {
+pub(crate) fn fold_list_cost(
+    usage_fold: Option<&str>,
+) -> Option<ah_rest_api_contract::SessionListCost> {
     let stored: StoredUsageFold = serde_json::from_str(usage_fold?).ok()?;
     UsageFoldState {
         totals: stored.totals,
