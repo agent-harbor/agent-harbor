@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: provisional
+  :status: open
   :recorded: 2026-11-28
   :observed_in: agent-harbor @ 63b049eee
   :area: specs/Proposed-Database-Schema.md, specs/Hosted-Tenant-Isolation.md, specs/Database-Promotion-Gates.md, specs/Superseded-Models.md
@@ -13,7 +13,8 @@
 
 * Observed
 
-  Found by reading specs. Nothing was run at filing.
+  Found by reading specs, then demonstrated by a comparison over them
+  (§ "Confirmation").
 
   =specs/Proposed-Database-Schema.md= presents itself as the schema to build.
   § "Overview" (lines 5-7 at 63b049eee): "This document proposes a
@@ -113,12 +114,46 @@
 
 * Confirmation
 
-  Not yet confirmed. Owning repository: agent-harbor. The finding is about
-  documents only, so a comparison over them demonstrates it: from the
-  repository root, print the proposal's =task_launch_params= and migration
-  lines beside the placement transaction and rule 1, and show that
-  =Superseded-Models.md= names no such model and the proposal has no
-  banner. Assertion 1: the proposal drops =task_launch_params= while
-  =Hosted-Tenant-Isolation.md= writes it in =place_session=. Assertion 2: the
-  proposal drops all migrations while rule 1 forbids it outside a flatten.
-  Assertion 3: no retirement marker exists. Exact text match; any platform.
+  Confirmed 2026-11-28 by a comparison over the documents at agent-harbor
+  =63b049eee= (=agents=), Linux. It prints the proposal's
+  =task_launch_params= merge and its "drop all existing migrations" step
+  beside the placement transaction that writes a =task_launch_params= row and
+  rule 1 that forbids deleting a frozen migration, then counts the
+  retirement markers: none. The implemented genesis creates the table it
+  would drop (=crates/ah-local-db/migrations/20260921000001_genesis.up.sql=
+  line 1511: "CREATE TABLE task_launch_params ("). The check fails while all
+  four groups print and the two counts are 0; it passes once the proposal
+  agrees with the placement and rule 1, or is marked retired. Run from the
+  repository root:
+
+  #+begin_src bash
+  cd specs
+  echo "--- Proposed-Database-Schema.md: task_launch_params and migration strategy"
+  grep -n -E 'Merge `task_launch_params`|^\| `task_launch_params`|Drop all existing migrations' Proposed-Database-Schema.md
+  echo "--- Hosted-Tenant-Isolation.md: placement writes task_launch_params"
+  grep -n -A1 'The `sessions` row, its `task_launch_params` row' Hosted-Tenant-Isolation.md
+  echo "--- Database-Promotion-Gates.md rule 1"
+  grep -n -A2 'never changes version, name or' Database-Promotion-Gates.md
+  echo "--- retirement marker: Superseded-Models.md rows naming the proposal; banner in the proposal"
+  grep -c 'Proposed-Database-Schema' Superseded-Models.md || true
+  grep -c -i -E 'superseded|Superseded-Models' Proposed-Database-Schema.md || true
+  #+end_src
+
+  Output:
+
+  #+begin_example
+  --- Proposed-Database-Schema.md: task_launch_params and migration strategy
+  17:- Merge `task_launch_params` into `tasks`
+  704:| `task_launch_params` | Merged into `tasks` table                                                          |
+  720:1. **Drop all existing migrations** - Replace with single unified schema
+  --- Hosted-Tenant-Isolation.md: placement writes task_launch_params
+  926:The `sessions` row, its `task_launch_params` row and its
+  927-`hosted_executor_assignments` row commit in one signed transaction of the
+  --- Database-Promotion-Gates.md rule 1
+  41:   [freeze set](#the-freeze-set) never changes version, name or normalized
+  42-   SQL, and is never deleted, except by a registered flatten. Migrations reach `stable`
+  43-   only through `dev`: every migration file in the head of a pull request into
+  --- retirement marker: Superseded-Models.md rows naming the proposal; banner in the proposal
+  0
+  0
+  #+end_example
