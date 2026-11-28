@@ -407,12 +407,17 @@ async fn a_move_is_announced_at_once_on_the_movers_streams_only() {
 
     // Prev from a cursor never moved lands on the last item; the other
     // user's first Next lands on the first, so the two moves differ.
-    let pressed = tokio::time::Instant::now();
     let (_, answer) = hub.press("default", "prev", None, None).await;
+    // Timed from the answer, not from the press: the press reads and ranks
+    // the inbox, which on a loaded host takes seconds and is not what is
+    // under test. The server publishes the move before it writes the answer,
+    // so the frame is due at once; one coalesced behind the stream's inbox
+    // reads would wait 250 ms and up to the one-second least interval.
+    let answered = tokio::time::Instant::now();
     let frame = mine.until(&mut log, |frame| frame.data["cursors"].is_array()).await;
     log.line(format!(
-        "announced after {:?}: {}",
-        pressed.elapsed(),
+        "announced {:?} after the answer: {}",
+        answered.elapsed(),
         frame.data
     ));
     assert_eq!(frame.event, "changed");
@@ -430,9 +435,9 @@ async fn a_move_is_announced_at_once_on_the_movers_streams_only() {
     );
     // At once: not behind the inbox read's coalescing and least interval.
     assert!(
-        pressed.elapsed() < Duration::from_millis(900),
-        "announced in {:?}",
-        pressed.elapsed()
+        answered.elapsed() < Duration::from_millis(900),
+        "announced {:?} after the answer",
+        answered.elapsed()
     );
 
     // The other user's stream says nothing of it: its next cursor frame is
@@ -720,4 +725,163 @@ impl Frames {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Fleet scenarios (FES-M13's third deliverable): the mock server serves the
+// cursors over a fleet scenario's inbox (`specs/Scenario-Format.md` § Fleet
+// scenarios), so a front-end's tests can press Next and Prev against it.
+// ---------------------------------------------------------------------------
+
+/// The fleet runs at half the speed it is written: its items enter between
+/// 0.5 s and 1 s, and the TUI session is removed at 60 s.
+const FLEET_SPEED: f64 = 0.5;
+
+/// When `inbox_walk.yaml` removes the TUI session, in scenario milliseconds.
+const FLEET_REMOVAL_MS: u64 = 120_000;
+
+/// The mock server playing `tests/scenarios/fleet/<name>.yaml`, as a [`Device`].
+async fn mock_fleet(name: &str) -> (Device, tokio::task::JoinHandle<()>) {
+    use ah_rest_server::mock_dependencies::{MockServerDependencies, ScenarioPlaybackOptions};
+    let scenario = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/scenarios/fleet")
+        .join(format!("{name}.yaml"));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    drop(listener);
+    let config = ServerConfig {
+        bind_addr: addr,
+        ..Default::default()
+    };
+    let playback = ScenarioPlaybackOptions {
+        speed_multiplier: FLEET_SPEED,
+        ..ScenarioPlaybackOptions::with_files(vec![scenario])
+    };
+    let deps = MockServerDependencies::with_options(config.clone(), playback)
+        .await
+        .expect("mock dependencies");
+    let server = ah_rest_server::Server::with_state(config, deps.into_state())
+        .await
+        .expect("server");
+    let handle = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+    let base = format!("http://{addr}/api/v1");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while reqwest::get(format!("{base}/healthz"))
+        .await
+        .map_or(true, |r| !r.status().is_success())
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the mock did not come up"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The mock takes no credentials, so none are sent.
+    (
+        Device {
+            base,
+            key: String::new(),
+            client: reqwest::Client::new(),
+        },
+        handle,
+    )
+}
+
+impl Device {
+    /// The mock's fleet time (`GET /__mock__/state`, at the server root).
+    async fn fleet_clock_ms(&self) -> u64 {
+        let root = self.base.trim_end_matches("/api/v1");
+        let state: Value = self
+            .client
+            .get(format!("{root}/__mock__/state"))
+            .send()
+            .await
+            .expect("mock state")
+            .json()
+            .await
+            .expect("mock state JSON");
+        state["fleet"]["clockMs"].as_u64().expect("the mock plays a fleet")
+    }
+
+    /// The inbox's order once it lists exactly `count` items.
+    async fn order_of(&self, count: usize, limit: Duration) -> Vec<String> {
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            let order = ids(&self.inbox(None, None).await["items"]);
+            if order.len() == count {
+                return order;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the inbox lists {count} items: {order:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_mock_serves_the_cursors_over_a_fleet_scenarios_inbox() {
+    use ah_rest_server::inbox_cursors::{Direction, Walk, step};
+    let mut log = TestLog::new("mock_fleet_walk");
+    let (mock, handle) = mock_fleet("inbox_walk").await;
+    let order = mock.order_of(3, Duration::from_secs(20)).await;
+    log.line(format!("order: {order:?}"));
+    for (item, session) in order.iter().zip(["s-webui", "s-tui", "s-cli"].iter().cycle()) {
+        log.line(format!(
+            "{item} (a fleet session: {session}, in some order)"
+        ));
+    }
+
+    // Two presses of Next walk the fleet's inbox in its order.
+    let (status, first) = mock.press("default", "next", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let (_, second) = mock.press("default", "next", None, None).await;
+    assert_eq!(
+        [landed(&first), landed(&second)],
+        [Some(order[0].clone()), Some(order[1].clone())]
+    );
+
+    // The presses came before the removal, which is what the rest of the
+    // test relies on. The fleet clock starts while the mock is still being
+    // built, so on a slow host that is checked rather than assumed.
+    let clock_ms = mock.fleet_clock_ms().await;
+    log.line(format!("fleet clock after the presses: {clock_ms} ms"));
+    assert!(
+        clock_ms < FLEET_REMOVAL_MS,
+        "the mock took until {clock_ms} ms of fleet time to answer two presses, past the \
+         removal at {FLEET_REMOVAL_MS} ms: this host is too slow for inbox_walk.yaml"
+    );
+
+    // The fleet removes the TUI session at 120 s (60 s here): its item leaves.
+    let after = mock.order_of(2, Duration::from_secs(120)).await;
+    let gone = order.iter().find(|id| !after.contains(id)).expect("an item left").clone();
+    assert!(
+        gone.starts_with("s-tui@"),
+        "the removed item is the TUI session's: {gone}"
+    );
+
+    // Prev follows the rules over the inbox as it is now: items that left
+    // are skipped and discarded, and the cursor on one is on nothing.
+    let walk = Walk {
+        item_id: Some(order[1].clone()),
+        visited: vec![order[0].clone()],
+        lap_start: 0,
+        version: 2,
+    };
+    let expected = step(&walk, &after, Direction::Prev).expect("somewhere to go");
+    let (_, back) = mock.press("default", "prev", None, None).await;
+    log.line(format!("prev after {gone} left: {back}"));
+    assert_eq!(landed(&back), expected.item_id);
+    assert_eq!(back["visitedDepth"], expected.visited.len());
+    assert!(
+        ids(&back["ahead"]["next"])
+            .iter()
+            .chain(ids(&back["ahead"]["prev"]).iter())
+            .all(|id| id != &gone),
+        "ahead never names an item that left"
+    );
+    handle.abort();
 }
