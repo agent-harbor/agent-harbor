@@ -62,3 +62,13 @@ The operator waived the protocol's rule 2 ("Gemini memory off, then the `PR-M-GM
 - Effect: `experiment/gemini-isolation.txt` records `memory-setting: on (operator-waived)`; `run_cell.py` accepts that and needs no marker fields (120 tests, mutation-checked).
 - Cost the operator accepted: with memory on, an earlier review or a planted defect could colour a later Gemini answer, so Gemini cells are less independent than ChatGPT cells. Every scored Gemini cell carries this confounder note, and a Gemini-versus-ChatGPT comparison is read with it.
 - `PR-M-GM` is optional now. It can still run, only to measure carry-over; its result is not a precondition.
+
+## S12 The review loop (operator, 2026-11-28)
+
+"In general, we aim to confirm, improve the spec (the spec should describe only the ideal design of the products, see our spec writing guides in agent harbor's ah-lib), produce issues or milestones plans for the fix (these describe how we get from the current state to the desired state) and then we can repeat the review on the improved spec (without mentioning the previous version - clean state reviews tend to produce better results). Confirmation is a critical step before updating the specs. The implementation work can also be started once the plans are in place, but it's less crucial." Also: "You can also fan out the confirmation of the findings across the fleet to keep something like a pipeline going."
+
+- Order per finding: confirm (checker, then confirmer where a test can show it) -> improve the spec (ideal design only, never a history of the old text) -> issue or milestones plan for the gap from today's state -> optional implementation -> a clean-state re-review of the improved spec.
+- Nothing edits a spec before the finding is confirmed.
+- Re-review prompts never mention earlier rounds or findings (the first-round prompts already follow this; `make_prompts.py` refuses priming words).
+- Confirmation is fanned out over fleet hosts as reviews finish: `tools/make_filing_packages.py` cuts per-project batches, each batch is one fleet session (briefs in `experiment/filing-briefs/`).
+- The unconfirmed-issue bound (guide default 10 per project) still applies to what is filed as `provisional` at once; findings beyond it wait in the batch's `deferred` list.
