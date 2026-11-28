@@ -81,10 +81,24 @@ def test_the_bulgarian_hint_is_the_bulgarian_tests_own():
     fixture = (POC / "bulgarian" / "fixture.py").read_text()
     hint = re.search(r'^BG_HINT = "(.*)"$', fixture, re.M).group(1)
     assert BG_STT_HINT == hint
-    # The prompt is the test's "ids+bg": the identifier list, ". ", the hint.
-    assert BULGARIAN.stt_prompt(IDS) == f"{', '.join(IDS)}. {hint}"
-    assert BULGARIAN.stt_prompt([]) == hint
     assert ENGLISH.stt_prompt(IDS) == ", ".join(IDS) and ENGLISH.stt_prompt([]) is None
+
+
+def test_the_bulgarian_stt_prompt_is_the_adopted_glossary_prompt():
+    """The real-voice comparison's winner, adopted 2026-11-28 by Zahary Karadjov
+    (../bulgarian/realvoice/results/2026-11-28-bg-realvoice.md): with no brief identifiers the
+    prompt is the registered glossary prompt, byte for byte."""
+    prereg = json.loads((POC / "bulgarian" / "realvoice" / "prereg.json").read_text(encoding="utf-8"))
+    assert BULGARIAN.stt_prompt([]) == prereg["prompts"]["glossary"]
+    assert BULGARIAN.stt_prompt([]).startswith(BG_STT_HINT + " ")
+
+
+def test_with_brief_identifiers_the_glossary_names_come_first_so_whisper_drops_them_first():
+    # faster-whisper keeps a prompt's last 223 tokens; the identifiers and the hint end the
+    # prompt, so a long prompt loses glossary names, never the brief's identifiers or the hint.
+    p = BULGARIAN.stt_prompt(IDS)
+    assert p.endswith(f"{', '.join(IDS)}. {BG_STT_HINT}")
+    assert p.startswith("Session Status, ") and BG_STT_HINT not in p[: -len(BG_STT_HINT)]
 
 
 @pytest.mark.parametrize("text, ends", [
@@ -200,7 +214,8 @@ async def test_the_talkers_stt_and_tts_requests_carry_the_bulgarian_settings():
         seen = await collect(t)
         sent = s.stt_bodies[0]
         assert sent["language"] == "bg" and sent["model"] == "Systran/faster-whisper-large-v3"
-        assert sent["prompt"] == f"{', '.join(IDS)}. {BG_STT_HINT}"
+        assert sent["prompt"] == BULGARIAN.stt_prompt(IDS)  # the adopted glossary prompt, ids and hint last
+        assert sent["prompt"].endswith(f"{', '.join(IDS)}. {BG_STT_HINT}")
         assert s.chat_bodies[0]["messages"][0]["content"] == BULGARIAN.instructions("Harbor")
         assert s.chat_bodies[0]["messages"][-1] == {"role": "user", "content": "Има ли провален тест?"}
         assert s.tts_texts == ["Не, нищо не се е провалило.", "Чака на опашката."]

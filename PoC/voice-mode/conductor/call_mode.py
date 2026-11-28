@@ -256,6 +256,7 @@ class CallLanguage:
     next_item: Callable[[int, int], str]
     so_far: Callable[[list, int, int], str]
     stt_hint: str | None = None  # appended to the identifier prompt for STT (stt_prompt)
+    stt_glossary: str | None = None  # term names the STT prompt carries (stt_prompt)
     stt_language: str = "en"  # the language STT is pinned to
 
     def opening(self, kind: str) -> str:
@@ -264,10 +265,26 @@ class CallLanguage:
         return self.openings[kind]
 
     def stt_prompt(self, ids) -> str | None:
-        """The STT prompt for a call with these identifiers: the identifier list
-        (screen.stt_prompt), then the language's hint, as the Bulgarian test's
-        "ids+bg" prompt (../bulgarian/fixture.group_prompts)."""
+        """The STT prompt for a call with these identifiers.
+
+        Without a glossary: the identifier list (screen.stt_prompt), then the
+        language's hint, as the Bulgarian test's "ids+bg" prompt
+        (../bulgarian/fixture.group_prompts).
+
+        With a glossary (Bulgarian, adopted 2026-11-28 from the real-voice
+        comparison, ../bulgarian/realvoice/): with no identifiers, the hint
+        then the glossary names, the measured prompt byte for byte. With
+        identifiers, the names come first, then the identifiers and the hint:
+        faster-whisper keeps only a prompt's last 223 tokens
+        (https://github.com/SYSTRAN/faster-whisper/blob/master/faster_whisper/transcribe.py,
+        get_prompt), so a prompt that is too long loses glossary names, never
+        the brief's identifiers or the hint. That combination was not measured;
+        building the prompt from the brief's own terms is the next comparison."""
         prompt = stt_prompt(list(ids)) if ids else None
+        if self.stt_glossary and self.stt_hint:
+            if prompt:
+                return f"{self.stt_glossary}. {prompt}. {self.stt_hint}"
+            return f"{self.stt_hint} {self.stt_glossary}"
         if not self.stt_hint:
             return prompt
         return f"{prompt}. {self.stt_hint}" if prompt else self.stt_hint
@@ -294,7 +311,8 @@ BULGARIAN = CallLanguage(
     end=lambda t: wants_to_end(t) or (bool(t) and _END_BG.search(t.strip()) is not None),
     next=lambda t: wants_next(t) or (bool(t) and _NEXT_BG.match(t.strip()) is not None),
     promise=(PROMISE_BG, PROMISE), next_item=talker_prompts_bg.bg_next_item_text,
-    so_far=talker_prompts_bg.bg_so_far_text, stt_hint=talker_prompts_bg.BG_STT_HINT, stt_language="bg")
+    so_far=talker_prompts_bg.bg_so_far_text, stt_hint=talker_prompts_bg.BG_STT_HINT,
+    stt_glossary=talker_prompts_bg.BG_STT_GLOSSARY, stt_language="bg")
 LANGUAGES = {"en": ENGLISH, "bg": BULGARIAN}
 
 

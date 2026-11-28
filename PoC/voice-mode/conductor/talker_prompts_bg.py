@@ -33,6 +33,21 @@ ones. Standard library only.
 # ../bulgarian/fixture.BG_HINT, results/2026-11-26-bulgarian.md). Kept equal
 # to it by tests/test_bg_cascade.py.
 BG_STT_HINT = "Говорим на български, а имената от кода пишем на латиница."
+# The glossary's term names for the STT prompt: the Bulgarian real-voice comparison's winner,
+# "large-v3|glossary" (../bulgarian/realvoice/prereg.json, prompts.glossary, is BG_STT_HINT + " " +
+# this, 223 Whisper tokens), adopted 2026-11-28 by Zahary Karadjov (relayed by voice-mgr):
+# specs/Glossary.md's term names in file order, as many as fit (realvoice.glossary_prompt).
+BG_STT_GLOSSARY = (
+    "Session Status, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, "
+    "Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, "
+    "Log Event, Activity Card, Activity Row, Input Command, Active branch, Initiative, Hero Card, "
+    "Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, "
+    "Implementation Agent, Auditor, Supervisor, Reviewer, Persistent Agent, Fleet Manager, "
+    "Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, "
+    "Enabled Practice, Semantic Index, Agent Memory, Memory Category, Heartbeat, Dreaming Session, "
+    "Workspace Knowledge Base, Memory Consolidation, Workspace Index, Manager Journal, "
+    "Communication Channel, Voice Channel, Call Brief, Urgent Call"
+)
 
 BG_TALKER_INSTRUCTIONS_WITH_BRIEF = """Ти си {name}, гласът на мениджъра на Agent Harbor на потребителя, в разговор на живо. Всичко, което казваш, се чува, затова всеки отговор е кратък и естествен: едно или две изречения, без списъци и без Markdown. Говори само на български, дори когато брифът или бележките са на английски.
 
