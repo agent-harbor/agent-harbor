@@ -2406,7 +2406,10 @@ mod tests {
             ..Fold::default()
         };
         let row = row_of("sess", &fold, &position(), 0);
-        assert_eq!(fold_of(&row).expect("parses").checkpoint_cursor, Some(cursor));
+        assert_eq!(
+            fold_of(&row).expect("parses").checkpoint_cursor,
+            Some(cursor)
+        );
     }
 
     /// A directory that cannot be listed is not an empty one: the backfill
@@ -2729,10 +2732,7 @@ mod tests {
                 registry
                     .write_event(
                         "long",
-                        &ah_rest_api_contract::SessionEvent::status(
-                            SessionStatus::Running,
-                            50_000,
-                        ),
+                        &ah_rest_api_contract::SessionEvent::status(SessionStatus::Running, 50_000),
                         5,
                     )
                     .expect("mirrored event");
@@ -2751,7 +2751,10 @@ mod tests {
         let path = ahr_events::events_ahr_path(tmp.path(), "long");
         let whole = ahr_events::read_session_events_after(&path, 0, Some(9_899), usize::MAX)
             .expect("whole decode");
-        assert_eq!(whole.decoded, 10_001, "premise: the whole decode reads every event");
+        assert_eq!(
+            whole.decoded, 10_001,
+            "premise: the whole decode reads every event"
+        );
         let read =
             ahr_events::session_events_after(&db, tmp.path(), "long", Some(9_899), usize::MAX)
                 .await
@@ -2793,10 +2796,7 @@ mod tests {
                 registry
                     .write_event(
                         "old",
-                        &ah_rest_api_contract::SessionEvent::status(
-                            SessionStatus::Running,
-                            90_000,
-                        ),
+                        &ah_rest_api_contract::SessionEvent::status(SessionStatus::Running, 90_000),
                         900,
                     )
                     .expect("mirrored event");

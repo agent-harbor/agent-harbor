@@ -2718,8 +2718,9 @@ pub fn read_session_events_after(
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(read),
         Err(error) => {
-            return Err(anyhow::Error::new(error)
-                .context(format!("opening {}", events_ahr_path.display())));
+            return Err(
+                anyhow::Error::new(error).context(format!("opening {}", events_ahr_path.display()))
+            );
         }
     };
     let len = file
@@ -2752,10 +2753,8 @@ pub fn read_session_events_after(
         };
         let mut full = false;
         let events = &mut read.events;
-        let decoded = visit_block_session_events(
-            events_ahr_path,
-            block_events,
-            &mut |event_idx, event| {
+        let decoded =
+            visit_block_session_events(events_ahr_path, block_events, &mut |event_idx, event| {
                 if after.is_some_and(|after| event_idx <= after) {
                     return;
                 }
@@ -2764,8 +2763,7 @@ pub fn read_session_events_after(
                 } else {
                     full = true;
                 }
-            },
-        );
+            });
         read.decoded += decoded;
         if full {
             read.more = true;
