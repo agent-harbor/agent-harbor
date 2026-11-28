@@ -24,8 +24,8 @@
 
 use ah_extensions::builtin::{CategorizedExtension, ExtensionSource, InstalledWithBuiltins};
 use ah_extensions::schema::{
-    DEPARTMENT_PRESET_CATEGORY, ExtraManifest, ExtraOption, OptionValue, SAAS_CONNECTOR_CATEGORY,
-    WORKSPACE_TEMPLATE_CATEGORY,
+    DEPARTMENT_PRESET_CATEGORY, ExtensionManifest, ExtensionOption, OptionValue,
+    SAAS_CONNECTOR_CATEGORY, WORKSPACE_TEMPLATE_CATEGORY,
 };
 use ah_org_context::AutonomyMode;
 use ah_rest_api_contract::connector_catalog::ExtensionCategoryCatalogResponse;
@@ -52,7 +52,7 @@ fn option_default(value: &OptionValue) -> String {
     value.as_interpolation_string()
 }
 
-fn option_node(option: &ExtraOption) -> TemplateOptionNode {
+fn option_node(option: &ExtensionOption) -> TemplateOptionNode {
     TemplateOptionNode {
         key: option.key.clone(),
         option_type: option.option_type.token().to_string(),
@@ -69,7 +69,7 @@ fn option_node(option: &ExtraOption) -> TemplateOptionNode {
 /// manifest validation, so this is a defence, not an expected branch).
 pub fn template_extension(
     name: &str,
-    manifest: &ExtraManifest,
+    manifest: &ExtensionManifest,
     source: &ExtensionSource,
 ) -> Option<WorkspaceTemplateExtension> {
     let spec = manifest.workspace_template.as_ref()?;
@@ -179,7 +179,7 @@ const SERVED_CATEGORIES: &str = "workspace-template, saas-connector or departmen
     path = "/api/v1/extensions",
     params(("category" = Option<String>, Query, description = "The Extension category: `workspace-template`, `saas-connector` or `department-preset`; without it, every offered Extension")),
     responses(
-        (status = 200, description = "Without a category, an ExtrasListResponse listing every offered Extension and its enablement; with one, the installed and built-in Extensions of the category: a WorkspaceTemplateCatalogResponse for `workspace-template`, a ConnectorCatalogResponse for `saas-connector` and `department-preset`", body = ExtensionCategoryCatalogResponse),
+        (status = 200, description = "Without a category, an ExtensionsListResponse listing every offered Extension and its enablement; with one, the installed and built-in Extensions of the category: a WorkspaceTemplateCatalogResponse for `workspace-template`, a ConnectorCatalogResponse for `saas-connector` and `department-preset`", body = ExtensionCategoryCatalogResponse),
         (status = 400, description = "A category that is not served")
     ),
     tag = "extras"

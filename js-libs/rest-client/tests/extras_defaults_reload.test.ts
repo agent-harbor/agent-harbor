@@ -12,8 +12,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { ApiClient } from '../src/client.js';
 import type {
-  ExtraDefaultsResponse,
-  SetExtraDefaultsRequest,
+  ExtensionDefaultsResponse,
+  SetExtensionDefaultsRequest,
   ConfigReloadResponse,
 } from '../src/types.js';
 
@@ -33,7 +33,7 @@ function makeClient(fetchMock: ReturnType<typeof vi.fn>): ApiClient {
 
 describe('verify_extras_defaults_and_reload_round_trip', () => {
   it('reads a scope enabled set + effective union with a workspaceId selector', async () => {
-    const body: ExtraDefaultsResponse = {
+    const body: ExtensionDefaultsResponse = {
       scope: 'workspace',
       workspaceId: 'ws_01J9Z3K7Q8M2N4P6R8S0T2V4W6',
       enabled: [
@@ -50,7 +50,7 @@ describe('verify_extras_defaults_and_reload_round_trip', () => {
     const fetchMock = vi.fn(async () => jsonResponse(body));
     const client = makeClient(fetchMock);
 
-    const response = await client.getExtraDefaults('workspace', {
+    const response = await client.getExtensionDefaults('workspace', {
       workspaceId: 'ws_01J9Z3K7Q8M2N4P6R8S0T2V4W6',
     });
 
@@ -65,13 +65,13 @@ describe('verify_extras_defaults_and_reload_round_trip', () => {
   });
 
   it('writes add/remove with structured options at a repo scope', async () => {
-    const request: SetExtraDefaultsRequest = {
+    const request: SetExtensionDefaultsRequest = {
       scope: 'repo',
       repoId: 42,
       add: [{ name: 'repo-stats', options: { window: '90d' } }],
       remove: ['legacy-linter'],
     };
-    const body: ExtraDefaultsResponse = {
+    const body: ExtensionDefaultsResponse = {
       scope: 'repo',
       repoId: 42,
       enabled: [{ name: 'repo-stats', state: 'enabled', options: { window: '90d' } }],
@@ -79,7 +79,7 @@ describe('verify_extras_defaults_and_reload_round_trip', () => {
     const fetchMock = vi.fn(async () => jsonResponse(body));
     const client = makeClient(fetchMock);
 
-    const response = await client.setExtraDefaults(request);
+    const response = await client.setExtensionDefaults(request);
 
     expect(response).toEqual(body);
     const [url, init] = fetchMock.mock.calls[0]!;

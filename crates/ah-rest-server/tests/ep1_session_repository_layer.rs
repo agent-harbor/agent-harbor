@@ -42,9 +42,9 @@ use ah_local_db::{
     RepoRecord, RepoStore, SessionRecord, SslMode, TenantContext,
 };
 use ah_rest_api_contract::{
-    CreateTaskRequest, CreateTaskResponse, ExtraOptionsScope, ExtrasWithEntry, OutputConfig,
-    RepoConfig, RepoMode, RuntimeConfig, RuntimeType, SessionConfiguration,
-    SetExtraDefaultsRequest,
+    CreateTaskRequest, CreateTaskResponse, ExtensionOptionsScope, ExtensionsWithEntry,
+    OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType, SessionConfiguration,
+    SetExtensionDefaultsRequest,
 };
 use ah_rest_server::state::AppState;
 use ah_rest_server::{Server, ServerConfig, mock_dependencies::MockServerDependencies};
@@ -175,11 +175,11 @@ async fn test_task_repository_reaches_session_configuration() {
     let client = Client::new();
     let response = client
         .put(format!("{base_url}/api/v1/extensions/defaults"))
-        .json(&SetExtraDefaultsRequest {
-            scope: ExtraOptionsScope::Repo,
+        .json(&SetExtensionDefaultsRequest {
+            scope: ExtensionOptionsScope::Repo,
             workspace_id: None,
             repo_id: Some(repo_id),
-            add: vec![ExtrasWithEntry {
+            add: vec![ExtensionsWithEntry {
                 name: "ep1-repo-practice".to_string(),
                 version: None,
                 options: None,

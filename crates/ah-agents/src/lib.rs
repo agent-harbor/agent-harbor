@@ -108,8 +108,7 @@
 //! }
 //! ```
 
-// Backwards-compatible alias for consuming modules expecting `ah_extras`
-pub use ah_extensions as ah_extras;
+// Backwards-compatible alias for consuming modules expecting `ah_extensions`
 
 // `<agent> --version` probing for version-stamped session formats
 pub mod installed_version;
@@ -336,12 +335,11 @@ pub use traits::{
 
 // Re-export the Extras per-agent translation layer (EX2)
 pub use extras_translate::{
-    ArtifactKind, ExtraPieceKind, ExtraSource, MaterializedArtifact, McpDelivery,
+    ArtifactKind, ExtensionPayload, ExtensionPieceKind, MaterializedArtifact, McpDelivery,
     PlannedCredential, PlannedPlugin, TranslationError, TranslationOutcome, UnsupportedPiece,
     UnsupportedReason, apply_to_launch_config, launch_mcp_delivery, materialize, teardown,
     translate,
 };
-pub use extras_translate::{ExtraPieceKind as ExtensionPieceKind, ExtraSource as ExtensionSource};
 
 // Re-export ACP session types
 pub use acp_pool::AcpAgentPool;

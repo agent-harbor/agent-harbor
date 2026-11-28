@@ -3,7 +3,7 @@
 
 //! EX17 — the TUI mirror of the WebUI per-scope Extras **default editors**.
 //!
-//! Mirrors `webui/app/src/routes/(app)/settings.tsx` `ExtrasDefaultEditors`: a
+//! Mirrors `webui/app/src/routes/(app)/settings.tsx` `ExtensionsDefaultEditors`: a
 //! `tenant`/`team`/`workspace`/`repo` scope picker over a scope's enabled set, with
 //! per-scope option overrides, the EX16 disabled-badge surfacing (never silently
 //! dropping a removed Extra), and the fragment-key projection an add/remove writes
@@ -17,20 +17,20 @@
 //! Default Editors".
 
 use ah_rest_api_contract::{
-    ExtraDefaultsResponse, ExtraEnablementState, ExtraOptionsScope, ExtrasWithEntry,
-    SetExtraDefaultsRequest,
+    ExtensionDefaultsResponse, ExtensionEnablementState, ExtensionOptionsScope,
+    ExtensionsWithEntry, SetExtensionDefaultsRequest,
 };
 use async_trait::async_trait;
 use std::collections::BTreeMap;
 
-use crate::view_model::settings_dialog::ExtrasTabState;
+use crate::view_model::settings_dialog::ExtensionsTabState;
 
 /// The scope a default-set edit lands in — the EX11 `extensions` fragment tiers.
-/// Matches the REST client `ExtraOptionsScope` (`org|team|workspace|repo`); the
+/// Matches the REST client `ExtensionOptionsScope` (`org|team|workspace|repo`); the
 /// TUI PRD calls the top tier `tenant`, the REST projection calls it `org` — the
 /// same top scope. We serialize as the REST `org` spelling for the shared client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExtraDefaultsScope {
+pub enum ExtensionDefaultsScope {
     /// The org / tenant scope (the top tier).
     Org,
     /// The team scope.
@@ -41,72 +41,72 @@ pub enum ExtraDefaultsScope {
     Repo,
 }
 
-impl ExtraDefaultsScope {
+impl ExtensionDefaultsScope {
     /// The REST `scope=` query value (`org|team|workspace|repo`).
     pub fn as_query(&self) -> &'static str {
         match self {
-            ExtraDefaultsScope::Org => "org",
-            ExtraDefaultsScope::Team => "team",
-            ExtraDefaultsScope::Workspace => "workspace",
-            ExtraDefaultsScope::Repo => "repo",
+            ExtensionDefaultsScope::Org => "org",
+            ExtensionDefaultsScope::Team => "team",
+            ExtensionDefaultsScope::Workspace => "workspace",
+            ExtensionDefaultsScope::Repo => "repo",
         }
     }
 
     /// A human-readable label for the scope picker.
     pub fn label(&self) -> &'static str {
         match self {
-            ExtraDefaultsScope::Org => "Org",
-            ExtraDefaultsScope::Team => "Team",
-            ExtraDefaultsScope::Workspace => "Workspace",
-            ExtraDefaultsScope::Repo => "Repo",
+            ExtensionDefaultsScope::Org => "Org",
+            ExtensionDefaultsScope::Team => "Team",
+            ExtensionDefaultsScope::Workspace => "Workspace",
+            ExtensionDefaultsScope::Repo => "Repo",
         }
     }
 
     /// All scopes in picker order.
-    pub fn all() -> [ExtraDefaultsScope; 4] {
+    pub fn all() -> [ExtensionDefaultsScope; 4] {
         [
-            ExtraDefaultsScope::Org,
-            ExtraDefaultsScope::Team,
-            ExtraDefaultsScope::Workspace,
-            ExtraDefaultsScope::Repo,
+            ExtensionDefaultsScope::Org,
+            ExtensionDefaultsScope::Team,
+            ExtensionDefaultsScope::Workspace,
+            ExtensionDefaultsScope::Repo,
         ]
     }
 
     /// The next scope in the picker (wraps).
-    pub fn next(&self) -> ExtraDefaultsScope {
+    pub fn next(&self) -> ExtensionDefaultsScope {
         match self {
-            ExtraDefaultsScope::Org => ExtraDefaultsScope::Team,
-            ExtraDefaultsScope::Team => ExtraDefaultsScope::Workspace,
-            ExtraDefaultsScope::Workspace => ExtraDefaultsScope::Repo,
-            ExtraDefaultsScope::Repo => ExtraDefaultsScope::Org,
+            ExtensionDefaultsScope::Org => ExtensionDefaultsScope::Team,
+            ExtensionDefaultsScope::Team => ExtensionDefaultsScope::Workspace,
+            ExtensionDefaultsScope::Workspace => ExtensionDefaultsScope::Repo,
+            ExtensionDefaultsScope::Repo => ExtensionDefaultsScope::Org,
         }
     }
 
     /// The previous scope in the picker (wraps).
-    pub fn previous(&self) -> ExtraDefaultsScope {
+    pub fn previous(&self) -> ExtensionDefaultsScope {
         match self {
-            ExtraDefaultsScope::Org => ExtraDefaultsScope::Repo,
-            ExtraDefaultsScope::Team => ExtraDefaultsScope::Org,
-            ExtraDefaultsScope::Workspace => ExtraDefaultsScope::Team,
-            ExtraDefaultsScope::Repo => ExtraDefaultsScope::Workspace,
+            ExtensionDefaultsScope::Org => ExtensionDefaultsScope::Repo,
+            ExtensionDefaultsScope::Team => ExtensionDefaultsScope::Org,
+            ExtensionDefaultsScope::Workspace => ExtensionDefaultsScope::Team,
+            ExtensionDefaultsScope::Repo => ExtensionDefaultsScope::Workspace,
         }
     }
 
     /// The shared REST-client scope enum (`org|team|workspace|repo`) this picker
     /// tier maps to for the `GET`/`PUT /api/v1/extensions/defaults` seam.
-    pub fn to_rest(&self) -> ExtraOptionsScope {
+    pub fn to_rest(&self) -> ExtensionOptionsScope {
         match self {
-            ExtraDefaultsScope::Org => ExtraOptionsScope::Org,
-            ExtraDefaultsScope::Team => ExtraOptionsScope::Team,
-            ExtraDefaultsScope::Workspace => ExtraOptionsScope::Workspace,
-            ExtraDefaultsScope::Repo => ExtraOptionsScope::Repo,
+            ExtensionDefaultsScope::Org => ExtensionOptionsScope::Org,
+            ExtensionDefaultsScope::Team => ExtensionOptionsScope::Team,
+            ExtensionDefaultsScope::Workspace => ExtensionOptionsScope::Workspace,
+            ExtensionDefaultsScope::Repo => ExtensionOptionsScope::Repo,
         }
     }
 }
 
-/// One enabled-set row's state, mirroring the REST `ExtraEnablementEntry.state`.
+/// One enabled-set row's state, mirroring the REST `ExtensionEnablementEntry.state`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ExtraEntryState {
+pub enum ExtensionEntryState {
     /// The Extra is enabled at this scope.
     Enabled,
     /// The Extra was removed from the offered catalog (EX16): surfaced as a
@@ -122,18 +122,18 @@ pub enum ExtraEntryState {
 
 /// One entry of a scope's enabled Extra set with its per-scope option overrides.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExtraDefaultEntry {
+pub struct ExtensionDefaultEntry {
     /// The Extra name.
     pub name: String,
     /// Human-readable title (falls back to the name in the picker).
     pub title: Option<String>,
     /// The enablement state (enabled, or disabled with remediation).
-    pub state: ExtraEntryState,
+    pub state: ExtensionEntryState,
     /// The per-scope option overrides (`extensions.<name>.options.<key>`).
     pub options: BTreeMap<String, String>,
 }
 
-impl ExtraDefaultEntry {
+impl ExtensionDefaultEntry {
     /// The label shown in the picker (title, falling back to the name).
     pub fn display_label(&self) -> &str {
         self.title.as_deref().unwrap_or(&self.name)
@@ -141,7 +141,7 @@ impl ExtraDefaultEntry {
 
     /// Whether this entry renders a disabled badge/card (EX16).
     pub fn is_disabled(&self) -> bool {
-        matches!(self.state, ExtraEntryState::Disabled { .. })
+        matches!(self.state, ExtensionEntryState::Disabled { .. })
     }
 }
 
@@ -162,20 +162,20 @@ pub struct DisabledBadge {
 /// The TUI per-scope default-editor state — the scope picker plus the enabled set
 /// (with disabled surfacing) and the computed effective UNION.
 #[derive(Debug, Clone, Default)]
-pub struct ExtrasDefaultEditorState {
+pub struct ExtensionsDefaultEditorState {
     /// The currently selected scope.
-    pub scope: Option<ExtraDefaultsScope>,
+    pub scope: Option<ExtensionDefaultsScope>,
     /// The Extras enabled AT the selected scope (with per-scope options + state).
-    pub entries: Vec<ExtraDefaultEntry>,
+    pub entries: Vec<ExtensionDefaultEntry>,
     /// The computed effective UNION(org, team, workspace, repo) presented read-only.
     pub effective: Vec<String>,
 }
 
-impl ExtrasDefaultEditorState {
+impl ExtensionsDefaultEditorState {
     /// Construct a state for a scope with the given enabled set + effective union.
     pub fn new(
-        scope: ExtraDefaultsScope,
-        entries: Vec<ExtraDefaultEntry>,
+        scope: ExtensionDefaultsScope,
+        entries: Vec<ExtensionDefaultEntry>,
         effective: Vec<String>,
     ) -> Self {
         Self {
@@ -187,12 +187,12 @@ impl ExtrasDefaultEditorState {
 
     /// Cycle the scope picker forward (loads a new scope's set on refresh).
     pub fn select_next_scope(&mut self) {
-        self.scope = Some(self.scope.unwrap_or(ExtraDefaultsScope::Org).next());
+        self.scope = Some(self.scope.unwrap_or(ExtensionDefaultsScope::Org).next());
     }
 
     /// Cycle the scope picker backward.
     pub fn select_previous_scope(&mut self) {
-        self.scope = Some(self.scope.unwrap_or(ExtraDefaultsScope::Org).previous());
+        self.scope = Some(self.scope.unwrap_or(ExtensionDefaultsScope::Org).previous());
     }
 
     /// The enabled (non-disabled) Extra names at this scope.
@@ -210,7 +210,7 @@ impl ExtrasDefaultEditorState {
         self.entries
             .iter()
             .filter_map(|e| match &e.state {
-                ExtraEntryState::Disabled {
+                ExtensionEntryState::Disabled {
                     reason,
                     remediation,
                 } => Some(DisabledBadge {
@@ -219,7 +219,7 @@ impl ExtrasDefaultEditorState {
                     reason: reason.clone(),
                     remediation: remediation.clone(),
                 }),
-                ExtraEntryState::Enabled => None,
+                ExtensionEntryState::Enabled => None,
             })
             .collect()
     }
@@ -227,7 +227,7 @@ impl ExtrasDefaultEditorState {
 
 /// The `extensions` config-fragment key/value edits an ENABLE (add) writes at a scope:
 /// the `extensions.<name>.enabled = true` key plus one `extensions.<name>.options.<key>`
-/// per option override. Mirrors the WebUI `setExtraDefaults({ add: [{ name,
+/// per option override. Mirrors the WebUI `setExtensionDefaults({ add: [{ name,
 /// options }] })` projection — the single fragment-key write path.
 pub fn fragment_edits_for_add(
     name: &str,
@@ -241,20 +241,20 @@ pub fn fragment_edits_for_add(
 }
 
 /// The `extensions` fragment key a REMOVE clears — the `extensions.<name>.enabled` key.
-/// Mirrors the WebUI `setExtraDefaults({ remove: [name] })` projection.
+/// Mirrors the WebUI `setExtensionDefaults({ remove: [name] })` projection.
 pub fn fragment_key_for_remove(name: &str) -> String {
     format!("extensions.{name}.enabled")
 }
 
 // =============================================================================
-// EX17 — the live `ExtrasApi` seam (mirror of `team_management::TeamApi`)
+// EX17 — the live `ExtensionsApi` seam (mirror of `team_management::TeamApi`)
 // =============================================================================
 //
 // The Extras tab loads + persists per-scope defaults against a real server the
 // same way the Teams tab loads + edits teams: through an injectable async seam
 // backed by `ah_rest_client::RestClient` in production and a fake in tests. Key
 // handling stays synchronous (it accumulates the `extensions.<name>.enabled` /
-// `.options.<key>` fragment projection into `ExtrasTabState`); the async apply is
+// `.options.<key>` fragment projection into `ExtensionsTabState`); the async apply is
 // the pair of free functions ([`extras_refresh`] / [`perform_extras_edits`]) the
 // dashboard loop and tests drive.
 
@@ -264,35 +264,35 @@ pub fn fragment_key_for_remove(name: &str) -> String {
 pub const EXTRAS_UNAVAILABLE_NOTICE: &str =
     "Extras defaults require a running server with an org context.";
 
-/// Error surfaced by the [`ExtrasApi`] seam. `Unavailable` is the graceful-gating
+/// Error surfaced by the [`ExtensionsApi`] seam. `Unavailable` is the graceful-gating
 /// signal (endpoint gated/absent — 403/404/501 — or no server/org context) and
 /// renders as the [`EXTRAS_UNAVAILABLE_NOTICE`]; `Other` is a transient/unexpected
 /// failure surfaced on the status line without hiding the tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ExtrasApiError {
+pub enum ExtensionsApiError {
     /// The Extras defaults surface is not available for this deployment / caller.
     Unavailable(String),
     /// A transient / unexpected error performing the request.
     Other(String),
 }
 
-/// Map a `RestClientError` to an [`ExtrasApiError`], routing the gating status
+/// Map a `RestClientError` to an [`ExtensionsApiError`], routing the gating status
 /// codes (403 / 404 / 501) and auth failures to `Unavailable` so the tab degrades
 /// to its notice instead of erroring.
-impl From<ah_rest_client::RestClientError> for ExtrasApiError {
+impl From<ah_rest_client::RestClientError> for ExtensionsApiError {
     fn from(err: ah_rest_client::RestClientError) -> Self {
         use ah_rest_client::RestClientError;
         match &err {
             RestClientError::ServerError { status, .. } => {
                 let code = status.as_u16();
                 if code == 403 || code == 404 || code == 501 {
-                    ExtrasApiError::Unavailable(err.to_string())
+                    ExtensionsApiError::Unavailable(err.to_string())
                 } else {
-                    ExtrasApiError::Other(err.to_string())
+                    ExtensionsApiError::Other(err.to_string())
                 }
             }
-            RestClientError::Auth(_) => ExtrasApiError::Unavailable(err.to_string()),
-            _ => ExtrasApiError::Other(err.to_string()),
+            RestClientError::Auth(_) => ExtensionsApiError::Unavailable(err.to_string()),
+            _ => ExtensionsApiError::Other(err.to_string()),
         }
     }
 }
@@ -301,42 +301,42 @@ impl From<ah_rest_client::RestClientError> for ExtrasApiError {
 /// production (the impl below) and a fake in tests. Each method maps 1:1 onto the
 /// typed `ah-rest-client` extras method — no reimplemented HTTP.
 #[async_trait]
-pub trait ExtrasApi: Send + Sync {
+pub trait ExtensionsApi: Send + Sync {
     /// Read a scope's effective enabled set + per-scope option overrides (+ the
     /// computed effective UNION). `scope_key` selects the entity of the finer
     /// scopes: the workspace identity (`ws_<ULID>`) or the repo id (`None` for
     /// org/team, which carry no key).
     async fn get_extra_defaults(
         &self,
-        scope: ExtraDefaultsScope,
+        scope: ExtensionDefaultsScope,
         scope_key: Option<String>,
-    ) -> Result<ExtraDefaultsResponse, ExtrasApiError>;
+    ) -> Result<ExtensionDefaultsResponse, ExtensionsApiError>;
 
     /// Add/remove Extras at a scope (removals win), each add carrying its
     /// per-scope option overrides, and return the updated view.
     async fn set_extra_defaults(
         &self,
-        add: Vec<ExtrasWithEntry>,
+        add: Vec<ExtensionsWithEntry>,
         remove: Vec<String>,
-        scope: ExtraDefaultsScope,
+        scope: ExtensionDefaultsScope,
         scope_key: Option<String>,
-    ) -> Result<ExtraDefaultsResponse, ExtrasApiError>;
+    ) -> Result<ExtensionDefaultsResponse, ExtensionsApiError>;
 }
 
 /// Split a scope key into the `(workspace_id, repo_id)` pair the REST client takes:
 /// the key is the workspace identity at `Workspace`, the numeric repo id at `Repo`,
 /// and unused at the `Org`/`Team` tiers.
 fn split_scope_key(
-    scope: ExtraDefaultsScope,
+    scope: ExtensionDefaultsScope,
     key: Option<String>,
-) -> Result<(Option<String>, Option<i64>), ExtrasApiError> {
+) -> Result<(Option<String>, Option<i64>), ExtensionsApiError> {
     match scope {
-        ExtraDefaultsScope::Workspace => Ok((key, None)),
-        ExtraDefaultsScope::Repo => match key {
+        ExtensionDefaultsScope::Workspace => Ok((key, None)),
+        ExtensionDefaultsScope::Repo => match key {
             Some(key) => key
                 .parse::<i64>()
                 .map(|id| (None, Some(id)))
-                .map_err(|_| ExtrasApiError::Other(format!("invalid repo id {key:?}"))),
+                .map_err(|_| ExtensionsApiError::Other(format!("invalid repo id {key:?}"))),
             None => Ok((None, None)),
         },
         _ => Ok((None, None)),
@@ -344,12 +344,12 @@ fn split_scope_key(
 }
 
 #[async_trait]
-impl ExtrasApi for ah_rest_client::RestClient {
+impl ExtensionsApi for ah_rest_client::RestClient {
     async fn get_extra_defaults(
         &self,
-        scope: ExtraDefaultsScope,
+        scope: ExtensionDefaultsScope,
         scope_key: Option<String>,
-    ) -> Result<ExtraDefaultsResponse, ExtrasApiError> {
+    ) -> Result<ExtensionDefaultsResponse, ExtensionsApiError> {
         let (workspace_id, repo_id) = split_scope_key(scope, scope_key)?;
         Ok(ah_rest_client::RestClient::get_extra_defaults(
             self,
@@ -362,13 +362,13 @@ impl ExtrasApi for ah_rest_client::RestClient {
 
     async fn set_extra_defaults(
         &self,
-        add: Vec<ExtrasWithEntry>,
+        add: Vec<ExtensionsWithEntry>,
         remove: Vec<String>,
-        scope: ExtraDefaultsScope,
+        scope: ExtensionDefaultsScope,
         scope_key: Option<String>,
-    ) -> Result<ExtraDefaultsResponse, ExtrasApiError> {
+    ) -> Result<ExtensionDefaultsResponse, ExtensionsApiError> {
         let (workspace_id, repo_id) = split_scope_key(scope, scope_key)?;
-        let request = SetExtraDefaultsRequest {
+        let request = SetExtensionDefaultsRequest {
             scope: scope.to_rest(),
             workspace_id,
             repo_id,
@@ -384,21 +384,21 @@ impl ExtrasApi for ah_rest_client::RestClient {
 /// analog of `team_management::TeamIntent` — the discrete async action the loop
 /// drains and performs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ExtrasEdits {
+pub struct ExtensionsEdits {
     /// Extras to add to (or update in) the scope's enabled set, with options.
-    pub add: Vec<ExtrasWithEntry>,
+    pub add: Vec<ExtensionsWithEntry>,
     /// Extra names to remove from the scope's enabled set.
     pub remove: Vec<String>,
 }
 
-impl ExtrasEdits {
+impl ExtensionsEdits {
     /// Whether this edit set carries nothing to apply.
     pub fn is_empty(&self) -> bool {
         self.add.is_empty() && self.remove.is_empty()
     }
 }
 
-/// Reconstruct the structured [`ExtrasEdits`] a PUT takes from the accumulated
+/// Reconstruct the structured [`ExtensionsEdits`] a PUT takes from the accumulated
 /// `extensions.<name>.enabled` / `extensions.<name>.options.<key>` fragment-key projection
 /// the Extras tab keybindings produce. Adds are grouped by Extra name (first-seen
 /// order) with their option overrides; removes are the names whose `enabled` key
@@ -408,7 +408,7 @@ impl ExtrasEdits {
 pub fn pending_edits_to_intent(
     pending_edits: &[(String, String)],
     pending_removes: &[String],
-) -> ExtrasEdits {
+) -> ExtensionsEdits {
     let mut order: Vec<String> = Vec::new();
     let mut options: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
 
@@ -437,11 +437,11 @@ pub fn pending_edits_to_intent(
         }
     }
 
-    let add: Vec<ExtrasWithEntry> = order
+    let add: Vec<ExtensionsWithEntry> = order
         .iter()
         .map(|name| {
             let opts = options.get(name).cloned().unwrap_or_default();
-            ExtrasWithEntry {
+            ExtensionsWithEntry {
                 name: name.clone(),
                 version: None,
                 options: if opts.is_empty() { None } else { Some(opts) },
@@ -462,54 +462,56 @@ pub fn pending_edits_to_intent(
         }
     }
 
-    ExtrasEdits { add, remove }
+    ExtensionsEdits { add, remove }
 }
 
 /// (Re)load the effective enabled set + options at the tab's current scope into
-/// [`ExtrasTabState`], gating on `Unavailable`. Mirrors `teams_refresh`.
-pub async fn extras_refresh(state: &mut ExtrasTabState, api: &dyn ExtrasApi) {
-    let scope = state.editor.scope.unwrap_or(ExtraDefaultsScope::Org);
+/// [`ExtensionsTabState`], gating on `Unavailable`. Mirrors `teams_refresh`.
+pub async fn extras_refresh(state: &mut ExtensionsTabState, api: &dyn ExtensionsApi) {
+    let scope = state.editor.scope.unwrap_or(ExtensionDefaultsScope::Org);
     match api.get_extra_defaults(scope, None).await {
         Ok(resp) => state.apply_defaults(scope, resp),
-        Err(ExtrasApiError::Unavailable(_)) => state.apply_gated(),
-        Err(ExtrasApiError::Other(e)) => {
+        Err(ExtensionsApiError::Unavailable(_)) => state.apply_gated(),
+        Err(ExtensionsApiError::Other(e)) => {
             state.status = Some(format!("Failed to load Extras defaults: {e}"))
         }
     }
 }
 
-/// PUT a drained [`ExtrasEdits`] set to the current scope, then reload the scope so
+/// PUT a drained [`ExtensionsEdits`] set to the current scope, then reload the scope so
 /// the tab reflects the persisted state. Mirrors `perform_team_intent`.
 pub async fn perform_extras_edits(
-    state: &mut ExtrasTabState,
-    api: &dyn ExtrasApi,
-    intent: ExtrasEdits,
+    state: &mut ExtensionsTabState,
+    api: &dyn ExtensionsApi,
+    intent: ExtensionsEdits,
 ) {
-    let scope = state.editor.scope.unwrap_or(ExtraDefaultsScope::Org);
+    let scope = state.editor.scope.unwrap_or(ExtensionDefaultsScope::Org);
     match api.set_extra_defaults(intent.add, intent.remove, scope, None).await {
         Ok(_) => {
             state.status = Some("Extras defaults updated".to_string());
             extras_refresh(state, api).await;
         }
-        Err(ExtrasApiError::Unavailable(_)) => state.apply_gated(),
-        Err(ExtrasApiError::Other(e)) => {
+        Err(ExtensionsApiError::Unavailable(_)) => state.apply_gated(),
+        Err(ExtensionsApiError::Other(e)) => {
             state.status = Some(format!("Failed to update Extras defaults: {e}"))
         }
     }
 }
 
-/// Convert a REST `ExtraEnablementEntry` into the view-model [`ExtraDefaultEntry`],
+/// Convert a REST `ExtensionEnablementEntry` into the view-model [`ExtensionDefaultEntry`],
 /// mapping the EX16 disabled state + its remediation. Used by
-/// `ExtrasTabState::apply_defaults`.
-pub fn entry_from_rest(entry: ah_rest_api_contract::ExtraEnablementEntry) -> ExtraDefaultEntry {
+/// `ExtensionsTabState::apply_defaults`.
+pub fn entry_from_rest(
+    entry: ah_rest_api_contract::ExtensionEnablementEntry,
+) -> ExtensionDefaultEntry {
     let state = match entry.state {
-        ExtraEnablementState::Enabled => ExtraEntryState::Enabled,
-        ExtraEnablementState::Disabled => ExtraEntryState::Disabled {
+        ExtensionEnablementState::Enabled => ExtensionEntryState::Enabled,
+        ExtensionEnablementState::Disabled => ExtensionEntryState::Disabled {
             reason: entry.disabled_reason,
             remediation: entry.remediation_markdown.or(entry.remediation),
         },
     };
-    ExtraDefaultEntry {
+    ExtensionDefaultEntry {
         name: entry.name,
         title: entry.title,
         state,
@@ -520,7 +522,7 @@ pub fn entry_from_rest(entry: ah_rest_api_contract::ExtraEnablementEntry) -> Ext
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::view_model::settings_dialog::ExtrasTabState;
+    use crate::view_model::settings_dialog::ExtensionsTabState;
     use std::sync::{Arc, Mutex};
 
     fn opts(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -532,12 +534,12 @@ mod tests {
     fn rest_entry(
         name: &str,
         options: Option<BTreeMap<String, String>>,
-    ) -> ah_rest_api_contract::ExtraEnablementEntry {
-        ah_rest_api_contract::ExtraEnablementEntry {
+    ) -> ah_rest_api_contract::ExtensionEnablementEntry {
+        ah_rest_api_contract::ExtensionEnablementEntry {
             name: name.to_string(),
             title: None,
             affects_sessions: None,
-            state: ExtraEnablementState::Enabled,
+            state: ExtensionEnablementState::Enabled,
             disabled_reason: None,
             remediation: None,
             remediation_file: None,
@@ -546,22 +548,22 @@ mod tests {
         }
     }
 
-    /// A fake [`ExtrasApi`] serving a scripted in-memory scope + recording calls, so
+    /// A fake [`ExtensionsApi`] serving a scripted in-memory scope + recording calls, so
     /// the Extras tab is exercised without a live server. `unavailable` reports the
     /// surface as gated (drives the notice).
     #[derive(Default, Clone)]
-    struct FakeExtrasApi {
-        enabled: Arc<Mutex<Vec<ah_rest_api_contract::ExtraEnablementEntry>>>,
-        effective: Arc<Mutex<Vec<ah_rest_api_contract::ExtraEnablementEntry>>>,
+    struct FakeExtensionsApi {
+        enabled: Arc<Mutex<Vec<ah_rest_api_contract::ExtensionEnablementEntry>>>,
+        effective: Arc<Mutex<Vec<ah_rest_api_contract::ExtensionEnablementEntry>>>,
         calls: Arc<Mutex<Vec<String>>>,
-        last_add: Arc<Mutex<Vec<ExtrasWithEntry>>>,
+        last_add: Arc<Mutex<Vec<ExtensionsWithEntry>>>,
         last_remove: Arc<Mutex<Vec<String>>>,
         unavailable: bool,
     }
 
-    impl FakeExtrasApi {
-        fn response(&self, scope: ExtraDefaultsScope) -> ExtraDefaultsResponse {
-            ExtraDefaultsResponse {
+    impl FakeExtensionsApi {
+        fn response(&self, scope: ExtensionDefaultsScope) -> ExtensionDefaultsResponse {
+            ExtensionDefaultsResponse {
                 scope: scope.to_rest(),
                 workspace_id: None,
                 repo_id: None,
@@ -572,29 +574,29 @@ mod tests {
     }
 
     #[async_trait]
-    impl ExtrasApi for FakeExtrasApi {
+    impl ExtensionsApi for FakeExtensionsApi {
         async fn get_extra_defaults(
             &self,
-            scope: ExtraDefaultsScope,
+            scope: ExtensionDefaultsScope,
             _scope_key: Option<String>,
-        ) -> Result<ExtraDefaultsResponse, ExtrasApiError> {
+        ) -> Result<ExtensionDefaultsResponse, ExtensionsApiError> {
             self.calls.lock().unwrap().push("get".to_string());
             if self.unavailable {
-                return Err(ExtrasApiError::Unavailable("gated".to_string()));
+                return Err(ExtensionsApiError::Unavailable("gated".to_string()));
             }
             Ok(self.response(scope))
         }
 
         async fn set_extra_defaults(
             &self,
-            add: Vec<ExtrasWithEntry>,
+            add: Vec<ExtensionsWithEntry>,
             remove: Vec<String>,
-            scope: ExtraDefaultsScope,
+            scope: ExtensionDefaultsScope,
             _scope_key: Option<String>,
-        ) -> Result<ExtraDefaultsResponse, ExtrasApiError> {
+        ) -> Result<ExtensionDefaultsResponse, ExtensionsApiError> {
             self.calls.lock().unwrap().push("set".to_string());
             if self.unavailable {
-                return Err(ExtrasApiError::Unavailable("gated".to_string()));
+                return Err(ExtensionsApiError::Unavailable("gated".to_string()));
             }
             *self.last_add.lock().unwrap() = add.clone();
             *self.last_remove.lock().unwrap() = remove.clone();
@@ -617,8 +619,14 @@ mod tests {
 
     #[test]
     fn scope_maps_to_rest_enum() {
-        assert_eq!(ExtraDefaultsScope::Org.to_rest(), ExtraOptionsScope::Org);
-        assert_eq!(ExtraDefaultsScope::Repo.to_rest(), ExtraOptionsScope::Repo);
+        assert_eq!(
+            ExtensionDefaultsScope::Org.to_rest(),
+            ExtensionOptionsScope::Org
+        );
+        assert_eq!(
+            ExtensionDefaultsScope::Repo.to_rest(),
+            ExtensionOptionsScope::Repo
+        );
     }
 
     #[test]
@@ -661,14 +669,14 @@ mod tests {
 
     #[tokio::test]
     async fn refresh_loads_then_perform_persists() {
-        let fake = FakeExtrasApi::default();
+        let fake = FakeExtensionsApi::default();
         fake.enabled.lock().unwrap().push(rest_entry(
             "figma-wireframing",
             Some(opts(&[("project", "storefront")])),
         ));
         fake.effective.lock().unwrap().push(rest_entry("org-wide-guardrails", None));
 
-        let mut state = ExtrasTabState::default();
+        let mut state = ExtensionsTabState::default();
         extras_refresh(&mut state, &fake).await;
         assert!(!state.is_gated());
         assert_eq!(state.editor.entries.len(), 1);
@@ -676,8 +684,8 @@ mod tests {
         assert!(state.editor.effective.contains(&"org-wide-guardrails".to_string()));
 
         // Persisting an add reaches the seam and reloads the tab.
-        let intent = ExtrasEdits {
-            add: vec![ExtrasWithEntry::name("repo-stats")],
+        let intent = ExtensionsEdits {
+            add: vec![ExtensionsWithEntry::name("repo-stats")],
             remove: vec![],
         };
         perform_extras_edits(&mut state, &fake, intent).await;
@@ -687,11 +695,11 @@ mod tests {
 
     #[tokio::test]
     async fn unavailable_gates_to_notice() {
-        let fake = FakeExtrasApi {
+        let fake = FakeExtensionsApi {
             unavailable: true,
             ..Default::default()
         };
-        let mut state = ExtrasTabState::default();
+        let mut state = ExtensionsTabState::default();
         extras_refresh(&mut state, &fake).await;
         assert!(state.is_gated());
         assert_eq!(state.notice.as_deref(), Some(EXTRAS_UNAVAILABLE_NOTICE));
@@ -699,13 +707,22 @@ mod tests {
 
     #[test]
     fn scope_picker_cycles_and_maps_to_rest_query() {
-        assert_eq!(ExtraDefaultsScope::Org.as_query(), "org");
-        assert_eq!(ExtraDefaultsScope::Repo.as_query(), "repo");
+        assert_eq!(ExtensionDefaultsScope::Org.as_query(), "org");
+        assert_eq!(ExtensionDefaultsScope::Repo.as_query(), "repo");
         // Forward + backward wrap across the four tiers.
-        assert_eq!(ExtraDefaultsScope::Org.next(), ExtraDefaultsScope::Team);
-        assert_eq!(ExtraDefaultsScope::Repo.next(), ExtraDefaultsScope::Org);
-        assert_eq!(ExtraDefaultsScope::Org.previous(), ExtraDefaultsScope::Repo);
-        assert_eq!(ExtraDefaultsScope::all().len(), 4);
+        assert_eq!(
+            ExtensionDefaultsScope::Org.next(),
+            ExtensionDefaultsScope::Team
+        );
+        assert_eq!(
+            ExtensionDefaultsScope::Repo.next(),
+            ExtensionDefaultsScope::Org
+        );
+        assert_eq!(
+            ExtensionDefaultsScope::Org.previous(),
+            ExtensionDefaultsScope::Repo
+        );
+        assert_eq!(ExtensionDefaultsScope::all().len(), 4);
     }
 
     #[test]
@@ -739,19 +756,19 @@ mod tests {
 
     #[test]
     fn disabled_extra_surfaces_a_badge_and_is_not_in_enabled_names() {
-        let state = ExtrasDefaultEditorState::new(
-            ExtraDefaultsScope::Org,
+        let state = ExtensionsDefaultEditorState::new(
+            ExtensionDefaultsScope::Org,
             vec![
-                ExtraDefaultEntry {
+                ExtensionDefaultEntry {
                     name: "figma-wireframing".to_string(),
                     title: Some("Figma Wireframing".to_string()),
-                    state: ExtraEntryState::Enabled,
+                    state: ExtensionEntryState::Enabled,
                     options: opts(&[("project", "storefront")]),
                 },
-                ExtraDefaultEntry {
+                ExtensionDefaultEntry {
                     name: "legacy-linter".to_string(),
                     title: Some("Legacy Linter".to_string()),
-                    state: ExtraEntryState::Disabled {
+                    state: ExtensionEntryState::Disabled {
                         reason: Some("removed-from-catalog".to_string()),
                         remediation: Some("Install repo-stats instead.".to_string()),
                     },
@@ -782,10 +799,11 @@ mod tests {
 
     #[test]
     fn scope_state_can_cycle_the_picker() {
-        let mut state = ExtrasDefaultEditorState::new(ExtraDefaultsScope::Org, vec![], vec![]);
+        let mut state =
+            ExtensionsDefaultEditorState::new(ExtensionDefaultsScope::Org, vec![], vec![]);
         state.select_next_scope();
-        assert_eq!(state.scope, Some(ExtraDefaultsScope::Team));
+        assert_eq!(state.scope, Some(ExtensionDefaultsScope::Team));
         state.select_previous_scope();
-        assert_eq!(state.scope, Some(ExtraDefaultsScope::Org));
+        assert_eq!(state.scope, Some(ExtensionDefaultsScope::Org));
     }
 }

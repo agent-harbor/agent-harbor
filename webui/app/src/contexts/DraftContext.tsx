@@ -22,8 +22,8 @@ import type {
   DraftCreate,
   DraftUpdate,
   CreateTaskRequest,
-  ExtrasRequest,
-  ExtraEnablementEntry,
+  ExtensionsRequest,
+  ExtensionEnablementEntry,
   FleetServer,
   SessionOrigin,
 } from '../lib/api';
@@ -35,7 +35,7 @@ import { useDraftPromptAutoSave } from '@agent-harbor/webui-shared/components/ta
 import type {
   LaunchAccountChoice,
   LaunchAccountSource,
-  LaunchExtraOption,
+  LaunchExtensionOption,
   LaunchFleetSource,
   LaunchOptions,
   LaunchSchedulingSource,
@@ -92,7 +92,9 @@ const createFallbackDraft = (): DraftTask => ({
  * `enabledByDefault` (it is in the effective set) and carries its stored option
  * overrides as the per-task placeholders/defaults.
  */
-const mapEffectiveToLaunchExtras = (effective: ExtraEnablementEntry[]): LaunchExtraOption[] =>
+const mapEffectiveToLaunchExtras = (
+  effective: ExtensionEnablementEntry[],
+): LaunchExtensionOption[] =>
   effective
     .filter(entry => entry.affectsSessions !== false && entry.state !== 'disabled')
     .map(entry => ({
@@ -113,7 +115,7 @@ interface DraftContextValue {
    * (EX13/EX17), sourced once from the effective enablement union. Empty until the
    * fetch resolves (or when none are session-affecting).
    */
-  availableExtras: () => LaunchExtraOption[];
+  availableExtras: () => LaunchExtensionOption[];
   /**
    * The local daemon's connected servers, the fleet targets a launch may name
    * (Self-Hosted-Fleet M14); empty when this machine is the only target.
@@ -211,18 +213,18 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
   // (client-only) and project its session-affecting members into launch toggles.
   const [offeredExtras] = createResource(async () => {
     if (isServer) {
-      return [] as LaunchExtraOption[];
+      return [] as LaunchExtensionOption[];
     }
     try {
-      const defaults = await apiClient.getExtraDefaults('org');
+      const defaults = await apiClient.getExtensionDefaults('org');
       return mapEffectiveToLaunchExtras(defaults.effective ?? []);
     } catch {
       // The launch dialog degrades gracefully when the enablement set is
       // unreadable — it simply offers no per-task Extras toggles.
-      return [] as LaunchExtraOption[];
+      return [] as LaunchExtensionOption[];
     }
   });
-  const availableExtras = (): LaunchExtraOption[] => offeredExtras() ?? [];
+  const availableExtras = (): LaunchExtensionOption[] => offeredExtras() ?? [];
   // Self-Hosted-Fleet M14: the connected servers (client-only). A server
   // connected to no other answers an empty list; an older one a 404, which
   // reads the same: this machine is the only target.
@@ -492,7 +494,7 @@ export type DraftCardState = {
   submit: () => Promise<void>;
   removeDraft: () => Promise<void>;
   /** Session-affecting Extras offered as per-task toggles in the launch dialog. */
-  launchExtras: () => LaunchExtraOption[];
+  launchExtras: () => LaunchExtensionOption[];
   /** The fleet targets the launch dialog offers (Self-Hosted-Fleet M14). */
   launchFleet: () => LaunchFleetSource | undefined;
   /**
@@ -556,7 +558,7 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
   };
   // The per-task Extras request assembled by the launch dialog (EX13/EX17),
   // stashed by applyLaunchOptions so submit() threads it onto CreateTaskRequest.
-  const [pendingLaunchExtras, setPendingLaunchExtras] = createSignal<ExtrasRequest | undefined>(
+  const [pendingLaunchExtras, setPendingLaunchExtras] = createSignal<ExtensionsRequest | undefined>(
     undefined,
   );
   // The fleet target chosen in the launch dialog (Self-Hosted-Fleet M14).

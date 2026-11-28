@@ -6,7 +6,7 @@
 //! `GET /api/v1/orgs/:org/entitlements/:sku`.
 //!
 //! This is the real, injectable production implementation the launch path
-//! selects (tests inject `ah_extras::InMemoryEntitlementSource` instead). It is
+//! selects (tests inject `ah_extensions::InMemoryEntitlementSource` instead). It is
 //! **wired to the PM1 platform endpoint**: the SKU price-catalog + per-SKU
 //! entitlement backend is built in the separate `platform/` repo (tracked as
 //! PM1). Until PM1's endpoint is live, this client's live call simply does not
@@ -15,7 +15,7 @@
 //! [`EntitlementDecision::Unknown`], REFUSING them (free / skills-only Extras are
 //! unaffected). The response-parsing / decision mapping
 //! ([`parse_entitlement_response`]) is deterministic and unit-tested; the
-//! fail-closed gate itself lives in `ah_extras::entitlement::enforce_entitlement`
+//! fail-closed gate itself lives in `ah_extensions::entitlement::enforce_entitlement`
 //! and is exercised end-to-end by the launch-gate test in [`super::extras_launch`].
 //!
 //! ## Documented endpoint contract (PM1)
@@ -32,7 +32,7 @@
 
 use std::time::Duration;
 
-use ah_extras::entitlement::{EntitlementDecision, EntitlementSource};
+use ah_extensions::entitlement::{EntitlementDecision, EntitlementSource};
 use anyhow::Result;
 
 /// Env var naming the platform ORG the launch checks entitlement against. Absent

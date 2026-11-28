@@ -5,7 +5,7 @@
  * EX16 — the removal → disabled fail-safe render model. When an admin removes an
  * offered Extra, dependent enablement rows transition to `state = disabled`
  * (retained, not deleted, and pinned) and carry admin remediation. This module
- * turns a {@link ExtraEnablementEntry} into a framework-agnostic **disabled-card**
+ * turns a {@link ExtensionEnablementEntry} into a framework-agnostic **disabled-card**
  * model (the badge + the remediation markdown that replaces the live surface), so
  * the WebUI settings surface, the marketplace panel, and any `[[ui_plugins]]`
  * host share ONE definition of how a disabled Extra renders.
@@ -17,19 +17,19 @@
  * the markdown is not yet resolved), else the inline `remediation` string.
  */
 
-import type { ExtraEnablementEntry } from './types.js';
+import type { ExtensionEnablementEntry } from './types.js';
 
 /** The badge a settings/marketplace row shows for an Extra's enablement state. */
-export type ExtraStateBadge = 'enabled' | 'disabled';
+export type ExtensionStateBadge = 'enabled' | 'disabled';
 
 /** The settings badge for one enablement entry (EX16 surfaces disabled state so
  *  it is never invisible). */
-export function extraStateBadge(entry: ExtraEnablementEntry): ExtraStateBadge {
+export function extraStateBadge(entry: ExtensionEnablementEntry): ExtensionStateBadge {
   return entry.state === 'disabled' ? 'disabled' : 'enabled';
 }
 
 /** Whether an enablement entry is disabled and therefore renders a card. */
-export function isDisabledExtra(entry: ExtraEnablementEntry): boolean {
+export function isDisabledExtra(entry: ExtensionEnablementEntry): boolean {
   return entry.state === 'disabled';
 }
 
@@ -39,7 +39,7 @@ export function isDisabledExtra(entry: ExtraEnablementEntry): boolean {
  * inline `remediation` string if the markdown has not been resolved), else the
  * inline `remediation` string. `undefined` when the admin attached neither.
  */
-export function remediationMarkdown(entry: ExtraEnablementEntry): string | undefined {
+export function remediationMarkdown(entry: ExtensionEnablementEntry): string | undefined {
   if (entry.remediationFile !== undefined && entry.remediationFile !== '') {
     return entry.remediationMarkdown ?? entry.remediation;
   }
@@ -47,7 +47,7 @@ export function remediationMarkdown(entry: ExtraEnablementEntry): string | undef
 }
 
 /** The rendered disabled-card model a UI draws in place of the Extra's surface. */
-export interface DisabledExtraCard {
+export interface DisabledExtensionCard {
   /** The Extra name. */
   name: string;
   /** The title (falls back to the name). */
@@ -72,7 +72,7 @@ export interface DisabledExtraCard {
  * Build the disabled-card model for a disabled enablement entry, or `null` when
  * the entry is not disabled (an enabled Extra renders its normal row/surface).
  */
-export function buildDisabledCard(entry: ExtraEnablementEntry): DisabledExtraCard | null {
+export function buildDisabledCard(entry: ExtensionEnablementEntry): DisabledExtensionCard | null {
   if (!isDisabledExtra(entry)) {
     return null;
   }

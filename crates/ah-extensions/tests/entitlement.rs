@@ -5,7 +5,7 @@
 //! `EntitlementSource` decision mapping (fail-closed).
 
 use ah_extensions::{
-    EntitlementDecision, EntitlementSource, Extra, ExtraError, InMemoryEntitlementSource,
+    EntitlementDecision, EntitlementSource, Extension, ExtensionError, InMemoryEntitlementSource,
     enforce_entitlement,
 };
 
@@ -14,7 +14,7 @@ use ah_extensions::{
 #[test]
 fn verify_paid_manifest_sku_parses_and_validates() {
     // Paid: a skills-only Extra that additionally declares a price SKU.
-    let paid = Extra::from_str(
+    let paid = Extension::from_str(
         "name = \"figma-pro\"\nversion = \"1.0.0\"\ndescription = \"paid figma\"\n\n\
          [pricing]\nsku = \"extra-figma-pro\"\n\n\
          [[skills]]\npath = \"skills/figma.md\"\n",
@@ -24,7 +24,7 @@ fn verify_paid_manifest_sku_parses_and_validates() {
     assert_eq!(paid.manifest.paid_sku(), Some("extra-figma-pro"));
 
     // Free: no [pricing] ⇒ no sku.
-    let free = Extra::from_str(
+    let free = Extension::from_str(
         "name = \"free\"\nversion = \"1.0.0\"\ndescription = \"free\"\n\n\
          [[skills]]\npath = \"skills/free.md\"\n",
     )
@@ -33,24 +33,24 @@ fn verify_paid_manifest_sku_parses_and_validates() {
 
     // An empty sku is rejected at validate time (fail-closed at the earliest
     // point — a paid declaration with no catalog key is meaningless).
-    let empty = Extra::from_str(
+    let empty = Extension::from_str(
         "name = \"bad\"\nversion = \"1.0.0\"\ndescription = \"bad\"\n\n\
          [pricing]\nsku = \"\"\n",
     )
     .expect_err("an empty [pricing] sku must be rejected");
     assert!(
-        matches!(empty, ExtraError::Validation(_)),
+        matches!(empty, ExtensionError::Validation(_)),
         "empty sku is a validation error: {empty:?}"
     );
 
     // An unknown field under [pricing] is rejected (deny_unknown_fields).
-    let unknown = Extra::from_str(
+    let unknown = Extension::from_str(
         "name = \"bad\"\nversion = \"1.0.0\"\ndescription = \"bad\"\n\n\
          [pricing]\nsku = \"x\"\nprice = 9.99\n",
     )
     .expect_err("an unknown [pricing] field must be rejected");
     assert!(
-        matches!(unknown, ExtraError::Parse(_)),
+        matches!(unknown, ExtensionError::Parse(_)),
         "unknown pricing field is a parse error: {unknown:?}"
     );
 }

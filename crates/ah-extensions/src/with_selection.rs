@@ -36,7 +36,7 @@
 use std::collections::BTreeSet;
 
 use crate::schema::{
-    DEPARTMENT_PRESET_CATEGORY, ExtraManifest, SAAS_CONNECTOR_CATEGORY, load_extra,
+    DEPARTMENT_PRESET_CATEGORY, ExtensionManifest, SAAS_CONNECTOR_CATEGORY, load_extension,
 };
 use crate::store::{ExtensionStore, ref_name};
 
@@ -111,7 +111,7 @@ pub fn describe_known_extensions(names: &[String]) -> String {
 
 /// Whether `manifest` is a connector or a preset: a `--with` of one expands
 /// its `depends_on`.
-fn expands_dependencies(manifest: &ExtraManifest) -> bool {
+fn expands_dependencies(manifest: &ExtensionManifest) -> bool {
     manifest.has_category(SAAS_CONNECTOR_CATEGORY)
         || manifest.has_category(DEPARTMENT_PRESET_CATEGORY)
 }
@@ -141,7 +141,7 @@ pub fn expand_connector_selection<M, K>(
     known_names: K,
 ) -> Result<Vec<String>, WithSelectionError>
 where
-    M: FnMut(&str) -> Result<Option<ExtraManifest>, String>,
+    M: FnMut(&str) -> Result<Option<ExtensionManifest>, String>,
     K: Fn() -> Vec<String>,
 {
     if requested.len() > MAX_WITH_SELECTIONS {
@@ -216,9 +216,12 @@ where
 }
 
 /// One manifest lookup, with an unloadable manifest as a typed error.
-fn lookup<M>(name: &str, manifest_of: &mut M) -> Result<Option<ExtraManifest>, WithSelectionError>
+fn lookup<M>(
+    name: &str,
+    manifest_of: &mut M,
+) -> Result<Option<ExtensionManifest>, WithSelectionError>
 where
-    M: FnMut(&str) -> Result<Option<ExtraManifest>, String>,
+    M: FnMut(&str) -> Result<Option<ExtensionManifest>, String>,
 {
     manifest_of(name).map_err(|reason| WithSelectionError::Unresolvable {
         name: name.to_string(),
@@ -228,7 +231,7 @@ where
 
 /// [`expand_connector_selection`] over an [`ExtensionStore`]: manifests are
 /// loaded and validated from the directory the store resolves each name to
-/// ([`load_extra`]), and the known names are the store's own listing.
+/// ([`load_extension`]), and the known names are the store's own listing.
 ///
 /// # Errors
 ///
@@ -244,7 +247,7 @@ where
         requested,
         |name| match store.extension_dir(name) {
             None => Ok(None),
-            Some(dir) => load_extra(&dir)
+            Some(dir) => load_extension(&dir)
                 .map(|extra| Some(extra.manifest))
                 .map_err(|error| error.to_string()),
         },
@@ -256,7 +259,7 @@ where
 mod tests {
     //! Expansion tests over **real on-disk installed-Extension fixtures** in
     //! tempdirs, read through the real [`DirExtensionStore`] and
-    //! [`load_extra`]: nothing here is mocked. The eleven connectors and three
+    //! [`load_extension`]: nothing here is mocked. The eleven connectors and three
     //! presets are not shipped yet (milestones M4-M6 package them), so the
     //! fixtures are small manifests of the same shape.
     use super::*;

@@ -7,7 +7,6 @@
 //! the REST-Service specification. It provides endpoints for task creation,
 //! session management, real-time event streaming, and capability discovery.
 
-pub extern crate ah_extensions as ah_extras;
 pub use ah_extensions;
 
 pub mod account_limits;

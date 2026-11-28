@@ -31,11 +31,10 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use ah_cli::agent::extras_launch::{ExtraStore, resolve_launch_extras};
+use ah_cli::agent::extras_launch::{ExtensionStore, resolve_launch_extras};
 use ah_cli::agent::extras_remote::{EXTRAS_BUNDLE_ENV, build_remote_extras_bundle, encode_bundle};
 use ah_domain_types::AgentSoftware;
-use ah_extensions as ah_extras;
-use ah_extras::RevocationList;
+use ah_extensions::RevocationList;
 use config_core::Scope;
 
 /// The base image the container test unpacks the bundle in. Alpine's `sh`,
@@ -126,7 +125,7 @@ fn build_delivery_bundle() -> (tempfile::TempDir, String) {
     .unwrap();
 
     struct OneStore(PathBuf);
-    impl ExtraStore for OneStore {
+    impl ExtensionStore for OneStore {
         fn extra_dir(&self, name: &str) -> Option<PathBuf> {
             (name == "acme").then(|| self.0.join("acme"))
         }

@@ -14,7 +14,7 @@ import { MetaProvider } from '@solidjs/meta';
 import type { JSX } from 'solid-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import * as extrasStories from '../ExtrasDefaultEditors.stories';
+import * as extrasStories from '../ExtensionsDefaultEditors.stories';
 import * as settingsStories from '../SettingsPage.stories';
 
 afterEach(() => {

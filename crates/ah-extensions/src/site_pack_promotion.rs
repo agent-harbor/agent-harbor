@@ -37,9 +37,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::Extra;
+use crate::Extension;
 use crate::market::{PublisherIdentity, Registry};
-use crate::schema::{ExtraError, VersionIdentity};
+use crate::schema::{ExtensionError, VersionIdentity};
 use crate::site_pack::{SitePack, site_pack_hash};
 
 /// The basename of an Extension's site-pack version history in the
@@ -96,7 +96,7 @@ pub struct CapturedPack {
 #[derive(Clone, Debug)]
 pub struct CapturedSitePacks {
     source_dir: PathBuf,
-    extension: Extra,
+    extension: Extension,
     files: BTreeMap<String, Vec<u8>>,
     packs: Vec<CapturedPack>,
 }
@@ -105,11 +105,11 @@ impl CapturedSitePacks {
     /// Capture the Extension at `dir` and hash each of its site packs. An
     /// Extension that declares no site pack is refused: this path promotes
     /// and publishes site packs only.
-    pub fn capture(dir: &Path) -> Result<Self, ExtraError> {
+    pub fn capture(dir: &Path) -> Result<Self, ExtensionError> {
         let (extension, files) = crate::load_extension_payload(dir)?;
         let manifest = &extension.manifest;
         if manifest.site_packs.is_empty() {
-            return Err(ExtraError::Validation(format!(
+            return Err(ExtensionError::Validation(format!(
                 "extension '{}' declares no site pack",
                 manifest.name
             )));
@@ -123,7 +123,7 @@ impl CapturedSitePacks {
                     pack: pack.clone(),
                 })
             })
-            .collect::<Result<Vec<_>, ExtraError>>()?;
+            .collect::<Result<Vec<_>, ExtensionError>>()?;
         Ok(Self {
             source_dir: dir.to_path_buf(),
             extension,
@@ -138,7 +138,7 @@ impl CapturedSitePacks {
     }
 
     /// The captured Extension.
-    pub fn extension(&self) -> &Extra {
+    pub fn extension(&self) -> &Extension {
         &self.extension
     }
 

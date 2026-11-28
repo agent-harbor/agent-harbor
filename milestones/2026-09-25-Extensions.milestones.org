@@ -85,12 +85,12 @@
 *** Deliverables
     - [x] Rename directory `crates/ah-extras` -> `crates/ah-extensions`.
     - [x] Update crate `name = "ah-extensions"` in `crates/ah-extensions/Cargo.toml` and root `Cargo.toml` workspace members and dependencies.
-    - [ ] Rename internal types (`ExtraManifest` -> `ExtensionManifest`, `ExtraId` -> `ExtensionId`, `RoleExtras` -> `RoleExtensions`, etc.). `ExtensionManifest` is currently a type alias of `ExtraManifest`.
+    - [X] Rename internal types (`ExtraManifest` -> `ExtensionManifest`, `ExtraId` -> `ExtensionId`, `RoleExtras` -> `RoleExtensions`, etc.). Done in M9g of =2026-11-04-Status-Row-And-Cost-Meter.milestones.org= (2026-11-28): every =Extension*= alias became the definition and the =Extra*= name is gone, =Extra= is =Extension=, the REST contract's and the JS client's =Extra*= types are =Extension*=, and the =ah_extras= crate alias is gone. The paid-Extension SKU types of the platform catalog keep their names with its route (REST-Service/API.md § Extensions).
     - [ ] Rename `extras_*` source and test files across `ah-agents`, `ah-cli`, `ah-extensions`, `ah-rest-server`, `ah-tui`, `js-libs/rest-client`, `webui` and `tests/e2e-tests/acp-client-runs-scenario`, and the `bin/install-extras` and `common-materialize-extras` helpers.
     - [ ] Rename the `[[review_agents]]` `extras` field (`RoleExtras.extras`) to `extensions`, as `specs/Extensions.md` §"Per-Role & Sub-Agent Extensions" specifies; `.agents/config.toml` still spells it `extras`.
     - [ ] Rename the session provenance file `<home>/.ah/extras/effective-set.json` (written in `crates/ah-cli/src/agent/start.rs`) to `.ah/extensions/`, together with the `ExtrasProvenance` type and the `ah::agent::extras` log target.
     - [ ] Fix stale `crates/ah-extras/...` file citations in `milestones/Active-Proxy-Campaign.plan.org`.
-    - [ ] Update consuming crates (`ah-cli`, `ah-agents`, `ah-rest-server`, and integration tests).
+    - [X] Update consuming crates (`ah-cli`, `ah-agents`, `ah-rest-server`, and integration tests). Done with the type rename above.
     - [ ] Verify crate compilation and all unit/integration tests pass.
 
 *** Verification

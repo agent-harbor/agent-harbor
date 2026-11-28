@@ -14,8 +14,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use ah_extensions as ah_extras;
-use ah_extras::{PublisherIdentity, Registry, load_extra};
+use ah_extensions::{PublisherIdentity, Registry, load_extension};
 use ah_rest_api_contract::MarketplaceBrowseResponse;
 use ah_rest_server::{Server, ServerConfig, mock_dependencies::MockServerDependencies};
 use reqwest::Client;
@@ -146,11 +145,11 @@ fn populate_registry(market: &Path) {
     for version in ["1.0.0", "1.2.0"] {
         let src = market.parent().unwrap().join(format!("figma-{version}"));
         write_privileged_extra(&src, "figma-wireframing", version);
-        registry.publish(&load_extra(&src).unwrap(), &src, &publisher).unwrap();
+        registry.publish(&load_extension(&src).unwrap(), &src, &publisher).unwrap();
     }
     let plain = market.parent().unwrap().join("plain-src");
     write_plain_extra(&plain, "spec-review", "1.0.0");
-    registry.publish(&load_extra(&plain).unwrap(), &plain, &publisher).unwrap();
+    registry.publish(&load_extension(&plain).unwrap(), &plain, &publisher).unwrap();
 }
 
 /// The browse endpoint enumerates a registry's published Extras with versions,
@@ -213,7 +212,7 @@ async fn browse_marketplace_lists_published_extras_with_capability_surface() {
     );
     assert_eq!(
         figma.active_proxy_plugins[0].state,
-        ah_extras::active_proxy::ActiveProxyAvailability::GrantBlockedRuntimeUnavailable
+        ah_extensions::active_proxy::ActiveProxyAvailability::GrantBlockedRuntimeUnavailable
     );
 
     // The plain Extra exposes no privileged capabilities.

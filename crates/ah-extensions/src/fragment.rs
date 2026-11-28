@@ -164,14 +164,14 @@ pub fn remediation_file_key(name: &str) -> String {
 /// (via [`config_core::InjectedLayer`]). Accumulates per-extra keys into an
 /// `extensions`-rooted document plus the `enforced` pins array.
 #[derive(Debug, Clone, Default)]
-pub struct ExtrasFragment {
+pub struct ExtensionsFragment {
     /// The `extensions.*` subtree keyed by Extra name.
     extras: Map<String, J>,
     /// The non-overridable pins (dotted key paths) carried in `enforced`.
     pins: Vec<String>,
 }
 
-impl ExtrasFragment {
+impl ExtensionsFragment {
     /// An empty fragment.
     pub fn new() -> Self {
         Self::default()
@@ -425,7 +425,7 @@ pub fn clear_all(document: &mut J, enforced: &mut Vec<String>, name: &str) {
 /// One Extra's admin disabled/remediation state, read back from the merged
 /// configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DisabledExtra {
+pub struct DisabledExtension {
     /// The Extra name (the `extensions.<name>` key segment).
     pub name: String,
     /// `extensions.<name>.disabled-reason`, if set.
@@ -466,14 +466,14 @@ pub fn enabled_flags(merged: &J) -> BTreeSet<String> {
 /// The admin-disabled Extras (merged `extensions.<name>.disabled == true`), keyed by
 /// name, each carrying its reason / remediation string / remediation file /
 /// markdown.
-pub fn disabled_extras(merged: &J) -> BTreeMap<String, DisabledExtra> {
+pub fn disabled_extensions(merged: &J) -> BTreeMap<String, DisabledExtension> {
     let mut out = BTreeMap::new();
     if let Some(obj) = extras_subtree(merged) {
         for (name, entry) in per_extension_entries(obj) {
             if entry.get("disabled").and_then(|d| d.as_bool()) == Some(true) {
                 out.insert(
                     name.clone(),
-                    DisabledExtra {
+                    DisabledExtension {
                         name: name.clone(),
                         reason: str_field(entry, "disabled-reason"),
                         remediation: str_field(entry, "remediation"),
@@ -495,7 +495,7 @@ pub fn disabled_extras(merged: &J) -> BTreeMap<String, DisabledExtra> {
 /// layers per-task/per-role overrides and the entitlement gate on top.
 pub fn effective_enabled_set(merged: &J) -> BTreeSet<String> {
     let mut set = enabled_flags(merged);
-    for name in disabled_extras(merged).keys() {
+    for name in disabled_extensions(merged).keys() {
         set.remove(name);
     }
     set
@@ -506,20 +506,13 @@ pub fn option_value<'a>(merged: &'a J, name: &str, key: &str) -> Option<&'a J> {
     merged.get("extensions")?.get(name)?.get("options")?.get(key)
 }
 
-/// Extensions fragment builder type alias for `ExtrasFragment`.
-pub type ExtensionsFragment = ExtrasFragment;
-/// Disabled extension info type alias for `DisabledExtra`.
-pub type DisabledExtension = DisabledExtra;
-/// Disabled extensions query alias for `disabled_extras`.
-pub use disabled_extras as disabled_extensions;
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn builder_document_and_pins_shape() {
-        let mut frag = ExtrasFragment::new();
+        let mut frag = ExtensionsFragment::new();
         frag.set_enabled("figma-wireframing", true)
             .set_option("repo-stats", "window", "90d")
             .set_disabled("legacy", true)
@@ -549,7 +542,7 @@ mod tests {
 
     #[test]
     fn readers_extract_enabled_disabled_and_options() {
-        let mut frag = ExtrasFragment::new();
+        let mut frag = ExtensionsFragment::new();
         frag.set_enabled("a", true)
             .set_enabled("b", false)
             .set_enabled("c", true)
@@ -568,7 +561,7 @@ mod tests {
             BTreeSet::from(["a".to_string()])
         );
         assert_eq!(
-            disabled_extras(&doc)["c"].markdown.as_deref(),
+            disabled_extensions(&doc)["c"].markdown.as_deref(),
             Some("## gone")
         );
         assert_eq!(
@@ -588,7 +581,7 @@ mod tests {
             "real": { "enabled": true }
         }});
         assert_eq!(enabled_flags(&merged), BTreeSet::from(["real".to_string()]));
-        assert!(disabled_extras(&merged).is_empty());
+        assert!(disabled_extensions(&merged).is_empty());
     }
 
     /// The legacy `extras` spelling moves to `extensions` with its pins, merging

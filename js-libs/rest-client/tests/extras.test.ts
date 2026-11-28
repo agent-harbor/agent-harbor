@@ -5,7 +5,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import { ApiClient } from '../src/client.js';
-import type { ExtrasListResponse, ExtrasMutationResponse } from '../src/types.js';
+import type { ExtensionsListResponse, ExtensionsMutationResponse } from '../src/types.js';
 
 function jsonResponse(body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -16,7 +16,7 @@ function jsonResponse(body: unknown): Response {
 
 describe('test_rest_client_extras_management', () => {
   it('lists the effective default set and installed store', async () => {
-    const listResponse: ExtrasListResponse = {
+    const listResponse: ExtensionsListResponse = {
       default: ['figma', 'playwright'],
       installed: ['figma'],
       clamped: ['playwright'],
@@ -40,7 +40,7 @@ describe('test_rest_client_extras_management', () => {
   });
 
   it('adds an Extra to the default set via POST /extras', async () => {
-    const mutation: ExtrasMutationResponse = {
+    const mutation: ExtensionsMutationResponse = {
       scope: 'user',
       reference: 'figma',
       default: ['figma'],
@@ -65,7 +65,7 @@ describe('test_rest_client_extras_management', () => {
   });
 
   it('removes an Extra via DELETE /extras/{name} with scope + purge query', async () => {
-    const mutation: ExtrasMutationResponse = {
+    const mutation: ExtensionsMutationResponse = {
       scope: 'repo',
       reference: 'figma',
       default: [],
@@ -86,7 +86,7 @@ describe('test_rest_client_extras_management', () => {
   });
 
   it('removes an Extra with the default user scope when no options are given', async () => {
-    const mutation: ExtrasMutationResponse = {
+    const mutation: ExtensionsMutationResponse = {
       scope: 'user',
       reference: 'playwright',
       default: [],

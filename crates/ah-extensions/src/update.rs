@@ -46,17 +46,17 @@ use crate::grants::{
     INSTALLED_KEY, PARTS_KEY, PartGrantState, TrustedGrants, effective_update_policy,
 };
 use crate::install::{
-    FragmentDocument, InstallError, InstallOutcome, InstallRequest, install_verified_extra,
+    FragmentDocument, InstallError, InstallOutcome, InstallRequest, install_verified_extension,
 };
 use crate::market::VerifiedArtifact;
 use crate::revision::package_subject;
 use crate::update_policy::{
-    CheckStatus, ExtraRevision, HardCheck, PartKey, PartRevision, ReleaseRelation,
+    CheckStatus, ExtensionRevision, HardCheck, PartKey, PartRevision, ReleaseRelation,
     SubjectUpdateDecision, UpdateBlocker, UpdateDecision, UpdateInputError, UpdatePolicies,
     evaluate_update,
 };
 
-/// Rebuild the installed [`ExtraRevision`] from what was actually committed.
+/// Rebuild the installed [`ExtensionRevision`] from what was actually committed.
 ///
 /// `document` is an `extras`-rooted fragment document. The reconstruction is
 /// strict in both directions:
@@ -76,7 +76,7 @@ use crate::update_policy::{
 pub fn installed_revision(
     document: &J,
     extra: &str,
-) -> Result<ExtraRevision, InstalledRecordError> {
+) -> Result<ExtensionRevision, InstalledRecordError> {
     let entry = document
         .get("extensions")
         .and_then(|extras| extras.get(extra))
@@ -115,7 +115,7 @@ pub fn installed_revision(
         }
     }
 
-    Ok(ExtraRevision::new(
+    Ok(ExtensionRevision::new(
         package_subject(extra, &installed.publisher, &installed.publisher_key).map_err(
             |error| InstalledRecordError::Malformed {
                 key: INSTALLED_KEY.to_string(),
@@ -141,9 +141,9 @@ pub struct PlannedUpdate {
     /// Extra both snapshots belong to.
     pub extra: String,
     /// Rebuilt from the persisted install record, never from a caller's value.
-    pub installed: ExtraRevision,
+    pub installed: ExtensionRevision,
     /// Derived from the candidate artifact's verified bytes.
-    pub candidate: ExtraRevision,
+    pub candidate: ExtensionRevision,
     /// Policies resolved through the owner layer and the administrator ceiling.
     pub policies: UpdatePolicies,
     /// The whole-artifact decision.
@@ -213,7 +213,7 @@ pub fn plan_update(
     checks: &BTreeMap<HardCheck, CheckStatus>,
 ) -> Result<PlannedUpdate, UpdateError> {
     if candidate.identity().name != extra {
-        return Err(UpdateError::ExtraMismatch {
+        return Err(UpdateError::ExtensionMismatch {
             planned: extra.to_string(),
             supplied: candidate.identity().name.clone(),
         });
@@ -241,8 +241,8 @@ pub fn plan_update(
 /// [`evaluate_update`] as [`UpdateBlocker::InvalidPluginOverride`] rather than
 /// being fabricated here.
 fn resolve_policies(
-    installed: &ExtraRevision,
-    candidate: &ExtraRevision,
+    installed: &ExtensionRevision,
+    candidate: &ExtensionRevision,
     owner: &TrustedGrants,
     admin: &TrustedGrants,
 ) -> UpdatePolicies {
@@ -264,7 +264,7 @@ fn resolve_policies(
 /// Install the planned candidate, or refuse without touching anything.
 ///
 /// The order of the guards below is the guarantee: every refusal happens before
-/// [`install_verified_extra`] is entered, so a refused update reserves no
+/// [`install_verified_extension`] is entered, so a refused update reserves no
 /// transaction, writes no journal, materializes no staging tree and commits no
 /// fragment. The Extra stays exactly at the version the record already names.
 ///
@@ -307,7 +307,7 @@ pub fn apply_update(
             detail: plan.explain(),
         });
     }
-    Ok(install_verified_extra(request)?)
+    Ok(install_verified_extension(request)?)
 }
 
 /// Why an installed record could not be read back as a comparable artifact.
@@ -365,7 +365,7 @@ pub enum UpdateError {
     Derivation(String),
     /// The candidate artifact is a different Extra entirely.
     #[error("cannot plan an update of '{planned}' from an artifact named '{supplied}'")]
-    ExtraMismatch {
+    ExtensionMismatch {
         /// Extra being updated.
         planned: String,
         /// Extra the supplied artifact names.

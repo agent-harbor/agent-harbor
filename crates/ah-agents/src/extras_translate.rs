@@ -3,7 +3,7 @@
 
 //! Per-agent **Extras translation layer** (EX2 of the Extras initiative).
 //!
-//! An [`Extra`](ah_extras::Extra) is a source-format-neutral bundle of skill
+//! An [`Extra`](ah_extensions::Extra) is a source-format-neutral bundle of skill
 //! files, MCP servers, plugins, and the credentials those pieces require
 //! (EX0, `crates/ah-extras`). This module translates a resolved set of Extras
 //! into each supported agent's **native** surfaces, following the Extras.md
@@ -53,10 +53,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use ah_domain_types::{AgentSoftware, ExtraPieceSupport};
-use ah_extensions as ah_extras;
-use ah_extras::{
-    Credential, CredentialKind, Extra, InjectTarget, McpServer, Plugin, interpolate_options,
+use ah_domain_types::{AgentSoftware, ExtensionPieceSupport};
+use ah_extensions::{
+    Credential, CredentialKind, Extension, InjectTarget, McpServer, Plugin, interpolate_options,
 };
 
 use crate::mcp_config::{McpServerConfig, McpTransportType, merge_and_write_mcp_config};
@@ -74,17 +73,17 @@ pub const EXTRA_CREDENTIAL_ENV_PLACEHOLDER_PREFIX: &str = "ah-extra-credential:"
 /// One Extra plus the local directory it was loaded from (needed to read skill
 /// payloads referenced by relative path).
 #[derive(Clone, Copy)]
-pub struct ExtraSource<'a> {
+pub struct ExtensionPayload<'a> {
     /// The parsed, validated Extra.
-    pub extra: &'a Extra,
+    pub extra: &'a Extension,
     /// The directory `extra.toml` and its payload live under.
     pub dir: &'a Path,
 }
 
-impl<'a> ExtraSource<'a> {
+impl<'a> ExtensionPayload<'a> {
     /// Construct a source from an Extra and its on-disk directory.
-    pub fn new(extra: &'a Extra, dir: &'a Path) -> Self {
-        ExtraSource { extra, dir }
+    pub fn new(extra: &'a Extension, dir: &'a Path) -> Self {
+        ExtensionPayload { extra, dir }
     }
 }
 
@@ -121,13 +120,13 @@ pub enum TranslationError {
         extra: String,
         /// The underlying option error.
         #[source]
-        source: ah_extras::ExtraError,
+        source: ah_extensions::ExtensionError,
     },
 }
 
 /// Which Extra piece a diagnostic is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExtraPieceKind {
+pub enum ExtensionPieceKind {
     /// A skill file.
     Skill,
     /// An MCP server.
@@ -136,13 +135,13 @@ pub enum ExtraPieceKind {
     Plugin,
 }
 
-impl ExtraPieceKind {
+impl ExtensionPieceKind {
     /// A short human noun for diagnostics ("skill", "MCP server", "plugin").
     pub fn noun(&self) -> &'static str {
         match self {
-            ExtraPieceKind::Skill => "skill",
-            ExtraPieceKind::Mcp => "MCP server",
-            ExtraPieceKind::Plugin => "plugin",
+            ExtensionPieceKind::Skill => "skill",
+            ExtensionPieceKind::Mcp => "MCP server",
+            ExtensionPieceKind::Plugin => "plugin",
         }
     }
 }
@@ -166,7 +165,7 @@ pub struct UnsupportedPiece {
     /// The target version the translation was requested for.
     pub version: String,
     /// Which kind of piece could not be hosted.
-    pub piece: ExtraPieceKind,
+    pub piece: ExtensionPieceKind,
     /// The piece's name (MCP server name, skill name, plugin name), or empty
     /// for a bare `[requires]` demand with no concrete piece attached.
     pub piece_name: String,
@@ -302,11 +301,11 @@ pub struct MaterializedArtifact {
 /// [`UnsupportedPiece`] diagnostics for anything the agent cannot host.
 ///
 /// Every Extra's `${options.<key>}` references are resolved from the Extra's
-/// declared defaults only ([`ExtraManifest::resolve_options`] with an empty
+/// declared defaults only ([`ExtensionManifest::resolve_options`] with an empty
 /// override map). Use [`translate_with_options`] to thread per-scope/per-task
 /// option overrides (EX12/EX13) into the materialized artifacts.
 pub fn translate(
-    sources: &[ExtraSource<'_>],
+    sources: &[ExtensionPayload<'_>],
     agent: AgentSoftware,
     version: &str,
 ) -> Result<TranslationOutcome, TranslationError> {
@@ -325,7 +324,7 @@ pub fn translate(
 /// value reaches the materialized skill / MCP-server artifact rather than only
 /// the manifest default.
 pub fn translate_with_options(
-    sources: &[ExtraSource<'_>],
+    sources: &[ExtensionPayload<'_>],
     agent: AgentSoftware,
     version: &str,
     option_overrides: &BTreeMap<String, BTreeMap<String, String>>,
@@ -372,7 +371,7 @@ pub fn translate_with_options(
         for skill in &manifest.skills {
             let skill_name = derive_skill_name(&skill.path, source.dir, &extra_name)?;
             match caps.skills {
-                ExtraPieceSupport::Supported { .. } => {
+                ExtensionPieceSupport::Supported { .. } => {
                     let content = read_skill_payload(source.dir, &skill.path, &extra_name)?;
                     let content = interp(&content)?;
                     outcome.skills.push(SkillConfig {
@@ -383,7 +382,7 @@ pub fn translate_with_options(
                 reason => outcome.unsupported.push(unsupported(
                     agent,
                     version,
-                    ExtraPieceKind::Skill,
+                    ExtensionPieceKind::Skill,
                     &skill_name,
                     &extra_name,
                     reason,
@@ -394,7 +393,7 @@ pub fn translate_with_options(
         // --- MCP servers --------------------------------------------------
         for server in &manifest.mcp_servers {
             match caps.mcp {
-                ExtraPieceSupport::Supported { .. } => {
+                ExtensionPieceSupport::Supported { .. } => {
                     let server = interpolate_mcp_server(server, &interp)?;
                     let config = to_mcp_server_config(&server);
                     if agent == AgentSoftware::Goose {
@@ -406,7 +405,7 @@ pub fn translate_with_options(
                 reason => outcome.unsupported.push(unsupported(
                     agent,
                     version,
-                    ExtraPieceKind::Mcp,
+                    ExtensionPieceKind::Mcp,
                     &server.name,
                     &extra_name,
                     reason,
@@ -417,13 +416,13 @@ pub fn translate_with_options(
         // --- Plugins ------------------------------------------------------
         for plugin in &manifest.plugins {
             match caps.plugins {
-                ExtraPieceSupport::Supported { .. } => {
+                ExtensionPieceSupport::Supported { .. } => {
                     outcome.plugins.push(plan_plugin(agent, plugin, &extra_name));
                 }
                 reason => outcome.unsupported.push(unsupported(
                     agent,
                     version,
-                    ExtraPieceKind::Plugin,
+                    ExtensionPieceKind::Plugin,
                     &plugin.name,
                     &extra_name,
                     reason,
@@ -448,7 +447,7 @@ pub fn translate_with_options(
             outcome.unsupported.push(unsupported(
                 agent,
                 version,
-                ExtraPieceKind::Skill,
+                ExtensionPieceKind::Skill,
                 "",
                 &extra_name,
                 caps.skills,
@@ -458,7 +457,7 @@ pub fn translate_with_options(
             outcome.unsupported.push(unsupported(
                 agent,
                 version,
-                ExtraPieceKind::Mcp,
+                ExtensionPieceKind::Mcp,
                 "",
                 &extra_name,
                 caps.mcp,
@@ -469,7 +468,7 @@ pub fn translate_with_options(
             outcome.unsupported.push(unsupported(
                 agent,
                 version,
-                ExtraPieceKind::Plugin,
+                ExtensionPieceKind::Plugin,
                 "",
                 &extra_name,
                 caps.plugins,
@@ -607,13 +606,13 @@ pub fn apply_to_launch_config(outcome: &TranslationOutcome, config: &mut AgentLa
 fn unsupported(
     agent: AgentSoftware,
     version: &str,
-    piece: ExtraPieceKind,
+    piece: ExtensionPieceKind,
     piece_name: &str,
     extra: &str,
-    support: ExtraPieceSupport,
+    support: ExtensionPieceSupport,
 ) -> UnsupportedPiece {
     let reason = match support {
-        ExtraPieceSupport::Unsupported => UnsupportedReason::Unsupported,
+        ExtensionPieceSupport::Unsupported => UnsupportedReason::Unsupported,
         // `Supported` never reaches here; treat defensively as unverified.
         _ => UnsupportedReason::Unverified,
     };
@@ -960,7 +959,7 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn translate_with_options_threads_overrides_into_skill_content() {
-        use ah_extras::load_extra;
+        use ah_extensions::load_extension;
 
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -975,8 +974,8 @@ mod tests {
             "---\nname: repo-stats\n---\n# repo-stats\n\nwindow = ${options.window}\n",
         )
         .unwrap();
-        let extra = load_extra(dir.path()).unwrap();
-        let sources = [ExtraSource::new(&extra, dir.path())];
+        let extra = load_extension(dir.path()).unwrap();
+        let sources = [ExtensionPayload::new(&extra, dir.path())];
 
         // No override → the manifest default fills `${options.window}`.
         let default_outcome =

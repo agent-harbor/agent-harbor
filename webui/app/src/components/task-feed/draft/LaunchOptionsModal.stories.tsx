@@ -10,7 +10,7 @@ import { expect, userEvent, within } from 'storybook/test';
 import {
   LaunchOptionsModal,
   type LaunchOptions,
-  type LaunchExtraOption,
+  type LaunchExtensionOption,
 } from '@agent-harbor/webui-shared/components/task-feed/draft/LaunchOptionsModal';
 import { SchedulingVM } from '@agent-harbor/webui-shared/viewmodel/scheduling-vm';
 import { createFixtureLaunch } from '../../../stand-ins/home-launch';
@@ -20,7 +20,7 @@ import { createFixtureLaunch } from '../../../stand-ins/home-launch';
  * default-enabled Extra, a default-off Extra with a schema-driven option field,
  * and a `[[ui_plugins]]`-only workspace surface the dialog must filter out.
  */
-const OFFERED_EXTRAS: LaunchExtraOption[] = [
+const OFFERED_EXTRAS: LaunchExtensionOption[] = [
   {
     name: 'spec-review',
     title: 'Spec Review',
@@ -89,7 +89,7 @@ export const Default: Story = {
  * schema-driven option fields (a text `window` + an enum `fidelity`) once enabled,
  * while the `[[ui_plugins]]`-only `dashboard-panel` is filtered out.
  */
-export const WithExtras: Story = {
+export const WithExtensions: Story = {
   args: {
     isOpen: true,
     onClose: () => console.log('Close'),

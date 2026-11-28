@@ -8,7 +8,7 @@
  * `affects_sessions = true` Extras are offered as toggles (a `[[ui_plugins]]`-only
  * Extra is never listed), and toggling one (with a per-task option override)
  * folds it into the structured `extras.with` / `extras.without` carried on the
- * task-create request. The projection is the same `ExtrasRequest` shape the REST
+ * task-create request. The projection is the same `ExtensionsRequest` shape the REST
  * `CreateTaskRequest.extras` field consumes.
  */
 
@@ -16,11 +16,11 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, cleanup, fireEvent } from '@solidjs/testing-library';
 import {
   LaunchOptionsModal,
-  type LaunchExtraOption,
+  type LaunchExtensionOption,
   type LaunchOptions,
 } from '@agent-harbor/webui-shared/components/task-feed/draft/LaunchOptionsModal';
 
-const OFFERED: LaunchExtraOption[] = [
+const OFFERED: LaunchExtensionOption[] = [
   // Disabled by default, session-affecting, with a schema-driven option.
   {
     name: 'figma-wireframing',

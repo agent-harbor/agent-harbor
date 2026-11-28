@@ -883,7 +883,7 @@ fn render_active_agents_tab(
 /// (org|team|workspace|repo) over the selected scope's enabled set (with EX16
 /// disabled badges surfaced, never silently dropped) and the computed effective
 /// UNION shown read-only. Driven by the `extras_defaults` view-model wrapped in
-/// `ExtrasTabState`.
+/// `ExtensionsTabState`.
 fn render_extras_tab(
     frame: &mut Frame,
     area: Rect,
@@ -891,10 +891,10 @@ fn render_extras_tab(
     theme: &Theme,
     _hit_registry: &mut crate::view::HitTestRegistry<crate::view_model::MouseAction>,
 ) {
-    use crate::view_model::extras_defaults::ExtraDefaultsScope;
+    use crate::view_model::extras_defaults::ExtensionDefaultsScope;
 
     let extras = &settings_state.extras;
-    let selected_scope = extras.editor.scope.unwrap_or(ExtraDefaultsScope::Org);
+    let selected_scope = extras.editor.scope.unwrap_or(ExtensionDefaultsScope::Org);
 
     let mut lines = vec![
         Line::from(
@@ -919,7 +919,7 @@ fn render_extras_tab(
 
     // Scope picker row (org|team|workspace|repo), highlighting the selection.
     let mut scope_spans = vec![Span::styled("  Scope: ", Style::default().fg(theme.muted))];
-    for scope in ExtraDefaultsScope::all() {
+    for scope in ExtensionDefaultsScope::all() {
         let is_selected = scope == selected_scope;
         let style = if is_selected {
             Style::default().fg(theme.bg).bg(theme.primary).add_modifier(Modifier::BOLD)
@@ -982,7 +982,7 @@ fn render_extras_tab(
             lines.push(Line::from(row_spans));
 
             // EX16: a removed-from-catalog Extra surfaces its remediation.
-            if let crate::view_model::extras_defaults::ExtraEntryState::Disabled {
+            if let crate::view_model::extras_defaults::ExtensionEntryState::Disabled {
                 reason,
                 remediation,
             } = &entry.state

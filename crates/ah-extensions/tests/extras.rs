@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use ah_domain_types::McpTransportType;
 use ah_extensions::{
-    CredentialKind, Extra, ExtraError, ExtraRef, InjectTarget, load_extra, resolve,
+    CredentialKind, Extension, ExtensionError, ExtensionRef, InjectTarget, load_extension, resolve,
 };
 
 /// Absolute path to the `figma-wireframing` fixture directory.
@@ -27,7 +27,7 @@ fn fixture_manifest() -> String {
 #[test]
 fn verify_extra_manifest_parses_and_validates() {
     // --- Happy path: the fixture manifest parses into the typed model. ---
-    let extra = Extra::from_str(&fixture_manifest()).expect("fixture manifest parses");
+    let extra = Extension::from_str(&fixture_manifest()).expect("fixture manifest parses");
     let manifest = &extra.manifest;
 
     assert_eq!(manifest.name, "figma-wireframing");
@@ -87,13 +87,13 @@ version = "1.0.0"
 description = "has an unknown field"
 bogus_field = "nope"
 "#;
-    let err = Extra::from_str(unknown_field).expect_err("unknown field must be rejected");
+    let err = Extension::from_str(unknown_field).expect_err("unknown field must be rejected");
     let msg = err.to_string();
     assert!(
         msg.contains("bogus_field") || msg.contains("unknown field"),
         "expected an unknown-field diagnostic, got: {msg}"
     );
-    assert!(matches!(err, ExtraError::Parse(_)));
+    assert!(matches!(err, ExtensionError::Parse(_)));
 
     // --- Rejection path 2: an unregistered credential kind is rejected. ---
     let bad_kind = r#"
@@ -106,7 +106,8 @@ name = "mystery"
 kind = "totp_seed"
 inject_as = { env = "MYSTERY" }
 "#;
-    let err = Extra::from_str(bad_kind).expect_err("unregistered credential kind must be rejected");
+    let err =
+        Extension::from_str(bad_kind).expect_err("unregistered credential kind must be rejected");
     let msg = err.to_string();
     assert!(
         msg.contains("unknown variant") || msg.contains("totp_seed"),
@@ -127,7 +128,7 @@ kind = "{kind}"
 inject_as = {{ env = "TOKEN" }}
 "#
         );
-        Extra::from_str(&good).unwrap_or_else(|e| panic!("kind {kind} must parse: {e}"));
+        Extension::from_str(&good).unwrap_or_else(|e| panic!("kind {kind} must parse: {e}"));
     }
 
     // --- Rejection path 3: a `file` inject target that escapes the sandbox. ---
@@ -141,11 +142,11 @@ inject_as = {{ env = "TOKEN" }}
              [[credentials]]\nname = \"leak\"\nkind = \"api_key\"\n\
              inject_as = {{ file = \"{bad_path}\" }}\n"
         );
-        let err = Extra::from_str(&escaping).expect_err(&format!(
+        let err = Extension::from_str(&escaping).expect_err(&format!(
             "escaping file target '{bad_path}' must be rejected"
         ));
         assert!(
-            matches!(err, ExtraError::Validation(_)),
+            matches!(err, ExtensionError::Validation(_)),
             "escaping file target '{bad_path}' must be a validation error, got: {err}"
         );
     }
@@ -161,41 +162,41 @@ name = "c"
 kind = "api_key"
 inject_as = { file = "secrets/token" }
 "#;
-    Extra::from_str(ok_file).expect("a sandbox-relative file target must parse");
+    Extension::from_str(ok_file).expect("a sandbox-relative file target must parse");
 }
 
-/// `load_extra(path)` reads the fixture directory's `extra.toml` + payload into
+/// `load_extension(path)` reads the fixture directory's `extra.toml` + payload into
 /// the typed model, and the resolver deduplicates/orders the effective set and
 /// reports an MCP-name conflict and a credential-injection conflict instead of
 /// silently merging.
 #[test]
 fn verify_add_extra_from_local_directory() {
     // --- Add-from-file: read extra.toml + payload from the local directory. ---
-    let extra = load_extra(fixture_dir()).expect("load_extra reads the fixture directory");
+    let extra = load_extension(fixture_dir()).expect("load_extension reads the fixture directory");
     assert_eq!(extra.name(), "figma-wireframing");
     assert_eq!(extra.manifest.skills[0].path, "skills/figma-wireframing.md");
 
     // The payload is folded into the content address: loading from the
     // directory (manifest + skill file) differs from hashing the manifest
     // alone, proving the payload was actually read.
-    let manifest_only = Extra::from_str(&fixture_manifest()).expect("parse manifest only");
+    let manifest_only = Extension::from_str(&fixture_manifest()).expect("parse manifest only");
     assert_ne!(
         extra.content_address(),
         manifest_only.content_address(),
-        "load_extra must fold payload into the content address"
+        "load_extension must fold payload into the content address"
     );
 
     // A typed reference parser for `name[@version]`.
-    let bare: ExtraRef = "figma-wireframing".parse().expect("bare ref parses");
-    assert_eq!(bare, ExtraRef::new("figma-wireframing", None));
-    let pinned: ExtraRef = "figma-wireframing@1.0.0".parse().expect("pinned ref parses");
+    let bare: ExtensionRef = "figma-wireframing".parse().expect("bare ref parses");
+    assert_eq!(bare, ExtensionRef::new("figma-wireframing", None));
+    let pinned: ExtensionRef = "figma-wireframing@1.0.0".parse().expect("pinned ref parses");
     assert_eq!(
         pinned,
-        ExtraRef::new("figma-wireframing", Some("1.0.0".to_string()))
+        ExtensionRef::new("figma-wireframing", Some("1.0.0".to_string()))
     );
-    assert!("".parse::<ExtraRef>().is_err(), "empty ref is rejected");
+    assert!("".parse::<ExtensionRef>().is_err(), "empty ref is rejected");
     assert!(
-        "name@".parse::<ExtraRef>().is_err(),
+        "name@".parse::<ExtensionRef>().is_err(),
         "empty version is rejected"
     );
 
@@ -205,7 +206,7 @@ fn verify_add_extra_from_local_directory() {
     assert_eq!(effective.extras[0].name(), "figma-wireframing");
 
     // --- MCP-name conflict: a second Extra redeclaring MCP server "figma". ---
-    let mcp_clash = Extra::from_str(
+    let mcp_clash = Extension::from_str(
         r#"
 name = "figma-alt"
 version = "2.0.0"
@@ -220,7 +221,7 @@ url = "https://example.com/figma"
     .expect("mcp-clash extra parses");
     let err = resolve(vec![extra.clone(), mcp_clash]).expect_err("mcp conflict is reported");
     match err {
-        ExtraError::McpServerConflict {
+        ExtensionError::McpServerConflict {
             server,
             first,
             second,
@@ -233,7 +234,7 @@ url = "https://example.com/figma"
     }
 
     // --- Credential-injection conflict: a second Extra injecting env FIGMA_API_KEY. ---
-    let inject_clash = Extra::from_str(
+    let inject_clash = Extension::from_str(
         r#"
 name = "figma-token-clone"
 version = "1.0.0"
@@ -249,7 +250,7 @@ inject_as = { env = "FIGMA_API_KEY" }
     let err =
         resolve(vec![extra.clone(), inject_clash]).expect_err("injection conflict is reported");
     match err {
-        ExtraError::CredentialInjectionConflict {
+        ExtensionError::CredentialInjectionConflict {
             target,
             first,
             second,
@@ -261,7 +262,7 @@ inject_as = { env = "FIGMA_API_KEY" }
         other => panic!("expected CredentialInjectionConflict, got: {other}"),
     }
 
-    // --- A missing payload path is rejected by load_extra. ---
+    // --- A missing payload path is rejected by load_extension. ---
     let tmp = tempfile::tempdir().expect("tempdir");
     std::fs::write(
         tmp.path().join("extra.toml"),
@@ -275,9 +276,9 @@ path = "skills/missing.md"
 "#,
     )
     .expect("write broken manifest");
-    let err = load_extra(tmp.path()).expect_err("missing payload is rejected");
+    let err = load_extension(tmp.path()).expect_err("missing payload is rejected");
     assert!(
-        matches!(err, ExtraError::MissingPayload { .. }),
+        matches!(err, ExtensionError::MissingPayload { .. }),
         "expected MissingPayload, got: {err}"
     );
 }
@@ -289,14 +290,14 @@ path = "skills/missing.md"
 fn verify_extra_privilege_classification() {
     // The figma-wireframing fixture carries both a credential and an MCP server
     // → privileged.
-    let figma = Extra::from_str(&fixture_manifest()).expect("parse figma fixture");
+    let figma = Extension::from_str(&fixture_manifest()).expect("parse figma fixture");
     assert!(
         figma.is_privileged(),
         "an Extra carrying a credential + MCP server must be privileged"
     );
 
     // A skills-only Extra is non-privileged (repo-appropriate).
-    let skills_only = Extra::from_str(
+    let skills_only = Extension::from_str(
         r#"
 name = "repo-skill"
 version = "1.0.0"
@@ -313,7 +314,7 @@ path = "skills/repo-skill.md"
     );
 
     // A credential-only Extra is privileged (secret access).
-    let cred_only = Extra::from_str(
+    let cred_only = Extension::from_str(
         r#"
 name = "cred-only"
 version = "1.0.0"
@@ -332,7 +333,7 @@ inject_as = { env = "SOME_PAT" }
     );
 
     // An MCP-only Extra is privileged (unsandboxed server).
-    let mcp_only = Extra::from_str(
+    let mcp_only = Extension::from_str(
         r#"
 name = "mcp-only"
 version = "1.0.0"

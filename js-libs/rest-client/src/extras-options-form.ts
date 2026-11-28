@@ -13,7 +13,7 @@
  * reusable by React/native renderers alike.
  */
 
-import type { ExtraOptionSchema } from './types.js';
+import type { ExtensionOptionSchema } from './types.js';
 
 /** The control kind a renderer should draw for one option field. */
 export type OptionControlKind = 'text' | 'checkbox' | 'number' | 'select' | 'secret';
@@ -40,7 +40,7 @@ export interface OptionFormField {
 }
 
 /** Map an option type to the control a renderer should draw. */
-function controlFor(type: ExtraOptionSchema['type']): OptionControlKind {
+function controlFor(type: ExtensionOptionSchema['type']): OptionControlKind {
   switch (type) {
     case 'bool':
       return 'checkbox';
@@ -61,7 +61,7 @@ function controlFor(type: ExtraOptionSchema['type']): OptionControlKind {
  * option, in schema order. This is the single renderer-agnostic projection the
  * settings + launch-options dialogs both consume.
  */
-export function buildOptionsForm(schema: ExtraOptionSchema[]): OptionFormField[] {
+export function buildOptionsForm(schema: ExtensionOptionSchema[]): OptionFormField[] {
   return schema.map(opt => ({
     key: opt.key,
     control: controlFor(opt.type),
@@ -94,8 +94,8 @@ export type OptionValidationErrors = Record<string, string>;
  * `secret-ref` and `string` accept any non-empty value; a `secret-ref` value is
  * the vault credential reference (never a plaintext secret).
  */
-export function validateExtraOptions(
-  schema: ExtraOptionSchema[],
+export function validateExtensionOptions(
+  schema: ExtensionOptionSchema[],
   values: Record<string, string>,
 ): OptionValidationErrors {
   const errors: OptionValidationErrors = {};
@@ -160,7 +160,7 @@ export function isOptionsValid(errors: OptionValidationErrors): boolean {
  * per-task overrides (per-task wins). Only declared options are included.
  */
 export function resolveEffectiveOptions(
-  schema: ExtraOptionSchema[],
+  schema: ExtensionOptionSchema[],
   stored: Record<string, string>,
   perTask: Record<string, string> = {},
 ): Record<string, string> {

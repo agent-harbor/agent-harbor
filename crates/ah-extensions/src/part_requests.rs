@@ -22,7 +22,7 @@ use ah_domain_types::active_proxy::AmbientFacility;
 use crate::capability::{
     CapabilityName as N, CapabilityRequest, CapabilityScope as S, PartType, validate_identifier,
 };
-use crate::schema::{Credential, Extra, InjectTarget, McpServer};
+use crate::schema::{Credential, Extension, InjectTarget, McpServer};
 
 /// One capability-bearing part of an Extra together with the complete set of
 /// requests derived from its declaration.
@@ -185,7 +185,7 @@ fn mcp_requests(server: &McpServer) -> Result<PartRequests> {
 /// [`crate::update_policy`]. Derivation fails closed: an unaddressable part
 /// identifier or an unparseable endpoint aborts rather than yielding an Extra
 /// with silently ungated content.
-pub fn derive_part_requests(extra: &Extra) -> Result<Vec<PartRequests>> {
+pub fn derive_part_requests(extra: &Extension) -> Result<Vec<PartRequests>> {
     let manifest = &extra.manifest;
     let mut parts = Vec::new();
     for credential in &manifest.credentials {

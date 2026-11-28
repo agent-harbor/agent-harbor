@@ -317,7 +317,7 @@ pub struct InternalSession {
     /// tears the agent down), and a relaunch after the server restarted. `None`
     /// when the task named no Extension. Not part of the public `Session`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub extras_request: Option<StoredExtrasRequest>,
+    pub extras_request: Option<StoredExtensionsRequest>,
     /// The task's Manager settings (`CreateTaskRequest::manager`: its
     /// `--auto-answer` set and `--auto-answer-timing`), stored with the session
     /// so the evaluation scheduler applies the item's boundary and timing mode
@@ -363,11 +363,11 @@ pub struct ProvisionedWorkspaceCleanup {
 /// A session's stored Extensions request ([`InternalSession::extras_request`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
-pub enum StoredExtrasRequest {
+pub enum StoredExtensionsRequest {
     /// The request as the task sent it.
     Request {
         /// The request.
-        request: ah_rest_api_contract::ExtrasRequest,
+        request: ah_rest_api_contract::ExtensionsRequest,
     },
     /// A request was stored but cannot be read back. A launch of the session
     /// is refused with this reason rather than run without the Extensions the
@@ -378,11 +378,13 @@ pub enum StoredExtrasRequest {
     },
 }
 
-impl StoredExtrasRequest {
+impl StoredExtensionsRequest {
     /// What a task's `extras` stores: nothing for an absent or empty request.
-    pub fn from_task_request(extras: Option<&ah_rest_api_contract::ExtrasRequest>) -> Option<Self> {
+    pub fn from_task_request(
+        extras: Option<&ah_rest_api_contract::ExtensionsRequest>,
+    ) -> Option<Self> {
         extras
-            .filter(|request| **request != ah_rest_api_contract::ExtrasRequest::default())
+            .filter(|request| **request != ah_rest_api_contract::ExtensionsRequest::default())
             .map(|request| Self::Request {
                 request: request.clone(),
             })
@@ -539,7 +541,7 @@ struct PersistedSessionRuntimeParts {
     /// The task's tool allow-list ([`Session::allowed_tools`]).
     allowed_tools: Option<Vec<String>>,
     /// The task's Extensions request ([`InternalSession::extras_request`]).
-    extras_request: Option<StoredExtrasRequest>,
+    extras_request: Option<StoredExtensionsRequest>,
     /// The task's Manager settings ([`InternalSession::manager_request`]).
     manager_request: Option<ah_rest_api_contract::ManagerRequest>,
     /// The provisioned workspace's cleanup handle
@@ -727,13 +729,13 @@ fn persisted_runtime_config_json(internal: &InternalSession) -> String {
             }
         }
         match internal.extras_request.as_ref() {
-            Some(StoredExtrasRequest::Request { request }) => {
+            Some(StoredExtensionsRequest::Request { request }) => {
                 map.insert(
                     "extras_request".to_string(),
                     serde_json::to_value(request).unwrap_or(serde_json::Value::Null),
                 );
             }
-            Some(StoredExtrasRequest::Unreadable { error }) => {
+            Some(StoredExtensionsRequest::Unreadable { error }) => {
                 map.insert(
                     "extras_request".to_string(),
                     serde_json::json!({ "unreadable": error }),
@@ -867,31 +869,31 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
 
 /// Read a persisted Extensions request back, failing CLOSED like
 /// [`persisted_allowed_tools`]: absent is no request, and a present value that
-/// is not an `ExtrasRequest` is [`StoredExtrasRequest::Unreadable`], which
+/// is not an `ExtensionsRequest` is [`StoredExtensionsRequest::Unreadable`], which
 /// refuses the session's launch, never "no Extensions".
-fn persisted_extras_request(raw: Option<&serde_json::Value>) -> Option<StoredExtrasRequest> {
+fn persisted_extras_request(raw: Option<&serde_json::Value>) -> Option<StoredExtensionsRequest> {
     let value = match raw {
         None | Some(serde_json::Value::Null) => return None,
         Some(value) => value,
     };
     if let Some(error) = value.get("unreadable").and_then(|e| e.as_str()) {
-        return Some(StoredExtrasRequest::Unreadable {
+        return Some(StoredExtensionsRequest::Unreadable {
             error: error.to_string(),
         });
     }
-    // `ExtrasRequest` admits unknown fields and defaults every one, so an
+    // `ExtensionsRequest` admits unknown fields and defaults every one, so an
     // object of the wrong shape would read as the empty request: require an
     // object whose keys are the request's own.
     let known = value.as_object().is_some_and(|object| {
         object.keys().all(|key| matches!(key.as_str(), "with" | "without" | "roles"))
     });
-    match serde_json::from_value::<ah_rest_api_contract::ExtrasRequest>(value.clone()) {
-        Ok(request) if known => Some(StoredExtrasRequest::Request { request }),
-        Ok(_) => Some(StoredExtrasRequest::Unreadable {
+    match serde_json::from_value::<ah_rest_api_contract::ExtensionsRequest>(value.clone()) {
+        Ok(request) if known => Some(StoredExtensionsRequest::Request { request }),
+        Ok(_) => Some(StoredExtensionsRequest::Unreadable {
             error: "the stored Extensions request has fields an Extensions request does not"
                 .to_string(),
         }),
-        Err(error) => Some(StoredExtrasRequest::Unreadable {
+        Err(error) => Some(StoredExtensionsRequest::Unreadable {
             error: format!("the stored Extensions request cannot be read: {error}"),
         }),
     }
@@ -2083,7 +2085,7 @@ impl SessionStore for InMemorySessionStore {
 
                 let status_event = SessionEvent::status(SessionStatus::Queued, now_ms);
                 let internal_session = InternalSession {
-                    extras_request: crate::models::StoredExtrasRequest::from_task_request(
+                    extras_request: crate::models::StoredExtensionsRequest::from_task_request(
                         request.extras.as_ref(),
                     ),
                     manager_request: request.manager.clone(),
@@ -5158,7 +5160,7 @@ impl DatabaseSessionStore {
                     .as_ref()
                     .and_then(|snapshot| starting_point_selection_from_snapshot(snapshot, None));
                 let internal_session = InternalSession {
-                    extras_request: crate::models::StoredExtrasRequest::from_task_request(
+                    extras_request: crate::models::StoredExtensionsRequest::from_task_request(
                         request.extras.as_ref(),
                     ),
                     manager_request: request.manager.clone(),
@@ -5480,7 +5482,11 @@ impl SessionStore for DatabaseSessionStore {
         // statement per active session).
         let uncached = {
             let cached = self.session_team_ids.read().await;
-            sessions.keys().filter(|id| !cached.contains_key(*id)).cloned().collect::<Vec<_>>()
+            sessions
+                .keys()
+                .filter(|id| !cached.contains_key(*id))
+                .cloned()
+                .collect::<Vec<_>>()
         };
         let mut read_teams = if uncached.is_empty() {
             HashMap::new()
@@ -7324,9 +7330,9 @@ mod tests {
     async fn a_stored_extensions_request_survives_the_session_record() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let store = DatabaseSessionStore::new(Arc::clone(&db));
-        let request = ah_rest_api_contract::ExtrasRequest {
-            with: vec![ah_rest_api_contract::ExtrasWithEntry::name("probe-ext")],
-            ..ah_rest_api_contract::ExtrasRequest::default()
+        let request = ah_rest_api_contract::ExtensionsRequest {
+            with: vec![ah_rest_api_contract::ExtensionsWithEntry::name("probe-ext")],
+            ..ah_rest_api_contract::ExtensionsRequest::default()
         };
         let mut task = test_request(None);
         task.extras = Some(request.clone());
@@ -7336,16 +7342,16 @@ mod tests {
         let mut internal = reread.get_session(&id).await?.expect("session");
         assert_eq!(
             internal.extras_request,
-            Some(StoredExtrasRequest::Request { request })
+            Some(StoredExtensionsRequest::Request { request })
         );
-        internal.extras_request = Some(StoredExtrasRequest::Unreadable {
+        internal.extras_request = Some(StoredExtensionsRequest::Unreadable {
             error: "lost".to_string(),
         });
         reread.update_session(&id, &internal).await?;
         let again = DatabaseSessionStore::new(Arc::clone(&db));
         assert_eq!(
             again.get_session(&id).await?.expect("session").extras_request,
-            Some(StoredExtrasRequest::Unreadable {
+            Some(StoredExtensionsRequest::Unreadable {
                 error: "lost".to_string()
             })
         );
@@ -7408,13 +7414,13 @@ mod tests {
             persisted_extras_request(Some(&serde_json::Value::Null)),
             None
         );
-        let request = ah_rest_api_contract::ExtrasRequest {
-            with: vec![ah_rest_api_contract::ExtrasWithEntry::name("probe-ext")],
-            ..ah_rest_api_contract::ExtrasRequest::default()
+        let request = ah_rest_api_contract::ExtensionsRequest {
+            with: vec![ah_rest_api_contract::ExtensionsWithEntry::name("probe-ext")],
+            ..ah_rest_api_contract::ExtensionsRequest::default()
         };
         assert_eq!(
             persisted_extras_request(Some(&serde_json::to_value(&request).unwrap())),
-            Some(StoredExtrasRequest::Request {
+            Some(StoredExtensionsRequest::Request {
                 request: request.clone()
             })
         );
@@ -7427,7 +7433,7 @@ mod tests {
             assert!(
                 matches!(
                     persisted_extras_request(Some(&bad)),
-                    Some(StoredExtrasRequest::Unreadable { .. })
+                    Some(StoredExtensionsRequest::Unreadable { .. })
                 ),
                 "{bad} must read as unreadable"
             );

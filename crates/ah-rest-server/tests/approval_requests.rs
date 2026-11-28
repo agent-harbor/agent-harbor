@@ -3679,7 +3679,7 @@ async fn org_set_history_keeps_earlier_versions() {
 /// and the registry receives nothing; the generic publish never writes it.
 #[tokio::test]
 async fn rest_publish_of_a_site_pack_waits_for_the_gates() {
-    use ah_rest_api_contract::PublishExtraRequest;
+    use ah_rest_api_contract::PublishExtensionRequest;
     use ah_rest_server::handlers::extras::publish_extra;
     let mut log = FailureLog::new("approval-requests", "rest-publish-site-pack");
     let home = scratch_home();
@@ -3694,7 +3694,7 @@ async fn rest_publish_of_a_site_pack_waits_for_the_gates() {
         Extension(AuthenticatedTenantPrincipal::default()),
         Caller::Agent(AGENT_TASK).sdk(),
         State(harness.state.clone()),
-        Json(PublishExtraRequest {
+        Json(PublishExtensionRequest {
             path: src.display().to_string(),
             requester: "person-1".into(),
             org_internal: false,

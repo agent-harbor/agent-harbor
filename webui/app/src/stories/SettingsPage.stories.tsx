@@ -80,7 +80,7 @@ export const Extras: Story = {
 };
 
 /** The Extras tab when the hub cannot list the Extras. */
-export const ExtrasError: Story = {
+export const ExtensionsError: Story = {
   render: () => page('extras', { extrasError: { status: 503, detail: 'The hub is restarting.' } }),
 };
 

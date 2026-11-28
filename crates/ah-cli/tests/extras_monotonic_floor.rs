@@ -8,7 +8,7 @@
 //! (trusted floor) and a repo (untrusted workspace) scope, then composes the
 //! effective layered default under the monotonic floor
 //! (`ah_cli::extras_resolve`), classifying Extra privilege via the real
-//! `ah_extras` model. It asserts that a lower-trust repo scope may remove an
+//! `ah_extensions` model. It asserts that a lower-trust repo scope may remove an
 //! Extra and add a repo-appropriate (non-privileged) one, but that a privileged
 //! Extra the user/org floor withholds is CLAMPED — removals always win, grants
 //! do not.
@@ -19,21 +19,20 @@ use std::fs;
 use ah_cli::extras_resolve::{
     compose_layered_default_with_floor, layered_default_contributions, resolve_extras,
 };
-use ah_extensions as ah_extras;
-use ah_extras::Extra;
+use ah_extensions::Extension;
 use config_core::{load_all, paths::Paths};
 
 /// Build the set of test Extras keyed by name, with realistic manifests so the
-/// privilege classifier reflects the real `ah_extras` rule (privileged iff it
+/// privilege classifier reflects the real `ah_extensions` rule (privileged iff it
 /// carries a credential, MCP server, or plugin).
-fn test_extras() -> HashMap<String, Extra> {
+fn test_extras() -> HashMap<String, Extension> {
     let mut map = HashMap::new();
 
     // Privileged: credential + MCP server (the figma-wireframing shape). The
     // user floor grants it.
     map.insert(
         "figma-wireframing".to_string(),
-        Extra::from_str(
+        Extension::from_str(
             r#"
 name = "figma-wireframing"
 version = "1.0.0"
@@ -56,7 +55,7 @@ inject_as = { env = "FIGMA_API_KEY" }
     // Privileged (credential): the user floor grants it; the repo removes it.
     map.insert(
         "user-only-extra".to_string(),
-        Extra::from_str(
+        Extension::from_str(
             r#"
 name = "user-only-extra"
 version = "1.0.0"
@@ -74,7 +73,7 @@ inject_as = { env = "USER_API_KEY" }
     // Non-privileged (skills-only): repo-appropriate — a repo may freely add it.
     map.insert(
         "repo-skill".to_string(),
-        Extra::from_str(
+        Extension::from_str(
             r#"
 name = "repo-skill"
 version = "1.0.0"
@@ -91,7 +90,7 @@ path = "skills/repo-skill.md"
     // permits it → must be clamped.
     map.insert(
         "sneaky-cred".to_string(),
-        Extra::from_str(
+        Extension::from_str(
             r#"
 name = "sneaky-cred"
 version = "1.0.0"
@@ -243,8 +242,8 @@ const CREDENTIAL: &str = "[[credentials]]\nname = \"token\"\nkind = \"bearer_tok
 /// entitlement source is the in-memory one because no Extension here is paid.
 #[test]
 fn verify_repo_enablement_key_cannot_self_grant_a_privileged_extension() {
-    use ah_cli::agent::extras_launch::{DirExtraStore, resolve_launch_enablement};
-    use ah_extras::{InMemoryEntitlementSource, RevocationList};
+    use ah_cli::agent::extras_launch::{DirExtensionStore, resolve_launch_enablement};
+    use ah_extensions::{InMemoryEntitlementSource, RevocationList};
 
     let temp = tempfile::TempDir::new().unwrap();
     let log_path = temp.path().join("floor-enablement-key.log");
@@ -253,7 +252,7 @@ fn verify_repo_enablement_key_cannot_self_grant_a_privileged_extension() {
     install_extension(&store_root, "sneaky-cred", CREDENTIAL);
     install_extension(&store_root, "user-granted", CREDENTIAL);
     install_extension(&store_root, "repo-skill", "");
-    let store = DirExtraStore::new(vec![store_root]);
+    let store = DirExtensionStore::new(vec![store_root]);
 
     let repo_config = temp.path().join("repo/.agents/config.toml");
     fs::create_dir_all(repo_config.parent().unwrap()).unwrap();

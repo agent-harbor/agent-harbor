@@ -12,9 +12,9 @@
 //! routes session-affecting vs `[[ui_plugins]]`-only Extras, and a database-repo
 //! vs in-tree disagreement rides the reform's conflict warning (CFG3).
 
-use ah_extensions::enablement::{ExtraFacts, resolve_enablement};
-use ah_extensions::fragment::ExtrasFragment;
-use ah_extensions::{Extra, InMemoryEntitlementSource};
+use ah_extensions::enablement::{ExtensionFacts, resolve_enablement};
+use ah_extensions::fragment::ExtensionsFragment;
+use ah_extensions::{Extension, InMemoryEntitlementSource};
 use config_core::paths::Paths;
 use config_core::{Scope, load_all_with_injected};
 use tempfile::TempDir;
@@ -37,8 +37,8 @@ fn v(items: &[&str]) -> Vec<String> {
 
 /// Every Extra is a free, session-affecting Extra (the common case for the union
 /// / override tests).
-fn all_session_free(_name: &str) -> Option<ExtraFacts> {
-    Some(ExtraFacts {
+fn all_session_free(_name: &str) -> Option<ExtensionFacts> {
+    Some(ExtensionFacts {
         affects_sessions: true,
         paid_sku: None,
     })
@@ -54,13 +54,13 @@ fn verify_effective_set_is_union_of_scope_keys() {
     let paths = empty_paths(&dir);
 
     // Each scope enables a DIFFERENT (disjoint) Extra.
-    let mut org = ExtrasFragment::new();
+    let mut org = ExtensionsFragment::new();
     org.set_enabled("alpha", true);
-    let mut team = ExtrasFragment::new();
+    let mut team = ExtensionsFragment::new();
     team.set_enabled("bravo", true);
-    let mut ws = ExtrasFragment::new();
+    let mut ws = ExtensionsFragment::new();
     ws.set_enabled("charlie", true);
-    let mut repo = ExtrasFragment::new();
+    let mut repo = ExtensionsFragment::new();
     repo.set_enabled("delta", true);
 
     let injected = vec![
@@ -109,7 +109,7 @@ fn verify_resolution_clamped_by_pins_entitlement_and_disabled() {
 
     // Org forbids `forbidden` (pinned false), disables+pins `gone` with
     // remediation, and enables the free `ok` and the paid `paidx`.
-    let mut org = ExtrasFragment::new();
+    let mut org = ExtensionsFragment::new();
     org.set_enabled("forbidden", false)
         .pin_enabled("forbidden")
         .set_enabled("ok", true)
@@ -121,7 +121,7 @@ fn verify_resolution_clamped_by_pins_entitlement_and_disabled() {
         .pin_disabled("gone");
     // A higher-precedence repo layer tries to re-enable `forbidden` and to enable
     // `gone` — both must lose to the org pins.
-    let mut repo = ExtrasFragment::new();
+    let mut repo = ExtensionsFragment::new();
     repo.set_enabled("forbidden", true).set_enabled("gone", true);
 
     let injected = vec![
@@ -134,8 +134,8 @@ fn verify_resolution_clamped_by_pins_entitlement_and_disabled() {
     assert_eq!(resolved.json["extensions"]["forbidden"]["enabled"], false);
 
     // `paidx` is paid; the empty entitlement source entitles nothing → refused.
-    let classify = |name: &str| -> Option<ExtraFacts> {
-        Some(ExtraFacts {
+    let classify = |name: &str| -> Option<ExtensionFacts> {
+        Some(ExtensionFacts {
             affects_sessions: true,
             paid_sku: (name == "paidx").then(|| "sku-paidx".to_string()),
         })
@@ -186,7 +186,7 @@ fn verify_classification_routes_session_vs_workspace() {
     let paths = empty_paths(&dir);
 
     // A real session-affecting manifest (skills + MCP → affects_sessions = true).
-    let session = Extra::from_str(
+    let session = Extension::from_str(
         r#"
 name    = "repo-stats"
 version = "1.0.0"
@@ -199,7 +199,7 @@ path = "skills/query.md"
     assert!(session.manifest.affects_sessions());
 
     // A pure [[ui_plugins]]-only manifest → affects_sessions = false.
-    let ui_only = Extra::from_str(
+    let ui_only = Extension::from_str(
         r#"
 name    = "stats-panel"
 version = "1.0.0"
@@ -212,16 +212,16 @@ path = "ui/stats-panel"
     assert!(!ui_only.manifest.affects_sessions());
 
     // Both enabled in configuration.
-    let mut ws = ExtrasFragment::new();
+    let mut ws = ExtensionsFragment::new();
     ws.set_enabled("repo-stats", true).set_enabled("stats-panel", true);
     let injected = vec![ws.into_injected_layer(Scope::DbWorkspace)];
     let resolved = load_all_with_injected(&paths, None, &injected).unwrap();
 
     // Classification is derived from the real manifests via the EX10 accessor.
-    let classify = |name: &str| -> Option<ExtraFacts> {
+    let classify = |name: &str| -> Option<ExtensionFacts> {
         match name {
-            "repo-stats" => Some(ExtraFacts::from_manifest(&session.manifest)),
-            "stats-panel" => Some(ExtraFacts::from_manifest(&ui_only.manifest)),
+            "repo-stats" => Some(ExtensionFacts::from_manifest(&session.manifest)),
+            "stats-panel" => Some(ExtensionFacts::from_manifest(&ui_only.manifest)),
             _ => None,
         }
     };
@@ -273,7 +273,7 @@ fn verify_db_repo_fragment_wins_over_in_tree_with_warning() {
     };
 
     // The database repo `extensions` fragment ENABLES `contested` (the disagreement).
-    let mut db_repo = ExtrasFragment::new();
+    let mut db_repo = ExtensionsFragment::new();
     db_repo.set_enabled("contested", true);
     let injected = vec![db_repo.into_injected_layer(Scope::DbRepo)];
 
@@ -308,7 +308,7 @@ fn verify_db_repo_fragment_wins_over_in_tree_with_warning() {
     assert_eq!(out.session_extras, v(&["contested", "repo-only"]));
 }
 
-/// `ExtraFacts::from_store` — the `facts` callback every launch path hands the
+/// `ExtensionFacts::from_store` — the `facts` callback every launch path hands the
 /// resolvers — classifies an Extension from its manifest in a real on-disk
 /// store, and answers `None` for a name the store lacks and for a manifest that
 /// fails to load (the resolvers' conservative session-affecting default).
@@ -338,18 +338,18 @@ fn verify_facts_from_store_reads_real_manifests() {
     write("broken", "this is = = not toml\n");
     let store = DirExtensionStore::new(vec![root.clone()]);
 
-    let session = ExtraFacts::from_store(&store, "repo-stats");
-    let missing = ExtraFacts::from_store(&store, "nowhere");
-    let broken = ExtraFacts::from_store(&store, "broken");
+    let session = ExtensionFacts::from_store(&store, "repo-stats");
+    let missing = ExtensionFacts::from_store(&store, "nowhere");
+    let broken = ExtensionFacts::from_store(&store, "broken");
     log.push_str(&format!(
         "session={session:?} (load: {:?})\nmissing={missing:?}\nbroken={broken:?}\n",
-        ah_extensions::load_extra(root.join("repo-stats")).err()
+        ah_extensions::load_extension(root.join("repo-stats")).err()
     ));
     std::fs::write(&log_path, &log).unwrap();
 
     assert_eq!(
         session,
-        Some(ExtraFacts {
+        Some(ExtensionFacts {
             affects_sessions: true,
             paid_sku: None
         }),

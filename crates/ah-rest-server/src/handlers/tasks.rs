@@ -187,7 +187,7 @@ pub(crate) fn hosted_task_session(
     agent.count = 1;
     let status = SessionStatus::Queued;
     InternalSession {
-        extras_request: crate::models::StoredExtrasRequest::from_task_request(
+        extras_request: crate::models::StoredExtensionsRequest::from_task_request(
             request.extras.as_ref(),
         ),
         manager_request: request.manager.clone(),
@@ -615,7 +615,7 @@ async fn create_executor_startup_anchor_session(
     labels.insert("sdk.role".to_string(), "startup".to_string());
 
     let internal_session = InternalSession {
-        extras_request: crate::models::StoredExtrasRequest::from_task_request(
+        extras_request: crate::models::StoredExtensionsRequest::from_task_request(
             request.extras.as_ref(),
         ),
         manager_request: request.manager.clone(),
@@ -2656,7 +2656,7 @@ pub(crate) async fn create_task_from_body(
         }
     };
 
-    // EX13/EX14: the structured `ExtrasRequest` is stored with each created
+    // EX13/EX14: the structured `ExtensionsRequest` is stored with each created
     // session (`InternalSession::extras_request`, set by the session store from
     // the request), and the executor consumes it from there on every launch of
     // the session, a relaunch included. A session placed on an organization's

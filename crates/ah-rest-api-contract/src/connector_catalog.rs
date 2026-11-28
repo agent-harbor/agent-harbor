@@ -175,7 +175,7 @@ pub enum ExtensionCategoryCatalogResponse {
     /// `category=saas-connector` or `category=department-preset`.
     Connectors(ConnectorCatalogResponse),
     /// No `category`: every offered Extension and its enablement.
-    Listing(crate::types::ExtrasListResponse),
+    Listing(crate::types::ExtensionsListResponse),
 }
 
 // ---------------------------------------------------------------------------

@@ -24,7 +24,7 @@ use ah_rest_api_contract::org::RequestCategory;
 use ah_rest_api_contract::{CapabilityRegistry, LimitField, RegistryEntry};
 use serde::{Deserialize, Serialize};
 
-use crate::schema::{ExtraManifest, HTTP_WEBHOOK_SOURCE};
+use crate::schema::{ExtensionManifest, HTTP_WEBHOOK_SOURCE};
 
 /// Whether an operation of `class` may run in the read tier
 /// (`read_only_tools`): only `read` and `local` (§ "The tier attribute", the
@@ -259,7 +259,7 @@ pub const CONNECTOR_CAPABILITIES: &[ConnectorCapability] = &[
 /// caller loads the manifests (the server from the same layered store as the
 /// connector catalog).
 pub fn connector_registry_entries<'m>(
-    connectors: impl IntoIterator<Item = &'m ExtraManifest>,
+    connectors: impl IntoIterator<Item = &'m ExtensionManifest>,
 ) -> Vec<RegistryEntry> {
     let mut tiers: BTreeMap<&str, BTreeSet<ConnectorTier>> = BTreeMap::new();
     let mut triggered: BTreeSet<&str> = BTreeSet::new();
@@ -312,7 +312,7 @@ pub fn connector_registry_entries<'m>(
 /// a bundle, a tier or a refinement the generic layer refuses), which is a
 /// defect to fix, never a state to run in.
 pub fn connector_capability_registry<'m>(
-    connectors: impl IntoIterator<Item = &'m ExtraManifest>,
+    connectors: impl IntoIterator<Item = &'m ExtensionManifest>,
 ) -> Result<CapabilityRegistry, String> {
     CapabilityRegistry::steps().with(connector_registry_entries(connectors))
 }
@@ -661,7 +661,7 @@ mod tests {
         }
     }
 
-    fn manifest(text: &str) -> ExtraManifest {
+    fn manifest(text: &str) -> ExtensionManifest {
         toml::from_str(text).expect("the fixture manifest parses")
     }
 

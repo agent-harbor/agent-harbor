@@ -59,7 +59,7 @@ use crate::capability::{
     PartType, ResolvedCapabilities, resolve_capabilities_with,
 };
 use crate::fragment::per_extra_entry;
-use crate::update_policy::{ExtraRevision, PartKey, UpdatePolicy};
+use crate::update_policy::{ExtensionRevision, PartKey, UpdatePolicy};
 
 /// `extensions.<name>.grants` — owner/administrator approvals. Owner-only.
 pub const GRANTS_KEY: &str = "grants";
@@ -1114,7 +1114,7 @@ fn pin(enforced: &mut Vec<String>, key: &str) {
 /// Each row also records the part's canonical **request** and **content**
 /// digests taken from `snapshot`, which is what lets
 /// [`crate::update::installed_revision`] rebuild the installed
-/// [`crate::update_policy::ExtraRevision`] from this record instead of trusting
+/// [`crate::update_policy::ExtensionRevision`] from this record instead of trusting
 /// a caller's idea of what is installed. Digests rather than the envelopes
 /// themselves: see [`crate::update_policy::PartRevision`] for why the owner's
 /// own document must not accumulate the publisher's withheld optional requests.
@@ -1126,7 +1126,7 @@ pub(crate) fn write_part_states(
     enforced: &mut Vec<String>,
     extra: &str,
     parts: &[ResolvedPart],
-    snapshot: &ExtraRevision,
+    snapshot: &ExtensionRevision,
 ) -> Result<(), GrantError> {
     let entry = per_extra_entry(document, extra);
     let mut states = Map::new();

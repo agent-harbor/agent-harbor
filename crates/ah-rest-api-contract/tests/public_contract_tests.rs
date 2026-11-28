@@ -144,14 +144,14 @@ fn assert_agent_software_enum_contains_grok(openapi: &Value, source: &str) {
     );
 }
 
-/// EX13 — `ExtrasRequest.with` carries the structured `{name, version?,
+/// EX13 — `ExtensionsRequest.with` carries the structured `{name, version?,
 /// options?}` selector (per-task option overrides) AND the bare-name string
 /// shorthand round-trips both directions, and the generated OpenAPI golden
-/// validates the extended contract types (`ExtrasWithEntry` is a published
+/// validates the extended contract types (`ExtensionsWithEntry` is a published
 /// schema and matches `public-repo/api/openapi.json`).
 #[test]
 fn verify_extras_request_carries_structured_with() {
-    use ah_rest_api_contract::{ExtrasRequest, ExtrasWithEntry};
+    use ah_rest_api_contract::{ExtensionsRequest, ExtensionsWithEntry};
 
     // 1. A mixed `with` list: a bare-name string, a bare `name@version` string,
     //    and a fully-structured selector carrying a per-task options map.
@@ -163,7 +163,7 @@ fn verify_extras_request_carries_structured_with() {
         ],
         "without": ["stale-extra"]
     });
-    let request: ExtrasRequest = serde_json::from_value(json).expect("parse ExtrasRequest");
+    let request: ExtensionsRequest = serde_json::from_value(json).expect("parse ExtensionsRequest");
 
     assert_eq!(request.with.len(), 3);
     // Bare string → name-only selector.
@@ -183,7 +183,7 @@ fn verify_extras_request_carries_structured_with() {
 
     // 2. Round-trip: bare selectors keep their compact string form; the
     //    structured selector keeps its object form (with its options map).
-    let reserialized = serde_json::to_value(&request).expect("serialize ExtrasRequest");
+    let reserialized = serde_json::to_value(&request).expect("serialize ExtensionsRequest");
     assert_eq!(reserialized["with"][0], json!("figma-wireframing"));
     assert_eq!(reserialized["with"][1], json!("spec-review@1.2.0"));
     assert_eq!(reserialized["with"][2]["name"], json!("repo-stats"));
@@ -191,15 +191,15 @@ fn verify_extras_request_carries_structured_with() {
     assert_eq!(reserialized["with"][2]["options"]["window"], json!("30d"));
 
     // 3. A full deserialize→serialize→deserialize round-trip is identity.
-    let round: ExtrasRequest = serde_json::from_value(reserialized).expect("re-parse");
+    let round: ExtensionsRequest = serde_json::from_value(reserialized).expect("re-parse");
     assert_eq!(round, request);
 
-    // 4. The `ExtrasWithEntry::name` constructor + `reference()` denote the same
+    // 4. The `ExtensionsWithEntry::name` constructor + `reference()` denote the same
     //    `name[@version]` identity the resolver's `--with` list consumes.
-    assert_eq!(ExtrasWithEntry::from("a@1").reference(), "a@1");
-    assert_eq!(ExtrasWithEntry::name("a").reference(), "a");
+    assert_eq!(ExtensionsWithEntry::from("a@1").reference(), "a@1");
+    assert_eq!(ExtensionsWithEntry::name("a").reference(), "a");
 
-    // 5. The generated OpenAPI schema publishes `ExtrasWithEntry` and matches the
+    // 5. The generated OpenAPI schema publishes `ExtensionsWithEntry` and matches the
     //    committed golden (the extended contract types validate).
     let generated = serde_json::to_value(ah_rest_api_contract::openapi_schema())
         .expect("serialize generated OpenAPI schema");
@@ -208,8 +208,8 @@ fn verify_extras_request_carries_structured_with() {
         .and_then(Value::as_object)
         .expect("generated OpenAPI output must contain components.schemas");
     assert!(
-        schemas.contains_key("ExtrasWithEntry"),
-        "generated OpenAPI output must publish the ExtrasWithEntry schema"
+        schemas.contains_key("ExtensionsWithEntry"),
+        "generated OpenAPI output must publish the ExtensionsWithEntry schema"
     );
 
     let published_path = repo_root().join("public-repo/api/openapi.json");
@@ -405,7 +405,7 @@ fn assert_no_legacy_host_pin_field(value: &Value) {
 #[test]
 fn test_extras_management_contract_types() {
     use ah_rest_api_contract::{
-        AddExtraRequest, ExtraInfo, ExtrasListResponse, ExtrasMutationResponse,
+        AddExtensionRequest, ExtensionInfo, ExtensionsListResponse, ExtensionsMutationResponse,
     };
 
     // The new management schemas are registered so the CLI/GUI clients can be
@@ -417,12 +417,12 @@ fn test_extras_management_contract_types() {
         .and_then(Value::as_object)
         .expect("components.schemas present");
     for schema in [
-        "ExtraInfo",
-        "ExtraMcpServerInfo",
-        "ExtraCredentialInfo",
-        "ExtrasListResponse",
-        "AddExtraRequest",
-        "ExtrasMutationResponse",
+        "ExtensionInfo",
+        "ExtensionMcpServerInfo",
+        "ExtensionCredentialInfo",
+        "ExtensionsListResponse",
+        "AddExtensionRequest",
+        "ExtensionsMutationResponse",
     ] {
         assert!(
             schemas.contains_key(schema),
@@ -430,11 +430,11 @@ fn test_extras_management_contract_types() {
         );
     }
 
-    // `AddExtraRequest` round-trips with camelCase fields and omits absent
+    // `AddExtensionRequest` round-trips with camelCase fields and omits absent
     // optionals.
-    let add: AddExtraRequest =
+    let add: AddExtensionRequest =
         serde_json::from_value(json!({"name": "figma@1.0.0", "scope": "repo"}))
-            .expect("deserialize AddExtraRequest");
+            .expect("deserialize AddExtensionRequest");
     assert_eq!(add.name, "figma@1.0.0");
     assert_eq!(add.scope.as_deref(), Some("repo"));
     assert!(add.from.is_none());
@@ -444,8 +444,8 @@ fn test_extras_management_contract_types() {
         "absent `from` is skipped"
     );
 
-    // `ExtrasMutationResponse.floorWarning` is camelCase and skipped when absent.
-    let mutation = ExtrasMutationResponse {
+    // `ExtensionsMutationResponse.floorWarning` is camelCase and skipped when absent.
+    let mutation = ExtensionsMutationResponse {
         scope: "user".into(),
         reference: "figma".into(),
         default: vec!["figma".into()],
@@ -456,8 +456,8 @@ fn test_extras_management_contract_types() {
         json!({"scope": "user", "reference": "figma", "default": ["figma"]})
     );
 
-    // `ExtraInfo` and `ExtrasListResponse` round-trip.
-    let info = ExtraInfo {
+    // `ExtensionInfo` and `ExtensionsListResponse` round-trip.
+    let info = ExtensionInfo {
         name: "figma".into(),
         version: "1.0.0".into(),
         description: "figma extra".into(),
@@ -466,18 +466,19 @@ fn test_extras_management_contract_types() {
         skills: vec!["SKILL.md".into()],
         ..Default::default()
     };
-    let info_rt: ExtraInfo =
-        serde_json::from_value(serde_json::to_value(&info).unwrap()).expect("round-trip ExtraInfo");
+    let info_rt: ExtensionInfo = serde_json::from_value(serde_json::to_value(&info).unwrap())
+        .expect("round-trip ExtensionInfo");
     assert_eq!(info_rt, info);
 
-    let list = ExtrasListResponse {
+    let list = ExtensionsListResponse {
         default: vec!["figma".into()],
         installed: vec!["figma".into(), "spec-review".into()],
         clamped: vec![],
         ..Default::default()
     };
-    let list_rt: ExtrasListResponse = serde_json::from_value(serde_json::to_value(&list).unwrap())
-        .expect("round-trip ExtrasListResponse");
+    let list_rt: ExtensionsListResponse =
+        serde_json::from_value(serde_json::to_value(&list).unwrap())
+            .expect("round-trip ExtensionsListResponse");
     assert_eq!(list_rt, list);
 }
 

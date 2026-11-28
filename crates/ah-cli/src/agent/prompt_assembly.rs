@@ -173,7 +173,7 @@ impl AgentStartArgs {
             .unwrap_or_default();
 
         let store =
-            crate::extras_resolve::resolution_store_over(&config, self.extras_store_roots());
+            crate::extras_resolve::resolution_store_over(&config, self.extensions_store_roots());
         let (role_additions, role_removals) = self.role_selections(role)?;
         let role_set = role_extension_set(
             role,
@@ -196,7 +196,7 @@ impl AgentStartArgs {
         let describe_scope = crate::extras_resolve::scope_describer(&config);
         let per_task = per_task_options(&self.with_extras);
         let origin = |name: &str| {
-            ah_extras::enablement::describe_enablement_origin(
+            ah_extensions::enablement::describe_enablement_origin(
                 name,
                 &config.provenance,
                 &self.with_extras,
@@ -257,7 +257,7 @@ impl AgentStartArgs {
     fn role_selections(&self, role: &str) -> anyhow::Result<(Vec<String>, Vec<String>)> {
         let mut additions = Vec::new();
         for selection in &self.role_with_extras {
-            let (selected, reference) = ah_extras::role::parse_role_with(selection)
+            let (selected, reference) = ah_extensions::role::parse_role_with(selection)
                 .map_err(|error| anyhow::anyhow!(error))?;
             if selected == role {
                 additions.push(reference);
@@ -265,7 +265,7 @@ impl AgentStartArgs {
         }
         let mut removals = Vec::new();
         for selection in &self.role_without_extras {
-            let (selected, extension) = ah_extras::role::parse_role_without(selection)
+            let (selected, extension) = ah_extensions::role::parse_role_without(selection)
                 .map_err(|error| anyhow::anyhow!(error))?;
             if selected == role {
                 removals.push(extension);
@@ -401,7 +401,7 @@ fn take_handoff(role: &str) -> anyhow::Result<Option<PromptSnapshot>> {
 fn per_task_options(with: &[String]) -> BTreeMap<String, BTreeMap<String, String>> {
     let mut per_task: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for entry in with {
-        if let Ok(selector) = ah_extras::parse_with_selector(entry) {
+        if let Ok(selector) = ah_extensions::parse_with_selector(entry) {
             if !selector.options.is_empty() {
                 per_task
                     .entry(selector.name().to_string())

@@ -8,7 +8,7 @@
 //! entitlement gate (EX9) and the admin disabled-state, and routed by the
 //! manifest-derived `affects_sessions` classification (EX10).
 //!
-//! It lives in `ah_extras` so the CLI, the launch path, and the REST server share
+//! It lives in `ah_extensions` so the CLI, the launch path, and the REST server share
 //! one definition. The pipeline is (matching `specs/Extras.md`
 //! §"Enablement Resolution"):
 //!
@@ -50,8 +50,8 @@ use serde_json::Value as J;
 
 use crate::entitlement::{EntitlementSource, enforce_entitlement};
 use crate::floor::{ref_identity, resolve_extras};
-use crate::fragment::{DisabledExtra, disabled_extras, enabled_flags};
-use crate::schema::{ExtraManifest, load_extra};
+use crate::fragment::{DisabledExtension, disabled_extensions, enabled_flags};
+use crate::schema::{ExtensionManifest, load_extension};
 use crate::store::ExtensionStore;
 
 /// The manifest-derived facts the resolver needs about one Extra: where it is
@@ -59,7 +59,7 @@ use crate::store::ExtensionStore;
 /// `paid_sku` must clear the entitlement gate (EX9). Both are read off the Extra
 /// manifest, never from configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExtraFacts {
+pub struct ExtensionFacts {
     /// Whether the Extra affects agent sessions (steers per-task/per-role vs
     /// per-`(org, workspace)` routing).
     pub affects_sessions: bool,
@@ -67,10 +67,10 @@ pub struct ExtraFacts {
     pub paid_sku: Option<String>,
 }
 
-impl ExtraFacts {
+impl ExtensionFacts {
     /// Derive the resolver facts from a parsed Extra manifest: the EX10
     /// `affects_sessions` accessor and the EX9 `paid_sku`.
-    pub fn from_manifest(manifest: &ExtraManifest) -> Self {
+    pub fn from_manifest(manifest: &ExtensionManifest) -> Self {
         Self {
             affects_sessions: manifest.affects_sessions(),
             paid_sku: manifest.paid_sku().map(str::to_string),
@@ -79,7 +79,7 @@ impl ExtraFacts {
 
     /// Classify the Extension `name` by loading its manifest from `store`: the
     /// `facts` callback the set resolvers ([`resolve_enablement`],
-    /// [`resolve_role_extras`](crate::role::resolve_role_extras)) take.
+    /// [`resolve_role_extensions`](crate::role::resolve_role_extensions)) take.
     ///
     /// Returns `None` both when the store has no Extension by that name and when
     /// its manifest fails to load. The resolvers read `None` conservatively as a
@@ -87,7 +87,7 @@ impl ExtraFacts {
     /// never silently routed away from a session.
     pub fn from_store<S: ExtensionStore + ?Sized>(store: &S, name: &str) -> Option<Self> {
         let dir = store.extension_dir(name)?;
-        let extra = load_extra(&dir).ok()?;
+        let extra = load_extension(&dir).ok()?;
         Some(Self::from_manifest(&extra.manifest))
     }
 }
@@ -104,7 +104,7 @@ pub struct DisabledExclusion {
     /// `extensions.<name>.remediation` string.
     pub remediation: Option<String>,
     /// The full merged disabled/remediation state for the Extra.
-    pub state: DisabledExtra,
+    pub state: DisabledExtension,
 }
 
 /// An Extra refused by the paid-SKU entitlement gate (EX9): it declares a
@@ -142,7 +142,7 @@ pub struct ResolvedEnablement {
 /// `remediation-file` markdown when a remediation file is set (falling back to
 /// the inline string if the markdown is absent), else the inline
 /// `extensions.<name>.remediation` string (Enablement Resolution step 3b).
-fn resolve_remediation(state: &DisabledExtra) -> Option<String> {
+fn resolve_remediation(state: &DisabledExtension) -> Option<String> {
     if state.remediation_file.is_some() {
         state.markdown.clone().or_else(|| state.remediation.clone())
     } else {
@@ -159,7 +159,7 @@ fn resolve_remediation(state: &DisabledExtra) -> Option<String> {
 /// - `with` / `without` are the per-task/per-role `--with` / `--without`
 ///   overrides. They apply to the **session-affecting** partition only;
 ///   `--without` beats a simultaneous `--with`.
-/// - `facts` classifies an Extra *by name* into its [`ExtraFacts`]
+/// - `facts` classifies an Extra *by name* into its [`ExtensionFacts`]
 ///   (`affects_sessions` + paid SKU). `None` means the manifest is unavailable;
 ///   such an Extra is routed conservatively as session-affecting with no SKU.
 /// - `entitlement` + `org` back the EX9 paid-SKU clamp. A free Extra (no SKU)
@@ -176,7 +176,7 @@ pub fn resolve_enablement<C>(
     org: Option<&str>,
 ) -> ResolvedEnablement
 where
-    C: FnMut(&str) -> Option<ExtraFacts>,
+    C: FnMut(&str) -> Option<ExtensionFacts>,
 {
     // Step 1: base = the merged `extensions.<name>.enabled = true` keys (the UNION by
     // construction; pins were applied during the merge). `enabled_flags` yields a
@@ -206,7 +206,7 @@ where
     // never conjure a workspace-only surface).
     let session_candidates = resolve_extras(&session_base, with, without);
 
-    let disabled_map = disabled_extras(merged);
+    let disabled_map = disabled_extensions(merged);
     let mut out = ResolvedEnablement::default();
 
     // Route + clamp the session partition.
@@ -255,8 +255,8 @@ where
 /// otherwise.
 fn clamp_candidate(
     name: &str,
-    extra_facts: Option<ExtraFacts>,
-    disabled_map: &std::collections::BTreeMap<String, DisabledExtra>,
+    extra_facts: Option<ExtensionFacts>,
+    disabled_map: &std::collections::BTreeMap<String, DisabledExtension>,
     entitlement: &dyn EntitlementSource,
     org: Option<&str>,
     out: &mut ResolvedEnablement,
@@ -287,9 +287,6 @@ fn clamp_candidate(
 
     true
 }
-
-/// Extension facts type alias for `ExtraFacts`.
-pub type ExtensionFacts = ExtraFacts;
 
 // =============================================================================
 // The final enablement-resolution step (Enabled-Practices EP1)
@@ -486,7 +483,7 @@ pub fn check_final_step<M, O>(
     mut origin: O,
 ) -> Result<(), FinalStepFailures>
 where
-    M: FnMut(&str) -> Option<ExtraManifest>,
+    M: FnMut(&str) -> Option<ExtensionManifest>,
     O: FnMut(&str) -> String,
 {
     use std::collections::BTreeMap;
@@ -495,7 +492,7 @@ where
     // order the earlier steps produced.
     let names: std::collections::BTreeSet<String> =
         effective.iter().map(|reference| ref_identity(reference)).collect();
-    let manifests: BTreeMap<String, ExtraManifest> = names
+    let manifests: BTreeMap<String, ExtensionManifest> = names
         .iter()
         .filter_map(|name| manifest(name).map(|m| (name.clone(), m)))
         .collect();
@@ -654,11 +651,11 @@ pub fn active_provider<M>(
     mut manifest: M,
 ) -> Result<Option<ActiveProvider>, String>
 where
-    M: FnMut(&str) -> Option<ExtraManifest>,
+    M: FnMut(&str) -> Option<ExtensionManifest>,
 {
     let definition =
         crate::slots::slot(slot).ok_or_else(|| format!("'{slot}' is not a registered slot"))?;
-    let mut providers: Vec<(String, ExtraManifest)> = effective
+    let mut providers: Vec<(String, ExtensionManifest)> = effective
         .iter()
         .map(|reference| ref_identity(reference))
         .collect::<std::collections::BTreeSet<_>>()

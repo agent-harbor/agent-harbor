@@ -64,7 +64,7 @@ use crate::grants::{
     TrustedScope, effective_update_policy, resolve_part, write_installed, write_part_states,
 };
 use crate::market::VerifiedArtifact;
-use crate::provenance::{ExtraProvenance, InstallSource};
+use crate::provenance::{ExtensionProvenance, InstallSource};
 use crate::update_policy::{CheckStatus, HardCheck, PartKey, UpdatePolicy};
 
 /// Scratch directory for in-flight transactions, inside the store root so every
@@ -90,7 +90,7 @@ const FRAGMENT_LOCK_POLL: Duration = Duration::from_millis(20);
 const RECOVERY_CAS_ATTEMPTS: u32 = 8;
 
 /// One configuration fragment layer: the `extras`-rooted document plus its
-/// `enforced` pins array, exactly the pair [`crate::fragment::ExtrasFragment`]
+/// `enforced` pins array, exactly the pair [`crate::fragment::ExtensionsFragment`]
 /// produces and the CFG3 `config_fragments` store persists.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FragmentDocument {
@@ -446,7 +446,9 @@ impl InstallOutcome {
 /// Every validation that can refuse the whole artifact happens before a single
 /// byte is written. After that the commit is a rename sequence with a journal;
 /// see the module documentation for the exact failure behaviour.
-pub fn install_verified_extra(request: InstallRequest<'_>) -> Result<InstallOutcome, InstallError> {
+pub fn install_verified_extension(
+    request: InstallRequest<'_>,
+) -> Result<InstallOutcome, InstallError> {
     let artifact = request.artifact;
     let name = artifact.identity().name.clone();
     let revision = artifact.revision().to_string();
@@ -567,9 +569,6 @@ pub fn install_verified_extra(request: InstallRequest<'_>) -> Result<InstallOutc
     })
 }
 
-/// Alias for `install_verified_extra` under the `Extension` terminology.
-pub use install_verified_extra as install_verified_extension;
-
 /// The rename sequence. Returns the live store directory on success.
 fn commit(
     name: &str,
@@ -593,7 +592,7 @@ fn commit(
         artifact.materialize(&staging).map_err(|error| {
             InstallError::Derivation(format!("materialize verified artifact: {error:#}"))
         })?;
-        ExtraProvenance::known_publisher(
+        ExtensionProvenance::known_publisher(
             InstallSource::Marketplace,
             publisher,
             artifact.identity().to_string(),
@@ -965,7 +964,7 @@ fn resolve_journal(
 /// missing or stale sidecar can do is force a roll back, which records nothing.
 fn staging_rename_landed(journal: &PendingInstall) -> bool {
     !journal.staging.exists()
-        && ExtraProvenance::load_from_store_dir(&journal.live)
+        && ExtensionProvenance::load_from_store_dir(&journal.live)
             .and_then(|provenance| provenance.version_identity)
             .is_some_and(|identity| identity == journal.version_identity)
 }
@@ -1349,7 +1348,7 @@ pub fn installed_part_envelopes(
 ) -> Result<
     (
         Vec<crate::capability::CapabilityEnvelope>,
-        crate::update_policy::ExtraRevision,
+        crate::update_policy::ExtensionRevision,
     ),
     InstallError,
 > {

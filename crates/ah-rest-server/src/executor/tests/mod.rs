@@ -4577,7 +4577,7 @@ async fn a_resumed_session_relaunches_under_its_tasks_stored_launch_envelope() -
     );
     let mut expected_remove: Vec<String> =
         ah_otel::LAUNCHER_SCOPED_VARIABLES.iter().map(|name| name.to_string()).collect();
-    expected_remove.push(ah_extras::gateway_launch::HANDED_OFF_CONNECTORS_ENV.to_string());
+    expected_remove.push(ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV.to_string());
     assert_eq!(inputs.env_remove, expected_remove);
     Ok(())
 }
@@ -5172,9 +5172,9 @@ fn extension_mcp_home() -> tempfile::TempDir {
 
 fn extension_request(name: &str) -> CreateTaskRequest {
     let mut request = make_request();
-    request.extras = Some(ah_rest_api_contract::ExtrasRequest {
-        with: vec![ah_rest_api_contract::ExtrasWithEntry::name(name)],
-        ..ah_rest_api_contract::ExtrasRequest::default()
+    request.extras = Some(ah_rest_api_contract::ExtensionsRequest {
+        with: vec![ah_rest_api_contract::ExtensionsWithEntry::name(name)],
+        ..ah_rest_api_contract::ExtensionsRequest::default()
     });
     request
 }
@@ -5286,7 +5286,7 @@ async fn a_relaunch_after_a_server_restart_keeps_the_extensions_mcp_servers() ->
     assert!(
         matches!(
             store.get_session(&id).await?.expect("session").extras_request,
-            Some(crate::models::StoredExtrasRequest::Request { .. })
+            Some(crate::models::StoredExtensionsRequest::Request { .. })
         ),
         "the request was read back from the stored record"
     );
@@ -5337,7 +5337,7 @@ async fn a_relaunch_without_its_extensions_is_refused() -> anyhow::Result<()> {
         .pop()
         .expect("session");
     let mut internal = store.get_session(&unreadable).await?.expect("session");
-    internal.extras_request = Some(crate::models::StoredExtrasRequest::Unreadable {
+    internal.extras_request = Some(crate::models::StoredExtensionsRequest::Unreadable {
         error: "planted".to_string(),
     });
     store.update_session(&unreadable, &internal).await?;

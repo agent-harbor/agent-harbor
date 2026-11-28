@@ -14,9 +14,9 @@
 //! unsigned Extra at the trusted user scope).
 //!
 //! The sidecar is inert to everything else: it is not `extra.toml`, and
-//! [`crate::load_extra`] folds only the manifest + declared payload files into
+//! [`crate::load_extension`] folds only the manifest + declared payload files into
 //! the content address, so a `.provenance.toml` never perturbs an Extra's
-//! version identity, and the store's `extra_dir` / `installed_extras` scans key
+//! version identity, and the store's `extra_dir` / `installed_extensions` scans key
 //! off `extra.toml` and ignore it.
 
 use std::path::{Path, PathBuf};
@@ -64,7 +64,7 @@ pub enum TrustClass {
 /// The publisher-provenance record persisted per installed Extra (the
 /// `.provenance.toml` sidecar).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExtraProvenance {
+pub struct ExtensionProvenance {
     /// How the Extra entered the store.
     pub source: InstallSource,
     /// The trust classification of that source.
@@ -88,10 +88,7 @@ pub struct ExtraProvenance {
     pub source_dir: Option<PathBuf>,
 }
 
-/// Type alias for `ExtraProvenance` under the `Extension` terminology.
-pub type ExtensionProvenance = ExtraProvenance;
-
-impl ExtraProvenance {
+impl ExtensionProvenance {
     /// A signature-verified Marketplace install: the source's signature verified
     /// against the registry trust anchor for `publisher_id`, binding the exact
     /// installed bytes (`version_identity`).
@@ -177,7 +174,7 @@ mod tests {
     fn roundtrips_known_publisher_through_the_sidecar() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("figma");
-        let prov = ExtraProvenance::known_publisher(
+        let prov = ExtensionProvenance::known_publisher(
             InstallSource::Marketplace,
             "acme",
             "figma@1.0.0+blake3:deadbeef",
@@ -189,7 +186,7 @@ mod tests {
         assert!(dir.join(PROVENANCE_SIDECAR).is_file());
         assert!(!dir.join("extra.toml").exists());
 
-        let loaded = ExtraProvenance::load_from_store_dir(&dir).expect("sidecar loads back");
+        let loaded = ExtensionProvenance::load_from_store_dir(&dir).expect("sidecar loads back");
         assert_eq!(loaded, prov);
         assert!(loaded.is_known_publisher());
         assert_eq!(loaded.publisher_id.as_deref(), Some("acme"));
@@ -204,10 +201,10 @@ mod tests {
     fn local_unsigned_is_not_known_publisher() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("local");
-        let prov = ExtraProvenance::local_unsigned();
+        let prov = ExtensionProvenance::local_unsigned();
         prov.write_to_store_dir(&dir).unwrap();
 
-        let loaded = ExtraProvenance::load_from_store_dir(&dir).unwrap();
+        let loaded = ExtensionProvenance::load_from_store_dir(&dir).unwrap();
         assert_eq!(loaded.source, InstallSource::LocalFile);
         assert_eq!(loaded.trust, TrustClass::Unsigned);
         assert!(!loaded.is_known_publisher());
@@ -220,9 +217,9 @@ mod tests {
         let src = tmp.path().join("workspace/tools/shop-tools");
         std::fs::create_dir_all(&src).unwrap();
         let dir = tmp.path().join("store/shop-tools");
-        ExtraProvenance::local_unsigned_from(&src).write_to_store_dir(&dir).unwrap();
+        ExtensionProvenance::local_unsigned_from(&src).write_to_store_dir(&dir).unwrap();
 
-        let loaded = ExtraProvenance::load_from_store_dir(&dir).unwrap();
+        let loaded = ExtensionProvenance::load_from_store_dir(&dir).unwrap();
         assert_eq!(loaded.source, InstallSource::LocalFile);
         assert!(!loaded.is_known_publisher());
         assert_eq!(loaded.source_dir, Some(src.canonicalize().unwrap()));
@@ -233,13 +230,13 @@ mod tests {
             "source = \"local-file\"\ntrust = \"unsigned\"\n",
         )
         .unwrap();
-        let old = ExtraProvenance::load_from_store_dir(&dir).unwrap();
+        let old = ExtensionProvenance::load_from_store_dir(&dir).unwrap();
         assert_eq!(old.source_dir, None);
     }
 
     #[test]
     fn missing_sidecar_loads_none() {
         let tmp = tempfile::tempdir().unwrap();
-        assert!(ExtraProvenance::load_from_store_dir(tmp.path()).is_none());
+        assert!(ExtensionProvenance::load_from_store_dir(tmp.path()).is_none());
     }
 }

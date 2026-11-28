@@ -849,7 +849,7 @@ mod tests {
     /// the layered defaults).
     #[test]
     fn test_rest_extras_request_field() {
-        use crate::types::ExtrasRequest;
+        use crate::types::ExtensionsRequest;
 
         let json = serde_json::json!({
             "prompt": "do the thing",
@@ -907,9 +907,9 @@ mod tests {
         let no_extras: CreateTaskRequest = serde_json::from_value(without_json).unwrap();
         assert!(no_extras.extras.is_none());
 
-        // A default ExtrasRequest serializes to an empty object (both lists skip
+        // A default ExtensionsRequest serializes to an empty object (both lists skip
         // when empty), matching the manager.autoAnswer defaulting shape.
-        let empty = serde_json::to_value(ExtrasRequest::default()).unwrap();
+        let empty = serde_json::to_value(ExtensionsRequest::default()).unwrap();
         assert_eq!(empty, serde_json::json!({}));
     }
 

@@ -813,7 +813,7 @@ pub async fn apply_workspace_template(
     // disk: blocking work.
     let response = tokio::task::spawn_blocking(move || {
         let store = ah_extensions::builtin::InstalledWithBuiltins::with_default_ah_lib(
-            crate::ah_extras::store::extras_store_roots(),
+            ah_extensions::store::extensions_store_roots(),
         );
         apply_hosted_template(&root, &request, &pins, &store)
     })

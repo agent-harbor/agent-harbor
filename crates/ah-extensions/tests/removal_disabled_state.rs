@@ -12,10 +12,10 @@
 //! resurrect.
 
 use ah_extensions::fragment::{
-    DisabledExtra, disabled_extras, disabled_key, effective_enabled_set, enabled_key,
+    DisabledExtension, disabled_extensions, disabled_key, effective_enabled_set, enabled_key,
 };
 use ah_extensions::{
-    ExtrasFragment, RemovalRemediation, apply_removed_disabled, clear_all, clear_disabled,
+    ExtensionsFragment, RemovalRemediation, apply_removed_disabled, clear_all, clear_disabled,
     has_enabled_key,
 };
 use config_core::paths::Paths;
@@ -26,7 +26,7 @@ use tempfile::TempDir;
 /// The org's `extensions` fragment as an org/team enabled it (the enablement row the
 /// removal fail-safe protects).
 fn enabled_org_fragment(name: &str) -> (J, Vec<String>) {
-    let mut frag = ExtrasFragment::new();
+    let mut frag = ExtensionsFragment::new();
     frag.set_enabled(name, true);
     frag.into_parts()
 }
@@ -81,10 +81,10 @@ fn verify_removal_pins_disabled_key_with_remediation() {
     assert!(!enforced.contains(&enabled_key(NAME)));
 
     // The disabled reader projects the full state (used by the resolver + card).
-    let disabled = disabled_extras(&document);
+    let disabled = disabled_extensions(&document);
     assert_eq!(
         disabled[NAME],
-        DisabledExtra {
+        DisabledExtension {
             name: NAME.to_string(),
             reason: Some("removed from the offered catalog".to_string()),
             remediation: Some("Install the replacement Extra.".to_string()),
@@ -115,7 +115,7 @@ fn verify_removal_pins_disabled_key_with_remediation() {
         enforced.clone(),
     );
     // A higher-precedence repo layer tries to re-enable AND to clear disabled.
-    let mut repo = ExtrasFragment::new();
+    let mut repo = ExtensionsFragment::new();
     repo.set_enabled(NAME, true).set_disabled(NAME, false);
     let repo_layer = repo.into_injected_layer(Scope::DbRepo);
 

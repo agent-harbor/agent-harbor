@@ -14,10 +14,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ah_extensions as ah_extras;
 use ah_rest_api_contract::{
-    ExtensionInstallPlanResponse, ExtensionInstallResponse, ExtraInfo, ExtrasListResponse,
-    ExtrasMutationResponse, MarketplaceBrowseResponse, PublishExtraResponse,
+    ExtensionInfo, ExtensionInstallPlanResponse, ExtensionInstallResponse, ExtensionsListResponse,
+    ExtensionsMutationResponse, MarketplaceBrowseResponse, PublishExtensionResponse,
 };
 use ah_rest_server::{Server, ServerConfig, mock_dependencies::MockServerDependencies};
 use reqwest::{Client, RequestBuilder, StatusCode};
@@ -230,7 +229,7 @@ async fn extras_rest_lifecycle_covers_management_and_marketplace_routes() {
     assert!(schemas["ActiveProxyResourceLimits"]["properties"]["deadline_ms"].is_object());
     assert!(schemas["ActiveProxyResourceLimits"]["properties"].get("cpu").is_none());
 
-    let published: PublishExtraResponse = send_json(
+    let published: PublishExtensionResponse = send_json(
         &mut log,
         client.post(api("/extensions/publish")).json(&json!({
             "path": source,
@@ -282,7 +281,7 @@ async fn extras_rest_lifecycle_covers_management_and_marketplace_routes() {
     );
     assert_eq!(
         catalog.extras[0].active_proxy_plugins[0].state,
-        ah_extras::active_proxy::ActiveProxyAvailability::GrantBlockedRuntimeUnavailable
+        ah_extensions::active_proxy::ActiveProxyAvailability::GrantBlockedRuntimeUnavailable
     );
 
     // The one install path: plan, then install approving every request.
@@ -314,7 +313,7 @@ async fn extras_rest_lifecycle_covers_management_and_marketplace_routes() {
     .await;
     assert_eq!(installed.default, vec!["rest-fixture"]);
 
-    let list: ExtrasListResponse =
+    let list: ExtensionsListResponse =
         send_json(&mut log, client.get(api("/extensions")), StatusCode::OK).await;
     assert_eq!(list.default, vec!["rest-fixture"]);
     assert_eq!(list.installed, vec!["rest-fixture"]);
@@ -330,7 +329,7 @@ async fn extras_rest_lifecycle_covers_management_and_marketplace_routes() {
     assert_eq!(row.version.as_deref(), Some("1.0.0"));
     assert!(row.affects_sessions);
 
-    let info: ExtraInfo = send_json(
+    let info: ExtensionInfo = send_json(
         &mut log,
         client.get(api("/extensions/rest-fixture")),
         StatusCode::OK,
@@ -344,7 +343,7 @@ async fn extras_rest_lifecycle_covers_management_and_marketplace_routes() {
         catalog.extras[0].active_proxy_plugins
     );
     assert_eq!(info.ui_plugins, catalog.extras[0].ui_plugins);
-    let verified = ah_extras::Registry::new(&registry)
+    let verified = ah_extensions::Registry::new(&registry)
         .verify("rest-fixture", "1.0.0")
         .expect("real signed registry verification");
     assert_eq!(
@@ -387,7 +386,7 @@ async fn extras_rest_lifecycle_covers_management_and_marketplace_routes() {
     );
     std::fs::write(source.join("active/plugin.toml"), nested_before).unwrap();
 
-    let removed: ExtrasMutationResponse = send_json(
+    let removed: ExtensionsMutationResponse = send_json(
         &mut log,
         client.delete(api("/extensions/rest-fixture")).query(&[("purge", "true")]),
         StatusCode::OK,
@@ -400,7 +399,7 @@ async fn extras_rest_lifecycle_covers_management_and_marketplace_routes() {
         "purge must remove the installed Extension tree"
     );
 
-    let added: ExtrasMutationResponse = send_json(
+    let added: ExtensionsMutationResponse = send_json(
         &mut log,
         client.post(api("/extensions")).json(&json!({
             "name": "rest-fixture",

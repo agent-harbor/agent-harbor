@@ -78,10 +78,10 @@ export interface CheckoutSession {
 /**
  * A single published Extra from the registry browse — the free/community catalog
  * counterpart to the paid SKU catalog. A structural subset of the rest-client
- * `MarketplaceExtraSummary` (only the display fields the marketplace card needs),
+ * `MarketplaceExtensionSummary` (only the display fields the marketplace card needs),
  * declared here so the VM never imports the rest-client type directly.
  */
-export interface PublishedExtraSummary {
+export interface PublishedExtensionSummary {
   /** The Extra name. */
   name: string;
   /** The highest published version. */
@@ -99,7 +99,7 @@ export interface MarketplaceBrowseResult {
   /** The registry root that was enumerated. */
   registry: string;
   /** The published Extras (already filtered by any `q` term). */
-  extras?: PublishedExtraSummary[];
+  extras?: PublishedExtensionSummary[];
 }
 
 // =============================================================================

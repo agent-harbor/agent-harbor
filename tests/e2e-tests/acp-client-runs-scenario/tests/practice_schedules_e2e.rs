@@ -70,7 +70,7 @@ use std::time::Duration;
 use acp_client_runs_scenario::scheduler_harness::*;
 use acp_client_runs_scenario::test_daemon::ScopedTestDaemonEnvironment;
 use ah_domain_types::practice_owner::{InstantiationScope, PracticeOwnerKey};
-use ah_extras::owned_parts::{
+use ah_extensions::owned_parts::{
     DesiredResource, EffectiveExtension, PartDesire, PartError, PartKind, WhenExpr,
 };
 use ah_local_db::{
@@ -153,16 +153,16 @@ struct FlippableEntitlement {
     entitled: AtomicBool,
 }
 
-impl ah_extras::EntitlementSource for FlippableEntitlement {
+impl ah_extensions::EntitlementSource for FlippableEntitlement {
     fn is_entitled(
         &self,
         _org: &str,
         _sku: &str,
-    ) -> anyhow::Result<ah_extras::entitlement::EntitlementDecision> {
+    ) -> anyhow::Result<ah_extensions::entitlement::EntitlementDecision> {
         Ok(if self.entitled.load(Ordering::SeqCst) {
-            ah_extras::entitlement::EntitlementDecision::Entitled
+            ah_extensions::entitlement::EntitlementDecision::Entitled
         } else {
-            ah_extras::entitlement::EntitlementDecision::NotEntitled {
+            ah_extensions::entitlement::EntitlementDecision::NotEntitled {
                 reason: "the organization's entitlement lapsed".to_string(),
             }
         })

@@ -7,7 +7,7 @@
 //!
 //! Nothing here prints; callers render the returned data (human text, `--json`,
 //! or a REST contract type). `add`/`install` reduce to the add-from-file
-//! primitive ([`crate::load_extra`]); edits land in the `[extensions] default` set
+//! primitive ([`crate::load_extension`]); edits land in the `[extensions] default` set
 //! at the chosen config scope via an array-aware read-modify-write; and the EX3
 //! monotonic policy floor ([`crate::floor`]) composes the effective set.
 
@@ -23,11 +23,11 @@ use crate::floor::{
 };
 use crate::market::{PublisherIdentity, Registry};
 use crate::org::OrgContext;
-use crate::provenance::{ExtraProvenance, InstallSource};
+use crate::provenance::{ExtensionProvenance, InstallSource};
 use crate::revocation::RevocationList;
 use crate::schema::VersionIdentity;
-use crate::store::{DirExtraStore, extras_store_root, extras_store_roots, ref_name};
-use crate::{Extra, ExtraRef, load_extra};
+use crate::store::{DirExtensionStore, extensions_store_root, extensions_store_roots, ref_name};
+use crate::{Extension, ExtensionRef, load_extension};
 
 /// The grant that gates an outward Marketplace publish
 /// (`specs/Organizational-Context.md`).
@@ -37,7 +37,7 @@ pub const PUBLICATION_GRANT: &str = "publication.approve";
 /// The workspace scopes (`repo`/`repo-user`) are untrusted and surface the EX3
 /// monotonic policy floor.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ExtrasScope {
+pub enum ExtensionsScope {
     /// The per-user config (`$AH_HOME/config.toml`) — the default.
     #[default]
     User,
@@ -47,27 +47,27 @@ pub enum ExtrasScope {
     RepoUser,
 }
 
-impl ExtrasScope {
+impl ExtensionsScope {
     /// The scope token (`user` | `repo` | `repo-user`).
     pub fn as_str(self) -> &'static str {
         match self {
-            ExtrasScope::User => "user",
-            ExtrasScope::Repo => "repo",
-            ExtrasScope::RepoUser => "repo-user",
+            ExtensionsScope::User => "user",
+            ExtensionsScope::Repo => "repo",
+            ExtensionsScope::RepoUser => "repo-user",
         }
     }
 
     /// Whether this is an untrusted workspace scope (policy floor applies).
     pub fn is_untrusted(self) -> bool {
-        matches!(self, ExtrasScope::Repo | ExtrasScope::RepoUser)
+        matches!(self, ExtensionsScope::Repo | ExtensionsScope::RepoUser)
     }
 
     /// Parse a scope token (`user` | `repo` | `repo-user`).
     pub fn parse(token: &str) -> Result<Self> {
         match token {
-            "user" => Ok(ExtrasScope::User),
-            "repo" => Ok(ExtrasScope::Repo),
-            "repo-user" => Ok(ExtrasScope::RepoUser),
+            "user" => Ok(ExtensionsScope::User),
+            "repo" => Ok(ExtensionsScope::Repo),
+            "repo-user" => Ok(ExtensionsScope::RepoUser),
             other => bail!("unsupported scope '{other}'; expected user, repo, or repo-user"),
         }
     }
@@ -75,21 +75,21 @@ impl ExtrasScope {
     /// The configuration layer a write at this scope lands in.
     pub fn config_scope(self) -> config_core::Scope {
         match self {
-            ExtrasScope::User => config_core::Scope::User,
-            ExtrasScope::Repo => config_core::Scope::Repo,
-            ExtrasScope::RepoUser => config_core::Scope::RepoUser,
+            ExtensionsScope::User => config_core::Scope::User,
+            ExtensionsScope::Repo => config_core::Scope::Repo,
+            ExtensionsScope::RepoUser => config_core::Scope::RepoUser,
         }
     }
 
     /// The config file a write at this scope lands in.
     pub fn config_path(self, paths: &Paths) -> Result<PathBuf> {
         match self {
-            ExtrasScope::User => Ok(paths.user.clone()),
-            ExtrasScope::Repo => paths
+            ExtensionsScope::User => Ok(paths.user.clone()),
+            ExtensionsScope::Repo => paths
                 .repo
                 .clone()
                 .ok_or_else(|| anyhow::anyhow!("repo scope is unavailable outside a repository")),
-            ExtrasScope::RepoUser => paths.repo_user.clone().ok_or_else(|| {
+            ExtensionsScope::RepoUser => paths.repo_user.clone().ok_or_else(|| {
                 anyhow::anyhow!("repo-user scope is unavailable outside a repository")
             }),
         }
@@ -130,7 +130,7 @@ pub struct CredentialAudit {
 /// A parsed Extra manifest summary (the `info` payload) — the capability-audit
 /// surface presented before install and recorded for review.
 #[derive(Debug, Clone)]
-pub struct ExtraInfoData {
+pub struct ExtensionInfoData {
     /// The Extra name.
     pub name: String,
     /// The semantic version string.
@@ -159,13 +159,13 @@ pub struct ExtraInfoData {
     pub affects_sessions: bool,
 }
 
-impl ExtraInfoData {
+impl ExtensionInfoData {
     /// Summarize an already-loaded Extra's manifest into the capability-audit
     /// surface. Shared by the installed-Extra `info` path and the Marketplace
     /// browse catalog ([`crate::market::Registry::list_published`]).
-    pub fn from_extra(extra: &Extra) -> Self {
+    pub fn from_extra(extra: &Extension) -> Self {
         let manifest = &extra.manifest;
-        ExtraInfoData {
+        ExtensionInfoData {
             name: manifest.name.clone(),
             version: manifest.version.clone(),
             description: manifest.description.clone(),
@@ -327,11 +327,11 @@ impl TrustPolicy {
 /// config's provenance.
 pub fn effective_default(provenance: &Provenance) -> DefaultSet {
     let per_scope = layered_default_contributions(provenance);
-    let store = DirExtraStore::new(extras_store_roots());
+    let store = DirExtensionStore::new(extensions_store_roots());
     let composed = compose_layered_default_with_floor_in(&per_scope, provenance, |reference| {
         store
             .extra_dir(&ref_name(reference))
-            .and_then(|dir| load_extra(&dir).ok())
+            .and_then(|dir| load_extension(&dir).ok())
             .map(|e| e.is_privileged())
     });
     DefaultSet {
@@ -342,9 +342,9 @@ pub fn effective_default(provenance: &Provenance) -> DefaultSet {
 
 /// Extra names installed in the local store (`<root>/<name>/extension.toml`, or
 /// the legacy `extra.toml`).
-pub fn installed_extras() -> Vec<String> {
+pub fn installed_extensions() -> Vec<String> {
     let mut names = Vec::new();
-    for root in extras_store_roots() {
+    for root in extensions_store_roots() {
         let Ok(entries) = std::fs::read_dir(&root) else {
             continue;
         };
@@ -368,21 +368,21 @@ pub fn installed_extras() -> Vec<String> {
 
 /// Locate an Extra's source directory in the local store.
 pub fn store_dir_for(name: &str) -> Option<PathBuf> {
-    DirExtraStore::new(extras_store_roots()).extra_dir(name)
+    DirExtensionStore::new(extensions_store_roots()).extra_dir(name)
 }
 
 /// Load and summarize an installed Extra's manifest.
-pub fn extra_info(name: &str) -> Result<ExtraInfoData> {
+pub fn extension_info(name: &str) -> Result<ExtensionInfoData> {
     let dir = store_dir_for(name).ok_or_else(|| {
         anyhow::anyhow!(
             "Extra '{name}' is not installed in the local store ({}); add it with \
              `ah extensions add {name} --from <path>`",
-            extras_store_root().display()
+            extensions_store_root().display()
         )
     })?;
-    let extra = load_extra(&dir)
+    let extra = load_extension(&dir)
         .with_context(|| format!("failed to load Extra '{name}' from {}", dir.display()))?;
-    Ok(ExtraInfoData::from_extra(&extra))
+    Ok(ExtensionInfoData::from_extra(&extra))
 }
 
 /// Recursively copy an Extra source tree into the store at `dst`, replacing any
@@ -417,10 +417,10 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The shared add-from-file path: validate the source with [`load_extra`],
+/// The shared add-from-file path: validate the source with [`load_extension`],
 /// materialize it into the store under `name`, and return the loaded Extra.
-fn add_from_file(name: &str, from: &Path) -> Result<Extra> {
-    let extra = load_extra(from)
+fn add_from_file(name: &str, from: &Path) -> Result<Extension> {
+    let extra = load_extension(from)
         .with_context(|| format!("failed to load Extra from {}", from.display()))?;
     if extra.manifest.name != name {
         bail!(
@@ -441,7 +441,7 @@ fn add_from_file(name: &str, from: &Path) -> Result<Extra> {
              `ah extensions enable {name}`"
         );
     }
-    let dst = extras_store_root().join(name);
+    let dst = extensions_store_root().join(name);
     materialize_into_store(from, &dst)?;
     Ok(extra)
 }
@@ -449,7 +449,7 @@ fn add_from_file(name: &str, from: &Path) -> Result<Extra> {
 /// Installation is host-specific, unlike structural Marketplace inspection.
 /// This preflight occurs before store/config mutation; it does not implement
 /// atomic installation, approve requests, or assert runtime availability.
-fn validate_host_compatibility(extra: &Extra) -> Result<()> {
+fn validate_host_compatibility(extra: &Extension) -> Result<()> {
     for part in extra.active_proxy_inspection() {
         if !crate::active_proxy::host_compatible(&part.manifest) {
             bail!(
@@ -465,15 +465,15 @@ fn validate_host_compatibility(extra: &Extra) -> Result<()> {
 /// just-installed Extra in the store, so the launch trust tier can later tell a
 /// known-publisher install from an unsigned/hand-placed one. Written AFTER the
 /// tree is materialized (materialization clears the store dir first).
-fn record_provenance(name: &str, provenance: &ExtraProvenance) -> Result<()> {
+fn record_provenance(name: &str, provenance: &ExtensionProvenance) -> Result<()> {
     provenance
-        .write_to_store_dir(&extras_store_root().join(name))
+        .write_to_store_dir(&extensions_store_root().join(name))
         .with_context(|| format!("failed to record install provenance for Extra '{name}'"))
 }
 
 /// Build the honest floor warning for a privileged Extra added at an untrusted
 /// scope, or `None` when it does not apply.
-fn floor_warning(scope: ExtrasScope, privileged: bool, name: &str) -> Option<String> {
+fn floor_warning(scope: ExtensionsScope, privileged: bool, name: &str) -> Option<String> {
     if scope.is_untrusted() && privileged {
         Some(format!(
             "Extra '{name}' is privileged (requests security-sensitive access; not authority) and is being added at \
@@ -500,7 +500,7 @@ fn floor_warning(scope: ExtrasScope, privileged: bool, name: &str) -> Option<Str
 /// would discard the edit, and reporting it done is the failure
 /// `specs/Configuration.md` §"Admin-enforced values" forbids.
 pub fn write_extras_default(
-    scope: ExtrasScope,
+    scope: ExtensionsScope,
     paths: &Paths,
     element: &str,
     add: bool,
@@ -585,7 +585,7 @@ pub fn add_extra(
     paths: &Paths,
     name: &str,
     from: Option<&Path>,
-    scope: ExtrasScope,
+    scope: ExtensionsScope,
     policy: &TrustPolicy,
 ) -> Result<MutationOutcome> {
     // A local `--from` directory is an UNSIGNED source; enforce the trust policy
@@ -595,12 +595,12 @@ pub fn add_extra(
         let trust_warning = policy.enforce(false, name)?;
         let extra = add_from_file(name, from)?;
         // A local `--from` source is UNSIGNED: record unsigned provenance (D3).
-        record_provenance(name, &ExtraProvenance::local_unsigned_from(from))?;
+        record_provenance(name, &ExtensionProvenance::local_unsigned_from(from))?;
         (extra.is_privileged(), trust_warning)
     } else {
         let privileged = match store_dir_for(name) {
             Some(dir) => {
-                let extra = load_extra(&dir).with_context(|| {
+                let extra = load_extension(&dir).with_context(|| {
                     format!("failed to load Extra '{name}' from {}", dir.display())
                 })?;
                 validate_host_compatibility(&extra)?;
@@ -628,7 +628,7 @@ pub fn add_extra(
 pub fn remove_extra(
     paths: &Paths,
     name: &str,
-    scope: ExtrasScope,
+    scope: ExtensionsScope,
     purge: bool,
 ) -> Result<Vec<String>> {
     let default = write_extras_default(scope, paths, name, false)?;
@@ -654,21 +654,21 @@ pub fn install_extra(
     paths: &Paths,
     spec: &str,
     from: Option<&Path>,
-    scope: ExtrasScope,
+    scope: ExtensionsScope,
     marketplace: Option<&Path>,
     policy: &TrustPolicy,
 ) -> Result<MutationOutcome> {
     let reference = spec
-        .parse::<ExtraRef>()
+        .parse::<ExtensionRef>()
         .map_err(|err| anyhow::anyhow!("invalid Extra reference '{spec}': {err}"))?;
     let name = reference.name.clone();
 
-    let (staged, trust_warning): (Extra, Option<String>) = if let Some(from) = from {
+    let (staged, trust_warning): (Extension, Option<String>) = if let Some(from) = from {
         // A local `--from` directory is an UNSIGNED source: enforce trust first.
         let trust_warning = policy.enforce(false, &name)?;
         let staged = add_from_file(&name, from)?;
         // Record unsigned local-file provenance in the store (D3).
-        record_provenance(&name, &ExtraProvenance::local_unsigned_from(from))?;
+        record_provenance(&name, &ExtensionProvenance::local_unsigned_from(from))?;
         (staged, trust_warning)
     } else if let Some(market_root) = marketplace {
         // Fetch → verify → add-from-file. `fetch_verified` verifies the Ed25519
@@ -698,7 +698,7 @@ pub fn install_extra(
         // distinguish it from an unsigned local install.
         record_provenance(
             &name,
-            &ExtraProvenance::known_publisher(
+            &ExtensionProvenance::known_publisher(
                 InstallSource::Marketplace,
                 verified.publisher_id().to_string(),
                 verified.identity().to_string(),
@@ -721,10 +721,12 @@ pub fn install_extra(
                 market_root.display()
             )
         })?;
-        RevocationList::merge_entries_for_name(&extras_store_root(), &registry_revocations, &name)
-            .context(
-                "failed to propagate registry revocations to the local launch revocation list",
-            )?;
+        RevocationList::merge_entries_for_name(
+            &extensions_store_root(),
+            &registry_revocations,
+            &name,
+        )
+        .context("failed to propagate registry revocations to the local launch revocation list")?;
 
         (staged, trust_warning)
     } else {
@@ -832,7 +834,7 @@ pub struct PublishOutcome {
 /// decision — allowed or denied — is recorded to `audit`.
 pub fn publish_extra(req: PublishRequest, audit: &dyn PublishAuditSink) -> Result<PublishOutcome> {
     // Validate the Extra up front so a malformed tree fails before any gate/audit.
-    let extra = load_extra(req.path)
+    let extra = load_extension(req.path)
         .with_context(|| format!("failed to load Extra from {}", req.path.display()))?;
     let name = extra.manifest.name.clone();
     let roles = req.org.roles_of(req.requester);
@@ -921,28 +923,13 @@ fn audit_record(
     }
 }
 
-/// Type alias for `ExtrasScope` under the `Extension` terminology.
-pub type ExtensionsScope = ExtrasScope;
-/// Type alias for `ExtraInfoData` under the `Extension` terminology.
-pub type ExtensionInfoData = ExtraInfoData;
 /// Type alias for `McpServerAudit` under the `Extension` terminology.
 pub type ExtensionMcpSummary = McpServerAudit;
 /// Type alias for `CredentialAudit` under the `Extension` terminology.
 pub type ExtensionCredentialSummary = CredentialAudit;
 
-/// Backwards compatibility alias for `McpServerAudit`.
-pub type ExtraMcpSummary = McpServerAudit;
-/// Backwards compatibility alias for `CredentialAudit`.
-pub type ExtraCredentialSummary = CredentialAudit;
-
-/// Alias for `extra_info` under the `Extension` terminology.
-pub use extra_info as extension_info;
-/// Alias for `installed_extras` under the `Extension` terminology.
-pub use installed_extras as installed_extensions;
-/// Alias for `installed_extras`.
-pub use installed_extras as list_installed;
-/// Alias for `installed_extras` under the `Extension` terminology.
-pub use installed_extras as list_installed_extensions;
+/// Alias for `installed_extensions`.
+pub use installed_extensions as list_installed;
 
 #[cfg(test)]
 mod tests {
@@ -975,16 +962,16 @@ mod tests {
                 text.push_str("\n# from an editor\n[editor]\ntheirs = true\n");
                 std::fs::write(target, text).unwrap();
             },
-            || write_extras_default(ExtrasScope::User, &paths, "beta@1.0.0", true),
+            || write_extras_default(ExtensionsScope::User, &paths, "beta@1.0.0", true),
         )
         .expect("add");
         assert_eq!(added, vec!["alpha".to_string(), "beta@1.0.0".to_string()]);
 
         let removed =
-            write_extras_default(ExtrasScope::User, &paths, "alpha", false).expect("remove");
+            write_extras_default(ExtensionsScope::User, &paths, "alpha", false).expect("remove");
         assert_eq!(removed, vec!["beta@1.0.0".to_string()]);
-        let emptied =
-            write_extras_default(ExtrasScope::User, &paths, "beta", false).expect("remove last");
+        let emptied = write_extras_default(ExtensionsScope::User, &paths, "beta", false)
+            .expect("remove last");
         assert!(emptied.is_empty());
 
         let text = std::fs::read_to_string(&user).unwrap();
@@ -1032,8 +1019,9 @@ mod pin_tests {
             std::fs::write(&paths.system, format!("enforced = [\"{pinned}\"]\n"))
                 .expect("write system");
 
-            let error = write_extras_default(ExtrasScope::User, &paths, "figma-wireframing", true)
-                .expect_err("refused under the pin");
+            let error =
+                write_extras_default(ExtensionsScope::User, &paths, "figma-wireframing", true)
+                    .expect_err("refused under the pin");
             assert_eq!(
                 error.to_string(),
                 format!(
@@ -1048,7 +1036,7 @@ mod pin_tests {
 
             std::fs::write(&paths.system, "").expect("clear system");
             let default =
-                write_extras_default(ExtrasScope::User, &paths, "figma-wireframing", true)
+                write_extras_default(ExtensionsScope::User, &paths, "figma-wireframing", true)
                     .expect("written without a pin");
             assert_eq!(default, ["figma-wireframing"]);
             assert!(

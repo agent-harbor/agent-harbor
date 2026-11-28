@@ -122,7 +122,7 @@
 //!   emit a proxy-captured request in this environment, so there is no request
 //!   to assert honest-absence over. OpenCode therefore asserts Tier 1 only.
 //!
-//! Also: the RAII `ExtrasTeardownGuard` removes materialized artifacts when the
+//! Also: the RAII `ExtensionsTeardownGuard` removes materialized artifacts when the
 //! launch process unwinds, but the foreground `ah <agent>` path `exec()`s (or
 //! `std::process::exit()`s) the process, so Drop is bypassed and the artifacts
 //! persist under the isolated home until it is reclaimed. The flagship proves

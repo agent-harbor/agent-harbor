@@ -24,11 +24,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use ah_domain_types::AgentSoftware;
-use ah_extensions as ah_extras;
-use ah_extras::InMemoryEntitlementSource;
-use ah_extras::entitlement::{EntitlementDecision, EntitlementSource};
+use ah_extensions::InMemoryEntitlementSource;
+use ah_extensions::entitlement::{EntitlementDecision, EntitlementSource};
 use ah_local_db::{ConfigFragmentsStore, Database, FragmentScope, NewConfigFragment};
-use ah_rest_api_contract::ExtrasRequest;
+use ah_rest_api_contract::ExtensionsRequest;
 use ah_rest_server::extras_consume::{SecretRefResolver, consume_task_extras};
 
 /// A shorthand for the `Arc<dyn EntitlementSource>` the server consumption seam
@@ -120,7 +119,7 @@ async fn seed_fragment(db: &Database, document: serde_json::Value) {
             &NewConfigFragment {
                 scope: FragmentScope::Org,
                 scope_key: String::new(),
-                fragment_name: ah_extras::fragment::FRAGMENT_NAME.to_string(),
+                fragment_name: ah_extensions::fragment::FRAGMENT_NAME.to_string(),
                 document,
                 enforced: Vec::new(),
                 updated_by: None,
@@ -145,8 +144,8 @@ async fn verify_server_extras_entitlement_gates_paid() {
     )
     .await;
 
-    let request = ExtrasRequest::default();
-    let store = ah_extras::store::DirExtraStore::new(vec![store_root.clone()]);
+    let request = ExtensionsRequest::default();
+    let store = ah_extensions::store::DirExtensionStore::new(vec![store_root.clone()]);
     let agent = AgentSoftware::Claude;
     let version = agent.extra_translation_capability().verified_version.to_string();
 
@@ -249,10 +248,10 @@ async fn verify_server_extras_materializes_credentials() {
     )
     .await;
 
-    let request = ExtrasRequest::default();
+    let request = ExtensionsRequest::default();
     let workspace = tmp.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
-    let store = ah_extras::store::DirExtraStore::new(vec![store_root.clone()]);
+    let store = ah_extensions::store::DirExtensionStore::new(vec![store_root.clone()]);
     let entitlement: SharedEntitlement = Arc::new(InMemoryEntitlementSource::new());
     let agent = AgentSoftware::Claude;
     let version = agent.extra_translation_capability().verified_version.to_string();
@@ -301,7 +300,7 @@ async fn verify_server_extras_materializes_credentials() {
             ORG,
             FragmentScope::Org,
             "",
-            ah_extras::fragment::FRAGMENT_NAME,
+            ah_extensions::fragment::FRAGMENT_NAME,
         )
         .await
         .expect("read fragment")
@@ -382,8 +381,8 @@ async fn verify_paid_entitlement_check_does_not_block_the_runtime() {
     )
     .await;
 
-    let request = ExtrasRequest::default();
-    let store = ah_extras::store::DirExtraStore::new(vec![store_root.clone()]);
+    let request = ExtensionsRequest::default();
+    let store = ah_extensions::store::DirExtensionStore::new(vec![store_root.clone()]);
     let agent = AgentSoftware::Claude;
     let version = agent.extra_translation_capability().verified_version.to_string();
 

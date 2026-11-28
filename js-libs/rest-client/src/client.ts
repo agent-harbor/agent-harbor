@@ -114,10 +114,10 @@ import type {
   FleetExecutorsResponse,
   FleetServersResponse,
   ExecutorUsageData,
-  ExtraInfo,
-  ExtrasListResponse,
-  AddExtraRequest,
-  ExtrasMutationResponse,
+  ExtensionInfo,
+  ExtensionsListResponse,
+  AddExtensionRequest,
+  ExtensionsMutationResponse,
   ExtensionInstallPlanRequest,
   ExtensionInstallPlanResponse,
   ExtensionInstallRequest,
@@ -125,11 +125,11 @@ import type {
   ExtensionGrantsResponse,
   ExtensionApprovalsRequest,
   ExtensionRevokeRequest,
-  ExtraOptionsResponse,
-  SetExtraOptionsRequest,
-  ExtraOptionsScope,
-  ExtraDefaultsResponse,
-  SetExtraDefaultsRequest,
+  ExtensionOptionsResponse,
+  SetExtensionOptionsRequest,
+  ExtensionOptionsScope,
+  ExtensionDefaultsResponse,
+  SetExtensionDefaultsRequest,
   ConfigReloadRequest,
   ConfigReloadResponse,
   ExtraSku,
@@ -6261,7 +6261,7 @@ export class ApiClient {
    *
    * @returns The effective default set and installed store
    */
-  async listExtras(): Promise<ExtrasListResponse> {
+  async listExtras(): Promise<ExtensionsListResponse> {
     return this.request('/extensions');
   }
 
@@ -6273,7 +6273,7 @@ export class ApiClient {
    * @param name - The Extra name
    * @returns The Extra's manifest summary
    */
-  async getExtra(name: string): Promise<ExtraInfo> {
+  async getExtra(name: string): Promise<ExtensionInfo> {
     return this.request(`/extensions/${encodeURIComponent(name)}`);
   }
 
@@ -6285,7 +6285,7 @@ export class ApiClient {
    * @param request - The Extra reference plus optional scope/source
    * @returns The mutation result, including any policy-floor warning
    */
-  async addExtra(request: AddExtraRequest): Promise<ExtrasMutationResponse> {
+  async addExtra(request: AddExtensionRequest): Promise<ExtensionsMutationResponse> {
     return this.request('/extensions', {
       method: 'POST',
       body: JSON.stringify(request),
@@ -6305,7 +6305,7 @@ export class ApiClient {
   async removeExtra(
     name: string,
     options?: { scope?: string; purge?: boolean },
-  ): Promise<ExtrasMutationResponse> {
+  ): Promise<ExtensionsMutationResponse> {
     const searchParams = new URLSearchParams();
     if (options?.scope) searchParams.set('scope', options.scope);
     if (options?.purge) searchParams.set('purge', 'true');
@@ -6324,7 +6324,7 @@ export class ApiClient {
    * @param name - The Extra name
    * @returns The options schema and stored/resolved values
    */
-  async getExtraOptions(name: string): Promise<ExtraOptionsResponse> {
+  async getExtensionOptions(name: string): Promise<ExtensionOptionsResponse> {
     return this.request(`/extensions/${encodeURIComponent(name)}/options`);
   }
 
@@ -6340,10 +6340,10 @@ export class ApiClient {
    * @param request - The scope + option map to persist
    * @returns The updated options view (schema + stored + resolved)
    */
-  async setExtraOptions(
+  async setExtensionOptions(
     name: string,
-    request: SetExtraOptionsRequest,
-  ): Promise<ExtraOptionsResponse> {
+    request: SetExtensionOptionsRequest,
+  ): Promise<ExtensionOptionsResponse> {
     return this.request(`/extensions/${encodeURIComponent(name)}/options`, {
       method: 'PUT',
       body: JSON.stringify(request),
@@ -6365,10 +6365,10 @@ export class ApiClient {
    * @param options - The `workspaceId`/`repoId` selector when the scope needs one
    * @returns The scope's enabled set + the effective union
    */
-  async getExtraDefaults(
-    scope: ExtraOptionsScope,
+  async getExtensionDefaults(
+    scope: ExtensionOptionsScope,
     options?: { workspaceId?: string; repoId?: number },
-  ): Promise<ExtraDefaultsResponse> {
+  ): Promise<ExtensionDefaultsResponse> {
     const searchParams = new URLSearchParams({ scope });
     if (options?.workspaceId !== undefined)
       searchParams.set('workspaceId', String(options.workspaceId));
@@ -6387,7 +6387,9 @@ export class ApiClient {
    * @param request - The scope + add/remove edit
    * @returns The updated scope set + effective union
    */
-  async setExtraDefaults(request: SetExtraDefaultsRequest): Promise<ExtraDefaultsResponse> {
+  async setExtensionDefaults(
+    request: SetExtensionDefaultsRequest,
+  ): Promise<ExtensionDefaultsResponse> {
     return this.request('/extensions/defaults', {
       method: 'PUT',
       body: JSON.stringify(request),

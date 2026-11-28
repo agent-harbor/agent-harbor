@@ -419,7 +419,7 @@ ah-config-types = { workspace = true }
 ah-domain-types = { workspace = true }
 # Extras model (EX0) — consumed by the EX2b proxy-surface e2e to build the
 # hermetic fixture Extra it materializes for each agent.
-ah-extras = { workspace = true }
+ah-extensions = { workspace = true }
 ah-ipc = { workspace = true }
 # Manager-Decision-Making M1: the decision framework (driven by a production
 # HTTP LLM against the proxy) and the delivery layer under test.

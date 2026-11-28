@@ -14,7 +14,7 @@
 //!
 //! 1. [`scopes::org_scopes`] resolves each instantiation scope's effective
 //!    Extensions (IO);
-//! 2. [`ah_extras::owned_parts::desired_set`] computes what should exist,
+//! 2. [`ah_extensions::owned_parts::desired_set`] computes what should exist,
 //!    keyed by owner key (pure, generic over part kinds);
 //! 3. each kind's [`PartApplier`] compares that with the rows it owns and
 //!    creates, updates in place, records a part's failure, or retires.
@@ -47,8 +47,8 @@ use std::time::Duration;
 
 use ah_domain_types::practice_owner::{InstantiationScope, PracticeOwnerKey};
 use ah_domain_types::scheduled_task::ScheduledTask;
-use ah_extras::EntitlementSource;
-use ah_extras::owned_parts::{DesiredResource, DesiredSet, PartError, PartKind, desired_set};
+use ah_extensions::EntitlementSource;
+use ah_extensions::owned_parts::{DesiredResource, DesiredSet, PartError, PartKind, desired_set};
 use anyhow::Result;
 use async_trait::async_trait;
 use tokio::sync::mpsc;

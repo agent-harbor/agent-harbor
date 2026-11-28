@@ -14,13 +14,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-library';
 import { MetaProvider } from '@solidjs/meta';
-import type { ExtraDefaultsResponse } from '@agent-harbor/rest-client';
+import type { ExtensionDefaultsResponse } from '@agent-harbor/rest-client';
 
 const listExtras = vi.hoisted(() => vi.fn());
 const addExtra = vi.hoisted(() => vi.fn());
 const removeExtra = vi.hoisted(() => vi.fn());
-const getExtraDefaults = vi.hoisted(() => vi.fn());
-const setExtraDefaults = vi.hoisted(() => vi.fn());
+const getExtensionDefaults = vi.hoisted(() => vi.fn());
+const setExtensionDefaults = vi.hoisted(() => vi.fn());
 const getUserPreferences = vi.hoisted(() => vi.fn());
 const getVoiceTtsBackends = vi.hoisted(() => vi.fn());
 
@@ -38,8 +38,8 @@ vi.mock('~/lib/api', async () => {
       listExtras,
       addExtra,
       removeExtra,
-      getExtraDefaults,
-      setExtraDefaults,
+      getExtensionDefaults,
+      setExtensionDefaults,
       getUserPreferences,
       getVoiceTtsBackends,
     },
@@ -48,7 +48,7 @@ vi.mock('~/lib/api', async () => {
 
 import Settings from '../settings';
 
-const SCOPE_SET: ExtraDefaultsResponse = {
+const SCOPE_SET: ExtensionDefaultsResponse = {
   scope: 'org',
   enabled: [
     {
@@ -89,8 +89,8 @@ describe('verify_per_scope_default_editors_write_db_rows', () => {
       defaultTtsEngineId: null,
       engines: [],
     });
-    getExtraDefaults.mockImplementation(async (scope: string) => ({ ...SCOPE_SET, scope }));
-    setExtraDefaults.mockResolvedValue({ scope: 'repo', enabled: [] });
+    getExtensionDefaults.mockImplementation(async (scope: string) => ({ ...SCOPE_SET, scope }));
+    setExtensionDefaults.mockResolvedValue({ scope: 'repo', enabled: [] });
   });
 
   afterEach(() => {
@@ -122,7 +122,7 @@ describe('verify_per_scope_default_editors_write_db_rows', () => {
     fireEvent.change(screen.getByLabelText('Default editor scope'), {
       target: { value: 'repo' },
     });
-    await waitFor(() => expect(getExtraDefaults).toHaveBeenCalledWith('repo'));
+    await waitFor(() => expect(getExtensionDefaults).toHaveBeenCalledWith('repo'));
 
     fireEvent.input(screen.getByLabelText('Extra name to enable'), {
       target: { value: 'repo-stats' },
@@ -134,7 +134,7 @@ describe('verify_per_scope_default_editors_write_db_rows', () => {
 
     // The enablement write carries the scope AND the structured options override.
     await waitFor(() =>
-      expect(setExtraDefaults).toHaveBeenCalledWith({
+      expect(setExtensionDefaults).toHaveBeenCalledWith({
         scope: 'repo',
         add: [{ name: 'repo-stats', options: { window: '90d', project: 'storefront' } }],
       }),
@@ -148,7 +148,7 @@ describe('verify_per_scope_default_editors_write_db_rows', () => {
     fireEvent.click(screen.getByLabelText('Disable figma-wireframing'));
 
     await waitFor(() =>
-      expect(setExtraDefaults).toHaveBeenCalledWith({
+      expect(setExtensionDefaults).toHaveBeenCalledWith({
         scope: 'org',
         remove: ['figma-wireframing'],
       }),

@@ -3,13 +3,13 @@
 
 //! **EX13 — per-task `--with` option overrides.** The shared parser for the CLI
 //! `--with <name>[@version][:key=value[,key=value…]]` selector, mirroring the
-//! structured [`ExtrasWithEntry`](../../ah_rest_api_contract) REST selector: a
+//! structured [`ExtensionsWithEntry`](../../ah_rest_api_contract) REST selector: a
 //! per-task Extra addition that MAY carry an inline option-override map layered
 //! over the resolved scope options for that one task (EX12 override layering).
 //!
-//! It lives in `ah_extras` so the CLI launch path and the `ah extensions options`
+//! It lives in `ah_extensions` so the CLI launch path and the `ah extensions options`
 //! resolve view share one definition of the selector grammar; the REST server
-//! consumes the equivalent structured `ExtrasRequest.with` selector directly.
+//! consumes the equivalent structured `ExtensionsRequest.with` selector directly.
 
 use std::collections::BTreeMap;
 

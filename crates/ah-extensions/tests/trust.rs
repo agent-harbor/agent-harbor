@@ -19,9 +19,9 @@
 use std::path::Path;
 
 use ah_extensions::manage::{
-    ExtrasScope, TrustPolicy, UnsignedDisposition, add_extra, install_extra,
+    ExtensionsScope, TrustPolicy, UnsignedDisposition, add_extra, install_extra,
 };
-use ah_extensions::{PublisherIdentity, Registry, load_extra};
+use ah_extensions::{PublisherIdentity, Registry, load_extension};
 use config_core::paths::Paths;
 
 fn write_extra(dir: &Path, name: &str) {
@@ -70,7 +70,7 @@ fn verify_unsigned_extra_refused_or_warned_per_policy() {
         &cfg,
         "unsigned-extra",
         Some(&src),
-        ExtrasScope::User,
+        ExtensionsScope::User,
         &policy(UnsignedDisposition::Refuse, false),
     )
     .expect_err("an unsigned source must be refused under policy `refuse`");
@@ -85,7 +85,7 @@ fn verify_unsigned_extra_refused_or_warned_per_policy() {
         &cfg,
         "unsigned-extra",
         Some(&src),
-        ExtrasScope::User,
+        ExtensionsScope::User,
         &policy(UnsignedDisposition::Warn, false),
     )
     .expect("an unsigned source installs under policy `warn`");
@@ -101,7 +101,7 @@ fn verify_unsigned_extra_refused_or_warned_per_policy() {
         &cfg,
         "unsigned-extra",
         Some(&src),
-        ExtrasScope::User,
+        ExtensionsScope::User,
         &policy(UnsignedDisposition::Allow, false),
     )
     .expect("an unsigned source installs silently under policy `allow`");
@@ -115,7 +115,7 @@ fn verify_unsigned_extra_refused_or_warned_per_policy() {
         &cfg,
         "unsigned-extra",
         Some(&src),
-        ExtrasScope::User,
+        ExtensionsScope::User,
         &policy(UnsignedDisposition::Allow, true),
     )
     .expect_err("require-signature refuses an unsigned source even with unsigned=allow");
@@ -129,7 +129,7 @@ fn verify_unsigned_extra_refused_or_warned_per_policy() {
     // succeeds — the always-verify Marketplace path is not weakened. ----
     let signed_src = tmp.path().join("signed-src");
     write_extra(&signed_src, "signed-extra");
-    let extra = load_extra(&signed_src).unwrap();
+    let extra = load_extension(&signed_src).unwrap();
     let market = tmp.path().join("market");
     let registry = Registry::new(&market);
     registry
@@ -140,7 +140,7 @@ fn verify_unsigned_extra_refused_or_warned_per_policy() {
         &cfg,
         "signed-extra",
         None,
-        ExtrasScope::User,
+        ExtensionsScope::User,
         Some(&market),
         &policy(UnsignedDisposition::Refuse, true),
     )
@@ -156,7 +156,7 @@ fn verify_unsigned_extra_refused_or_warned_per_policy() {
     // after publish so the trust anchor no longer vouches for the key. ----
     let untrusted_src = tmp.path().join("untrusted-src");
     write_extra(&untrusted_src, "untrusted-extra");
-    let untrusted_extra = load_extra(&untrusted_src).unwrap();
+    let untrusted_extra = load_extension(&untrusted_src).unwrap();
     let untrusted_market = tmp.path().join("untrusted-market");
     let untrusted_registry = Registry::new(&untrusted_market);
     untrusted_registry
@@ -171,7 +171,7 @@ fn verify_unsigned_extra_refused_or_warned_per_policy() {
         &cfg,
         "untrusted-extra",
         None,
-        ExtrasScope::User,
+        ExtensionsScope::User,
         Some(&untrusted_market),
         &policy(UnsignedDisposition::Allow, false),
     )
@@ -191,7 +191,7 @@ fn verify_unsigned_extra_refused_or_warned_per_policy() {
         &cfg,
         "signed-extra",
         None,
-        ExtrasScope::User,
+        ExtensionsScope::User,
         Some(&market),
         &policy(UnsignedDisposition::Allow, false),
     )

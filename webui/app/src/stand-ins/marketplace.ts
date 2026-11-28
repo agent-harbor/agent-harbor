@@ -190,7 +190,7 @@ export function createStandInMarketplaceApi(
       );
       return grantsOf(name);
     },
-    setExtraDefaults: async request => {
+    setExtensionDefaults: async request => {
       for (const entry of request.add ?? []) effective.add(entry.name);
       return {
         scope: request.scope,

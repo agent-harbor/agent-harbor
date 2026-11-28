@@ -12245,10 +12245,10 @@ touch '{}'
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn install_remote_extras_bundle_materializes_delivered_extra_under_home() {
-        use crate::agent::extras_launch::{ExtraStore, resolve_launch_extras};
+        use crate::agent::extras_launch::{ExtensionStore, resolve_launch_extras};
         use crate::agent::extras_remote::{build_remote_extras_bundle, encode_bundle};
         use ah_domain_types::AgentSoftware;
-        use ah_extras::RevocationList;
+        use ah_extensions::RevocationList;
         use config_core::Scope;
 
         let _log = create_test_log("install-remote-extras-bundle");
@@ -12271,7 +12271,7 @@ touch '{}'
         .unwrap();
 
         struct OneStore(std::path::PathBuf);
-        impl ExtraStore for OneStore {
+        impl ExtensionStore for OneStore {
             fn extra_dir(&self, name: &str) -> Option<std::path::PathBuf> {
                 (name == "acme").then(|| self.0.join("acme"))
             }

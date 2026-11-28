@@ -4,7 +4,7 @@
  *
  * Marketplace catalog types for the browse page. These mirror the
  * `@agent-harbor/rest-client` contract types `MarketplaceBrowseResponse` /
- * `MarketplaceExtraSummary` (which in turn mirror the Rust contract in
+ * `MarketplaceExtensionSummary` (which in turn mirror the Rust contract in
  * `crates/ah-rest-api-contract/src/types.rs`). They are re-declared locally so
  * this static-export marketing app does not take a workspace dependency on the
  * client library (the `browseMarketplace` client method is exercised in the
@@ -13,7 +13,7 @@
  */
 
 /** One MCP server an Extra contributes — the network-egress audit surface. */
-export interface ExtraMcpServerInfo {
+export interface ExtensionMcpServerInfo {
   name: string;
   transport: string;
   url?: string;
@@ -21,7 +21,7 @@ export interface ExtraMcpServerInfo {
 }
 
 /** One credential an Extra requires — the secret-access audit surface. */
-export interface ExtraCredentialInfo {
+export interface ExtensionCredentialInfo {
   name: string;
   kind: string;
   scopes?: string[];
@@ -29,7 +29,7 @@ export interface ExtraCredentialInfo {
 }
 
 /** A single published Extra summarized for the browse/catalog surface. */
-export interface MarketplaceExtraSummary {
+export interface MarketplaceExtensionSummary {
   name: string;
   versions?: string[];
   latestVersion: string;
@@ -38,13 +38,13 @@ export interface MarketplaceExtraSummary {
   privileged: boolean;
   contentAddress: string;
   skills?: string[];
-  mcpServers?: ExtraMcpServerInfo[];
-  credentials?: ExtraCredentialInfo[];
+  mcpServers?: ExtensionMcpServerInfo[];
+  credentials?: ExtensionCredentialInfo[];
   plugins?: string[];
 }
 
 /** Response for `GET /api/v1/marketplace/extensions`. */
 export interface MarketplaceBrowseResponse {
   registry: string;
-  extras?: MarketplaceExtraSummary[];
+  extras?: MarketplaceExtensionSummary[];
 }

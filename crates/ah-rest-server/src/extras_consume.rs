@@ -1,15 +1,15 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! **EX13/EX14 — the REST server CONSUMES the structured `ExtrasRequest`.**
+//! **EX13/EX14 — the REST server CONSUMES the structured `ExtensionsRequest`.**
 //!
 //! The REST task-creation contract already carries a structured
-//! [`ExtrasRequest`] (`with: {name, version?, options?}`, `without`, per-role
+//! [`ExtensionsRequest`] (`with: {name, version?, options?}`, `without`, per-role
 //! `roles`), but the task-creation seam used to ignore it. This module is the
 //! server-side consumption seam: at task creation it
 //!
 //! 1. **resolves** the effective session-affecting Extra set through the SHARED
-//!    EX12 enablement resolver ([`ah_extras::resolve_enablement`]) over the
+//!    EX12 enablement resolver ([`ah_extensions::resolve_enablement`]) over the
 //!    merged `extensions` fragment (the org's database `extensions` fragment) plus the
 //!    request's `with`/`without` — so a disabled `affects_sessions = true` Extra
 //!    is excluded (the EX16 fail-safe, preserved), and paid Extras clear the
@@ -18,12 +18,12 @@
 //!    translator ([`ah_agents::extras_translate::translate_with_options`]), so an
 //!    operator-selected option value reaches the materialized skill / MCP
 //!    artifact via `${options.<key>}` — not only the manifest default; and
-//! 3. **materializes the per-role sets** ([`ah_extras::role::resolve_role_extras`]):
+//! 3. **materializes the per-role sets** ([`ah_extensions::role::resolve_role_extensions`]):
 //!    each role's effective set is `UNION(task session set, role set) \
 //!    role.without`, materialized under its own role-scoped root in the task's
 //!    workspace.
 //!
-//! It reuses the SAME `ah_extras` / `ah_agents` functions as the `ah-cli`
+//! It reuses the SAME `ah_extensions` / `ah_agents` functions as the `ah-cli`
 //! local-launch path (`crates/ah-cli/src/agent/extras_launch.rs`); the server
 //! path differs only in WHERE the merged fragment + options + roles come from
 //! (the REST request + the org's database `extensions` fragment) and WHERE
@@ -38,14 +38,14 @@ use std::sync::Arc;
 use ah_agents::extras_translate::{self, MaterializedArtifact, McpDelivery};
 use ah_agents::mcp_config::McpServerConfig;
 use ah_domain_types::AgentSoftware;
-use ah_extras::enablement::{DisabledExclusion, ExtraFacts, resolve_enablement};
-use ah_extras::entitlement::EntitlementDecision;
-use ah_extras::role::{ResolvedRoleExtras, resolve_role_extras};
-use ah_extras::store::{ExtraStore, ref_name};
-use ah_extras::{EntitlementSource, Extra, InMemoryEntitlementSource, load_extra};
+use ah_extensions::enablement::{DisabledExclusion, ExtensionFacts, resolve_enablement};
+use ah_extensions::entitlement::EntitlementDecision;
+use ah_extensions::role::{ResolvedRoleExtensions, resolve_role_extensions};
+use ah_extensions::store::{ExtensionStore, ref_name};
+use ah_extensions::{EntitlementSource, Extension, InMemoryEntitlementSource, load_extension};
 use ah_local_db::Database;
 use ah_prompt_assembly::RoleSelection;
-use ah_rest_api_contract::{ExtrasRequest, ExtrasWithEntry, RoleExtrasRequest};
+use ah_rest_api_contract::{ExtensionsRequest, ExtensionsWithEntry, RoleExtensionsRequest};
 use anyhow::{Context, Result, anyhow};
 use serde_json::Value as Json;
 
@@ -57,13 +57,13 @@ use serde_json::Value as Json;
 /// the session's launch (`specs/Extensions.md` §"Slots"), as opposed to a
 /// materialization failure the executor tolerates.
 pub fn is_enablement_refusal(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<ah_extras::enablement::FinalStepFailures>().is_some()
+    error.downcast_ref::<ah_extensions::enablement::FinalStepFailures>().is_some()
 }
 
 /// One resolved, loaded Extra plus the directory it was loaded from (the server
-/// analog of the CLI `ResolvedExtra`).
-struct ResolvedExtra {
-    extra: Extra,
+/// analog of the CLI `ResolvedExtension`).
+struct ResolvedExtension {
+    extra: Extension,
     dir: PathBuf,
 }
 
@@ -108,11 +108,11 @@ pub struct RoleConsumed {
     pub artifacts: Vec<MaterializedArtifact>,
 }
 
-/// The result of consuming a task's structured [`ExtrasRequest`]: the resolved
+/// The result of consuming a task's structured [`ExtensionsRequest`]: the resolved
 /// per-task set (with its materialized artifacts), the per-role materializations,
 /// and the disabled-state exclusions surfaced for audit.
 #[derive(Debug, Default)]
-pub struct ConsumedExtras {
+pub struct ConsumedExtensions {
     /// The resolved session-affecting Extra references for the task.
     pub session_extras: Vec<String>,
     /// The native artifacts materialized for the per-task set.
@@ -133,7 +133,7 @@ pub struct ConsumedExtras {
     /// (Department SaaS Connectors M7d). Their credentials are brokered
     /// (decision G): this server, which holds no vault, materializes none of
     /// them, and the executor hands these to the launcher it spawns
-    /// ([`ah_extras::gateway_launch::HANDED_OFF_CONNECTORS_ENV`]), which starts
+    /// ([`ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV`]), which starts
     /// the session's egress broker for them, puts their placeholders
     /// (`ah_broker_ref:<svc>:<cred>`) into their declared targets and gives
     /// their servers the broker's proxy and CA.
@@ -166,7 +166,9 @@ async fn merged_config_for_session(
 ///
 /// The structured counterpart of the CLI's inline `--with name:key=value`
 /// form, shared by materialization and prompt assembly.
-pub(crate) fn with_options(with: &[ExtrasWithEntry]) -> BTreeMap<String, BTreeMap<String, String>> {
+pub(crate) fn with_options(
+    with: &[ExtensionsWithEntry],
+) -> BTreeMap<String, BTreeMap<String, String>> {
     let mut per_task: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for entry in with {
         if let Some(options) = entry.options.as_ref().filter(|options| !options.is_empty()) {
@@ -186,16 +188,16 @@ pub(crate) fn with_options(with: &[ExtrasWithEntry]) -> BTreeMap<String, BTreeMa
 /// this, and both layer its options over the task's with
 /// [`RoleSelection::options_over`], so a role's skills and its prompt
 /// fragments come from the same set with the same options.
-fn role_selection(request: &RoleExtrasRequest) -> RoleSelection {
+fn role_selection(request: &RoleExtensionsRequest) -> RoleSelection {
     RoleSelection {
-        with: request.with.iter().map(ExtrasWithEntry::reference).collect(),
+        with: request.with.iter().map(ExtensionsWithEntry::reference).collect(),
         without: request.without.clone(),
         options: with_options(&request.with),
     }
 }
 
 /// Every role's selection on a task request, by role.
-fn role_selections(request: &ExtrasRequest) -> BTreeMap<String, RoleSelection> {
+fn role_selections(request: &ExtensionsRequest) -> BTreeMap<String, RoleSelection> {
     request
         .roles
         .iter()
@@ -214,7 +216,7 @@ fn role_selections(request: &ExtrasRequest) -> BTreeMap<String, RoleSelection> {
 /// per-task overrides off the CLI's inline `--with name:key=value` string form.
 fn build_option_overrides(
     merged: &Json,
-    resolved: &[ResolvedExtra],
+    resolved: &[ResolvedExtension],
     per_task: &BTreeMap<String, BTreeMap<String, String>>,
     secret_ref_resolver: Option<&(dyn SecretRefResolver + Sync)>,
 ) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
@@ -291,7 +293,7 @@ pub(crate) fn json_scalar_to_string(value: &Json) -> Option<String> {
 
 /// Load every reference from the store, fail-closed on a missing / unresolvable
 /// Extra (no partial materialization).
-fn load_resolved(refs: &[String], store: &dyn ExtraStore) -> Result<Vec<ResolvedExtra>> {
+fn load_resolved(refs: &[String], store: &dyn ExtensionStore) -> Result<Vec<ResolvedExtension>> {
     let mut out = Vec::with_capacity(refs.len());
     for reference in refs {
         let name = ref_name(reference);
@@ -301,9 +303,9 @@ fn load_resolved(refs: &[String], store: &dyn ExtraStore) -> Result<Vec<Resolved
                  directory found) (fail-closed)"
             )
         })?;
-        let extra = load_extra(&dir)
+        let extra = load_extension(&dir)
             .with_context(|| format!("Extra '{reference}' is unresolvable (fail-closed)"))?;
-        out.push(ResolvedExtra { extra, dir });
+        out.push(ResolvedExtension { extra, dir });
     }
     Ok(out)
 }
@@ -318,7 +320,7 @@ fn load_resolved(refs: &[String], store: &dyn ExtraStore) -> Result<Vec<Resolved
 /// `.mcp.json` is written into the workspace. A role's set (materialized under
 /// its own root for the role's sessions) keeps the native file.
 fn translate_and_materialize(
-    resolved: &[ResolvedExtra],
+    resolved: &[ResolvedExtension],
     agent: AgentSoftware,
     version: &str,
     root: &Path,
@@ -330,22 +332,22 @@ fn translate_and_materialize(
     // leaves it: refuse a write-gated connector whose credential would reach
     // the sandbox in cleartext, before anything is translated or written. The
     // task's own set is handed to the launcher, which brokers every connector
-    // credential (decision G; [`ConsumedExtras::brokered_connectors`]), so it
+    // credential (decision G; [`ConsumedExtensions::brokered_connectors`]), so it
     // is refused only where no broker runs (a platform without one). A role's
     // set is materialized for the role's sessions, to which nothing hands its
     // connectors, so there it is still refused.
     let delivery = if for_launch && cfg!(unix) {
-        ah_extras::gateway_launch::ConnectorCredentialDelivery::Brokered
+        ah_extensions::gateway_launch::ConnectorCredentialDelivery::Brokered
     } else {
-        ah_extras::gateway_launch::ConnectorCredentialDelivery::Cleartext
+        ah_extensions::gateway_launch::ConnectorCredentialDelivery::Cleartext
     };
-    ah_extras::gateway_launch::refuse_cleartext_write_gated_credentials(
+    ah_extensions::gateway_launch::refuse_cleartext_write_gated_credentials(
         resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
         delivery,
     )?;
     // Operator decision B: a write-gated call is held only for a session the
     // daemon knows (the task's own session, which this path always has).
-    ah_extras::gateway_launch::require_session_for_write_gated(
+    ah_extensions::gateway_launch::require_session_for_write_gated(
         resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
         session_id,
     )?;
@@ -360,9 +362,9 @@ fn translate_and_materialize(
         resolved,
         ah_config_types::session_trust::third_party_grant_presence_from_env(),
     )?;
-    let sources: Vec<extras_translate::ExtraSource<'_>> = resolved
+    let sources: Vec<extras_translate::ExtensionPayload<'_>> = resolved
         .iter()
-        .map(|item| extras_translate::ExtraSource::new(&item.extra, &item.dir))
+        .map(|item| extras_translate::ExtensionPayload::new(&item.extra, &item.dir))
         .collect();
     let mut outcome =
         extras_translate::translate_with_options(&sources, agent, version, option_overrides)
@@ -375,12 +377,12 @@ fn translate_and_materialize(
     // are enforced whoever launched the task. Fail closed (before anything is
     // written) when a connector server cannot be proxied or no `ah` can run the
     // gateway.
-    let connectors = ah_extras::gateway_launch::connector_servers(
+    let connectors = ah_extensions::gateway_launch::connector_servers(
         resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
     );
     if !connectors.is_empty() {
-        let ah = ah_extras::gateway_launch::gateway_executable()?;
-        ah_extras::gateway_launch::wrap_connector_servers(
+        let ah = ah_extensions::gateway_launch::gateway_executable()?;
+        ah_extensions::gateway_launch::wrap_connector_servers(
             &mut outcome.mcp_servers,
             &connectors,
             &ah,
@@ -400,7 +402,7 @@ fn translate_and_materialize(
 
 /// What routes a REST-server-launched session's LLM traffic around a
 /// shielding proxy, for the M7f refusal
-/// ([`ah_extras::gateway_launch::refuse_shield_patterns_without_a_shielding_proxy`]).
+/// ([`ah_extensions::gateway_launch::refuse_shield_patterns_without_a_shielding_proxy`]).
 ///
 /// The server materializes the task's Extension set itself and launches the
 /// agent through `ah <agent>` / `ah acp client` / `ah agent start` (or hands
@@ -418,14 +420,14 @@ pub const SERVER_LAUNCH_UNSHIELDED_WHY: &str = "the task was created through the
 /// see [`SERVER_LAUNCH_UNSHIELDED_WHY`]). The refusals are the CLI path's own
 /// functions, so the two paths cannot disagree.
 fn refuse_connector_set_on_server_launch(
-    resolved: &[ResolvedExtra],
+    resolved: &[ResolvedExtension],
     grant: ah_config_types::session_trust::ThirdPartyGrantPresence,
 ) -> Result<()> {
-    ah_extras::gateway_launch::refuse_credentialed_connectors_in_third_party_session(
+    ah_extensions::gateway_launch::refuse_credentialed_connectors_in_third_party_session(
         resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
         grant,
     )?;
-    ah_extras::gateway_launch::refuse_shield_patterns_without_a_shielding_proxy(
+    ah_extensions::gateway_launch::refuse_shield_patterns_without_a_shielding_proxy(
         resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
         SERVER_LAUNCH_UNSHIELDED_WHY,
     )?;
@@ -449,8 +451,8 @@ fn refuse_connector_set_on_server_launch(
 pub async fn refuse_unlaunchable_connector_set(
     db: &Database,
     scope: &ah_local_db::SessionConfigScope,
-    request: &ExtrasRequest,
-    store: &ah_extras::builtin::InstalledWithBuiltins,
+    request: &ExtensionsRequest,
+    store: &ah_extensions::builtin::InstalledWithBuiltins,
     entitlement: &Arc<dyn EntitlementSource + Send + Sync>,
     grant: ah_config_types::session_trust::ThirdPartyGrantPresence,
 ) -> Result<()> {
@@ -469,10 +471,10 @@ pub async fn refuse_unlaunchable_connector_set(
     else {
         return Ok(());
     };
-    let facts = |name: &str| ExtraFacts::from_store(store, name);
+    let facts = |name: &str| ExtensionFacts::from_store(store, name);
     let mut names: Vec<String> = enablement.session_extras.clone();
     for (role, selection) in role_selections(request) {
-        let role_set = resolve_role_extras(
+        let role_set = resolve_role_extensions(
             &role,
             &enablement.session_extras,
             &selection.with,
@@ -489,7 +491,7 @@ pub async fn refuse_unlaunchable_connector_set(
     // to report, and must not hide a connector beside it that does load and
     // would be refused (a remote or delegated route never runs consumption
     // here).
-    let resolved: Vec<ResolvedExtra> = names
+    let resolved: Vec<ResolvedExtension> = names
         .iter()
         .filter_map(|name| load_resolved(std::slice::from_ref(name), store).ok())
         .flatten()
@@ -528,11 +530,11 @@ pub(crate) async fn preresolve_paid_entitlements<F>(
     entitlement: &Arc<dyn EntitlementSource + Send + Sync>,
 ) -> Result<InMemoryEntitlementSource>
 where
-    F: Fn(&str) -> Option<ExtraFacts>,
+    F: Fn(&str) -> Option<ExtensionFacts>,
 {
     // Candidate names: the merged enabled base plus every `--with` addition — a
     // superset of the session + workspace candidates the resolver routes.
-    let mut candidate_names: BTreeSet<String> = ah_extras::fragment::enabled_flags(merged);
+    let mut candidate_names: BTreeSet<String> = ah_extensions::fragment::enabled_flags(merged);
     for reference in with_refs {
         candidate_names.insert(ref_name(reference));
     }
@@ -592,7 +594,7 @@ where
     Ok(cache)
 }
 
-/// Consume a task's structured [`ExtrasRequest`] at the REST task-creation seam:
+/// Consume a task's structured [`ExtensionsRequest`] at the REST task-creation seam:
 /// resolve the effective session-affecting set via the SHARED EX12 resolver over
 /// the org's merged `extensions` fragment + the request's `with`/`without`, thread
 /// the per-task `options` into materialization, and materialize the per-role
@@ -607,14 +609,14 @@ where
 pub async fn consume_task_extras(
     db: &Database,
     scope: &ah_local_db::SessionConfigScope,
-    request: &ExtrasRequest,
-    store: &(dyn ExtraStore + Sync),
+    request: &ExtensionsRequest,
+    store: &(dyn ExtensionStore + Sync),
     agent: AgentSoftware,
     version: &str,
     workspace_root: &Path,
     entitlement: &Arc<dyn EntitlementSource + Send + Sync>,
     secret_ref_resolver: Option<&(dyn SecretRefResolver + Sync)>,
-) -> Result<Option<ConsumedExtras>> {
+) -> Result<Option<ConsumedExtensions>> {
     consume_task_extras_in(
         db,
         scope,
@@ -639,8 +641,8 @@ pub async fn consume_task_extras(
 pub async fn consume_task_extras_with_builtins(
     db: &Database,
     scope: &ah_local_db::SessionConfigScope,
-    request: &ExtrasRequest,
-    store: &ah_extras::builtin::InstalledWithBuiltins,
+    request: &ExtensionsRequest,
+    store: &ah_extensions::builtin::InstalledWithBuiltins,
     agent: AgentSoftware,
     version: &str,
     workspace_root: &Path,
@@ -649,7 +651,7 @@ pub async fn consume_task_extras_with_builtins(
     // The task's session, recorded on every proposal a connector's gateway
     // holds (`--session`).
     session_id: Option<&str>,
-) -> Result<Option<ConsumedExtras>> {
+) -> Result<Option<ConsumedExtensions>> {
     consume_task_extras_in(
         db,
         scope,
@@ -678,7 +680,7 @@ pub(crate) struct ResolvedSessionSet {
     pub provenance: config_core::provenance::Provenance,
     /// The resolved enablement, or `None` when there was nothing to resolve
     /// (no request and no enabled key).
-    pub enablement: Option<ah_extras::enablement::ResolvedEnablement>,
+    pub enablement: Option<ah_extensions::enablement::ResolvedEnablement>,
 }
 
 /// Resolve the session's set: merge its configuration, run the shared EX12
@@ -687,8 +689,8 @@ pub(crate) struct ResolvedSessionSet {
 async fn resolve_session_set(
     db: &Database,
     scope: &ah_local_db::SessionConfigScope,
-    request: &ExtrasRequest,
-    store: &(dyn ExtraStore + Sync),
+    request: &ExtensionsRequest,
+    store: &(dyn ExtensionStore + Sync),
     builtin_defaults: Option<config_core::InjectedLayer>,
     entitlement: &Arc<dyn EntitlementSource + Send + Sync>,
 ) -> Result<ResolvedSessionSet> {
@@ -698,7 +700,7 @@ async fn resolve_session_set(
     let org_id = scope.org_id.as_str();
 
     // Strict no-op only when there is genuinely nothing to resolve.
-    let has_enabled = !ah_extras::fragment::enabled_flags(&merged).is_empty();
+    let has_enabled = !ah_extensions::fragment::enabled_flags(&merged).is_empty();
     if request.with.is_empty()
         && request.without.is_empty()
         && request.roles.is_empty()
@@ -714,7 +716,7 @@ async fn resolve_session_set(
     // Classify an Extra by loading its manifest from the store (an unresolvable
     // name is treated conservatively as session-affecting with no SKU, matching
     // the resolver's `None` handling).
-    let facts = |name: &str| ExtraFacts::from_store(store, name);
+    let facts = |name: &str| ExtensionFacts::from_store(store, name);
 
     // The `--with` reference list (bare `name[@version]`; the per-task option
     // overrides ride the materialization option map, not the set resolver).
@@ -723,7 +725,7 @@ async fn resolve_session_set(
     // transitive `depends_on` Extensions, and an unknown name fails closed
     // listing the known ones: the same expansion the CLI launch applies
     // (`specs/Department-SaaS-Connectors.md` "`--with` Selection").
-    let with_refs = ah_extras::expand_connector_selection_in(&with_refs, store)
+    let with_refs = ah_extensions::expand_connector_selection_in(&with_refs, store)
         .map_err(|error| anyhow!("refusing to materialize: {error}"))?;
 
     // EX9 NON-BLOCKING pre-resolve. `resolve_enablement`'s paid-SKU clamp calls
@@ -773,14 +775,14 @@ async fn resolve_session_set(
         .chain(enablement.workspace_extras.iter())
         .cloned()
         .collect();
-    let manifest_of = |name: &str| -> Option<ah_extras::ExtraManifest> {
+    let manifest_of = |name: &str| -> Option<ah_extensions::ExtensionManifest> {
         let dir = store.extra_dir(name)?;
-        load_extra(&dir).ok().map(|extra| extra.manifest)
+        load_extension(&dir).ok().map(|extra| extra.manifest)
     };
     let without = request.without.clone();
     if let Err(failures) =
-        ah_extras::enablement::check_final_step(&effective, manifest_of, |name| {
-            ah_extras::enablement::describe_enablement_origin(
+        ah_extensions::enablement::check_final_step(&effective, manifest_of, |name| {
+            ah_extensions::enablement::describe_enablement_origin(
                 name,
                 &provenance,
                 &with_refs,
@@ -825,16 +827,16 @@ pub(crate) struct PromptTaskSet {
 
 /// Resolve the configuration and task Extension set of a session's prompt,
 /// through the same resolution its Extensions are materialized by. A session
-/// whose task carried no `ExtrasRequest` (an SDK sub-session, a task created
+/// whose task carried no `ExtensionsRequest` (an SDK sub-session, a task created
 /// without one) resolves its configuration's enablement alone.
 pub(crate) async fn resolve_prompt_task_set(
     db: &Database,
     scope: &ah_local_db::SessionConfigScope,
-    request: Option<&ExtrasRequest>,
-    store: &ah_extras::builtin::InstalledWithBuiltins,
+    request: Option<&ExtensionsRequest>,
+    store: &ah_extensions::builtin::InstalledWithBuiltins,
     entitlement: &Arc<dyn EntitlementSource + Send + Sync>,
 ) -> Result<PromptTaskSet> {
-    let empty = ExtrasRequest::default();
+    let empty = ExtensionsRequest::default();
     let request = request.unwrap_or(&empty);
     let set = resolve_session_set(
         db,
@@ -853,7 +855,7 @@ pub(crate) async fn resolve_prompt_task_set(
         merged: set.merged,
         provenance: set.provenance,
         per_task: with_options(&request.with),
-        with_refs: request.with.iter().map(ExtrasWithEntry::reference).collect(),
+        with_refs: request.with.iter().map(ExtensionsWithEntry::reference).collect(),
         without: request.without.clone(),
         roles: role_selections(request),
     })
@@ -863,10 +865,10 @@ pub(crate) async fn resolve_prompt_task_set(
 async fn consume_task_extras_in(
     db: &Database,
     scope: &ah_local_db::SessionConfigScope,
-    request: &ExtrasRequest,
+    request: &ExtensionsRequest,
     // `Sync` so the store may be held across the merged-config await when this runs
     // inside the executor's spawned (Send) task future.
-    store: &(dyn ExtraStore + Sync),
+    store: &(dyn ExtensionStore + Sync),
     // The built-in Extensions' default-enablement layer, merged lowest.
     builtin_defaults: Option<config_core::InjectedLayer>,
     agent: AgentSoftware,
@@ -884,7 +886,7 @@ async fn consume_task_extras_in(
     // launch-time injection on the executor.
     secret_ref_resolver: Option<&(dyn SecretRefResolver + Sync)>,
     session_id: Option<&str>,
-) -> Result<Option<ConsumedExtras>> {
+) -> Result<Option<ConsumedExtensions>> {
     let ResolvedSessionSet {
         merged, enablement, ..
     } = resolve_session_set(db, scope, request, store, builtin_defaults, entitlement).await?;
@@ -893,7 +895,7 @@ async fn consume_task_extras_in(
     };
     // Classify an Extra by loading its manifest from the store, for the
     // per-role eligibility gate below.
-    let facts = |name: &str| ExtraFacts::from_store(store, name);
+    let facts = |name: &str| ExtensionFacts::from_store(store, name);
 
     let session_extras = enablement.session_extras.clone();
     let resolved = load_resolved(&session_extras, store)?;
@@ -920,11 +922,11 @@ async fn consume_task_extras_in(
     // session-affecting set, under its own role-scoped root in the workspace.
     let mut roles: BTreeMap<String, RoleConsumed> = BTreeMap::new();
     for (role, selection) in role_selections(request) {
-        let ResolvedRoleExtras {
+        let ResolvedRoleExtensions {
             effective,
             ineligible,
             ..
-        } = resolve_role_extras(
+        } = resolve_role_extensions(
             &role,
             &session_extras,
             &selection.with,
@@ -979,7 +981,7 @@ async fn consume_task_extras_in(
         .map(|item| item.dir.clone())
         .collect();
 
-    Ok(Some(ConsumedExtras {
+    Ok(Some(ConsumedExtensions {
         session_extras,
         artifacts,
         roles,

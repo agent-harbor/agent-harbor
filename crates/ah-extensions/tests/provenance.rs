@@ -8,14 +8,16 @@
 //! - A local `--from` add records `local-file` / `unsigned` provenance.
 //! - A `--marketplace` install records `marketplace` / `known-publisher`
 //!   provenance carrying the trust-anchored publisher id and verified identity.
-//! - The `.provenance.toml` sidecar is inert: it does not perturb `load_extra`'s
+//! - The `.provenance.toml` sidecar is inert: it does not perturb `load_extension`'s
 //!   content address, and the store's installed-Extra scan ignores it.
 
 use std::path::Path;
 
-use ah_extensions::manage::{self, ExtrasScope, TrustPolicy};
-use ah_extensions::provenance::{ExtraProvenance, InstallSource, PROVENANCE_SIDECAR, TrustClass};
-use ah_extensions::{PublisherIdentity, Registry, extras_store_root, load_extra};
+use ah_extensions::manage::{self, ExtensionsScope, TrustPolicy};
+use ah_extensions::provenance::{
+    ExtensionProvenance, InstallSource, PROVENANCE_SIDECAR, TrustClass,
+};
+use ah_extensions::{PublisherIdentity, Registry, extensions_store_root, load_extension};
 use config_core::paths::Paths;
 
 fn write_extra(dir: &Path, name: &str) {
@@ -55,14 +57,14 @@ fn install_records_publisher_provenance_in_the_store() {
         &cfg,
         "local-extra",
         Some(&local_src),
-        ExtrasScope::User,
+        ExtensionsScope::User,
         &TrustPolicy::default(),
     )
     .expect("local add succeeds");
 
-    let local_store_dir = extras_store_root().join("local-extra");
-    let local_prov =
-        ExtraProvenance::load_from_store_dir(&local_store_dir).expect("local provenance recorded");
+    let local_store_dir = extensions_store_root().join("local-extra");
+    let local_prov = ExtensionProvenance::load_from_store_dir(&local_store_dir)
+        .expect("local provenance recorded");
     assert_eq!(local_prov.source, InstallSource::LocalFile);
     assert_eq!(local_prov.trust, TrustClass::Unsigned);
     assert!(!local_prov.is_known_publisher());
@@ -76,8 +78,8 @@ fn install_records_publisher_provenance_in_the_store() {
     // The sidecar does not perturb the content address: loading the store tree
     // yields the same identity as loading the pristine source directory.
     assert_eq!(
-        load_extra(&local_store_dir).unwrap().content_address(),
-        load_extra(&local_src).unwrap().content_address(),
+        load_extension(&local_store_dir).unwrap().content_address(),
+        load_extension(&local_src).unwrap().content_address(),
         "the provenance sidecar is inert to the content address"
     );
 
@@ -88,7 +90,7 @@ fn install_records_publisher_provenance_in_the_store() {
     let registry = Registry::new(&market);
     registry
         .publish(
-            &load_extra(&market_src).unwrap(),
+            &load_extension(&market_src).unwrap(),
             &market_src,
             &PublisherIdentity::generate("metacraft"),
         )
@@ -98,14 +100,14 @@ fn install_records_publisher_provenance_in_the_store() {
         &cfg,
         "market-extra",
         None,
-        ExtrasScope::User,
+        ExtensionsScope::User,
         Some(&market),
         &TrustPolicy::default(),
     )
     .expect("marketplace install of a signed, trust-anchored Extra succeeds");
 
-    let market_store_dir = extras_store_root().join("market-extra");
-    let market_prov = ExtraProvenance::load_from_store_dir(&market_store_dir)
+    let market_store_dir = extensions_store_root().join("market-extra");
+    let market_prov = ExtensionProvenance::load_from_store_dir(&market_store_dir)
         .expect("marketplace provenance recorded");
     assert_eq!(market_prov.source, InstallSource::Marketplace);
     assert_eq!(market_prov.trust, TrustClass::KnownPublisher);
@@ -123,7 +125,7 @@ fn install_records_publisher_provenance_in_the_store() {
 
     // The store now lists both installed Extras; the sidecar never masquerades
     // as one (the scan keys off `extra.toml`).
-    let installed = manage::installed_extras();
+    let installed = manage::installed_extensions();
     assert!(installed.contains(&"local-extra".to_string()));
     assert!(installed.contains(&"market-extra".to_string()));
 }

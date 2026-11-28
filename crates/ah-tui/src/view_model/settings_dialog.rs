@@ -540,15 +540,15 @@ impl ActiveAgentsTabState {
 
 /// Extras settings tab state (EX17).
 ///
-/// Wraps the framework-agnostic [`ExtrasDefaultEditorState`] view-model (scope
+/// Wraps the framework-agnostic [`ExtensionsDefaultEditorState`] view-model (scope
 /// picker + enabled set + EX16 disabled badges) with the ratatui-facing cursor
 /// state and the accumulated fragment-key projection the keybindings produce. A
 /// user disable is tracked as an overlay set rather than mutating the loaded EX16
 /// `state`, so the removed-from-catalog remediation is never clobbered.
 #[derive(Debug, Clone, Default)]
-pub struct ExtrasTabState {
+pub struct ExtensionsTabState {
     /// The per-scope default editor view-model (scope + entries + effective set).
-    pub editor: crate::view_model::extras_defaults::ExtrasDefaultEditorState,
+    pub editor: crate::view_model::extras_defaults::ExtensionsDefaultEditorState,
     /// Currently selected row within the enabled-set list.
     pub selected_row: usize,
     /// Extras the user turned OFF for the selected scope (overlay over the loaded
@@ -568,7 +568,7 @@ pub struct ExtrasTabState {
     pub status: Option<String>,
 }
 
-impl ExtrasTabState {
+impl ExtensionsTabState {
     /// Number of navigable rows (the enabled + disabled entries for the scope).
     pub fn row_count(&self) -> usize {
         self.editor.entries.len()
@@ -604,8 +604,8 @@ impl ExtrasTabState {
     /// `TeamsTabState::apply_teams`.
     pub fn apply_defaults(
         &mut self,
-        scope: crate::view_model::extras_defaults::ExtraDefaultsScope,
-        resp: ah_rest_api_contract::ExtraDefaultsResponse,
+        scope: crate::view_model::extras_defaults::ExtensionDefaultsScope,
+        resp: ah_rest_api_contract::ExtensionDefaultsResponse,
     ) {
         use crate::view_model::extras_defaults::entry_from_rest;
 
@@ -622,12 +622,12 @@ impl ExtrasTabState {
     }
 
     /// Drain the accumulated fragment-key edits into the structured
-    /// [`ExtrasEdits`](crate::view_model::extras_defaults::ExtrasEdits) a PUT takes,
+    /// [`ExtensionsEdits`](crate::view_model::extras_defaults::ExtensionsEdits) a PUT takes,
     /// returning `None` when nothing is pending. Mirrors the Teams tab's
     /// `take_pending_team_intent` drain.
     pub fn take_pending_intent(
         &mut self,
-    ) -> Option<crate::view_model::extras_defaults::ExtrasEdits> {
+    ) -> Option<crate::view_model::extras_defaults::ExtensionsEdits> {
         if !self.has_pending() {
             return None;
         }
@@ -645,7 +645,9 @@ impl ExtrasTabState {
     }
 
     /// The currently selected entry, if any.
-    pub fn selected_entry(&self) -> Option<&crate::view_model::extras_defaults::ExtraDefaultEntry> {
+    pub fn selected_entry(
+        &self,
+    ) -> Option<&crate::view_model::extras_defaults::ExtensionDefaultEntry> {
         self.editor.entries.get(self.selected_row)
     }
 
@@ -743,7 +745,7 @@ pub struct SettingsDialogState {
     /// Active agents tab state
     pub active_agents: ActiveAgentsTabState,
     /// Extras default-set editor tab state (EX17)
-    pub extras: ExtrasTabState,
+    pub extras: ExtensionsTabState,
     /// Commercial team-management tab state (OT7). Holds the org's teams +
     /// roster + gating notice; REST access goes through the injectable
     /// `team_management::TeamApi` seam performed by the TUI loop / tests.
@@ -788,7 +790,7 @@ impl SettingsDialogState {
             keyboard: KeyboardShortcutsTabState::default(),
             agent: AgentSettingsTabState::from_settings(settings),
             active_agents: ActiveAgentsTabState::default(),
-            extras: ExtrasTabState::default(),
+            extras: ExtensionsTabState::default(),
             teams: crate::view_model::team_management::TeamsTabState::default(),
             pending_team_intent: None,
             teams_synced: false,
@@ -2329,7 +2331,7 @@ impl SettingsDialogState {
     /// `self.extras` is drained into the structured PUT edit set.
     pub fn take_pending_extras_intent(
         &mut self,
-    ) -> Option<crate::view_model::extras_defaults::ExtrasEdits> {
+    ) -> Option<crate::view_model::extras_defaults::ExtensionsEdits> {
         self.extras.take_pending_intent()
     }
 

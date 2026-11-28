@@ -12,7 +12,7 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
-use ah_extensions::{Extra, PublisherIdentity, Registry, load_extra};
+use ah_extensions::{Extension, PublisherIdentity, Registry, load_extension};
 
 const MANIFEST: &str = "name = 'mixed'\nversion = '1.0.0'\ndescription = 'mixed payload'\nreadme = 'README.md'\n[[skills]]\npath = 'skills/help.md'\n[[ui_plugins]]\npath = 'ui'\n";
 
@@ -53,22 +53,22 @@ fn snapshot_loader_preserves_typed_manifest_and_payload_errors() {
             temporary.path().join("absent"),
             temporary.path().to_path_buf(),
         ] {
-            let error = load_extra(source).unwrap_err();
+            let error = load_extension(source).unwrap_err();
             writeln!(log, "missing manifest: {error:#}")?;
-            assert!(matches!(error, ah_extensions::ExtraError::Io { .. }));
+            assert!(matches!(error, ah_extensions::ExtensionError::Io { .. }));
         }
         fs::write(temporary.path().join("extra.toml"), "not TOML")?;
         assert!(matches!(
-            load_extra(temporary.path()),
-            Err(ah_extensions::ExtraError::Parse(_))
+            load_extension(temporary.path()),
+            Err(ah_extensions::ExtensionError::Parse(_))
         ));
         fs::write(
             temporary.path().join("extra.toml"),
             "name='demo'\nversion='1'\ndescription='d'\n[[skills]]\npath='missing.md'",
         )?;
         assert!(matches!(
-            load_extra(temporary.path()),
-            Err(ah_extensions::ExtraError::MissingPayload { .. })
+            load_extension(temporary.path()),
+            Err(ah_extensions::ExtensionError::MissingPayload { .. })
         ));
         Ok(())
     });
@@ -84,7 +84,7 @@ fn invalid_trust_anchor_is_not_treated_as_initial_registration() {
         fs::create_dir_all(market.join("publishers.toml"))?;
         let error = Registry::new(&market)
             .publish(
-                &load_extra(&source)?,
+                &load_extension(&source)?,
                 &source,
                 &PublisherIdentity::from_seed("p", [21; 32]),
             )
@@ -110,7 +110,7 @@ fn verify_duplicate_publisher_ids_fail_before_verification_or_publication_effect
             let market = temporary.path().join("market");
             let registry = Registry::new(&market);
             let publisher = PublisherIdentity::from_seed("publisher", [21; 32]);
-            registry.publish(&load_extra(&source)?, &source, &publisher)?;
+            registry.publish(&load_extension(&source)?, &source, &publisher)?;
             assert_eq!(
                 registry.verify("mixed", "1.0.0")?.publisher_id(),
                 "publisher"
@@ -135,7 +135,8 @@ fn verify_duplicate_publisher_ids_fail_before_verification_or_publication_effect
                 source.join("extra.toml"),
                 MANIFEST.replace("1.0.0", "1.0.1"),
             )?;
-            let error = registry.publish(&load_extra(&source)?, &source, &publisher).unwrap_err();
+            let error =
+                registry.publish(&load_extension(&source)?, &source, &publisher).unwrap_err();
             writeln!(log, "seed {duplicate_seed}, publication: {error:#}")?;
             assert!(error.to_string().contains("duplicate publisher id"));
             assert!(!market.join("mixed/1.0.1").exists());
@@ -155,7 +156,7 @@ fn verify_declaration_count_is_bounded_before_overlap_work_or_payload_reads() {
         }
         assert!(manifest.len() < 1024 * 1024);
         fs::write(temporary.path().join("extra.toml"), manifest)?;
-        let error = load_extra(temporary.path()).unwrap_err();
+        let error = load_extension(temporary.path()).unwrap_err();
         writeln!(log, "manifest-only bound: {error:#}")?;
         assert!(error.to_string().contains("declaration entry limit exceeded"));
         assert_eq!(fs::read_dir(temporary.path())?.count(), 1);
@@ -178,7 +179,7 @@ fn verify_declaration_overlap_handles_interleaved_lexical_neighbors_in_both_orde
                 manifest.push_str(&format!("[[skills]]\npath='{path}'\n"));
             }
             fs::write(temporary.path().join("extra.toml"), manifest)?;
-            let error = load_extra(temporary.path()).unwrap_err();
+            let error = load_extension(temporary.path()).unwrap_err();
             writeln!(log, "{paths:?}: {error:#}")?;
             assert!(error.to_string().contains("overlapping payload declarations"));
         }
@@ -205,7 +206,7 @@ fn verify_existing_shared_publisher_seed_supports_distinct_account_designations(
                 source.join("extra.toml"),
                 MANIFEST.replace("1.0.0", version),
             )?;
-            let published = registry.publish(&load_extra(&source)?, &source, &publisher)?;
+            let published = registry.publish(&load_extension(&source)?, &source, &publisher)?;
             let verified = registry.verify("mixed", version)?;
             assert_eq!(verified.identity(), &published.identity);
             assert_eq!(verified.publisher_id(), publisher.publisher_id());
@@ -272,7 +273,7 @@ fn verify_revocation_reads_fail_closed_for_nonregular_oversized_and_malformed_li
                     .is_empty()
             );
             registry.publish(
-                &load_extra(&source)?,
+                &load_extension(&source)?,
                 &source,
                 &PublisherIdentity::from_seed("p", [25; 32]),
             )?;
@@ -368,14 +369,14 @@ fn verify_generated_metadata_is_bounded_after_compact_input_expands() {
         }
         let metadata = temporary.path().join("payload-metadata.toml");
         fs::write(&metadata, compact)?;
-        let error = load_extra(temporary.path()).unwrap_err();
+        let error = load_extension(temporary.path()).unwrap_err();
         writeln!(log, "canonical metadata overflow: {error:#}")?;
         assert!(error.to_string().contains("generated payload metadata byte limit exceeded"));
         #[cfg(unix)]
         {
             // Also cover modes inferred directly without a supplied sidecar.
             fs::remove_file(&metadata)?;
-            let error = load_extra(temporary.path()).unwrap_err();
+            let error = load_extension(temporary.path()).unwrap_err();
             writeln!(log, "inferred metadata overflow: {error:#}")?;
             assert!(error.to_string().contains("generated payload metadata byte limit exceeded"));
         }
@@ -388,7 +389,7 @@ fn verify_generated_metadata_is_bounded_after_compact_input_expands() {
         let encoded = toml::to_string(&smaller)?;
         assert!(encoded.len() <= 1024 * 1024);
         fs::write(&metadata, encoded)?;
-        let extra = load_extra(temporary.path())?;
+        let extra = load_extension(temporary.path())?;
         let registry = Registry::new(temporary.path().join("market"));
         let published = registry.publish(
             &extra,
@@ -398,7 +399,10 @@ fn verify_generated_metadata_is_bounded_after_compact_input_expands() {
         let stage = temporary.path().join("stage");
         let verified = registry.fetch_verified("mixed", "1.0.0", &stage)?;
         assert_eq!(verified.identity(), &published.identity);
-        assert_eq!(load_extra(&stage)?.version_identity(), published.identity);
+        assert_eq!(
+            load_extension(&stage)?.version_identity(),
+            published.identity
+        );
         assert!(fs::metadata(stage.join("payload-metadata.toml"))?.len() <= 1024 * 1024);
         Ok(())
     });
@@ -415,7 +419,7 @@ fn windows_revocation_junction_is_rejected_before_verified_staging() {
         let market = temporary.path().join("market");
         let registry = Registry::new(&market);
         registry.publish(
-            &load_extra(&source)?,
+            &load_extension(&source)?,
             &source,
             &PublisherIdentity::from_seed("p", [26; 32]),
         )?;
@@ -458,7 +462,7 @@ fn unix_revocation_symlinks_and_fifo_fail_closed_without_blocking() {
             let market = temporary.path().join("market");
             let registry = Registry::new(&market);
             registry.publish(
-                &load_extra(&source)?,
+                &load_extension(&source)?,
                 &source,
                 &PublisherIdentity::from_seed("p", [27; 32]),
             )?;
@@ -496,7 +500,7 @@ fn signed_mixed_payload_roundtrips_every_declared_byte_without_execution() {
         fixture(&source)?;
         let registry = Registry::new(temporary.path().join("market"));
         let publisher = PublisherIdentity::from_seed("publisher", [7; 32]);
-        let loaded = load_extra(&source)?;
+        let loaded = load_extension(&source)?;
         let published = registry.publish(&loaded, &source, &publisher)?;
         assert_payload_equal(&source, &published.artifact_dir)?;
         let destination = temporary.path().join("stage");
@@ -513,7 +517,7 @@ fn signed_mixed_payload_roundtrips_every_declared_byte_without_execution() {
         assert!(!destination.join("extra.sig").exists());
         assert!(!destination.join("publisher.toml").exists());
         assert_eq!(
-            load_extra(&destination)?.version_identity(),
+            load_extension(&destination)?.version_identity(),
             published.identity
         );
         assert!(!source.join("PLUGIN_EXECUTED").exists());
@@ -531,7 +535,7 @@ fn verified_snapshot_retains_original_bytes_and_verifying_key_after_source_chang
         let market = temporary.path().join("market");
         let registry = Registry::new(&market);
         let publisher = PublisherIdentity::from_seed("publisher", [8; 32]);
-        let published = registry.publish(&load_extra(&source)?, &source, &publisher)?;
+        let published = registry.publish(&load_extension(&source)?, &source, &publisher)?;
         let verified = registry.verify("mixed", "1.0.0")?;
         fs::write(published.artifact_dir.join("ui/main.js"), b"tampered code")?;
         let error = registry.verify("mixed", "1.0.0").unwrap_err();
@@ -571,7 +575,7 @@ fn every_ui_asset_readme_and_empty_directory_is_signed() {
             fixture(&source)?;
             let registry = Registry::new(temporary.path().join("market"));
             let publisher = PublisherIdentity::from_seed("publisher", [9; 32]);
-            let published = registry.publish(&load_extra(&source)?, &source, &publisher)?;
+            let published = registry.publish(&load_extension(&source)?, &source, &publisher)?;
             if changed.ends_with("empty") {
                 fs::remove_dir(published.artifact_dir.join(changed))?;
             } else {
@@ -595,7 +599,7 @@ fn stale_source_and_mutated_public_manifest_are_rejected_before_registry_effects
             let temporary = tempfile::tempdir()?;
             let source = temporary.path().join("source");
             fixture(&source)?;
-            let mut loaded = load_extra(&source)?;
+            let mut loaded = load_extension(&source)?;
             match mutation {
                 "source" => fs::write(source.join("ui/main.js"), b"different")?,
                 "typed" => loaded.manifest.description = "forged typed manifest".into(),
@@ -628,7 +632,7 @@ fn published_versions_never_overwrite_bytes_signature_or_publisher_anchor() {
         let market = temporary.path().join("market");
         let registry = Registry::new(&market);
         let original = PublisherIdentity::from_seed("original", [11; 32]);
-        let published = registry.publish(&load_extra(&source)?, &source, &original)?;
+        let published = registry.publish(&load_extension(&source)?, &source, &original)?;
         let signature = fs::read(published.artifact_dir.join("extra.sig"))?;
         let sidecar = fs::read(published.artifact_dir.join("publisher.toml"))?;
         let anchor = fs::read(market.join("publishers.toml"))?;
@@ -641,7 +645,8 @@ fn published_versions_never_overwrite_bytes_signature_or_publisher_anchor() {
                 "key" => PublisherIdentity::from_seed("original", [12; 32]),
                 _ => PublisherIdentity::from_seed("original", [11; 32]),
             };
-            let error = registry.publish(&load_extra(&source)?, &source, &replacement).unwrap_err();
+            let error =
+                registry.publish(&load_extension(&source)?, &source, &replacement).unwrap_err();
             writeln!(log, "{variant}: {error:#}")?;
             let expected = if variant == "key" {
                 "different key"
@@ -681,7 +686,7 @@ fn concurrent_publishers_reserve_one_generation_without_clobber() {
                 let market = market.clone();
                 let barrier = barrier.clone();
                 std::thread::spawn(move || {
-                    let loaded = load_extra(&source).unwrap();
+                    let loaded = load_extension(&source).unwrap();
                     barrier.wait();
                     Registry::new(market)
                         .publish(
@@ -735,7 +740,7 @@ fn test_publisher_lock_failure_reports_stage_and_keeps_generation_hidden() {
         )?;
         let registry = Registry::new(&market);
         let publisher = PublisherIdentity::from_seed("publisher", [17; 32]);
-        let error = registry.publish(&load_extra(&source)?, &source, &publisher).unwrap_err();
+        let error = registry.publish(&load_extension(&source)?, &source, &publisher).unwrap_err();
         writeln!(log, "lock open failure: {error:#}")?;
         assert_eq!(
             error.to_string(),
@@ -757,14 +762,14 @@ fn test_publisher_lock_failure_reports_stage_and_keeps_generation_hidden() {
         // Removing only the deliberate obstruction allows a new generation;
         // the failed generation remains reserved and cannot be overwritten.
         fs::remove_dir(&lock)?;
-        let error = registry.publish(&load_extra(&source)?, &source, &publisher).unwrap_err();
+        let error = registry.publish(&load_extension(&source)?, &source, &publisher).unwrap_err();
         writeln!(log, "failed generation remains reserved: {error:#}")?;
         assert!(error.to_string().contains("immutable Extra version"));
         fs::write(
             source.join("extra.toml"),
             MANIFEST.replace("1.0.0", "1.0.1"),
         )?;
-        let published = registry.publish(&load_extra(&source)?, &source, &publisher)?;
+        let published = registry.publish(&load_extension(&source)?, &source, &publisher)?;
         let verified = registry.verify("mixed", "1.0.1")?;
         assert_eq!(verified.identity(), &published.identity);
         assert_eq!(
@@ -800,7 +805,7 @@ fn concurrent_cross_generation_registration_never_rekeys_or_loses_publishers() {
                 let market = market.clone();
                 let barrier = barrier.clone();
                 threads.push(std::thread::spawn(move || {
-                    let loaded = load_extra(&source).unwrap();
+                    let loaded = load_extension(&source).unwrap();
                     let account = if same_account {
                         "publisher".to_string()
                     } else {
@@ -903,7 +908,7 @@ fn payload_paths_and_registry_identifiers_reject_portability_and_escape_aliases(
         ] {
             for field in ["name", "version"] {
                 let mut manifest =
-                    Extra::from_str("name='demo'\nversion='1'\ndescription='d'")?.manifest;
+                    Extension::from_str("name='demo'\nversion='1'\ndescription='d'")?.manifest;
                 if field == "name" {
                     manifest.name = invalid.into();
                 } else {
@@ -943,7 +948,7 @@ fn payload_paths_and_registry_identifiers_reject_portability_and_escape_aliases(
         ] {
             let raw =
                 format!("name='demo'\nversion='1'\ndescription='d'\n[[skills]]\npath='{invalid}'");
-            assert!(Extra::from_str(&raw).is_err(), "{invalid}");
+            assert!(Extension::from_str(&raw).is_err(), "{invalid}");
             writeln!(log, "rejected payload spelling {invalid:?}")?;
         }
         Ok(())
@@ -967,7 +972,7 @@ fn overlapping_payload_declarations_and_case_aliases_are_rejected() {
                 temporary.path().join("extra.toml"),
                 format!("{MANIFEST}{extra}"),
             )?;
-            let error = load_extra(temporary.path()).unwrap_err();
+            let error = load_extension(temporary.path()).unwrap_err();
             writeln!(log, "alias: {error:#}")?;
             assert!(
                 error.to_string().contains("overlapping") || error.to_string().contains("alias")
@@ -993,7 +998,7 @@ fn payload_links_and_malformed_plugin_manifests_are_rejected() {
                 "json" => fs::write(manifest, b"not-json")?,
                 _ => fs::write(manifest, br#"{"version":"1.0.0"}"#)?,
             }
-            let error = load_extra(temporary.path()).unwrap_err();
+            let error = load_extension(temporary.path()).unwrap_err();
             writeln!(log, "{broken}: {error:#}")?;
             let expected = match broken {
                 "hardlink" => "hard-linked",
@@ -1042,7 +1047,7 @@ fn payload_depth_count_manifest_and_file_byte_limits_are_enforced() {
                     file.set_len(32 * 1024 * 1024 + 1)?;
                 }
             }
-            let error = load_extra(temporary.path()).unwrap_err();
+            let error = load_extension(temporary.path()).unwrap_err();
             writeln!(log, "{limit}: {error:#}")?;
             assert!(error.to_string().contains("limit exceeded"), "{error:#}");
         }
@@ -1078,7 +1083,7 @@ fn legacy_skill_only_hash_is_stable_but_incompletely_signed_ui_is_rejected() {
             "name='legacy'\nversion='1'\ndescription='d'\n[[skills]]\npath='skills/help.md'\n";
         fs::write(source.join("extra.toml"), raw)?;
         assert_eq!(
-            load_extra(&source)?.content_address(),
+            load_extension(&source)?.content_address(),
             legacy_digest(
                 raw,
                 vec![("skills/help.md", fs::read(source.join("skills/help.md"))?)]
@@ -1087,7 +1092,7 @@ fn legacy_skill_only_hash_is_stable_but_incompletely_signed_ui_is_rejected() {
         fs::write(source.join("extra.toml"), MANIFEST)?;
         let registry = Registry::new(temporary.path().join("market"));
         let publisher = PublisherIdentity::from_seed("p", [15; 32]);
-        let published = registry.publish(&load_extra(&source)?, &source, &publisher)?;
+        let published = registry.publish(&load_extension(&source)?, &source, &publisher)?;
         let legacy = ah_extensions::VersionIdentity {
             name: "mixed".into(),
             version: "1.0.0".into(),
@@ -1131,7 +1136,7 @@ fn materialization_never_overwrites_an_existing_destination() {
         fixture(&source)?;
         let registry = Registry::new(temporary.path().join("market"));
         registry.publish(
-            &load_extra(&source)?,
+            &load_extension(&source)?,
             &source,
             &PublisherIdentity::from_seed("p", [3; 32]),
         )?;
@@ -1170,7 +1175,7 @@ fn windows_payload_junction_is_rejected_without_reading_its_target() {
             output.status.success(),
             "junction fixture creation must actually succeed"
         );
-        let result = load_extra(&source);
+        let result = load_extension(&source);
         // Remove only the junction, never recurse through its target.
         fs::remove_dir(&junction)?;
         let error = result.unwrap_err();
@@ -1232,7 +1237,7 @@ fn portable_executable_metadata_is_strict_and_authenticated() {
             let temporary = tempfile::tempdir()?;
             fixture(temporary.path())?;
             fs::write(temporary.path().join("payload-metadata.toml"), invalid)?;
-            let error = load_extra(temporary.path()).unwrap_err();
+            let error = load_extension(temporary.path()).unwrap_err();
             writeln!(log, "metadata refusal: {error:#}")?;
             assert!(error.to_string().contains(expected), "{error:#}");
         }
@@ -1241,7 +1246,7 @@ fn portable_executable_metadata_is_strict_and_authenticated() {
         fixture(&source)?;
         let registry = Registry::new(temporary.path().join("market"));
         let publisher = PublisherIdentity::from_seed("p", [19; 32]);
-        let published = registry.publish(&load_extra(&source)?, &source, &publisher)?;
+        let published = registry.publish(&load_extension(&source)?, &source, &publisher)?;
         fs::write(
             published.artifact_dir.join("payload-metadata.toml"),
             "schema_version=1\nexecutables=['ui/main.js']",
@@ -1273,7 +1278,7 @@ fn unix_signed_executable_intent_survives_staging_and_rejects_mode_drift() {
         fs::set_permissions(source.join("ui/helper"), fs::Permissions::from_mode(0o4755))?;
         let registry = Registry::new(temporary.path().join("market"));
         let published = registry.publish(
-            &load_extra(&source)?,
+            &load_extension(&source)?,
             &source,
             &PublisherIdentity::from_seed("p", [20; 32]),
         )?;
@@ -1291,7 +1296,10 @@ fn unix_signed_executable_intent_survives_staging_and_rejects_mode_drift() {
             fs::metadata(stage.join("ui/main.js"))?.permissions().mode() & 0o7777,
             0o644
         );
-        assert_eq!(load_extra(&stage)?.version_identity(), *verified.identity());
+        assert_eq!(
+            load_extension(&stage)?.version_identity(),
+            *verified.identity()
+        );
         fs::set_permissions(
             published.artifact_dir.join("ui/helper"),
             fs::Permissions::from_mode(0o644),
@@ -1311,7 +1319,7 @@ fn unix_payload_symlink_and_fifo_are_rejected_without_following_or_blocking() {
         fixture(temporary.path())?;
         let link = temporary.path().join("ui/link");
         std::os::unix::fs::symlink("../skills/help.md", &link)?;
-        let error = load_extra(temporary.path()).unwrap_err();
+        let error = load_extension(temporary.path()).unwrap_err();
         writeln!(log, "symlink: {error:#}")?;
         fs::remove_file(link)?;
         std::os::unix::fs::symlink("skills", temporary.path().join("linked"))?;
@@ -1319,7 +1327,7 @@ fn unix_payload_symlink_and_fifo_are_rejected_without_following_or_blocking() {
             temporary.path().join("extra.toml"),
             MANIFEST.replace("skills/help.md", "linked/help.md"),
         )?;
-        let error = load_extra(temporary.path()).unwrap_err();
+        let error = load_extension(temporary.path()).unwrap_err();
         writeln!(log, "intermediate directory symlink: {error:#}")?;
         fs::remove_file(temporary.path().join("linked"))?;
         fs::write(temporary.path().join("extra.toml"), MANIFEST)?;
@@ -1330,7 +1338,7 @@ fn unix_payload_symlink_and_fifo_are_rejected_without_following_or_blocking() {
         log.write_all(&output.stderr)?;
         assert!(output.status.success());
         let started = std::time::Instant::now();
-        let error = load_extra(temporary.path()).unwrap_err();
+        let error = load_extension(temporary.path()).unwrap_err();
         writeln!(log, "fifo: {error:#}")?;
         assert!(error.to_string().contains("special file"));
         assert!(started.elapsed() < std::time::Duration::from_secs(5));

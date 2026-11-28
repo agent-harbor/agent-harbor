@@ -24,12 +24,12 @@ use ah_extensions::grants::{
 };
 use ah_extensions::install::{
     FileFragmentStore, FragmentDocument, FragmentGeneration, FragmentStore, InstallError,
-    InstallRequest, JournalRead, LoadedFragment, PendingInstall, install_verified_extra,
+    InstallRequest, JournalRead, LoadedFragment, PendingInstall, install_verified_extension,
     installed_part_states, pending_installs, recover_interrupted_installs,
 };
-use ah_extensions::provenance::{ExtraProvenance, InstallSource};
+use ah_extensions::provenance::{ExtensionProvenance, InstallSource};
 use ah_extensions::update_policy::{CheckStatus, HardCheck, PartKey, UpdatePolicy};
-use ah_extensions::{PublisherIdentity, Registry, VerifiedArtifact, load_extra};
+use ah_extensions::{PublisherIdentity, Registry, VerifiedArtifact, load_extension};
 use config_core::Scope;
 use serde_json::json;
 use support::logged;
@@ -83,7 +83,7 @@ fn publish(
 ) -> R<VerifiedArtifact> {
     let source = workdir.join(format!("source-{version}"));
     mixed_source(&source, version, marker)?;
-    registry.publish(&load_extra(&source)?, &source, publisher)?;
+    registry.publish(&load_extension(&source)?, &source, publisher)?;
     Ok(registry.verify(MIXED, version)?)
 }
 
@@ -846,7 +846,7 @@ fn install_approval_is_per_part_and_repo_cannot_grant() {
         let runtime = runtime_for(&envelopes);
         let open = RepositoryNarrowing::unrestricted();
 
-        let outcome = install_verified_extra(InstallRequest {
+        let outcome = install_verified_extension(InstallRequest {
             artifact: &v1,
             store_root: &store,
             fragment: &fragment,
@@ -1117,7 +1117,7 @@ fn install_approval_is_per_part_and_repo_cannot_grant() {
         // A trusted layer cannot be used in the wrong role either, and a refused
         // install writes nothing.
         let before = fragment.load()?;
-        let swapped = install_verified_extra(InstallRequest {
+        let swapped = install_verified_extension(InstallRequest {
             artifact: &v1,
             store_root: &store,
             fragment: &fragment,
@@ -1134,7 +1134,7 @@ fn install_approval_is_per_part_and_repo_cannot_grant() {
         assert_eq!(fragment.load()?, before);
 
         // An omitted activation check is never a pass, and refusal is total.
-        let refused = install_verified_extra(InstallRequest {
+        let refused = install_verified_extension(InstallRequest {
             artifact: &v1,
             store_root: &store,
             fragment: &fragment,
@@ -1157,7 +1157,7 @@ fn install_approval_is_per_part_and_repo_cannot_grant() {
         let v2 = publish(&workdir, &registry, &publisher, "2.0.0", "v2-note.md")?;
         let v2_envelopes = envelope_map(&v2)?;
         assert_ne!(v1.revision(), v2.revision());
-        let stale = install_verified_extra(InstallRequest {
+        let stale = install_verified_extension(InstallRequest {
             artifact: &v2,
             store_root: &store,
             fragment: &fragment,
@@ -1195,7 +1195,7 @@ fn install_approval_is_per_part_and_repo_cannot_grant() {
 
         // Re-approving against the new revision restores the honest states.
         let rebound = owner_approvals(&v2_envelopes, v2.revision())?;
-        let reapproved = install_verified_extra(InstallRequest {
+        let reapproved = install_verified_extension(InstallRequest {
             artifact: &v2,
             store_root: &store,
             fragment: &fragment,
@@ -1215,7 +1215,7 @@ fn install_approval_is_per_part_and_repo_cannot_grant() {
         let committed = fragment.load()?;
         let v3 = publish(&workdir, &registry, &publisher, "3.0.0", "v3-note.md")?;
         let v3_envelopes = envelope_map(&v3)?;
-        let failure = install_verified_extra(InstallRequest {
+        let failure = install_verified_extension(InstallRequest {
             artifact: &v3,
             store_root: &store,
             fragment: &FailingCommit { inner: &fragment },
@@ -1257,7 +1257,7 @@ const RECOVERY_IDENTITY: &str = "mixed-grants@9.9.9+blake3:cafe";
 /// Write the provenance sidecar a materialized tree carries, so `dir` is
 /// indistinguishable from a tree the real transaction staged.
 fn mark_installed(dir: &Path, identity: &str) -> R {
-    ExtraProvenance::known_publisher(InstallSource::Marketplace, "figma-labs", identity)
+    ExtensionProvenance::known_publisher(InstallSource::Marketplace, "figma-labs", identity)
         .write_to_store_dir(dir)?;
     Ok(())
 }
@@ -1742,7 +1742,7 @@ fn a_first_install_crash_before_the_fragment_commit_rolls_forward() {
         assert_eq!(before.generation, FragmentGeneration::INITIAL);
 
         crashing(|| {
-            let _ = install_verified_extra(InstallRequest {
+            let _ = install_verified_extension(InstallRequest {
                 artifact: &v1,
                 store_root: &store,
                 fragment: &CrashAtCommit { inner: &fragment },
@@ -1793,7 +1793,7 @@ fn a_first_install_crash_before_the_fragment_commit_rolls_forward() {
         assert!(journal.live.is_dir());
         assert!(journal.live.join("v1-note.md").is_file());
         assert_eq!(
-            ExtraProvenance::load_from_store_dir(&journal.live)
+            ExtensionProvenance::load_from_store_dir(&journal.live)
                 .and_then(|provenance| provenance.version_identity)
                 .as_deref(),
             Some(v1.identity().to_string().as_str()),
@@ -1922,7 +1922,7 @@ fn an_approval_naming_a_different_publisher_subject_is_never_persisted() {
             )?);
         let admin = TrustedGrants::empty(TrustedScope::of(Scope::DbOrg)?);
 
-        let outcome = install_verified_extra(InstallRequest {
+        let outcome = install_verified_extension(InstallRequest {
             artifact: &v1,
             store_root: &store,
             fragment: &fragment,
@@ -2365,7 +2365,7 @@ fn a_concurrent_fragment_commit_is_refused_instead_of_erasing_another_install() 
         let envelopes = envelope_map(&v1)?;
         let admin = TrustedGrants::empty(TrustedScope::of(Scope::DbOrg)?);
         let open = RepositoryNarrowing::unrestricted();
-        install_verified_extra(InstallRequest {
+        install_verified_extension(InstallRequest {
             artifact: &v1,
             store_root: &store,
             fragment: &fragment,
@@ -2387,7 +2387,7 @@ fn a_concurrent_fragment_commit_is_refused_instead_of_erasing_another_install() 
             inner: &fragment,
             generation: FragmentGeneration::INITIAL,
         };
-        let refused = install_verified_extra(InstallRequest {
+        let refused = install_verified_extension(InstallRequest {
             artifact: &v2,
             store_root: &store,
             fragment: &stale,

@@ -366,7 +366,7 @@ and [Extensions-Marketplace-WebUI → default editors](../../Extensions-Marketpl
   load error, disabled (no preview), enabled, dirty, saving, saved, save
   error (400/409 reason shown), copied, copy failed.
 
-### 2.5 Extras default editors (`Components/Settings/ExtrasDefaultEditors`)
+### 2.5 Extras default editors (`Components/Settings/ExtensionsDefaultEditors`)
 
 Spec: [default editors](../../Extensions-Marketplace-WebUI.md#per-workspace--per-repository-default-editors),
 [disabled-Extension card](../../Extensions-Marketplace-WebUI.md#disabled-extension-card).

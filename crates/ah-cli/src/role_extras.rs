@@ -6,9 +6,9 @@
 //! the `[[review_agents]]` entries) together with the launch-time CLI
 //! `--role-with` / `--role-without` selections, then resolves each role's
 //! effective set against the task's session-affecting Extras via the shared
-//! [`ah_extras::role`] resolver.
+//! [`ah_extensions::role`] resolver.
 //!
-//! The heavy lifting (the union/override/eligibility rule) lives in `ah_extras`
+//! The heavy lifting (the union/override/eligibility rule) lives in `ah_extensions`
 //! so the CLI, the launch path, and the REST server share ONE definition — this
 //! module only assembles the inputs from the CLI/config surface, exactly as
 //! [`crate::extras_resolve`] re-exports the per-task floor.
@@ -19,16 +19,17 @@
 
 use std::collections::BTreeMap;
 
-use ah_extras::enablement::ExtraFacts;
-pub use ah_extras::role::{
-    ResolvedRoleExtras, ReviewAgent, RoleExtras, RoleIneligibleExtra, resolve_role_extras,
+use ah_extensions::enablement::ExtensionFacts;
+pub use ah_extensions::role::{
+    ResolvedRoleExtensions, ReviewAgent, RoleExtensions, RoleIneligibleExtension,
+    resolve_role_extensions,
 };
-use ah_extras::role::{parse_role_with, parse_role_without};
+use ah_extensions::role::{parse_role_with, parse_role_without};
 
-pub use ah_extras::role::{review_agents_from_json, session_loop_roles_from_json};
+pub use ah_extensions::role::{review_agents_from_json, session_loop_roles_from_json};
 
 /// Merge the config-declared per-role Extra sets with the launch-time CLI
-/// `--role-with` / `--role-without` selections into one map `role → RoleExtras`.
+/// `--role-with` / `--role-without` selections into one map `role → RoleExtensions`.
 ///
 /// Precedence of contributions to a role's set:
 ///
@@ -43,12 +44,12 @@ pub use ah_extras::role::{review_agents_from_json, session_loop_roles_from_json}
 ///
 /// A malformed CLI selection is a reported error, never silently dropped.
 pub fn collect_role_extras(
-    session_loop_roles: &BTreeMap<String, RoleExtras>,
+    session_loop_roles: &BTreeMap<String, RoleExtensions>,
     review_agents: &[ReviewAgent],
     cli_role_with: &[String],
     cli_role_without: &[String],
-) -> Result<BTreeMap<String, RoleExtras>, String> {
-    let mut roles: BTreeMap<String, RoleExtras> = session_loop_roles.clone();
+) -> Result<BTreeMap<String, RoleExtensions>, String> {
+    let mut roles: BTreeMap<String, RoleExtensions> = session_loop_roles.clone();
 
     // A `[[review_agents]]` entry contributes its Extra set under its role name.
     for reviewer in review_agents {
@@ -75,24 +76,24 @@ pub fn collect_role_extras(
 }
 
 /// Resolve every role's effective Extra set against the task's session-affecting
-/// set (the EX12 session partition), returning a map `role → ResolvedRoleExtras`.
+/// set (the EX12 session partition), returning a map `role → ResolvedRoleExtensions`.
 ///
 /// Each role's effective set is `UNION(task session-affecting set, role set)`
 /// minus the role's `without`, with any non-`affects_sessions` Extra named for
-/// the role rejected into [`ResolvedRoleExtras::ineligible`]. `facts` classifies
+/// the role rejected into [`ResolvedRoleExtensions::ineligible`]. `facts` classifies
 /// an Extra by name (its EX10 `affects_sessions` + EX9 SKU).
 pub fn resolve_launch_role_extras<F>(
-    roles: &BTreeMap<String, RoleExtras>,
+    roles: &BTreeMap<String, RoleExtensions>,
     task_session_extras: &[String],
     facts: F,
-) -> BTreeMap<String, ResolvedRoleExtras>
+) -> BTreeMap<String, ResolvedRoleExtensions>
 where
-    F: Fn(&str) -> Option<ExtraFacts>,
+    F: Fn(&str) -> Option<ExtensionFacts>,
 {
     roles
         .iter()
         .map(|(role, role_extras)| {
-            let resolved = resolve_role_extras(
+            let resolved = resolve_role_extensions(
                 role,
                 task_session_extras,
                 &role_extras.additions(),

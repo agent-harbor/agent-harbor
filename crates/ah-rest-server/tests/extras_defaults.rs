@@ -20,12 +20,11 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use ah_extensions as ah_extras;
-use ah_extras::fragment::{self, ExtrasFragment};
+use ah_extensions::fragment::{self, ExtensionsFragment};
 use ah_local_db::{ConfigFragmentsStore, FragmentScope, NewConfigFragment, TenantContext};
 use ah_rest_api_contract::{
-    ExtraDefaultsResponse, ExtraEnablementState, ExtraOptionsScope, ExtrasWithEntry,
-    SetExtraDefaultsRequest,
+    ExtensionDefaultsResponse, ExtensionEnablementState, ExtensionOptionsScope,
+    ExtensionsWithEntry, SetExtensionDefaultsRequest,
 };
 use ah_rest_server::state::AppState;
 use ah_rest_server::{Server, ServerConfig, mock_dependencies::MockServerDependencies};
@@ -71,14 +70,14 @@ async fn wait_for_health(base_url: &str) {
     }
 }
 
-/// Upsert a `(scope, scope_key)` `extensions` fragment from an [`ExtrasFragment`]
+/// Upsert a `(scope, scope_key)` `extensions` fragment from an [`ExtensionsFragment`]
 /// builder.
 async fn seed_fragment(
     state: &AppState,
     org_id: &str,
     scope: FragmentScope,
     scope_key: &str,
-    frag: ExtrasFragment,
+    frag: ExtensionsFragment,
 ) {
     let store = ConfigFragmentsStore::new(state.db.pool());
     let (document, enforced) = frag.into_parts();
@@ -99,7 +98,7 @@ async fn seed_fragment(
 }
 
 /// GET `/api/v1/extensions/defaults` for a scope, returning the decoded response.
-async fn get_defaults(base_url: &str, query: &str) -> ExtraDefaultsResponse {
+async fn get_defaults(base_url: &str, query: &str) -> ExtensionDefaultsResponse {
     let client = Client::new();
     let resp = client
         .get(format!("{}/api/v1/extensions/defaults?{}", base_url, query))
@@ -111,7 +110,10 @@ async fn get_defaults(base_url: &str, query: &str) -> ExtraDefaultsResponse {
 }
 
 /// PUT `/api/v1/extensions/defaults`, returning the decoded updated response.
-async fn put_defaults(base_url: &str, body: &SetExtraDefaultsRequest) -> ExtraDefaultsResponse {
+async fn put_defaults(
+    base_url: &str,
+    body: &SetExtensionDefaultsRequest,
+) -> ExtensionDefaultsResponse {
     let client = Client::new();
     let resp = client
         .put(format!("{}/api/v1/extensions/defaults", base_url))
@@ -125,9 +127,9 @@ async fn put_defaults(base_url: &str, body: &SetExtraDefaultsRequest) -> ExtraDe
 
 /// Find one enablement entry by name.
 fn entry<'a>(
-    entries: &'a [ah_rest_api_contract::ExtraEnablementEntry],
+    entries: &'a [ah_rest_api_contract::ExtensionEnablementEntry],
     name: &str,
-) -> Option<&'a ah_rest_api_contract::ExtraEnablementEntry> {
+) -> Option<&'a ah_rest_api_contract::ExtensionEnablementEntry> {
     entries.iter().find(|e| e.name == name)
 }
 
@@ -140,7 +142,7 @@ async fn verify_extras_defaults_get_reads_fragment() {
 
     // Seed the org fragment: one enabled Extra with an option, plus an EX16
     // admin-disabled Extra (which must still surface as a disabled entry).
-    let mut frag = ExtrasFragment::new();
+    let mut frag = ExtensionsFragment::new();
     frag.set_enabled("repo-stats", true)
         .set_option("repo-stats", "window", "90d")
         .set_enabled("legacy", true)
@@ -149,18 +151,18 @@ async fn verify_extras_defaults_get_reads_fragment() {
     seed_fragment(&state, &org_id, FragmentScope::Org, "", frag).await;
 
     let resp = get_defaults(&base_url, "scope=org").await;
-    assert_eq!(resp.scope, ExtraOptionsScope::Org);
+    assert_eq!(resp.scope, ExtensionOptionsScope::Org);
 
     // The enabled set carries repo-stats (enabled, with its option) and legacy
     // (disabled, with its remediation reason).
     let stats = entry(&resp.enabled, "repo-stats").expect("repo-stats in enabled set");
-    assert_eq!(stats.state, ExtraEnablementState::Enabled);
+    assert_eq!(stats.state, ExtensionEnablementState::Enabled);
     assert_eq!(
         stats.options.as_ref().and_then(|o| o.get("window")).map(String::as_str),
         Some("90d")
     );
     let legacy = entry(&resp.enabled, "legacy").expect("legacy surfaced as disabled entry");
-    assert_eq!(legacy.state, ExtraEnablementState::Disabled);
+    assert_eq!(legacy.state, ExtensionEnablementState::Disabled);
     assert_eq!(
         legacy.disabled_reason.as_deref(),
         Some("removed-from-catalog")
@@ -171,11 +173,11 @@ async fn verify_extras_defaults_get_reads_fragment() {
     let effective = resp.effective.as_ref().expect("effective union present");
     assert_eq!(
         entry(effective, "repo-stats").map(|e| e.state),
-        Some(ExtraEnablementState::Enabled)
+        Some(ExtensionEnablementState::Enabled)
     );
     assert_eq!(
         entry(effective, "legacy").map(|e| e.state),
-        Some(ExtraEnablementState::Disabled)
+        Some(ExtensionEnablementState::Disabled)
     );
 }
 
@@ -190,7 +192,7 @@ async fn verify_extras_defaults_put_writes_fragment() {
     // Seed the org fragment with an unrelated enabled Extra (must survive the RMW)
     // and a pinned-disabled Extra (EX16 fail-safe: a higher-scope enable must not
     // resurrect it).
-    let mut frag = ExtrasFragment::new();
+    let mut frag = ExtensionsFragment::new();
     frag.set_enabled("keep-me", true)
         .set_enabled("blocked", true)
         .set_disabled("blocked", true)
@@ -203,11 +205,11 @@ async fn verify_extras_defaults_put_writes_fragment() {
     options.insert("api-base".to_string(), "https://figma.example".to_string());
     let put_resp = put_defaults(
         &base_url,
-        &SetExtraDefaultsRequest {
-            scope: ExtraOptionsScope::Org,
+        &SetExtensionDefaultsRequest {
+            scope: ExtensionOptionsScope::Org,
             workspace_id: None,
             repo_id: None,
-            add: vec![ExtrasWithEntry {
+            add: vec![ExtensionsWithEntry {
                 name: "figma-wireframing".to_string(),
                 version: None,
                 options: Some(options),
@@ -220,7 +222,7 @@ async fn verify_extras_defaults_put_writes_fragment() {
     // The returned view reflects the write: figma-wireframing enabled with its
     // option, and keep-me still present (RMW preserved the unrelated key).
     let figma = entry(&put_resp.enabled, "figma-wireframing").expect("figma enabled after PUT");
-    assert_eq!(figma.state, ExtraEnablementState::Enabled);
+    assert_eq!(figma.state, ExtensionEnablementState::Enabled);
     assert_eq!(
         figma.options.as_ref().and_then(|o| o.get("api-base")).map(String::as_str),
         Some("https://figma.example")
@@ -261,7 +263,7 @@ async fn verify_extras_defaults_put_writes_fragment() {
     let get_resp = get_defaults(&base_url, "scope=org").await;
     assert_eq!(
         entry(&get_resp.enabled, "figma-wireframing").map(|e| e.state),
-        Some(ExtraEnablementState::Enabled)
+        Some(ExtensionEnablementState::Enabled)
     );
 
     // A higher-scope (workspace) enable of the pinned-disabled Extra does NOT
@@ -280,11 +282,11 @@ async fn verify_extras_defaults_put_writes_fragment() {
         .expect("created workspace json");
     put_defaults(
         &base_url,
-        &SetExtraDefaultsRequest {
-            scope: ExtraOptionsScope::Workspace,
+        &SetExtensionDefaultsRequest {
+            scope: ExtensionOptionsScope::Workspace,
             workspace_id: Some(workspace.id.clone()),
             repo_id: None,
-            add: vec![ExtrasWithEntry {
+            add: vec![ExtensionsWithEntry {
                 name: "blocked".to_string(),
                 version: None,
                 options: None,
@@ -299,12 +301,12 @@ async fn verify_extras_defaults_put_writes_fragment() {
         &format!("scope=workspace&workspaceId={}", workspace.id),
     )
     .await;
-    assert_eq!(ws_resp.scope, ExtraOptionsScope::Workspace);
+    assert_eq!(ws_resp.scope, ExtensionOptionsScope::Workspace);
     assert_eq!(ws_resp.workspace_id, Some(workspace.id.clone()));
     let effective = ws_resp.effective.as_ref().expect("effective union present");
     assert_eq!(
         entry(effective, "blocked").map(|e| e.state),
-        Some(ExtraEnablementState::Disabled),
+        Some(ExtensionEnablementState::Disabled),
         "pinned-disabled Extra is not re-enabled by a higher-scope write"
     );
 }
@@ -321,11 +323,11 @@ async fn verify_extras_defaults_workspace_scope_refuses_legacy_and_unknown_keys(
     let (base_url, _handle, state) = spawn_mock_server().await;
     let org_id = TenantContext::default().org_id().as_str().to_string();
     let client = Client::new();
-    let put = |workspace_id: &str| SetExtraDefaultsRequest {
-        scope: ExtraOptionsScope::Workspace,
+    let put = |workspace_id: &str| SetExtensionDefaultsRequest {
+        scope: ExtensionOptionsScope::Workspace,
         workspace_id: Some(workspace_id.to_string()),
         repo_id: None,
-        add: vec![ExtrasWithEntry {
+        add: vec![ExtensionsWithEntry {
             name: "probe".to_string(),
             version: None,
             options: None,

@@ -133,7 +133,7 @@ pub fn envelope_digest(envelope: &CapabilityEnvelope) -> Result<String, UpdateIn
 
 /// A complete immutable Extra candidate, not a mix of independently chosen parts.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExtraRevision {
+pub struct ExtensionRevision {
     identity: CapabilitySubject,
     version: String,
     artifact_digest: String,
@@ -141,10 +141,7 @@ pub struct ExtraRevision {
     parts: BTreeMap<PartKey, PartRevision>,
 }
 
-/// Type alias for `ExtraRevision` under the `Extension` terminology.
-pub type ExtensionRevision = ExtraRevision;
-
-impl ExtraRevision {
+impl ExtensionRevision {
     /// Build a complete snapshot. `identity` must use `Payload` / `package`.
     ///
     /// `payload_digest` covers all non-part bytes (skills and package metadata
@@ -290,7 +287,7 @@ pub struct UpdatePolicies {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UpdateBlocker {
     /// This is not an update to the installed Extra name.
-    ExtraChanged,
+    ExtensionChanged,
     /// Account or key changed; an existing delegation cannot follow it.
     PublisherChanged,
     /// Different artifact bytes reused the installed version.
@@ -350,8 +347,8 @@ impl UpdateDecision {
 /// `AutoUpdateAlways` permits future grant extension only within those validated
 /// checks; the trusted grant writer must still perform that extension atomically.
 pub fn evaluate_update(
-    installed: &ExtraRevision,
-    candidate: &ExtraRevision,
+    installed: &ExtensionRevision,
+    candidate: &ExtensionRevision,
     policies: &UpdatePolicies,
     relation: ReleaseRelation,
     checks: &BTreeMap<HardCheck, CheckStatus>,
@@ -362,7 +359,7 @@ pub fn evaluate_update(
         already_installed: installed == candidate,
     };
     if installed.identity.extra() != candidate.identity.extra() {
-        decision.blockers.push(UpdateBlocker::ExtraChanged);
+        decision.blockers.push(UpdateBlocker::ExtensionChanged);
     }
     if installed.identity.publisher() != candidate.identity.publisher()
         || installed.identity.publisher_key() != candidate.identity.publisher_key()

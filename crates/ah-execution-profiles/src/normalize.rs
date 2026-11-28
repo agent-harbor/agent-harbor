@@ -34,7 +34,7 @@ use ah_domain_types::scheduled_task::ScheduledTaskSpec;
 use ah_rest_api_contract::fleet::FleetConfig;
 use ah_rest_api_contract::{
     AgentChoice, BudgetUnit, ChannelOrigin, ContextFile, CreateTaskRequest, DeliveryConfig,
-    DeliveryMode, DiagnosticCode, ExtrasRequest, FieldDiagnostic, FieldOrigin,
+    DeliveryMode, DiagnosticCode, ExtensionsRequest, FieldDiagnostic, FieldOrigin,
     LaunchExecutionProfile, LlmProviderConfig, ManagerRequest, OutputConfig, RepoConfig, RepoMode,
     RuntimeConfig, RuntimeType, StatisticsConfig, SubSessionLaunchEnvelope, SubSessionSupervisor,
     TaskBudget, TaskExecutorRequest, WebhookConfig, WorkspaceConfig,
@@ -602,10 +602,12 @@ pub fn launch_request(
         question_automation: None,
         auto_answer_timing: None,
     });
-    let extras = profile
-        .extras
-        .as_ref()
-        .and_then(|object| keep(d, from_object::<ExtrasRequest>("extras", "extras", object)));
+    let extras = profile.extras.as_ref().and_then(|object| {
+        keep(
+            d,
+            from_object::<ExtensionsRequest>("extras", "extras", object),
+        )
+    });
     let sub_session_launch = profile.sub_sessions.as_ref().and_then(|object| {
         keep(
             d,

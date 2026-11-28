@@ -11,14 +11,14 @@ import { describe, expect, it, vi } from 'vitest';
 import { ApiClient } from '../src/client.js';
 import {
   buildOptionsForm,
-  validateExtraOptions,
+  validateExtensionOptions,
   isOptionsValid,
   resolveEffectiveOptions,
 } from '../src/extras-options-form.js';
 import type {
-  ExtraOptionSchema,
-  ExtraOptionsResponse,
-  SetExtraOptionsRequest,
+  ExtensionOptionSchema,
+  ExtensionOptionsResponse,
+  SetExtensionOptionsRequest,
 } from '../src/types.js';
 
 function jsonResponse(body: unknown): Response {
@@ -29,7 +29,7 @@ function jsonResponse(body: unknown): Response {
 }
 
 /** A representative `[[options]]` schema exercising every option type. */
-const SCHEMA: ExtraOptionSchema[] = [
+const SCHEMA: ExtensionOptionSchema[] = [
   { key: 'window', type: 'string', label: 'Window', default: '7d' },
   { key: 'verbose', type: 'bool', default: 'false' },
   { key: 'depth', type: 'int', required: true },
@@ -65,13 +65,13 @@ describe('verify_options_schema_drives_form_and_validation', () => {
 
   it('enforces required + enum + type constraints', () => {
     // Missing both required options → two errors.
-    const missing = validateExtraOptions(SCHEMA, { window: '90d' });
+    const missing = validateExtensionOptions(SCHEMA, { window: '90d' });
     expect(isOptionsValid(missing)).toBe(false);
     expect(missing['depth']).toMatch(/required/);
     expect(missing['api-token']).toMatch(/required/);
 
     // Out-of-enum value + non-integer int → both flagged.
-    const bad = validateExtraOptions(SCHEMA, {
+    const bad = validateExtensionOptions(SCHEMA, {
       depth: 'not-an-int',
       format: 'xml',
       'api-token': 'figma-pat',
@@ -80,7 +80,7 @@ describe('verify_options_schema_drives_form_and_validation', () => {
     expect(bad['format']).toMatch(/json, csv/);
 
     // A wrong bool token is flagged.
-    const badBool = validateExtraOptions(SCHEMA, {
+    const badBool = validateExtensionOptions(SCHEMA, {
       verbose: 'yes',
       depth: '3',
       'api-token': 'figma-pat',
@@ -88,7 +88,7 @@ describe('verify_options_schema_drives_form_and_validation', () => {
     expect(badBool['verbose']).toMatch(/true.*false/);
 
     // Unknown key is rejected.
-    const unknown = validateExtraOptions(SCHEMA, {
+    const unknown = validateExtensionOptions(SCHEMA, {
       depth: '3',
       'api-token': 'figma-pat',
       bogus: 'x',
@@ -96,7 +96,7 @@ describe('verify_options_schema_drives_form_and_validation', () => {
     expect(unknown['bogus']).toMatch(/unknown option/);
 
     // A fully valid map produces no errors.
-    const ok = validateExtraOptions(SCHEMA, {
+    const ok = validateExtensionOptions(SCHEMA, {
       window: '90d',
       verbose: 'true',
       depth: '5',
@@ -107,18 +107,18 @@ describe('verify_options_schema_drives_form_and_validation', () => {
   });
 
   it('validates a duration option in the configuration duration syntax', () => {
-    const schema: ExtraOptionSchema[] = [
+    const schema: ExtensionOptionSchema[] = [
       { key: 'promotion-check-interval', type: 'duration', default: '30m' },
     ];
     expect(buildOptionsForm(schema)[0].control).toBe('text');
     for (const good of ['45s', '30m', '2h', '1d', '90']) {
       expect(
-        isOptionsValid(validateExtraOptions(schema, { 'promotion-check-interval': good })),
+        isOptionsValid(validateExtensionOptions(schema, { 'promotion-check-interval': good })),
       ).toBe(true);
     }
     for (const bad of ['soon', '30x', '1h30m', '1.5h', '-5m', '30 m']) {
       expect(
-        validateExtraOptions(schema, { 'promotion-check-interval': bad })[
+        validateExtensionOptions(schema, { 'promotion-check-interval': bad })[
           'promotion-check-interval'
         ],
       ).toMatch(/duration/);
@@ -142,11 +142,11 @@ describe('verify_options_schema_drives_form_and_validation', () => {
   });
 
   it('round-trips the option map through the REST client for a chosen scope', async () => {
-    const request: SetExtraOptionsRequest = {
+    const request: SetExtensionOptionsRequest = {
       scope: 'workspace',
       options: { window: '90d', depth: '5', format: 'csv', 'api-token': 'figma-pat' },
     };
-    const responseBody: ExtraOptionsResponse = {
+    const responseBody: ExtensionOptionsResponse = {
       name: 'repo-stats',
       schema: SCHEMA,
       stored: { workspace: request.options },
@@ -164,7 +164,7 @@ describe('verify_options_schema_drives_form_and_validation', () => {
       fetch: fetchMock as typeof fetch,
     });
 
-    const response = await client.setExtraOptions('repo-stats', request);
+    const response = await client.setExtensionOptions('repo-stats', request);
 
     expect(response).toEqual(responseBody);
     // Written via PUT to the per-Extra options endpoint, carrying scope + map.
@@ -175,7 +175,7 @@ describe('verify_options_schema_drives_form_and_validation', () => {
 
     // Validate the round-tripped map against the schema before it is stored: a
     // secret-ref carries only the vault credential REFERENCE, never a secret.
-    expect(isOptionsValid(validateExtraOptions(SCHEMA, request.options))).toBe(true);
+    expect(isOptionsValid(validateExtensionOptions(SCHEMA, request.options))).toBe(true);
     expect(request.options['api-token']).toBe('figma-pat');
   });
 });

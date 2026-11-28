@@ -44,7 +44,7 @@ use ah_agents::extras_fixture::{
 };
 use ah_agents::extras_translate;
 use ah_domain_types::AgentSoftware;
-use ah_extras::{Extra, load_extra};
+use ah_extensions::{Extension, load_extension};
 use ah_scenario_format::Scenario;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
@@ -111,7 +111,7 @@ struct CellExpectation {
 /// Build the hermetic fixture Extra directory (`extra.toml` + skill payload)
 /// wired to the freshly (re)built `extras_fixture_mcp` stdio binary. Returns the
 /// directory (kept alive by the returned `TempDir`) and the loaded Extra.
-fn build_fixture_extra(mcp_bin: &Path) -> Result<(TempDir, Extra)> {
+fn build_fixture_extra(mcp_bin: &Path) -> Result<(TempDir, Extension)> {
     let dir = TempDir::new().context("create fixture extra dir")?;
     let skills_dir = dir.path().join("skills");
     std::fs::create_dir_all(&skills_dir).context("create skills dir")?;
@@ -146,7 +146,7 @@ skills = true
     );
     std::fs::write(skills_dir.join("extras-fixture-skill.md"), skill_md).context("write skill")?;
 
-    let extra = load_extra(dir.path()).context("load_extra(fixture)")?;
+    let extra = load_extension(dir.path()).context("load_extension(fixture)")?;
     Ok((dir, extra))
 }
 
@@ -217,7 +217,7 @@ async fn run_cell(
 
     // --- Materialize the Extra's native artifacts via the EX2a translator ---
     let (fixture_dir, extra) = build_fixture_extra(mcp_bin)?;
-    let sources = [extras_translate::ExtraSource::new(
+    let sources = [extras_translate::ExtensionPayload::new(
         &extra,
         fixture_dir.path(),
     )];

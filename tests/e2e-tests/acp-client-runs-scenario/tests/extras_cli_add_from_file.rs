@@ -12,7 +12,7 @@
 //! Where the flagship SEEDS the Extra by writing the store tree
 //! (`$AH_HOME/extensions/<name>/`) and the user-scope `[extensions] default` config
 //! DIRECTLY from the test, this e2e drives the **real `ah extensions add <name>
-//! --from <src_dir>`** binary (the EX5a CLI over the shared `ah_extras::manage`
+//! --from <src_dir>`** binary (the EX5a CLI over the shared `ah_extensions::manage`
 //! service) to do BOTH: land the store tree AND append `<name>` to `[extensions]
 //! default`. It then launches a **real agent** through the LLM API Proxy and
 //! asserts the CLI-added Extra is live in the session exactly as the flagship's
@@ -288,7 +288,7 @@ fn read_user_default(ah_home: &Path) -> Vec<String> {
 
 /// Drive the REAL `ah extensions add <EXTRA_NAME> --from <src_dir>` binary against
 /// the isolated `AH_HOME` (same binary-resolution + env as the launch). This is
-/// the deliverable under test: the EX5a CLI over the shared `ah_extras::manage`
+/// the deliverable under test: the EX5a CLI over the shared `ah_extensions::manage`
 /// service must land the store tree AND append to `[extensions] default`.
 async fn drive_ah_extras_add(
     ah_bin: &Path,

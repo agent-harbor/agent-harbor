@@ -19,17 +19,17 @@
 //! is reused by both the EX12 [`resolve_enablement`] and the EX14 per-role
 //! resolver, so the union/override/dedup semantics have one definition.
 //!
-//! The floor implementation lives in [`ah_extras::floor`] and the resolver in
-//! [`ah_extras::enablement`] so the CLI, the launch path, and the REST server
+//! The floor implementation lives in [`ah_extensions::floor`] and the resolver in
+//! [`ah_extensions::enablement`] so the CLI, the launch path, and the REST server
 //! share one definition; this module re-exports them for the
 //! `ah_cli::extras_resolve` path used across the EX3/EX4/EX12 tests and the
 //! launch seam.
 
-pub use ah_extras::enablement::{
-    DisabledExclusion, EntitlementRefusal, ExtraFacts, ResolvedEnablement, resolve_enablement,
+pub use ah_extensions::enablement::{
+    DisabledExclusion, EntitlementRefusal, ExtensionFacts, ResolvedEnablement, resolve_enablement,
 };
-pub use ah_extras::floor::{
-    EXTENSIONS_DEFAULT_KEY, ExtraClampDiagnostic, LayeredDefault,
+pub use ah_extensions::floor::{
+    EXTENSIONS_DEFAULT_KEY, ExtensionClampDiagnostic, LayeredDefault,
     compose_layered_default_with_floor, compose_layered_default_with_floor_in,
     layered_default_contributions, ref_identity, resolve_extras,
 };
@@ -76,13 +76,13 @@ pub fn set_command_line_ah_lib(
 /// overlay is the command line's flag when given — the invoking user's own
 /// input, as the `ah-lib` assets everywhere else rank it
 /// (`Cli::ah_lib_with_config`) — else the value a **trusted** configuration
-/// layer sets ([`ah_extras::builtin::trusted_ah_lib`]); an untrusted layer's
+/// layer sets ([`ah_extensions::builtin::trusted_ah_lib`]); an untrusted layer's
 /// value is never used.
 pub fn builtin_ah_lib(
     resolved: &serde_json::Value,
     provenance: &config_core::provenance::Provenance,
 ) -> ah_lib_loader::AhLib {
-    let configured = ah_extras::builtin::trusted_ah_lib(resolved, provenance);
+    let configured = ah_extensions::builtin::trusted_ah_lib(resolved, provenance);
     let Some((base, overlay)) = COMMAND_LINE_AH_LIB.get() else {
         return configured;
     };
@@ -108,7 +108,7 @@ pub fn builtin_ah_lib(
 pub fn resolution_store_over(
     config: &crate::config::ConfigResult,
     installed_roots: Vec<std::path::PathBuf>,
-) -> ah_extras::builtin::InstalledWithBuiltins {
+) -> ah_extensions::builtin::InstalledWithBuiltins {
     resolution_store_in(&config.resolved_json, &config.provenance, installed_roots)
 }
 
@@ -119,17 +119,17 @@ pub fn resolution_store_in(
     resolved: &serde_json::Value,
     provenance: &config_core::provenance::Provenance,
     installed_roots: Vec<std::path::PathBuf>,
-) -> ah_extras::builtin::InstalledWithBuiltins {
+) -> ah_extensions::builtin::InstalledWithBuiltins {
     let ah_lib = builtin_ah_lib(resolved, provenance);
-    ah_extras::builtin::InstalledWithBuiltins::new(installed_roots, &ah_lib)
+    ah_extensions::builtin::InstalledWithBuiltins::new(installed_roots, &ah_lib)
 }
 
 /// [`resolution_store_over`] the default installed roots
 /// (`$AH_HOME/extensions`, and the legacy `extras/`).
 pub fn resolution_store(
     config: &crate::config::ConfigResult,
-) -> ah_extras::builtin::InstalledWithBuiltins {
-    resolution_store_over(config, ah_extras::store::extensions_store_roots())
+) -> ah_extensions::builtin::InstalledWithBuiltins {
+    resolution_store_over(config, ah_extensions::store::extensions_store_roots())
 }
 
 /// Write the on-disk copies of the built-in Extensions compiled into this
@@ -144,7 +144,8 @@ pub fn resolution_store(
 /// embedded tier is the same bytes whichever chain the workload's
 /// configuration selects, so its copies serve every chain.
 pub fn prewarm_builtin_extensions() {
-    let catalog = ah_extras::builtin::BuiltinCatalog::discover(&ah_lib_loader::AhLib::embedded());
+    let catalog =
+        ah_extensions::builtin::BuiltinCatalog::discover(&ah_lib_loader::AhLib::embedded());
     for problem in catalog.materialize_embedded() {
         tracing::debug!(problem = %problem, "built-in Extension not pre-written");
     }
@@ -162,17 +163,17 @@ pub fn prewarm_builtin_extensions() {
 pub fn configured_effective_names(
     merged: &serde_json::Value,
     provenance: &config_core::provenance::Provenance,
-    store: &dyn ah_extras::store::ExtensionStore,
+    store: &dyn ah_extensions::store::ExtensionStore,
 ) -> Vec<String> {
     let per_scope = layered_default_contributions(provenance);
     let composed = compose_layered_default_with_floor_in(&per_scope, provenance, |reference| {
         store
-            .extension_dir(&ah_extras::store::ref_name(reference))
-            .and_then(|dir| ah_extras::load_extra(&dir).ok())
+            .extension_dir(&ah_extensions::store::ref_name(reference))
+            .and_then(|dir| ah_extensions::load_extension(&dir).ok())
             .map(|extra| extra.is_privileged())
     });
-    let mut names = ah_extras::fragment::effective_enabled_set(merged);
-    let disabled = ah_extras::fragment::disabled_extras(merged);
+    let mut names = ah_extensions::fragment::effective_enabled_set(merged);
+    let disabled = ah_extensions::fragment::disabled_extensions(merged);
     for reference in &composed.effective {
         let name = ref_identity(reference);
         if !disabled.contains_key(&name) {
@@ -182,7 +183,7 @@ pub fn configured_effective_names(
     names.into_iter().collect()
 }
 
-pub use ah_extras::with_selection::{
+pub use ah_extensions::with_selection::{
     WithSelectionError, describe_known_extensions, expand_connector_selection,
     expand_connector_selection_in,
 };
@@ -197,11 +198,11 @@ pub use ah_extras::with_selection::{
 /// This is the one `--with <connector>` expansion shared by `ah claude|codex|…
 /// --with`, `ah agent start --with`, `ah task create --with` and `ah workspace
 /// init --with`; `store` is the store the launch resolves names in
-/// ([`resolution_store`]). See [`ah_extras::with_selection`] for the ordering,
+/// ([`resolution_store`]). See [`ah_extensions::with_selection`] for the ordering,
 /// deduplication and cycle rules.
 pub fn expand_with_references(
     references: &[String],
-    store: &dyn ah_extras::store::ExtensionStore,
+    store: &dyn ah_extensions::store::ExtensionStore,
 ) -> Result<Vec<String>, WithSelectionError> {
     expand_connector_selection_in(references, store)
 }
@@ -217,12 +218,12 @@ pub fn expand_with_references(
 /// naming the offending `--with` entry.
 pub fn expand_with_flags(
     with: &[String],
-    store: &dyn ah_extras::store::ExtensionStore,
+    store: &dyn ah_extensions::store::ExtensionStore,
 ) -> anyhow::Result<Vec<String>> {
     let mut references = Vec::with_capacity(with.len());
     for entry in with {
-        let selector =
-            ah_extras::parse_with_selector(entry).map_err(|message| anyhow::anyhow!(message))?;
+        let selector = ah_extensions::parse_with_selector(entry)
+            .map_err(|message| anyhow::anyhow!(message))?;
         references.push(selector.reference);
     }
     expand_with_references(&references, store).map_err(anyhow::Error::new)

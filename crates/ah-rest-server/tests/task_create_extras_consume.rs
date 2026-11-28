@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! EX13/EX14 verification: the REST task-creation seam CONSUMES the structured
-//! `ExtrasRequest`.
+//! `ExtensionsRequest`.
 //!
 //! `verify_task_create_consumes_structured_extras_and_roles` drives the server
 //! consumption seam (`ah_rest_server::extras_consume::consume_task_extras`) with:
@@ -51,10 +51,9 @@ use std::sync::Arc;
 
 use ah_config_types::session_trust::ThirdPartyGrantPresence;
 use ah_domain_types::AgentSoftware;
-use ah_extensions as ah_extras;
-use ah_extras::InMemoryEntitlementSource;
+use ah_extensions::InMemoryEntitlementSource;
 use ah_local_db::{ConfigFragmentsStore, Database, FragmentScope, NewConfigFragment};
-use ah_rest_api_contract::{ExtrasRequest, ExtrasWithEntry, RoleExtrasRequest};
+use ah_rest_api_contract::{ExtensionsRequest, ExtensionsWithEntry, RoleExtensionsRequest};
 use ah_rest_server::extras_consume::consume_task_extras;
 
 const ORG: &str = "22222222-2222-2222-2222-222222222222";
@@ -158,7 +157,7 @@ async fn verify_task_create_consumes_structured_extras_and_roles() {
             &NewConfigFragment {
                 scope: FragmentScope::Org,
                 scope_key: String::new(),
-                fragment_name: ah_extras::fragment::FRAGMENT_NAME.to_string(),
+                fragment_name: ah_extensions::fragment::FRAGMENT_NAME.to_string(),
                 document,
                 enforced: vec!["extensions.beta.disabled".to_string()],
                 updated_by: None,
@@ -171,8 +170,8 @@ async fn verify_task_create_consumes_structured_extras_and_roles() {
     // remove `zeta`, and add `gamma` to the `reviewer` role.
     let mut delta_options = std::collections::BTreeMap::new();
     delta_options.insert("greeting".to_string(), "hola".to_string());
-    let request = ExtrasRequest {
-        with: vec![ExtrasWithEntry {
+    let request = ExtensionsRequest {
+        with: vec![ExtensionsWithEntry {
             name: "delta".to_string(),
             version: None,
             options: Some(delta_options),
@@ -180,8 +179,8 @@ async fn verify_task_create_consumes_structured_extras_and_roles() {
         without: vec!["zeta".to_string()],
         roles: std::collections::BTreeMap::from([(
             "reviewer".to_string(),
-            RoleExtrasRequest {
-                with: vec![ExtrasWithEntry::name("gamma")],
+            RoleExtensionsRequest {
+                with: vec![ExtensionsWithEntry::name("gamma")],
                 without: Vec::new(),
             },
         )]),
@@ -189,8 +188,8 @@ async fn verify_task_create_consumes_structured_extras_and_roles() {
 
     let workspace = tmp.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
-    let store = ah_extras::store::DirExtraStore::new(vec![store_root.clone()]);
-    let entitlement: Arc<dyn ah_extras::EntitlementSource + Send + Sync> =
+    let store = ah_extensions::store::DirExtensionStore::new(vec![store_root.clone()]);
+    let entitlement: Arc<dyn ah_extensions::EntitlementSource + Send + Sync> =
         Arc::new(InMemoryEntitlementSource::new());
     let agent = AgentSoftware::Claude;
     let version = agent.extra_translation_capability().verified_version.to_string();
@@ -299,7 +298,7 @@ async fn a_write_gated_connector_with_a_cleartext_credential_is_refused_at_task_
     for (name, credential) in [("stripe-finance", true), ("stripe-plain", false)] {
         let dir = store_root.join(name);
         std::fs::create_dir_all(&dir).unwrap();
-        let mut manifest = ah_extras::test_support::STRIPE_FINANCE_TOML
+        let mut manifest = ah_extensions::test_support::STRIPE_FINANCE_TOML
             .replace("name = \"stripe-finance\"", &format!("name = \"{name}\""));
         if credential {
             manifest.push_str(
@@ -310,13 +309,13 @@ async fn a_write_gated_connector_with_a_cleartext_credential_is_refused_at_task_
         std::fs::write(dir.join("extra.toml"), manifest).unwrap();
     }
     let db = Database::open_in_memory().await.expect("db");
-    let store = ah_extras::store::DirExtraStore::new(vec![store_root.clone()]);
-    let entitlement: Arc<dyn ah_extras::EntitlementSource + Send + Sync> =
+    let store = ah_extensions::store::DirExtensionStore::new(vec![store_root.clone()]);
+    let entitlement: Arc<dyn ah_extensions::EntitlementSource + Send + Sync> =
         Arc::new(InMemoryEntitlementSource::new());
     let agent = AgentSoftware::Claude;
     let version = agent.extra_translation_capability().verified_version.to_string();
-    let request = |name: &str| ExtrasRequest {
-        with: vec![ExtrasWithEntry::name(name)],
+    let request = |name: &str| ExtensionsRequest {
+        with: vec![ExtensionsWithEntry::name(name)],
         without: Vec::new(),
         roles: std::collections::BTreeMap::new(),
     };
@@ -325,13 +324,13 @@ async fn a_write_gated_connector_with_a_cleartext_credential_is_refused_at_task_
     // reach the role's sandbox in cleartext.
     let workspace = tmp.path().join("refused");
     std::fs::create_dir_all(&workspace).unwrap();
-    let role_request = ExtrasRequest {
+    let role_request = ExtensionsRequest {
         with: Vec::new(),
         without: Vec::new(),
         roles: std::collections::BTreeMap::from([(
             "reviewer".to_string(),
-            RoleExtrasRequest {
-                with: vec![ExtrasWithEntry::name("stripe-finance")],
+            RoleExtensionsRequest {
+                with: vec![ExtensionsWithEntry::name("stripe-finance")],
                 without: Vec::new(),
             },
         )]),
@@ -440,7 +439,12 @@ async fn a_write_gated_connector_with_a_brokered_credential_is_materialized_at_t
     let gateway = std::env::current_exe().expect("the test executable");
     // SAFETY: set before any other thread reads the environment; nextest runs
     // each test in its own process.
-    unsafe { std::env::set_var(ah_extras::gateway_launch::GATEWAY_EXECUTABLE_ENV, &gateway) };
+    unsafe {
+        std::env::set_var(
+            ah_extensions::gateway_launch::GATEWAY_EXECUTABLE_ENV,
+            &gateway,
+        )
+    };
     let store_root = tmp.path().join("store");
     let dir = store_root.join("stripe-finance");
     std::fs::create_dir_all(&dir).unwrap();
@@ -449,20 +453,21 @@ async fn a_write_gated_connector_with_a_brokered_credential_is_materialized_at_t
         format!(
             "{}\n[[credentials]]\nname = \"stripe-api-key\"\nservice = \"stripe\"\nkind = \"api_key\"\n\
              inject_as = {{ env = \"STRIPE_API_KEY\" }}\n",
-            ah_extras::test_support::STRIPE_FINANCE_TOML
+            ah_extensions::test_support::STRIPE_FINANCE_TOML
         ),
     )
     .unwrap();
     let db = Database::open_in_memory().await.expect("db");
-    let store =
-        ah_extras::builtin::InstalledWithBuiltins::with_default_ah_lib(vec![store_root.clone()]);
-    let entitlement: Arc<dyn ah_extras::EntitlementSource + Send + Sync> =
+    let store = ah_extensions::builtin::InstalledWithBuiltins::with_default_ah_lib(vec![
+        store_root.clone(),
+    ]);
+    let entitlement: Arc<dyn ah_extensions::EntitlementSource + Send + Sync> =
         Arc::new(InMemoryEntitlementSource::new());
     let agent = AgentSoftware::Claude;
     let version = agent.extra_translation_capability().verified_version.to_string();
-    let request = ExtrasRequest {
-        with: vec![ExtrasWithEntry::name("stripe-finance")],
-        ..ExtrasRequest::default()
+    let request = ExtensionsRequest {
+        with: vec![ExtensionsWithEntry::name("stripe-finance")],
+        ..ExtensionsRequest::default()
     };
 
     let workspace = tmp.path().join("launched");
@@ -629,9 +634,9 @@ fn connector_task_request(
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
         task_executor: None,
-        extras: Some(ExtrasRequest {
-            with: vec![ExtrasWithEntry::name(connector)],
-            ..ExtrasRequest::default()
+        extras: Some(ExtensionsRequest {
+            with: vec![ExtensionsWithEntry::name(connector)],
+            ..ExtensionsRequest::default()
         }),
         manager: None,
         labels: std::collections::HashMap::new(),
@@ -762,28 +767,34 @@ async fn a_rest_task_without_shield_patterns_is_not_refused_at_launch() {
     // nextest runs each test in its own process.
     let gateway = std::env::current_exe().expect("the test executable");
     // SAFETY: as above, no other thread exists yet.
-    unsafe { std::env::set_var(ah_extras::gateway_launch::GATEWAY_EXECUTABLE_ENV, &gateway) };
+    unsafe {
+        std::env::set_var(
+            ah_extensions::gateway_launch::GATEWAY_EXECUTABLE_ENV,
+            &gateway,
+        )
+    };
     let db = Database::open_in_memory().await.expect("db");
-    let installed = ah_extras::store::DirExtraStore::new(vec![store_root.clone()]);
-    let with_builtins =
-        ah_extras::builtin::InstalledWithBuiltins::with_default_ah_lib(vec![store_root.clone()]);
-    let entitlement: Arc<dyn ah_extras::EntitlementSource + Send + Sync> =
+    let installed = ah_extensions::store::DirExtensionStore::new(vec![store_root.clone()]);
+    let with_builtins = ah_extensions::builtin::InstalledWithBuiltins::with_default_ah_lib(vec![
+        store_root.clone(),
+    ]);
+    let entitlement: Arc<dyn ah_extensions::EntitlementSource + Send + Sync> =
         Arc::new(InMemoryEntitlementSource::new());
     let agent = AgentSoftware::Claude;
     let version = agent.extra_translation_capability().verified_version.to_string();
-    let task = |name: &str| ExtrasRequest {
-        with: vec![ExtrasWithEntry::name(name)],
-        ..ExtrasRequest::default()
+    let task = |name: &str| ExtensionsRequest {
+        with: vec![ExtensionsWithEntry::name(name)],
+        ..ExtensionsRequest::default()
     };
-    let role = |name: &str| ExtrasRequest {
+    let role = |name: &str| ExtensionsRequest {
         roles: std::collections::BTreeMap::from([(
             "reviewer".to_string(),
-            RoleExtrasRequest {
-                with: vec![ExtrasWithEntry::name(name)],
+            RoleExtensionsRequest {
+                with: vec![ExtensionsWithEntry::name(name)],
                 without: Vec::new(),
             },
         )]),
-        ..ExtrasRequest::default()
+        ..ExtensionsRequest::default()
     };
 
     for (label, request) in [
@@ -901,7 +912,7 @@ async fn an_unloadable_neighbour_does_not_hide_a_shield_pattern_connector() {
             &NewConfigFragment {
                 scope: FragmentScope::Org,
                 scope_key: String::new(),
-                fragment_name: ah_extras::fragment::FRAGMENT_NAME.to_string(),
+                fragment_name: ah_extensions::fragment::FRAGMENT_NAME.to_string(),
                 document: serde_json::json!({ "extensions": { "ghost": { "enabled": true } } }),
                 enforced: Vec::new(),
                 updated_by: None,
@@ -909,13 +920,14 @@ async fn an_unloadable_neighbour_does_not_hide_a_shield_pattern_connector() {
         )
         .await
         .expect("seed the extensions fragment");
-    let with_builtins =
-        ah_extras::builtin::InstalledWithBuiltins::with_default_ah_lib(vec![store_root.clone()]);
-    let entitlement: Arc<dyn ah_extras::EntitlementSource + Send + Sync> =
+    let with_builtins = ah_extensions::builtin::InstalledWithBuiltins::with_default_ah_lib(vec![
+        store_root.clone(),
+    ]);
+    let entitlement: Arc<dyn ah_extensions::EntitlementSource + Send + Sync> =
         Arc::new(InMemoryEntitlementSource::new());
-    let request = ExtrasRequest {
-        with: vec![ExtrasWithEntry::name("ledger-a")],
-        ..ExtrasRequest::default()
+    let request = ExtensionsRequest {
+        with: vec![ExtensionsWithEntry::name("ledger-a")],
+        ..ExtensionsRequest::default()
     };
 
     let err = refuse_unlaunchable_connector_set(
@@ -941,7 +953,7 @@ async fn an_unloadable_neighbour_does_not_hide_a_shield_pattern_connector() {
     // loaded the set in one call.
     let workspace = tmp.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
-    let installed = ah_extras::store::DirExtraStore::new(vec![store_root.clone()]);
+    let installed = ah_extensions::store::DirExtensionStore::new(vec![store_root.clone()]);
     let agent = AgentSoftware::Claude;
     let version = agent.extra_translation_capability().verified_version.to_string();
     let err = consume_task_extras(
@@ -999,7 +1011,10 @@ async fn a_third_party_task_with_a_credentialed_connector_is_refused_at_launch()
     let gateway = std::env::current_exe().expect("the test executable");
     // SAFETY: no other thread exists yet (see the doc comment).
     unsafe {
-        std::env::set_var(ah_extras::gateway_launch::GATEWAY_EXECUTABLE_ENV, &gateway);
+        std::env::set_var(
+            ah_extensions::gateway_launch::GATEWAY_EXECUTABLE_ENV,
+            &gateway,
+        );
         std::env::set_var("AH_THIRD_PARTY_GRANT", "1");
     }
     let mut log = failure_log::FailureLog::new(
@@ -1011,26 +1026,27 @@ async fn a_third_party_task_with_a_credentialed_connector_is_refused_at_launch()
     install_connector_with_credential(&store_root, "ledger-keyed", true);
     install_connector_with_credential(&store_root, "ledger-open", false);
     let db = Database::open_in_memory().await.expect("db");
-    let installed = ah_extras::store::DirExtraStore::new(vec![store_root.clone()]);
-    let with_builtins =
-        ah_extras::builtin::InstalledWithBuiltins::with_default_ah_lib(vec![store_root.clone()]);
-    let entitlement: Arc<dyn ah_extras::EntitlementSource + Send + Sync> =
+    let installed = ah_extensions::store::DirExtensionStore::new(vec![store_root.clone()]);
+    let with_builtins = ah_extensions::builtin::InstalledWithBuiltins::with_default_ah_lib(vec![
+        store_root.clone(),
+    ]);
+    let entitlement: Arc<dyn ah_extensions::EntitlementSource + Send + Sync> =
         Arc::new(InMemoryEntitlementSource::new());
     let agent = AgentSoftware::Claude;
     let version = agent.extra_translation_capability().verified_version.to_string();
-    let task = |name: &str| ExtrasRequest {
-        with: vec![ExtrasWithEntry::name(name)],
-        ..ExtrasRequest::default()
+    let task = |name: &str| ExtensionsRequest {
+        with: vec![ExtensionsWithEntry::name(name)],
+        ..ExtensionsRequest::default()
     };
-    let role = |name: &str| ExtrasRequest {
+    let role = |name: &str| ExtensionsRequest {
         roles: std::collections::BTreeMap::from([(
             "reviewer".to_string(),
-            RoleExtrasRequest {
-                with: vec![ExtrasWithEntry::name(name)],
+            RoleExtensionsRequest {
+                with: vec![ExtensionsWithEntry::name(name)],
                 without: Vec::new(),
             },
         )]),
-        ..ExtrasRequest::default()
+        ..ExtensionsRequest::default()
     };
 
     for (label, request) in [

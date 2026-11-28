@@ -11,7 +11,7 @@
 //! the session-loop role config (`[roles.<role>]`) and `[[review_agents]]` out of
 //! a merged config document, folds in the launch `--role-with` / `--role-without`
 //! selections, and resolves each role against the task session set via the shared
-//! `ah_extras` resolver — asserting the real union / override / eligibility
+//! `ah_extensions` resolver — asserting the real union / override / eligibility
 //! behavior (nothing stubbed).
 
 use std::collections::BTreeMap;
@@ -20,9 +20,8 @@ use ah_cli::role_extras::{
     collect_role_extras, resolve_launch_role_extras, review_agents_from_json,
     session_loop_roles_from_json,
 };
-use ah_extensions as ah_extras;
-use ah_extras::Extra;
-use ah_extras::enablement::ExtraFacts;
+use ah_extensions::Extension;
+use ah_extensions::enablement::ExtensionFacts;
 
 fn v(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| s.to_string()).collect()
@@ -31,9 +30,9 @@ fn v(items: &[&str]) -> Vec<String> {
 /// A classifier over real Extra manifests: skills/MCP/credentials →
 /// `affects_sessions = true`; a `[[ui_plugins]]`-only manifest → `false` (the
 /// EX10 derivation), so the eligibility gate reflects the real rule.
-fn classifier() -> impl Fn(&str) -> Option<ExtraFacts> {
-    fn skill(name: &str) -> Extra {
-        Extra::from_str(&format!(
+fn classifier() -> impl Fn(&str) -> Option<ExtensionFacts> {
+    fn skill(name: &str) -> Extension {
+        Extension::from_str(&format!(
             "name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"a skill extra\"\n\
              [[skills]]\npath = \"skills/{name}.md\"\n"
         ))
@@ -45,7 +44,7 @@ fn classifier() -> impl Fn(&str) -> Option<ExtraFacts> {
     let figma = skill("figma");
     let legacy = skill("legacy-linter");
     // A pure [[ui_plugins]]-only manifest → affects_sessions = false.
-    let stats_panel = Extra::from_str(
+    let stats_panel = Extension::from_str(
         "name = \"stats-panel\"\nversion = \"1.0.0\"\ndescription = \"workspace surface only\"\n\
          [[ui_plugins]]\npath = \"ui/stats-panel\"\n",
     )
@@ -53,12 +52,12 @@ fn classifier() -> impl Fn(&str) -> Option<ExtraFacts> {
     assert!(!stats_panel.manifest.affects_sessions());
 
     move |name: &str| match name {
-        "repo-stats" => Some(ExtraFacts::from_manifest(&repo_stats.manifest)),
-        "spec-review" => Some(ExtraFacts::from_manifest(&spec_review.manifest)),
-        "schema-lint" => Some(ExtraFacts::from_manifest(&schema_lint.manifest)),
-        "figma" => Some(ExtraFacts::from_manifest(&figma.manifest)),
-        "legacy-linter" => Some(ExtraFacts::from_manifest(&legacy.manifest)),
-        "stats-panel" => Some(ExtraFacts::from_manifest(&stats_panel.manifest)),
+        "repo-stats" => Some(ExtensionFacts::from_manifest(&repo_stats.manifest)),
+        "spec-review" => Some(ExtensionFacts::from_manifest(&spec_review.manifest)),
+        "schema-lint" => Some(ExtensionFacts::from_manifest(&schema_lint.manifest)),
+        "figma" => Some(ExtensionFacts::from_manifest(&figma.manifest)),
+        "legacy-linter" => Some(ExtensionFacts::from_manifest(&legacy.manifest)),
+        "stats-panel" => Some(ExtensionFacts::from_manifest(&stats_panel.manifest)),
         _ => None,
     }
 }

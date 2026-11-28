@@ -1593,7 +1593,7 @@ fn write_new_private_file(path: &Path, bytes: &[u8], what: &str) -> Result<()> {
 const EXTENSION_MCP_CONFIG_FILE_NAME: &str = "extension-mcp.json";
 
 /// Write the MCP servers a session's Extensions deliver through its launch
-/// (Claude Code; [`crate::extras_consume::ConsumedExtras::launch_mcp_servers`])
+/// (Claude Code; [`crate::extras_consume::ConsumedExtensions::launch_mcp_servers`])
 /// into an owner-only file in the session's private directory, for
 /// `ah agent start --mcp-config`. The launcher merges it into the session's own
 /// `--mcp-config` under the agent's home, so the servers reach the agent
@@ -1648,7 +1648,7 @@ fn session_extension_mcp_config(
 
 /// Hand the task's credentialed connectors (their Extension directories) to
 /// the launcher this server spawns, in
-/// [`ah_extras::gateway_launch::HANDED_OFF_CONNECTORS_ENV`] (Department SaaS
+/// [`ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV`] (Department SaaS
 /// Connectors M7d): the launcher starts the session's egress broker for them,
 /// materializes their credentials as broker placeholders and gives their
 /// servers its proxy and CA. Nothing is added when there are none.
@@ -1663,7 +1663,7 @@ fn push_brokered_connectors_env(
     env_vars: &mut Vec<(String, String)>,
     connectors: &[PathBuf],
 ) -> Result<()> {
-    let name = ah_extras::gateway_launch::HANDED_OFF_CONNECTORS_ENV;
+    let name = ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV;
     env_vars.retain(|(key, _)| key != name);
     if connectors.is_empty() {
         return Ok(());
@@ -1683,11 +1683,13 @@ fn push_brokered_connectors_env(
 fn stored_task_extras_request(
     internal_session: &crate::models::InternalSession,
     session_id: &str,
-) -> Result<Option<ah_rest_api_contract::ExtrasRequest>> {
+) -> Result<Option<ah_rest_api_contract::ExtensionsRequest>> {
     match internal_session.extras_request.as_ref() {
         None => Ok(None),
-        Some(crate::models::StoredExtrasRequest::Request { request }) => Ok(Some(request.clone())),
-        Some(crate::models::StoredExtrasRequest::Unreadable { error }) => Err(anyhow::anyhow!(
+        Some(crate::models::StoredExtensionsRequest::Request { request }) => {
+            Ok(Some(request.clone()))
+        }
+        Some(crate::models::StoredExtensionsRequest::Unreadable { error }) => Err(anyhow::anyhow!(
             "refusing to launch session {session_id}: its task named Extensions, and the \
              stored request cannot be read ({error})"
         )),
@@ -2653,13 +2655,13 @@ pub struct TaskExecutor {
     /// once at session end by [`Self::flush_proxy_tool_events_to_ahr`].
     proxy_tool_event_buffers: Arc<Mutex<HashMap<String, Vec<ProxyObservedTool>>>>,
     /// The paid-Extra entitlement source consulted when materializing a task's
-    /// structured `ExtrasRequest` server-side (EX9). Production wires the real
+    /// structured `ExtensionsRequest` server-side (EX9). Production wires the real
     /// platform HTTP client
     /// ([`crate::extras_entitlement::PlatformEntitlementSource`]) via
     /// [`Self::with_entitlement_source`]; the default is the fail-closed empty
     /// in-memory source, so a paid Extra is refused unless a real source is
     /// injected — never an always-allow. Free Extras never consult it.
-    entitlement_source: Arc<dyn ah_extras::EntitlementSource + Send + Sync>,
+    entitlement_source: Arc<dyn ah_extensions::EntitlementSource + Send + Sync>,
     /// Whether this executor may claim and start sessions at all. False in a
     /// hosted deployment ([`crate::hosted_placement::local_execution_allowed`]):
     /// there every session runs on its organization's executor, and this one
@@ -3252,7 +3254,7 @@ impl TaskExecutor {
             // Fail-closed default: an empty in-memory source refuses every paid
             // Extra (free Extras never consult it). Production overrides this with
             // the real platform HTTP client via `with_entitlement_source`.
-            entitlement_source: Arc::new(ah_extras::InMemoryEntitlementSource::new()),
+            entitlement_source: Arc::new(ah_extensions::InMemoryEntitlementSource::new()),
             local_execution_allowed: true,
             execution_settings: crate::operation_execution::ExecutionSettings::new(
                 Arc::new(crate::operation_registry::OperationsConfig::default()),
@@ -3436,7 +3438,7 @@ impl TaskExecutor {
     /// default is the fail-closed empty in-memory source.
     pub fn with_entitlement_source(
         mut self,
-        source: Arc<dyn ah_extras::EntitlementSource + Send + Sync>,
+        source: Arc<dyn ah_extensions::EntitlementSource + Send + Sync>,
     ) -> Self {
         self.entitlement_source = source;
         self
@@ -4861,7 +4863,7 @@ impl TaskExecutor {
         // inherited (`push_brokered_connectors_env`).
         envelope
             .env_remove
-            .push(ah_extras::gateway_launch::HANDED_OFF_CONNECTORS_ENV.to_string());
+            .push(ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV.to_string());
         // The relaunch runs under the same sandbox and tool allow-list as the
         // first launch (`start_task_inner`); before the sandbox flags were
         // rendered here too, a relaunched direct-launcher session kept the
@@ -5697,9 +5699,9 @@ impl TaskExecutor {
     /// The installed Extensions with the built-ins of the server's ah-lib
     /// (packaged or embedded) beneath them: built-ins are installed by default
     /// and contribute their default enablement (Enabled-Practices EP1).
-    fn extras_store_with_builtins() -> ah_extras::builtin::InstalledWithBuiltins {
-        ah_extras::builtin::InstalledWithBuiltins::with_default_ah_lib(
-            ah_extras::store::extras_store_roots(),
+    fn extras_store_with_builtins() -> ah_extensions::builtin::InstalledWithBuiltins {
+        ah_extensions::builtin::InstalledWithBuiltins::with_default_ah_lib(
+            ah_extensions::store::extensions_store_roots(),
         )
     }
 
@@ -5737,7 +5739,7 @@ impl TaskExecutor {
         .with_context(|| format!("refusing to launch session {session_id}"))
     }
 
-    /// EX13/EX14: consume a session's structured `ExtrasRequest` into the
+    /// EX13/EX14: consume a session's structured `ExtensionsRequest` into the
     /// provisioned workspace, reusing the shared server consumption seam
     /// ([`crate::extras_consume::consume_task_extras`]).
     ///
@@ -5753,13 +5755,13 @@ impl TaskExecutor {
     /// caller to pass as `--mcp-config`
     /// ([`session_extension_mcp_config`]), and the directories of the set's
     /// credentialed connectors, which the launcher brokers
-    /// ([`crate::extras_consume::ConsumedExtras::brokered_connectors`]).
+    /// ([`crate::extras_consume::ConsumedExtensions::brokered_connectors`]).
     async fn consume_task_extras(
         &self,
         session_id: &str,
         internal_session: &crate::models::InternalSession,
         provisioned_workspace: Option<&std::path::Path>,
-        request: &ah_rest_api_contract::ExtrasRequest,
+        request: &ah_rest_api_contract::ExtensionsRequest,
     ) -> Result<(Option<PathBuf>, Vec<PathBuf>)> {
         let workspace_root: PathBuf = provisioned_workspace
             .map(|p| p.to_path_buf())
@@ -5806,7 +5808,7 @@ impl TaskExecutor {
                     roles = consumed.roles.len(),
                     artifacts = consumed.artifacts.len(),
                     launch_mcp_servers = consumed.launch_mcp_servers.len(),
-                    "Consumed structured ExtrasRequest into task workspace"
+                    "Consumed structured ExtensionsRequest into task workspace"
                 );
                 let mcp_config =
                     session_extension_mcp_config(session_id, &consumed.launch_mcp_servers)
@@ -6752,7 +6754,7 @@ impl TaskExecutor {
             }
         }
 
-        // EX13/EX14: CONSUME the structured `ExtrasRequest` the task-creation seam
+        // EX13/EX14: CONSUME the structured `ExtensionsRequest` the task-creation seam
         // stashed for this session — resolve the effective session-affecting set
         // via the SHARED EX12 resolver over the org's merged `extensions` fragment +
         // the request's `with`/`without`, thread the per-task `options` into
@@ -7445,7 +7447,7 @@ impl TaskExecutor {
         env_remove.extend(telemetry_remove);
         // M7d: the launcher brokers only the connectors this server named
         // (`push_brokered_connectors_env`), never ones this process inherited.
-        env_remove.push(ah_extras::gateway_launch::HANDED_OFF_CONNECTORS_ENV.to_string());
+        env_remove.push(ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV.to_string());
 
         // The last check, held across the spawn and the registration: a stop
         // or cancel either reached the launch before this point, and the agent

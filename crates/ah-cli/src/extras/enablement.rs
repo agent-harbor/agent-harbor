@@ -38,10 +38,10 @@ use clap::Args;
 use config_core::Scope;
 use serde_json::{Value as J, json};
 
-use ah_extras::enablement::{FinalStepFailures, check_final_step, describe_enablement_origin};
-use ah_extras::fragment;
-use ah_extras::manage::ExtrasScope;
-use ah_extras::store::ExtensionStore;
+use ah_extensions::enablement::{FinalStepFailures, check_final_step, describe_enablement_origin};
+use ah_extensions::fragment;
+use ah_extensions::manage::ExtensionsScope;
+use ah_extensions::store::ExtensionStore;
 
 use crate::config::ConfigResult;
 use crate::extras_resolve::{configured_effective_names, resolution_store, scope_describer};
@@ -97,7 +97,7 @@ impl std::error::Error for EnablementRefusal {}
 /// The outcome of an accepted write, for rendering.
 struct Written {
     key: String,
-    scope: ExtrasScope,
+    scope: ExtensionsScope,
     path: std::path::PathBuf,
     value: Option<bool>,
     effective: Option<bool>,
@@ -223,7 +223,7 @@ impl EnablementArgs {
             return Err(EnablementRefusal::NotInstalled(name.to_string()).into());
         }
 
-        let scope: ExtrasScope = self.scope.into();
+        let scope: ExtensionsScope = self.scope.into();
         let target_scope = scope.config_scope();
         let path = scope.config_path(&config.paths)?;
         let key = fragment::enabled_key(name);
@@ -246,9 +246,9 @@ impl EnablementArgs {
         let new_value = (!self.clear).then_some(enabled);
         let (merged, provenance) =
             simulate_enabled_write(config, &key, target_scope, new_value.map(J::Bool));
-        let manifest_of = |n: &str| -> Option<ah_extras::ExtraManifest> {
+        let manifest_of = |n: &str| -> Option<ah_extensions::ExtensionManifest> {
             let dir = store.extension_dir(n)?;
-            ah_extras::load_extra(&dir).ok().map(|extra| extra.manifest)
+            ah_extensions::load_extension(&dir).ok().map(|extra| extra.manifest)
         };
         let before: std::collections::BTreeSet<String> = check_final_step(
             &configured_effective_names(&config.resolved_json, &config.provenance, &store),

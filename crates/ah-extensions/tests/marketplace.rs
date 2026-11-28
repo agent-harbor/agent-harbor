@@ -12,7 +12,7 @@ use std::path::Path;
 
 use ah_extensions::audit::{CollectingAuditSink, PublishDecision};
 use ah_extensions::manage::{self, PublishError, PublishRequest, PublishTarget, install_extra};
-use ah_extensions::{OrgContext, PublisherIdentity, Registry, RevocationList, load_extra};
+use ah_extensions::{OrgContext, PublisherIdentity, Registry, RevocationList, load_extension};
 use config_core::paths::Paths;
 
 /// A minimal org context: a founder (wildcard), a product-owner (holds
@@ -233,7 +233,7 @@ fn test_install_verifies_signature_before_add() {
 
     let src = tmp.path().join("src");
     write_extra(&src, "installable");
-    let extra = load_extra(&src).unwrap();
+    let extra = load_extension(&src).unwrap();
 
     let market = tmp.path().join("market");
     let registry = Registry::new(&market);
@@ -248,7 +248,7 @@ fn test_install_verifies_signature_before_add() {
         &paths,
         "installable",
         None,
-        manage::ExtrasScope::User,
+        manage::ExtensionsScope::User,
         Some(&market),
         &manage::TrustPolicy::default(),
     )
@@ -273,7 +273,7 @@ fn test_install_verifies_signature_before_add() {
         &paths,
         "installable",
         None,
-        manage::ExtrasScope::User,
+        manage::ExtensionsScope::User,
         Some(&market),
         &manage::TrustPolicy::default(),
     )
@@ -321,12 +321,12 @@ fn install_propagates_registry_revocations_to_local_list() {
     for version in ["1.0.0", "2.0.0"] {
         let src = tmp.path().join(format!("demo-{version}"));
         write_extra_versioned(&src, "demo", version);
-        registry.publish(&load_extra(&src).unwrap(), &src, &publisher).unwrap();
+        registry.publish(&load_extension(&src).unwrap(), &src, &publisher).unwrap();
     }
     let other_src = tmp.path().join("other-src");
     write_extra_versioned(&other_src, "other", "1.0.0");
     registry
-        .publish(&load_extra(&other_src).unwrap(), &other_src, &publisher)
+        .publish(&load_extension(&other_src).unwrap(), &other_src, &publisher)
         .unwrap();
 
     // The registry revokes the OLD demo build (1.0.0) and the unrelated `other`.
@@ -336,7 +336,7 @@ fn install_propagates_registry_revocations_to_local_list() {
     // A pre-existing LOCAL revocation (e.g. an operator's `ah extensions revoke`)
     // the propagation must never clobber.
     RevocationList::revoke_and_save(
-        &ah_extensions::extras_store_root(),
+        &ah_extensions::extensions_store_root(),
         "demo",
         "0.5.0",
         None,
@@ -352,7 +352,7 @@ fn install_propagates_registry_revocations_to_local_list() {
         &paths,
         "demo@2.0.0",
         None,
-        manage::ExtrasScope::User,
+        manage::ExtensionsScope::User,
         Some(&market),
         &manage::TrustPolicy::default(),
     )
@@ -361,7 +361,7 @@ fn install_propagates_registry_revocations_to_local_list() {
     // The local launch revocation list now carries the registry's demo@1.0.0
     // revocation (propagated), keeps the local demo@0.5.0 entry, and did NOT
     // import the unrelated `other` revocation.
-    let local = RevocationList::load_from_root(&ah_extensions::extras_store_root()).unwrap();
+    let local = RevocationList::load_from_root(&ah_extensions::extensions_store_root()).unwrap();
     let names: Vec<(&str, &str)> = local
         .revocations
         .iter()
@@ -385,12 +385,12 @@ fn install_propagates_registry_revocations_to_local_list() {
         &paths,
         "demo@2.0.0",
         None,
-        manage::ExtrasScope::User,
+        manage::ExtensionsScope::User,
         Some(&market),
         &manage::TrustPolicy::default(),
     )
     .expect("re-install succeeds");
-    let reloaded = RevocationList::load_from_root(&ah_extensions::extras_store_root()).unwrap();
+    let reloaded = RevocationList::load_from_root(&ah_extensions::extensions_store_root()).unwrap();
     let demo_1_0_0 = reloaded
         .revocations
         .iter()

@@ -1595,7 +1595,7 @@ mod tests {
         revision: u64,
         entries: &[(String, Effect)],
     ) -> SessionEffectivePolicy {
-        let manifests: Vec<ah_extensions::ExtraManifest> =
+        let manifests: Vec<ah_extensions::ExtensionManifest> =
             [STRIPE_FINANCE_TOML, MERCURY_TREASURY_TOML]
                 .iter()
                 .map(|text| toml::from_str(text).expect("manifest"))

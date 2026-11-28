@@ -4,7 +4,7 @@
 //! EX9 — the PRODUCTION [`EntitlementSource`] for paid Extras on the **REST
 //! server** materialization path.
 //!
-//! When the REST task-creation seam consumes a structured `ExtrasRequest` and
+//! When the REST task-creation seam consumes a structured `ExtensionsRequest` and
 //! materializes it server-side ([`crate::extras_consume::consume_task_extras`]),
 //! a PAID Extra (one declaring a `[pricing]` `sku`) must clear the platform
 //! entitlement gate before it is materialized — exactly as the local `ah-cli`
@@ -16,8 +16,8 @@
 //! (the local launch path's production source) but lives in the server crate so
 //! the executor can inject it without a reverse dependency on the CLI binary
 //! crate. The **decision mapping is shared** — both clients route the platform
-//! response through [`ah_extras::parse_entitlement_response`], so there is one
-//! wire-shape contract, not two. Tests inject `ah_extras::InMemoryEntitlementSource`
+//! response through [`ah_extensions::parse_entitlement_response`], so there is one
+//! wire-shape contract, not two. Tests inject `ah_extensions::InMemoryEntitlementSource`
 //! against the same [`EntitlementSource`] seam, so there is no test-only branch
 //! in the production path.
 //!
@@ -34,7 +34,9 @@
 
 use std::time::Duration;
 
-use ah_extras::entitlement::{EntitlementDecision, EntitlementSource, parse_entitlement_response};
+use ah_extensions::entitlement::{
+    EntitlementDecision, EntitlementSource, parse_entitlement_response,
+};
 use anyhow::Result;
 
 /// Env var carrying an optional bearer token for the platform entitlement call
@@ -205,7 +207,7 @@ mod tests {
             ah_rest_client::trust::test_tls::assert_trusts_catalog_ca("{}", |url| async move {
                 let _ = tokio::task::spawn_blocking(move || {
                     let source = PlatformEntitlementSource::new(Some(url), None);
-                    let _ = ah_extras::entitlement::EntitlementSource::is_entitled(
+                    let _ = ah_extensions::entitlement::EntitlementSource::is_entitled(
                         &source, "org", "sku",
                     );
                 })

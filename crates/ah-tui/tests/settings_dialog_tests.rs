@@ -18,7 +18,7 @@ use ah_tui::view_model::settings_dialog::{
     ActiveAgentsRow, ConfigurationScope, SettingsDialogState, SettingsTab,
 };
 use ah_tui::view_model::{
-    ActiveAgentsTabState, AgentSettingsTabState, ExtrasTabState, GeneralTabState,
+    ActiveAgentsTabState, AgentSettingsTabState, ExtensionsTabState, GeneralTabState,
     KeyboardShortcutsTabState,
 };
 use std::io::Write;
@@ -2431,7 +2431,7 @@ record-sessions = true
         keyboard: KeyboardShortcutsTabState::default(),
         agent: AgentSettingsTabState::default(),
         active_agents: ActiveAgentsTabState::default(),
-        extras: ExtrasTabState::default(),
+        extras: ExtensionsTabState::default(),
         teams: Default::default(),
         pending_team_intent: None,
         teams_synced: false,
@@ -2861,7 +2861,8 @@ fn verify_tui_extras_settings_tab_in_cycle() {
     use ah_tui::view::dialogs::render_settings_dialog;
     use ah_tui::view_model::MouseAction;
     use ah_tui::view_model::extras_defaults::{
-        ExtraDefaultEntry, ExtraDefaultsScope, ExtraEntryState, ExtrasDefaultEditorState,
+        ExtensionDefaultEntry, ExtensionDefaultsScope, ExtensionEntryState,
+        ExtensionsDefaultEditorState,
     };
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -2900,19 +2901,19 @@ fn verify_tui_extras_settings_tab_in_cycle() {
     // removed-from-catalog (EX16) disabled entry.
     let mut opts = BTreeMap::new();
     opts.insert("project".to_string(), "storefront".to_string());
-    state.extras.editor = ExtrasDefaultEditorState::new(
-        ExtraDefaultsScope::Org,
+    state.extras.editor = ExtensionsDefaultEditorState::new(
+        ExtensionDefaultsScope::Org,
         vec![
-            ExtraDefaultEntry {
+            ExtensionDefaultEntry {
                 name: "figma-wireframing".to_string(),
                 title: Some("Figma Wireframing".to_string()),
-                state: ExtraEntryState::Enabled,
+                state: ExtensionEntryState::Enabled,
                 options: opts,
             },
-            ExtraDefaultEntry {
+            ExtensionDefaultEntry {
                 name: "legacy-linter".to_string(),
                 title: Some("Legacy Linter".to_string()),
-                state: ExtraEntryState::Disabled {
+                state: ExtensionEntryState::Disabled {
                     reason: Some("removed-from-catalog".to_string()),
                     remediation: Some("Install repo-stats instead.".to_string()),
                 },
@@ -2961,13 +2962,13 @@ fn verify_tui_extras_settings_tab_in_cycle() {
     assert!(state.handle_key_event(&right, &settings));
     assert_eq!(
         state.extras.editor.scope,
-        Some(ExtraDefaultsScope::Team),
+        Some(ExtensionDefaultsScope::Team),
         "Right arrow must advance the Extras scope picker (log: {log_hint})"
     );
     // Return to the Org scope for the projection assertions.
     let left = KeyEvent::new(KeyCode::Left, KeyModifiers::empty());
     assert!(state.handle_key_event(&left, &settings));
-    assert_eq!(state.extras.editor.scope, Some(ExtraDefaultsScope::Org));
+    assert_eq!(state.extras.editor.scope, Some(ExtensionDefaultsScope::Org));
 
     // (3b) Space on the selected enabled Extra records the remove projection …
     state.extras.selected_row = 0;
@@ -3441,22 +3442,23 @@ async fn verify_dashboard_drives_team_intent() {
 // ---------------------------------------------------------------------------
 
 use ah_rest_api_contract::{
-    ExtraDefaultsResponse, ExtraEnablementEntry, ExtraEnablementState, ExtrasWithEntry,
+    ExtensionDefaultsResponse, ExtensionEnablementEntry, ExtensionEnablementState,
+    ExtensionsWithEntry,
 };
 use ah_tui::view_model::extras_defaults::{
-    EXTRAS_UNAVAILABLE_NOTICE, ExtraDefaultsScope, ExtrasApi, ExtrasApiError,
+    EXTRAS_UNAVAILABLE_NOTICE, ExtensionDefaultsScope, ExtensionsApi, ExtensionsApiError,
 };
 
 /// Build an enabled REST Extras entry (with optional per-scope option overrides).
 fn ex17_entry(
     name: &str,
     options: Option<std::collections::BTreeMap<String, String>>,
-) -> ExtraEnablementEntry {
-    ExtraEnablementEntry {
+) -> ExtensionEnablementEntry {
+    ExtensionEnablementEntry {
         name: name.to_string(),
         title: None,
         affects_sessions: None,
-        state: ExtraEnablementState::Enabled,
+        state: ExtensionEnablementState::Enabled,
         disabled_reason: None,
         remediation: None,
         remediation_file: None,
@@ -3465,26 +3467,26 @@ fn ex17_entry(
     }
 }
 
-/// A fake [`ExtrasApi`] serving a scripted in-memory scope and recording the
+/// A fake [`ExtensionsApi`] serving a scripted in-memory scope and recording the
 /// add/remove edit set the tab PUTs, so the Extras tab is exercised through the
 /// loop's drive function without a live server. `unavailable` reports the surface
 /// as gated, driving the notice.
 #[derive(Default, Clone)]
-struct FakeExtrasApi {
-    enabled: Arc<Mutex<Vec<ExtraEnablementEntry>>>,
+struct FakeExtensionsApi {
+    enabled: Arc<Mutex<Vec<ExtensionEnablementEntry>>>,
     calls: Arc<Mutex<Vec<String>>>,
-    last_add: Arc<Mutex<Vec<ExtrasWithEntry>>>,
+    last_add: Arc<Mutex<Vec<ExtensionsWithEntry>>>,
     last_remove: Arc<Mutex<Vec<String>>>,
     unavailable: bool,
 }
 
-impl FakeExtrasApi {
-    fn response(&self, scope: ExtraDefaultsScope) -> ExtraDefaultsResponse {
+impl FakeExtensionsApi {
+    fn response(&self, scope: ExtensionDefaultsScope) -> ExtensionDefaultsResponse {
         // Snapshot under a single lock: locking `self.enabled` twice in one struct
         // literal would hold the first guard across the second lock (temporaries
         // live to end of statement) and deadlock the non-reentrant mutex.
         let enabled = self.enabled.lock().unwrap().clone();
-        ExtraDefaultsResponse {
+        ExtensionDefaultsResponse {
             scope: scope.to_rest(),
             workspace_id: None,
             repo_id: None,
@@ -3495,29 +3497,29 @@ impl FakeExtrasApi {
 }
 
 #[async_trait::async_trait]
-impl ExtrasApi for FakeExtrasApi {
+impl ExtensionsApi for FakeExtensionsApi {
     async fn get_extra_defaults(
         &self,
-        scope: ExtraDefaultsScope,
+        scope: ExtensionDefaultsScope,
         _scope_key: Option<String>,
-    ) -> Result<ExtraDefaultsResponse, ExtrasApiError> {
+    ) -> Result<ExtensionDefaultsResponse, ExtensionsApiError> {
         self.calls.lock().unwrap().push("get".to_string());
         if self.unavailable {
-            return Err(ExtrasApiError::Unavailable("gated".to_string()));
+            return Err(ExtensionsApiError::Unavailable("gated".to_string()));
         }
         Ok(self.response(scope))
     }
 
     async fn set_extra_defaults(
         &self,
-        add: Vec<ExtrasWithEntry>,
+        add: Vec<ExtensionsWithEntry>,
         remove: Vec<String>,
-        scope: ExtraDefaultsScope,
+        scope: ExtensionDefaultsScope,
         _scope_key: Option<String>,
-    ) -> Result<ExtraDefaultsResponse, ExtrasApiError> {
+    ) -> Result<ExtensionDefaultsResponse, ExtensionsApiError> {
         self.calls.lock().unwrap().push("set".to_string());
         if self.unavailable {
-            return Err(ExtrasApiError::Unavailable("gated".to_string()));
+            return Err(ExtensionsApiError::Unavailable("gated".to_string()));
         }
         *self.last_add.lock().unwrap() = add.clone();
         *self.last_remove.lock().unwrap() = remove.clone();
@@ -3538,17 +3540,17 @@ impl ExtrasApi for FakeExtrasApi {
     }
 }
 
-/// EX17 — the **live dashboard loop** drives the Extras tab through the `ExtrasApi`
+/// EX17 — the **live dashboard loop** drives the Extras tab through the `ExtensionsApi`
 /// seam. This exercises `dashboard_loop::drive_extras_tab_dialog` — the exact
 /// function `run_dashboard` calls after each key event / on tick — with an injected
-/// fake `ExtrasApi`, proving that: (1) entering the tab loads the per-scope defaults
+/// fake `ExtensionsApi`, proving that: (1) entering the tab loads the per-scope defaults
 /// via the seam, (2) keybinding-produced fragment edits (a toggle-off + an option
 /// override) are drained and PUT by the loop (the fake receives the add/remove set)
 /// and the model reloads, and (3) with no live context the loop degrades to the
 /// gated notice instead of crashing. Mirrors `verify_dashboard_drives_team_intent`.
 #[tokio::test]
 async fn verify_dashboard_drives_extras_intent() {
-    use ah_tui::dashboard_loop::{ExtrasContext, drive_extras_tab_dialog};
+    use ah_tui::dashboard_loop::{ExtensionsContext, drive_extras_tab_dialog};
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     let (mut log, log_path) = common::create_test_log("dashboard_drives_extras_intent");
@@ -3560,11 +3562,11 @@ async fn verify_dashboard_drives_extras_intent() {
         "Extras tab must be in SettingsTab::all() (log: {log_hint})"
     );
 
-    // A fake scope served by the injected `ExtrasApi` seam (no live server).
-    let fake = FakeExtrasApi::default();
+    // A fake scope served by the injected `ExtensionsApi` seam (no live server).
+    let fake = FakeExtensionsApi::default();
     fake.enabled.lock().unwrap().push(ex17_entry("figma-wireframing", None));
     fake.enabled.lock().unwrap().push(ex17_entry("repo-stats", None));
-    let ctx = ExtrasContext {
+    let ctx = ExtensionsContext {
         api: Arc::new(fake.clone()),
         org: "org1".to_string(),
     };

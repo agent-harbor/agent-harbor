@@ -53,7 +53,7 @@ type Story = StoryObj<typeof meta>;
 export const Extras: Story = { render: () => page('extras') };
 
 /** The Extras tab with one Extra installed. */
-export const ExtrasWithInstalled: Story = {
+export const ExtensionsWithInstalled: Story = {
   render: () => page('extras', ['figma-wireframing']),
 };
 

@@ -19,7 +19,6 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use ah_extensions as ah_extras;
 use serde_json::Value;
 
 #[path = "../../ah-extensions/tests/support/active_proxy_fixture.rs"]
@@ -63,7 +62,7 @@ fn poison_git_routing<'a>(command: &'a mut Command, decoy: &Path) -> &'a mut Com
 
 #[test]
 fn test_active_proxy_strict_schema_and_inert_install() {
-    use ah_extras::{PublisherIdentity, Registry, load_extra};
+    use ah_extensions::{PublisherIdentity, Registry, load_extension};
     use std::io::Write;
     active_proxy_log::logged("active_proxy_real_cli_probe", |log| {
         let temp = tempfile::tempdir()?;
@@ -93,12 +92,12 @@ fn test_active_proxy_strict_schema_and_inert_install() {
         assert_eq!(fs::read(&marker)?, b"executed");
         fs::remove_file(&marker)?;
         manifest.entrypoints[0].digest =
-            ah_extras::active_proxy::payload_digest(&fs::read(&probe)?);
+            ah_extensions::active_proxy::payload_digest(&fs::read(&probe)?);
         manifest.entrypoints[0].argv = vec![marker.to_string_lossy().into_owned()];
         fs::write(src.join("active/plugin.toml"), toml::to_string(&manifest)?)?;
         let registry = Registry::new(temp.path().join("market"));
         let publisher = PublisherIdentity::from_seed("probe-publisher", [83; 32]);
-        registry.publish(&load_extra(&src)?, &src, &publisher)?;
+        registry.publish(&load_extension(&src)?, &src, &publisher)?;
         let verified = registry.verify("proxy-cli", "1.0.0")?;
         assert!(!marker.exists(), "capture/publish/verify executed plugin");
         let (ok, out, err) = run_extras(
@@ -221,8 +220,8 @@ fn test_active_proxy_strict_schema_and_inert_install() {
         active_proxy_fixture::append_parts(&observer_src)?;
         fs::copy(&probe, observer_src.join("active/plugin.exe"))?;
         let mut observer = manifest.clone();
-        observer.rules[0].role = ah_extras::active_proxy::RuleRole::ObserveOriginal;
-        observer.rules[0].policy.risk_class = ah_extras::active_proxy::RiskClass::ObserveOnly;
+        observer.rules[0].role = ah_extensions::active_proxy::RuleRole::ObserveOriginal;
+        observer.rules[0].policy.risk_class = ah_extensions::active_proxy::RiskClass::ObserveOnly;
         observer.rules[0].write_set.clear();
         observer.rules[0].stages.transformer = None;
         fs::write(
@@ -266,10 +265,10 @@ fn test_active_proxy_strict_schema_and_inert_install() {
         let mut future_host = manifest.clone();
         future_host.minimum_host_version = "999.0.0".into();
         let mut wrong_platform = manifest.clone();
-        let other = if manifest.platforms[0] == ah_extras::active_proxy::Platform::LinuxX86_64 {
-            ah_extras::active_proxy::Platform::WindowsX86_64
+        let other = if manifest.platforms[0] == ah_extensions::active_proxy::Platform::LinuxX86_64 {
+            ah_extensions::active_proxy::Platform::WindowsX86_64
         } else {
-            ah_extras::active_proxy::Platform::LinuxX86_64
+            ah_extensions::active_proxy::Platform::LinuxX86_64
         };
         wrong_platform.platforms = vec![other];
         wrong_platform.entrypoints[0].platform = other;

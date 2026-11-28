@@ -30,17 +30,17 @@ import {
   type ExtensionInstallPlanResponse,
   type ExtensionPartApproval,
   type ExtensionPartType,
-  type MarketplaceExtraSummary,
-  type ExtrasListResponse,
-  type ExtraOptionsScope,
+  type MarketplaceExtensionSummary,
+  type ExtensionsListResponse,
+  type ExtensionOptionsScope,
 } from '~/lib/api';
 import { ExtensionGrants } from './ExtensionGrants';
 
 /** The scopes an install can record enablement at (EX11 fragment tiers). */
-const INSTALL_SCOPES: ExtraOptionsScope[] = ['org', 'team', 'workspace', 'repo'];
+const INSTALL_SCOPES: ExtensionOptionsScope[] = ['org', 'team', 'workspace', 'repo'];
 
 /** A one-line summary of the Extra's landed pieces, split agent vs UI. */
-function pieceSummary(extra: MarketplaceExtraSummary): {
+function pieceSummary(extra: MarketplaceExtensionSummary): {
   agent: string[];
   ui: string[];
 } {
@@ -57,7 +57,7 @@ export type MarketplaceApi = Pick<
   typeof apiClient,
   | 'browseMarketplace'
   | 'listExtras'
-  | 'setExtraDefaults'
+  | 'setExtensionDefaults'
   | 'reloadConfig'
   | 'planExtensionInstall'
   | 'installExtension'
@@ -71,10 +71,10 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
   const [catalog, { mutate: mutateCatalog, refetch: refetchCatalog }] = createResource(() =>
     api.browseMarketplace(),
   );
-  const [effective, { refetch: refetchEffective }] = createResource<ExtrasListResponse>(() =>
+  const [effective, { refetch: refetchEffective }] = createResource<ExtensionsListResponse>(() =>
     api.listExtras(),
   );
-  const [scope, setScope] = createSignal<ExtraOptionsScope>('org');
+  const [scope, setScope] = createSignal<ExtensionOptionsScope>('org');
   const [busy, setBusy] = createSignal<string | null>(null);
   const [reloading, setReloading] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
@@ -92,7 +92,7 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
     err instanceof Error ? err.message : fallback;
 
   /** Install, first step: what each part requests, for the approval screen. */
-  const handleInstall = async (extra: MarketplaceExtraSummary) => {
+  const handleInstall = async (extra: MarketplaceExtensionSummary) => {
     if (busy()) return;
     setBusy(extra.name);
     setError(null);
@@ -124,7 +124,7 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
         marketplace: catalog()?.registry ?? '',
         approvals,
       });
-      await api.setExtraDefaults({ scope: scope(), add: [{ name: pending.extension }] });
+      await api.setExtensionDefaults({ scope: scope(), add: [{ name: pending.extension }] });
       setInstalled(prev =>
         prev.includes(pending.extension) ? prev : [...prev, pending.extension],
       );
@@ -274,7 +274,7 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
             id="mp-scope"
             aria-label="Install scope"
             value={scope()}
-            onChange={event => setScope(event.currentTarget.value as ExtraOptionsScope)}
+            onChange={event => setScope(event.currentTarget.value as ExtensionOptionsScope)}
             class="rounded-lg border border-bdr bg-surface-hover px-2 py-1.5 text-sm text-primary"
           >
             <For each={INSTALL_SCOPES}>{s => <option value={s}>{s}</option>}</For>

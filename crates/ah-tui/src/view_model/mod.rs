@@ -151,7 +151,7 @@ pub use session_viewer_model::{
     SessionViewerViewModel as RecorderViewModel, StatusBarViewModel as RecorderStatusBarViewModel,
 };
 pub use settings_dialog::{
-    ActiveAgentsTabState, AgentSettingsTabState, ConfigurationScope, ExtrasTabState,
+    ActiveAgentsTabState, AgentSettingsTabState, ConfigurationScope, ExtensionsTabState,
     GeneralTabState, KeyboardShortcutsTabState, SettingsDialogState, SettingsTab,
     ShortcutEditingState,
 };

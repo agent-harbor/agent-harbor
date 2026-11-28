@@ -30,11 +30,11 @@
 
 use std::collections::BTreeMap;
 
-use ah_extras::fragment::{self, FRAGMENT_NAME};
+use ah_extensions::fragment::{self, FRAGMENT_NAME};
 use ah_local_db::{ConfigFragmentsStore, Database, FragmentScope, NewConfigFragment, TeamContext};
 use ah_rest_api_contract::{
-    ExtraDefaultsResponse, ExtraEnablementEntry, ExtraEnablementState, ExtraOptionsScope,
-    SetExtraDefaultsRequest,
+    ExtensionDefaultsResponse, ExtensionEnablementEntry, ExtensionEnablementState,
+    ExtensionOptionsScope, SetExtensionDefaultsRequest,
 };
 use axum::extract::{Query, State};
 use axum::{Extension, Json};
@@ -50,7 +50,7 @@ use crate::state::AppState;
 /// Query parameters for `GET /api/v1/extensions/defaults`.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ExtraDefaultsQuery {
+pub struct ExtensionDefaultsQuery {
     /// The scope to read (`org` | `team` | `workspace` | `repo`).
     pub scope: String,
     /// The workspace identity (`ws_<ULID>`), when the scope is `workspace`.
@@ -61,8 +61,8 @@ pub struct ExtraDefaultsQuery {
 
 /// Parse a scope token into the typed contract enum, returning a `400` for an
 /// unknown value.
-fn parse_scope(token: &str) -> ServerResult<ExtraOptionsScope> {
-    ExtraOptionsScope::parse(token)
+fn parse_scope(token: &str) -> ServerResult<ExtensionOptionsScope> {
+    ExtensionOptionsScope::parse(token)
         .ok_or_else(|| ServerError::BadRequest(format!("unknown extras-defaults scope '{token}'")))
 }
 
@@ -89,18 +89,18 @@ fn principal_is_admin(principal: &AuthenticatedTenantPrincipal) -> bool {
 /// repo key is the numeric repo id stringified.
 async fn resolve_scope(
     state: &AppState,
-    scope: ExtraOptionsScope,
+    scope: ExtensionOptionsScope,
     team_ctx: &TeamContext,
     workspace_id: Option<&str>,
     repo_id: Option<i64>,
 ) -> ServerResult<(FragmentScope, String)> {
     match scope {
-        ExtraOptionsScope::Org => Ok((FragmentScope::Org, String::new())),
-        ExtraOptionsScope::Team => Ok((
+        ExtensionOptionsScope::Org => Ok((FragmentScope::Org, String::new())),
+        ExtensionOptionsScope::Team => Ok((
             FragmentScope::Team,
             team_ctx.team().map(|t| t.as_str().to_string()).unwrap_or_default(),
         )),
-        ExtraOptionsScope::Workspace => {
+        ExtensionOptionsScope::Workspace => {
             let uid = workspace_id.ok_or_else(|| {
                 ServerError::BadRequest("scope=workspace requires workspaceId".to_string())
             })?;
@@ -109,7 +109,7 @@ async fn resolve_scope(
                     .await?;
             Ok((FragmentScope::Workspace, workspace.uid))
         }
-        ExtraOptionsScope::Repo => {
+        ExtensionOptionsScope::Repo => {
             let id = repo_id
                 .ok_or_else(|| ServerError::BadRequest("scope=repo requires repoId".to_string()))?;
             Ok((FragmentScope::Repo, id.to_string()))
@@ -143,18 +143,18 @@ fn options_map(entry: &Value) -> Option<BTreeMap<String, String>> {
 /// Build one enablement entry from an Extra's per-extra object in an
 /// `extras`-rooted document. A `disabled = true` marker (EX16) surfaces the
 /// remediation the WebUI renders as a disabled card.
-fn entry_from_value(name: &str, entry: &Value) -> ExtraEnablementEntry {
+fn entry_from_value(name: &str, entry: &Value) -> ExtensionEnablementEntry {
     let disabled = entry.get("disabled").and_then(|d| d.as_bool()).unwrap_or(false);
-    ExtraEnablementEntry {
+    ExtensionEnablementEntry {
         name: name.to_string(),
         // Title / affects_sessions are catalog-manifest facts, not config keys;
         // they are surfaced by the enablement-list endpoint, not the fragment.
         title: str_field(entry, "title"),
         affects_sessions: None,
         state: if disabled {
-            ExtraEnablementState::Disabled
+            ExtensionEnablementState::Disabled
         } else {
-            ExtraEnablementState::Enabled
+            ExtensionEnablementState::Enabled
         },
         disabled_reason: str_field(entry, "disabled-reason"),
         remediation: str_field(entry, "remediation"),
@@ -168,7 +168,7 @@ fn entry_from_value(name: &str, entry: &Value) -> ExtraEnablementEntry {
 /// with `enabled = true` (the enabled set) plus every `disabled = true` marker
 /// (EX16 — never silently omitted). Works on a single scope fragment (the
 /// at-scope set) and on the merged document (the effective UNION) alike.
-fn document_entries(document: &Value) -> Vec<ExtraEnablementEntry> {
+fn document_entries(document: &Value) -> Vec<ExtensionEnablementEntry> {
     let mut out = Vec::new();
     if let Some(obj) = document.get("extensions").and_then(|e| e.as_object()) {
         for (name, entry) in obj {
@@ -196,16 +196,16 @@ fn db_only_paths() -> config_core::paths::Paths {
     }
 }
 
-/// Assemble the [`ExtraDefaultsResponse`] for a scope: the at-scope enabled set
+/// Assemble the [`ExtensionDefaultsResponse`] for a scope: the at-scope enabled set
 /// (from the single scope fragment) + the computed effective UNION (from the
 /// merged database configuration). Shared by GET (read) and PUT (re-read).
 async fn build_defaults_response(
     state: &AppState,
     team_ctx: &TeamContext,
-    scope: ExtraOptionsScope,
+    scope: ExtensionOptionsScope,
     workspace_id: Option<&str>,
     repo_id: Option<i64>,
-) -> ServerResult<ExtraDefaultsResponse> {
+) -> ServerResult<ExtensionDefaultsResponse> {
     let db: &Database = state.db.as_ref();
     let org_id = team_ctx.org_id().as_str().to_string();
     let (frag_scope, scope_key) =
@@ -227,7 +227,8 @@ async fn build_defaults_response(
     let paths = db_only_paths();
     // The workspace layer applies only when the scope read is the workspace's:
     // `scope_key` is then its validated identity.
-    let workspace_key = matches!(scope, ExtraOptionsScope::Workspace).then_some(scope_key.as_str());
+    let workspace_key =
+        matches!(scope, ExtensionOptionsScope::Workspace).then_some(scope_key.as_str());
     let repo_key = repo_id.map(|id| id.to_string());
     let selectors = DbLayerSelectors {
         org_id: &org_id,
@@ -240,10 +241,10 @@ async fn build_defaults_response(
     })?;
     let effective = document_entries(&resolved.json);
 
-    Ok(ExtraDefaultsResponse {
+    Ok(ExtensionDefaultsResponse {
         scope,
-        workspace_id: matches!(scope, ExtraOptionsScope::Workspace).then(|| scope_key.clone()),
-        repo_id: matches!(scope, ExtraOptionsScope::Repo).then_some(repo_id).flatten(),
+        workspace_id: matches!(scope, ExtensionOptionsScope::Workspace).then(|| scope_key.clone()),
+        repo_id: matches!(scope, ExtensionOptionsScope::Repo).then_some(repo_id).flatten(),
         enabled,
         effective: Some(effective),
     })
@@ -263,7 +264,7 @@ async fn build_defaults_response(
         ("repoId" = Option<i64>, Query, description = "The repo id, when scope=repo")
     ),
     responses(
-        (status = 200, description = "The scope's enabled set + the effective union", body = ExtraDefaultsResponse),
+        (status = 200, description = "The scope's enabled set + the effective union", body = ExtensionDefaultsResponse),
         (status = 400, description = "Unknown scope or a missing required selector")
     ),
     tag = "extras"
@@ -271,8 +272,8 @@ async fn build_defaults_response(
 pub async fn get_extra_defaults(
     Extension(team_ctx): Extension<TeamContext>,
     State(state): State<AppState>,
-    Query(query): Query<ExtraDefaultsQuery>,
-) -> ServerResult<Json<ExtraDefaultsResponse>> {
+    Query(query): Query<ExtensionDefaultsQuery>,
+) -> ServerResult<Json<ExtensionDefaultsResponse>> {
     let scope = parse_scope(&query.scope)?;
     let resp = build_defaults_response(
         &state,
@@ -297,9 +298,9 @@ pub async fn get_extra_defaults(
 #[utoipa::path(
     put,
     path = "/api/v1/extensions/defaults",
-    request_body = SetExtraDefaultsRequest,
+    request_body = SetExtensionDefaultsRequest,
     responses(
-        (status = 200, description = "The updated scope set + effective union", body = ExtraDefaultsResponse),
+        (status = 200, description = "The updated scope set + effective union", body = ExtensionDefaultsResponse),
         (status = 400, description = "Unknown scope or a missing required selector"),
         (status = 403, description = "Caller is not an administrator")
     ),
@@ -309,8 +310,8 @@ pub async fn set_extra_defaults(
     Extension(team_ctx): Extension<TeamContext>,
     Extension(principal): Extension<AuthenticatedTenantPrincipal>,
     State(state): State<AppState>,
-    Json(req): Json<SetExtraDefaultsRequest>,
-) -> ServerResult<Json<ExtraDefaultsResponse>> {
+    Json(req): Json<SetExtensionDefaultsRequest>,
+) -> ServerResult<Json<ExtensionDefaultsResponse>> {
     if !principal_is_admin(&principal) {
         // Audit-log the refusal (mirrors the config-reload denial posture)
         // before returning 403, so a non-admin write attempt is durably recorded.
@@ -413,8 +414,8 @@ pub async fn set_extra_defaults(
 pub(crate) async fn extension_listing(
     state: &AppState,
     team_ctx: &TeamContext,
-) -> ServerResult<ah_rest_api_contract::ExtrasListResponse> {
-    use ah_extras::store::ExtensionStore as _;
+) -> ServerResult<ah_rest_api_contract::ExtensionsListResponse> {
+    use ah_extensions::store::ExtensionStore as _;
 
     let db: &Database = state.db.as_ref();
     let org_id = team_ctx.org_id().as_str().to_string();
@@ -452,7 +453,7 @@ pub(crate) async fn extension_listing(
             .map_err(|err| {
                 ServerError::Internal(format!("failed to resolve effective config: {err}"))
             })?;
-    let effective: BTreeMap<String, ExtraEnablementEntry> = document_entries(&resolved.json)
+    let effective: BTreeMap<String, ExtensionEnablementEntry> = document_entries(&resolved.json)
         .into_iter()
         .map(|entry| (entry.name.clone(), entry))
         .collect();
@@ -463,20 +464,20 @@ pub(crate) async fn extension_listing(
     let provenance = config_core::load_all(&paths, None)
         .map_err(|err| ServerError::Internal(format!("failed to load configuration: {err}")))?
         .provenance;
-    let host = ah_extras::manage::effective_default(&provenance);
-    let installed = ah_extras::manage::installed_extras();
+    let host = ah_extensions::manage::effective_default(&provenance);
+    let installed = ah_extensions::manage::installed_extensions();
 
     // The manifests: the installed store and the built-ins (blocking reads).
     let manifests = tokio::task::spawn_blocking(|| {
         let store = super::connector_catalog::served_extension_store();
         let mut names: std::collections::BTreeSet<String> =
-            ah_extras::manage::installed_extras().into_iter().collect();
+            ah_extensions::manage::installed_extensions().into_iter().collect();
         names.extend(store.builtins().entries().map(|entry| entry.name.clone()));
         names
             .into_iter()
             .filter_map(|name| {
                 let dir = store.extension_dir(&name)?;
-                let extra = ah_extras::load_extra(&dir).ok()?;
+                let extra = ah_extensions::load_extension(&dir).ok()?;
                 Some((name, extra))
             })
             .collect::<BTreeMap<_, _>>()
@@ -503,8 +504,8 @@ pub(crate) async fn extension_listing(
                 scopes.push("host".to_string());
             }
             let state = match entry.map(|entry| entry.state) {
-                Some(ExtraEnablementState::Disabled) => "disabled",
-                Some(ExtraEnablementState::Enabled) => "enabled",
+                Some(ExtensionEnablementState::Disabled) => "disabled",
+                Some(ExtensionEnablementState::Enabled) => "enabled",
                 None if host_enabled => "enabled",
                 None => "available",
             };
@@ -532,7 +533,7 @@ pub(crate) async fn extension_listing(
             }
         })
         .collect();
-    Ok(ah_rest_api_contract::ExtrasListResponse {
+    Ok(ah_rest_api_contract::ExtensionsListResponse {
         extensions,
         default: host.effective,
         installed,

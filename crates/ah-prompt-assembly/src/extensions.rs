@@ -14,9 +14,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use ah_extensions::enablement::ExtraFacts;
+use ah_extensions::enablement::ExtensionFacts;
 use ah_extensions::store::{ExtensionStore, ref_name};
-use ah_extensions::{ExtraManifest, VersionIdentity};
+use ah_extensions::{ExtensionManifest, VersionIdentity};
 use anyhow::Context as _;
 
 use crate::snapshot::ExtensionVersion;
@@ -29,7 +29,7 @@ pub struct AssemblyExtension {
     /// The directory it was loaded from (prompt programs run from here).
     pub dir: PathBuf,
     /// Its manifest.
-    pub manifest: ExtraManifest,
+    pub manifest: ExtensionManifest,
     /// The option overrides for it: stored `extensions.<name>.options.<key>`
     /// values with any per-task selections on top. Declared defaults are
     /// applied at assembly, and only for an Extension that contributes text.
@@ -181,7 +181,7 @@ pub fn load_extensions(
 /// plus any launch-time additions and removals for the role.
 ///
 /// A role-named Extension that does not affect sessions is not eligible and is
-/// reported back, as `ah_extensions::role::resolve_role_extras` does.
+/// reported back, as `ah_extensions::role::resolve_role_extensions` does.
 pub fn role_extension_set(
     role: &str,
     task_set: &[String],
@@ -189,7 +189,7 @@ pub fn role_extension_set(
     extra_additions: &[String],
     extra_removals: &[String],
     store: &dyn ExtensionStore,
-) -> ah_extensions::role::ResolvedRoleExtras {
+) -> ah_extensions::role::ResolvedRoleExtensions {
     let configured = ah_extensions::role::configured_role_extras(config)
         .remove(role)
         .unwrap_or_default();
@@ -197,7 +197,7 @@ pub fn role_extension_set(
     additions.extend(extra_additions.iter().cloned());
     let mut removals = configured.removals().to_vec();
     removals.extend(extra_removals.iter().cloned());
-    ah_extensions::role::resolve_role_extras(role, task_set, &additions, &removals, |name| {
-        ExtraFacts::from_store(store, name)
+    ah_extensions::role::resolve_role_extensions(role, task_set, &additions, &removals, |name| {
+        ExtensionFacts::from_store(store, name)
     })
 }

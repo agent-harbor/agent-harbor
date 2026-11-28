@@ -7,7 +7,7 @@
 //! posture.
 //!
 //! Drives the SAME shared launch-path resolver the CLI runs
-//! (`ah_extras::resolve_enablement`, which `crates/ah-extras/src/enablement.rs`
+//! (`ah_extensions::resolve_enablement`, which `crates/ah-extras/src/enablement.rs`
 //! documents as the one definition the CLI, the launch path, and the REST server
 //! share) over a merged `extensions` fragment produced by the EX16 removal → disabled
 //! transition (org sets + pins `disabled`, retaining `enabled`), then threads the
@@ -21,10 +21,11 @@ use ah_cli::role_extras::{
     collect_role_extras, resolve_launch_role_extras, review_agents_from_json,
     session_loop_roles_from_json,
 };
-use ah_extensions as ah_extras;
-use ah_extras::enablement::{ExtraFacts, resolve_enablement};
-use ah_extras::fragment::{ExtrasFragment, FRAGMENT_NAME};
-use ah_extras::{Extra, InMemoryEntitlementSource, RemovalRemediation, apply_removed_disabled};
+use ah_extensions::enablement::{ExtensionFacts, resolve_enablement};
+use ah_extensions::fragment::{ExtensionsFragment, FRAGMENT_NAME};
+use ah_extensions::{
+    Extension, InMemoryEntitlementSource, RemovalRemediation, apply_removed_disabled,
+};
 use config_core::paths::Paths;
 use config_core::{InjectedLayer, Scope, load_all_with_injected};
 use tempfile::TempDir;
@@ -49,8 +50,8 @@ fn verify_disabled_session_extra_not_injected() {
     const LIVE: &str = "repo-stats";
 
     // A real session-affecting manifest for the classifier (skills → affects_sessions).
-    fn skill(name: &str) -> Extra {
-        Extra::from_str(&format!(
+    fn skill(name: &str) -> Extension {
+        Extension::from_str(&format!(
             "name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"a skill extra\"\n\
              [[skills]]\npath = \"skills/{name}.md\"\n"
         ))
@@ -63,7 +64,7 @@ fn verify_disabled_session_extra_not_injected() {
     // ── The org fragment after an EX16 removal → disabled transition ─────────
     // The org had both Extras enabled; an admin removed `figma-bridge`, which set +
     // pinned `disabled` (with remediation) while retaining the enabling key.
-    let mut org = ExtrasFragment::new();
+    let mut org = ExtensionsFragment::new();
     org.set_enabled(DISABLED, true).set_enabled(LIVE, true);
     let (mut document, mut enforced) = org.into_parts();
     apply_removed_disabled(
@@ -82,7 +83,7 @@ fn verify_disabled_session_extra_not_injected() {
 
     // A higher-precedence repo layer tries to re-enable the removed Extra — the org
     // pin must keep it disabled through the merge (no resurrection).
-    let mut repo = ExtrasFragment::new();
+    let mut repo = ExtensionsFragment::new();
     repo.set_enabled(DISABLED, true);
     let repo_layer = repo.into_injected_layer(Scope::DbRepo);
 
@@ -93,10 +94,10 @@ fn verify_disabled_session_extra_not_injected() {
     assert_eq!(resolved.json["extensions"][DISABLED]["disabled"], true);
 
     // ── Resolve the launch effective set via the shared resolver ────────────
-    let classify = |name: &str| -> Option<ExtraFacts> {
+    let classify = |name: &str| -> Option<ExtensionFacts> {
         match name {
-            DISABLED => Some(ExtraFacts::from_manifest(&disabled_extra.manifest)),
-            LIVE => Some(ExtraFacts::from_manifest(&live_extra.manifest)),
+            DISABLED => Some(ExtensionFacts::from_manifest(&disabled_extra.manifest)),
+            LIVE => Some(ExtensionFacts::from_manifest(&live_extra.manifest)),
             _ => None,
         }
     };

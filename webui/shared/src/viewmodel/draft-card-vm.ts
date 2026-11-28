@@ -44,7 +44,7 @@ import type {
   DraftRepository,
 } from '../components/task-feed/draft/draftCardUtils.js';
 import type {
-  LaunchExtraOption,
+  LaunchExtensionOption,
   LaunchOptions,
   LaunchFleetSource,
   LaunchAccountSource,
@@ -421,7 +421,7 @@ export interface DraftCardViewProps {
    * offered Extra is available, which degrades to the modal simply not rendering
    * the Extras section.
    */
-  launchExtras: LaunchExtraOption[];
+  launchExtras: LaunchExtensionOption[];
 
   /**
    * The fleet targets the launch dialog offers (Self-Hosted-Fleet M14);
@@ -555,7 +555,7 @@ export interface DraftCardVMConfig {
    * Optional — defaults to an empty list (the modal simply omits the Extras
    * section) so a caller that does not surface Extras keeps working unchanged.
    */
-  launchExtras?: LaunchExtraOption[];
+  launchExtras?: LaunchExtensionOption[];
 
   /** The fleet targets the launch dialog offers (Self-Hosted-Fleet M14). */
   launchFleet?: LaunchFleetSource;
@@ -802,7 +802,7 @@ export class DraftCardVM {
   // -- Launch options (EX13/EX17 per-task Extras) --
 
   /** Session-affecting Extras offered as per-task toggles in the launch dialog. */
-  get launchExtras(): LaunchExtraOption[] {
+  get launchExtras(): LaunchExtensionOption[] {
     return this.config.launchExtras ?? [];
   }
 
@@ -927,7 +927,7 @@ export interface DraftCardVMFactoryOptions {
   onRemove: () => void;
 
   /** Session-affecting Extras offered as per-task toggles in the launch dialog. */
-  launchExtras?: LaunchExtraOption[];
+  launchExtras?: LaunchExtensionOption[];
 
   /** Called when the launch dialog is applied (carries the per-task Extras). */
   onApplyLaunchOptions?: (options: LaunchOptions) => void;

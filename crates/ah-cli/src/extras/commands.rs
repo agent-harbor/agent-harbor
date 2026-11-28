@@ -3,7 +3,7 @@
 
 //! `ah extensions <SUBCOMMAND>` — manage Extras and the declared/default set.
 //!
-//! Thin argv + rendering layer over [`ah_extras::manage`], which holds the
+//! Thin argv + rendering layer over [`ah_extensions::manage`], which holds the
 //! shared (CLI + REST) logic.
 #![allow(clippy::disallowed_methods)] // CLI is allowed to print to stdout/stderr
 
@@ -14,8 +14,9 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::json;
 
-use ah_extras::manage::{self, ExtrasScope, MutationOutcome, TrustPolicy};
-use ah_extras::{ExtraRef, OrgContext, PublisherIdentity, RevocationList, load_extra};
+use ah_extensions::manage::{self, ExtensionsScope, MutationOutcome, TrustPolicy};
+use ah_extensions::store::ExtensionStore as _;
+use ah_extensions::{ExtensionRef, OrgContext, PublisherIdentity, RevocationList, load_extension};
 
 use crate::config::ConfigResult;
 
@@ -45,7 +46,7 @@ fn confirm_unsigned_install(
         return Ok(());
     }
     // Unknown/unloadable source is treated as privileged (fail-safe).
-    let privileged = load_extra(from).map(|e| e.is_privileged()).unwrap_or(true);
+    let privileged = load_extension(from).map(|e| e.is_privileged()).unwrap_or(true);
     if !privileged {
         return Ok(());
     }
@@ -81,20 +82,22 @@ fn revoke(
     reason: Option<String>,
     json: bool,
 ) -> Result<()> {
-    let reference: ExtraRef = spec
+    let reference: ExtensionRef = spec
         .parse()
         .map_err(|err| anyhow::anyhow!("invalid Extra reference '{spec}': {err}"))?;
     let version = reference.version.clone().ok_or_else(|| {
         anyhow::anyhow!("revoke requires a pinned version: `ah extensions revoke <NAME@VERSION>`")
     })?;
-    let dir = marketplace.map(PathBuf::from).unwrap_or_else(ah_extras::extras_store_root);
+    let dir = marketplace
+        .map(PathBuf::from)
+        .unwrap_or_else(ah_extensions::extensions_store_root);
     let list = RevocationList::revoke_and_save(&dir, &reference.name, &version, None, reason)?;
     if json {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "revoked": format!("{}@{}", reference.name, version),
-                "revocationsFile": dir.join(ah_extras::revocation::REVOCATIONS_FILE).display().to_string(),
+                "revocationsFile": dir.join(ah_extensions::revocation::REVOCATIONS_FILE).display().to_string(),
                 "total": list.revocations.len(),
             }))?
         );
@@ -105,14 +108,14 @@ fn revoke(
         );
         println!(
             "  recorded in: {}",
-            dir.join(ah_extras::revocation::REVOCATIONS_FILE).display()
+            dir.join(ah_extensions::revocation::REVOCATIONS_FILE).display()
         );
     }
     Ok(())
 }
 
 /// The config scope an `add`/`remove` edits, as a clap `ValueEnum`. Maps to the
-/// crate-shared [`ExtrasScope`]; the workspace scopes (`repo`/`repo-user`) are
+/// crate-shared [`ExtensionsScope`]; the workspace scopes (`repo`/`repo-user`) are
 /// untrusted and surface the EX3 policy floor.
 #[derive(Debug, Clone, Copy, ValueEnum, Default)]
 pub enum ScopeArg {
@@ -125,28 +128,28 @@ pub enum ScopeArg {
     RepoUser,
 }
 
-impl From<ScopeArg> for ExtrasScope {
+impl From<ScopeArg> for ExtensionsScope {
     fn from(scope: ScopeArg) -> Self {
         match scope {
-            ScopeArg::User => ExtrasScope::User,
-            ScopeArg::Repo => ExtrasScope::Repo,
-            ScopeArg::RepoUser => ExtrasScope::RepoUser,
+            ScopeArg::User => ExtensionsScope::User,
+            ScopeArg::Repo => ExtensionsScope::Repo,
+            ScopeArg::RepoUser => ExtensionsScope::RepoUser,
         }
     }
 }
 
 #[derive(Debug, Clone, Args)]
-pub struct ExtrasArgs {
+pub struct ExtensionsArgs {
     /// Emit JSON instead of human output
     #[arg(long)]
     pub json: bool,
 
     #[command(subcommand)]
-    pub command: ExtrasCommands,
+    pub command: ExtensionsCommands,
 }
 
 #[derive(Debug, Clone, Subcommand)]
-pub enum ExtrasCommands {
+pub enum ExtensionsCommands {
     /// List available and default-enabled Extensions (installed and built-in),
     /// each with its enablement state and where it comes from.
     List {
@@ -288,32 +291,32 @@ pub enum ExtrasCommands {
     Grants(super::grants::GrantsArgs),
 }
 
-impl ExtrasArgs {
+impl ExtensionsArgs {
     /// Execute the extras command set.
     pub async fn run(self, config: &ConfigResult) -> Result<()> {
         let json = self.json;
         match self.command {
-            ExtrasCommands::List { category } => list_extras(config, category.as_deref(), json),
-            ExtrasCommands::Enable(args) => args.run(config, true, json),
-            ExtrasCommands::Disable(args) => args.run(config, false, json),
-            ExtrasCommands::Info { name } => info_extra(config, &name, json),
-            ExtrasCommands::Grants(args) => args.run(config, json).await,
-            ExtrasCommands::Options(args) => args.run(config, json).await,
-            ExtrasCommands::ConnectorGateway(args) => {
+            ExtensionsCommands::List { category } => list_extras(config, category.as_deref(), json),
+            ExtensionsCommands::Enable(args) => args.run(config, true, json),
+            ExtensionsCommands::Disable(args) => args.run(config, false, json),
+            ExtensionsCommands::Info { name } => info_extra(config, &name, json),
+            ExtensionsCommands::Grants(args) => args.run(config, json).await,
+            ExtensionsCommands::Options(args) => args.run(config, json).await,
+            ExtensionsCommands::ConnectorGateway(args) => {
                 let status = args.run(config).await?;
                 if !status.success() {
                     anyhow::bail!("the connector's MCP server exited with {status}");
                 }
                 Ok(())
             }
-            ExtrasCommands::ConnectorCall(args) => {
+            ExtensionsCommands::ConnectorCall(args) => {
                 let status = args.run().await?;
                 if !status.success() {
                     anyhow::bail!("the approved call's connector server exited with {status}");
                 }
                 Ok(())
             }
-            ExtrasCommands::Add {
+            ExtensionsCommands::Add {
                 name,
                 from,
                 scope,
@@ -334,7 +337,7 @@ impl ExtrasArgs {
                 report_mutation(scope, &name, "added to", &outcome, json);
                 Ok(())
             }
-            ExtrasCommands::Remove { name, scope, purge } => {
+            ExtensionsCommands::Remove { name, scope, purge } => {
                 let default = manage::remove_extra(&config.paths, &name, scope.into(), purge)?;
                 report_mutation(
                     scope,
@@ -349,7 +352,7 @@ impl ExtrasArgs {
                 );
                 Ok(())
             }
-            ExtrasCommands::Install {
+            ExtensionsCommands::Install {
                 spec,
                 from,
                 marketplace,
@@ -363,7 +366,7 @@ impl ExtrasArgs {
                 // source is signature-verified before install (trusted), so no
                 // confirm gate is needed there.
                 if let Some(from) = from.as_deref() {
-                    let name = ah_extras::store::ref_name(&spec);
+                    let name = ah_extensions::store::ref_name(&spec);
                     confirm_unsigned_install(&name, from, &policy, yes)?;
                 }
                 let outcome = manage::install_extra(
@@ -377,12 +380,12 @@ impl ExtrasArgs {
                 report_mutation(scope, &spec, "installed and added to", &outcome, json);
                 Ok(())
             }
-            ExtrasCommands::Revoke {
+            ExtensionsCommands::Revoke {
                 spec,
                 marketplace,
                 reason,
             } => revoke(&spec, marketplace.as_deref(), reason, json),
-            ExtrasCommands::Publish {
+            ExtensionsCommands::Publish {
                 path,
                 org_internal,
                 marketplace,
@@ -395,7 +398,7 @@ impl ExtrasArgs {
                 requester,
                 json,
             ),
-            ExtrasCommands::SitePack(command) => command.run(&repo_root(config), json).await,
+            ExtensionsCommands::SitePack(command) => command.run(&repo_root(config), json).await,
         }
     }
 }
@@ -424,7 +427,8 @@ fn publish(
     let requester = requester
         .unwrap_or_else(|| std::env::var("USER").unwrap_or_else(|_| "local-developer".to_string()));
     let org = OrgContext::load(&repo_root)?;
-    let publisher = PublisherIdentity::load_or_create(&ah_extras::extras_store_root(), &requester)?;
+    let publisher =
+        PublisherIdentity::load_or_create(&ah_extensions::extensions_store_root(), &requester)?;
 
     let (target, registry_root) = if org_internal {
         (
@@ -440,8 +444,8 @@ fn publish(
         (manage::PublishTarget::Outward, root)
     };
 
-    let audit = ah_extras::audit::JsonlAuditSink::new(
-        ah_extras::extras_store_root().join("publish-audit.jsonl"),
+    let audit = ah_extensions::audit::JsonlAuditSink::new(
+        ah_extensions::extensions_store_root().join("publish-audit.jsonl"),
     );
     let outcome = manage::publish_extra(
         manage::PublishRequest {
@@ -494,13 +498,11 @@ struct ListedExtension {
 }
 
 fn list_extras(config: &ConfigResult, category: Option<&str>, json: bool) -> Result<()> {
-    use ah_extras::store::ExtensionStore as _;
-
     if let Some(category) = category {
-        if !ah_extras::schema::REGISTERED_CATEGORIES.contains(&category) {
+        if !ah_extensions::schema::REGISTERED_CATEGORIES.contains(&category) {
             bail!(
                 "unknown category '{category}' (registered categories: {})",
-                ah_extras::schema::REGISTERED_CATEGORIES.join(", ")
+                ah_extensions::schema::REGISTERED_CATEGORIES.join(", ")
             );
         }
     }
@@ -512,7 +514,7 @@ fn list_extras(config: &ConfigResult, category: Option<&str>, json: bool) -> Res
         &store,
     );
     let describe = crate::extras_resolve::scope_describer(config);
-    let installed_names = manage::installed_extras();
+    let installed_names = manage::installed_extensions();
     let mut rows: Vec<ListedExtension> = Vec::new();
     let mut names: std::collections::BTreeSet<String> = installed_names.iter().cloned().collect();
     names.extend(store.builtins().entries().map(|entry| entry.name.clone()));
@@ -528,7 +530,7 @@ fn list_extras(config: &ConfigResult, category: Option<&str>, json: bool) -> Res
         let Some(dir) = store.extension_dir(name) else {
             continue;
         };
-        let manifest = match load_extra(&dir) {
+        let manifest = match load_extension(&dir) {
             Ok(extra) => extra.manifest,
             Err(error) => {
                 eprintln!("warning: Extension '{name}' could not be loaded: {error}");
@@ -547,7 +549,7 @@ fn list_extras(config: &ConfigResult, category: Option<&str>, json: bool) -> Res
             provides: manifest.provides.clone(),
             site_packs: manifest.site_packs.iter().map(|pack| pack.name.clone()).collect(),
             enabled: effective.contains(name),
-            origin: ah_extras::enablement::describe_enablement_origin(
+            origin: ah_extensions::enablement::describe_enablement_origin(
                 name,
                 &config.provenance,
                 &[],
@@ -654,14 +656,15 @@ fn list_extras(config: &ConfigResult, category: Option<&str>, json: bool) -> Res
 }
 
 fn info_extra(config: &ConfigResult, name: &str, json: bool) -> Result<()> {
-    use ah_extras::store::ExtensionStore as _;
     // Installed Extensions first, then the built-ins ("installed by default").
     let store = crate::extras_resolve::resolution_store(config);
     let info = match store.extension_dir(name) {
-        Some(dir) => manage::ExtraInfoData::from_extra(&load_extra(&dir).with_context(|| {
-            format!("failed to load Extension '{name}' from {}", dir.display())
-        })?),
-        None => manage::extra_info(name)?,
+        Some(dir) => {
+            manage::ExtensionInfoData::from_extra(&load_extension(&dir).with_context(|| {
+                format!("failed to load Extension '{name}' from {}", dir.display())
+            })?)
+        }
+        None => manage::extension_info(name)?,
     };
 
     if json {
@@ -739,8 +742,8 @@ fn info_extra(config: &ConfigResult, name: &str, json: bool) -> Result<()> {
         let response_request = if part.requests.iter().any(|request| {
             matches!(
                 request.name,
-                ah_extras::capability::CapabilityName::ToolArgumentsWrite
-                    | ah_extras::capability::CapabilityName::ResponseTextWrite
+                ah_extensions::capability::CapabilityName::ToolArgumentsWrite
+                    | ah_extensions::capability::CapabilityName::ResponseTextWrite
             )
         }) {
             "response-mutation"
@@ -765,7 +768,7 @@ fn report_mutation(
     outcome: &MutationOutcome,
     json: bool,
 ) {
-    let scope: ExtrasScope = scope.into();
+    let scope: ExtensionsScope = scope.into();
     if let Some(warning) = &outcome.trust_warning {
         eprintln!("warning: {warning}");
     }

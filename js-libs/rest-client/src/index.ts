@@ -82,13 +82,13 @@ export type {
   LeaderPreference,
   FleetConfig,
   // Extras management types (EX5)
-  ExtraMcpServerInfo,
-  ExtraCredentialInfo,
-  ExtraInfo,
-  ExtrasListResponse,
+  ExtensionMcpServerInfo,
+  ExtensionCredentialInfo,
+  ExtensionInfo,
+  ExtensionsListResponse,
   ExtensionListing,
-  AddExtraRequest,
-  ExtrasMutationResponse,
+  AddExtensionRequest,
+  ExtensionsMutationResponse,
   ExtensionPartType,
   CapabilityAccessDocument,
   ExtensionInstallPlanRequest,
@@ -103,7 +103,7 @@ export type {
   ExtensionApprovalsRequest,
   ExtensionRevokeRequest,
   // Marketplace catalog browse types (D10)
-  MarketplaceExtraSummary,
+  MarketplaceExtensionSummary,
   MarketplaceBrowseResponse,
   // Task types
   CreateTaskRequest,
@@ -855,19 +855,19 @@ export type {
   AttachmentRole,
   DowngradeParticipantRequest,
   // EX13 — per-Extra options schema + editor surface
-  ExtraOptionType,
-  ExtraOptionSchema,
-  ExtraOptionsScope,
-  SetExtraOptionsRequest,
-  ExtraOptionsResponse,
-  ExtrasWithEntry,
-  ExtrasRequest,
+  ExtensionOptionType,
+  ExtensionOptionSchema,
+  ExtensionOptionsScope,
+  SetExtensionOptionsRequest,
+  ExtensionOptionsResponse,
+  ExtensionsWithEntry,
+  ExtensionsRequest,
   // EX16 — disabled-extra state & remediation
-  ExtraEnablementState,
-  ExtraEnablementEntry,
+  ExtensionEnablementState,
+  ExtensionEnablementEntry,
   // EX17 — per-scope default editors + general config reload
-  ExtraDefaultsResponse,
-  SetExtraDefaultsRequest,
+  ExtensionDefaultsResponse,
+  SetExtensionDefaultsRequest,
   MarketplaceCatalogEntry,
   MarketplaceReloadDiff,
   MarketplaceReloadDisabled,
@@ -997,12 +997,12 @@ export {
   remediationMarkdown,
   buildDisabledCard,
 } from './extras-disabled-card.js';
-export type { ExtraStateBadge, DisabledExtraCard } from './extras-disabled-card.js';
+export type { ExtensionStateBadge, DisabledExtensionCard } from './extras-disabled-card.js';
 
 // EX13 — the schema-driven options form model (settings + launch dialogs)
 export {
   buildOptionsForm,
-  validateExtraOptions,
+  validateExtensionOptions,
   isOptionsValid,
   resolveEffectiveOptions,
 } from './extras-options-form.js';

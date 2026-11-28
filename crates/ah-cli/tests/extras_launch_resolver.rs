@@ -3,7 +3,7 @@
 
 //! EX12/EX13/EX14 LIVE launch wiring: the `ah` CLI local launch path resolves the
 //! effective Extra set through the EX12 enablement resolver
-//! (`ah_extras::resolve_enablement`, surfaced on the launch seam as
+//! (`ah_extensions::resolve_enablement`, surfaced on the launch seam as
 //! `ah_cli::agent::extras_launch::resolve_launch_enablement`) — OFF the EX3
 //! `[extensions] default` array/floor model — and threads the per-task option map
 //! (EX13) and per-role sets (EX14) into the materialized artifacts.
@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 
 use ah_agents::traits::AgentLaunchConfig;
 use ah_cli::agent::extras_launch::{
-    DirExtraStore, build_launch_option_overrides, materialize_and_apply_with_options,
+    DirExtensionStore, build_launch_option_overrides, materialize_and_apply_with_options,
     materialize_role_extras, resolve_launch_enablement,
 };
 use ah_cli::agent::extras_remote::{
@@ -38,9 +38,8 @@ use ah_cli::role_extras::{
     session_loop_roles_from_json,
 };
 use ah_domain_types::AgentSoftware;
-use ah_extensions as ah_extras;
-use ah_extras::enablement::ExtraFacts;
-use ah_extras::{InMemoryEntitlementSource, RevocationList, load_extra};
+use ah_extensions::enablement::ExtensionFacts;
+use ah_extensions::{InMemoryEntitlementSource, RevocationList, load_extension};
 
 /// A Claude build the translator's capability facet verifies for skills.
 const VERSION: &str = "Claude Code 2.1.137";
@@ -138,7 +137,7 @@ fn verify_live_launch_uses_enablement_resolver_with_options_and_roles() {
         }
     });
 
-    let store = DirExtraStore::new(vec![store_root.clone()]);
+    let store = DirExtensionStore::new(vec![store_root.clone()]);
     let revocations = RevocationList::empty();
     let entitlement = InMemoryEntitlementSource::new();
 
@@ -240,10 +239,10 @@ fn verify_live_launch_uses_enablement_resolver_with_options_and_roles() {
     )
     .expect("role selection is well-formed");
 
-    let facts = |name: &str| -> Option<ExtraFacts> {
+    let facts = |name: &str| -> Option<ExtensionFacts> {
         let dir = store.extra_dir(name)?;
-        let extra = load_extra(&dir).ok()?;
-        Some(ExtraFacts::from_manifest(&extra.manifest))
+        let extra = load_extension(&dir).ok()?;
+        Some(ExtensionFacts::from_manifest(&extra.manifest))
     };
     let per_role: BTreeMap<_, _> =
         resolve_launch_role_extras(&roles, &launch.enablement.session_extras, facts);
@@ -313,7 +312,7 @@ fn verify_remote_bundle_threads_options() {
         }
     });
 
-    let store = DirExtraStore::new(vec![store_root.clone()]);
+    let store = DirExtensionStore::new(vec![store_root.clone()]);
     let revocations = RevocationList::empty();
     let entitlement = InMemoryEntitlementSource::new();
 

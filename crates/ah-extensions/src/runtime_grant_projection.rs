@@ -97,7 +97,7 @@ use crate::grants::{
 };
 use crate::install::{FragmentStore, InstallError};
 use crate::update::{InstalledRecordError, installed_revision};
-use crate::update_policy::{ExtraRevision, PartKey};
+use crate::update_policy::{ExtensionRevision, PartKey};
 
 /// One installed part's authority as a runtime may actually exercise it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -210,7 +210,7 @@ impl RuntimeGrant {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeGrantProjection {
     extra: String,
-    installed: ExtraRevision,
+    installed: ExtensionRevision,
     parts: BTreeMap<PartKey, RuntimeGrant>,
 }
 
@@ -310,7 +310,7 @@ impl RuntimeGrantProjection {
 
     /// The installed artifact the projection is bound to, rebuilt from the same
     /// record the update planner reads.
-    pub fn installed(&self) -> &ExtraRevision {
+    pub fn installed(&self) -> &ExtensionRevision {
         &self.installed
     }
 

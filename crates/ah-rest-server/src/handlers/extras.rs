@@ -5,10 +5,10 @@
 //! remove/install/publish surface used by the CLI, GUI, and (later) the
 //! Marketplace. See `specs/Extras.md` §"REST surface".
 //!
-//! The handlers delegate to the SHARED service ([`ah_extras::manage`]) that the
+//! The handlers delegate to the SHARED service ([`ah_extensions::manage`]) that the
 //! `ah extensions` CLI uses, so the REST surface and the CLI never diverge:
 //! `add --from` / `install --from` reduce to the add-from-file primitive
-//! ([`ah_extras::load_extra`]), edits land in the `[extensions] default` set at the
+//! ([`ah_extensions::load_extension`]), edits land in the `[extensions] default` set at the
 //! chosen config scope, and the EX3 monotonic policy floor composes the
 //! effective set. The Marketplace fetch (`install` without `from`) and `publish`
 //! are honestly deferred to EX6.
@@ -23,13 +23,14 @@ use ah_local_db::TenantContext;
 use serde::Deserialize;
 
 use crate::error::{ServerError, ServerResult};
-use ah_extras::audit::JsonlAuditSink;
-use ah_extras::manage::{self, ExtrasScope, PublishRequest, PublishTarget, TrustPolicy};
-use ah_extras::market::PublishedExtra;
-use ah_extras::{OrgContext, PublisherIdentity, Registry};
+use ah_extensions::audit::JsonlAuditSink;
+use ah_extensions::manage::{self, ExtensionsScope, PublishRequest, PublishTarget, TrustPolicy};
+use ah_extensions::market::PublishedExtension;
+use ah_extensions::{OrgContext, PublisherIdentity, Registry};
 use ah_rest_api_contract::{
-    AddExtraRequest, ExtraCredentialInfo, ExtraInfo, ExtraMcpServerInfo, ExtrasMutationResponse,
-    MarketplaceBrowseResponse, MarketplaceExtraSummary, PublishExtraRequest, PublishExtraResponse,
+    AddExtensionRequest, ExtensionCredentialInfo, ExtensionInfo, ExtensionMcpServerInfo,
+    ExtensionsMutationResponse, MarketplaceBrowseResponse, MarketplaceExtensionSummary,
+    PublishExtensionRequest, PublishExtensionResponse,
 };
 use config_core::paths::Paths;
 
@@ -52,19 +53,19 @@ pub(crate) fn host_trust_policy(paths: &Paths) -> TrustPolicy {
     TrustPolicy::from_tokens(unsigned, require_signature)
 }
 
-/// Map a scope token from the request into the typed [`ExtrasScope`].
-pub(crate) fn parse_scope(scope: Option<&str>) -> ServerResult<ExtrasScope> {
+/// Map a scope token from the request into the typed [`ExtensionsScope`].
+pub(crate) fn parse_scope(scope: Option<&str>) -> ServerResult<ExtensionsScope> {
     match scope {
-        None => Ok(ExtrasScope::User),
+        None => Ok(ExtensionsScope::User),
         Some(token) => {
-            ExtrasScope::parse(token).map_err(|err| ServerError::BadRequest(err.to_string()))
+            ExtensionsScope::parse(token).map_err(|err| ServerError::BadRequest(err.to_string()))
         }
     }
 }
 
 /// Convert the service's manifest summary into the REST contract type.
-fn to_contract_info(info: manage::ExtraInfoData) -> ExtraInfo {
-    ExtraInfo {
+fn to_contract_info(info: manage::ExtensionInfoData) -> ExtensionInfo {
+    ExtensionInfo {
         name: info.name,
         version: info.version,
         description: info.description,
@@ -74,7 +75,7 @@ fn to_contract_info(info: manage::ExtraInfoData) -> ExtraInfo {
         mcp_servers: info
             .mcp_servers
             .into_iter()
-            .map(|m| ExtraMcpServerInfo {
+            .map(|m| ExtensionMcpServerInfo {
                 name: m.name,
                 transport: m.transport,
                 url: m.url,
@@ -84,7 +85,7 @@ fn to_contract_info(info: manage::ExtraInfoData) -> ExtraInfo {
         credentials: info
             .credentials
             .into_iter()
-            .map(|c| ExtraCredentialInfo {
+            .map(|c| ExtensionCredentialInfo {
                 name: c.name,
                 kind: c.kind,
                 scopes: c.scopes,
@@ -101,15 +102,15 @@ fn to_contract_info(info: manage::ExtraInfoData) -> ExtraInfo {
 /// Convert one enumerated published Extra into the browse contract summary,
 /// carrying the latest version's capability-audit surface (MCP hosts, credential
 /// scopes, plugins) so a reviewer can inspect it before install.
-fn to_marketplace_summary(published: PublishedExtra) -> MarketplaceExtraSummary {
-    let PublishedExtra {
+fn to_marketplace_summary(published: PublishedExtension) -> MarketplaceExtensionSummary {
+    let PublishedExtension {
         name,
         versions,
         latest_version,
         publisher_id,
         info,
     } = published;
-    MarketplaceExtraSummary {
+    MarketplaceExtensionSummary {
         name,
         versions,
         latest_version,
@@ -121,7 +122,7 @@ fn to_marketplace_summary(published: PublishedExtra) -> MarketplaceExtraSummary 
         mcp_servers: info
             .mcp_servers
             .into_iter()
-            .map(|m| ExtraMcpServerInfo {
+            .map(|m| ExtensionMcpServerInfo {
                 name: m.name,
                 transport: m.transport,
                 url: m.url,
@@ -131,7 +132,7 @@ fn to_marketplace_summary(published: PublishedExtra) -> MarketplaceExtraSummary 
         credentials: info
             .credentials
             .into_iter()
-            .map(|c| ExtraCredentialInfo {
+            .map(|c| ExtensionCredentialInfo {
                 name: c.name,
                 kind: c.kind,
                 scopes: c.scopes,
@@ -218,13 +219,14 @@ pub async fn browse_marketplace(
     path = "/api/v1/extensions/{name}",
     params(("name" = String, Path, description = "The Extra name as stored in the local store")),
     responses(
-        (status = 200, description = "The Extra manifest summary", body = ExtraInfo),
+        (status = 200, description = "The Extra manifest summary", body = ExtensionInfo),
         (status = 404, description = "Extra not installed")
     ),
     tag = "extras"
 )]
-pub async fn get_extra(Path(name): Path<String>) -> ServerResult<Json<ExtraInfo>> {
-    let info = manage::extra_info(&name).map_err(|err| ServerError::NotFound(err.to_string()))?;
+pub async fn get_extra(Path(name): Path<String>) -> ServerResult<Json<ExtensionInfo>> {
+    let info =
+        manage::extension_info(&name).map_err(|err| ServerError::NotFound(err.to_string()))?;
     Ok(Json(to_contract_info(info)))
 }
 
@@ -234,17 +236,17 @@ pub async fn get_extra(Path(name): Path<String>) -> ServerResult<Json<ExtraInfo>
 #[utoipa::path(
     post,
     path = "/api/v1/extensions",
-    request_body = AddExtraRequest,
+    request_body = AddExtensionRequest,
     responses(
-        (status = 200, description = "The Extra was added to the default set", body = ExtrasMutationResponse),
+        (status = 200, description = "The Extra was added to the default set", body = ExtensionsMutationResponse),
         (status = 400, description = "Invalid request or add-from-file failure")
     ),
     tag = "extras"
 )]
 pub async fn add_extra(
     State(state): State<AppState>,
-    Json(req): Json<AddExtraRequest>,
-) -> ServerResult<Json<ExtrasMutationResponse>> {
+    Json(req): Json<AddExtensionRequest>,
+) -> ServerResult<Json<ExtensionsMutationResponse>> {
     let paths = host_paths();
     let scope = parse_scope(req.scope.as_deref())?;
     let from = req.from.as_ref().map(std::path::PathBuf::from);
@@ -255,7 +257,7 @@ pub async fn add_extra(
     // every organization resolves: their practice-owned resources follow it
     // (Enabled-Practices EP5).
     state.practice_resources.request_all();
-    Ok(Json(ExtrasMutationResponse {
+    Ok(Json(ExtensionsMutationResponse {
         scope: scope.as_str().to_string(),
         reference: req.name,
         default: outcome.default,
@@ -265,7 +267,7 @@ pub async fn add_extra(
 
 /// Query parameters for `DELETE /api/v1/extensions/{name}`.
 #[derive(Debug, Default, Deserialize)]
-pub struct RemoveExtraQuery {
+pub struct RemoveExtensionQuery {
     /// The config scope to edit (`user` | `repo` | `repo-user`); default `user`.
     pub scope: Option<String>,
     /// Also delete the Extra's files from the local store.
@@ -283,7 +285,7 @@ pub struct RemoveExtraQuery {
         ("purge" = Option<bool>, Query, description = "Also delete the Extra's files from the store")
     ),
     responses(
-        (status = 200, description = "The Extra was removed from the default set", body = ExtrasMutationResponse),
+        (status = 200, description = "The Extra was removed from the default set", body = ExtensionsMutationResponse),
         (status = 400, description = "Invalid request")
     ),
     tag = "extras"
@@ -291,8 +293,8 @@ pub struct RemoveExtraQuery {
 pub async fn remove_extra(
     State(state): State<AppState>,
     Path(name): Path<String>,
-    Query(query): Query<RemoveExtraQuery>,
-) -> ServerResult<Json<ExtrasMutationResponse>> {
+    Query(query): Query<RemoveExtensionQuery>,
+) -> ServerResult<Json<ExtensionsMutationResponse>> {
     let paths = host_paths();
     let scope = parse_scope(query.scope.as_deref())?;
     let default = manage::remove_extra(&paths, &name, scope, query.purge)
@@ -301,7 +303,7 @@ pub async fn remove_extra(
     // every organization resolves: their practice-owned resources follow it
     // (Enabled-Practices EP5).
     state.practice_resources.request_all();
-    Ok(Json(ExtrasMutationResponse {
+    Ok(Json(ExtensionsMutationResponse {
         scope: scope.as_str().to_string(),
         reference: name,
         default,
@@ -326,9 +328,9 @@ pub async fn remove_extra(
 #[utoipa::path(
     post,
     path = "/api/v1/extensions/publish",
-    request_body = PublishExtraRequest,
+    request_body = PublishExtensionRequest,
     responses(
-        (status = 200, description = "The Extra was published", body = PublishExtraResponse),
+        (status = 200, description = "The Extra was published", body = PublishExtensionResponse),
         (status = 400, description = "Invalid request or publish failure"),
         (status = 403, description = "Requester lacks the publication.approve grant, or a site pack's exact version waits for a person's approval")
     ),
@@ -341,12 +343,13 @@ pub async fn publish_extra(
     Extension(tenant_principal): Extension<AuthenticatedTenantPrincipal>,
     sdk: Option<Extension<SdkAuthContext>>,
     State(state): State<AppState>,
-    Json(req): Json<PublishExtraRequest>,
-) -> ServerResult<Json<PublishExtraResponse>> {
+    Json(req): Json<PublishExtensionRequest>,
+) -> ServerResult<Json<PublishExtensionResponse>> {
     let repo_root = std::env::current_dir()
         .map_err(|err| ServerError::Internal(format!("failed to resolve workspace root: {err}")))?;
     let path = std::path::PathBuf::from(&req.path);
-    if ah_extras::load_extra(&path).is_ok_and(|extra| !extra.manifest.site_packs.is_empty()) {
+    if ah_extensions::load_extension(&path).is_ok_and(|extra| !extra.manifest.site_packs.is_empty())
+    {
         let caller = super::approvals::resolve_caller(
             &principal,
             &tenant_principal,
@@ -358,11 +361,11 @@ pub async fn publish_extra(
     }
     let org = OrgContext::load(&repo_root)
         .map_err(|err| ServerError::Internal(format!("failed to load org context: {err}")))?;
-    let publisher =
-        PublisherIdentity::load_or_create(&ah_extras::extras_store_root(), req.requester.clone())
-            .map_err(|err| {
-            ServerError::Internal(format!("failed to load publisher identity: {err}"))
-        })?;
+    let publisher = PublisherIdentity::load_or_create(
+        &ah_extensions::extensions_store_root(),
+        req.requester.clone(),
+    )
+    .map_err(|err| ServerError::Internal(format!("failed to load publisher identity: {err}")))?;
 
     let (target, registry_root) = if req.org_internal {
         (PublishTarget::OrgInternal, repo_root.join(".ah/org/extras"))
@@ -375,7 +378,8 @@ pub async fn publish_extra(
         (PublishTarget::Outward, root)
     };
 
-    let audit = JsonlAuditSink::new(ah_extras::extras_store_root().join("publish-audit.jsonl"));
+    let audit =
+        JsonlAuditSink::new(ah_extensions::extensions_store_root().join("publish-audit.jsonl"));
     let outcome = manage::publish_extra(
         PublishRequest {
             path: &path,
@@ -389,7 +393,7 @@ pub async fn publish_extra(
     )
     .map_err(publish_error_to_server)?;
 
-    Ok(Json(PublishExtraResponse {
+    Ok(Json(PublishExtensionResponse {
         target: outcome.target.to_string(),
         version_identity: outcome.version_identity.to_string(),
         artifact_dir: outcome.artifact_dir.display().to_string(),
@@ -404,19 +408,22 @@ async fn publish_site_pack_extension(
     tenant: &TenantContext,
     requested_by: &str,
     repo_root: &std::path::Path,
-    req: &PublishExtraRequest,
-) -> ServerResult<PublishExtraResponse> {
+    req: &PublishExtensionRequest,
+) -> ServerResult<PublishExtensionResponse> {
     use super::site_pack_approvals::{SitePackChange, promote_site_packs, publish_site_packs};
-    use ah_extras::site_pack_promotion::{CapturedSitePacks, OrgSitePackSet, RegistryPublisher};
+    use ah_extensions::site_pack_promotion::{
+        CapturedSitePacks, OrgSitePackSet, RegistryPublisher,
+    };
 
     let captured = CapturedSitePacks::capture(std::path::Path::new(&req.path))
         .map_err(|error| ServerError::BadRequest(error.to_string()))?;
     let org_set = OrgSitePackSet::for_workspace(repo_root);
     let publisher = || {
-        PublisherIdentity::load_or_create(&ah_extras::extras_store_root(), req.requester.clone())
-            .map_err(|err| {
-                ServerError::Internal(format!("failed to load publisher identity: {err}"))
-            })
+        PublisherIdentity::load_or_create(
+            &ah_extensions::extensions_store_root(),
+            req.requester.clone(),
+        )
+        .map_err(|err| ServerError::Internal(format!("failed to load publisher identity: {err}")))
     };
     if req.org_internal {
         let change = promote_site_packs(
@@ -429,7 +436,7 @@ async fn publish_site_pack_extension(
         )
         .await?;
         return match change {
-            SitePackChange::Done(promotion) => Ok(PublishExtraResponse {
+            SitePackChange::Done(promotion) => Ok(PublishExtensionResponse {
                 target: "org-internal".to_string(),
                 version_identity: promotion.version_identity.to_string(),
                 artifact_dir: promotion.artifact_dir.display().to_string(),
@@ -453,7 +460,7 @@ async fn publish_site_pack_extension(
     )
     .await?
     {
-        SitePackChange::Done(publication) => Ok(PublishExtraResponse {
+        SitePackChange::Done(publication) => Ok(PublishExtensionResponse {
             target: "outward".to_string(),
             version_identity: publication.version_identity,
             artifact_dir: publication.location.unwrap_or_default(),

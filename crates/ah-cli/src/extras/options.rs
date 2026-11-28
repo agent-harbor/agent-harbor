@@ -29,7 +29,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, ValueEnum};
 use serde_json::{Value as J, json};
 
-use ah_extras::{ExtraManifest, OptionType, load_extra, parse_with_selector};
+use ah_extensions::store::ExtensionStore as _;
+use ah_extensions::{ExtensionManifest, OptionType, load_extension, parse_with_selector};
 use ah_local_db::config_fragments::{ConfigFragmentsStore, FragmentScope, NewConfigFragment};
 use ah_local_db::{DEFAULT_TENANT_ID, Database};
 
@@ -118,7 +119,6 @@ pub struct OptionsArgs {
 impl OptionsArgs {
     /// Execute `ah extensions options`.
     pub async fn run(self, config: &ConfigResult, json_output: bool) -> Result<()> {
-        use ah_extras::store::ExtensionStore as _;
         // Load the Extra manifest for the `[[options]]` schema (EX10) that drives
         // validation and default-filling. Built-in Extensions resolve beneath
         // the installed ones ("installed by default").
@@ -131,8 +131,8 @@ impl OptionsArgs {
                 self.name
             )
         })?;
-        let extra =
-            load_extra(&dir).with_context(|| format!("loading Extra '{}' manifest", self.name))?;
+        let extra = load_extension(&dir)
+            .with_context(|| format!("loading Extra '{}' manifest", self.name))?;
         let manifest = &extra.manifest;
 
         if self.set.is_empty() {
@@ -144,7 +144,7 @@ impl OptionsArgs {
 
     /// `--set KEY=VALUE …`: validate + persist the stored options at the chosen
     /// scope via the EX11 `extensions` fragment.
-    async fn apply_sets(&self, manifest: &ExtraManifest, json_output: bool) -> Result<()> {
+    async fn apply_sets(&self, manifest: &ExtensionManifest, json_output: bool) -> Result<()> {
         // Parse + validate every `KEY=VALUE` against the schema BEFORE any write,
         // so a bad value never lands a partial edit.
         let mut writes: Vec<(String, String)> = Vec::new();
@@ -172,7 +172,7 @@ impl OptionsArgs {
                 DEFAULT_TENANT_ID,
                 scope,
                 "",
-                ah_extras::fragment::FRAGMENT_NAME,
+                ah_extensions::fragment::FRAGMENT_NAME,
             )
             .await
             .context("read existing extras fragment")?;
@@ -190,7 +190,7 @@ impl OptionsArgs {
                 &NewConfigFragment {
                     scope,
                     scope_key: String::new(),
-                    fragment_name: ah_extras::fragment::FRAGMENT_NAME.to_string(),
+                    fragment_name: ah_extensions::fragment::FRAGMENT_NAME.to_string(),
                     document,
                     enforced,
                     updated_by: None,
@@ -232,7 +232,7 @@ impl OptionsArgs {
     /// With no `--set`, print the resolved effective option map. The map combines
     /// stored scope options, declared defaults, and per-task `--with` overrides;
     /// `secret-ref` options resolve through the vault when `--resolve` is set.
-    async fn show_resolved(&self, manifest: &ExtraManifest, json_output: bool) -> Result<()> {
+    async fn show_resolved(&self, manifest: &ExtensionManifest, json_output: bool) -> Result<()> {
         // 1. Assemble the stored options across scopes (org < team < workspace <
         //    repo precedence), tracking which scope each value won from.
         // The daemon database: the one every launch's database layers read
@@ -248,7 +248,7 @@ impl OptionsArgs {
                     DEFAULT_TENANT_ID,
                     scope.fragment_scope(),
                     "",
-                    ah_extras::fragment::FRAGMENT_NAME,
+                    ah_extensions::fragment::FRAGMENT_NAME,
                 )
                 .await
                 .context("read extras fragment")?

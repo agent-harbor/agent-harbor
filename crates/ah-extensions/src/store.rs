@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 use ah_config_types::extensions::MANIFEST_FILENAMES;
 
-use crate::ExtraRef;
+use crate::ExtensionRef;
 
 /// Locates an Extension's on-disk source directory (an `extension.toml` or `extra.toml` plus its
 /// payload) by reference name.
@@ -38,17 +38,11 @@ pub trait ExtensionStore {
     }
 }
 
-/// Backwards compatibility alias for `ExtensionStore`.
-pub use ExtensionStore as ExtraStore;
-
 /// A filesystem [`ExtensionStore`]: an Extension named `foo` lives at
 /// `<root>/foo/extension.toml` (or `extra.toml`), searched across the configured roots in order.
 pub struct DirExtensionStore {
     roots: Vec<PathBuf>,
 }
-
-/// Backwards compatibility alias for `DirExtensionStore`.
-pub type DirExtraStore = DirExtensionStore;
 
 impl DirExtensionStore {
     /// Build a store searching the given roots (highest priority first).
@@ -104,25 +98,18 @@ impl ExtensionStore for DirExtensionStore {
 /// raw string when it does not parse.
 pub fn ref_name(reference: &str) -> String {
     reference
-        .parse::<ExtraRef>()
+        .parse::<ExtensionRef>()
         .map(|parsed| parsed.name)
         .unwrap_or_else(|_| reference.trim().to_string())
 }
 
 /// The primary (writable) Extension store root — `$AH_HOME/extensions`, honoring
 /// `AH_HOME` and otherwise the platform config dir (`~/.config/agent-harbor`).
+/// A store created before the rename, `$AH_HOME/extras`, is used while no
+/// `extensions` directory exists, so its installed Extensions are not lost.
 pub fn extensions_store_root() -> PathBuf {
-    ah_core::ah_base_config_dir()
-        .expect("no resolvable Agent Harbor configuration directory for the Extensions store")
-        .join("extensions")
-}
-
-/// Backwards-compatible alias for `extensions_store_root`.
-pub fn extras_store_root() -> PathBuf {
-    // If legacy extras directory exists and canonical extensions directory does not,
-    // honor legacy; otherwise return canonical.
     let base = ah_core::ah_base_config_dir()
-        .expect("no resolvable Agent Harbor configuration directory for the Extras store");
+        .expect("no resolvable Agent Harbor configuration directory for the Extensions store");
     let ext_dir = base.join("extensions");
     let extra_dir = base.join("extras");
     if !ext_dir.is_dir() && extra_dir.is_dir() {
@@ -143,9 +130,4 @@ pub fn extensions_store_roots() -> Vec<PathBuf> {
         }
     }
     roots
-}
-
-/// Backwards-compatible alias for `extensions_store_roots`.
-pub fn extras_store_roots() -> Vec<PathBuf> {
-    extensions_store_roots()
 }

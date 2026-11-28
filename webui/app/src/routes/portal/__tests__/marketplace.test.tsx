@@ -49,7 +49,7 @@ const api = vi.hoisted(() => ({
   listExtras: vi.fn(),
   planExtensionInstall: vi.fn(),
   installExtension: vi.fn(),
-  setExtraDefaults: vi.fn(),
+  setExtensionDefaults: vi.fn(),
   reloadConfig: vi.fn(),
   listExtraCatalog: vi.fn(),
   getEntitlement: vi.fn(),
@@ -91,7 +91,7 @@ describe('PM2: /portal/marketplace route shell', () => {
       stagedPlugins: ['repo-stats-panel'],
       default: [],
     });
-    api.setExtraDefaults.mockResolvedValue({ scope: 'user', enabled: [] });
+    api.setExtensionDefaults.mockResolvedValue({ scope: 'user', enabled: [] });
     api.reloadConfig.mockResolvedValue({});
     api.listExtraCatalog.mockResolvedValue([PAID_SKU]);
     api.getEntitlement.mockResolvedValue({

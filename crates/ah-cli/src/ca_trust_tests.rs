@@ -252,7 +252,8 @@ async fn platform_entitlement_lookup_trusts_the_catalog_ca() {
         // ureq is blocking: keep it off the runtime that drives the server.
         let _ = tokio::task::spawn_blocking(move || {
             let source = PlatformEntitlementSource::new(Some(url), None);
-            let _ = ah_extras::entitlement::EntitlementSource::is_entitled(&source, "org", "sku");
+            let _ =
+                ah_extensions::entitlement::EntitlementSource::is_entitled(&source, "org", "sku");
         })
         .await;
     })

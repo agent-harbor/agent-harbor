@@ -1,7 +1,6 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-pub extern crate ah_extensions as ah_extras;
 pub use ah_extensions;
 
 use ah_domain_types::ExperimentalFeature;
@@ -572,7 +571,7 @@ pub enum Commands {
     /// documents the commands under this one, and no `extras` alias is kept
     /// (operator decision, 2026-11-27).
     #[command(name = "extensions")]
-    Extras(extras::ExtrasArgs),
+    Extras(extras::ExtensionsArgs),
     /// Browser profile management commands
     #[command(name = "browser-profiles")]
     BrowserProfiles(browser_profiles::BrowserProfilesArgs),

@@ -128,7 +128,7 @@ fn snapshot(root: &Path) -> BTreeMap<String, Vec<u8>> {
 }
 
 fn store() -> InstalledWithBuiltins {
-    InstalledWithBuiltins::with_default_ah_lib(ah_extensions::store::extras_store_roots())
+    InstalledWithBuiltins::with_default_ah_lib(ah_extensions::store::extensions_store_roots())
 }
 
 /// Run the real CLI library (`ah workspace init --template ... --json`) on `root`.

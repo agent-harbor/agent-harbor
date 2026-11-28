@@ -725,10 +725,10 @@ impl RestClient {
     /// Backs `GET /api/v1/extensions/defaults`.
     pub async fn get_extra_defaults(
         &self,
-        scope: ExtraOptionsScope,
+        scope: ExtensionOptionsScope,
         workspace_id: Option<&str>,
         repo_id: Option<i64>,
-    ) -> RestClientResult<ExtraDefaultsResponse> {
+    ) -> RestClientResult<ExtensionDefaultsResponse> {
         let mut url = self.base_url.join("/api/v1/extensions/defaults")?;
         {
             let mut qp = url.query_pairs_mut();
@@ -748,8 +748,8 @@ impl RestClient {
     /// fragment and returning the updated view. Backs `PUT /api/v1/extensions/defaults`.
     pub async fn set_extra_defaults(
         &self,
-        request: &SetExtraDefaultsRequest,
-    ) -> RestClientResult<ExtraDefaultsResponse> {
+        request: &SetExtensionDefaultsRequest,
+    ) -> RestClientResult<ExtensionDefaultsResponse> {
         self.put("/api/v1/extensions/defaults", request).await
     }
 

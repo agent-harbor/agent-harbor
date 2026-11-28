@@ -495,7 +495,7 @@ impl PackRulesChange {
 /// The site-mode rules each pack of `manifest` asks for: its source, its
 /// normalized domains and its declared default mode.
 pub(crate) fn manifest_pack_rules(
-    manifest: &ah_extensions::ExtraManifest,
+    manifest: &ah_extensions::ExtensionManifest,
 ) -> Vec<agent_browser_profiles::site_pack_rules::PackRules> {
     manifest
         .site_packs
@@ -524,7 +524,7 @@ pub(crate) fn manifest_pack_rules(
 /// profile that cannot be changed is reported with its error and the others
 /// are still changed.
 pub(crate) fn sync_extension_pack_rules(
-    manifest: &ah_extensions::ExtraManifest,
+    manifest: &ah_extensions::ExtensionManifest,
     enabled: bool,
 ) -> Result<Vec<PackRulesChange>> {
     use agent_browser_profiles::site_pack_rules::{

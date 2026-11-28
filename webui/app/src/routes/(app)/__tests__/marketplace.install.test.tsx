@@ -20,7 +20,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-li
 import { MetaProvider } from '@solidjs/meta';
 import type {
   MarketplaceBrowseResponse,
-  ExtrasListResponse,
+  ExtensionsListResponse,
   ConfigReloadResponse,
   ExtensionGrantsResponse,
   ExtensionInstallPlanResponse,
@@ -33,7 +33,7 @@ const installExtension = vi.hoisted(() => vi.fn());
 const getExtensionGrants = vi.hoisted(() => vi.fn());
 const setExtensionApprovals = vi.hoisted(() => vi.fn());
 const revokeExtensionGrant = vi.hoisted(() => vi.fn());
-const setExtraDefaults = vi.hoisted(() => vi.fn());
+const setExtensionDefaults = vi.hoisted(() => vi.fn());
 const reloadConfig = vi.hoisted(() => vi.fn());
 
 vi.mock('~/lib/api', () => ({
@@ -45,7 +45,7 @@ vi.mock('~/lib/api', () => ({
     getExtensionGrants,
     setExtensionApprovals,
     revokeExtensionGrant,
-    setExtraDefaults,
+    setExtensionDefaults,
     reloadConfig,
   },
 }));
@@ -146,12 +146,12 @@ describe('verify_webui_marketplace_install_over_unified_model', () => {
       default: [],
       installed: [],
       clamped: [],
-    } satisfies ExtrasListResponse);
+    } satisfies ExtensionsListResponse);
     listExtras.mockResolvedValue({
       default: ['figma-wireframing'],
       installed: ['figma-wireframing'],
       clamped: [],
-    } satisfies ExtrasListResponse);
+    } satisfies ExtensionsListResponse);
     planExtensionInstall.mockResolvedValue(PLAN);
     installExtension.mockResolvedValue({
       extension: 'figma-wireframing',
@@ -169,7 +169,7 @@ describe('verify_webui_marketplace_install_over_unified_model', () => {
       ...GRANTS,
       parts: [{ ...GRANTS.parts[0]!, approved: [RUN_CODE], effective: [RUN_CODE] }],
     });
-    setExtraDefaults.mockResolvedValue({
+    setExtensionDefaults.mockResolvedValue({
       scope: 'org',
       enabled: [{ name: 'figma-wireframing', state: 'enabled' }],
     });
@@ -229,7 +229,7 @@ describe('verify_webui_marketplace_install_over_unified_model', () => {
       }),
     );
     // … then PUT /api/v1/extensions/defaults records enablement at the chosen scope.
-    expect(setExtraDefaults).toHaveBeenCalledWith({
+    expect(setExtensionDefaults).toHaveBeenCalledWith({
       scope: 'org',
       add: [{ name: 'figma-wireframing' }],
     });
@@ -260,7 +260,7 @@ describe('verify_webui_marketplace_install_over_unified_model', () => {
       default: ['figma-wireframing'],
       installed: ['figma-wireframing'],
       clamped: [],
-    } satisfies ExtrasListResponse);
+    } satisfies ExtensionsListResponse);
     renderMarketplace();
     await waitFor(() => expect(screen.getByLabelText('Grants of figma-wireframing')).toBeTruthy());
     fireEvent.click(screen.getByLabelText('Grants of figma-wireframing'));

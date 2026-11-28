@@ -31,8 +31,8 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use clap::Subcommand;
 use serde_json::json;
 
-use ah_extras::PublisherIdentity;
-use ah_extras::site_pack_promotion::{CapturedSitePacks, OrgSitePackSet, RegistryPublisher};
+use ah_extensions::PublisherIdentity;
+use ah_extensions::site_pack_promotion::{CapturedSitePacks, OrgSitePackSet, RegistryPublisher};
 use ah_rest_server::handlers::site_pack_approvals::{
     SitePackChange, SitePackChangeRefusal, promote_site_packs, publish_site_packs,
 };
@@ -97,7 +97,7 @@ fn requester() -> String {
 fn publisher_identity(publisher: Option<String>) -> Result<PublisherIdentity> {
     let id = publisher
         .unwrap_or_else(|| std::env::var("USER").unwrap_or_else(|_| "local-developer".to_string()));
-    PublisherIdentity::load_or_create(&ah_extras::extras_store_root(), id)
+    PublisherIdentity::load_or_create(&ah_extensions::extensions_store_root(), id)
 }
 
 /// The daemon's database and the organization, as the run gate opens them.
@@ -257,7 +257,7 @@ impl SitePackCommands {
     }
 }
 
-fn print_history(history: &[ah_extras::site_pack_promotion::SitePackVersionRecord]) {
+fn print_history(history: &[ah_extensions::site_pack_promotion::SitePackVersionRecord]) {
     for record in history {
         println!(
             "  {}@{} {} {} approved by {} (request {}) at {}",

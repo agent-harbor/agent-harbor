@@ -38,7 +38,7 @@ use std::collections::HashSet;
 
 use config_core::Scope;
 
-use crate::ExtraRef;
+use crate::ExtensionRef;
 
 /// The key whose per-scope contributions the floor composes: the
 /// `[extensions] default` array. The retired `extras.default` spelling is not
@@ -54,7 +54,7 @@ pub const EXTENSIONS_DEFAULT_KEY: &str = "extensions.default";
 /// Shared with the `ah extensions add/remove` array-aware config write so
 /// dedup-by-name is one definition.
 pub fn ref_identity(reference: &str) -> String {
-    match reference.parse::<ExtraRef>() {
+    match reference.parse::<ExtensionRef>() {
         Ok(parsed) => parsed.name,
         Err(_) => reference.trim().to_string(),
     }
@@ -106,7 +106,7 @@ fn is_trusted_layer(resolution: &config_core::provenance::Provenance, scope: Sco
 /// A diagnostic emitted when the monotonic policy floor clamps (drops) a
 /// privileged Extra that a lower-trust scope tried to add outside the floor.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExtraClampDiagnostic {
+pub struct ExtensionClampDiagnostic {
     /// The Extra reference that was clamped (as declared).
     pub extra: String,
     /// The untrusted scope that introduced the clamped grant.
@@ -115,7 +115,7 @@ pub struct ExtraClampDiagnostic {
     pub reason: String,
 }
 
-impl std::fmt::Display for ExtraClampDiagnostic {
+impl std::fmt::Display for ExtensionClampDiagnostic {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.reason)
     }
@@ -128,7 +128,7 @@ pub struct LayeredDefault {
     /// order-preserving and de-duplicated by name.
     pub effective: Vec<String>,
     /// Diagnostics for privileged grants that were clamped.
-    pub clamped: Vec<ExtraClampDiagnostic>,
+    pub clamped: Vec<ExtensionClampDiagnostic>,
 }
 
 /// Compose the per-scope `[extensions] default` contributions into the effective
@@ -208,7 +208,7 @@ where
 
     let mut effective: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut clamped: Vec<ExtraClampDiagnostic> = Vec::new();
+    let mut clamped: Vec<ExtensionClampDiagnostic> = Vec::new();
 
     for reference in winner_list {
         let identity = ref_identity(reference);
@@ -227,7 +227,7 @@ where
         // `None` (unknown Extra) is treated as privileged — fail closed.
         let privileged = is_privileged(reference).unwrap_or(true);
         if privileged {
-            clamped.push(ExtraClampDiagnostic {
+            clamped.push(ExtensionClampDiagnostic {
                 extra: reference.clone(),
                 scope: winner_scope,
                 reason: format!(
@@ -297,7 +297,7 @@ pub fn clamp_untrusted_enablement_keys<F>(
     per_scope: &[(Scope, Vec<String>)],
     resolution: &config_core::provenance::Provenance,
     mut is_privileged: F,
-) -> Vec<ExtraClampDiagnostic>
+) -> Vec<ExtensionClampDiagnostic>
 where
     F: FnMut(&str) -> Option<bool>,
 {
@@ -324,7 +324,7 @@ where
         if granted_by_trusted || !is_privileged(&name).unwrap_or(true) {
             continue;
         }
-        clamped.push(ExtraClampDiagnostic {
+        clamped.push(ExtensionClampDiagnostic {
             extra: name.clone(),
             scope: winner,
             reason: format!(

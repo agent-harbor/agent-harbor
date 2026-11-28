@@ -16,7 +16,7 @@ import {
   isDisabledExtra,
   remediationMarkdown,
 } from '../src/extras-disabled-card.js';
-import type { ExtraEnablementEntry } from '../src/types.js';
+import type { ExtensionEnablementEntry } from '../src/types.js';
 
 function jsonResponse(body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -27,13 +27,13 @@ function jsonResponse(body: unknown): Response {
 
 /** An enabled entry, a session-affecting disabled entry, and a disabled
  *  `[[ui_plugins]]`-only entry (the one whose card replaces its live surface). */
-const ENABLED: ExtraEnablementEntry = {
+const ENABLED: ExtensionEnablementEntry = {
   name: 'repo-stats',
   title: 'Repository Stats',
   affectsSessions: true,
   state: 'enabled',
 };
-const DISABLED_SESSION: ExtraEnablementEntry = {
+const DISABLED_SESSION: ExtensionEnablementEntry = {
   name: 'figma-bridge',
   title: 'Figma Bridge',
   affectsSessions: true,
@@ -41,7 +41,7 @@ const DISABLED_SESSION: ExtraEnablementEntry = {
   disabledReason: 'Removed from the offered catalog on 2026-07-20.',
   remediation: 'Navigate to https://example.com/extras/figma to install the replacement.',
 };
-const DISABLED_UI_PLUGIN: ExtraEnablementEntry = {
+const DISABLED_UI_PLUGIN: ExtensionEnablementEntry = {
   name: 'stats-panel',
   title: 'Stats Panel',
   affectsSessions: false,
@@ -107,7 +107,7 @@ describe('verify_disabled_ui_plugin_renders_remediation_card', () => {
     const fetchMock = vi.fn(async () => jsonResponse(listBody));
 
     const response = await (fetchMock as typeof fetch)('http://localhost:8080/api/v1/extensions');
-    const raw = (await response.json()) as { extras: ExtraEnablementEntry[] };
+    const raw = (await response.json()) as { extras: ExtensionEnablementEntry[] };
     const cards = raw.extras
       .map(buildDisabledCard)
       .filter((c): c is NonNullable<typeof c> => c !== null);

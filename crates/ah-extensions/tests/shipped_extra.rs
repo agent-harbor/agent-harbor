@@ -3,7 +3,7 @@
 
 //! D8 verification: the FIRST-CLASS `figma-wireframing` Extra that `ah` ships
 //! in its standard library (`ah-lib/extensions/figma-wireframing/`) is a genuine,
-//! valid Extra — it parses and validates through the REAL `load_extra`
+//! valid Extra — it parses and validates through the REAL `load_extension`
 //! add-from-file primitive with its real manifest AND its real skill payload.
 //!
 //! This is the motivating worked example of the Extras initiative: the Figma
@@ -15,7 +15,7 @@
 use std::path::PathBuf;
 
 use ah_domain_types::McpTransportType;
-use ah_extensions::{CredentialKind, Extra, InjectTarget, load_extra};
+use ah_extensions::{CredentialKind, Extension, InjectTarget, load_extension};
 
 /// Absolute path to the shipped Extra directory under `ah-lib/`.
 fn shipped_extra_dir() -> PathBuf {
@@ -36,7 +36,7 @@ fn verify_shipped_figma_wireframing_extra_loads() {
 
     // Load through the REAL add-from-file primitive (manifest + payload); a
     // missing/unreadable skill payload would fail here.
-    let extra = load_extra(&dir).expect("load_extra reads the shipped Extra directory");
+    let extra = load_extension(&dir).expect("load_extension reads the shipped Extra directory");
     let manifest = &extra.manifest;
 
     // Identity.
@@ -92,11 +92,11 @@ fn verify_shipped_figma_wireframing_extra_loads() {
     let raw_manifest =
         std::fs::read_to_string(dir.join("extra.toml")).expect("read the shipped extra.toml");
     let manifest_only =
-        Extra::from_str(&raw_manifest).expect("re-parse the shipped manifest alone");
+        Extension::from_str(&raw_manifest).expect("re-parse the shipped manifest alone");
     assert_ne!(
         extra.content_address(),
         manifest_only.content_address(),
-        "load_extra must fold the skill payload into the content address"
+        "load_extension must fold the skill payload into the content address"
     );
     assert_eq!(extra.content_address().len(), 64);
 }

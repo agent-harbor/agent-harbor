@@ -21,11 +21,11 @@
 //!
 //! **Eligibility gate (EX10).** Only `affects_sessions = true` Extras are
 //! eligible per-role: a `[[ui_plugins]]`-only Extra named for a role has no role
-//! to attach to and is a **reported error** ([`RoleIneligibleExtra`]), never
+//! to attach to and is a **reported error** ([`RoleIneligibleExtension`]), never
 //! silently dropped. The task set needs no re-check — the EX12 resolver already
 //! partitioned session-affecting Extras into `session_extras`.
 //!
-//! This lives in `ah_extras` so the CLI launch path and the REST server share one
+//! This lives in `ah_extensions` so the CLI launch path and the REST server share one
 //! definition of per-role resolution, exactly as the per-task resolver does.
 //!
 //! See `specs/Extras.md` §"Per-Role & Sub-Agent Extras",
@@ -36,7 +36,7 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::enablement::ExtraFacts;
+use crate::enablement::ExtensionFacts;
 use crate::floor::{ref_identity, resolve_extras};
 use crate::options::parse_with_selector;
 
@@ -50,7 +50,7 @@ use crate::options::parse_with_selector;
 /// **session-affecting** (`affects_sessions = true`) Extras — a
 /// `[[ui_plugins]]`-only Extra named here is rejected by the eligibility gate.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RoleExtras {
+pub struct RoleExtensions {
     /// The role's own base Extra set (`name[@version]` references).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extras: Vec<String>,
@@ -62,7 +62,7 @@ pub struct RoleExtras {
     pub without: Vec<String>,
 }
 
-impl RoleExtras {
+impl RoleExtensions {
     /// The role's additions = `extras ∪ with`, order-preserving and de-duplicated
     /// by Extra name (`extras` first, then `with`). This is the "role set" that is
     /// unioned onto the task's session-affecting set.
@@ -90,7 +90,7 @@ impl RoleExtras {
 
 /// A `[[review_agents]]` entry — a repository-specific review role. EX14 extends
 /// the pre-existing prompt + model + blocking + trigger surface with the per-role
-/// Extra fields (`extras` / `with` / `without`, flattened via [`RoleExtras`]) so a
+/// Extra fields (`extras` / `with` / `without`, flattened via [`RoleExtensions`]) so a
 /// reviewer runs with its own Extras.
 ///
 /// Only the Extra fields are load-bearing for EX14 resolution; the review-harness
@@ -122,7 +122,7 @@ pub struct ReviewAgent {
     /// flattened onto the entry so they read as top-level `[[review_agents]]`
     /// fields.
     #[serde(flatten)]
-    pub role_extras: RoleExtras,
+    pub role_extras: RoleExtensions,
 }
 
 /// An Extra named for a role that is INELIGIBLE because it is not
@@ -131,7 +131,7 @@ pub struct ReviewAgent {
 /// reusing the EX10 `affects_sessions()` classification). Reported, never
 /// silently dropped.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RoleIneligibleExtra {
+pub struct RoleIneligibleExtension {
     /// The role the ineligible Extra was named for.
     pub role: String,
     /// The ineligible Extra reference, as named.
@@ -140,7 +140,7 @@ pub struct RoleIneligibleExtra {
     pub reason: String,
 }
 
-impl std::fmt::Display for RoleIneligibleExtra {
+impl std::fmt::Display for RoleIneligibleExtension {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.reason)
     }
@@ -149,7 +149,7 @@ impl std::fmt::Display for RoleIneligibleExtra {
 /// The resolved per-role effective Extra set (EX14): the role's effective Extras
 /// plus any ineligible (non-`affects_sessions`) Extras rejected by the gate.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ResolvedRoleExtras {
+pub struct ResolvedRoleExtensions {
     /// The role name.
     pub role: String,
     /// The role's effective Extra set: `UNION(task session set, eligible role
@@ -157,7 +157,7 @@ pub struct ResolvedRoleExtras {
     pub effective: Vec<String>,
     /// Extras named for the role that were rejected by the eligibility gate
     /// (not `affects_sessions = true`).
-    pub ineligible: Vec<RoleIneligibleExtra>,
+    pub ineligible: Vec<RoleIneligibleExtension>,
 }
 
 /// Resolve a role's effective Extra set from the task's session-affecting set and
@@ -167,29 +167,29 @@ pub struct ResolvedRoleExtras {
 /// - `task_session_extras` is the EX12 session partition
 ///   ([`ResolvedEnablement::session_extras`](crate::enablement::ResolvedEnablement::session_extras)).
 /// - `role_additions` is the role set (`extras ∪ with`, see
-///   [`RoleExtras::additions`]).
+///   [`RoleExtensions::additions`]).
 /// - `role_removals` is the role's `without`.
-/// - `facts` classifies an Extra *by name* into its [`ExtraFacts`]; `None`
+/// - `facts` classifies an Extra *by name* into its [`ExtensionFacts`]; `None`
 ///   (unknown manifest) is treated conservatively as session-affecting, matching
 ///   the EX12 resolver, so an unresolvable name is not spuriously rejected.
 ///
 /// Each addition is first passed through the eligibility gate: a non-`affects_sessions`
-/// Extra is rejected into [`ResolvedRoleExtras::ineligible`] and excluded from the
+/// Extra is rejected into [`ResolvedRoleExtensions::ineligible`] and excluded from the
 /// union. The surviving additions are unioned onto the task set and the role's
 /// `without` removed via [`resolve_extras`], giving
 /// `UNION(task set, eligible role set) \ role.without`.
-pub fn resolve_role_extras<C>(
+pub fn resolve_role_extensions<C>(
     role: &str,
     task_session_extras: &[String],
     role_additions: &[String],
     role_removals: &[String],
     mut facts: C,
-) -> ResolvedRoleExtras
+) -> ResolvedRoleExtensions
 where
-    C: FnMut(&str) -> Option<ExtraFacts>,
+    C: FnMut(&str) -> Option<ExtensionFacts>,
 {
     let mut eligible: Vec<String> = Vec::new();
-    let mut ineligible: Vec<RoleIneligibleExtra> = Vec::new();
+    let mut ineligible: Vec<RoleIneligibleExtension> = Vec::new();
 
     for reference in role_additions {
         let name = ref_identity(reference);
@@ -199,7 +199,7 @@ where
         if affects_sessions {
             eligible.push(reference.clone());
         } else {
-            ineligible.push(RoleIneligibleExtra {
+            ineligible.push(RoleIneligibleExtension {
                 role: role.to_string(),
                 extra: reference.clone(),
                 reason: format!(
@@ -215,7 +215,7 @@ where
     // order-preserving, dedup-by-name union/override the per-task resolver uses.
     let effective = resolve_extras(task_session_extras, &eligible, role_removals);
 
-    ResolvedRoleExtras {
+    ResolvedRoleExtensions {
         role: role.to_string(),
         effective,
         ineligible,
@@ -224,13 +224,13 @@ where
 
 /// The general **session-loop role config** in a merged configuration document:
 /// the top-level `[roles.<role>]` table mapping a session-loop sub-agent name
-/// (planning / implementation / reviewer / …) to its [`RoleExtras`] set. It
+/// (planning / implementation / reviewer / …) to its [`RoleExtensions`] set. It
 /// lives outside `[extensions]` (the per-Extension enablement namespace),
 /// matching `specs/Configuration.md`. A malformed table yields an empty map
 /// rather than failing the launch.
 pub fn session_loop_roles_from_json(
     json: &serde_json::Value,
-) -> std::collections::BTreeMap<String, RoleExtras> {
+) -> std::collections::BTreeMap<String, RoleExtensions> {
     json.get("roles")
         .cloned()
         .and_then(|value| serde_json::from_value(value).ok())
@@ -257,7 +257,7 @@ pub fn review_agents_from_json(json: &serde_json::Value) -> Vec<ReviewAgent> {
 /// materializes its Extensions and the assembly that writes its prompt.
 pub fn configured_role_extras(
     json: &serde_json::Value,
-) -> std::collections::BTreeMap<String, RoleExtras> {
+) -> std::collections::BTreeMap<String, RoleExtensions> {
     let mut roles = session_loop_roles_from_json(json);
     for reviewer in review_agents_from_json(json) {
         if reviewer.role_extras.is_empty() {
@@ -313,15 +313,6 @@ pub fn parse_role_without(input: &str) -> Result<(String, String), String> {
     Ok((role.to_string(), extra.to_string()))
 }
 
-/// Extension role fields alias for `RoleExtras`.
-pub type RoleExtensions = RoleExtras;
-/// Role ineligible extension alias for `RoleIneligibleExtra`.
-pub type RoleIneligibleExtension = RoleIneligibleExtra;
-/// Resolved role extensions alias for `ResolvedRoleExtras`.
-pub type ResolvedRoleExtensions = ResolvedRoleExtras;
-/// Resolve role extensions alias for `resolve_role_extras`.
-pub use resolve_role_extras as resolve_role_extensions;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,8 +321,8 @@ mod tests {
         items.iter().map(|s| s.to_string()).collect()
     }
 
-    fn session(_name: &str) -> Option<ExtraFacts> {
-        Some(ExtraFacts {
+    fn session(_name: &str) -> Option<ExtensionFacts> {
+        Some(ExtensionFacts {
             affects_sessions: true,
             paid_sku: None,
         })
@@ -343,7 +334,7 @@ mod tests {
         let task = v(&["figma", "legacy-linter"]);
         let additions = v(&["schema-lint", "spec-review"]);
         let without = v(&["legacy-linter"]);
-        let out = resolve_role_extras("reviewer", &task, &additions, &without, session);
+        let out = resolve_role_extensions("reviewer", &task, &additions, &without, session);
         assert_eq!(out.effective, v(&["figma", "schema-lint", "spec-review"]));
         assert!(out.ineligible.is_empty());
     }
@@ -352,8 +343,8 @@ mod tests {
     fn ui_only_extra_named_for_role_is_rejected() {
         let task = v(&["figma"]);
         let additions = v(&["stats-panel"]);
-        let out = resolve_role_extras("reviewer", &task, &additions, &[], |name| {
-            Some(ExtraFacts {
+        let out = resolve_role_extensions("reviewer", &task, &additions, &[], |name| {
+            Some(ExtensionFacts {
                 affects_sessions: name != "stats-panel",
                 paid_sku: None,
             })
@@ -367,7 +358,7 @@ mod tests {
 
     #[test]
     fn role_extras_additions_dedup_by_name() {
-        let role = RoleExtras {
+        let role = RoleExtensions {
             extras: v(&["a@1.0.0", "b"]),
             with: v(&["a@2.0.0", "c"]), // a is a dup by name — first wins
             without: v(&["b"]),

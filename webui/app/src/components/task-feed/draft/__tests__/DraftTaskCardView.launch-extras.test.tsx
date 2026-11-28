@@ -21,7 +21,7 @@ import {
   type DraftRepository,
 } from '@agent-harbor/webui-shared/components/task-feed/draft/draftCardUtils';
 import type {
-  LaunchExtraOption,
+  LaunchExtensionOption,
   LaunchOptions,
 } from '@agent-harbor/webui-shared/components/task-feed/draft/LaunchOptionsModal';
 import type { DraftCardViewProps } from '@agent-harbor/webui-shared/viewmodel/draft-card-vm';
@@ -35,7 +35,7 @@ const REPO: DraftRepository = {
 };
 
 // The session-affecting Extras the launch dialog offers as per-task toggles.
-const OFFERED: LaunchExtraOption[] = [
+const OFFERED: LaunchExtensionOption[] = [
   {
     name: 'figma-wireframing',
     title: 'Figma Wireframing',

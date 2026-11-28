@@ -28,7 +28,7 @@ use ah_domain_types::scheduled_task::{
     HistoryRetention, MisfirePolicy, OnRetire, RunState, ScheduleSpec, ScheduleTrigger,
     ScheduledTask, ScheduledTaskOwner, ScheduledTaskSpec, ScheduledTaskStatus,
 };
-use ah_extras::owned_parts::{
+use ah_extensions::owned_parts::{
     DesiredResource, MaterializedRecurrence, MaterializedSchedule, MaterializedTarget, PartError,
     PartKind, SchedulePartKind,
 };

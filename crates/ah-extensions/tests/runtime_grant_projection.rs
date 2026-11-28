@@ -44,7 +44,7 @@ use ah_extensions::grants::{
     TrustedScope,
 };
 use ah_extensions::install::{
-    FileFragmentStore, FragmentStore, InstallOutcome, InstallRequest, install_verified_extra,
+    FileFragmentStore, FragmentStore, InstallOutcome, InstallRequest, install_verified_extension,
 };
 use ah_extensions::runtime_grant_projection::{
     CollectingGrantAudit, DenialCause, LayeredGrantState, RuntimeGrantBroker, RuntimeGrantError,
@@ -54,7 +54,7 @@ use ah_extensions::update::{InstalledRecordError, apply_update, installed_revisi
 use ah_extensions::update_policy::{
     CheckStatus, HardCheck, PartKey, ReleaseRelation, UpdatePolicy,
 };
-use ah_extensions::{PublisherIdentity, Registry, VerifiedArtifact, load_extra};
+use ah_extensions::{PublisherIdentity, Registry, VerifiedArtifact, load_extension};
 use config_core::Scope;
 use serde_json::json;
 use support::logged;
@@ -201,7 +201,7 @@ fn publish(
 ) -> R<VerifiedArtifact> {
     let source = workdir.join(format!("source-{version}"));
     write_source(&source, version, ui_body, proxy_code)?;
-    let extra = load_extra(&source)?;
+    let extra = load_extension(&source)?;
     // The coarse flag this milestone keeps only as a lower-trust clamp. It is
     // TRUE for this fixture, which is what makes every refusal below meaningful:
     // a privileged Extra still authorizes nothing the record does not carry.
@@ -322,7 +322,7 @@ impl World {
         )?;
         let runtime = runtime_for(&envelope_map(&v1)?);
         let owner = owner_view(&v1, choose)?;
-        install_verified_extra(InstallRequest {
+        install_verified_extension(InstallRequest {
             artifact: &v1,
             store_root: &store,
             fragment: &owner_store,

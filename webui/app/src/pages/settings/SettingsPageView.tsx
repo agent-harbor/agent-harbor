@@ -41,10 +41,10 @@ import { TelemetryBadgeSettings } from '~/components/telemetry/TelemetryBadgeSet
 import { TelemetryHealthSettings } from '~/components/telemetry/TelemetryHealthSettings';
 import { CapabilityPolicySettings } from '~/components/settings/CapabilityPolicySettings';
 import type {
-  ExtrasListResponse,
-  ExtraDefaultsResponse,
-  ExtraEnablementEntry,
-  ExtraOptionsScope,
+  ExtensionsListResponse,
+  ExtensionDefaultsResponse,
+  ExtensionEnablementEntry,
+  ExtensionOptionsScope,
   VoiceCallChunkResponse,
   VoiceCallEventResponse,
   UserVoicePreferences,
@@ -271,8 +271,8 @@ export function SettingsPageView(props: { vm: SettingsPageVM }): JSX.Element {
           </Show>
           <Show when={activeTab() === 'extras'}>
             <div class="space-y-10">
-              <ExtrasSettings />
-              <ExtrasDefaultEditors />
+              <ExtensionsSettings />
+              <ExtensionsDefaultEditors />
             </div>
           </Show>
           <Show when={activeTab() === 'capability-policy'}>
@@ -1148,9 +1148,9 @@ function ActiveAgentsSettings() {
  * defaults are backed by the local store and which the monotonic policy floor
  * clamped. See `specs/Extras.md`.
  */
-function ExtrasSettings() {
+function ExtensionsSettings() {
   const svc = services();
-  const [extras, { refetch }] = createResource<ExtrasListResponse>(() => svc.api.listExtras());
+  const [extras, { refetch }] = createResource<ExtensionsListResponse>(() => svc.api.listExtras());
   const [newExtra, setNewExtra] = createSignal('');
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
@@ -1290,7 +1290,7 @@ function ExtrasSettings() {
   );
 }
 
-const DEFAULT_SCOPES: ExtraOptionsScope[] = ['org', 'team', 'workspace', 'repo'];
+const DEFAULT_SCOPES: ExtensionOptionsScope[] = ['org', 'team', 'workspace', 'repo'];
 
 /** Parse a `key=value,key2=value2` options string into an option map. */
 function parseOptionsInput(raw: string): Record<string, string> {
@@ -1320,14 +1320,14 @@ function parseOptionsInput(raw: string): Record<string, string> {
  * The per-scope Extras default editors (EX17 / EX16), a panel of the Extras
  * tab. On its own (a component story) it takes its services as a prop.
  */
-export function ExtrasDefaultEditors(props: { services?: SettingsServices } = {}) {
+export function ExtensionsDefaultEditors(props: { services?: SettingsServices } = {}) {
   const svc = props.services ?? services();
-  const [scope, setScope] = createSignal<ExtraOptionsScope>('org');
-  const [defaults, { refetch }] = createResource<ExtraDefaultsResponse, ExtraOptionsScope>(
+  const [scope, setScope] = createSignal<ExtensionOptionsScope>('org');
+  const [defaults, { refetch }] = createResource<ExtensionDefaultsResponse, ExtensionOptionsScope>(
     scope,
     async currentScope => {
       try {
-        return await svc.api.getExtraDefaults(currentScope);
+        return await svc.api.getExtensionDefaults(currentScope);
       } catch {
         // Keep the editor usable even when the scope cannot be read.
         return { scope: currentScope, enabled: [] };
@@ -1348,7 +1348,7 @@ export function ExtrasDefaultEditors(props: { services?: SettingsServices } = {}
     try {
       const options = parseOptionsInput(newOptions());
       const entry = Object.keys(options).length > 0 ? { name, options } : { name };
-      await svc.api.setExtraDefaults({ scope: scope(), add: [entry] });
+      await svc.api.setExtensionDefaults({ scope: scope(), add: [entry] });
       setNewName('');
       setNewOptions('');
       await refetch();
@@ -1364,7 +1364,7 @@ export function ExtrasDefaultEditors(props: { services?: SettingsServices } = {}
     setBusy(true);
     setError(null);
     try {
-      await svc.api.setExtraDefaults({ scope: scope(), remove: [name] });
+      await svc.api.setExtensionDefaults({ scope: scope(), remove: [name] });
       await refetch();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to disable Extra');
@@ -1392,7 +1392,7 @@ export function ExtrasDefaultEditors(props: { services?: SettingsServices } = {}
           id="defaults-scope"
           aria-label="Default editor scope"
           value={scope()}
-          onChange={event => setScope(event.currentTarget.value as ExtraOptionsScope)}
+          onChange={event => setScope(event.currentTarget.value as ExtensionOptionsScope)}
         >
           <For each={DEFAULT_SCOPES}>{s => <option value={s}>{s}</option>}</For>
         </select>
@@ -1443,7 +1443,7 @@ export function ExtrasDefaultEditors(props: { services?: SettingsServices } = {}
             fallback={<p class="text-sm text-secondary">No defaults at this scope.</p>}
           >
             <For each={defaults()?.enabled ?? []}>
-              {(entry: ExtraEnablementEntry) => {
+              {(entry: ExtensionEnablementEntry) => {
                 const card = buildDisabledCard(entry);
                 return (
                   <Show

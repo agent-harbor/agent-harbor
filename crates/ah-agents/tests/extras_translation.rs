@@ -22,15 +22,14 @@ use ah_agents::extras_fixture::{
     FIXTURE_MCP_TOOL_NAME, fixture_mcp_tool_definition, request_advertises_skill,
     request_advertises_tool,
 };
-use ah_agents::extras_translate::{EXTRA_CREDENTIAL_ENV_PLACEHOLDER_PREFIX, ExtraSource};
+use ah_agents::extras_translate::{EXTRA_CREDENTIAL_ENV_PLACEHOLDER_PREFIX, ExtensionPayload};
 use ah_agents::{
-    AgentLaunchConfig, ArtifactKind, ExtraPieceKind, UnsupportedReason, apply_to_launch_config,
+    AgentLaunchConfig, ArtifactKind, ExtensionPieceKind, UnsupportedReason, apply_to_launch_config,
     materialize, teardown, translate,
 };
 use ah_domain_types::AgentSoftware;
 use ah_domain_types::mcp::{McpServersConfig, McpTransportType};
-use ah_extensions as ah_extras;
-use ah_extras::load_extra;
+use ah_extensions::load_extension;
 
 fn figma_fixture_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/figma-wireframing")
@@ -51,8 +50,8 @@ fn read_mcp_servers(path: &Path) -> McpServersConfig {
 #[test]
 fn verify_extra_translator_materializes_native_artifacts() {
     let dir = figma_fixture_dir();
-    let extra = load_extra(&dir).expect("figma-wireframing fixture loads");
-    let sources = [ExtraSource::new(&extra, &dir)];
+    let extra = load_extension(&dir).expect("figma-wireframing fixture loads");
+    let sources = [ExtensionPayload::new(&extra, &dir)];
     let expected_skill = skill_payload_text();
 
     // ---- Claude Code: .claude/skills/<name>/SKILL.md + .mcp.json ----------
@@ -186,7 +185,7 @@ fn verify_extra_translator_materializes_native_artifacts() {
         let root = root.path();
         let outcome = translate(&sources, AgentSoftware::Antigravity, "Antigravity 2.2.1").unwrap();
         assert!(
-            outcome.unsupported.iter().any(|d| d.piece == ExtraPieceKind::Skill),
+            outcome.unsupported.iter().any(|d| d.piece == ExtensionPieceKind::Skill),
             "Antigravity must honestly report the unhostable skill"
         );
         assert_eq!(outcome.mcp_servers.len(), 1, "one MCP server");
@@ -239,7 +238,7 @@ fn verify_extra_translator_materializes_native_artifacts() {
         // Goose has no skill surface → the figma skill is reported unsupported,
         // but its MCP piece translates to a remote-extension arg.
         assert!(
-            outcome.unsupported.iter().any(|d| d.piece == ExtraPieceKind::Skill),
+            outcome.unsupported.iter().any(|d| d.piece == ExtensionPieceKind::Skill),
             "Goose must honestly report the unhostable skill"
         );
         assert!(
@@ -260,8 +259,8 @@ fn verify_extra_translator_materializes_native_artifacts() {
 #[test]
 fn verify_translation_reports_unsupported_pieces_honestly() {
     let dir = figma_fixture_dir();
-    let extra = load_extra(&dir).expect("figma-wireframing fixture loads");
-    let sources = [ExtraSource::new(&extra, &dir)];
+    let extra = load_extension(&dir).expect("figma-wireframing fixture loads");
+    let sources = [ExtensionPayload::new(&extra, &dir)];
 
     // CloudCodex is a browser-automation adapter with no local MCP hosting
     // surface: its facet reports MCP `Unsupported`.
@@ -280,7 +279,7 @@ fn verify_translation_reports_unsupported_pieces_honestly() {
     let mcp_diag = outcome
         .unsupported
         .iter()
-        .find(|d| d.piece == ExtraPieceKind::Mcp && d.piece_name == "figma")
+        .find(|d| d.piece == ExtensionPieceKind::Mcp && d.piece_name == "figma")
         .expect("an unsupported MCP diagnostic for the figma server must be present");
 
     assert_eq!(mcp_diag.agent, agent);
@@ -341,8 +340,8 @@ fn verify_request_inspection_helper_detects_tool_and_skill() {
 #[test]
 fn verify_extra_mcp_translates_into_antigravity_config() {
     let dir = figma_fixture_dir();
-    let extra = load_extra(&dir).expect("figma-wireframing fixture loads");
-    let sources = [ExtraSource::new(&extra, &dir)];
+    let extra = load_extension(&dir).expect("figma-wireframing fixture loads");
+    let sources = [ExtensionPayload::new(&extra, &dir)];
 
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
@@ -378,8 +377,8 @@ fn verify_extra_mcp_translates_into_antigravity_config() {
 #[test]
 fn verify_unsupported_extra_pieces_reported_honestly() {
     let dir = figma_fixture_dir();
-    let extra = load_extra(&dir).expect("figma-wireframing fixture loads");
-    let sources = [ExtraSource::new(&extra, &dir)];
+    let extra = load_extension(&dir).expect("figma-wireframing fixture loads");
+    let sources = [ExtensionPayload::new(&extra, &dir)];
 
     let outcome = translate(&sources, AgentSoftware::Antigravity, "Antigravity 2.3.0").unwrap();
 
@@ -391,7 +390,7 @@ fn verify_unsupported_extra_pieces_reported_honestly() {
         outcome
             .unsupported
             .iter()
-            .any(|diagnostic| matches!(diagnostic.piece, ExtraPieceKind::Skill)),
+            .any(|diagnostic| matches!(diagnostic.piece, ExtensionPieceKind::Skill)),
         "the skill piece must surface as an explicit diagnostic, not a silent drop: {:?}",
         outcome.unsupported
     );
@@ -408,8 +407,8 @@ fn verify_unsupported_extra_pieces_reported_honestly() {
 #[test]
 fn verify_extra_mcp_translates_into_cursor_config() {
     let dir = figma_fixture_dir();
-    let extra = load_extra(&dir).expect("figma-wireframing fixture loads");
-    let sources = [ExtraSource::new(&extra, &dir)];
+    let extra = load_extension(&dir).expect("figma-wireframing fixture loads");
+    let sources = [ExtensionPayload::new(&extra, &dir)];
 
     for agent in [AgentSoftware::CursorCli, AgentSoftware::Cursor] {
         let root = tempfile::tempdir().unwrap();
@@ -440,8 +439,8 @@ fn verify_extra_mcp_translates_into_cursor_config() {
 #[test]
 fn verify_unsupported_pieces_reported_honestly() {
     let dir = figma_fixture_dir();
-    let extra = load_extra(&dir).expect("figma-wireframing fixture loads");
-    let sources = [ExtraSource::new(&extra, &dir)];
+    let extra = load_extension(&dir).expect("figma-wireframing fixture loads");
+    let sources = [ExtensionPayload::new(&extra, &dir)];
 
     let outcome = translate(&sources, AgentSoftware::Cursor, "Cursor 3.11.19").unwrap();
 
@@ -482,8 +481,8 @@ fn verify_a_claude_launch_takes_extension_mcp_servers_through_its_own_config() {
     );
 
     let dir = figma_fixture_dir();
-    let extra = load_extra(&dir).expect("figma-wireframing fixture loads");
-    let sources = [ExtraSource::new(&extra, &dir)];
+    let extra = load_extension(&dir).expect("figma-wireframing fixture loads");
+    let sources = [ExtensionPayload::new(&extra, &dir)];
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
     let tracked = "{\"mcpServers\":{\"repo-server\":{\"type\":\"stdio\",\"command\":\"repo\"}}}\n";

@@ -1192,26 +1192,26 @@ impl TaskCreateArgs {
     /// An entry that does not parse is passed through verbatim for the server
     /// to refuse rather than dropped; [`Self::validate_with_extras`] has
     /// already refused it before any side effect on every real run.
-    fn rest_extras_request(&self) -> Option<ah_rest_api_contract::ExtrasRequest> {
+    fn rest_extras_request(&self) -> Option<ah_rest_api_contract::ExtensionsRequest> {
         if self.with_extras.is_empty() {
             return None;
         }
         let with = self
             .with_extras
             .iter()
-            .map(|entry| match ah_extras::parse_with_selector(entry) {
+            .map(|entry| match ah_extensions::parse_with_selector(entry) {
                 Ok(selector) => {
                     let mut parsed =
-                        ah_rest_api_contract::ExtrasWithEntry::from(selector.reference);
+                        ah_rest_api_contract::ExtensionsWithEntry::from(selector.reference);
                     if !selector.options.is_empty() {
                         parsed.options = Some(selector.options);
                     }
                     parsed
                 }
-                Err(_) => ah_rest_api_contract::ExtrasWithEntry::from(entry.as_str()),
+                Err(_) => ah_rest_api_contract::ExtensionsWithEntry::from(entry.as_str()),
             })
             .collect();
-        Some(ah_rest_api_contract::ExtrasRequest {
+        Some(ah_rest_api_contract::ExtensionsRequest {
             with,
             ..Default::default()
         })
@@ -1237,7 +1237,7 @@ impl TaskCreateArgs {
         match route {
             TaskExecutionRoute::Server { .. } => {
                 for entry in &self.with_extras {
-                    ah_extras::parse_with_selector(entry)
+                    ah_extensions::parse_with_selector(entry)
                         .map_err(|message| anyhow::anyhow!(message))?;
                 }
             }
@@ -1245,7 +1245,7 @@ impl TaskCreateArgs {
                 let store = crate::extras_resolve::resolution_store_in(
                     resolved_json,
                     provenance,
-                    ah_extras::store::extensions_store_roots(),
+                    ah_extensions::store::extensions_store_roots(),
                 );
                 crate::extras_resolve::expand_with_flags(&self.with_extras, &store)?;
             }
@@ -5627,7 +5627,7 @@ kind = "fixture"
         assert_eq!(request.with.len(), 3);
         assert_eq!(
             request.with[0],
-            ah_rest_api_contract::ExtrasWithEntry::name("finance-suite")
+            ah_rest_api_contract::ExtensionsWithEntry::name("finance-suite")
         );
         assert_eq!(request.with[1].name, "stripe-finance");
         assert_eq!(

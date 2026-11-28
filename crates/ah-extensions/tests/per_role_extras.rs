@@ -2,14 +2,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! EX14 verification: a `[[review_agents]]` entry carries its own Extra set, and
-//! the per-role resolver (`ah_extensions::resolve_role_extras`) computes the
+//! the per-role resolver (`ah_extensions::resolve_role_extensions`) computes the
 //! reviewer's effective set as `UNION(task session-affecting set, role set)` minus
 //! the role's `without`, rejecting a non-`affects_sessions` Extra named for the
 //! role.
 
-use ah_extensions::Extra;
-use ah_extensions::enablement::ExtraFacts;
-use ah_extensions::role::{ReviewAgent, resolve_role_extras};
+use ah_extensions::Extension;
+use ah_extensions::enablement::ExtensionFacts;
+use ah_extensions::role::{ReviewAgent, resolve_role_extensions};
 use serde::Deserialize;
 
 /// The `.agents/config.toml` shape carrying the extended `[[review_agents]]`
@@ -28,9 +28,9 @@ fn v(items: &[&str]) -> Vec<String> {
 /// Build the classifier from real Extra manifests so `affects_sessions` reflects
 /// the EX10 `affects_sessions()` derivation (skills/MCP/credentials/plugins →
 /// `true`; `[[ui_plugins]]`-only → `false`).
-fn classifier() -> impl Fn(&str) -> Option<ExtraFacts> {
+fn classifier() -> impl Fn(&str) -> Option<ExtensionFacts> {
     // Session-affecting manifests (carry skills / MCP / credentials).
-    let figma = Extra::from_str(
+    let figma = Extension::from_str(
         r#"
 name = "figma"
 version = "1.0.0"
@@ -46,7 +46,7 @@ inject_as = { env = "FIGMA_API_KEY" }
 "#,
     )
     .unwrap();
-    let legacy = Extra::from_str(
+    let legacy = Extension::from_str(
         r#"
 name = "legacy-linter"
 version = "1.0.0"
@@ -56,7 +56,7 @@ path = "skills/legacy.md"
 "#,
     )
     .unwrap();
-    let schema_lint = Extra::from_str(
+    let schema_lint = Extension::from_str(
         r#"
 name = "schema-lint"
 version = "1.0.0"
@@ -66,7 +66,7 @@ path = "skills/schema.md"
 "#,
     )
     .unwrap();
-    let spec_review = Extra::from_str(
+    let spec_review = Extension::from_str(
         r#"
 name = "spec-review"
 version = "1.0.0"
@@ -77,7 +77,7 @@ path = "skills/spec.md"
     )
     .unwrap();
     // A pure [[ui_plugins]]-only manifest → affects_sessions = false.
-    let stats_panel = Extra::from_str(
+    let stats_panel = Extension::from_str(
         r#"
 name = "stats-panel"
 version = "1.0.0"
@@ -91,11 +91,11 @@ path = "ui/stats-panel"
     assert!(!stats_panel.manifest.affects_sessions());
 
     move |name: &str| match name {
-        "figma" => Some(ExtraFacts::from_manifest(&figma.manifest)),
-        "legacy-linter" => Some(ExtraFacts::from_manifest(&legacy.manifest)),
-        "schema-lint" => Some(ExtraFacts::from_manifest(&schema_lint.manifest)),
-        "spec-review" => Some(ExtraFacts::from_manifest(&spec_review.manifest)),
-        "stats-panel" => Some(ExtraFacts::from_manifest(&stats_panel.manifest)),
+        "figma" => Some(ExtensionFacts::from_manifest(&figma.manifest)),
+        "legacy-linter" => Some(ExtensionFacts::from_manifest(&legacy.manifest)),
+        "schema-lint" => Some(ExtensionFacts::from_manifest(&schema_lint.manifest)),
+        "spec-review" => Some(ExtensionFacts::from_manifest(&spec_review.manifest)),
+        "stats-panel" => Some(ExtensionFacts::from_manifest(&stats_panel.manifest)),
         _ => None,
     }
 }
@@ -141,7 +141,7 @@ without = ["legacy-linter"]
     // The task's session-affecting set (the EX12 session partition).
     let task_session = v(&["figma", "legacy-linter"]);
 
-    let out = resolve_role_extras(
+    let out = resolve_role_extensions(
         &reviewer.name,
         &task_session,
         &reviewer.role_extras.additions(),

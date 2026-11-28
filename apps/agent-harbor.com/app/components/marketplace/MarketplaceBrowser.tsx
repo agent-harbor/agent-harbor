@@ -14,7 +14,7 @@
 
 import * as React from 'react';
 import MarketplaceCatalog from './MarketplaceCatalog';
-import type { MarketplaceBrowseResponse, MarketplaceExtraSummary } from './types';
+import type { MarketplaceBrowseResponse, MarketplaceExtensionSummary } from './types';
 
 /**
  * Resolve the REST API base URL. Prefers a build-time
@@ -36,7 +36,7 @@ function apiBaseUrl(): string {
 type LoadState =
   | { status: 'loading' }
   | { status: 'error'; message: string }
-  | { status: 'ready'; extras: MarketplaceExtraSummary[]; registry: string };
+  | { status: 'ready'; extras: MarketplaceExtensionSummary[]; registry: string };
 
 export default function MarketplaceBrowser() {
   const [query, setQuery] = React.useState('');

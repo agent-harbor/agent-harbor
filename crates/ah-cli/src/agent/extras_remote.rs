@@ -41,7 +41,7 @@ use ah_domain_types::AgentSoftware;
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 
-use crate::agent::extras_launch::{ResolvedExtra, confine_to_declared_capabilities};
+use crate::agent::extras_launch::{ResolvedExtension, confine_to_declared_capabilities};
 
 /// The env var carrying the base64 gzip-tar delivery bundle into a remote
 /// executor. The devcontainer / VM launcher relays it via `runtime_env`
@@ -84,7 +84,7 @@ pub struct BundledFile {
 /// per-task option map the local seam builds (EX12/EX13), so a stored/per-task
 /// option value reaches the delivered artifacts.
 pub fn build_remote_extras_bundle(
-    resolved: &[ResolvedExtra],
+    resolved: &[ResolvedExtension],
     agent: AgentSoftware,
     version: &str,
 ) -> Result<Option<Vec<u8>>> {
@@ -104,7 +104,7 @@ pub fn build_remote_extras_bundle(
 /// executor materializes exactly the same interpolated artifacts the local
 /// executor would.
 pub fn build_remote_extras_bundle_with_options(
-    resolved: &[ResolvedExtra],
+    resolved: &[ResolvedExtension],
     agent: AgentSoftware,
     version: &str,
     option_overrides: &BTreeMap<String, BTreeMap<String, String>>,
@@ -113,9 +113,9 @@ pub fn build_remote_extras_bundle_with_options(
         return Ok(None);
     }
 
-    let sources: Vec<extras_translate::ExtraSource<'_>> = resolved
+    let sources: Vec<extras_translate::ExtensionPayload<'_>> = resolved
         .iter()
-        .map(|item| extras_translate::ExtraSource::new(&item.extra, &item.dir))
+        .map(|item| extras_translate::ExtensionPayload::new(&item.extra, &item.dir))
         .collect();
 
     let outcome =
@@ -260,15 +260,15 @@ fn normalize_bundle_path(path: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ah_extras::RevocationList;
+    use ah_extensions::RevocationList;
     use config_core::Scope;
     use std::path::PathBuf;
 
-    use crate::agent::extras_launch::{ExtraStore, resolve_launch_extras};
+    use crate::agent::extras_launch::{ExtensionStore, resolve_launch_extras};
 
-    /// An on-disk [`ExtraStore`] backed by a temp dir (mirrors the launch-path
+    /// An on-disk [`ExtensionStore`] backed by a temp dir (mirrors the launch-path
     /// tests): each named Extra is written to `<root>/<name>/extra.toml` (+
-    /// payload) so `load_extra` reads a real directory.
+    /// payload) so `load_extension` reads a real directory.
     struct TempStore {
         root: PathBuf,
         names: std::collections::HashSet<String>,
@@ -304,7 +304,7 @@ mod tests {
         }
     }
 
-    impl ExtraStore for TempStore {
+    impl ExtensionStore for TempStore {
         fn extra_dir(&self, name: &str) -> Option<PathBuf> {
             self.names.contains(name).then(|| self.root.join(name))
         }

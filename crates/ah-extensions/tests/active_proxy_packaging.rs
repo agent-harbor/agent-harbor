@@ -10,7 +10,7 @@ mod support;
 use ah_extensions::active_proxy::*;
 use ah_extensions::capability::*;
 use ah_extensions::update_policy::*;
-use ah_extensions::{Extra, PublisherIdentity, Registry, load_extra};
+use ah_extensions::{Extension, PublisherIdentity, Registry, load_extension};
 use std::{collections::BTreeMap, fs, io::Write, path::Path};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -38,11 +38,11 @@ fn publish(
     source(root, version)?;
     fs::write(root.join("active/plugin.toml"), toml::to_string(manifest)?)?;
     fs::write(root.join("active/plugin.exe"), code)?;
-    registry.publish(&load_extra(root)?, root, publisher)?;
+    registry.publish(&load_extension(root)?, root, publisher)?;
     Ok(registry.verify("mixed", version)?)
 }
 
-fn policy_revision(verified: &ah_extensions::VerifiedArtifact) -> Result<ExtraRevision> {
+fn policy_revision(verified: &ah_extensions::VerifiedArtifact) -> Result<ExtensionRevision> {
     let requests = verified.active_proxy_requests()?.remove(0);
     let subject = CapabilitySubject::new(
         "mixed",
@@ -54,7 +54,7 @@ fn policy_revision(verified: &ah_extensions::VerifiedArtifact) -> Result<ExtraRe
     // Non-part payload is unchanged in these fixtures; the real verified whole
     // digest conservatively marks the Active Proxy subject changed. No request
     // is reconstructed from hand-authored constants.
-    Ok(ExtraRevision::new(
+    Ok(ExtensionRevision::new(
         subject,
         &verified.identity().version,
         &verified.identity().content_hash,
@@ -113,7 +113,7 @@ fn test_active_proxy_capture_rejects_mismatched_declared_digests() {
         let manifest_path = src.join("active/plugin.toml");
         let encoded = toml::to_string(&valid)?;
         fs::write(&manifest_path, &encoded)?;
-        load_extra(&src)?;
+        load_extension(&src)?;
         writeln!(
             log,
             "valid unsigned capture accepted before negative controls"
@@ -141,7 +141,7 @@ fn test_active_proxy_capture_rejects_mismatched_declared_digests() {
             *digest = "00".repeat(32); // Valid digest grammar, wrong unchanged bytes.
             fs::write(&manifest_path, toml::to_string(&invalid)?)?;
             let error =
-                load_extra(&src).expect_err("capture accepted a mismatched declared digest");
+                load_extension(&src).expect_err("capture accepted a mismatched declared digest");
             writeln!(log, "rejected {path}: {error}")?;
             assert!(
                 error
@@ -151,7 +151,7 @@ fn test_active_proxy_capture_rejects_mismatched_declared_digests() {
             );
 
             fs::write(&manifest_path, &encoded)?;
-            load_extra(&src)?;
+            load_extension(&src)?;
             writeln!(log, "restored valid capture accepted after {path}")?;
         }
         Ok(())
@@ -440,7 +440,7 @@ fn test_active_proxy_signed_capture_and_security_dimensions() {
         );
 
         // Public mutable Extra is an audit object, never the signed boundary.
-        let mut audit = load_extra(&src)?;
+        let mut audit = load_extension(&src)?;
         audit.manifest.active_proxy_plugins.clear();
         audit.manifest.name = "attacker".into();
         fs::write(src.join("active/plugin.toml"), "malformed replacement")?;
@@ -449,7 +449,7 @@ fn test_active_proxy_signed_capture_and_security_dimensions() {
         original.materialize(&stage)?;
         assert_eq!(fs::read(stage.join("active/plugin.exe"))?, b"");
         assert_eq!(
-            load_extra(&stage)?.content_address(),
+            load_extension(&stage)?.content_address(),
             original.identity().content_hash
         );
         assert_eq!(
@@ -490,7 +490,7 @@ fn test_active_proxy_signed_capture_and_security_dimensions() {
         let replaced_stage = temp.path().join("stage-after-registry-replacement");
         original.materialize(&replaced_stage)?;
         assert_eq!(
-            load_extra(&replaced_stage)?.active_proxy_inspection()[0].manifest,
+            load_extension(&replaced_stage)?.active_proxy_inspection()[0].manifest,
             baseline
         );
         assert_eq!(fs::read(replaced_stage.join("active/plugin.exe"))?, b"");
@@ -512,7 +512,7 @@ fn test_active_proxy_strict_schema_and_legacy_authority() {
             outer.replace("active_proxy_plugins", "unknown_plugins"),
         ] {
             fs::write(src.join("extra.toml"), invalid)?;
-            assert!(load_extra(&src).is_err());
+            assert!(load_extension(&src).is_err());
         }
         fs::write(src.join("extra.toml"), &outer)?;
         let encoded = toml::to_string(&original)?;
@@ -524,7 +524,7 @@ fn test_active_proxy_strict_schema_and_legacy_authority() {
             encoded.replace("argv = []", "argv = ['${options.executable}']"),
         ] {
             fs::write(src.join("active/plugin.toml"), &invalid)?;
-            let error = load_extra(&src).unwrap_err();
+            let error = load_extension(&src).unwrap_err();
             writeln!(log, "strict rejection: {error}")?;
         }
         fs::write(src.join("active/plugin.toml"), &encoded)?;
@@ -551,14 +551,15 @@ fn test_active_proxy_strict_schema_and_legacy_authority() {
         invalid_structures.push(oversized);
         for invalid in invalid_structures {
             fs::write(src.join("active/plugin.toml"), toml::to_string(&invalid)?)?;
-            assert!(load_extra(&src).is_err());
+            assert!(load_extension(&src).is_err());
         }
         fs::write(src.join("active/plugin.toml"), &encoded)?;
-        let manifest_only = Extra::from_str(&outer)?;
+        let manifest_only = Extension::from_str(&outer)?;
         assert!(manifest_only.active_proxy_inspection().is_empty());
         assert!(manifest_only.is_privileged() && manifest_only.manifest.affects_sessions());
-        let ui =
-            Extra::from_str("name='ui'\nversion='1'\ndescription='d'\n[[ui_plugins]]\npath='ui'")?;
+        let ui = Extension::from_str(
+            "name='ui'\nversion='1'\ndescription='d'\n[[ui_plugins]]\npath='ui'",
+        )?;
         assert!(ui.is_privileged());
         assert!(!ui.manifest.affects_sessions());
         // Structural cross-platform catalogs are valid, but not install-compatible.
@@ -568,7 +569,7 @@ fn test_active_proxy_strict_schema_and_legacy_authority() {
             src.join("active/plugin.toml"),
             toml::to_string(&incompatible)?,
         )?;
-        assert!(!load_extra(&src)?.active_proxy_inspection()[0].host_compatible);
+        assert!(!load_extension(&src)?.active_proxy_inspection()[0].host_compatible);
 
         let registry = Registry::new(temp.path().join("market"));
         let publisher = PublisherIdentity::from_seed("legacy", [82; 32]);
@@ -591,7 +592,7 @@ fn test_active_proxy_strict_schema_and_legacy_authority() {
         assert!(legacy.active_proxy_requests().is_err());
         // A genuine v1 signature on an old manifest-only address is not a
         // fallback for newly code-bearing packages, even though v1 itself works.
-        let incomplete = Extra::from_str(&outer)?.version_identity();
+        let incomplete = Extension::from_str(&outer)?.version_identity();
         fs::write(
             path.join("extra.sig"),
             hex::encode(publisher.sign(&incomplete)),
@@ -608,7 +609,7 @@ fn test_active_proxy_strict_schema_and_legacy_authority() {
         }
         let active_only = toml::to_string(&active_only)?;
         fs::write(src.join("extra.toml"), &active_only)?;
-        registry.publish(&load_extra(&src)?, &src, &publisher)?;
+        registry.publish(&load_extension(&src)?, &src, &publisher)?;
         let standalone = registry.verify("mixed", "2.0.0")?;
         assert!(standalone.info().ui_plugins.is_empty());
         assert!(standalone.info().privileged);
@@ -626,7 +627,7 @@ fn test_active_proxy_strict_schema_and_legacy_authority() {
         assert!(!standalone_stage.join("ui-panel").exists());
         assert!(!standalone_stage.join("skill.md").exists());
         assert_eq!(
-            load_extra(&standalone_stage)?.content_address(),
+            load_extension(&standalone_stage)?.content_address(),
             standalone.identity().content_hash
         );
         Ok(())

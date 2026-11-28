@@ -585,7 +585,7 @@ async fn the_stdio_executor_starts_only_the_store_declared_command_with_brokered
 #[serial_test::serial(env)]
 async fn an_approved_write_uses_the_executor_write_credential() {
     use ah_cli::agent::connector_broker_launch::start_session_connector_broker;
-    use ah_cli::agent::extras_launch::ResolvedExtra;
+    use ah_cli::agent::extras_launch::ResolvedExtension;
 
     let fx = fixture("an_approved_write_uses_the_executor_write_credential").await;
     let log = fx.log.display().to_string();
@@ -593,9 +593,9 @@ async fn an_approved_write_uses_the_executor_write_credential() {
     // The session's side: the broker a session launch starts for this
     // connector, and a client holding the two placeholders.
     let dir = fx.home.join("extensions").join(CONNECTOR);
-    let resolved = vec![ResolvedExtra {
+    let resolved = vec![ResolvedExtension {
         reference: CONNECTOR.to_string(),
-        extra: ah_extensions::load_extra(&dir).expect("the connector loads"),
+        extra: ah_extensions::load_extension(&dir).expect("the connector loads"),
         dir,
     }];
     let credentials = fx.credentials_dir();

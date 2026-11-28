@@ -3625,7 +3625,7 @@ mod tests {
         with: &[String],
         without: &[String],
     ) -> anyhow::Result<Vec<String>> {
-        let store = crate::agent::extras_launch::DirExtraStore::new(vec![store.to_path_buf()]);
+        let store = crate::agent::extras_launch::DirExtensionStore::new(vec![store.to_path_buf()]);
         let launch = crate::agent::extras_launch::resolve_launch_enablement(
             &serde_json::json!({}),
             &[],
@@ -3633,8 +3633,8 @@ mod tests {
             with,
             without,
             &store,
-            &ah_extras::RevocationList::empty(),
-            &ah_extras::InMemoryEntitlementSource::new(),
+            &ah_extensions::RevocationList::empty(),
+            &ah_extensions::InMemoryEntitlementSource::new(),
             Some("acme"),
             &|scope| scope.policy_tag().to_string(),
         )?;

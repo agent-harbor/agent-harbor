@@ -35,7 +35,7 @@ use ah_extensions::grants::{
     PartGrant, RepositoryNarrowing, RuntimeSupport, TrustedGrants, TrustedScope,
 };
 use ah_extensions::install::{
-    FileFragmentStore, FragmentStore, InstallOutcome, InstallRequest, install_verified_extra,
+    FileFragmentStore, FragmentStore, InstallOutcome, InstallRequest, install_verified_extension,
     pending_installs, recover_interrupted_installs,
 };
 use ah_extensions::update::{
@@ -44,7 +44,7 @@ use ah_extensions::update::{
 use ah_extensions::update_policy::{
     CheckStatus, HardCheck, PartKey, ReleaseRelation, UpdateBlocker, UpdatePolicy,
 };
-use ah_extensions::{PublisherIdentity, Registry, VerifiedArtifact, load_extra};
+use ah_extensions::{PublisherIdentity, Registry, VerifiedArtifact, load_extension};
 use config_core::Scope;
 use serde_json::{Value as J, json};
 use support::logged;
@@ -141,7 +141,7 @@ fn publish(
 ) -> R<VerifiedArtifact> {
     let source = workdir.join(format!("source-{}", shape.version));
     write_source(&source, shape)?;
-    registry.publish(&load_extra(&source)?, &source, publisher)?;
+    registry.publish(&load_extension(&source)?, &source, publisher)?;
     Ok(registry.verify(EXTRA, shape.version)?)
 }
 
@@ -194,7 +194,7 @@ fn install(
     admin: &TrustedGrants,
 ) -> R<InstallOutcome> {
     let envelopes = envelope_map(artifact)?;
-    Ok(install_verified_extra(InstallRequest {
+    Ok(install_verified_extension(InstallRequest {
         artifact,
         store_root: store,
         fragment,
@@ -952,7 +952,10 @@ fn applying_revalidates_the_candidate_and_the_record_it_was_planned_against() {
             ReleaseRelation::Upgrade,
             &passing_checks(),
         );
-        assert!(matches!(foreign, Err(UpdateError::ExtraMismatch { .. })));
+        assert!(matches!(
+            foreign,
+            Err(UpdateError::ExtensionMismatch { .. })
+        ));
 
         // The record moving underneath a plan invalidates it: v3 is installed
         // by another path, and the still-pending v2 plan refuses rather than

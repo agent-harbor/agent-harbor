@@ -4,7 +4,7 @@
  *
  * Storybook stories for the per-scope Extras default editors (EX17 / EX16).
  *
- * `ExtrasDefaultEditors` (a panel of the Settings route) reads a scope's enabled
+ * `ExtensionsDefaultEditors` (a panel of the Settings route) reads a scope's enabled
  * set (`GET /api/v1/extensions/defaults?scope=…`) and edits it
  * (`PUT /api/v1/extensions/defaults`) through the Settings page's services. These
  * stories give it the stand-in (`stand-ins/settings.ts`), whose per-scope sets
@@ -15,14 +15,14 @@
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 
-import { ExtrasDefaultEditors } from '../pages/settings/SettingsPageView';
-import { createStandInSettingsServices, type ScopeExtraDefaults } from '../stand-ins/settings';
+import { ExtensionsDefaultEditors } from '../pages/settings/SettingsPageView';
+import { createStandInSettingsServices, type ScopeExtensionDefaults } from '../stand-ins/settings';
 
 /** The editors over the stand-in's per-scope sets. */
-function editors(extraDefaults?: ScopeExtraDefaults) {
+function editors(extraDefaults?: ScopeExtensionDefaults) {
   return (
     <div class="min-h-screen bg-surface-page p-6 text-primary">
-      <ExtrasDefaultEditors
+      <ExtensionsDefaultEditors
         services={createStandInSettingsServices(extraDefaults ? { extraDefaults } : {})}
       />
     </div>
@@ -30,13 +30,13 @@ function editors(extraDefaults?: ScopeExtraDefaults) {
 }
 
 export default {
-  title: 'Components/Settings/ExtrasDefaultEditors',
-  component: ExtrasDefaultEditors,
+  title: 'Components/Settings/ExtensionsDefaultEditors',
+  component: ExtensionsDefaultEditors,
   parameters: { layout: 'fullscreen' },
   globals: { backgrounds: { value: 'dark' } },
-} satisfies Meta<typeof ExtrasDefaultEditors>;
+} satisfies Meta<typeof ExtensionsDefaultEditors>;
 
-type Story = StoryObj<typeof ExtrasDefaultEditors>;
+type Story = StoryObj<typeof ExtensionsDefaultEditors>;
 
 /**
  * Default `org` scope: a healthy enabled Extra with an option override alongside a

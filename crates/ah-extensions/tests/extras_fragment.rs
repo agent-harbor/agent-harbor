@@ -8,7 +8,7 @@
 //! layers, and that the pinned disabled marker excludes an Extra as a fail-safe.
 
 use ah_extensions::fragment::{
-    ExtrasFragment, disabled_extras, effective_enabled_set, enabled_flags,
+    ExtensionsFragment, disabled_extensions, effective_enabled_set, enabled_flags,
 };
 use config_core::paths::Paths;
 use config_core::{Scope, load_all_with_injected};
@@ -38,13 +38,13 @@ fn verify_extras_fragment_enablement_keys_merge_across_scopes() {
 
     // Each scope enables a *different* Extra (disjoint keys), plus a same-Extra
     // conflict on `echo`: org says false, repo says true (no pin).
-    let mut org = ExtrasFragment::new();
+    let mut org = ExtensionsFragment::new();
     org.set_enabled("alpha", true).set_enabled("echo", false);
-    let mut team = ExtrasFragment::new();
+    let mut team = ExtensionsFragment::new();
     team.set_enabled("bravo", true);
-    let mut ws = ExtrasFragment::new();
+    let mut ws = ExtensionsFragment::new();
     ws.set_enabled("charlie", true);
-    let mut repo = ExtrasFragment::new();
+    let mut repo = ExtensionsFragment::new();
     repo.set_enabled("delta", true).set_enabled("echo", true);
 
     let injected = vec![
@@ -83,13 +83,13 @@ fn verify_extras_enablement_pin_enforced() {
     let paths = empty_paths(&dir);
 
     // Org mandates `alpha` (pinned true) and forbids `bravo` (pinned false).
-    let mut org = ExtrasFragment::new();
+    let mut org = ExtensionsFragment::new();
     org.set_enabled("alpha", true)
         .pin_enabled("alpha")
         .set_enabled("bravo", false)
         .pin_enabled("bravo");
     // A higher-precedence repo layer tries the opposite for both.
-    let mut repo = ExtrasFragment::new();
+    let mut repo = ExtensionsFragment::new();
     repo.set_enabled("alpha", false).set_enabled("bravo", true);
 
     let injected = vec![
@@ -134,7 +134,7 @@ fn verify_disabled_marker_is_pinned_config_and_excludes() {
     let paths = empty_paths(&dir);
 
     // Admin removes `gamma` at the org scope: disabled=true + remediation, pinned.
-    let mut org = ExtrasFragment::new();
+    let mut org = ExtensionsFragment::new();
     org.set_disabled("gamma", true)
         .set_disabled_reason("gamma", "removed from the offered catalog")
         .set_disabled_md("gamma", "## Gamma removed\nInstall the replacement Extra.")
@@ -145,7 +145,7 @@ fn verify_disabled_marker_is_pinned_config_and_excludes() {
         .set_remediation_file("gamma", "ah-db://acme|team-a/gamma")
         .pin_disabled("gamma");
     // A higher layer tries to enable gamma AND to clear the disabled marker.
-    let mut repo = ExtrasFragment::new();
+    let mut repo = ExtensionsFragment::new();
     repo.set_enabled("gamma", true).set_disabled("gamma", false);
 
     let injected = vec![
@@ -168,7 +168,7 @@ fn verify_disabled_marker_is_pinned_config_and_excludes() {
     assert_eq!(resolved.provenance.fragment[disabled_key], "extensions");
 
     // The remediation markdown (and the rest of the disabled state) is carried.
-    let disabled = disabled_extras(&resolved.json);
+    let disabled = disabled_extensions(&resolved.json);
     let gamma = &disabled["gamma"];
     assert_eq!(
         gamma.reason.as_deref(),

@@ -16,17 +16,17 @@
  */
 
 import * as React from 'react';
-import type { MarketplaceExtraSummary } from './types';
+import type { MarketplaceExtensionSummary } from './types';
 
 export interface MarketplaceCatalogProps {
   /** The published-Extra summaries fetched from the browse endpoint. */
-  extras: MarketplaceExtraSummary[];
+  extras: MarketplaceExtensionSummary[];
   /** The active search term (matched against name + description). */
   query?: string;
 }
 
 /** Case-insensitive match of an Extra against a search term. */
-function matchesQuery(extra: MarketplaceExtraSummary, needle: string): boolean {
+function matchesQuery(extra: MarketplaceExtensionSummary, needle: string): boolean {
   if (needle.length === 0) {
     return true;
   }
@@ -56,7 +56,7 @@ function Badge({
 }
 
 /** The declared-capability / credential-scope review panel for one Extra. */
-function CapabilityReview({ extra }: { extra: MarketplaceExtraSummary }) {
+function CapabilityReview({ extra }: { extra: MarketplaceExtensionSummary }) {
   const mcpServers = extra.mcpServers ?? [];
   const credentials = extra.credentials ?? [];
   const plugins = extra.plugins ?? [];
@@ -151,7 +151,7 @@ function CapabilityReview({ extra }: { extra: MarketplaceExtraSummary }) {
 }
 
 /** One Extra card: identity + versions + publisher + capability review. */
-function ExtraCard({ extra }: { extra: MarketplaceExtraSummary }) {
+function ExtensionCard({ extra }: { extra: MarketplaceExtensionSummary }) {
   const versions = extra.versions ?? [];
   return (
     <article
@@ -205,7 +205,7 @@ export default function MarketplaceCatalog({ extras, query = '' }: MarketplaceCa
   return (
     <div className="grid grid-cols-1 gap-4" data-catalog data-catalog-count={visible.length}>
       {visible.map(extra => (
-        <ExtraCard key={extra.name} extra={extra} />
+        <ExtensionCard key={extra.name} extra={extra} />
       ))}
     </div>
   );

@@ -43,7 +43,7 @@ use anyhow::{Context, Result};
 use llm_api_proxy::connector_broker::{ConnectorBrokerConfig, ConnectorEgressBroker, RelayHandle};
 
 use crate::agent::extras_launch::{
-    ConnectorBrokerAccess, ResolvedExtra, is_credentialed_connector,
+    ConnectorBrokerAccess, ResolvedExtension, is_credentialed_connector,
 };
 use crate::credentials::service_credentials::broker_bridge::{
     ConnectorBindingSpec, connector_binding_specs, load_connector_relay,
@@ -126,13 +126,13 @@ impl Drop for SessionConnectorBroker {
 /// twice, one not sealed in the vault, one whose sealed hosts share none with
 /// the manifest's, and a broker that cannot start.
 pub async fn start_session_connector_broker(
-    resolved: &[ResolvedExtra],
+    resolved: &[ResolvedExtension],
     open_vault: impl FnOnce() -> Result<Vault>,
     config: ConnectorBrokerConfig,
     ca_dir: &Path,
     reach: Option<IpAddr>,
 ) -> Result<Option<SessionConnectorBroker>> {
-    let connectors: Vec<&ResolvedExtra> = resolved
+    let connectors: Vec<&ResolvedExtension> = resolved
         .iter()
         .filter(|item| is_credentialed_connector(&item.extra.manifest))
         .collect();
