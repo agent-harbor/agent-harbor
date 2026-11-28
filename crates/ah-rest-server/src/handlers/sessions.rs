@@ -3906,6 +3906,18 @@ pub(crate) fn count_history_load(source: &'static str, session_id: &str) {
     let _ = session_id;
 }
 
+/// Count one bounded read of a session's history gap (HHP-M6: a topic's
+/// catch-up from a cursor, which reads only the events its ring does not
+/// hold, not the whole history), and the events it read.
+pub(crate) fn count_history_gap_read(events: usize) {
+    let metrics = ah_hub_metrics::hub();
+    metrics.history_gap_reads_total.with(&[]).inc();
+    metrics
+        .history_gap_read_events_total
+        .with(&[])
+        .add(u64::try_from(events).unwrap_or(u64::MAX));
+}
+
 /// Count the events a whole-history read decoded
 /// (`ah_hub_history_load_events_total`).
 pub(crate) fn count_history_load_events(events: usize) {
@@ -3929,6 +3941,17 @@ pub(crate) async fn load_session_history(
 struct LoadedAhrEvents {
     events: Vec<SessionEvent>,
     path: Option<PathBuf>,
+}
+
+/// The path of `session_id`'s events recording from the recorder table last
+/// walked, never walking it (HHP-M6: the catch-up's ranged-read gate, which
+/// must not wait behind a walk).
+pub(crate) fn last_known_ahr_events_path(state: &AppState, session_id: &str) -> Option<PathBuf> {
+    select_ahr_events_path(
+        last_recorder_processes().out_file(session_id),
+        state.config.recordings_dir.as_deref(),
+        session_id,
+    )
 }
 
 /// The path of `session_id`'s events recording (the running recorder's out

@@ -47,7 +47,8 @@ use ah_rest_api_contract::SessionEvent;
 use ah_rest_api_contract::redaction::RedactionPolicy;
 
 use crate::active_session::{
-    ActiveSession, Delivery, EncodedEvent, EventId, HistoryOnlyReason, Numbering, Subscription,
+    ActiveSession, Delivery, EncodedEvent, EventId, EventSeq, HistoryOnlyReason, Numbering,
+    Subscription,
 };
 use crate::state::AppState;
 use futures::future::BoxFuture;
@@ -57,12 +58,15 @@ use futures::future::BoxFuture;
 pub(crate) const HISTORY_PAGE: usize = 256;
 
 /// What one history read asks for: the events with `after < id <= through`
-/// (no bound for a `None`), the first `limit` of them.
+/// (no bound for a `None`), the first `limit` of them. `high_water` is the
+/// topic's latest seq, which a store-numbered source checks its recording
+/// against ([`gap_source_of`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct HistoryRange {
     pub after: Option<EventId>,
     pub through: Option<EventId>,
     pub limit: usize,
+    pub high_water: Option<EventSeq>,
 }
 
 /// One page of a session's history: events in id order, and whether more
@@ -108,28 +112,60 @@ type NumberedHistory = Arc<Vec<(EventId, SessionEvent)>>;
 /// The production [`HistoryReader`] of `state` (one per stream): a
 /// store-numbered session's events at their positions (its
 /// `session_events.seq`); a producer-numbered session's by
-/// [`producer_history`]. Neither source reads a range yet (HHP-M6 follow-up:
-/// the store's key and the recording's checkpoints), so the first page of a
-/// gap reads the whole history once and the gap's later pages are served
-/// from it; the next gap (after a lag) reads it again.
+/// [`producer_history`]. A gap's source is chosen at its first page
+/// ([`store_gap_source`]):
+/// - a store-numbered gap whose recording holds exactly the store's events
+///   is read a page at a time on the store's key;
+/// - one whose recording holds uploads the store did not number cannot be
+///   numbered: `None`, and the topic serves its followers from history;
+/// - otherwise (a producer-numbered gap, or a store gap whose recording is
+///   not known to match), the whole history is read once and the gap's
+///   pages are served from it.
+///
+/// The next gap (after a lag) chooses again.
 fn state_history(state: &AppState) -> HistoryReader {
     let state = state.clone();
-    let paging: Arc<tokio::sync::Mutex<Option<NumberedHistory>>> = Arc::default();
+    let paging: Arc<tokio::sync::Mutex<Option<GapPaging>>> = Arc::default();
     Arc::new(
         move |session_id: String, numbering: Numbering, range: HistoryRange| {
             let state = state.clone();
             let paging = Arc::clone(&paging);
             Box::pin(async move {
                 let mut held = paging.lock().await;
-                let whole = match held.as_ref() {
-                    Some(whole) => Arc::clone(whole),
-                    None => {
-                        let whole = Arc::new(whole_history(&state, &session_id, numbering).await?);
-                        *held = Some(Arc::clone(&whole));
-                        whole
+                if held.is_none() {
+                    let source = match numbering {
+                        Numbering::Store => {
+                            store_gap_source(&state, &session_id, range.high_water).await
+                        }
+                        Numbering::Producer => GapSource::Whole,
+                    };
+                    *held = Some(match source {
+                        GapSource::Ranged => GapPaging::Ranged,
+                        GapSource::Unnumbered => return None,
+                        GapSource::Whole => GapPaging::Whole(Arc::new(
+                            whole_history(&state, &session_id, numbering).await?,
+                        )),
+                    });
+                }
+                let ranged = matches!(held.as_ref(), Some(GapPaging::Ranged));
+                let page = if ranged {
+                    match ranged_page(&state, &session_id, range).await {
+                        Some(page) => page,
+                        // The key read failed: read the gap whole instead.
+                        None => {
+                            let whole =
+                                Arc::new(whole_history(&state, &session_id, numbering).await?);
+                            let page = page_of(&whole, range);
+                            *held = Some(GapPaging::Whole(whole));
+                            page
+                        }
+                    }
+                } else {
+                    match held.as_ref() {
+                        Some(GapPaging::Whole(whole)) => page_of(whole, range),
+                        _ => HistoryPage::default(),
                     }
                 };
-                let page = page_of(&whole, range);
                 if !page.more {
                     *held = None;
                 }
@@ -137,6 +173,141 @@ fn state_history(state: &AppState) -> HistoryReader {
             })
         },
     )
+}
+
+/// How a gap is being paged ([`state_history`]).
+enum GapPaging {
+    /// A page at a time, from the store's key.
+    Ranged,
+    /// From the whole history, read once for the gap.
+    Whole(NumberedHistory),
+}
+
+/// Where a store-numbered gap is read from ([`gap_source_of`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GapSource {
+    /// Its pages, from the store's key.
+    Ranged,
+    /// Nowhere: the recording holds uploads the store did not number.
+    Unnumbered,
+    /// The whole history, once.
+    Whole,
+}
+
+/// What a store-numbered gap's source is decided from ([`gap_source_of`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GapEvidence {
+    /// The store keeps every event's payload under its seq.
+    pub pages: bool,
+    /// The topic's latest seq.
+    pub high_water: Option<EventSeq>,
+    /// The recording's length now, if it is known and exists.
+    pub recording_len: Option<u64>,
+    /// The recording summary's `(recording_len, agent_event_count)`, if a
+    /// row exists.
+    pub folded: Option<(u64, u64)>,
+}
+
+/// The source of a store-numbered gap (HHP-M6, agreed with hub-perf-ingest).
+/// The hub mirrors each store event into the session's recording once, so
+/// a current summary counting exactly the topic's high-water seq of agent
+/// events means the recording holds the store's events and nothing else,
+/// and the store's key serves the gap. More means uploads the store did not
+/// number (the merged history cannot be numbered like the topic). Fewer (a
+/// mirror write that failed leaves a hole), a summary behind the file, or
+/// anything unknown reads the whole history once, as before.
+pub(crate) fn gap_source_of(evidence: GapEvidence) -> GapSource {
+    let (Some(high_water), Some(len), Some((folded_len, count))) =
+        (evidence.high_water, evidence.recording_len, evidence.folded)
+    else {
+        return GapSource::Whole;
+    };
+    if !evidence.pages || folded_len != len {
+        return GapSource::Whole;
+    }
+    match count.cmp(&high_water) {
+        std::cmp::Ordering::Equal => GapSource::Ranged,
+        std::cmp::Ordering::Greater => GapSource::Unnumbered,
+        std::cmp::Ordering::Less => GapSource::Whole,
+    }
+}
+
+/// [`gap_source_of`] for `session_id` now: the store's policy, the topic's
+/// high-water seq, the recording's length (one stat, from the recorder
+/// table last walked) and its summary row (one indexed read on the read
+/// pool). Counted by source (`ah_hub_history_gap_sources_total`).
+async fn store_gap_source(
+    state: &AppState,
+    session_id: &str,
+    high_water: Option<EventSeq>,
+) -> GapSource {
+    let mut evidence = GapEvidence {
+        pages: state.session_store.pages_store_events(),
+        high_water,
+        ..GapEvidence::default()
+    };
+    if evidence.pages && high_water.is_some() {
+        if let Some(path) = super::sessions::last_known_ahr_events_path(state, session_id) {
+            evidence.recording_len = tokio::fs::metadata(&path).await.ok().map(|meta| meta.len());
+        }
+        if evidence.recording_len.is_some() {
+            evidence.folded =
+                ah_local_db::RecordingSummaries::get(state.db.read_pool(), session_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|row| {
+                        Some((
+                            u64::try_from(row.recording_len).ok()?,
+                            u64::try_from(row.agent_event_count).ok()?,
+                        ))
+                    });
+        }
+    }
+    let source = gap_source_of(evidence);
+    let label = match source {
+        GapSource::Ranged => "ranged",
+        GapSource::Unnumbered => "unnumbered",
+        GapSource::Whole => "unknown",
+    };
+    ah_hub_metrics::hub().history_gap_sources_total.with(&[label]).inc();
+    source
+}
+
+/// One page of a store-numbered gap from the store's key; `None` when the
+/// read failed.
+async fn ranged_page(
+    state: &AppState,
+    session_id: &str,
+    range: HistoryRange,
+) -> Option<HistoryPage> {
+    let seq = |id: EventId| i64::try_from(id.seq).ok();
+    let after = range.after.map_or(Some(0), seq)?;
+    let through = match range.through {
+        Some(through) => Some(seq(through)?),
+        None => None,
+    };
+    let rows = match state
+        .session_store
+        .get_session_events_between(session_id, after, through, Some(range.limit + 1))
+        .await
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(
+                session_id,
+                "reading a history gap on the store's key: {error}"
+            );
+            return None;
+        }
+    };
+    let more = rows.len() > range.limit;
+    let events = rows
+        .into_iter()
+        .take(range.limit)
+        .filter_map(|(seq, event)| Some((EventId::from(u64::try_from(seq).ok()?), event)))
+        .collect();
+    Some(HistoryPage { events, more })
 }
 
 /// A session's whole history numbered as its topic numbers it ([`state_history`]).
@@ -571,6 +742,7 @@ async fn next_page(
         after: gap.after,
         through: gap.through,
         limit: HISTORY_PAGE,
+        high_water: topic.last_seq(),
     };
     let Some(page) = history(topic.id().to_string(), numbering, range).await else {
         topic.serve_from_history(HistoryOnlyReason::SourceChanged);

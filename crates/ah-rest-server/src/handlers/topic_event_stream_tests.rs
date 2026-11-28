@@ -474,6 +474,7 @@ fn a_history_page_holds_the_range_in_order_and_says_whether_more_follow() {
                 after: after.map(EventId::from),
                 through: through.map(EventId::from),
                 limit,
+                high_water: None,
             },
         );
         let ids: Vec<u64> = page.events.iter().map(|(id, _)| id.seq).collect();
@@ -485,6 +486,74 @@ fn a_history_page_holds_the_range_in_order_and_says_whether_more_follow() {
     assert_eq!(page(Some(2), Some(6), 4), (vec![3, 4, 5, 6], false));
     assert_eq!(page(Some(2), Some(7), 4), (vec![3, 4, 5, 6], true));
     assert_eq!(page(Some(10), None, 4), (vec![], false));
+}
+
+/// HHP-M6: a store-numbered gap is paged from the store's key only when the
+/// recording's current summary counts exactly the topic's high-water seq of
+/// events; more is uploads (history-only); fewer (a mirror write that failed
+/// in the middle of a 10,000-event session), a summary behind the file, a
+/// store without payloads, or anything unknown reads the whole history.
+#[test]
+fn a_store_gap_is_ranged_only_when_the_recording_counts_exactly_the_topics_events() {
+    let current = GapEvidence {
+        pages: true,
+        high_water: Some(10_000),
+        recording_len: Some(4_096),
+        folded: Some((4_096, 10_000)),
+    };
+    assert_eq!(gap_source_of(current), GapSource::Ranged);
+    assert_eq!(
+        gap_source_of(GapEvidence {
+            folded: Some((4_096, 10_003)),
+            ..current
+        }),
+        GapSource::Unnumbered,
+        "uploads the store did not number"
+    );
+    assert_eq!(
+        gap_source_of(GapEvidence {
+            folded: Some((4_096, 9_999)),
+            ..current
+        }),
+        GapSource::Whole,
+        "a mirror write failed mid-session: the count is short"
+    );
+    assert_eq!(
+        gap_source_of(GapEvidence {
+            recording_len: Some(4_200),
+            ..current
+        }),
+        GapSource::Whole,
+        "the summary is behind the file"
+    );
+    assert_eq!(
+        gap_source_of(GapEvidence {
+            pages: false,
+            ..current
+        }),
+        GapSource::Whole
+    );
+    assert_eq!(
+        gap_source_of(GapEvidence {
+            high_water: None,
+            ..current
+        }),
+        GapSource::Whole
+    );
+    assert_eq!(
+        gap_source_of(GapEvidence {
+            recording_len: None,
+            ..current
+        }),
+        GapSource::Whole
+    );
+    assert_eq!(
+        gap_source_of(GapEvidence {
+            folded: None,
+            ..current
+        }),
+        GapSource::Whole
+    );
 }
 
 #[tokio::test]

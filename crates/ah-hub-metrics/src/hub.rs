@@ -75,6 +75,15 @@ pub struct HubMetrics {
     // The hot paths' known costs (HHP audit X1, X2).
     pub history_loads_total: Family<Counter>,
     pub history_load_events_total: Family<Counter>,
+    /// Bounded reads of a session's history gap, and the events they read
+    /// (HHP-M6: a topic's catch-up from a cursor).
+    pub history_gap_reads_total: Family<Counter>,
+    pub history_gap_read_events_total: Family<Counter>,
+    /// How a store-numbered topic's catch-up read its gap (HHP-M6):
+    /// `ranged` (pages from the store's key), `unnumbered` (its recording
+    /// holds uploads the store did not number: history-only), `unknown`
+    /// (the whole history, once).
+    pub history_gap_sources_total: Family<Counter>,
     pub process_walks_total: Family<Counter>,
     pub process_walk_duration_seconds: Family<Histogram>,
     // Active-session topics (HHP-M4).
@@ -278,6 +287,24 @@ impl HubMetrics {
                 &[],
                 Counter::default,
             ),
+            history_gap_reads_total: Family::new(
+                "ah_hub_history_gap_reads_total",
+                "Bounded reads of a session's history gap (a topic's catch-up from a cursor).",
+                &[],
+                Counter::default,
+            ),
+            history_gap_read_events_total: Family::new(
+                "ah_hub_history_gap_read_events_total",
+                "Events read by bounded history-gap reads.",
+                &[],
+                Counter::default,
+            ),
+            history_gap_sources_total: Family::new(
+                "ah_hub_history_gap_sources_total",
+                "How store-numbered topics' catch-ups read their gaps (ranged, unnumbered, unknown).",
+                &["source"],
+                Counter::default,
+            ),
             process_walks_total: Family::new(
                 "ah_hub_process_walks_total",
                 "Walks of the process table.",
@@ -324,6 +351,9 @@ impl HubMetrics {
             &self.job_duration_seconds,
             &self.history_loads_total,
             &self.history_load_events_total,
+            &self.history_gap_reads_total,
+            &self.history_gap_read_events_total,
+            &self.history_gap_sources_total,
             &self.process_walks_total,
             &self.process_walk_duration_seconds,
             &self.topic_history_only_total,
