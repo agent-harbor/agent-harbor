@@ -45,9 +45,9 @@ use std::sync::Arc;
 
 use ah_process_output::ReliableOutput as _;
 use ah_rest_server::subset_operations::AhSubsetOperations;
-use ah_session_subset::{
-    ExecutorPlacement, InstancePhase, PreparationPath, SessionSubsetStore, SubsetOperations,
-};
+#[cfg(target_os = "linux")]
+use ah_session_subset::InstancePhase;
+use ah_session_subset::{ExecutorPlacement, PreparationPath, SessionSubsetStore, SubsetOperations};
 use common::*;
 
 const TENANT: &str = "org-wa3b";
@@ -179,6 +179,8 @@ fn store(base: &Path, ops: AhSubsetOperations) -> SessionSubsetStore {
 /// `provider`, each instance's branch is listed while it lives and gone
 /// after `end_session` plus `cleanup`, the baseline is unchanged, the
 /// parking time is recorded, and the baseline's snapshot is released.
+/// Only the Linux providers' cells use it.
+#[cfg(target_os = "linux")]
 fn two_subsets_through_ah(
     env: &Env,
     fixture_root: &Path,
@@ -631,9 +633,11 @@ fn e2e_wa3b_a_crash_after_branch_creation_is_reclaimed() {
 }
 
 /// The fallback materializer: `git clone` of each selected repository's
-/// upstream at its commit.
+/// upstream at its commit. Only a Linux cell uses it.
+#[cfg(target_os = "linux")]
 struct CloneMaterializer(std::collections::BTreeMap<String, PathBuf>);
 
+#[cfg(target_os = "linux")]
 impl ah_session_subset::ClosureMaterializer for CloneMaterializer {
     fn materialize(
         &self,
