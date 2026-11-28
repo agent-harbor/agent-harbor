@@ -1116,6 +1116,7 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::LlmUsage(_) => "llm_usage",
         SessionEvent::AgentSessionReport(_) => "agent_session_report",
         SessionEvent::LlmUsageTiming(_) => "llm_usage_timing",
+        SessionEvent::PreventedHalts(_) => "prevented_halts",
     }
 }
 
@@ -11909,6 +11910,26 @@ async fn ingest_event_frame(
     event: &SessionEvent,
 ) -> bool {
     use ah_local_db::AdmitOutcome;
+    // A derived publication (PHM-AREQ1's prevented-halts level) is not source
+    // data and must never become a durable row, so it is refused here, before
+    // either branch: returning `false` makes the caller release the sequence
+    // number it had assigned, exactly as it does for a dropped frame, so the
+    // cumulative-ack space stays gap-free over the frames that ARE delivered
+    // and the NEXT frame simply takes that number. The ingest helpers refuse
+    // it again on their own (`gateway_event_ingest::is_derived_publication`),
+    // which is what protects every other caller of theirs; this early return
+    // exists so the refusal also gets the sequence bookkeeping right on the
+    // ungated path, whose branch below cannot distinguish an append error from
+    // a refusal.
+    if crate::gateway_event_ingest::is_derived_publication(event) {
+        warn!(
+            session = %session_id,
+            seq,
+            event_kind = session_event_kind(event),
+            "recorder ingest: derived publication not appended (computed state, never durable)"
+        );
+        return false;
+    }
     match gate {
         None => {
             if let Err(e) = crate::gateway_event_ingest::ingest_durably(

@@ -191,6 +191,135 @@ impl Derivation for PreventedHaltsDerivation {
     }
 }
 
+/// One session's **live** prevented-halts count, and the publication of it —
+/// the single computation PHM-AREQ1 (`specs/Prevented-Halts-Metric.md`)
+/// requires, running where the session lives.
+///
+/// This is the component the Agent Harbor daemon and any other process that
+/// hosts a session fold a session's events through: it owns no selection or
+/// dedup rule of its own but defers to [`PreventedHaltsDerivation`], so the
+/// store counter, the OpenTelemetry counter and every surface count exactly
+/// the same episodes. It keeps no global state — one instance per session
+/// stream, constructed by its host — so it is usable as a library component
+/// (an embedding front-end can fold a session it hosts itself).
+///
+/// # Publication
+///
+/// The count is published as the derived
+/// [`SessionEvent::PreventedHalts`] level, which rides the session channel
+/// each surface already consumes. [`Self::publish_after`] is the one
+/// production publisher: a host pipes each of the session's events through it
+/// and forwards the publication it returns, which is `Some` exactly when the
+/// count changed. Because the publication is a level and not an increment, a
+/// surface that joins late, reconnects, or sees it twice still shows the right
+/// number, and a host may also publish the current count unprompted with
+/// [`Self::publication`] (the initial publication after a recorded session's
+/// history is replayed).
+///
+/// ```
+/// use ah_analytics::SessionPreventedHalts;
+/// use ah_rest_api_contract::SessionEvent;
+///
+/// let mut halts = SessionPreventedHalts::new("sess-1");
+/// // One stall incident, recorded twice (the intervention was retried).
+/// let first = SessionEvent::anti_halting_resume_confirmed("iv-1", "interactive", 10);
+/// let retry = SessionEvent::anti_halting_resume_confirmed("iv-1", "interactive", 11);
+/// assert_eq!(halts.publish_after(&first), Some(SessionEvent::prevented_halts(1, 10)));
+/// // The retry is the same episode: nothing to publish.
+/// assert_eq!(halts.publish_after(&retry), None);
+/// assert_eq!(halts.count(), 1);
+/// ```
+#[derive(Debug)]
+pub struct SessionPreventedHalts {
+    /// The session the episodes are attributed to; part of every dedup key.
+    ctx: SessionContext,
+    /// The one counting rule (selection + per-episode dedup).
+    derivation: PreventedHaltsDerivation,
+    /// Deduplicated episodes folded so far — the published level.
+    count: u64,
+}
+
+impl std::fmt::Debug for PreventedHaltsDerivation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let seen = match self.seen.lock() {
+            Ok(guard) => guard.len(),
+            Err(poisoned) => poisoned.into_inner().len(),
+        };
+        f.debug_struct("PreventedHaltsDerivation")
+            .field("episodes_seen", &seen)
+            .finish()
+    }
+}
+
+impl SessionPreventedHalts {
+    /// A fresh fold for `session_id`, with an empty dedup set and a count of
+    /// zero.
+    pub fn new(session_id: impl Into<String>) -> Self {
+        Self::with_context(SessionContext::new(session_id))
+    }
+
+    /// [`Self::new`] for a host that already holds the session's analytics
+    /// context (its role / project / context window).
+    pub fn with_context(ctx: SessionContext) -> Self {
+        Self {
+            ctx,
+            derivation: PreventedHaltsDerivation::new(),
+            count: 0,
+        }
+    }
+
+    /// The session's prevented-halts count as folded so far.
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+
+    /// The publication of the current count, stamped `timestamp`. A host sends
+    /// this once it has folded a session's existing history, so a surface that
+    /// joins an already-running or already-finished session is told the count
+    /// without replaying anything itself.
+    pub fn publication(&self, timestamp: u64) -> SessionEvent {
+        SessionEvent::prevented_halts(self.count, timestamp)
+    }
+
+    /// Fold one of the session's recorded events and return the publication to
+    /// forward after it, or `None` when the count did not change (every event
+    /// that is not a prevented halt, and every retried record of an episode
+    /// already counted).
+    ///
+    /// This is the production publication path: a host that forwards what this
+    /// returns publishes exactly the derivation's count, and a host that drops
+    /// it publishes nothing at all.
+    pub fn publish_after(&mut self, event: &SessionEvent) -> Option<SessionEvent> {
+        self.observe(event)
+            .map(|count| SessionEvent::prevented_halts(count, event.timestamp()))
+    }
+
+    /// Fold one event; `Some(count)` with the new count when this event opened
+    /// a prevented-halt episode not yet counted, `None` otherwise.
+    pub fn observe(&mut self, event: &SessionEvent) -> Option<u64> {
+        self.derivation.first_sighting(&self.ctx, event)?;
+        self.count += 1;
+        Some(self.count)
+    }
+
+    /// Fold `events` (a session's history) and return the one publication that
+    /// summarises them, stamped with the last folded event's timestamp.
+    ///
+    /// A host serving a recorded or already-running session publishes this
+    /// before the live tail: the surface starts from the right number instead
+    /// of from zero. It is returned even when the count is zero, because
+    /// "nothing was prevented" is a known fact a surface should show, distinct
+    /// from "not yet told".
+    pub fn publish_history(&mut self, events: &[SessionEvent]) -> SessionEvent {
+        let mut timestamp = 0;
+        for event in events {
+            self.observe(event);
+            timestamp = timestamp.max(event.timestamp());
+        }
+        self.publication(timestamp)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // OpenTelemetry export (OpenTelemetry-Observability-Export milestone M3)
 // ---------------------------------------------------------------------------

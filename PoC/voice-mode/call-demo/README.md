@@ -227,3 +227,27 @@ user says "next", "skip" or "move on". The call ends after the last item.
    - its `verdict-<n>.md`;
    - the facts or distinctive words of another item's brief said during it:
      the cross-item leaks, a list to check by hand.
+
+### 10. More talkers (the Bulgarian cascades)
+
+<!-- cspell:words dimitar -->
+
+The page offers the talkers the server is configured with, which it sends in its hello. The built-in
+`minicpm` and `cascade` are always there. More come from a JSON file, `run.sh serve --talkers FILE`
+(`../conductor/talker_choices.py`):
+
+```json
+[
+  {
+    "id": "cascade-bg-piper",
+    "label": "Cascade (bg, Piper)",
+    "kind": "cascade",
+    "options": { "tts_url": "http://<bg tts>/v1", "tts_model": "piper", "tts_voice": "dimitar" }
+  }
+]
+```
+
+A cascade entry may override `stt_url`, `stt_model`, `llm_url`, `llm_model`, `tts_url`, `tts_model`
+and `tts_voice`. Settings the cascade does not take yet, such as the STT language or the
+instructions' language, are refused. They are added once VMP confirms the conductor contract for
+its Bulgarian cascades.

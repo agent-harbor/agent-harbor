@@ -4044,6 +4044,28 @@ refused. Absent, the session records the origin of its `parentSessionId`, else
 object, `session_removed` included; a client reading a server that predates it
 treats a missing field as `unknown`.
 
+_Amendment (FES-M2, proposed by the FES-M2 driver 2026-11-27, awaiting the
+operator's approval; serves the operator direction of 2026-11-27 that the
+local daemon be properly federated):_
+
+- **`host`.** A `lifecycle` frame carries `host` (optional string): the
+  machine the session runs on, as its `workspace.host` names it. That is the
+  host a direct registration names, or, on the workstation's daemon, the
+  daemon's own device name for a session it runs. It is absent when the
+  server does not know it. A daemon keeps it in its index of remote
+  sessions, and lists a fleet session with that host, falling back to the
+  server's catalog name only when the server named none.
+- **Fleet sessions on the daemon's feed.** The daemon's own feed carries the
+  sessions of its fleet index, as
+  [Session-Lifecycle.md § Every Session on the Lifecycle Feed](../Session-Lifecycle.md#every-session-on-the-lifecycle-feed-fes-m0)
+  ("Through the local daemon") describes.
+- **Lookup fallback.** On the daemon, `GET /api/v1/sessions/{id}` of an id
+  that neither it nor its fleet index holds asks each online connected
+  server in turn, by name, waiting 5 s for each. The first server that
+  answers the session is taken to hold it, and the daemon answers with that
+  server's view plus the server's `agentHarbor.server` label. When no server
+  answers, the daemon answers `404`.
+
 #### Session Recording Upstream (M10)
 
 Lets a recording-producing process stream Agent Harbor Recording
@@ -6133,6 +6155,14 @@ updates. Interventions record consent-aware proposed actions; consented
 - `GET /api/v1/voice/calls/{callId}/context` — return live call context metadata for manager orchestration.
 - `POST /api/v1/voice/calls/{callId}/reconnect` — resume a persistent call and return recent events plus sequencing state.
 - `POST /api/v1/voice/calls/{callId}/chunks` — push a user audio turn and receive user-turn, assistant-audio, and ended events.
+- `POST /api/v1/voice/notes` — upload a rough note ([Communication Channels](../Communication-Channels.md#rough-notes)) as `audio/wav`, with headers `X-AH-Note-Id` (the client's UUID; a repeated upload with the same id returns the existing note), `X-AH-Captured-At` and `X-AH-Surface`; returns `201 { id, status }`.
+- `GET /api/v1/voice/notes?status=unreviewed|reviewed|all` — list note drafts: `id`, `captured_at`, `surface`, `transcript`, `status`.
+- `GET /api/v1/voice/notes/{noteId}/audio` — the note's audio, while it is kept.
+- `DELETE /api/v1/voice/notes/{noteId}` — delete a note and its audio.
+- `POST /api/v1/voice/notes/distil` — `{ note_ids? }`, distil the unreviewed (or the named) notes; returns `202 { request_id }` ([Voice Dictation Intents](../Voice-Dictation-Intents.md#distilling-notes)).
+- `GET /api/v1/voice/notes/proposals`, `POST /api/v1/voice/notes/proposals/{proposalId}/accept`, `POST /api/v1/voice/notes/proposals/{proposalId}/drop`, `PATCH /api/v1/voice/notes/proposals/{proposalId}` — review the proposals; accept returns the committed id as [What OK Commits](../Voice-Dictation-Intents.md#what-ok-commits) says.
+
+_Approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr; the phone proposal, rough notes)._
 - `DELETE /api/v1/voice/calls/{callId}` — finalize a persistent call and return final events.
 - `POST /api/v1/manager/call-requests` — publish a call request with its brief and questions; returns a request id ([Voice-Channel.md → The Prepared Call](../Voice-Channel.md#the-prepared-call)).
 - `GET /api/v1/manager/call-requests/{requestId}/brief` — the call brief as a context resource.

@@ -1668,6 +1668,18 @@ security_critical_keys! {
         // absent floor: the built-in default (none) stands.
         AbsentFloor::LowerScopeStands,
         GrantFloor::LatticeOnly;
+    /// `[vcs-activity-metrics.authors.<key>]` (VAM-M3): the author
+    /// registry's configuration source, which wins every conflict with the
+    /// registry's other sources. The author key is a template (`*`):
+    /// [`classify_key`] maps every `vcs-activity-metrics.authors.<key>` path
+    /// (and its fields) onto this key. A repository must neither claim
+    /// another person's email or signing key for an author of its choosing
+    /// nor take the user's own features away.
+    VcsActivityMetricsAuthors => "vcs-activity-metrics.authors.*",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the built-in default (no configured author) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
     /// `[intents.from-links] session-popup` (`specs/Intents.md` § Open a
     /// session popup, INT-AREQ4's one named exception): whether a
     /// `session/<id>/popup/<popup>` link from the operating system's URL
@@ -1786,6 +1798,18 @@ pub fn passkey_unattended_key(dotted: &str) -> Option<SecurityCriticalKey> {
         .strip_prefix("credentials.passkey-unattended.")
         .filter(|provider| !provider.is_empty() && !provider.contains('.'))
         .map(|_| SecurityCriticalKey::CredentialsPasskeyUnattended)
+}
+
+/// The templated VCS activity author key a concrete dotted path names
+/// (`vcs-activity-metrics.authors.zahary`,
+/// `vcs-activity-metrics.authors.zahary.emails`), if any. The author key is
+/// the segment after the table; it is not empty (author keys may hold a
+/// `.`, so every path under the table is the one key).
+pub fn vcs_activity_authors_key(dotted: &str) -> Option<SecurityCriticalKey> {
+    dotted
+        .strip_prefix("vcs-activity-metrics.authors.")
+        .filter(|rest| !rest.is_empty())
+        .map(|_| SecurityCriticalKey::VcsActivityMetricsAuthors)
 }
 
 /// Scope tags of the **repository and workspace** configuration layers: the
@@ -1963,6 +1987,7 @@ pub fn classify_key(dotted: &str) -> KeyClass {
         .or_else(|| data_source_key(dotted))
         .or_else(|| account_policy_key(dotted))
         .or_else(|| passkey_unattended_key(dotted))
+        .or_else(|| vcs_activity_authors_key(dotted))
     {
         Some(key) => KeyClass::SecurityCritical(key),
         None => KeyClass::OrdinaryPreference,
@@ -3120,8 +3145,8 @@ mod tests {
         // section — Repository-State-Fetcher RSF-M1 stage 4) and 2 badge
         // detector keys (the whole `[badges]` section — badge M6, D7) and 1
         // intents key (`intents.from-links.session-popup` — Intents D3) and
-        // 11 VCS activity metrics keys (the `[vcs-activity-metrics]` keys
-        // VAM-M1 and VAM-M2 read).
+        // 12 VCS activity metrics keys (the `[vcs-activity-metrics]` keys
+        // VAM-M1 and VAM-M2 read, and VAM-M3's templated `authors.*`).
         assert_eq!(
             10 + 3
                 + 5
@@ -3148,10 +3173,10 @@ mod tests {
                 + 14
                 + 2
                 + 1
-                + 11,
-            124
+                + 12,
+            125
         );
-        assert_eq!(SecurityCriticalKey::ALL.len(), 124);
+        assert_eq!(SecurityCriticalKey::ALL.len(), 125);
 
         let mut seen: Vec<&str> = Vec::new();
         for key in SecurityCriticalKey::ALL {
@@ -3986,6 +4011,7 @@ mod tests {
                 K::VcsActivityMetricsExcludeAuthors,
                 AbsentFloor::LowerScopeStands,
             ),
+            (K::VcsActivityMetricsAuthors, AbsentFloor::LowerScopeStands),
             // Intents D3: the default `open` is the weaker rung.
             (
                 K::IntentsFromLinksSessionPopup,

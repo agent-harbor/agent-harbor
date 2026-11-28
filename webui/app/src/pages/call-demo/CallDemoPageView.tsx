@@ -50,10 +50,9 @@ export function CallDemoPageView(vm: CallDemoPageVM) {
           <select
             class={select}
             value={vm.talker()}
-            onChange={e => vm.setTalker(e.currentTarget.value as 'minicpm')}
+            onChange={e => vm.setTalker(e.currentTarget.value)}
           >
-            <option value="minicpm">MiniCPM-o speech-to-speech</option>
-            <option value="cascade">Cascaded (Whisper → Qwen → Kokoro)</option>
+            <For each={vm.talkers()}>{t => <option value={t.id}>{t.label}</option>}</For>
           </select>
         </label>
         <label class="text-sm">
@@ -149,6 +148,7 @@ export function CallDemoPageView(vm: CallDemoPageVM) {
           state={vm.callState()}
           endedReason={vm.endedReason()}
           talker={vm.talkerInCall()}
+          talkerLabel={vm.talkerLabel()}
           entries={vm.entries()}
           brain={vm.brain()}
           timings={vm.timings()}

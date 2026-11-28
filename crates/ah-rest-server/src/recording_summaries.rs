@@ -156,6 +156,10 @@ pub struct RecordingSummaryMaintainer {
     fold_commits: std::sync::atomic::AtomicU64,
     /// The rows waiting for the fold writer ([`Self::write_row`]).
     rows: Mutex<RowQueue>,
+    /// The database whose high-water-mark group commits carry the fold
+    /// writer's batches ([`Self::commit_with_appends`]); without one (a test's
+    /// maintainer) each batch commits in a transaction of its own.
+    group_commits: Mutex<Option<Arc<ah_local_db::Database>>>,
     /// Told when the maintainer is dropped, which ends the backfill task.
     dropped: Arc<tokio::sync::Notify>,
     /// The usage ledgers of the sessions folded lately, each at the file
@@ -463,6 +467,7 @@ pub fn start(state: &AppState) -> bool {
         state.session_store.active_sessions(),
     ));
     maintainer.wake_on_wait_change(state.inbox.change_signal());
+    maintainer.commit_with_appends(Arc::clone(&state.db));
     if !registry.set_recording_summaries(Arc::clone(&maintainer)) {
         return false;
     }
@@ -527,6 +532,7 @@ impl RecordingSummaryMaintainer {
             settled: tokio::sync::Notify::new(),
             fold_commits: std::sync::atomic::AtomicU64::new(0),
             rows: Mutex::new(RowQueue::default()),
+            group_commits: Mutex::new(None),
             dropped: Arc::new(tokio::sync::Notify::new()),
             usage_ledgers: Mutex::new(UsageLedgers::default()),
             usage_fill: Mutex::new(UsageFillQueue::default()),
@@ -727,6 +733,14 @@ impl RecordingSummaryMaintainer {
     }
 
     /// Wake `signal` after each fold that changes what a session waits on.
+    /// Commit the fold writer's batches inside `db`'s high-water-mark group
+    /// commits, after the appends' bumps, instead of in transactions of
+    /// their own (HHP-M5): a batch then shares the appends' fsync and never
+    /// holds SQLite's write lock between two group commits.
+    pub fn commit_with_appends(&self, db: Arc<ah_local_db::Database>) {
+        *self.group_commits.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(db);
+    }
+
     pub fn wake_on_wait_change(&self, signal: Arc<tokio::sync::Notify>) {
         *self.wait_changed.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(signal);
     }
@@ -979,9 +993,9 @@ impl RecordingSummaryMaintainer {
 
     /// The fold writer: write the queued rows, a transaction per batch, until
     /// none is left.
-    async fn write_queued_rows(&self) {
+    async fn write_queued_rows(self: &Arc<Self>) {
         let mut writing = Writing {
-            maintainer: self,
+            maintainer: self.as_ref(),
             finished: false,
         };
         loop {
@@ -1004,7 +1018,11 @@ impl RecordingSummaryMaintainer {
 
     /// Write `batch` in one transaction, under `row_writes`, and tell each
     /// row's fold its outcome.
-    async fn write_rows(&self, batch: Vec<QueuedRow>, row_writes: tokio::sync::MutexGuard<'_, ()>) {
+    async fn write_rows(
+        self: &Arc<Self>,
+        batch: Vec<QueuedRow>,
+        row_writes: tokio::sync::MutexGuard<'_, ()>,
+    ) {
         let held = std::time::Instant::now();
         let mut committed: Option<(usize, std::time::Duration)> = None;
         let mut outcomes = Vec::with_capacity(batch.len());
@@ -1038,9 +1056,20 @@ impl RecordingSummaryMaintainer {
             }
         }
         if !rows.is_empty() {
-            let transaction = std::time::Instant::now();
-            let result = self.commit_rows(&rows).await;
-            committed = Some((rows.len(), transaction.elapsed()));
+            let group_commits =
+                self.group_commits.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
+            let (rows_back, result) = match group_commits {
+                // Its outcome comes with the appends' group commit, whose
+                // own metrics count it (`ah_hub_group_commit_fold_batches_total`).
+                Some(db) => self.commit_rows_with_appends(&db, rows).await,
+                None => {
+                    let transaction = std::time::Instant::now();
+                    let result = self.commit_rows(&rows).await;
+                    committed = Some((rows.len(), transaction.elapsed()));
+                    (rows, result)
+                }
+            };
+            let rows = rows_back;
             match result {
                 Ok(written) => {
                     if written.iter().any(|row| {
@@ -1103,6 +1132,75 @@ impl RecordingSummaryMaintainer {
         }
     }
 
+    /// [`Self::commit_rows`] inside the next group commit of `db`'s appends
+    /// ([`ah_local_db::Database::run_in_group_commit`]): the rows' statements
+    /// run on that transaction's connection after its bumps, under the same
+    /// savepoints, and their outcomes count only once it has committed. The
+    /// rows come back with the outcome. A batch the transaction never reached
+    /// (a bump's statement failed first) comes back empty: its rows were
+    /// dropped unanswered, which their folds see as an error.
+    async fn commit_rows_with_appends(
+        self: &Arc<Self>,
+        db: &ah_local_db::Database,
+        rows: Vec<QueuedRow>,
+    ) -> (Vec<QueuedRow>, anyhow::Result<Vec<anyhow::Result<RowKept>>>) {
+        type Outcome = (
+            Vec<QueuedRow>,
+            Result<(), String>,
+            Vec<anyhow::Result<RowKept>>,
+        );
+        let (told, outcome) = tokio::sync::oneshot::channel::<Outcome>();
+        let maintainer = Arc::clone(self);
+        let work = ah_local_db::group_commit::group_work(move |conn| {
+            Box::pin(async move {
+                let mut kept = Vec::with_capacity(rows.len());
+                for row in &rows {
+                    kept.push(maintainer.write_row_in(conn, row).await);
+                }
+                let done: ah_local_db::group_commit::GroupWorkDone = Box::new(move |committed| {
+                    let _ = told.send((rows, committed, kept));
+                });
+                done
+            })
+        });
+        if let Err(work) = db.run_in_group_commit(work) {
+            // The committer is gone (its runtime ended): the batch commits in
+            // a transaction of its own.
+            let done = match ah_local_db::SessionWaitStateStore::begin_write(&self.pool).await {
+                Ok(mut tx) => {
+                    let done = work(&mut tx).await;
+                    let committed = tx.commit().await.map_err(|error| error.to_string());
+                    (done, committed)
+                }
+                Err(error) => {
+                    return (
+                        Vec::new(),
+                        Err(anyhow::anyhow!("beginning the fold transaction: {error}")),
+                    );
+                }
+            };
+            (done.0)(done.1);
+        }
+        match outcome.await {
+            Ok((rows, Ok(()), kept)) => {
+                self.fold_commits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                (rows, Ok(kept))
+            }
+            Ok((rows, Err(error), _)) => (
+                rows,
+                Err(anyhow::anyhow!(
+                    "the group commit carrying the fold rows failed: {error}"
+                )),
+            ),
+            Err(_) => (
+                Vec::new(),
+                Err(anyhow::anyhow!(
+                    "the group commit dropped the fold rows unrun"
+                )),
+            ),
+        }
+    }
+
     /// One transaction for `rows`: each session's summary and wait-state row
     /// under its own savepoint. Returns each row's outcome, in order; an
     /// error is the transaction's, and no row was kept.
@@ -1129,12 +1227,12 @@ impl RecordingSummaryMaintainer {
     /// so the recording's own is projected with.
     async fn write_row_in(
         &self,
-        tx: &mut sqlx::Transaction<'static, sqlx::Any>,
+        tx: &mut sqlx::AnyConnection,
         queued: &QueuedRow,
     ) -> anyhow::Result<RowKept> {
         let session_id = queued.session_id.as_str();
         let status = queued.row.status.as_deref().and_then(parse_status);
-        let mut savepoint = sqlx::Connection::begin(&mut **tx).await?;
+        let mut savepoint = sqlx::Connection::begin(&mut *tx).await?;
         RecordingSummaries::upsert_in_tx(
             &mut savepoint,
             ah_local_db::DEFAULT_TENANT_ID,
@@ -1169,7 +1267,7 @@ impl RecordingSummaryMaintainer {
                     "advancing a session's wait state failed; it is rebuilt: {error:#}"
                 );
                 savepoint.rollback().await?;
-                let mut savepoint = sqlx::Connection::begin(&mut **tx).await?;
+                let mut savepoint = sqlx::Connection::begin(&mut *tx).await?;
                 RecordingSummaries::upsert_in_tx(
                     &mut savepoint,
                     ah_local_db::DEFAULT_TENANT_ID,
@@ -2543,6 +2641,53 @@ mod tests {
         let released = get().await;
         assert!(!released.needs_input, "the input released the park");
         assert_eq!(released.recording_seq, 6);
+    }
+
+    /// HHP-M5: with the appends' group commits to ride
+    /// ([`RecordingSummaryMaintainer::commit_with_appends`]), a fold's rows
+    /// are written inside a high-water-mark group commit, not in a
+    /// transaction of the fold writer's own: the summary and the wait-state
+    /// row are there, and the group committer counted the batch as a work
+    /// item of one of its commits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fold_rows_ride_the_appends_group_commit() {
+        use ah_rest_api_contract::SessionEvent;
+        let tmp = tempfile::tempdir().unwrap();
+        {
+            let registry = ahr_events::AhrEventWriterRegistry::new(
+                tmp.path().to_path_buf(),
+                ah_core::EventStoragePolicy::AhrOnly,
+            );
+            record(&registry, "grouped", 2);
+            registry
+                .write_event(
+                    "grouped",
+                    &SessionEvent::status(SessionStatus::Completed, 2_000),
+                    2,
+                )
+                .expect("write event");
+            registry.flush_session("grouped");
+        }
+        let (db, maintainer, _registry) = maintained(tmp.path()).await;
+        maintainer.commit_with_appends(Arc::new(db.clone()));
+        let before = db.hwm_commit_breakdown();
+        maintainer.notify("grouped");
+        maintainer.settle().await;
+        let after = db.hwm_commit_breakdown();
+        assert!(
+            after.works > before.works && after.commits > before.commits,
+            "the fold batch rode a group commit: {before:?} -> {after:?}"
+        );
+        assert!(maintainer.fold_commits() >= 1);
+        assert!(
+            RecordingSummaries::get(db.pool(), "grouped").await.expect("read").is_some(),
+            "the summary row"
+        );
+        let wait = ah_local_db::SessionWaitStateStore::get(db.pool(), "grouped")
+            .await
+            .expect("read")
+            .expect("the wait-state row");
+        assert_eq!(wait.state.as_deref(), Some("ended"));
     }
 
     /// HHP-M5 I10: the rows of the folds that finished decoding while the

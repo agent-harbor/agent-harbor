@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: VAM-M2 completed 2026-11-27 (OTLP export, series bound, author label keys, Grafana dashboard and recording rules; spec amendments pending operator review). VAM-M1 completed 2026-11-26 (local counting, ah vcs-activity; spec amendments pending operator review). VAM-M0 completed 2026-11-26: the spec (landed on agents 2026-11-24 via c16923cb2d) was approved 2026-11-26 by operator, relayed by fm-mgr, every recommendation of Q1 to Q12 accepted. Next VAM-M3 (author registry from local features), VAM-M4 (forge import), VAM-M5 (Prometheus scrape, after FOBS-M8).
+  :next_steps: VAM-M3 completed 2026-11-27 (author registry from local features: configuration, self and CLI sources, signatures parsed not verified, conflicts counted; spec amendments pending operator review). VAM-M2 completed 2026-11-27 (OTLP export, series bound, author label keys, Grafana dashboard and recording rules; spec amendments pending operator review). VAM-M1 completed 2026-11-26 (local counting, ah vcs-activity; spec amendments pending operator review). VAM-M0 completed 2026-11-26: the spec (landed on agents 2026-11-24 via c16923cb2d) was approved 2026-11-26 by operator, relayed by fm-mgr, every recommendation of Q1 to Q12 accepted. Next VAM-M4 (forge import), VAM-M5 (Prometheus scrape, after FOBS-M8).
   :last_updated: 2026-11-27
-  :current_milestone: VAM-M3
-  :executive_summary: Approved 2026-11-26; VAM-M1 (local counting) and VAM-M2 (OTLP export, Grafana recipes) completed. The daemon counts, from the repository state fetcher's mirrors, every author's commits and lines added, removed and edited per file type per repository, over 7d/30d/90d windows of authored dates, deduplicated across branches, rebases and forks with the badges' patch-id and message-digest rules. The counts are gauges built for one max and one sum in Grafana, exported over the daemon's OTLP exporter (and later the FOBS-M8 Prometheus surface), off by default, never public.
+  :current_milestone: VAM-M4
+  :executive_summary: Approved 2026-11-26; VAM-M1 (local counting), VAM-M2 (OTLP export, Grafana recipes) and VAM-M3 (author registry from local features) completed. The daemon counts, from the repository state fetcher's mirrors, every author's commits and lines added, removed and edited per file type per repository, over 7d/30d/90d windows of authored dates, deduplicated across branches, rebases and forks with the badges' patch-id and message-digest rules. The counts are gauges built for one max and one sum in Grafana, exported over the daemon's OTLP exporter (and later the FOBS-M8 Prometheus surface), off by default, never public.
   :END:
 
 * Introduction
@@ -266,21 +266,70 @@
 
 ** VAM-M3: Author registry from local features
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: VAM-M1
    :complexity: medium
    :END:
 
+   Completed 2026-11-27 under the operator's A4 rule (targeted runs, revert
+   probes and clippy on the touched crates; the full suite runs at the
+   =agents= to =dev= promotion). Every run was a memory-capped
+   =systemd-run --user= unit under =env -u LD_PRELOAD=, =CARGO_BUILD_JOBS=8=,
+   =CARGO_INCREMENTAL=0=, =NEXTEST_TEST_THREADS=8=. Nothing runs =gpg= or
+   =ssh-keygen= and nothing calls a forge (VAM-M4); every test's Git reads an
+   isolated home and global configuration.
+
 *** Deliverables
-    - [ ] Registry tables (=vcs_authors=, =vcs_author_features=) and resolution in the spec's order (SSH key, OpenPGP key, forge account, email), conflicts counted and listed.
-    - [ ] Features: email after =.mailmap=, GitHub and GitLab no-reply addresses, OpenPGP issuer fingerprint or key id and SSH signing-key fingerprint parsed from the commit (no gpg or ssh-keygen run).
-    - [ ] Sources: =[vcs-activity-metrics.authors.<key>]= in host files, the user's own global =user.email= and =user.signingkey=, =ah vcs-activity authors add|link|unlink|list|conflicts=.
+    - [X] Registry tables (=vcs_authors=, =vcs_author_features=) and resolution in the spec's order (SSH key, OpenPGP key, forge account, email), conflicts counted and listed. Done: migration =20261127000100_vcs_activity_authors= (SQLite and PostgreSQL, checksums pinned; the cache gains =signing_key_kind= and =signing_key=; unserved hosted posture in =ah-migrate=, the boot check and Hosted-Tenant-Isolation.md), =ah_local_db::VcsAuthorStore=, =ah_vcs_activity::registry= (=Registry::build=, =Registry::resolve=; OpenPGP keys matched by key id), =ah_vcs_activity_identity_conflicts= recorded and the conflicting commits listed in the local report (at most 1,000).
+    - [X] Features: email after =.mailmap=, GitHub and GitLab no-reply addresses, OpenPGP issuer fingerprint or key id and SSH signing-key fingerprint parsed from the commit (no gpg or ssh-keygen run). Done: =ah_vcs_activity::identity= over each commit's =gpgsig= header (=git log --pretty=raw --no-show-signature= through =MirrorReader=); the shared patch-id options (=MIRROR_PATCH_LOG_OPTIONS=) gain =--no-show-signature=, since a user's =log.showSignature= made that read run =gpg=; counting rules version 2.
+    - [X] Sources: =[vcs-activity-metrics.authors.<key>]= in host files, the user's own global =user.email= and =user.signingkey=, =ah vcs-activity authors add|link|unlink|list|conflicts=. Done: =VcsActivityAuthorConfig= and =ConfiguredAuthor= in =ah-config-types= (one templated =TrustedScopesOnly= key =vcs-activity-metrics.authors.*=, layers merged author by author, schema regenerated), =registry::read_self_identity= (=git config --global --includes --get= of the two keys only, with the fetcher's Git and environment), =ah_vcs_activity::authors= and the =ah-cli= subcommands.
 
 *** Verification
     - test_name: vam_registry_merges_an_authors_features
       file: crates/ah-vcs-activity/tests/registry.rs
-      description: Three emails, SSH- and OpenPGP-signed commits and a no-reply address resolve to one configured author; a conflicting feature is counted; .mailmap applies.
-      status: pending
+      description: Three emails, SSH- and OpenPGP-signed commits and a no-reply address resolve to one configured author; a conflicting feature is counted; .mailmap applies. Also the self source (the user's global user.email as self, their key left to the configured author), a CLI-stored author, a CLI link the configuration shadows, the signing keys in the cache, and no signature program run with log.showSignature = true.
+      status: passing 2026-11-27 (121ffbb136; =just test-rust-package-focused ah-vcs-activity=)
+    - test_name: vam_cli_source_adds_links_and_unlinks_below_the_higher_sources
+      file: crates/ah-vcs-activity/tests/authors.rs
+      description: Added in VAM-M3. The CLI source's add (a derived key), link, move and unlink on a real SQLite database, and every request the configuration or the self source would override refused.
+      status: passing 2026-11-27 (121ffbb136; =just test-rust-package-focused ah-vcs-activity=)
+    - test_name: vam_authors_cli_manages_the_registry_below_the_host_configuration
+      file: crates/ah-cli/tests/vcs_activity_authors.rs
+      description: Added in VAM-M3. The ah binary over a private Agent Harbor home and global Git configuration runs authors list, add, link, unlink and conflicts, and refuses changes to the higher sources.
+      status: passing 2026-11-27 (121ffbb136; =just test-rust-package-focused ah-cli -E 'binary(vcs_activity_authors)'=)
+    - test_name: vam_authors_are_read_from_host_files_only
+      file: crates/ah-config-types/tests/vcs_activity_metrics.rs
+      description: Added in VAM-M3. No repository, workspace, database, environment or command-line layer adds an author or claims a feature; the user's tables replace the system file's author by author; the templated key classifies every path under the table as TrustedScopesOnly.
+      status: passing 2026-11-27 (121ffbb136; =just test-rust-package-focused ah-config-types -E 'binary(vcs_activity_metrics) | binary(ah_config_types)'=)
+    - test_name: vam_author_registry_on_both_backends
+      file: crates/ah-local-db/tests/vcs_activity.rs
+      description: Added in VAM-M3. The registry store's upsert, link, move and unlink on SQLite and PostgreSQL; a kind or source outside the spec's refused by the schema; the cache's signing-key columns round-trip.
+      status: passing 2026-11-27 (121ffbb136; =just test-rust-package-focused ah-local-db -E 'binary(vcs_activity) | binary(migration_policy)'=)
+    - test_name: VAM-M3 revert probes and lint
+      description: Each guard broken, a test seen red, restored exactly (git diff hash equal before and after, each file's hash checked, restored files given a fresh mtime so cargo rebuilt them). Resolution order (email before keys) -> vam_registry_merges_an_authors_features and a_key_decides_before_an_email_and_a_disagreement_is_a_conflict; signature not read -> vam_registry_merges_an_authors_features; the signature read without --no-show-signature -> the same test ("a signature program ran"); the patch-id options without --no-show-signature -> the same test ("a signature program ran", the defect the change fixes); .mailmap ignored for features -> the same test; no-reply accounts ignored -> the same test; conflicts not counted -> the same test; self source not read -> the same test; a lower source's assignment not shadowed -> the same test and sources_rank_config_self_cli_and_the_lower_is_shadowed; OpenPGP keys matched by full value, not key id -> vam_registry_merges_an_authors_features; the CLI overriding a higher source -> vam_cli_source_adds_links_and_unlinks_below_the_higher_sources; the templated key not classified -> vam_keys_are_trusted_scopes_only_and_the_section_declares_exactly_them; repository files read for the section -> vam_authors_are_read_from_host_files_only; a feature two configured authors name accepted -> the_authors_tables_are_validated_and_normalized; a higher layer replacing every author -> a_higher_layer_replaces_an_author_whole_and_keeps_the_others and vam_authors_are_read_from_host_files_only. Lint: =cargo fmt= and =cargo clippy --all-targets -- -D warnings= on ah-vcs-activity, ah-config-types, config-core, ah-local-db, ah-migrate, ah-badge-attribution, ah-rest-server and ah-cli clean. Also passing: ah-vcs-activity (34, every VAM-M1 and VAM-M2 test), ah-config-types policy floor and =[vcs-activity-metrics]= tests, ah-local-db =vcs_activity= and =migration_policy= (8), ah-migrate (7), ah-rest-server =vcs_activity_consumer=, =vcs_activity_export= and =badge_periodic_merge_detection= (15; the consumer's Git-command allowlist now admits the self source's two global reads and nothing else of the user's configuration). The tests were written with the code in one pass, so each was seen red by its revert probe rather than before the implementation existed.
+      status: passing 2026-11-27 (121ffbb136; =see description=)
+
+*** Spec Changes
+    - spec: specs/VCS-Activity-Metrics.md
+      sections: Status; Implementation Status; Features; The registry (tables, sources, resolution, label value); Computation and cost (Incremental); Configuration; Implementation; Key Integration Tests
+      summary: As implemented in VAM-M3. (1) The signature is the gpgsig (or gpgsig-sha256) header, read in batches with git log --pretty=raw --no-show-signature through MirrorReader, not cat-file per commit; a mergetag's signature is not read; X.509 yields nothing; the shared patch-id options gain --no-show-signature. (2) OpenPGP values are uppercase hex; v6 fingerprints (64 hex) and v3 key ids are read; keys match by key id (last 16 of v4, first 16 of v6); an 8-hex short id is not a feature. (3) GitLab no-reply accounts are gitlab:<id> on gitlab.com and gitlab:<host>:<id> elsewhere; GitHub's id-less no-reply form names no account; accounts are read from the email before and after .mailmap; the login is not kept (the display column is for VAM-M4). (4) The tables lead with org_id (the default tenant), take the unserved hosted posture, add a display column, have no foreign key, and hold only the stored sources (CLI, later forge); configuration and self are read where they live at every pass and every authors command. (5) Configuration layers merge author by author; a feature two configured authors name is refused. (6) Self reads git config --global --includes --get with the fetcher's Git and environment; a self feature a configured author names stays that author's; user.signingkey forms accepted (key:: literal, public key line, absolute public key path, private key path with .pub beside it, OpenPGP hex) and not (a user id, a relative path). (7) CLI: add derives a key from the first --email when none is given and refuses a configured key; link refuses a feature a higher source assigns and moves a CLI feature between authors; unlink refuses a higher source's feature; writes open the daemon database directly, the daemon reads them next pass; list and conflicts are read-only. (8) Conflicts cover every counted commit whatever its export; the local report lists at most 1,000; authors conflicts also lists shadowed features. (9) A derived key replaces characters outside the set with -, is cut to 64, takes -2, -3 suffixes; include-authors and exclude-authors match author keys like any label. (10) The cache's signing_key_kind and signing_key (migration 20261127000100) and counting rules version 2, so rows of version 1 are read again. (11) The configuration table's authors row, misplaced below a paragraph, is restored as a table.
+      commits: 121ffbb136 (feat(vcs-activity): resolve authors through a registry (VAM-M3))
+      approval: pending; awaits the operator's review
+    - spec: specs/Configuration.md, specs/configuration-keys-inventory.md
+      sections: "[vcs-activity-metrics] Section"; §6i
+      summary: The authors tables: the fields, their accepted forms and normalization, the refusals (malformed value, unknown field, invalid key, a feature two authors name), one templated TrustedScopesOnly key vcs-activity-metrics.authors.*, host files only, layers merged author by author.
+      commits: 121ffbb136 (feat(vcs-activity): resolve authors through a registry (VAM-M3))
+      approval: pending; awaits the operator's review
+    - spec: specs/Repository-State-Fetcher.md
+      sections: Badge merge detection, item 5
+      summary: The patch read also takes --no-show-signature, so a user's log.showSignature = true runs no gpg or ssh-keygen on the signed commits the detector and the VCS activity consumer read.
+      commits: 121ffbb136 (feat(vcs-activity): resolve authors through a registry (VAM-M3))
+      approval: pending; awaits the operator's review
+    - spec: specs/Hosted-Tenant-Isolation.md
+      sections: the table registry
+      summary: Rows for vcs_authors and vcs_author_features, class U (unserved).
+      commits: 121ffbb136 (feat(vcs-activity): resolve authors through a registry (VAM-M3))
+      approval: pending; awaits the operator's review
 
 ** VAM-M4: Forge import of author features
    :PROPERTIES:

@@ -1113,6 +1113,32 @@ mod schema {
         /// Author labels never exported, as globs (default none); their changes
         /// are still deduplicated against.
         pub exclude_authors: Option<Vec<String>>,
+        /// The authors of the registry's configuration source, by author key
+        /// (`[vcs-activity-metrics.authors.<key>]`): each with its display name,
+        /// emails, OpenPGP and SSH signing keys and forge accounts. Configuration
+        /// wins every conflict with the other sources.
+        pub authors: Option<std::collections::BTreeMap<String, VcsActivityAuthorConfig>>,
+    }
+
+    /// Mirrors `ah_config_types::vcs_activity_metrics::VcsActivityAuthorConfig`.
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct VcsActivityAuthorConfig {
+        /// The author's name for display (`ah vcs-activity authors list`); never
+        /// exported.
+        pub display_name: Option<String>,
+        /// The author's commit email addresses (matched trimmed and without
+        /// regard to case, after the repository's .mailmap).
+        pub emails: Option<Vec<String>>,
+        /// The author's OpenPGP signing keys: a fingerprint (40 or 64 hex) or a
+        /// 16-hex key id, with or without 0x and spaces.
+        pub openpgp_keys: Option<Vec<String>>,
+        /// The author's SSH signing keys, as SHA256: fingerprints (what
+        /// `ssh-keygen -l` prints).
+        pub ssh_keys: Option<Vec<String>>,
+        /// The author's forge accounts: "github:<numeric id>", "gitlab:<numeric
+        /// id>" (gitlab.com) or "gitlab:<host>:<numeric id>".
+        pub forge_accounts: Option<Vec<String>>,
     }
 
     /// Mirrors `ah_config_types::vcs_activity_metrics::ExportSurface`.
