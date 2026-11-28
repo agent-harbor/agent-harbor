@@ -30,8 +30,12 @@
 #   `=<sha>` and let the lock pin it.
 #
 #   To bump: set the SHA to a commit on the catalog's `dev` branch that
-#   `repro.nim`'s imports compile against.
-metacraft-labs/reprobuild-llm-agent-packages=3987e1925bd04423652744b4203b58f265c957f6
+#   `repro.nim`'s imports compile against and whose interface fingerprints
+#   were computed at the EnvelopeVersion of the Reprobuild pin the Windows
+#   jobs install. A catalog computed at another envelope is refused by the dev
+#   environment ("provisioning contribution interface mismatch"), so a pin
+#   bump that moves EnvelopeVersion moves this entry with it.
+metacraft-labs/reprobuild-llm-agent-packages=6648b29c86b5d677caa1c1f0ada32e81fed8e0bc
 
 # reprobuild is deliberately NOT listed. The Windows jobs compile `repro.nim`
 # against `../reprobuild/libs`, and those libs must be the commit of the engine
