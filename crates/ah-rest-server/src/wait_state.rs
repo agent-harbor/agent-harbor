@@ -1050,24 +1050,32 @@ pub async fn awaits_input_of(
     session_id: &str,
     status: SessionStatus,
 ) -> bool {
-    let ids = [session_id.to_string()];
-    let record = match SessionWaitStateStore::get_many(state.db.read_pool(), &ids).await {
-        Ok(mut records) => records.pop(),
-        Err(error) => {
-            tracing::warn!(
-                session_id,
-                "reading a session's wait state failed: {error:#}"
-            );
-            return false;
-        }
-    };
+    let pool = state.db.read_pool().clone();
+    let record = WAIT_ROWS
+        .load(database_scope(state), session_id, move |ids| {
+            Box::pin(async move {
+                match SessionWaitStateStore::get_many(&pool, &ids).await {
+                    Ok(records) => Some(
+                        records
+                            .into_iter()
+                            .map(|record| (record.session_id.clone(), record))
+                            .collect(),
+                    ),
+                    Err(error) => {
+                        tracing::warn!("reading the sessions' wait states failed: {error:#}");
+                        None
+                    }
+                }
+            })
+        })
+        .await;
     let Some(record) = record else {
         return false;
     };
     if record.status.as_deref() == Some(status.to_string().as_str()) {
         return record.needs_input;
     }
-    catch_up_in_background(state.db.pool(), ids.to_vec());
+    catch_up_coalesced(state, session_id);
     match WaitStateRow::from_record(&record) {
         Ok(row) => match set_status(row, status) {
             Some(row) => row.waiting.is_some(),
@@ -1076,6 +1084,83 @@ pub async fn awaits_input_of(
         // A fold this build cannot read: the row as it is stored.
         Err(_) => record.needs_input,
     }
+}
+
+/// The watch cards' wait-row reads, coalesced ([`awaits_input_of`]).
+static WAIT_ROWS: std::sync::LazyLock<
+    crate::coalesce::Coalescer<ah_local_db::SessionWaitStateRecord>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// The scope a coalesced read or catch-up of `state` is keyed by: its
+/// database, so two databases (tests) never share one.
+fn database_scope(state: &crate::state::AppState) -> usize {
+    std::sync::Arc::as_ptr(&state.db) as usize
+}
+
+/// The drifted rows waiting for [`catch_up_coalesced`]'s task, by database.
+/// The drifted ids pending per database, with the pool to write them on.
+type PendingCatchUps =
+    std::collections::HashMap<usize, (sqlx::AnyPool, std::collections::HashSet<String>)>;
+
+static PENDING_CATCH_UPS: std::sync::LazyLock<std::sync::Mutex<PendingCatchUps>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Catch `session_id`'s drifted row up in the background, coalesced
+/// (HHP-M6): one task per database drains every drifted id pending, so each
+/// is written once, in [`CATCH_UP_BATCH`] transactions, rather than one
+/// write transaction on the main pool per read that saw it drift (a
+/// restart's batch of cards, each of which re-reads its row on every
+/// change). Counted as `ah_hub_wait_state_catch_ups_total`, its rows and its
+/// time.
+fn catch_up_coalesced(state: &crate::state::AppState, session_id: &str) {
+    let scope = database_scope(state);
+    let start = {
+        let mut pending = PENDING_CATCH_UPS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let start = !pending.contains_key(&scope);
+        pending
+            .entry(scope)
+            .or_insert_with(|| (state.db.pool().clone(), std::collections::HashSet::new()))
+            .1
+            .insert(session_id.to_string());
+        start
+    };
+    if !start {
+        return;
+    }
+    tokio::spawn(async move {
+        loop {
+            let (pool, ids) = {
+                let mut pending =
+                    PENDING_CATCH_UPS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let Some((pool, ids)) = pending.get_mut(&scope) else {
+                    return;
+                };
+                if ids.is_empty() {
+                    pending.remove(&scope);
+                    return;
+                }
+                (
+                    pool.clone(),
+                    std::mem::take(ids).into_iter().collect::<Vec<_>>(),
+                )
+            };
+            let started = std::time::Instant::now();
+            let metrics = ah_hub_metrics::hub();
+            match catch_up_statuses(&pool, Some(&ids)).await {
+                Ok(rows) => {
+                    metrics.wait_state_catch_up_rows_total.with(&[]).add(rows as u64);
+                }
+                Err(error) => tracing::warn!(
+                    "catching the wait states up with the session statuses failed: {error:#}"
+                ),
+            }
+            metrics.wait_state_catch_ups_total.with(&[]).inc();
+            metrics
+                .wait_state_catch_up_ms_total
+                .with(&[])
+                .add(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+        }
+    });
 }
 
 /// [`copy_rows_into`] for a reader that holds the database's pool rather than

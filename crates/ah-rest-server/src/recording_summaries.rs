@@ -2097,8 +2097,50 @@ pub(crate) async fn card_cost_of(
     if let Some(cost) = known {
         return cost;
     }
-    let row = RecordingSummaries::get(state.db.read_pool(), session_id).await.ok().flatten()?;
-    row_list_cost(&row)
+    // Coalesced with the other cards that open at once (the restart batch):
+    // one usage_folds read on the read pool for all of them.
+    let pool = state.db.read_pool().clone();
+    CARD_COSTS
+        .load(
+            std::sync::Arc::as_ptr(&state.db) as usize,
+            session_id,
+            move |ids| {
+                Box::pin(async move {
+                    match RecordingSummaries::usage_folds(&pool, &ids).await {
+                        Ok(folds) => Some(
+                            folds
+                                .into_iter()
+                                .map(|fold| {
+                                    let cost = fold_list_cost(fold.usage_fold.as_deref());
+                                    (fold.session_id, cost)
+                                })
+                                .collect(),
+                        ),
+                        Err(error) => {
+                            warn!("reading the cards' usage folds failed: {error:#}");
+                            None
+                        }
+                    }
+                })
+            },
+        )
+        .await
+        .flatten()
+}
+
+/// The watch cards' cost reads, coalesced ([`card_cost_of`]).
+static CARD_COSTS: std::sync::LazyLock<
+    crate::coalesce::Coalescer<Option<ah_rest_api_contract::SessionListCost>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// The list cost of a stored usage fold (its totals), as [`row_list_cost`].
+fn fold_list_cost(usage_fold: Option<&str>) -> Option<ah_rest_api_contract::SessionListCost> {
+    let stored: StoredUsageFold = serde_json::from_str(usage_fold?).ok()?;
+    UsageFoldState {
+        totals: stored.totals,
+        recent: VecDeque::new(),
+    }
+    .list_cost(false)
 }
 
 /// The summaries the session list shows of the recordings of `session_ids`

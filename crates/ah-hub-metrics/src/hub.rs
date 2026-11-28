@@ -84,6 +84,11 @@ pub struct HubMetrics {
     /// holds uploads the store did not number: history-only), `unknown`
     /// (the whole history, once).
     pub history_gap_sources_total: Family<Counter>,
+    /// The background catch-ups of drifted wait rows a watch card's read
+    /// saw (HHP-M6), the rows they wrote, and their time in milliseconds.
+    pub wait_state_catch_ups_total: Family<Counter>,
+    pub wait_state_catch_up_rows_total: Family<Counter>,
+    pub wait_state_catch_up_ms_total: Family<Counter>,
     pub process_walks_total: Family<Counter>,
     pub process_walk_duration_seconds: Family<Histogram>,
     // Active-session topics (HHP-M4).
@@ -299,6 +304,24 @@ impl HubMetrics {
                 &[],
                 Counter::default,
             ),
+            wait_state_catch_ups_total: Family::new(
+                "ah_hub_wait_state_catch_ups_total",
+                "Background catch-ups of drifted wait rows that watch cards' reads saw.",
+                &[],
+                Counter::default,
+            ),
+            wait_state_catch_up_rows_total: Family::new(
+                "ah_hub_wait_state_catch_up_rows_total",
+                "Wait rows the background catch-ups wrote.",
+                &[],
+                Counter::default,
+            ),
+            wait_state_catch_up_ms_total: Family::new(
+                "ah_hub_wait_state_catch_up_ms_total",
+                "Milliseconds the background catch-ups of wait rows took.",
+                &[],
+                Counter::default,
+            ),
             history_gap_sources_total: Family::new(
                 "ah_hub_history_gap_sources_total",
                 "How store-numbered topics' catch-ups read their gaps (ranged, unnumbered, unknown).",
@@ -354,6 +377,9 @@ impl HubMetrics {
             &self.history_gap_reads_total,
             &self.history_gap_read_events_total,
             &self.history_gap_sources_total,
+            &self.wait_state_catch_ups_total,
+            &self.wait_state_catch_up_rows_total,
+            &self.wait_state_catch_up_ms_total,
             &self.process_walks_total,
             &self.process_walk_duration_seconds,
             &self.topic_history_only_total,
