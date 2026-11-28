@@ -39,12 +39,12 @@ describe('test_rest_client_extras_management', () => {
     expect((init as RequestInit).method).toBeUndefined();
   });
 
-  it('adds an Extra to the default set via POST /extras', async () => {
+  it('adds an Extension to the default set via POST /extras', async () => {
     const mutation: ExtensionsMutationResponse = {
       scope: 'user',
       reference: 'figma',
       default: ['figma'],
-      floorWarning: 'privileged Extra added at an untrusted scope',
+      floorWarning: 'privileged Extension added at an untrusted scope',
     };
     const fetchMock = vi.fn(async () => jsonResponse(mutation));
     const client = new ApiClient({
@@ -64,7 +64,7 @@ describe('test_rest_client_extras_management', () => {
     );
   });
 
-  it('removes an Extra via DELETE /extras/{name} with scope + purge query', async () => {
+  it('removes an Extension via DELETE /extras/{name} with scope + purge query', async () => {
     const mutation: ExtensionsMutationResponse = {
       scope: 'repo',
       reference: 'figma',
@@ -85,7 +85,7 @@ describe('test_rest_client_extras_management', () => {
     );
   });
 
-  it('removes an Extra with the default user scope when no options are given', async () => {
+  it('removes an Extension with the default user scope when no options are given', async () => {
     const mutation: ExtensionsMutationResponse = {
       scope: 'user',
       reference: 'playwright',
@@ -105,7 +105,7 @@ describe('test_rest_client_extras_management', () => {
     );
   });
 
-  it('percent-encodes the Extra name in the info endpoint', async () => {
+  it('percent-encodes the Extension name in the info endpoint', async () => {
     const fetchMock = vi.fn(async () =>
       jsonResponse({
         name: 'org/figma',

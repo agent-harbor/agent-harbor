@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Derive the EX18 *requested* capability envelope of every closed part type
-//! from an already-captured Extra manifest.
+//! from an already-captured Extension manifest.
 //!
 //! This extends the EX10 closed part registry (`PartType`) in ONE place instead
 //! of teaching each CLI/REST/UI caller to parse capabilities, per the EX18
@@ -12,7 +12,7 @@
 //! an account-authenticated signature is
 //! [`crate::market::VerifiedArtifact::part_envelopes`]'s job.
 //!
-//! See [Extras](https://github.com/agent-harbor/agent-harbor/blob/dev/specs/Public/Extras.md#capability-bearing-parts-and-grants).
+//! See [Extensions](https://github.com/agent-harbor/agent-harbor/blob/dev/specs/Public/Extensions.md#capability-bearing-parts-and-grants).
 
 use anyhow::{Result, bail};
 
@@ -24,13 +24,13 @@ use crate::capability::{
 };
 use crate::schema::{Credential, Extension, InjectTarget, McpServer};
 
-/// One capability-bearing part of an Extra together with the complete set of
+/// One capability-bearing part of an Extension together with the complete set of
 /// requests derived from its declaration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartRequests {
     /// Closed part discriminator; a type change is an identity change.
     pub part_type: PartType,
-    /// Part identifier, unique within `part_type` for this Extra.
+    /// Part identifier, unique within `part_type` for this Extension.
     pub part_id: String,
     /// Canonical registry-v1 requests, before any approval or runtime term.
     pub requests: Vec<CapabilityRequest>,
@@ -108,7 +108,7 @@ fn credential_requests(credential: &Credential) -> Result<PartRequests> {
         N::SecretUse,
         S::Named { id: id.clone() },
         true,
-        "Declared credential is resolved and injected by this Extra",
+        "Declared credential is resolved and injected by this Extension",
     )];
     if matches!(
         credential.inject_as,
@@ -183,7 +183,7 @@ fn mcp_requests(server: &McpServer) -> Result<PartRequests> {
 /// Skills and other non-part payload carry no request here; they are governed by
 /// the package subject (`PartType::Payload` / `package`) used by
 /// [`crate::update_policy`]. Derivation fails closed: an unaddressable part
-/// identifier or an unparseable endpoint aborts rather than yielding an Extra
+/// identifier or an unparseable endpoint aborts rather than yielding an Extension
 /// with silently ungated content.
 pub fn derive_part_requests(extra: &Extension) -> Result<Vec<PartRequests>> {
     let manifest = &extra.manifest;

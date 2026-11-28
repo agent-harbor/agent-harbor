@@ -2,7 +2,7 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Storybook stories for the per-scope Extras default editors (EX17 / EX16).
+ * Storybook stories for the per-scope Extensions default editors (EX17 / EX16).
  *
  * `ExtensionsDefaultEditors` (a panel of the Settings route) reads a scope's enabled
  * set (`GET /api/v1/extensions/defaults?scope=…`) and edits it
@@ -39,16 +39,16 @@ export default {
 type Story = StoryObj<typeof ExtensionsDefaultEditors>;
 
 /**
- * Default `org` scope: a healthy enabled Extra with an option override alongside a
- * disabled Extra (EX16) rendering its remediation card. Switching the scope picker
+ * Default `org` scope: a healthy enabled Extension with an option override alongside a
+ * disabled Extension (EX16) rendering its remediation card. Switching the scope picker
  * to `repo` swaps to that scope's set; empty scopes show the empty-state copy.
  */
 export const Default: Story = { render: () => editors() };
 
-/** A scope with no enabled Extras at any tier — the empty-state across scopes. */
+/** A scope with no enabled Extensions at any tier — the empty-state across scopes. */
 export const Empty: Story = { render: () => editors({}) };
 
-/** A disabled Extra (EX16) whose remediation was authored as a markdown file. */
+/** A disabled Extension (EX16) whose remediation was authored as a markdown file. */
 export const DisabledRemediation: Story = {
   render: () =>
     editors({
@@ -63,7 +63,7 @@ export const DisabledRemediation: Story = {
             disabledReason: 'Removed from the offered catalog.',
             remediationFile: 'remediation/figma.md',
             remediationMarkdown:
-              '## Figma Wireframing disabled\n\nThe Extra was removed by an admin. Re-add it from the Marketplace to restore the workspace panel.',
+              '## Figma Wireframing disabled\n\nThe Extension was removed by an admin. Re-add it from the Marketplace to restore the workspace panel.',
           },
         ],
       },

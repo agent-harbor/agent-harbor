@@ -1024,6 +1024,7 @@ Notes:
   }
   ```
 
+  - The field was `extras` before the Extensions rebrand. A request that still sends a top-level `extras` is refused with `400`, naming `extensions`, rather than having the key dropped silently, and a scheduled task or an Extension's schedule template whose task payload still carries it is refused the same way when it fires or is materialized. Stored requests (a session's request for its relaunches, a scheduled task's payload) were rewritten to the new key by the `20261128000300_task_request_extensions_key` migration, on SQLite and PostgreSQL.
   - Each `with` entry is a structured `{ name, version?, options? }` (not a bare name), so a per-task option map layers over the resolved scope options for that one task. `without` entries are bare names and always win over a simultaneous `with`.
   - `roles.<role>` carries a per-role `{ with, without }` selection for a session-loop sub-agent (`planning` / `implementation` / `reviewer` / …) or a review role; each role's effective set is `UNION(task session-affecting set, role set)` minus the role's `without`. Only `affects_sessions = true` Extensions are eligible per-role.
   - The server resolves the effective set from the merged `extensions.*.enabled` keys (the union of the tenant / team / workspace / repo enabled Extensions by construction, with fragment `enforced` pins applied during the merge) → these overrides → the paid-SKU entitlement gate + disabled-state clamp. An Extension whose merged `extensions.<name>.disabled` key is `true` is excluded and surfaced with its remediation (`extensions.<name>.remediation-file` markdown when set, else the inline `extensions.<name>.remediation` string) rather than injected.
@@ -1362,11 +1363,11 @@ the workspace was refused, `Bash` answered "No such tool available", and the
 report was written.
 
 **MCP tools on the list come from the task's Extensions.** An Extension's MCP
-servers (`extras.with`) reach a Claude Code session through the session's own
+servers (`extensions.with`) reach a Claude Code session through the session's own
 MCP configuration: the server writes them into an owner-only file in the
 session's private directory, passes it to the launch as `--mcp-config`, and the
 launcher merges it with Agent Harbor's own servers into the `--mcp-config` file
-it writes under the agent's home. The task's `extras` are stored with the
+it writes under the agent's home. The task's `extensions` are stored with the
 session, and every launch builds that file from them: the first launch, and a
 relaunch after the session was parked (a rate-limit wait parks it and removes
 the file) or after the server restarted. A relaunch whose Extensions cannot be
@@ -1377,7 +1378,7 @@ holds one installed copy of each Extension and a request resolves to it by name
 (`load_resolved`), so a relaunch loads whatever copy is installed then: an
 Extension updated between a session's launches is relaunched at its new
 version, and one removed refuses the relaunch. A session recorded before its
-task's `extras` were stored with it has no stored request and relaunches without
+task's `extensions` were stored with it has no stored request and relaunches without
 Extensions. A branch or fork of a session does not inherit its parent's
 Extensions (`issues/2026-10-29-a-branch-or-fork-of-a-session-does-not-inherit-its-parents-extensions.org`).
 Nothing is written into the workspace, so a repository's own `.mcp.json` is never
@@ -1395,7 +1396,7 @@ servers out alone (removing either one left the result unchanged; removing both
 let the user configuration's and the repository's servers start and be offered).
 
 **A task's Extensions are delivered or the task is refused.** A task whose
-`extras` name an Extension that cannot be resolved, loaded or materialized is
+`extensions` name an Extension that cannot be resolved, loaded or materialized is
 not started: the session fails with that reason (`failure_reason`, and an
 `error` event), and its agent never runs. The server no longer starts such a
 task without the Extension.

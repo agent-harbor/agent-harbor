@@ -8,9 +8,9 @@
 //!   per-extra options, writing the `extensions.<name>.options.<key>` keys into the
 //!   EX11 `extensions` named fragment (CFG3 `config_fragments`) at the chosen scope,
 //!   via the same read-modify-write projection the WebUI settings dialog uses.
-//!   Each value is validated against the Extra's `[[options]]` schema (EX10)
+//!   Each value is validated against the Extension's `[[options]]` schema (EX10)
 //!   before it is stored.
-//! - **No `--set`** prints the RESOLVED effective option map for the Extra: the
+//! - **No `--set`** prints the RESOLVED effective option map for the Extension: the
 //!   stored scope options merged across scopes, the declared defaults filled in,
 //!   and the per-task `--with <name>:key=value` overrides layered ON TOP for a
 //!   one-task view (EX12 override layering). With `--resolve`, a `secret-ref`
@@ -84,12 +84,12 @@ impl OptionsScopeArg {
 
 #[derive(Debug, Clone, Args)]
 pub struct OptionsArgs {
-    /// The Extra whose options to edit / show (as stored under
+    /// The Extension whose options to edit / show (as stored under
     /// `$AH_HOME/extras/<name>`).
     pub name: String,
 
     /// Set one stored option: `KEY=VALUE`. Repeatable. Validated against the
-    /// Extra's `[[options]]` schema. For a `secret-ref` option, `VALUE` is the
+    /// Extension's `[[options]]` schema. For a `secret-ref` option, `VALUE` is the
     /// vault credential reference (never a plaintext secret).
     #[arg(long = "set", value_name = "KEY=VALUE")]
     pub set: Vec<String>,
@@ -119,20 +119,20 @@ pub struct OptionsArgs {
 impl OptionsArgs {
     /// Execute `ah extensions options`.
     pub async fn run(self, config: &ConfigResult, json_output: bool) -> Result<()> {
-        // Load the Extra manifest for the `[[options]]` schema (EX10) that drives
+        // Load the Extension manifest for the `[[options]]` schema (EX10) that drives
         // validation and default-filling. Built-in Extensions resolve beneath
         // the installed ones ("installed by default").
         let store = crate::extensions_resolve::resolution_store(config);
         let dir = store.extension_dir(&self.name).ok_or_else(|| {
             anyhow::anyhow!(
-                "Extra '{}' is not installed in the local store; add it with \
+                "Extension '{}' is not installed in the local store; add it with \
                  `ah extensions add {} --from <path>`",
                 self.name,
                 self.name
             )
         })?;
         let extra = load_extension(&dir)
-            .with_context(|| format!("loading Extra '{}' manifest", self.name))?;
+            .with_context(|| format!("loading Extension '{}' manifest", self.name))?;
         let manifest = &extra.manifest;
 
         if self.set.is_empty() {
@@ -269,8 +269,8 @@ impl OptionsArgs {
             }
         }
 
-        // 2. Parse the per-task `--with` overrides for THIS Extra (the
-        //    launch-options view). A selector naming a different Extra is ignored.
+        // 2. Parse the per-task `--with` overrides for THIS Extension (the
+        //    launch-options view). A selector naming a different Extension is ignored.
         let mut per_task: BTreeMap<String, String> = BTreeMap::new();
         for selector in &self.with {
             let parsed = parse_with_selector(selector).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -353,7 +353,7 @@ impl OptionsArgs {
                 }))?
             );
         } else {
-            println!("Options for Extra '{}':", self.name);
+            println!("Options for Extension '{}':", self.name);
             for (key, entry) in &out {
                 let ty = entry.get("type").and_then(J::as_str).unwrap_or("");
                 let source = entry.get("source").and_then(J::as_str).unwrap_or("");

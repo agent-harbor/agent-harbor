@@ -2649,22 +2649,25 @@ pub struct CreateTaskRequest {
     /// ```
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub manager: Option<ManagerRequest>,
-    /// Per-task Extra overrides (`--with` / `--without`).
+    /// Per-task Extension overrides (`--with` / `--without`).
     ///
-    /// The REST surface of the launch-time Extra overrides. Carries `with` /
+    /// The REST surface of the launch-time Extension overrides. Carries `with` /
     /// `without` reference lists, resolved on the executor after the layered
     /// `[extensions] default` merges under the monotonic policy floor. Omitting it
     /// (serde default) falls through to the layered defaults. See
-    /// `specs/Extras.md`.
+    /// `specs/Extensions.md`. The key was `extras` before the Extensions
+    /// rebrand; a request that still sends it is refused, naming this one, and
+    /// stored requests were rewritten by the
+    /// `20261128000300_task_request_extensions_key` migration.
     ///
     /// Example:
     /// ```json
     /// {
-    ///   "extras": { "with": ["figma-wireframing"], "without": ["spec-review"] }
+    ///   "extensions": { "with": ["figma-wireframing"], "without": ["spec-review"] }
     /// }
     /// ```
     #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub extras: Option<ExtensionsRequest>,
+    pub extensions: Option<ExtensionsRequest>,
     #[serde(skip_serializing_if = "HashMap::is_empty", default)]
     pub labels: HashMap<String, String>,
     /// How every sub-session this task's loop spawns is launched — the

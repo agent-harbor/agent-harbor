@@ -1,9 +1,9 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Extra manifest schema — serde-derived Rust types mirroring the
+//! Extension manifest schema — serde-derived Rust types mirroring the
 //! `extra.toml` format defined in
-//! [`specs/Extras.md`](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Extras.md).
+//! [`specs/Extensions.md`](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Extensions.md).
 //!
 //! All structs use `#[serde(deny_unknown_fields)]` so typos in a user's
 //! manifest surface as errors rather than being silently ignored, and the
@@ -22,7 +22,7 @@ use crate::connector_capability::{
     is_read_tier_class,
 };
 
-/// Errors returned by the Extra parser, loader, and resolver.
+/// Errors returned by the Extension parser, loader, and resolver.
 #[derive(thiserror::Error, Debug)]
 pub enum ExtensionError {
     /// IO error reading the manifest or a payload file.
@@ -53,15 +53,15 @@ pub enum ExtensionError {
     Parse(#[from] toml::de::Error),
 
     /// Semantic validation error (e.g. duplicate MCP server name within one
-    /// Extra, empty `name`, or a payload path escaping the Extra root).
+    /// Extension, empty `name`, or a payload path escaping the Extension root).
     #[error("extra validation error: {0}")]
     Validation(String),
 
-    /// A malformed `name[@version]` Extra reference.
+    /// A malformed `name[@version]` Extension reference.
     #[error("invalid extra reference '{0}'")]
     InvalidReference(String),
 
-    /// Two different Extras in the resolved set declare the same MCP server
+    /// Two different Extensions in the resolved set declare the same MCP server
     /// name — reported instead of silently merging.
     #[error(
         "mcp server name '{server}' conflicts between extras '{first}' and '{second}'; \
@@ -70,13 +70,13 @@ pub enum ExtensionError {
     McpServerConflict {
         /// The clashing MCP server name.
         server: String,
-        /// Name of the Extra that first declared the server.
+        /// Name of the Extension that first declared the server.
         first: String,
-        /// Name of the Extra that redeclared it.
+        /// Name of the Extension that redeclared it.
         second: String,
     },
 
-    /// Two different Extras in the resolved set inject a credential into the
+    /// Two different Extensions in the resolved set inject a credential into the
     /// same target (e.g. both `inject_as = { env = "FIGMA_API_KEY" }`).
     #[error(
         "credential injection target '{target}' conflicts between extras '{first}' and '{second}'; \
@@ -85,17 +85,17 @@ pub enum ExtensionError {
     CredentialInjectionConflict {
         /// The clashing injection target key (e.g. `env:FIGMA_API_KEY`).
         target: String,
-        /// Name of the Extra that first claimed the target.
+        /// Name of the Extension that first claimed the target.
         first: String,
-        /// Name of the Extra that reused it.
+        /// Name of the Extension that reused it.
         second: String,
     },
 
-    /// Two Extras share a `name` but resolve to different version identities
+    /// Two Extensions share a `name` but resolve to different version identities
     /// (a different `version` or content hash) — an ambiguous request.
     #[error("extra '{name}' requested with conflicting versions: '{first}' vs '{second}'")]
     VersionConflict {
-        /// The Extra name requested twice.
+        /// The Extension name requested twice.
         name: String,
         /// First version identity seen.
         first: String,
@@ -104,7 +104,7 @@ pub enum ExtensionError {
     },
 }
 
-/// The registered credential kinds an Extra may declare.
+/// The registered credential kinds an Extension may declare.
 ///
 /// These mirror the `AuthMode` classes in
 /// `crates/ah-agents/src/traits.rs` (`api_key`, `oauth_subscription`,
@@ -152,7 +152,7 @@ pub enum InjectTarget {
 
 impl InjectTarget {
     /// A canonical, collision-detecting key for this injection target, used by
-    /// the resolver to detect two Extras injecting into the same place.
+    /// the resolver to detect two Extensions injecting into the same place.
     /// Distinct target kinds never collide (`env:X` vs `file:X`).
     pub fn target_key(&self) -> String {
         match self {
@@ -163,15 +163,15 @@ impl InjectTarget {
     }
 }
 
-/// A `[[skills]]` entry — an agent-native skill file delivered by the Extra.
+/// A `[[skills]]` entry — an agent-native skill file delivered by the Extension.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Skill {
-    /// Path to the skill file, relative to the Extra directory root.
+    /// Path to the skill file, relative to the Extension directory root.
     pub path: String,
 }
 
-/// A `[[mcp_servers]]` entry — a Model Context Protocol server the Extra
+/// A `[[mcp_servers]]` entry — a Model Context Protocol server the Extension
 /// contributes. Reuses [`McpTransportType`] for the `type` field so the shape
 /// matches the rest of the codebase's MCP config.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -258,7 +258,7 @@ impl McpServer {
     }
 }
 
-/// A `[[credentials]]` entry — a vault-backed secret the Extra requires,
+/// A `[[credentials]]` entry — a vault-backed secret the Extension requires,
 /// injected at launch per [`InjectTarget`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -325,18 +325,18 @@ impl Credential {
     }
 }
 
-/// The `[pricing]` table — declares that an Extra is a **paid** Extra whose
+/// The `[pricing]` table — declares that an Extension is a **paid** Extension whose
 /// install/launch is gated by a platform entitlement for `sku` (EX9).
 ///
-/// A free / skills-only Extra omits `[pricing]` entirely. When present, the
+/// A free / skills-only Extension omits `[pricing]` entirely. When present, the
 /// launch path consults the injectable `EntitlementSource`
 /// ([`crate::entitlement`]) for the requesting org; an unentitled (or
 /// unknown/fail-closed) SKU is REFUSED before any materialization or credential
-/// injection. See `specs/Extras.md` §"Extras Marketplace" (Paid Extras).
+/// injection. See `specs/Extensions.md` §"Extensions Marketplace" (Paid Extensions).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Pricing {
-    /// The platform price-catalog SKU that entitles this Extra (e.g.
+    /// The platform price-catalog SKU that entitles this Extension (e.g.
     /// `extra-figma-pro`). Non-empty; validated at parse time.
     pub sku: String,
 }
@@ -357,21 +357,21 @@ pub struct Plugin {
     pub version: Option<String>,
 }
 
-/// The `[requires]` capability-facets table — which facets the Extra needs an
+/// The `[requires]` capability-facets table — which facets the Extension needs an
 /// agent to support (consumed by EX2's feasibility gate).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Requires {
-    /// The Extra needs MCP-server support.
+    /// The Extension needs MCP-server support.
     #[serde(default)]
     pub mcp: bool,
-    /// The Extra needs skill-file support.
+    /// The Extension needs skill-file support.
     #[serde(default)]
     pub skills: bool,
-    /// The Extra needs plugin/extension support.
+    /// The Extension needs plugin/extension support.
     #[serde(default)]
     pub plugins: bool,
-    /// The Extra needs credential injection.
+    /// The Extension needs credential injection.
     #[serde(default)]
     pub credentials: bool,
 }
@@ -382,7 +382,7 @@ pub struct Requires {
 ///
 /// This is the unification that folds the Plugin-Framework `ah-extra.json`
 /// `ExtraBundle` into `extra.toml`: instead of a separate envelope wrapping a
-/// plugin directory, an Extra references the plugin directory directly. The
+/// plugin directory, an Extension references the plugin directory directly. The
 /// directory is **validated** (it must carry a parseable `ah-plugin.json`) by
 /// [`load_extension`], but **not executed** here — the Plugin Host loads it under
 /// EX11's enablement projection.
@@ -390,7 +390,7 @@ pub struct Requires {
 #[serde(deny_unknown_fields)]
 pub struct UiPlugin {
     /// Path to the directory containing an `ah-plugin.json`, relative to the
-    /// Extra directory root.
+    /// Extension directory root.
     pub path: String,
 }
 
@@ -399,9 +399,9 @@ pub struct UiPlugin {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActiveProxyPlugin {
-    /// Stable ID unique among Active Proxy parts in this Extra.
+    /// Stable ID unique among Active Proxy parts in this Extension.
     pub id: String,
-    /// Extra-root-relative path to the dedicated TOML manifest.
+    /// Extension-root-relative path to the dedicated TOML manifest.
     pub manifest: String,
 }
 
@@ -602,14 +602,14 @@ impl OptionValue {
     }
 }
 
-/// An `[[options]]` entry — one field of the Extra's typed, user-settable
+/// An `[[options]]` entry — one field of the Extension's typed, user-settable
 /// options schema. The schema drives the product's first schema-driven form;
 /// the stored VALUES are `extensions.<name>.options.<key>` config keys, and they
 /// interpolate into skill and MCP-server fields via `${options.<key>}`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExtensionOption {
-    /// The option key (unique within the Extra; the `<key>` in
+    /// The option key (unique within the Extension; the `<key>` in
     /// `extensions.<name>.options.<key>` and `${options.<key>}`).
     pub key: String,
 
@@ -635,7 +635,7 @@ pub struct ExtensionOption {
     pub enum_values: Vec<String>,
 
     /// Whether the option must have a value (an override or a default) for the
-    /// Extra to resolve.
+    /// Extension to resolve.
     #[serde(default)]
     pub required: bool,
 
@@ -1767,12 +1767,12 @@ impl TriggerAdapterSpec {
 
 /// The parsed `extra.toml` manifest — the typed model.
 ///
-/// This is exactly the on-disk document; [`Extra`] wraps it with a content
+/// This is exactly the on-disk document; [`Extension`] wraps it with a content
 /// address and version identity.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExtensionManifest {
-    /// Short stable identifier for the Extra.
+    /// Short stable identifier for the Extension.
     pub name: String,
 
     /// Human display name, distinct from the stable [`name`](Self::name) id so a
@@ -1794,7 +1794,7 @@ pub struct ExtensionManifest {
     pub readme: Option<String>,
 
     /// Optional author-side deprecation hint: a reference or URL of the
-    /// replacement Extra. Complements the admin-side removal remediation.
+    /// replacement Extension. Complements the admin-side removal remediation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub superseded_by: Option<String>,
 
@@ -1802,11 +1802,11 @@ pub struct ExtensionManifest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<Skill>,
 
-    /// `[[mcp_servers]]` — MCP servers contributed by the Extra.
+    /// `[[mcp_servers]]` — MCP servers contributed by the Extension.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_servers: Vec<McpServer>,
 
-    /// `[[credentials]]` — vault-backed secrets the Extra requires.
+    /// `[[credentials]]` — vault-backed secrets the Extension requires.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub credentials: Vec<Credential>,
 
@@ -1864,19 +1864,19 @@ pub struct ExtensionManifest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<ExtensionOption>,
 
-    /// Whether the Extra affects agent sessions. **Derived** by default (see
+    /// Whether the Extension affects agent sessions. **Derived** by default (see
     /// [`affects_sessions`](Self::affects_sessions)); an explicit declaration
     /// overrides the derivation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub affects_sessions: Option<bool>,
 
-    /// `[requires]` — capability facets the Extra needs.
+    /// `[requires]` — capability facets the Extension needs.
     #[serde(default)]
     pub requires: Requires,
 
     /// `[pricing]` — optional PAID declaration (EX9). Present only for a paid
-    /// Extra; its `sku` gates install/launch through the platform entitlement.
-    /// A free / skills-only Extra omits it (`None`).
+    /// Extension; its `sku` gates install/launch through the platform entitlement.
+    /// A free / skills-only Extension omits it (`None`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pricing: Option<Pricing>,
 
@@ -1945,23 +1945,23 @@ impl ExtensionManifest {
     ///
     /// - `name`, `version`, and `description` are non-empty.
     /// - Skill payload paths are non-empty, relative, and stay under the
-    ///   Extra root (no absolute paths or `..` traversal).
-    /// - MCP server names are unique within the Extra and their transport
+    ///   Extension root (no absolute paths or `..` traversal).
+    /// - MCP server names are unique within the Extension and their transport
     ///   fields are consistent.
-    /// - Credential names are unique within the Extra, and no two credentials
+    /// - Credential names are unique within the Extension, and no two credentials
     ///   inject into the same target.
-    /// - Plugin names are unique within the Extra.
+    /// - Plugin names are unique within the Extension.
     pub fn validate(&self) -> Result<(), ExtensionError> {
         self.validate_inner()
     }
 
-    /// Whether this Extra is **security-critical / privileged** for the purposes
+    /// Whether this Extension is **security-critical / privileged** for the purposes
     /// of the layered-defaults monotonic policy floor
     /// (`specs/Configuration.md` §"Security-critical keys and the
-    /// monotonic policy floor" and `specs/Extras.md` §"Layered, but
+    /// monotonic policy floor" and `specs/Extensions.md` §"Layered, but
     /// security-monotonic").
     ///
-    /// An Extra is privileged when its payload requests sensitive access —
+    /// An Extension is privileged when its payload requests sensitive access —
     /// concretely, when it carries **any** of:
     ///
     /// - a `[[credentials]]` entry (requests secret access — a vault-backed
@@ -1978,10 +1978,10 @@ impl ExtensionManifest {
     ///
     /// This warning never grants execution, broker access or response mutation.
     ///
-    /// A **non-privileged / repo-appropriate** Extra is therefore one that
+    /// A **non-privileged / repo-appropriate** Extension is therefore one that
     /// carries only skill files (and/or a bare `[requires]` demand): pure
     /// context a repo scope may freely add. A lower-trust scope may add a
-    /// non-privileged Extra freely, but may only add a privileged one if the
+    /// non-privileged Extension freely, but may only add a privileged one if the
     /// user/org floor already permits it.
     pub fn is_privileged(&self) -> bool {
         !self.credentials.is_empty()
@@ -1995,8 +1995,8 @@ impl ExtensionManifest {
             || self.prompt_fragments.iter().any(|fragment| fragment.program.is_some())
     }
 
-    /// The platform entitlement SKU this Extra requires when it is a **paid**
-    /// Extra (declares `[pricing]`), else `None` for a free / skills-only Extra
+    /// The platform entitlement SKU this Extension requires when it is a **paid**
+    /// Extension (declares `[pricing]`), else `None` for a free / skills-only Extension
     /// (EX9). The launch-time entitlement gate ([`crate::entitlement`]) consults
     /// the [`EntitlementSource`](crate::entitlement::EntitlementSource) exactly
     /// when this is `Some`.
@@ -2004,18 +2004,18 @@ impl ExtensionManifest {
         self.pricing.as_ref().map(|p| p.sku.as_str())
     }
 
-    /// Whether this Extra affects agent sessions — the classification the
-    /// resolver consumes to decide where the Extra is selectable
-    /// (per-task/per-role vs per-workspace; see `specs/Extras.md`
+    /// Whether this Extension affects agent sessions — the classification the
+    /// resolver consumes to decide where the Extension is selectable
+    /// (per-task/per-role vs per-workspace; see `specs/Extensions.md`
     /// §"Enablement Resolution").
     ///
     /// **Derived** when [`affects_sessions`](Self::affects_sessions) is unset:
-    /// `true` iff the Extra contributes any agent-affecting piece — a
+    /// `true` iff the Extension contributes any agent-affecting piece — a
     /// `[[skills]]`, `[[mcp_servers]]`, `[[credentials]]`, or agent-native
     /// `[[plugins]]` entry. An Active Proxy part and a `[[prompt_fragments]]`
     /// part always affect sessions and reject an explicit `false` (a fragment
     /// only takes effect in a session, and deriving `true` is what makes a
-    /// fragment-only Extension selectable per role). A pure `[[ui_plugins]]`-only Extra is
+    /// fragment-only Extension selectable per role). A pure `[[ui_plugins]]`-only Extension is
     /// workspace-surface-only and derives `false`. An explicit declaration
     /// overrides the derivation only for packages without Active Proxy parts.
     pub fn affects_sessions(&self) -> bool {
@@ -2029,10 +2029,10 @@ impl ExtensionManifest {
             })
     }
 
-    /// Resolve the effective `${options.<key>}` value map for this Extra from a
+    /// Resolve the effective `${options.<key>}` value map for this Extension from a
     /// set of per-scope/per-task `overrides`, filling in declared defaults.
     ///
-    /// - An override for a key the Extra does not declare is an error (an
+    /// - An override for a key the Extension does not declare is an error (an
     ///   unknown option key).
     /// - A declared option with neither an override nor a default that is
     ///   `required` is an error (a missing required option).
@@ -2332,7 +2332,7 @@ impl ExtensionManifest {
             }
         }
 
-        // A `[pricing]` declaration (a paid Extra) must carry a non-empty `sku`
+        // A `[pricing]` declaration (a paid Extension) must carry a non-empty `sku`
         // so the launch-time entitlement gate has a catalog key to check.
         if let Some(pricing) = &self.pricing {
             if pricing.sku.trim().is_empty() {
@@ -2360,7 +2360,7 @@ impl ExtensionManifest {
         }
 
         // `[[ui_plugins]]` — each `path` is an extra-relative directory that
-        // must stay under the Extra root; duplicate references are rejected.
+        // must stay under the Extension root; duplicate references are rejected.
         let mut ui_plugin_paths = HashSet::new();
         for ui_plugin in &self.ui_plugins {
             validate_relative_payload_path(
@@ -2399,7 +2399,7 @@ impl ExtensionManifest {
         }
 
         // `[[project_materializers]]` — IDs are registry keys (lowercase, no
-        // dots, unique here) and each executable stays under the Extra root.
+        // dots, unique here) and each executable stays under the Extension root.
         let mut materializer_ids = HashSet::new();
         for part in &self.project_materializers {
             let valid_id =
@@ -2975,11 +2975,11 @@ pub fn interpolate_options(
     Ok(out)
 }
 
-/// A blake3-derived version identity for provenance, combining an Extra's
+/// A blake3-derived version identity for provenance, combining an Extension's
 /// `name`, `version`, and content hash.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VersionIdentity {
-    /// Extra name.
+    /// Extension name.
     pub name: String,
     /// Declared version string.
     pub version: String,
@@ -2998,7 +2998,7 @@ impl std::fmt::Display for VersionIdentity {
     }
 }
 
-/// A parsed, validated Extra: the typed [`ExtensionManifest`] plus a content
+/// A parsed, validated Extension: the typed [`ExtensionManifest`] plus a content
 /// address and version identity for provenance.
 #[derive(Clone, Debug)]
 pub struct Extension {
@@ -3051,7 +3051,7 @@ impl Extension {
         self.ui_plugin_intents.get(path).map(Vec::as_slice).unwrap_or_default()
     }
 
-    /// Parse an Extra from a manifest TOML string (no payload). The content
+    /// Parse an Extension from a manifest TOML string (no payload). The content
     /// address is computed over the manifest bytes only; use [`load_extension`]
     /// when payload files should be folded into the address.
     ///
@@ -3071,23 +3071,23 @@ impl Extension {
         })
     }
 
-    /// The Extra's name.
+    /// The Extension's name.
     pub fn name(&self) -> &str {
         &self.manifest.name
     }
 
-    /// The Extra's declared version.
+    /// The Extension's declared version.
     pub fn version(&self) -> &str {
         &self.manifest.version
     }
 
     /// The blake3 hex content address over the manifest (and payload, when the
-    /// Extra was produced by [`load_extension`]).
+    /// Extension was produced by [`load_extension`]).
     pub fn content_address(&self) -> &str {
         &self.content_address
     }
 
-    /// The raw manifest text this Extra was parsed from.
+    /// The raw manifest text this Extension was parsed from.
     pub fn raw_manifest(&self) -> &str {
         &self.raw_manifest
     }
@@ -3101,14 +3101,14 @@ impl Extension {
         &self.active_proxy_inspection
     }
 
-    /// Whether this Extra is security-critical / privileged for the monotonic
+    /// Whether this Extension is security-critical / privileged for the monotonic
     /// policy floor — see [`ExtensionManifest::is_privileged`].
     pub fn is_privileged(&self) -> bool {
         self.manifest.is_privileged()
     }
 
-    /// The paid-Extra entitlement SKU, if any — see [`ExtensionManifest::paid_sku`].
-    /// `None` for a free / skills-only Extra.
+    /// The paid-Extension entitlement SKU, if any — see [`ExtensionManifest::paid_sku`].
+    /// `None` for a free / skills-only Extension.
     pub fn paid_sku(&self) -> Option<&str> {
         self.manifest.paid_sku()
     }
@@ -3125,7 +3125,7 @@ impl Extension {
 
 /// The add-from-file primitive: read an `extension.toml` (or the legacy
 /// `extra.toml`) **plus its payload** from
-/// a local directory into the typed [`Extra`] model.
+/// a local directory into the typed [`Extension`] model.
 ///
 /// This is the first-class primitive EX5 `--from` and the EX6 Marketplace
 /// download reduce to (fetch to a dir, then add from it). It:
@@ -3140,7 +3140,9 @@ pub fn load_extension<P: AsRef<Path>>(dir: P) -> Result<Extension, ExtensionErro
         .map(|snapshot| snapshot.extra().clone())
         .map_err(|error| match error.downcast::<ExtensionError>() {
             Ok(typed) => typed,
-            Err(error) => ExtensionError::Validation(format!("invalid Extra payload: {error:#}")),
+            Err(error) => {
+                ExtensionError::Validation(format!("invalid Extension payload: {error:#}"))
+            }
         })
 }
 
@@ -3159,7 +3161,9 @@ pub fn load_extension_payload<P: AsRef<Path>>(
         .map(|snapshot| (snapshot.extra().clone(), snapshot.files().clone()))
         .map_err(|error| match error.downcast::<ExtensionError>() {
             Ok(typed) => typed,
-            Err(error) => ExtensionError::Validation(format!("invalid Extra payload: {error:#}")),
+            Err(error) => {
+                ExtensionError::Validation(format!("invalid Extension payload: {error:#}"))
+            }
         })
 }
 
@@ -3219,7 +3223,7 @@ fn validate_fragment_reference(
 }
 
 /// Validate a payload path is a non-empty, recipe-relative path that stays
-/// under the Extra root (no absolute paths or `..` traversal, POSIX
+/// under the Extension root (no absolute paths or `..` traversal, POSIX
 /// separators).
 fn validate_relative_payload_path(field: &str, value: &str) -> Result<(), ExtensionError> {
     crate::payload::validate_path(value).map_err(|error| ExtensionError::Validation(format!(

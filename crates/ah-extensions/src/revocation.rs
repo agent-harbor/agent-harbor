@@ -1,8 +1,8 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Extra **revocation**: a compromised or withdrawn Extra version can be
-//! revoked and is refused at install AND at launch (EX7 of the Extras
+//! Extension **revocation**: a compromised or withdrawn Extension version can be
+//! revoked and is refused at install AND at launch (EX7 of the Extensions
 //! initiative).
 //!
 //! A revocation list is a TOML file (`revocations.toml`) mirroring the
@@ -11,8 +11,8 @@
 //! - a registry root (`<registry>/revocations.toml`) — consulted by
 //!   [`crate::market::Registry::fetch_verified`] so a revoked artifact is
 //!   refused at **install**; and
-//! - the local Extra store root (`$AH_HOME/extras/revocations.toml`) — consulted
-//!   at **launch** so a revoked Extra already in the store is refused before it
+//! - the local Extension store root (`$AH_HOME/extras/revocations.toml`) — consulted
+//!   at **launch** so a revoked Extension already in the store is refused before it
 //!   is materialized/injected.
 //!
 //! ```toml
@@ -46,7 +46,7 @@ const MAX_REVOCATION_BYTES: u64 = 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Revocation {
-    /// The revoked Extra name.
+    /// The revoked Extension name.
     pub name: String,
     /// The revoked version string.
     pub version: String,
@@ -81,7 +81,7 @@ impl Revocation {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RevocationList {
-    /// The revoked Extra versions.
+    /// The revoked Extension versions.
     #[serde(default)]
     pub revocations: Vec<Revocation>,
 }
@@ -172,18 +172,18 @@ impl RevocationList {
         Ok(list)
     }
 
-    /// Merge the `incoming` entries **for a single Extra `name`** into the
+    /// Merge the `incoming` entries **for a single Extension `name`** into the
     /// revocation list at `dir` (`<dir>/revocations.toml`), returning the number
     /// of entries newly added.
     ///
     /// This is the D4 install-time propagation primitive: after a Marketplace
-    /// install, the source registry's revocations for the *installed Extra name*
+    /// install, the source registry's revocations for the *installed Extension name*
     /// are folded into the LOCAL launch revocation list (the file
     /// [`crate::market::Registry::revocations`] / launch resolution consult), so
     /// a Marketplace-side revocation is refused at launch without a separate
     /// local `ah extensions revoke`. It is deliberately **scoped to `name`** (not the
-    /// whole registry) so an install of one Extra never imports revocations for
-    /// unrelated Extras.
+    /// whole registry) so an install of one Extension never imports revocations for
+    /// unrelated Extensions.
     ///
     /// The merge is:
     /// - **de-duplicating** — an incoming entry equal to an existing one by the
@@ -306,7 +306,7 @@ mod tests {
         RevocationList::revoke_and_save(tmp.path(), "foo", "0.9.0", None, Some("local".into()))
             .unwrap();
 
-        // A registry list carrying revocations for foo AND an unrelated Extra.
+        // A registry list carrying revocations for foo AND an unrelated Extension.
         let mut incoming = RevocationList::empty();
         incoming.revocations.push(Revocation {
             name: "foo".into(),
@@ -336,7 +336,7 @@ mod tests {
         );
         assert!(
             !list.is_revoked(&identity("bar", "2.0.0", "x")),
-            "unrelated Extra not imported"
+            "unrelated Extension not imported"
         );
 
         // Re-merging the same source is idempotent: nothing new is added.

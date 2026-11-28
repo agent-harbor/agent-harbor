@@ -1,10 +1,10 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Remote-executor Extra delivery (EX4 / D6 of the Extras initiative).
+//! Remote-executor Extension delivery (EX4 / D6 of the Extensions initiative).
 //!
 //! The LOCAL launch path ([`crate::agent::extensions_launch`]) materializes the
-//! effective Extra set's per-agent artifacts directly onto the executor the
+//! effective Extension set's per-agent artifacts directly onto the executor the
 //! agent runs on, at the `AgentStartArgs::run` seam. For a **remote** executor
 //! (devcontainer / VM / cloud) the agent runs elsewhere, so the same translated
 //! artifacts must be **delivered** into the remote executor and materialized
@@ -27,10 +27,10 @@
 //!
 //! **Fail-closed.** A translation or confinement (EX7) failure aborts BEFORE any
 //! bundle is produced, mirroring the local seam — a remote launch never delivers
-//! an Extra that exceeds its declared capabilities.
+//! an Extension that exceeds its declared capabilities.
 //!
-//! See `specs/Extras.md` §"Executors" and the `EX4` milestone in
-//! `milestones/Extras.milestones.org` (the remote-executor delivery task).
+//! See `specs/Extensions.md` §"Executors" and the `EX4` milestone in
+//! `milestones/Extensions.milestones.org` (the remote-executor delivery task).
 
 use std::collections::BTreeMap;
 use std::io::Read as _;
@@ -63,7 +63,7 @@ pub struct BundledFile {
     pub contents: Vec<u8>,
 }
 
-/// Build the remote-delivery bundle for the resolved effective Extra set,
+/// Build the remote-delivery bundle for the resolved effective Extension set,
 /// targeting `(agent, version)`.
 ///
 /// Reuses the SAME translate → confine → materialize path as the local seam
@@ -78,7 +78,7 @@ pub struct BundledFile {
 /// [`encode_bundle`] for the env value). **Fails closed** on a translation /
 /// confinement error — nothing is delivered.
 ///
-/// This is the no-option-override convenience: it resolves every Extra's
+/// This is the no-option-override convenience: it resolves every Extension's
 /// `${options.<key>}` from the manifest's declared defaults only. The LIVE remote
 /// launch uses [`build_remote_extras_bundle_with_options`] to thread the SAME
 /// per-task option map the local seam builds (EX12/EX13), so a stored/per-task
@@ -91,7 +91,7 @@ pub fn build_remote_extras_bundle(
     build_remote_extras_bundle_with_options(resolved, agent, version, &BTreeMap::new())
 }
 
-/// Like [`build_remote_extras_bundle`], but threads the per-Extra **option
+/// Like [`build_remote_extras_bundle`], but threads the per-Extension **option
 /// override map** (`extra name → { key → value }`, EX12/EX13) into the translator
 /// so a stored/per-task option value reaches the delivered skill / MCP artifact
 /// via `${options.<key>}` interpolation — the remote-delivery mirror of the local
@@ -122,7 +122,7 @@ pub fn build_remote_extras_bundle_with_options(
         extensions_translate::translate_with_options(&sources, agent, version, option_overrides)
             .with_context(|| {
                 format!(
-                    "translating {} Extra(s) for remote delivery to {agent:?}",
+                    "translating {} Extension(s) for remote delivery to {agent:?}",
                     resolved.len()
                 )
             })?;
@@ -131,16 +131,17 @@ pub fn build_remote_extras_bundle_with_options(
     // write, so a confinement violation delivers nothing.
     confine_to_declared_capabilities(resolved, &outcome)?;
 
-    let staging = tempfile::tempdir().context("creating Extras staging dir for remote delivery")?;
+    let staging =
+        tempfile::tempdir().context("creating Extensions staging dir for remote delivery")?;
     let artifacts = extensions_translate::materialize(&outcome, staging.path())
-        .context("materializing Extras for remote delivery")?;
+        .context("materializing Extensions for remote delivery")?;
     if artifacts.is_empty() {
         // Nothing hostable for this agent; deliver nothing.
         return Ok(None);
     }
 
     let bundle = pack_dir_to_gzip_tar(staging.path())
-        .context("packing materialized Extras into a delivery bundle")?;
+        .context("packing materialized Extensions into a delivery bundle")?;
     Ok(Some(bundle))
 }
 
@@ -154,7 +155,7 @@ pub fn encode_bundle(gzip_tar: &[u8]) -> String {
 pub fn decode_bundle(env_value: &str) -> Result<Vec<u8>> {
     base64::engine::general_purpose::STANDARD
         .decode(env_value.trim())
-        .context("decoding the Extras delivery bundle (fail-closed)")
+        .context("decoding the Extensions delivery bundle (fail-closed)")
 }
 
 /// Unpack a gzip-tar bundle into a flat list of home-relative files, guarding
@@ -164,7 +165,7 @@ pub fn read_bundle_entries(gzip_tar: &[u8]) -> Result<Vec<BundledFile>> {
     let decoder = flate2::read::GzDecoder::new(gzip_tar);
     let mut archive = tar::Archive::new(decoder);
     let mut files = Vec::new();
-    for entry in archive.entries().context("reading the Extras delivery tar")? {
+    for entry in archive.entries().context("reading the Extensions delivery tar")? {
         let mut entry = entry.context("reading a delivery tar entry")?;
         if !entry.header().entry_type().is_file() {
             continue;
@@ -205,10 +206,10 @@ pub fn materialize_bundle_into(gzip_tar: &[u8], dest_root: &Path) -> Result<Vec<
         let target = dest_root.join(&file.relative_path);
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating remote Extra dir {}", parent.display()))?;
+                .with_context(|| format!("creating remote Extension dir {}", parent.display()))?;
         }
         std::fs::write(&target, &file.contents)
-            .with_context(|| format!("materializing remote Extra file {}", target.display()))?;
+            .with_context(|| format!("materializing remote Extension file {}", target.display()))?;
         written.push(target);
     }
     Ok(written)
@@ -242,7 +243,7 @@ fn normalize_bundle_path(path: &Path) -> Result<String> {
             Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => bail!(
-                "refusing to materialize: Extra delivery bundle entry '{}' must be a relative \
+                "refusing to materialize: Extension delivery bundle entry '{}' must be a relative \
                  path under the agent HOME with no '..' or absolute components (fail-closed)",
                 path.display()
             ),
@@ -250,7 +251,7 @@ fn normalize_bundle_path(path: &Path) -> Result<String> {
     }
     if parts.is_empty() {
         bail!(
-            "refusing to materialize: Extra delivery bundle contains an empty entry path \
+            "refusing to materialize: Extension delivery bundle contains an empty entry path \
              (fail-closed)"
         );
     }
@@ -267,7 +268,7 @@ mod tests {
     use crate::agent::extensions_launch::{ExtensionStore, resolve_launch_extras};
 
     /// An on-disk [`ExtensionStore`] backed by a temp dir (mirrors the launch-path
-    /// tests): each named Extra is written to `<root>/<name>/extra.toml` (+
+    /// tests): each named Extension is written to `<root>/<name>/extra.toml` (+
     /// payload) so `load_extension` reads a real directory.
     struct TempStore {
         root: PathBuf,
@@ -338,14 +339,14 @@ mod tests {
         let per_scope = vec![(Scope::User, v(&["acme"]))];
         let resolved =
             resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
-        assert_eq!(resolved.len(), 1, "one effective Extra resolved");
+        assert_eq!(resolved.len(), 1, "one effective Extension resolved");
 
         // Claude hosts both skills and MCP; the bundle should carry both.
         let caps = AgentSoftware::Claude.extra_translation_capability();
         let bundle =
             build_remote_extras_bundle(&resolved, AgentSoftware::Claude, caps.verified_version)
                 .unwrap()
-                .expect("skill+MCP Extra yields a non-empty delivery bundle");
+                .expect("skill+MCP Extension yields a non-empty delivery bundle");
 
         // Deliver: base64 round-trip through the env-value shape, then unpack
         // into a temp "remote" HOME.

@@ -133,7 +133,7 @@ fn task_request(workspace: &Path) -> CreateTaskRequest {
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: std::collections::HashMap::new(),
         webhooks: Vec::new(),
@@ -171,7 +171,7 @@ async fn test_executor_refuses_a_session_whose_extensions_do_not_resolve() {
     let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
     // The task adds the second provider; the request is stored with the session.
     let mut request = task_request(&workspace);
-    request.extras = Some(ExtensionsRequest {
+    request.extensions = Some(ExtensionsRequest {
         with: vec![ExtensionsWithEntry::name("fb-practice")],
         ..ExtensionsRequest::default()
     });

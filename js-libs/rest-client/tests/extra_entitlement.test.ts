@@ -2,7 +2,7 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: Apache-2.0
  *
- * Per-Extra SKU catalog + entitlement + checkout client methods (PM1/PM2).
+ * Per-Extension SKU catalog + entitlement + checkout client methods (PM1/PM2).
  * Asserts the fetch URL / method / body / transport for each method, mirroring
  * the D9/D10 marketplace + extras client tests.
  */
@@ -19,7 +19,7 @@ function jsonResponse(body: unknown): Response {
 }
 
 describe('test_rest_client_extra_entitlement', () => {
-  it('lists the paid Extra SKU catalog via GET /catalog/extras', async () => {
+  it('lists the paid Extension SKU catalog via GET /catalog/extras', async () => {
     const catalog: ExtraSku[] = [
       {
         id: 'extra-figma-pro',
@@ -92,7 +92,7 @@ describe('test_rest_client_extra_entitlement', () => {
     );
   });
 
-  it('creates an Extra checkout via POST /orgs/:org/extensions/:sku/checkout (cookie session, no body)', async () => {
+  it('creates an Extension checkout via POST /orgs/:org/extensions/:sku/checkout (cookie session, no body)', async () => {
     const session: CheckoutSessionResponse = {
       url: 'https://checkout.stripe.test/extra-figma-pro',
       sessionId: 'cs_test_1',

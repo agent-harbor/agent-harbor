@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! EX18 capability canonicalization plus the real signed install of a mixed
-//! Extra: per-part approval, honest `grant-blocked` failure, the
+//! Extension: per-part approval, honest `grant-blocked` failure, the
 //! repository-cannot-approve invariant, and the atomic store/fragment commit.
 //! The signing, the registry and the installed store are real here; only the
 //! authority terms a trusted caller must supply are provided by the test.
@@ -37,7 +37,7 @@ use support::logged;
 /// Boxed-error result used by the install fixtures below.
 type R<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-/// The mixed Extra used by the install test: one credential, one remote MCP
+/// The mixed Extension used by the install test: one credential, one remote MCP
 /// server, one agent-native plugin, one UI plugin and one Active Proxy plugin,
 /// so a single signed artifact exercises every capability-bearing part type.
 const MIXED: &str = "mixed-grants";
@@ -49,14 +49,14 @@ fn part(part_type: PartType, part_id: &str) -> PartKey {
     }
 }
 
-/// Write the Extra source tree. `marker` is a version-unique skill file, so a
+/// Write the Extension source tree. `marker` is a version-unique skill file, so a
 /// later assertion can prove the installed tree never mixes two versions.
 fn mixed_source(root: &Path, version: &str, marker: &str) -> R {
     fs::create_dir_all(root)?;
     fs::write(
         root.join("extra.toml"),
         format!(
-            "name='{MIXED}'\nversion='{version}'\ndescription='Signed mixed Extra'\n\n\
+            "name='{MIXED}'\nversion='{version}'\ndescription='Signed mixed Extension'\n\n\
              [[skills]]\npath='skill.md'\n\n\
              [[skills]]\npath='{marker}'\n\n\
              [[credentials]]\nname='figma-token'\nkind='api_key'\n\
@@ -1182,7 +1182,7 @@ fn install_approval_is_per_part_and_repo_cannot_grant() {
                 recorded_revision: v1.revision().to_string()
             }
         );
-        // Never mix files from two Extra versions.
+        // Never mix files from two Extension versions.
         assert!(stale.store_dir.join("v2-note.md").exists());
         assert!(
             !stale.store_dir.join("v1-note.md").exists(),
@@ -1273,8 +1273,8 @@ fn journal_for(
     journal_named(MIXED, live, staging, backup, had_previous, fragment)
 }
 
-/// One hand-built crash shape for an arbitrary Extra name, so a roll-back
-/// fixture can name an Extra the committed document has never heard of.
+/// One hand-built crash shape for an arbitrary Extension name, so a roll-back
+/// fixture can name an Extension the committed document has never heard of.
 fn journal_named(
     extra: &str,
     live: &Path,
@@ -1587,7 +1587,7 @@ fn interrupted_install_transactions_are_recovered_deterministically() {
 ///
 /// Every crash-shape fixture above replays a subtree for `MIXED`, which the
 /// store already holds, so their content assertions can only see a spurious
-/// commit through a differing revision. Here the journal names an Extra the
+/// commit through a differing revision. Here the journal names an Extension the
 /// committed document has never heard of, so the whole `extras.victim` key can
 /// appear for exactly one reason: recovery committed the approvals of a tree
 /// that never became live. That makes the failure legible in the CONTENT, and
@@ -1606,7 +1606,7 @@ fn a_rolled_back_transaction_commits_nothing_for_a_tree_that_never_became_live()
         fs::create_dir_all(&work)?;
         let fragment = FileFragmentStore::new(temp.path().join("config/extras.json"));
 
-        // A committed document holding only an UNRELATED Extra, so "unchanged"
+        // A committed document holding only an UNRELATED Extension, so "unchanged"
         // is a real observation and `extras.victim` is unambiguously new.
         let committed = FragmentDocument {
             document: json!({ "extensions": { "unrelated": { "enabled": true } } }),
@@ -1674,7 +1674,7 @@ fn a_rolled_back_transaction_commits_nothing_for_a_tree_that_never_became_live()
     });
 }
 
-/// The per-part states the shared owner fixture produces for the mixed Extra:
+/// The per-part states the shared owner fixture produces for the mixed Extension:
 /// four parts approved, the Active Proxy plugin's required grants withheld.
 fn honest_states() -> BTreeMap<PartKey, PartGrantState> {
     BTreeMap::from([
@@ -1707,7 +1707,7 @@ fn honest_states() -> BTreeMap<PartKey, PartGrantState> {
 /// This is the shape a backup-presence rule cannot classify: a first install
 /// never creates `<nonce>.backup`, so `backup && live` is false and `backup`
 /// alone is false, and the transaction fell through both branches — the journal
-/// was deleted, the Extra was reported "recovered", and the intended fragment
+/// was deleted, the Extension was reported "recovered", and the intended fragment
 /// was never committed, leaving the bytes live with no recorded authority.
 ///
 /// The crash is induced by panicking inside the fragment store at the commit
@@ -1734,7 +1734,7 @@ fn a_first_install_crash_before_the_fragment_commit_rolls_forward() {
         let runtime = runtime_for(&envelopes);
         let open = RepositoryNarrowing::unrestricted();
 
-        // Nothing of this Extra exists yet: this really is a FIRST install, so
+        // Nothing of this Extension exists yet: this really is a FIRST install, so
         // no backup directory will ever be created.
         assert!(!store.join(MIXED).exists());
         let before = fragment.load()?;
@@ -2285,7 +2285,7 @@ fn a_roll_forward_that_cannot_commit_leaves_the_journal_unresolved() {
 
 /// A fragment store that reports a pinned, stale generation from `load` while
 /// delegating everything else — the durable equivalent of having read the
-/// fragment before a concurrent install of a DIFFERENT Extra committed.
+/// fragment before a concurrent install of a DIFFERENT Extension committed.
 struct StaleReader<'a> {
     inner: &'a FileFragmentStore,
     generation: FragmentGeneration,
@@ -2430,7 +2430,7 @@ fn a_concurrent_fragment_commit_is_refused_instead_of_erasing_another_install() 
 }
 
 /// An administrator ceiling must be expressible so that it does NOT lapse when
-/// the Extra is updated, while an owner approval must remain revision-bound.
+/// the Extension is updated, while an owner approval must remain revision-bound.
 #[test]
 fn an_administrator_ceiling_can_outlive_a_revision_while_an_owner_approval_cannot() {
     logged("admin-ceiling-binding", |log| {

@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! D3 verification: publisher-provenance is recorded in the on-disk Extra store
+//! D3 verification: publisher-provenance is recorded in the on-disk Extension store
 //! at install time, so the launch trust tier can distinguish a signature-verified
 //! known-publisher install from an unsigned local one.
 //!
@@ -9,7 +9,7 @@
 //! - A `--marketplace` install records `marketplace` / `known-publisher`
 //!   provenance carrying the trust-anchored publisher id and verified identity.
 //! - The `.provenance.toml` sidecar is inert: it does not perturb `load_extension`'s
-//!   content address, and the store's installed-Extra scan ignores it.
+//!   content address, and the store's installed-Extension scan ignores it.
 
 use std::path::Path;
 
@@ -104,7 +104,7 @@ fn install_records_publisher_provenance_in_the_store() {
         Some(&market),
         &TrustPolicy::default(),
     )
-    .expect("marketplace install of a signed, trust-anchored Extra succeeds");
+    .expect("marketplace install of a signed, trust-anchored Extension succeeds");
 
     let market_store_dir = extensions_store_root().join("market-extra");
     let market_prov = ExtensionProvenance::load_from_store_dir(&market_store_dir)
@@ -123,7 +123,7 @@ fn install_records_publisher_provenance_in_the_store() {
         "the verified version identity is recorded: {identity}"
     );
 
-    // The store now lists both installed Extras; the sidecar never masquerades
+    // The store now lists both installed Extensions; the sidecar never masquerades
     // as one (the scan keys off `extra.toml`).
     let installed = manage::installed_extensions();
     assert!(installed.contains(&"local-extra".to_string()));

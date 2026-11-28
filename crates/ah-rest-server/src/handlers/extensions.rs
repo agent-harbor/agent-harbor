@@ -1,9 +1,9 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Extras management REST endpoints (`/api/v1/extensions`) — the list/info/add/
+//! Extensions management REST endpoints (`/api/v1/extensions`) — the list/info/add/
 //! remove/install/publish surface used by the CLI, GUI, and (later) the
-//! Marketplace. See `specs/Extras.md` §"REST surface".
+//! Marketplace. See `specs/Extensions.md` §"REST surface".
 //!
 //! The handlers delegate to the SHARED service ([`ah_extensions::manage`]) that the
 //! `ah extensions` CLI uses, so the REST surface and the CLI never diverge:
@@ -99,7 +99,7 @@ fn to_contract_info(info: manage::ExtensionInfoData) -> ExtensionInfo {
     }
 }
 
-/// Convert one enumerated published Extra into the browse contract summary,
+/// Convert one enumerated published Extension into the browse contract summary,
 /// carrying the latest version's capability-audit surface (MCP hosts, credential
 /// scopes, plugins) so a reviewer can inspect it before install.
 fn to_marketplace_summary(published: PublishedExtension) -> MarketplaceExtensionSummary {
@@ -153,14 +153,14 @@ pub struct MarketplaceBrowseQuery {
     /// `.ah/org/extensions` directory). When omitted, the workspace's org-internal
     /// `.ah/org/extensions` set (relative to the server's working directory) is used.
     pub registry: Option<String>,
-    /// An optional case-insensitive search term matched against each Extra's
+    /// An optional case-insensitive search term matched against each Extension's
     /// name and description.
     pub q: Option<String>,
 }
 
-/// Browse the Extras PUBLISHED in a Marketplace registry — the registry-catalog
+/// Browse the Extensions PUBLISHED in a Marketplace registry — the registry-catalog
 /// counterpart to `GET /api/v1/extensions` (which lists the local store). Enumerates
-/// each published Extra with its versions, publisher id, and the latest
+/// each published Extension with its versions, publisher id, and the latest
 /// version's declared-capability audit surface (MCP hosts, credential scopes,
 /// plugins) so the surface can be reviewed before install. Filters by `q`
 /// (matched against name + description) when provided.
@@ -172,7 +172,7 @@ pub struct MarketplaceBrowseQuery {
         ("q" = Option<String>, Query, description = "Case-insensitive search over name + description")
     ),
     responses(
-        (status = 200, description = "The published-Extra catalog", body = MarketplaceBrowseResponse),
+        (status = 200, description = "The published-Extension catalog", body = MarketplaceBrowseResponse),
         (status = 400, description = "The registry root could not be enumerated")
     ),
     tag = "extras"
@@ -213,14 +213,14 @@ pub async fn browse_marketplace(
     }))
 }
 
-/// Show an installed Extra's parsed manifest.
+/// Show an installed Extension's parsed manifest.
 #[utoipa::path(
     get,
     path = "/api/v1/extensions/{name}",
-    params(("name" = String, Path, description = "The Extra name as stored in the local store")),
+    params(("name" = String, Path, description = "The Extension name as stored in the local store")),
     responses(
-        (status = 200, description = "The Extra manifest summary", body = ExtensionInfo),
-        (status = 404, description = "Extra not installed")
+        (status = 200, description = "The Extension manifest summary", body = ExtensionInfo),
+        (status = 404, description = "Extension not installed")
     ),
     tag = "extras"
 )]
@@ -230,7 +230,7 @@ pub async fn get_extra(Path(name): Path<String>) -> ServerResult<Json<ExtensionI
     Ok(Json(to_contract_info(info)))
 }
 
-/// Add an Extra to the `[extensions] default` set at the chosen scope. `from`
+/// Add an Extension to the `[extensions] default` set at the chosen scope. `from`
 /// add-from-files a local source into the store first (the primitive the
 /// Marketplace install reduces to).
 #[utoipa::path(
@@ -238,7 +238,7 @@ pub async fn get_extra(Path(name): Path<String>) -> ServerResult<Json<ExtensionI
     path = "/api/v1/extensions",
     request_body = AddExtensionRequest,
     responses(
-        (status = 200, description = "The Extra was added to the default set", body = ExtensionsMutationResponse),
+        (status = 200, description = "The Extension was added to the default set", body = ExtensionsMutationResponse),
         (status = 400, description = "Invalid request or add-from-file failure")
     ),
     tag = "extras"
@@ -270,22 +270,22 @@ pub async fn add_extra(
 pub struct RemoveExtensionQuery {
     /// The config scope to edit (`user` | `repo` | `repo-user`); default `user`.
     pub scope: Option<String>,
-    /// Also delete the Extra's files from the local store.
+    /// Also delete the Extension's files from the local store.
     #[serde(default)]
     pub purge: bool,
 }
 
-/// Remove an Extra from the `[extensions] default` set at the chosen scope.
+/// Remove an Extension from the `[extensions] default` set at the chosen scope.
 #[utoipa::path(
     delete,
     path = "/api/v1/extensions/{name}",
     params(
-        ("name" = String, Path, description = "The Extra name to remove"),
+        ("name" = String, Path, description = "The Extension name to remove"),
         ("scope" = Option<String>, Query, description = "Config scope: user (default), repo, repo-user"),
-        ("purge" = Option<bool>, Query, description = "Also delete the Extra's files from the store")
+        ("purge" = Option<bool>, Query, description = "Also delete the Extension's files from the store")
     ),
     responses(
-        (status = 200, description = "The Extra was removed from the default set", body = ExtensionsMutationResponse),
+        (status = 200, description = "The Extension was removed from the default set", body = ExtensionsMutationResponse),
         (status = 400, description = "Invalid request")
     ),
     tag = "extras"
@@ -311,7 +311,7 @@ pub async fn remove_extra(
     }))
 }
 
-/// Publish an Extra: sign + version + content-address it and write the artifact
+/// Publish an Extension: sign + version + content-address it and write the artifact
 /// to a registry. An outward publish is gated by the `publication.approve`
 /// grant (resolved from the workspace `.ah/org/org.toml`); `orgInternal`
 /// publishes to `.ah/org/extensions` without it. A denied publish is audit-logged
@@ -330,7 +330,7 @@ pub async fn remove_extra(
     path = "/api/v1/extensions/publish",
     request_body = PublishExtensionRequest,
     responses(
-        (status = 200, description = "The Extra was published", body = PublishExtensionResponse),
+        (status = 200, description = "The Extension was published", body = PublishExtensionResponse),
         (status = 400, description = "Invalid request or publish failure"),
         (status = 403, description = "Requester lacks the publication.approve grant, or a site pack's exact version waits for a person's approval")
     ),

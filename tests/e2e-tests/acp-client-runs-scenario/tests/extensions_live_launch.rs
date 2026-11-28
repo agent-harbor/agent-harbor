@@ -1,12 +1,12 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! EX4b — THE FLAGSHIP e2e for the Extras initiative (milestone `EX4:
+//! EX4b — THE FLAGSHIP e2e for the Extensions initiative (milestone `EX4:
 //! Resolve & Inject at Agent Launch`).
 //!
 //! This drives the **real `ah` binary end-to-end** so the production launch
 //! path (`AgentStartArgs::run` → `apply_launch_extras`) performs the full
-//! EX4a machinery for real: resolve the effective Extra set from the layered
+//! EX4a machinery for real: resolve the effective Extension set from the layered
 //! `[extensions] default` config under the EX3 monotonic floor, materialize the
 //! per-agent native artifacts on the local executor, inject the `figma-pat`
 //! vault credential into the launched agent's session sandbox, record
@@ -16,12 +16,12 @@
 //!
 //! In an isolated `AH_HOME` against a **test vault**, per cell:
 //!
-//! 1. A hermetic figma-wireframing-style Extra is added from a directory under
+//! 1. A hermetic figma-wireframing-style Extension is added from a directory under
 //!    `$AH_HOME/extras/` — a skill + the hermetic stdio fixture MCP server
 //!    (`extensions_fixture_mcp`, advertising `extensions_fixture_probe`) + a
 //!    `figma-pat` credential injected as env `FIGMA_API_KEY`. It is configured
 //!    as a **trusted user-scope default** (`[extensions] default` in
-//!    `$AH_HOME/config.toml`) — a privileged, credential-bearing Extra can only
+//!    `$AH_HOME/config.toml`) — a privileged, credential-bearing Extension can only
 //!    be a default at a trusted scope; a repo/workspace scope self-granting it
 //!    is clamped by the EX3 monotonic floor (that fail-closed guarantee is
 //!    proven by `verify_launch_fails_closed_on_withheld_extra`).
@@ -33,16 +33,16 @@
 //! The assertions come in two tiers.
 //!
 //! **Tier 1 — launch-machinery guarantees (every cell, capture-independent).**
-//! The real `ah <agent>` launch of the credential-bearing Extra:
+//! The real `ah <agent>` launch of the credential-bearing Extension:
 //! - succeeds (fail-closed injection did NOT trip — the vault secret resolved);
 //! - records **effective-set provenance** (`effective-set.json` under the
-//!   session home) listing the Extra + its `env:FIGMA_API_KEY` credential scope,
+//!   session home) listing the Extension + its `env:FIGMA_API_KEY` credential scope,
 //!   with **no secret material**;
 //! - leaves the credential **absent from the repo tree** (the secret lands only
 //!   in the agent's child env, never on disk); and
 //! - a second `ah <agent> --without figma-wireframing` launch (separate session
-//!   home) **removes** the Extra — the effective set resolves empty, so no
-//!   provenance for the Extra is recorded.
+//!   home) **removes** the Extension — the effective set resolves empty, so no
+//!   provenance for the Extension is recorded.
 //!
 //! **Tier 2 — the load-bearing model-facing proof.** Keyed by the target's
 //! Agent-Capability-Model facet:
@@ -53,12 +53,12 @@
 //!   agent's env) — proving the credential reached the session sandbox. The
 //!   `--without` launch then makes the tool **disappear** from the captured
 //!   requests.
-//! - **Codex (skills + MCP)** — the Extra's skill (`SKILL.md`) AND MCP config
+//! - **Codex (skills + MCP)** — the Extension's skill (`SKILL.md`) AND MCP config
 //!   (`[mcp_servers.extensions_fixture]`) are materialized into the SAME isolated
 //!   `CODEX_HOME` Codex actually reads, and Codex is shown to consume that home
 //!   (it seeds its own `.system` skills + a `[projects]` trust entry there). This
 //!   is the deterministic proof of the EX4 materialization-root fix. Codex's
-//!   model-facing skill surface is then HARD-ASSERTED: the Extra's skill name +
+//!   model-facing skill surface is then HARD-ASSERTED: the Extension's skill name +
 //!   description surface in the model's instruction surface of a real
 //!   proxy-captured request (the on-disk skill catalog, rendered into a developer
 //!   block). This is deterministic — see below for why.
@@ -74,10 +74,10 @@
 //! (`~/.cache/agent-harbor/codex-custom-api-homes/<uuid>`, chosen inside
 //! `CodexAgent::prepare_launch` because a custom API endpoint requires ApiKey
 //! auth, not the host's OAuth `auth.json`). Previously `prepare_launch` wrote the
-//! Extra's skill / MCP config under `config.home_dir/.codex` — a *different* home
+//! Extension's skill / MCP config under `config.home_dir/.codex` — a *different* home
 //! than the UUID `CODEX_HOME` Codex actually reads — so neither reached Codex.
 //! The fix finalizes that isolated `CODEX_HOME` up front and materializes
-//! **every** session artifact (the Extra skill + the MCP `config.toml`) into it,
+//! **every** session artifact (the Extension skill + the MCP `config.toml`) into it,
 //! so Codex reads them (proven by this cell). It also routes a non-interactive
 //! custom-`--llm-api` launch over the plain **HTTP Responses** wire (disabling
 //! Codex's OpenAI-specific WebSocket Responses variant): a custom endpoint speaks
@@ -106,7 +106,7 @@
 //! - **The skill catalog is deterministic (no async race).** Codex loads the
 //!   on-disk skill catalog (`CODEX_HOME/skills/*`) synchronously — it is awaited
 //!   at session init and re-rendered into a developer instruction block every
-//!   turn. So the Extra's skill name + description reach the model reliably; the
+//!   turn. So the Extension's skill name + description reach the model reliably; the
 //!   Codex cell HARD-ASSERTS this. (The earlier "nondeterministic omission"
 //!   diagnosis was an artifact of a first-developer-block-only extractor: in code
 //!   mode the first developer block is base instructions and the skill catalog is
@@ -152,7 +152,7 @@ use tracing::info;
 /// signal that the materialized skill (not something else) surfaced.
 const FIXTURE_SKILL_NAME: &str = "extras-fixture-skill-ex4b";
 
-/// The Extra's name (its store directory + the `[extensions] default` reference).
+/// The Extension's name (its store directory + the `[extensions] default` reference).
 const EXTRA_NAME: &str = "figma-wireframing";
 
 /// The sealed figma-pat secret. Distinctive so a repo-tree grep is meaningful.
@@ -225,7 +225,7 @@ enum CellSurface {
     /// materialized, the injected `FIGMA_API_KEY` is observed by the
     /// agent-spawned MCP server, and `--without` removes the tool from requests.
     Mcp,
-    /// Skill-capable cell (Codex): assert the Extra's skill + MCP config are
+    /// Skill-capable cell (Codex): assert the Extension's skill + MCP config are
     /// materialized into the isolated `CODEX_HOME` Codex actually reads (the EX4
     /// materialization-root fix), that Codex consumes that home, AND that the
     /// skill surfaces (name + description) in the model's instruction surface of a
@@ -262,7 +262,7 @@ fn init_git_workspace(workspace: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Write the figma-wireframing-style Extra source tree under
+/// Write the figma-wireframing-style Extension source tree under
 /// `$AH_HOME/extras/<EXTRA_NAME>/`: an `extra.toml` (skill + hermetic stdio
 /// fixture MCP + `figma-pat` env credential) plus the skill payload. The MCP
 /// server carries `AH_EXTRAS_FIXTURE_ENV_DUMP=<dump_path>` so the fixture MCP,
@@ -275,7 +275,7 @@ fn write_extra_source(extras_root: &Path, mcp_bin: &Path, dump_path: &Path) -> R
     let extra_toml = format!(
         r#"name = "{EXTRA_NAME}"
 version = "1.0.0"
-description = "Hermetic figma-wireframing-style Extra for the EX4b flagship e2e."
+description = "Hermetic figma-wireframing-style Extension for the EX4b flagship e2e."
 
 [[skills]]
 path = "skills/{EXTRA_NAME}.md"
@@ -302,7 +302,7 @@ skills = true
 
     let skill_md = format!(
         "---\nname: {FIXTURE_SKILL_NAME}\ndescription: Hermetic EX4b figma-wireframing probe skill \
-         surfaced to the model to prove Extras injection at launch.\n---\n\n# Figma wireframing \
+         surfaced to the model to prove Extensions injection at launch.\n---\n\n# Figma wireframing \
          fixture skill\n\nWhen asked to run the hermetic probe, call the `{FIXTURE_MCP_TOOL_NAME}` \
          tool.\n"
     );
@@ -534,7 +534,7 @@ async fn drive_ah_launch(
     Ok(collect_captured_requests(capture_root))
 }
 
-/// Whether the effective-set provenance under `home` lists the Extra.
+/// Whether the effective-set provenance under `home` lists the Extension.
 fn provenance_lists_extra(home: &Path) -> Result<bool> {
     match find_file(home, "effective-set.json") {
         None => Ok(false),
@@ -552,7 +552,7 @@ fn provenance_lists_extra(home: &Path) -> Result<bool> {
 }
 
 /// Run one matrix cell: a real `ah <agent>` launch of the figma-wireframing
-/// Extra through the proxy. Every cell asserts the Tier-1 launch-machinery
+/// Extension through the proxy. Every cell asserts the Tier-1 launch-machinery
 /// guarantees; the MCP-capable cell additionally asserts the Tier-2 model-facing
 /// proof (see module docs).
 async fn run_cell(agent: AgentType, mcp_bin: &Path, surface: CellSurface) -> Result<()> {
@@ -572,7 +572,7 @@ async fn run_cell(agent: AgentType, mcp_bin: &Path, surface: CellSurface) -> Res
     std::fs::create_dir_all(&home_a).context("create active home")?;
     std::fs::create_dir_all(&home_b).context("create without home")?;
 
-    // --- Add the Extra from a directory under the isolated AH_HOME ---
+    // --- Add the Extension from a directory under the isolated AH_HOME ---
     write_extra_source(&ah_home.join("extras"), mcp_bin, &dump_path)?;
 
     // --- Trusted user-scope default (survives the monotonic floor) ---
@@ -586,7 +586,7 @@ async fn run_cell(agent: AgentType, mcp_bin: &Path, surface: CellSurface) -> Res
     seal_vault(&ah_home)?;
 
     // ==================================================================
-    // Launch A: the trusted user-default Extra is active.
+    // Launch A: the trusted user-default Extension is active.
     // ==================================================================
     let ws_a = root.path().join("ws-active");
     let cap_a = root.path().join("cap-active");
@@ -596,7 +596,7 @@ async fn run_cell(agent: AgentType, mcp_bin: &Path, surface: CellSurface) -> Res
     let requests_a = drive_ah_launch(agent, &ah_home, &home_a, &ws_a, &cap_a, false).await?;
 
     // Tier 1 — (a) effective-set provenance under the session home lists the
-    // Extra + its credential scope, with no secret material.
+    // Extension + its credential scope, with no secret material.
     let prov_path = find_file(&home_a, "effective-set.json").ok_or_else(|| {
         anyhow::anyhow!(
             "{:?}: no effective-set.json provenance under {}; the launch-time resolver did not \
@@ -608,7 +608,7 @@ async fn run_cell(agent: AgentType, mcp_bin: &Path, surface: CellSurface) -> Res
     let prov_text = std::fs::read_to_string(&prov_path).context("read provenance")?;
     if !prov_text.contains(EXTRA_NAME) {
         bail!(
-            "{:?}: provenance does not list the Extra '{EXTRA_NAME}': {prov_text}",
+            "{:?}: provenance does not list the Extension '{EXTRA_NAME}': {prov_text}",
             agent
         );
     }
@@ -698,7 +698,7 @@ async fn run_cell(agent: AgentType, mcp_bin: &Path, surface: CellSurface) -> Res
         }
         CellSurface::Skill => {
             // The load-bearing proof of the EX4 materialization-root fix: the
-            // Extra's skill AND MCP config are materialized into the SAME isolated
+            // Extension's skill AND MCP config are materialized into the SAME isolated
             // `CODEX_HOME` Codex actually reads for a host-home custom-API launch
             // — NOT `config.home_dir/.codex`. `ah codex --home-isolation host
             // --llm-api` rebinds `CODEX_HOME` to a freshly generated
@@ -722,7 +722,7 @@ async fn run_cell(agent: AgentType, mcp_bin: &Path, surface: CellSurface) -> Res
             let skill_md = codex_home.join("skills").join(FIXTURE_SKILL_NAME).join("SKILL.md");
             if !skill_md.is_file() {
                 bail!(
-                    "{:?}: the Extra skill was NOT materialized into the CODEX_HOME Codex reads \
+                    "{:?}: the Extension skill was NOT materialized into the CODEX_HOME Codex reads \
                      (expected {}); the materialization-root fix regressed",
                     agent,
                     skill_md.display()
@@ -741,7 +741,7 @@ async fn run_cell(agent: AgentType, mcp_bin: &Path, surface: CellSurface) -> Res
                 std::fs::read_to_string(codex_home.join("config.toml")).unwrap_or_default();
             if !config_toml.contains("[mcp_servers.extensions_fixture]") {
                 bail!(
-                    "{:?}: the Extra MCP server was NOT materialized into the CODEX_HOME Codex \
+                    "{:?}: the Extension MCP server was NOT materialized into the CODEX_HOME Codex \
                      reads (config.toml at {} lacks [mcp_servers.extensions_fixture])",
                     agent,
                     codex_home.display()
@@ -753,14 +753,14 @@ async fn run_cell(agent: AgentType, mcp_bin: &Path, surface: CellSurface) -> Res
             let codex_consumed = codex_home.join("skills").join(".system").exists()
                 || config_toml.contains("[projects.");
             info!(
-                "EX4b cell {:?}: Tier 2 — Extra skill + MCP config materialized into the isolated \
+                "EX4b cell {:?}: Tier 2 — Extension skill + MCP config materialized into the isolated \
                  CODEX_HOME Codex reads ({}); codex_consumed_home={}",
                 agent,
                 codex_home.display(),
                 codex_consumed
             );
 
-            // THE model-facing proof for the skill-capable cell: the Extra's
+            // THE model-facing proof for the skill-capable cell: the Extension's
             // skill surfaces in the model's instruction surface of a real
             // proxy-captured request. Newer Codex (`gpt-5.6-sol`) drives a
             // Responses "code mode" turn whose top-level tools are the
@@ -769,7 +769,7 @@ async fn run_cell(agent: AgentType, mcp_bin: &Path, surface: CellSurface) -> Res
             // MULTIPLE developer messages — base instructions in the first block,
             // the on-disk **skill catalog** (rendered from `CODEX_HOME/skills/*`)
             // in a later block. Because the skill catalog is loaded synchronously
-            // at session init (awaited) and re-rendered every turn, the Extra's
+            // at session init (awaited) and re-rendered every turn, the Extension's
             // skill name + description reach the model DETERMINISTICALLY; the
             // `request_advertises_skill` helper concatenates every
             // developer/system block so the later catalog block is inspected.
@@ -786,7 +786,7 @@ async fn run_cell(agent: AgentType, mcp_bin: &Path, surface: CellSurface) -> Res
                     .filter_map(ah_agents::extensions_fixture::extract_system_prompt)
                     .collect();
                 bail!(
-                    "{:?}: the Extra skill '{}' did NOT surface in any proxy-captured request's \
+                    "{:?}: the Extension skill '{}' did NOT surface in any proxy-captured request's \
                      model-facing instruction surface (system/developer blocks). {} request(s) \
                      captured. Instruction surfaces: {:?}",
                     agent,
@@ -796,7 +796,7 @@ async fn run_cell(agent: AgentType, mcp_bin: &Path, surface: CellSurface) -> Res
                 );
             }
             info!(
-                "EX4b cell {:?}: Tier 2 — Extra skill surfaced in the proxy-captured model \
+                "EX4b cell {:?}: Tier 2 — Extension skill surfaced in the proxy-captured model \
                  instruction surface (skill catalog developer block)",
                 agent
             );
@@ -807,17 +807,17 @@ async fn run_cell(agent: AgentType, mcp_bin: &Path, surface: CellSurface) -> Res
     }
 
     // ==================================================================
-    // Launch B: `--without figma-wireframing` removes the Extra.
+    // Launch B: `--without figma-wireframing` removes the Extension.
     // ==================================================================
     let ws_b = root.path().join("ws-without");
     let cap_b = root.path().join("cap-without");
     let requests_b = drive_ah_launch(agent, &ah_home, &home_b, &ws_b, &cap_b, true).await?;
 
     // Tier 1 removal: the effective set resolves empty, so NO provenance for the
-    // Extra is recorded under this launch's session home.
+    // Extension is recorded under this launch's session home.
     if provenance_lists_extra(&home_b)? {
         bail!(
-            "{:?}: --without {EXTRA_NAME} still recorded the Extra in the effective-set provenance",
+            "{:?}: --without {EXTRA_NAME} still recorded the Extension in the effective-set provenance",
             agent
         );
     }
@@ -832,12 +832,12 @@ async fn run_cell(agent: AgentType, mcp_bin: &Path, surface: CellSurface) -> Res
     if matches!(surface, CellSurface::Mcp) && any_request_advertises_tool(&requests_b) {
         bail!(
             "{:?}: --without {EXTRA_NAME} still advertised the fixture MCP tool in the captured \
-             requests; the Extra was not removed",
+             requests; the Extension was not removed",
             agent
         );
     }
     info!(
-        "EX4b cell {:?}: --without removed the Extra (no provenance / artifacts / tool)",
+        "EX4b cell {:?}: --without removed the Extension (no provenance / artifacts / tool)",
         agent
     );
 
@@ -862,7 +862,7 @@ fn ensure_non_vacuous(results: &MatrixTestResults) -> Result<()> {
     if !results.has_passes() {
         bail!(
             "EX4b matrix ran no real cell (all skipped: {:?}); at least one agent must be \
-             installed to prove the Extra becomes live in a real session",
+             installed to prove the Extension becomes live in a real session",
             results.skipped
         );
     }
@@ -879,7 +879,7 @@ fn ensure_non_vacuous(results: &MatrixTestResults) -> Result<()> {
 ///   in `tools`, `.mcp.json` materialized, the injected `FIGMA_API_KEY` reaches
 ///   the sandbox (observed by the agent-spawned MCP), and `--without` removes the
 ///   tool from the captured requests.
-/// - **Codex** (skills Supported → `.codex/skills`): the Extra's skill + MCP
+/// - **Codex** (skills Supported → `.codex/skills`): the Extension's skill + MCP
 ///   config are materialized into the isolated `CODEX_HOME` Codex reads (the EX4
 ///   materialization-root fix), Codex consumes that home, and the skill's name +
 ///   description are HARD-ASSERTED to surface in the model instruction surface of

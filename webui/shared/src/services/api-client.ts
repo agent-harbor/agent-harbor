@@ -361,24 +361,24 @@ export interface ApiClient {
   ) => Effect.Effect<ResolveDomainApprovalResponse, Error>;
 
   /**
-   * Lists the effective default Extra set plus the installed store (EX5).
+   * Lists the effective default Extension set plus the installed store (EX5).
    *
-   * @returns Effect that yields the Extras list response
+   * @returns Effect that yields the Extensions list response
    */
   readonly listExtras: () => Effect.Effect<ExtensionsListResponse, Error>;
 
   /**
-   * Gets an Extra's parsed manifest summary (capability audit surface).
+   * Gets an Extension's parsed manifest summary (capability audit surface).
    *
-   * @param name - The Extra name
-   * @returns Effect that yields the Extra info
+   * @param name - The Extension name
+   * @returns Effect that yields the Extension info
    */
   readonly getExtra: (name: string) => Effect.Effect<ExtensionInfo, Error>;
 
   /**
-   * Adds an Extra to the `[extensions] default` set at the chosen scope.
+   * Adds an Extension to the `[extensions] default` set at the chosen scope.
    *
-   * @param request - The Extra reference plus optional scope/source
+   * @param request - The Extension reference plus optional scope/source
    * @returns Effect that yields the mutation result
    */
   readonly addExtra: (
@@ -386,9 +386,9 @@ export interface ApiClient {
   ) => Effect.Effect<ExtensionsMutationResponse, Error>;
 
   /**
-   * Removes an Extra from the `[extensions] default` set at the chosen scope.
+   * Removes an Extension from the `[extensions] default` set at the chosen scope.
    *
-   * @param name - The Extra name to remove
+   * @param name - The Extension name to remove
    * @param options - Optional scope and purge flag
    * @returns Effect that yields the mutation result
    */
@@ -398,17 +398,17 @@ export interface ApiClient {
   ) => Effect.Effect<ExtensionsMutationResponse, Error>;
 
   /**
-   * Gets an Extra's `[[options]]` schema plus stored + resolved values (EX13).
+   * Gets an Extension's `[[options]]` schema plus stored + resolved values (EX13).
    *
-   * @param name - The Extra name
+   * @param name - The Extension name
    * @returns Effect that yields the options schema + values
    */
   readonly getExtensionOptions: (name: string) => Effect.Effect<ExtensionOptionsResponse, Error>;
 
   /**
-   * Persists an Extra's option map at the chosen scope (EX13).
+   * Persists an Extension's option map at the chosen scope (EX13).
    *
-   * @param name - The Extra name
+   * @param name - The Extension name
    * @param request - The scope + option map
    * @returns Effect that yields the updated options view
    */
@@ -418,7 +418,7 @@ export interface ApiClient {
   ) => Effect.Effect<ExtensionOptionsResponse, Error>;
 
   /**
-   * Reads a scope's enabled Extra set + the effective union (EX17).
+   * Reads a scope's enabled Extension set + the effective union (EX17).
    *
    * @param scope - The scope to read
    * @param options - The `workspaceId`/`repoId` selector when needed
@@ -430,7 +430,7 @@ export interface ApiClient {
   ) => Effect.Effect<ExtensionDefaultsResponse, Error>;
 
   /**
-   * Edits a scope's enabled Extra set (add/remove with option overrides, EX17).
+   * Edits a scope's enabled Extension set (add/remove with option overrides, EX17).
    *
    * @param request - The scope + add/remove edit
    * @returns Effect that yields the updated scope set + effective union

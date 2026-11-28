@@ -150,7 +150,7 @@ fn assert_agent_software_enum_contains_grok(openapi: &Value, source: &str) {
 /// validates the extended contract types (`ExtensionsWithEntry` is a published
 /// schema and matches `public-repo/api/openapi.json`).
 #[test]
-fn verify_extras_request_carries_structured_with() {
+fn verify_extensions_request_carries_structured_with() {
     use ah_rest_api_contract::{ExtensionsRequest, ExtensionsWithEntry};
 
     // 1. A mixed `with` list: a bare-name string, a bare `name@version` string,

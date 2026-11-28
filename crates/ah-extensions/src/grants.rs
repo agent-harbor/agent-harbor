@@ -12,7 +12,7 @@
 //!   one `(extra, part_type, part_id, publisher account, publisher key)`
 //!   subject. An owner record names the revision it approves; an administrator
 //!   ceiling may instead name [`ANY_REVISION`], which is how a ceiling is
-//!   expressed so that it does not lapse the moment the Extra is updated. See
+//!   expressed so that it does not lapse the moment the Extension is updated. See
 //!   [`GrantRole`] for why the two tiers differ.
 //! - `extensions.<name>.update-policy` — the package default policy.
 //! - `extensions.<name>.update-policy-overrides.<part-type>.<part-id>` — per-plugin
@@ -45,7 +45,7 @@
 //! a signature, or confines a process. It records and resolves authority that a
 //! trusted caller has already established.
 //!
-//! See [Extras](https://github.com/agent-harbor/agent-harbor/blob/dev/specs/Public/Extras.md#capability-bearing-parts-and-grants).
+//! See [Extensions](https://github.com/agent-harbor/agent-harbor/blob/dev/specs/Public/Extensions.md#capability-bearing-parts-and-grants).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -278,7 +278,7 @@ pub struct PartGrant {
 impl PartGrant {
     /// Record an approval of `approved` for `subject` at exactly `revision`.
     ///
-    /// `revision` is an Extra's verified content hash. Binding here is what
+    /// `revision` is an Extension's verified content hash. Binding here is what
     /// stops a later publication from inheriting consent: resolution compares
     /// this value and treats any other revision's record as inert.
     pub fn new(
@@ -346,7 +346,7 @@ impl PartGrant {
     }
 }
 
-/// A trusted layer's approvals and update policy for ONE Extra.
+/// A trusted layer's approvals and update policy for ONE Extension.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrustedGrants {
     scope: TrustedScope,
@@ -486,7 +486,7 @@ impl TrustedGrants {
     /// Written keys are **pinned**, so the reform's foundation-upward masking
     /// prevents a higher-precedence layer from overriding the approval — the
     /// ordinary precedence-and-pins rule the EX18 deliverable asks for. The
-    /// previous `grants` / `update-policy-overrides` subtrees for this Extra are
+    /// previous `grants` / `update-policy-overrides` subtrees for this Extension are
     /// replaced wholesale, so a revoked approval leaves no residue.
     pub fn write_into(&self, document: &mut J, enforced: &mut Vec<String>, extra: &str) {
         let entry = per_extra_entry(document, extra);
@@ -567,7 +567,7 @@ impl RepositoryNarrowing {
     ///
     /// Every owner-only key is **rejected**, with the offending key named, so a
     /// repository that tries to approve or widen fails loudly instead of having
-    /// its attempt quietly discarded. Keys owned by other Extras projections
+    /// its attempt quietly discarded. Keys owned by other Extensions projections
     /// (`enabled`, `options`, the admin disabled markers) are left alone.
     pub fn from_document(document: &J, extra: &str) -> Result<Self, GrantError> {
         let mut narrowing = Self::default();
@@ -773,7 +773,7 @@ pub struct ResolvedPart {
 ///
 /// `revision` is the candidate's verified content hash. Owner and administrator
 /// records that name any other revision, or a different subject, are treated as
-/// inert rather than as an error: an Extra may legitimately be updated while old
+/// inert rather than as an error: an Extension may legitimately be updated while old
 /// approvals are still on disk, and silently *applying* them would be the bug.
 pub fn resolve_part(
     requested: &CapabilityEnvelope,

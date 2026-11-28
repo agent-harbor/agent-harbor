@@ -1,10 +1,10 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! EX14 verification: per-role Extras selected via the CLI/REST surface at launch
+//! EX14 verification: per-role Extensions selected via the CLI/REST surface at launch
 //! attach to the named session-loop role (planning / implementation / reviewer)
 //! and to `[[review_agents]]` roles, unioned/overridden against the task's
-//! session-affecting set, with only eligible (`affects_sessions = true`) Extras
+//! session-affecting set, with only eligible (`affects_sessions = true`) Extensions
 //! materializing for the role.
 //!
 //! Drives the SAME launch-path glue the CLI runs (`ah_cli::role_extensions`): it reads
@@ -27,7 +27,7 @@ fn v(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| s.to_string()).collect()
 }
 
-/// A classifier over real Extra manifests: skills/MCP/credentials →
+/// A classifier over real Extension manifests: skills/MCP/credentials →
 /// `affects_sessions = true`; a `[[ui_plugins]]`-only manifest → `false` (the
 /// EX10 derivation), so the eligibility gate reflects the real rule.
 fn classifier() -> impl Fn(&str) -> Option<ExtensionFacts> {
@@ -65,10 +65,10 @@ fn classifier() -> impl Fn(&str) -> Option<ExtensionFacts> {
 #[test]
 fn verify_session_loop_role_extensions_resolve_at_launch() {
     // The merged configuration: a general session-loop role config (`[roles.*]`,
-    // OUTSIDE `[extensions]`) plus a `[[review_agents]]` entry carrying its own Extras.
+    // OUTSIDE `[extensions]`) plus a `[[review_agents]]` entry carrying its own Extensions.
     let config_toml = r#"
 [roles.planning]
-extras = ["repo-stats"]
+extensions = ["repo-stats"]
 
 [roles.reviewer]
 with = ["spec-review", "stats-panel"]
@@ -78,7 +78,7 @@ without = ["figma"]
 name = "migrations"
 model = "sonnet"
 blocking = true
-extras = ["schema-lint"]
+extensions = ["schema-lint"]
 "#;
     let config_json: serde_json::Value =
         toml::from_str(config_toml).expect("config with [roles.*] + [[review_agents]] parses");
@@ -92,7 +92,7 @@ extras = ["schema-lint"]
 
     // The launch-time CLI selections: `--role-with planning:legacy-linter`,
     // `--role-with implementation:repo-stats` (a CLI-only role), mirroring the REST
-    // `extras.roles.<role>.with` selection.
+    // `extensions.roles.<role>.with` selection.
     let cli_role_with = v(&["planning:legacy-linter", "implementation:repo-stats"]);
     let cli_role_without: Vec<String> = Vec::new();
 
@@ -104,7 +104,7 @@ extras = ["schema-lint"]
     )
     .expect("role selections are well-formed");
 
-    // The task's session-affecting Extra set (the EX12 session partition).
+    // The task's session-affecting Extension set (the EX12 session partition).
     let task_session = v(&["figma", "legacy-linter"]);
 
     let resolved: BTreeMap<_, _> =
@@ -124,8 +124,8 @@ extras = ["schema-lint"]
     assert!(resolved["planning"].ineligible.is_empty());
 
     // reviewer: the UI-only `stats-panel` is REJECTED (only session-affecting
-    // Extras attach), `spec-review` is added, and the role's `without = ["figma"]`
-    // removes the task Extra from the union.
+    // Extensions attach), `spec-review` is added, and the role's `without = ["figma"]`
+    // removes the task Extension from the union.
     assert_eq!(
         resolved["reviewer"].effective,
         v(&["legacy-linter", "spec-review"])

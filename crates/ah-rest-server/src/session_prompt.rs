@@ -127,7 +127,7 @@ pub(crate) async fn session_prompt_snapshot(
     db: &Database,
     session_id: &str,
     session: &Session,
-    extras_request: Option<&ExtensionsRequest>,
+    extensions_request: Option<&ExtensionsRequest>,
     entitlement: &Arc<dyn EntitlementSource + Send + Sync>,
 ) -> anyhow::Result<Option<PromptSnapshot>> {
     let org_id = session
@@ -140,7 +140,7 @@ pub(crate) async fn session_prompt_snapshot(
         session_id,
         session,
         ScopeSource::Recorded,
-        extras_request,
+        extensions_request,
         entitlement,
     )
     .await?
@@ -179,7 +179,7 @@ pub(crate) async fn placement_prompt_snapshot(
     session_id: &str,
     session: &Session,
     scope: ah_local_db::SessionConfigScope,
-    extras_request: Option<&ExtensionsRequest>,
+    extensions_request: Option<&ExtensionsRequest>,
     entitlement: &Arc<dyn EntitlementSource + Send + Sync>,
 ) -> anyhow::Result<Option<PromptSnapshot>> {
     Ok(resolve_session_prompt(
@@ -188,7 +188,7 @@ pub(crate) async fn placement_prompt_snapshot(
         session_id,
         session,
         ScopeSource::Given(scope),
-        extras_request,
+        extensions_request,
         entitlement,
     )
     .await?
@@ -231,7 +231,7 @@ async fn resolve_session_prompt(
     session_id: &str,
     session: &Session,
     scope_source: ScopeSource,
-    extras_request: Option<&ExtensionsRequest>,
+    extensions_request: Option<&ExtensionsRequest>,
     entitlement: &Arc<dyn EntitlementSource + Send + Sync>,
 ) -> anyhow::Result<Option<(PromptSnapshot, bool)>> {
     let org_id = org_id.to_string();
@@ -300,7 +300,7 @@ async fn resolve_session_prompt(
             let task = crate::extensions_consume::resolve_prompt_task_set(
                 db,
                 &scope,
-                extras_request,
+                extensions_request,
                 &extension_store,
                 entitlement,
             )

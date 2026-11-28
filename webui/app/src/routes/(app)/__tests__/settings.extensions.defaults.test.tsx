@@ -7,7 +7,7 @@
  * The per-task / per-workspace / per-repo default editors read a scope's enabled
  * set (`GET /api/v1/extensions/defaults`) and edit it (`PUT /api/v1/extensions/defaults`),
  * writing the org/team/workspace/repo `extensions.<name>.enabled` keys with option
- * overrides and the chosen scope. A disabled Extra in the set renders its EX16
+ * overrides and the chosen scope. A disabled Extension in the set renders its EX16
  * remediation card in the editor.
  */
 
@@ -98,17 +98,17 @@ describe('verify_per_scope_default_editors_write_db_rows', () => {
     vi.clearAllMocks();
   });
 
-  it('renders a disabled Extra as a remediation card in the editor', async () => {
+  it('renders a disabled Extension as a remediation card in the editor', async () => {
     renderSettings();
 
     await waitFor(() => expect(screen.getByTestId('extras-default-editors')).toBeTruthy());
-    // The disabled Extra surfaces as a card (never a silently broken row).
+    // The disabled Extension surfaces as a card (never a silently broken row).
     await waitFor(() => expect(screen.getByTestId('disabled-card-legacy-linter')).toBeTruthy());
     const card = screen.getByTestId('disabled-card-legacy-linter');
     expect(card.textContent).toContain('disabled');
     expect(card.textContent).toContain('Removed from the offered catalog');
     expect(card.textContent).toContain('Install repo-stats instead');
-    // The enabled Extra's per-scope option override is shown.
+    // The enabled Extension's per-scope option override is shown.
     expect(screen.getByTestId('scope-enabled-set').textContent).toContain('project=storefront');
     // The computed effective union is presented.
     expect(screen.getByTestId('effective-union').textContent).toContain('org-wide-guardrails');
@@ -124,7 +124,7 @@ describe('verify_per_scope_default_editors_write_db_rows', () => {
     });
     await waitFor(() => expect(getExtensionDefaults).toHaveBeenCalledWith('repo'));
 
-    fireEvent.input(screen.getByLabelText('Extra name to enable'), {
+    fireEvent.input(screen.getByLabelText('Extension name to enable'), {
       target: { value: 'repo-stats' },
     });
     fireEvent.input(screen.getByLabelText('Option overrides'), {
@@ -141,7 +141,7 @@ describe('verify_per_scope_default_editors_write_db_rows', () => {
     );
   });
 
-  it('removes an Extra from a scope enabled set', async () => {
+  it('removes an Extension from a scope enabled set', async () => {
     renderSettings();
     await waitFor(() => expect(screen.getByLabelText('Disable figma-wireframing')).toBeTruthy());
 

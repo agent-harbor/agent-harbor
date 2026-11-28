@@ -77,9 +77,9 @@ describe('Settings extras panel (D9)', () => {
     vi.clearAllMocks();
   });
 
-  it('lists the effective default Extras with installed/clamped badges', async () => {
+  it('lists the effective default Extensions with installed/clamped badges', async () => {
     renderSettings();
-    fireEvent.click(screen.getByRole('tab', { name: 'Extras' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Extensions' }));
 
     await waitFor(() => expect(screen.getByText('figma')).toBeTruthy());
     expect(screen.getByText('playwright')).toBeTruthy();
@@ -90,12 +90,12 @@ describe('Settings extras panel (D9)', () => {
     expect(screen.getByText('clamped')).toBeTruthy();
   });
 
-  it('adds an Extra through the client and refetches the list', async () => {
+  it('adds an Extension through the client and refetches the list', async () => {
     renderSettings();
-    fireEvent.click(screen.getByRole('tab', { name: 'Extras' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Extensions' }));
     await waitFor(() => expect(screen.getByText('figma')).toBeTruthy());
 
-    const input = screen.getByLabelText('Extra name to add') as HTMLInputElement;
+    const input = screen.getByLabelText('Extension name to add') as HTMLInputElement;
     fireEvent.input(input, { target: { value: '  aws-cli  ' } });
     fireEvent.click(screen.getByRole('button', { name: 'Add' }));
 
@@ -104,9 +104,9 @@ describe('Settings extras panel (D9)', () => {
     await waitFor(() => expect(listExtras).toHaveBeenCalledTimes(2));
   });
 
-  it('removes an Extra through the client and refetches the list', async () => {
+  it('removes an Extension through the client and refetches the list', async () => {
     renderSettings();
-    fireEvent.click(screen.getByRole('tab', { name: 'Extras' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Extensions' }));
     await waitFor(() => expect(screen.getByText('figma')).toBeTruthy());
 
     fireEvent.click(screen.getByRole('button', { name: 'Remove figma' }));
@@ -115,17 +115,17 @@ describe('Settings extras panel (D9)', () => {
     await waitFor(() => expect(listExtras).toHaveBeenCalledTimes(2));
   });
 
-  it('surfaces an error when adding an Extra fails', async () => {
-    addExtra.mockRejectedValueOnce(new Error('privileged Extra rejected'));
+  it('surfaces an error when adding an Extension fails', async () => {
+    addExtra.mockRejectedValueOnce(new Error('privileged Extension rejected'));
     renderSettings();
-    fireEvent.click(screen.getByRole('tab', { name: 'Extras' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Extensions' }));
     await waitFor(() => expect(screen.getByText('figma')).toBeTruthy());
 
-    const input = screen.getByLabelText('Extra name to add') as HTMLInputElement;
+    const input = screen.getByLabelText('Extension name to add') as HTMLInputElement;
     fireEvent.input(input, { target: { value: 'secret-extra' } });
     fireEvent.click(screen.getByRole('button', { name: 'Add' }));
 
     await waitFor(() => expect(screen.getByRole('alert')).toBeTruthy());
-    expect(screen.getByText('privileged Extra rejected')).toBeTruthy();
+    expect(screen.getByText('privileged Extension rejected')).toBeTruthy();
   });
 });

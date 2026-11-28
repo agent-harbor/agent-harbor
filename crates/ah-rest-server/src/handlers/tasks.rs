@@ -187,8 +187,8 @@ pub(crate) fn hosted_task_session(
     agent.count = 1;
     let status = SessionStatus::Queued;
     InternalSession {
-        extras_request: crate::models::StoredExtensionsRequest::from_task_request(
-            request.extras.as_ref(),
+        extensions_request: crate::models::StoredExtensionsRequest::from_task_request(
+            request.extensions.as_ref(),
         ),
         manager_request: request.manager.clone(),
         provisioned_workspace_cleanup: None,
@@ -487,7 +487,7 @@ async fn place_hosted_task_session(
             // The task request's Extension selection shapes the session's
             // assembled prompt, which is assembled and recorded as it is
             // placed (Enabled-Practices EP2).
-            extras_request: request.extras.clone(),
+            extensions_request: request.extensions.clone(),
             workspace_uid: workspace_uid.map(str::to_string),
         },
     )
@@ -615,8 +615,8 @@ async fn create_executor_startup_anchor_session(
     labels.insert("sdk.role".to_string(), "startup".to_string());
 
     let internal_session = InternalSession {
-        extras_request: crate::models::StoredExtensionsRequest::from_task_request(
-            request.extras.as_ref(),
+        extensions_request: crate::models::StoredExtensionsRequest::from_task_request(
+            request.extensions.as_ref(),
         ),
         manager_request: request.manager.clone(),
         provisioned_workspace_cleanup: None,
@@ -960,6 +960,31 @@ fn misspelled_budget_field_in(body: &[u8]) -> Option<String> {
                 .cloned()
         })
 }
+
+/// Whether a create-task body still sends the per-task Extension overrides
+/// under their retired top-level key `extras`.
+///
+/// The key is `extensions` since the Extensions rebrand
+/// (`milestones/2026-09-25-Extensions.milestones.org`, M5), with no read alias:
+/// serde drops unknown fields on `CreateTaskRequest`, so without this check an
+/// old client's `{"extras": {"without": [...]}}` would launch the task with the
+/// Extensions it asked to remove, and tell it nothing.
+fn request_uses_retired_extras_key(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .is_some_and(|body| task_payload_uses_retired_extras_key(&body))
+}
+
+/// [`request_uses_retired_extras_key`] for a task request already parsed as
+/// JSON: a scheduled task's payload and an Extension's schedule template are
+/// refused the same way, so neither launches without the Extensions it names.
+pub(crate) fn task_payload_uses_retired_extras_key(payload: &serde_json::Value) -> bool {
+    payload.get("extras").is_some()
+}
+
+/// The refusal [`request_uses_retired_extras_key`] answers with.
+pub(crate) const RETIRED_EXTRAS_KEY_REFUSAL: &str = "the per-task Extension overrides are the field \"extensions\"; \"extras\" is its retired \
+     name and is not read";
 
 // =============================================================================
 // Task Endpoints
@@ -1404,6 +1429,11 @@ pub(crate) async fn create_task_from_body(
         return Err(ServerError::BadRequest(
             "llmProvider.apiKeyIsPlaceholder is server-managed and cannot be supplied by a task caller"
                 .to_string(),
+        ));
+    }
+    if request_uses_retired_extras_key(body_bytes) {
+        return Err(ServerError::BadRequest(
+            RETIRED_EXTRAS_KEY_REFUSAL.to_string(),
         ));
     }
     if let Some(key) = misspelled_budget_field_in(body_bytes) {
@@ -2657,7 +2687,7 @@ pub(crate) async fn create_task_from_body(
     };
 
     // EX13/EX14: the structured `ExtensionsRequest` is stored with each created
-    // session (`InternalSession::extras_request`, set by the session store from
+    // session (`InternalSession::extensions_request`, set by the session store from
     // the request), and the executor consumes it from there on every launch of
     // the session, a relaunch included. A session placed on an organization's
     // executor consumed its selection when it was placed, where its prompt was

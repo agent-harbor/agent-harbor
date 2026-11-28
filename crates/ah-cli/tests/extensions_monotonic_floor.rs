@@ -1,16 +1,16 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! EX3 verification: the monotonic policy floor over security-critical Extra
+//! EX3 verification: the monotonic policy floor over security-critical Extension
 //! grants.
 //!
 //! Drives the REAL `config-core` layering for `[extensions] default` across a user
 //! (trusted floor) and a repo (untrusted workspace) scope, then composes the
 //! effective layered default under the monotonic floor
-//! (`ah_cli::extensions_resolve`), classifying Extra privilege via the real
+//! (`ah_cli::extensions_resolve`), classifying Extension privilege via the real
 //! `ah_extensions` model. It asserts that a lower-trust repo scope may remove an
-//! Extra and add a repo-appropriate (non-privileged) one, but that a privileged
-//! Extra the user/org floor withholds is CLAMPED — removals always win, grants
+//! Extension and add a repo-appropriate (non-privileged) one, but that a privileged
+//! Extension the user/org floor withholds is CLAMPED — removals always win, grants
 //! do not.
 
 use std::collections::HashMap;
@@ -22,7 +22,7 @@ use ah_cli::extensions_resolve::{
 use ah_extensions::Extension;
 use config_core::{load_all, paths::Paths};
 
-/// Build the set of test Extras keyed by name, with realistic manifests so the
+/// Build the set of test Extensions keyed by name, with realistic manifests so the
 /// privilege classifier reflects the real `ah_extensions` rule (privileged iff it
 /// carries a credential, MCP server, or plugin).
 fn test_extras() -> HashMap<String, Extension> {
@@ -117,7 +117,7 @@ fn verify_extra_grant_obeys_monotonic_floor() {
     let repo_root = temp_dir.path().join("repo");
     fs::create_dir(&repo_root).unwrap();
 
-    // User scope (trusted floor): grants two privileged Extras.
+    // User scope (trusted floor): grants two privileged Extensions.
     let user_config_path = temp_dir.path().join("user_config.toml");
     fs::write(
         &user_config_path,
@@ -163,34 +163,34 @@ default = ["figma-wireframing", "repo-skill", "sneaky-cred"]
         composed.effective
     );
 
-    // The repo's removal of the user's Extra is honored (removals always win).
+    // The repo's removal of the user's Extension is honored (removals always win).
     assert!(
         !composed.effective.contains(&"user-only-extra".to_string()),
         "the repo removal must be honored: {:?}",
         composed.effective
     );
 
-    // The permitted privileged Extra (in the user floor) and the repo's
+    // The permitted privileged Extension (in the user floor) and the repo's
     // non-privileged addition both survive.
     assert_eq!(
         composed.effective,
         vec!["figma-wireframing".to_string(), "repo-skill".to_string()],
-        "floor keeps the floor-permitted privileged Extra and the repo-appropriate addition"
+        "floor keeps the floor-permitted privileged Extension and the repo-appropriate addition"
     );
 
-    // A diagnostic is produced, naming the scope + Extra + reason.
+    // A diagnostic is produced, naming the scope + Extension + reason.
     assert_eq!(composed.clamped.len(), 1, "exactly one clamp diagnostic");
     let diag = &composed.clamped[0];
     assert_eq!(diag.extra, "sneaky-cred");
     assert_eq!(diag.scope, config_core::Scope::Repo);
     assert!(
         diag.reason.contains("sneaky-cred") && diag.reason.contains("repo"),
-        "diagnostic names the scope + Extra: {}",
+        "diagnostic names the scope + Extension: {}",
         diag.reason
     );
 
     // Full pipeline: a per-task `--without` on the launch command removes a
-    // floor-permitted Extra after the merge (removals always win at this layer
+    // floor-permitted Extension after the merge (removals always win at this layer
     // too), while `--with` cannot smuggle back a clamped grant into a launch
     // that starts from the floored layered default.
     let effective = resolve_extras(
@@ -296,7 +296,7 @@ fn verify_repo_enablement_key_cannot_self_grant_a_privileged_extension() {
                 [extensions.user-granted]\nenabled = true\n";
     let error = resolve(user, repo, &mut log).expect_err(&fail("the self-grant is refused"));
     assert!(
-        error.contains("1 Extra grant(s) withheld by the monotonic policy floor")
+        error.contains("1 Extension grant(s) withheld by the monotonic policy floor")
             && error.contains(
                 "extensions.sneaky-cred.enabled: repo scope may not enable privileged \
                  Extension 'sneaky-cred'"

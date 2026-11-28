@@ -1,19 +1,19 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Launch-time Extra resolution, materialization, credential injection, and
-//! teardown (EX4 of the Extras initiative).
+//! Launch-time Extension resolution, materialization, credential injection, and
+//! teardown (EX4 of the Extensions initiative).
 //!
 //! At agent launch (`ah <agent>` / `ah agent start`) this module:
 //!
-//! 1. **Resolves** the effective Extra set from the layered `[extensions] default`
+//! 1. **Resolves** the effective Extension set from the layered `[extensions] default`
 //!    config (EX3) plus the launch `--with`/`--without` flags, under the
 //!    monotonic policy floor ([`resolve_launch_extras`]). It **fails closed**
 //!    — returning an error *before any vault access or credential injection* —
-//!    on an Extra the floor withholds, an Extra a launch requested that is
-//!    missing, or an Extra that is otherwise unresolvable. This guarantees no
+//!    on an Extension the floor withholds, an Extension a launch requested that is
+//!    missing, or an Extension that is otherwise unresolvable. This guarantees no
 //!    partial injection.
-//! 2. **Translates + materializes** the surviving Extras into the launched
+//! 2. **Translates + materializes** the surviving Extensions into the launched
 //!    agent's native artifacts on the local executor (EX2), folding the skill /
 //!    MCP / credential-placeholder contributions into the [`AgentLaunchConfig`]
 //!    ([`materialize_and_apply`]).
@@ -30,16 +30,16 @@
 //!    ([`ConnectorBrokerAccess`]).
 //! 4. **Tears down** the materialized artifacts when the child exits, via the
 //!    RAII [`ExtensionsTeardownGuard`] (mirroring the sudo-broker guard).
-//! 5. Records **effective-set provenance** (which Extras, which versions, which
+//! 5. Records **effective-set provenance** (which Extensions, which versions, which
 //!    credential scopes) for audit ([`ExtensionsProvenance`]).
 //!
-//! When no Extras are configured or requested, [`resolve_launch_extras`]
+//! When no Extensions are configured or requested, [`resolve_launch_extras`]
 //! returns an empty set and the caller performs **no** materialization, vault
 //! access, or teardown — the launch path is unchanged.
 //!
-//! See `specs/Extras.md` §"Per-Agent Translation" / §"Credential
+//! See `specs/Extensions.md` §"Per-Agent Translation" / §"Credential
 //! Integration" / §"Executors" and the `EX4` milestone in
-//! `milestones/Extras.milestones.org`.
+//! `milestones/Extensions.milestones.org`.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -69,48 +69,48 @@ use crate::extensions_resolve::{
     resolve_extras,
 };
 
-// The on-disk Extra store (the `ExtensionStore` trait + `DirExtensionStore`) and the
+// The on-disk Extension store (the `ExtensionStore` trait + `DirExtensionStore`) and the
 // `name[@version]` identity helper now live in `ah_extensions::store` so the launch
 // path, the `ah extensions` CLI, and the REST server share one store contract.
 use ah_extensions::floor::clamp_untrusted_enablement_keys;
 use ah_extensions::store::ref_name;
 pub use ah_extensions::store::{DirExtensionStore, ExtensionStore};
 
-/// One resolved, loaded Extra plus the directory it was loaded from.
+/// One resolved, loaded Extension plus the directory it was loaded from.
 #[derive(Clone, Debug)]
 pub struct ResolvedExtension {
     /// The reference as it appeared in the effective set (`name` or
     /// `name@version`).
     pub reference: String,
-    /// The parsed, validated Extra.
+    /// The parsed, validated Extension.
     pub extra: Extension,
     /// The directory `extra.toml` and its payload live under.
     pub dir: PathBuf,
 }
 
-/// Resolve the effective Extra set for a launch, **failing closed** before any
+/// Resolve the effective Extension set for a launch, **failing closed** before any
 /// vault access.
 ///
 /// - `per_scope` is the ordered per-scope `[extensions] default` history from the
 ///   resolved config's provenance (see
 ///   [`crate::extensions_resolve::layered_default_contributions`]).
 /// - `with` / `without` are the launch `--with` / `--without` overrides.
-/// - `store` locates each Extra's on-disk source directory.
+/// - `store` locates each Extension's on-disk source directory.
 ///
 /// Steps (mirroring `manager.auto-answer`, then the EX3 floor):
 ///
 /// 1. Compose the layered default under the monotonic policy floor. The
-///    privilege classifier loads each Extra from the store; an Extra the store
+///    privilege classifier loads each Extension from the store; an Extension the store
 ///    cannot resolve classifies as unknown → the floor treats it as privileged
 ///    (fail-closed).
-/// 2. **Fail closed** if the floor clamped any grant: a privileged Extra a
+/// 2. **Fail closed** if the floor clamped any grant: a privileged Extension a
 ///    lower-trust (workspace) scope tried to self-grant outside the user/org
 ///    floor is surfaced loudly, not silently dropped, and *before* any vault
 ///    open.
 /// 3. Apply the `--with`/`--without` overrides after the merge.
-/// 4. Load every surviving reference; a missing or unresolvable Extra fails
+/// 4. Load every surviving reference; a missing or unresolvable Extension fails
 ///    closed (no partial launch).
-/// 5. **Refuse a REVOKED Extra version** (EX7): a surviving Extra whose
+/// 5. **Refuse a REVOKED Extension version** (EX7): a surviving Extension whose
 ///    `(name, version[, content_hash])` is in `revocations` fails closed —
 ///    before any vault access — so a compromised/withdrawn version never
 ///    launches.
@@ -138,7 +138,7 @@ pub fn resolve_launch_extras(
             .collect::<Vec<_>>()
             .join("; ");
         bail!(
-            "refusing to launch: {} Extra grant(s) withheld by the monotonic policy floor \
+            "refusing to launch: {} Extension grant(s) withheld by the monotonic policy floor \
              (fail-closed, no credentials injected): {details}",
             composed.clamped.len()
         );
@@ -168,20 +168,20 @@ pub fn resolve_launch_extras(
         let name = ref_name(&reference);
         let dir = store.extra_dir(&name).ok_or_else(|| {
             anyhow!(
-                "refusing to launch: Extra '{reference}' is not available (no source directory \
+                "refusing to launch: Extension '{reference}' is not available (no source directory \
                  found); add it with `ah extensions add --from <dir>` (fail-closed, no credentials \
                  injected)"
             )
         })?;
         let extra = load_extension(&dir).with_context(|| {
-            format!("refusing to launch: Extra '{reference}' is unresolvable (fail-closed)")
+            format!("refusing to launch: Extension '{reference}' is unresolvable (fail-closed)")
         })?;
 
         // Refuse a revoked version before any vault access.
         if let Some(revocation) = revocations.revocation_for(&extra.version_identity()) {
             let reason = revocation.reason.as_ref().map(|r| format!(" ({r})")).unwrap_or_default();
             bail!(
-                "refusing to launch: Extra '{reference}' is REVOKED{reason} \
+                "refusing to launch: Extension '{reference}' is REVOKED{reason} \
                  (fail-closed, no credentials injected)"
             );
         }
@@ -216,11 +216,11 @@ impl std::fmt::Display for FinalStepRefusal {
 
 impl std::error::Error for FinalStepRefusal {}
 
-/// The effective Extra set resolved for a launch through the **EX12 enablement
+/// The effective Extension set resolved for a launch through the **EX12 enablement
 /// resolver** ([`resolve_enablement`]) — the LIVE launch path off the EX3 floor
 /// array model.
 pub struct LaunchEnablement {
-    /// The session-affecting effective Extras (the resolver's `session_extras`
+    /// The session-affecting effective Extensions (the resolver's `session_extras`
     /// partition), loaded from the store, in resolution order. This is the set
     /// materialized for the task.
     pub resolved: Vec<ResolvedExtension>,
@@ -233,7 +233,7 @@ pub struct LaunchEnablement {
     pub merged: Json,
 }
 
-/// Resolve the effective session-affecting Extra set for a launch through the
+/// Resolve the effective session-affecting Extension set for a launch through the
 /// **EX12 enablement resolver** — the LIVE launch path that replaces the EX3
 /// `compose_layered_default_with_floor` array-model resolution.
 ///
@@ -243,7 +243,7 @@ pub struct LaunchEnablement {
 /// into that key model: the per-scope array contributions are first composed
 /// under the EX3 monotonic policy floor (`compose_layered_default_with_floor`,
 /// still the live self-grant protection because configuration arrays merge
-/// wholesale — a repo may not self-grant a privileged Extra its `[extensions]
+/// wholesale — a repo may not self-grant a privileged Extension its `[extensions]
 /// default` array lists), and each surviving entry is written as
 /// `extensions.<name>.enabled = true` over the merged config document. The resolver
 /// then produces the effective set: union base + `--with`/`--without` +
@@ -255,11 +255,11 @@ pub struct LaunchEnablement {
 ///   `[extensions] default` list (the bridge step) or through an
 ///   `extensions.<name>.enabled` key a lower-trust scope wrote
 ///   ([`clamp_untrusted_enablement_keys`]),
-/// - a paid Extra the entitlement gate refuses ([`ResolvedEnablement::entitlement_refused`]),
-/// - a requested Extra that is missing / unresolvable from the store, or
-/// - a REVOKED Extra version (EX7).
+/// - a paid Extension the entitlement gate refuses ([`ResolvedEnablement::entitlement_refused`]),
+/// - a requested Extension that is missing / unresolvable from the store, or
+/// - a REVOKED Extension version (EX7).
 ///
-/// A disabled `affects_sessions = true` Extra is simply excluded from
+/// A disabled `affects_sessions = true` Extension is simply excluded from
 /// `session_extras` by the resolver's disabled clamp — nothing is materialized
 /// for it (the EX16 fail-safe, preserved on the live path).
 ///
@@ -285,7 +285,7 @@ pub fn resolve_launch_enablement(
     // 1. Bridge the file-based `[extensions] default` array into the `enabled` key
     //    model UNDER the monotonic policy floor. The floor is NOT dead: because
     //    configuration arrays merge wholesale, a lower-trust (workspace) scope
-    //    could otherwise self-grant a privileged Extra just by listing it in its
+    //    could otherwise self-grant a privileged Extension just by listing it in its
     //    `[extensions] default` array. `compose_layered_default_with_floor` clamps
     //    that; we fail closed on any clamp before touching the vault.
     let is_privileged = |reference: &str| {
@@ -312,7 +312,7 @@ pub fn resolve_launch_enablement(
             .collect::<Vec<_>>()
             .join("; ");
         bail!(
-            "refusing to launch: {} Extra grant(s) withheld by the monotonic policy floor \
+            "refusing to launch: {} Extension grant(s) withheld by the monotonic policy floor \
              (fail-closed, no credentials injected): {details}",
             clamped.len()
         );
@@ -356,7 +356,7 @@ pub fn resolve_launch_enablement(
             )
         })?;
 
-    // 4. Classify an Extra by loading its manifest from the store (an
+    // 4. Classify an Extension by loading its manifest from the store (an
     //    unresolvable name is treated conservatively as session-affecting with no
     //    SKU, matching the resolver's `None` handling).
     let facts = |name: &str| ExtensionFacts::from_store(store, name);
@@ -366,7 +366,7 @@ pub fn resolve_launch_enablement(
     let enablement = resolve_enablement(&merged, &with_refs, without, facts, entitlement, org);
 
     // 6. Fail closed on any paid-SKU refusal (the EX9 gate as a resolver clamp),
-    //    before any vault access — nothing materialized for an unentitled Extra.
+    //    before any vault access — nothing materialized for an unentitled Extension.
     if !enablement.entitlement_refused.is_empty() {
         let details = enablement
             .entitlement_refused
@@ -380,7 +380,7 @@ pub fn resolve_launch_enablement(
             .collect::<Vec<_>>()
             .join("; ");
         bail!(
-            "refusing to launch: {} paid Extra(s) refused by the entitlement gate \
+            "refusing to launch: {} paid Extension(s) refused by the entitlement gate \
              (fail-closed, nothing materialized, no credentials injected): {details}",
             enablement.entitlement_refused.len()
         );
@@ -411,18 +411,18 @@ pub fn resolve_launch_enablement(
         let name = ref_name(reference);
         let dir = store.extra_dir(&name).ok_or_else(|| {
             anyhow!(
-                "refusing to launch: Extra '{reference}' is not available (no source directory \
+                "refusing to launch: Extension '{reference}' is not available (no source directory \
                  found); add it with `ah extensions add --from <dir>` (fail-closed, no credentials \
                  injected)"
             )
         })?;
         let extra = load_extension(&dir).with_context(|| {
-            format!("refusing to launch: Extra '{reference}' is unresolvable (fail-closed)")
+            format!("refusing to launch: Extension '{reference}' is unresolvable (fail-closed)")
         })?;
         if let Some(revocation) = revocations.revocation_for(&extra.version_identity()) {
             let reason = revocation.reason.as_ref().map(|r| format!(" ({r})")).unwrap_or_default();
             bail!(
-                "refusing to launch: Extra '{reference}' is REVOKED{reason} \
+                "refusing to launch: Extension '{reference}' is REVOKED{reason} \
                  (fail-closed, no credentials injected)"
             );
         }
@@ -440,18 +440,18 @@ pub fn resolve_launch_enablement(
     })
 }
 
-/// Build the per-Extra **option override map** the translator threads into
+/// Build the per-Extension **option override map** the translator threads into
 /// `${options.<key>}` interpolation (EX12/EX13) for a launch: for each resolved
-/// Extra, the stored per-scope `extensions.<name>.options.<key>` values from the
+/// Extension, the stored per-scope `extensions.<name>.options.<key>` values from the
 /// merged fragment, with the per-task `--with name:key=value` overrides layered
-/// on top (per-task wins). Extras with no stored or per-task options are omitted
+/// on top (per-task wins). Extensions with no stored or per-task options are omitted
 /// (the translator fills declared defaults for them).
 pub fn build_launch_option_overrides(
     merged: &Json,
     resolved: &[ResolvedExtension],
     with: &[String],
 ) -> BTreeMap<String, BTreeMap<String, String>> {
-    // Parse the per-task `--with name:key=value` overrides, keyed by Extra name.
+    // Parse the per-task `--with name:key=value` overrides, keyed by Extension name.
     let mut per_task: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for entry in with {
         if let Ok(sel) = ah_extensions::parse_with_selector(entry) {
@@ -465,7 +465,7 @@ pub fn build_launch_option_overrides(
     for item in resolved {
         let name = item.extra.name();
         let mut overrides: BTreeMap<String, String> = BTreeMap::new();
-        // Stored per-scope options for this Extra from the merged fragment.
+        // Stored per-scope options for this Extension from the merged fragment.
         if let Some(options) = merged
             .get("extensions")
             .and_then(|e| e.get(name))
@@ -502,19 +502,19 @@ fn json_scalar_to_string(value: &Json) -> Option<String> {
     }
 }
 
-/// **EX9 — the paid-Extra entitlement gate.** Refuse, fail-closed, any resolved
-/// Extra that declares a `[pricing]` `sku` the requesting org is not entitled to.
+/// **EX9 — the paid-Extension entitlement gate.** Refuse, fail-closed, any resolved
+/// Extension that declares a `[pricing]` `sku` the requesting org is not entitled to.
 ///
-/// This is the load-bearing enforcement point for paid Extras: like the EX7
+/// This is the load-bearing enforcement point for paid Extensions: like the EX7
 /// revocation refusal, it runs at LAUNCH (the single production chokepoint
 /// [`crate::agent::start::AgentStartArgs::resolve_effective_extras`], shared by
 /// the local-executor materialization and the remote-executor delivery) and
 /// **before** any materialization, credential injection, or remote bundling —
-/// so an UNENTITLED paid Extra never reaches the sandbox and no secret is
+/// so an UNENTITLED paid Extension never reaches the sandbox and no secret is
 /// touched on its behalf.
 ///
-/// - A **free** Extra (no `[pricing]` sku) is never checked and always passes.
-/// - A **paid** Extra consults the injectable [`EntitlementSource`]:
+/// - A **free** Extension (no `[pricing]` sku) is never checked and always passes.
+/// - A **paid** Extension consults the injectable [`EntitlementSource`]:
 ///   [`Entitled`](ah_extensions::EntitlementDecision::Entitled) proceeds;
 ///   `NotEntitled` / `Unknown` / a transport error / a missing `org` all REFUSE
 ///   (see [`ah_extensions::enforce_entitlement`]).
@@ -762,7 +762,7 @@ pub fn apply_handed_off_connectors(
     Ok(injection)
 }
 
-/// Translate the resolved Extras for `(agent, version)`, materialize their
+/// Translate the resolved Extensions for `(agent, version)`, materialize their
 /// native artifacts under `root` (the local executor), and fold their skill /
 /// MCP / credential-placeholder contributions into `config`.
 ///
@@ -783,7 +783,7 @@ pub fn materialize_and_apply(
     materialize_and_apply_with_options(resolved, agent, version, root, config, &BTreeMap::new())
 }
 
-/// Like [`materialize_and_apply`], but threads the per-Extra **option override
+/// Like [`materialize_and_apply`], but threads the per-Extension **option override
 /// map** (`extra name → { key → value }`, EX12/EX13) into the translator so a
 /// stored/per-task option value reaches the materialized skill / MCP artifact
 /// via `${options.<key>}` interpolation (rather than only the manifest default).
@@ -842,11 +842,11 @@ fn materialize_and_apply_for_session(
     // workspace (`extensions_translate::launch_mcp_delivery`).
     let mut outcome =
         extensions_translate::translate_with_options(&sources, agent, version, option_overrides)
-            .with_context(|| format!("translating {} Extra(s) for {agent:?}", resolved.len()))?
+            .with_context(|| format!("translating {} Extension(s) for {agent:?}", resolved.len()))?
             .for_launch();
 
     // CONFINEMENT (EX7): assert nothing about to be materialized / injected
-    // exceeds the resolved Extras' DECLARED manifest capabilities. This runs
+    // exceeds the resolved Extensions' DECLARED manifest capabilities. This runs
     // BEFORE `materialize` writes anything, so a confinement violation leaves a
     // clean tree (fail-closed, no undeclared capability reaches the sandbox).
     confine_to_declared_capabilities(resolved, &outcome)?;
@@ -902,7 +902,7 @@ fn materialize_and_apply_for_session(
     }
 
     let artifacts = extensions_translate::materialize(&outcome, root)
-        .with_context(|| format!("materializing Extras under {}", root.display()))?;
+        .with_context(|| format!("materializing Extensions under {}", root.display()))?;
 
     extensions_translate::apply_to_launch_config(&outcome, config);
 
@@ -1013,7 +1013,7 @@ pub fn exported_department_shield_patterns() -> Vec<String> {
 }
 
 /// Assert that every artifact/injection a [`TranslationOutcome`] would
-/// materialize is a **subset** of the resolved Extras' DECLARED manifest
+/// materialize is a **subset** of the resolved Extensions' DECLARED manifest
 /// capabilities (EX7 confinement). Nothing may be injected that no manifest
 /// declares:
 ///
@@ -1024,7 +1024,7 @@ pub fn exported_department_shield_patterns() -> Vec<String> {
 /// - every planned plugin name ∈ the union of declared `[[plugins]]` names;
 /// - every produced skill name is derivable from a declared `[[skills]]` entry.
 ///
-/// This is the launch-time enforcement of the capability-audit surface: an Extra
+/// This is the launch-time enforcement of the capability-audit surface: an Extension
 /// cannot reach beyond what its manifest declared. It **fails closed** with a
 /// specific error on any undeclared capability, and (being a pure check) runs
 /// before `materialize` touches disk.
@@ -1059,7 +1059,7 @@ pub fn confine_to_declared_capabilities(
         if !declared_mcp.contains(server.name.as_str()) {
             bail!(
                 "refusing to launch: confinement violation — MCP server '{}' is not declared by \
-                 any resolved Extra manifest (an Extra may not reach beyond its declared \
+                 any resolved Extension manifest (an Extension may not reach beyond its declared \
                  capabilities; fail-closed, nothing materialized)",
                 server.name
             );
@@ -1069,7 +1069,7 @@ pub fn confine_to_declared_capabilities(
         if !declared_cred.contains(credential.name.as_str()) {
             bail!(
                 "refusing to launch: confinement violation — credential '{}' is not declared by \
-                 any resolved Extra manifest (undeclared secret access; fail-closed, nothing \
+                 any resolved Extension manifest (undeclared secret access; fail-closed, nothing \
                  materialized)",
                 credential.name
             );
@@ -1079,7 +1079,7 @@ pub fn confine_to_declared_capabilities(
         if !declared_plugin.contains(plugin.name.as_str()) {
             bail!(
                 "refusing to launch: confinement violation — plugin '{}' is not declared by any \
-                 resolved Extra manifest (undeclared code execution; fail-closed, nothing \
+                 resolved Extension manifest (undeclared code execution; fail-closed, nothing \
                  materialized)",
                 plugin.name
             );
@@ -1089,7 +1089,7 @@ pub fn confine_to_declared_capabilities(
         if !declared_skill.contains(&skill.name) {
             bail!(
                 "refusing to launch: confinement violation — skill '{}' is not declared by any \
-                 resolved Extra manifest (fail-closed, nothing materialized)",
+                 resolved Extension manifest (fail-closed, nothing materialized)",
                 skill.name
             );
         }
@@ -1143,27 +1143,27 @@ fn front_matter_name(content: &str) -> Option<String> {
 // Trust tier → sandbox posture (EX7)
 // --------------------------------------------------------------------------
 
-/// The source trust tier of a launched Extra set, used to derive a sandbox
-/// posture (`specs/Extras.md` §"Extras Marketplace" → third-party Extras
+/// The source trust tier of a launched Extension set, used to derive a sandbox
+/// posture (`specs/Extensions.md` §"Extensions Marketplace" → third-party Extensions
 /// run under the Inbound-Agent-Policies sandbox posture).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrustTier {
-    /// First-party: every effective Extra was introduced by a trusted scope
-    /// (user/system/CLI). No network clamp is applied by the Extra posture.
+    /// First-party: every effective Extension was introduced by a trusted scope
+    /// (user/system/CLI). No network clamp is applied by the Extension posture.
     FirstParty,
-    /// Third-party: at least one effective Extra was introduced by an untrusted
+    /// Third-party: at least one effective Extension was introduced by an untrusted
     /// workspace scope (`repo`/`repo-user`). The coarse posture clamps network.
     ThirdParty,
 }
 
-/// The sandbox egress posture derived from an effective Extra set's trust tier.
+/// The sandbox egress posture derived from an effective Extension set's trust tier.
 ///
-/// **EX8 — per-host egress allowlist (Linux).** A third-party Extra that
+/// **EX8 — per-host egress allowlist (Linux).** A third-party Extension that
 /// declares `http`/`sse` MCP servers no longer forces network *entirely* off:
 /// its declared egress hosts are collected into [`egress_hosts`](Self::egress_hosts)
 /// and, on Linux, enforced as a deny-by-default per-host allowlist inside the
 /// session's network namespace (an nftables `output` chain; see EX8 in
-/// `milestones/Extras.milestones.org`). Only the declared MCP hosts are
+/// `milestones/Extensions.milestones.org`). Only the declared MCP hosts are
 /// reachable; all other egress is blocked.
 ///
 /// **Fail-safe fallback.** A third-party set with **no** declared `http`/`sse`
@@ -1183,7 +1183,7 @@ pub struct ExtensionsSandboxPosture {
     /// network entirely off). Set for a third-party set with no per-host
     /// allowlist to enforce.
     pub clamp_network: bool,
-    /// The third-party Extra's declared `http`/`sse` MCP egress hosts (EX8).
+    /// The third-party Extension's declared `http`/`sse` MCP egress hosts (EX8).
     /// When non-empty, the session keeps network on (`clamp_network = false`)
     /// but restricts egress to exactly these hosts. Empty for a first-party set
     /// or a third-party set with no reachable MCP host.
@@ -1193,7 +1193,7 @@ pub struct ExtensionsSandboxPosture {
 }
 
 impl ExtensionsSandboxPosture {
-    /// An unrestricted posture (no Extras, or a first-party set): apply nothing.
+    /// An unrestricted posture (no Extensions, or a first-party set): apply nothing.
     pub fn unrestricted() -> Self {
         Self {
             clamp_network: false,
@@ -1217,7 +1217,7 @@ impl ExtensionsSandboxPosture {
             TrustTier::ThirdParty if !egress_hosts.is_empty() => Self {
                 clamp_network: false,
                 notes: vec![format!(
-                    "third-party Extra(s) present with declared MCP egress host(s) {egress_hosts:?}: \
+                    "third-party Extension(s) present with declared MCP egress host(s) {egress_hosts:?}: \
                      restricting session egress to those hosts only (EX8 per-host allowlist; \
                      all other egress blocked)"
                 )],
@@ -1227,7 +1227,7 @@ impl ExtensionsSandboxPosture {
                 clamp_network: true,
                 egress_hosts: Vec::new(),
                 notes: vec![
-                    "third-party Extra(s) present with no declared http/sse MCP egress host: \
+                    "third-party Extension(s) present with no declared http/sse MCP egress host: \
                      clamping allow_network=false for the session (deny-by-default)"
                         .to_string(),
                 ],
@@ -1246,7 +1246,7 @@ impl ExtensionsSandboxPosture {
     /// The effective `allow_network` for a platform WITHOUT a per-host egress
     /// primitive (macOS): any restricted posture (a clamp or a non-empty
     /// per-host allowlist that cannot be enforced) collapses to network-off.
-    /// This keeps macOS honest rather than granting a third-party Extra full
+    /// This keeps macOS honest rather than granting a third-party Extension full
     /// network when only a subset of hosts was meant to be reachable.
     pub fn coarse_effective_allow_network(&self, requested: bool) -> bool {
         requested && !self.clamp_network && self.egress_hosts.is_empty()
@@ -1264,7 +1264,7 @@ impl ExtensionsSandboxPosture {
     }
 }
 
-/// Collect the `http`/`sse` MCP egress hostnames declared by the resolved Extra
+/// Collect the `http`/`sse` MCP egress hostnames declared by the resolved Extension
 /// set (EX8). Only these host transports make outbound network connections the
 /// agent runtime performs itself; `stdio`/`local` MCP servers are local
 /// subprocesses and contribute no egress host. Duplicates are removed while
@@ -1298,7 +1298,7 @@ pub fn declared_egress_hosts(resolved: &[ResolvedExtension]) -> Vec<String> {
 /// Returns `None` for a URL without an authority component.
 ///
 /// Shared with the EG3 base-egress-allowlist assembly in `agent::start`, which
-/// admits the agent's own LLM endpoint host the same way an Extra-declared MCP
+/// admits the agent's own LLM endpoint host the same way an Extension-declared MCP
 /// host is admitted.
 pub(crate) fn egress_host_from_url(url: &str) -> Option<String> {
     // Strip scheme.
@@ -1318,23 +1318,23 @@ pub(crate) fn egress_host_from_url(url: &str) -> Option<String> {
 }
 
 /// Determine the effective trust tier for a launch from the per-scope
-/// `[extensions] default` history, the resolved effective set, and each Extra's
+/// `[extensions] default` history, the resolved effective set, and each Extension's
 /// on-disk **publisher provenance** (D3).
 ///
-/// Two independent signals classify an Extra as third-party; the tier is the
+/// Two independent signals classify an Extension as third-party; the tier is the
 /// **more suspicious** of the two (security-monotonic — a signal can only ever
-/// RAISE suspicion, never downgrade a third-party Extra to first-party):
+/// RAISE suspicion, never downgrade a third-party Extension to first-party):
 ///
-/// 1. **Config scope** (EX7): an Extra introduced by an untrusted workspace scope
+/// 1. **Config scope** (EX7): an Extension introduced by an untrusted workspace scope
 ///    (`repo`/`repo-user`) is third-party.
-/// 2. **Store provenance** (D3): an Extra whose `.provenance.toml` sidecar records
+/// 2. **Store provenance** (D3): an Extension whose `.provenance.toml` sidecar records
 ///    an UNSIGNED / unknown-publisher install (a local `--from` add) is
-///    third-party *even in a trusted scope* — a user can add an unsigned Extra at
+///    third-party *even in a trusted scope* — a user can add an unsigned Extension at
 ///    the user scope, and its declared capabilities are vouched for by no
 ///    publisher key. A signature-verified **known-publisher** install stays
 ///    first-party when a trusted scope introduced it.
 ///
-/// Truth table (per Extra → tier contribution):
+/// Truth table (per Extension → tier contribution):
 ///
 /// | config scope        | provenance sidecar        | tier        |
 /// |---------------------|---------------------------|-------------|
@@ -1343,16 +1343,16 @@ pub(crate) fn egress_host_from_url(url: &str) -> Option<String> {
 /// | trusted             | unsigned                  | ThirdParty  |
 /// | trusted             | missing (—)               | FirstParty  |
 ///
-/// **Secure default for MISSING provenance.** A pre-existing / hand-placed Extra
+/// **Secure default for MISSING provenance.** A pre-existing / hand-placed Extension
 /// with no sidecar preserves the EX7 config-scope signal: it does *not*
-/// independently raise suspicion (so a trusted-scope hand-placed Extra stays
+/// independently raise suspicion (so a trusted-scope hand-placed Extension stays
 /// first-party, unchanged from EX7), but it also does *not* rescue an
-/// untrusted-scope Extra to first-party. Only a *positively recorded*
-/// known-publisher install keeps a trusted-scope Extra first-party; missing
+/// untrusted-scope Extension to first-party. Only a *positively recorded*
+/// known-publisher install keeps a trusted-scope Extension first-party; missing
 /// provenance is treated as unknown and never silently upgraded to
 /// known-publisher.
 ///
-/// If ANY effective Extra is third-party, the whole session takes the
+/// If ANY effective Extension is third-party, the whole session takes the
 /// third-party posture (fail-safe: the stricter posture wins).
 pub fn trust_tier_for_launch(
     per_scope: &[(Scope, Vec<String>)],
@@ -1375,7 +1375,7 @@ pub fn trust_tier_for_launch(
         .collect();
 
     let any_third_party = resolved.iter().any(|item| {
-        // Signal 1: an untrusted config scope introduced this Extra.
+        // Signal 1: an untrusted config scope introduced this Extension.
         if untrusted_names.contains(&ref_name(&item.reference)) {
             return true;
         }
@@ -1396,7 +1396,7 @@ pub fn trust_tier_for_launch(
     }
 }
 
-/// Materialize the resolved Extras and then run the credential-injection step,
+/// Materialize the resolved Extensions and then run the credential-injection step,
 /// **tearing down the just-materialized artifacts if injection fails** so a
 /// fail-closed launch never leaves the non-secret skill / MCP artifacts on disk.
 ///
@@ -1436,7 +1436,7 @@ pub fn materialize_apply_and_inject(
     )
 }
 
-/// Like [`materialize_apply_and_inject`], but threads the per-Extra **option
+/// Like [`materialize_apply_and_inject`], but threads the per-Extension **option
 /// override map** (EX12/EX13) into the translator so option values reach the
 /// materialized artifacts. `session_id` is the launch's session, recorded on
 /// each approval proposal a connector's gateway holds (`--session`). `broker`
@@ -1579,7 +1579,7 @@ fn declared_services(resolved: &[ResolvedExtension]) -> Result<DeclaredServices>
         for credential in &item.extra.manifest.credentials {
             match services.get(&credential.name) {
                 Some(existing) if existing != &credential.service => bail!(
-                    "Extra credential '{}' is declared under different vault services ({} and \
+                    "Extension credential '{}' is declared under different vault services ({} and \
                      {}) by the Extensions of this launch; refusing to guess which one to inject",
                     credential.name,
                     existing.as_deref().unwrap_or("any"),
@@ -1637,7 +1637,7 @@ fn resolve_declared_credential_placeholders(
 /// none ([`launch_needs_vault`] said it would not).
 fn no_vault_for(name: &str) -> anyhow::Error {
     anyhow!(
-        "Extra credential '{name}' needs the vault, and this launch opened none \
+        "Extension credential '{name}' needs the vault, and this launch opened none \
          (fail-closed: refusing to launch with a missing secret)"
     )
 }
@@ -1658,7 +1658,7 @@ fn open_declared_secret(vault: &mut Vault, name: &str, service: Option<&str>) ->
         .map_err(|e| anyhow!("listing vault service credentials: {e}"))?;
     if !ids.contains(&ah_vault::svc_object_id(name, service)) {
         bail!(
-            "Extra credential '{name}' (service '{service}') is not present in the vault: run \
+            "Extension credential '{name}' (service '{service}') is not present in the vault: run \
              `ah credentials add --service {service} --credential {name}` \
              (fail-closed: refusing to launch with a missing secret)"
         );
@@ -1703,12 +1703,12 @@ fn open_service_secret_by_name(vault: &mut Vault, name: &str) -> Result<String> 
 
     match matches.len() {
         0 => bail!(
-            "Extra credential '{name}' is not present in the vault \
+            "Extension credential '{name}' is not present in the vault \
              (fail-closed: refusing to launch with a missing secret)"
         ),
         1 => Ok(matches.into_iter().next().expect("exactly one match")),
         n => bail!(
-            "Extra credential '{name}' is ambiguous: {n} vault service credentials share that \
+            "Extension credential '{name}' is ambiguous: {n} vault service credentials share that \
              name — disambiguate before launch"
         ),
     }
@@ -1719,8 +1719,8 @@ fn open_service_secret_by_name(vault: &mut Vault, name: &str) -> Result<String> 
 // --------------------------------------------------------------------------
 
 /// The `keyring` service name under which the launch-time keychain injector
-/// stores `inject_as = { keychain = … }` Extra secrets in the OS keystore.
-/// Distinct from `ah-vault`'s `agent-harbor-vault` service so Extra session
+/// stores `inject_as = { keychain = … }` Extension secrets in the OS keystore.
+/// Distinct from `ah-vault`'s `agent-harbor-vault` service so Extension session
 /// secrets never collide with the vault's own RUK entries.
 const EXTRAS_KEYCHAIN_SERVICE: &str = "agent-harbor-extras-session";
 
@@ -1768,7 +1768,7 @@ pub struct CredentialInjection {
     pub secrets: Vec<InjectedSecret>,
 }
 
-/// Resolve **every** credential target the resolved Extras declare from the
+/// Resolve **every** credential target the resolved Extensions declare from the
 /// (unlocked) vault, fail-closed:
 ///
 /// - `inject_as = { env = NAME }` — replace the `ah-extra-credential:<name>`
@@ -2004,7 +2004,7 @@ impl SessionKeychain {
         if os_keystore_reachable() {
             tracing::debug!(
                 target: "ah::agent::extensions",
-                "Extras keychain injector using the OS keystore backend"
+                "Extensions keychain injector using the OS keystore backend"
             );
             SessionKeychain::Os
         } else {
@@ -2012,7 +2012,7 @@ impl SessionKeychain {
             tracing::debug!(
                 target: "ah::agent::extensions",
                 dir = %dir.display(),
-                "No OS keystore reachable; Extras keychain injector using the file-backed session \
+                "No OS keystore reachable; Extensions keychain injector using the file-backed session \
                  keystore fallback under the isolated home"
             );
             SessionKeychain::File { dir }
@@ -2065,7 +2065,7 @@ fn session_keystore_filename(entry: &str) -> String {
 
 /// Whether a usable OS keystore is currently reachable: a default `keyring-core`
 /// store must be installed and accept a throwaway round-trip. Mirrors
-/// `ah-vault`'s `os_keychain_available`, but on the Extras service so it never
+/// `ah-vault`'s `os_keychain_available`, but on the Extensions service so it never
 /// touches a vault entry. A misconfigured / absent store reports unavailable so
 /// the injector falls back to the file-backed session keystore rather than
 /// failing the launch.
@@ -2106,7 +2106,7 @@ fn teardown_injected_secret(secret: &InjectedSecret) -> Result<()> {
     }
 }
 
-/// RAII guard that tears down materialized Extra artifacts when dropped
+/// RAII guard that tears down materialized Extension artifacts when dropped
 /// (session end), mirroring the sudo-broker guard. Secret exposure ends when the
 /// child env exits; this removes the on-disk skill/MCP artifacts so no stale
 /// files are left behind.
@@ -2203,12 +2203,12 @@ impl ExtensionsTeardownGuard {
                 Ok(removed) => tracing::info!(
                     target: "ah::agent::extensions",
                     removed = removed.len(),
-                    "Extras teardown removed materialized artifacts"
+                    "Extensions teardown removed materialized artifacts"
                 ),
                 Err(error) => tracing::warn!(
                     target: "ah::agent::extensions",
                     error = %error,
-                    "Extras teardown failed to remove materialized artifacts"
+                    "Extensions teardown failed to remove materialized artifacts"
                 ),
             }
         }
@@ -2221,7 +2221,7 @@ impl ExtensionsTeardownGuard {
                 Err(error) => tracing::warn!(
                     target: "ah::agent::extensions",
                     error = %error,
-                    "Extras teardown failed to remove an injected credential secret"
+                    "Extensions teardown failed to remove an injected credential secret"
                 ),
             }
         }
@@ -2230,7 +2230,7 @@ impl ExtensionsTeardownGuard {
                 target: "ah::agent::extensions",
                 removed = removed_secrets,
                 total = secrets.len(),
-                "Extras teardown removed injected credential secrets"
+                "Extensions teardown removed injected credential secrets"
             );
         }
     }
@@ -2249,7 +2249,7 @@ impl Drop for ExtensionsTeardownGuard {
     }
 }
 
-/// One per-role materialization (EX14): the role's effective Extra set translated
+/// One per-role materialization (EX14): the role's effective Extension set translated
 /// and written to its own role-scoped root, so a session-loop sub-agent / review
 /// role runs with `UNION(task session set, role set) \ role.without`.
 pub struct RoleMaterialization {
@@ -2263,20 +2263,20 @@ pub struct RoleMaterialization {
     pub artifacts: Vec<MaterializedArtifact>,
 }
 
-/// Translate + materialize one role's **effective Extra set** under a role-scoped
+/// Translate + materialize one role's **effective Extension set** under a role-scoped
 /// root (EX14 per-role fan-out on the local executor).
 ///
 /// `effective_refs` is the role's resolved effective set (the EX14
 /// `UNION(task session-affecting set, eligible role set) \ role.without`,
 /// produced by [`ah_extensions::role::resolve_role_extensions`]). Each reference is
-/// loaded from `store`, translated for `(agent, version)` with the per-Extra
+/// loaded from `store`, translated for `(agent, version)` with the per-Extension
 /// `option_overrides` threaded in (so `${options.<key>}` reaches the role's
 /// artifacts too), confinement-checked, and written under
 /// `<root>/.ah/roles/<role>`. The returned [`RoleMaterialization`] is pushed onto
 /// the session's [`ExtensionsTeardownGuard`] so the role artifacts are torn down with
 /// the session.
 ///
-/// Fails closed on a missing / unresolvable Extra or a confinement violation,
+/// Fails closed on a missing / unresolvable Extension or a confinement violation,
 /// leaving nothing materialized for the role (mirroring the task-set path).
 pub fn materialize_role_extensions(
     role: &str,
@@ -2293,12 +2293,14 @@ pub fn materialize_role_extensions(
         let name = ref_name(reference);
         let dir = store.extra_dir(&name).ok_or_else(|| {
             anyhow!(
-                "refusing to materialize role '{role}': Extra '{reference}' is not available \
+                "refusing to materialize role '{role}': Extension '{reference}' is not available \
                  (no source directory found) (fail-closed)"
             )
         })?;
         let extra = load_extension(&dir).with_context(|| {
-            format!("refusing to materialize role '{role}': Extra '{reference}' is unresolvable")
+            format!(
+                "refusing to materialize role '{role}': Extension '{reference}' is unresolvable"
+            )
         })?;
         resolved.push(ResolvedExtension {
             reference: reference.clone(),
@@ -2314,14 +2316,17 @@ pub fn materialize_role_extensions(
     let outcome =
         extensions_translate::translate_with_options(&sources, agent, version, option_overrides)
             .with_context(|| {
-                format!("translating {} Extra(s) for role '{role}'", resolved.len())
+                format!(
+                    "translating {} Extension(s) for role '{role}'",
+                    resolved.len()
+                )
             })?;
     confine_to_declared_capabilities(&resolved, &outcome)?;
 
     let root = task_root.join(".ah").join("roles").join(role);
     let artifacts = extensions_translate::materialize(&outcome, &root).with_context(|| {
         format!(
-            "materializing role '{role}' Extras under {}",
+            "materializing role '{role}' Extensions under {}",
             root.display()
         )
     })?;
@@ -2338,7 +2343,7 @@ pub fn materialize_role_extensions(
 // Effective-set provenance (audit)
 // --------------------------------------------------------------------------
 
-/// Audit record of one Extra's credential-injection facet.
+/// Audit record of one Extension's credential-injection facet.
 #[derive(Clone, Debug, Serialize)]
 pub struct CredentialScopeProvenance {
     /// The credential name (vault lookup key).
@@ -2351,31 +2356,31 @@ pub struct CredentialScopeProvenance {
     pub target: String,
 }
 
-/// Audit record of one effective Extra.
+/// Audit record of one effective Extension.
 #[derive(Clone, Debug, Serialize)]
 pub struct ExtensionProvenanceEntry {
     /// The reference as requested (`name` or `name@version`).
     pub reference: String,
-    /// The Extra name.
+    /// The Extension name.
     pub name: String,
-    /// The Extra's declared version.
+    /// The Extension's declared version.
     pub version: String,
     /// The full `name@version+blake3:<hex>` version identity.
     pub version_identity: String,
-    /// Whether the Extra is privileged (carries credential / MCP / plugin).
+    /// Whether the Extension is privileged (carries credential / MCP / plugin).
     pub privileged: bool,
-    /// The credential scopes injected for this Extra.
+    /// The credential scopes injected for this Extension.
     pub credentials: Vec<CredentialScopeProvenance>,
 }
 
-/// The effective Extra set recorded for a launched session, for audit.
+/// The effective Extension set recorded for a launched session, for audit.
 #[derive(Clone, Debug, Serialize)]
 pub struct ExtensionsProvenance {
     /// The launched agent.
     pub agent: String,
     /// The agent build the translation targeted.
     pub agent_version: String,
-    /// The effective Extras, in launch order.
+    /// The effective Extensions, in launch order.
     pub extras: Vec<ExtensionProvenanceEntry>,
 }
 
@@ -2439,7 +2444,7 @@ impl ExtensionsProvenance {
         }
         let json = serde_json::to_string_pretty(self)?;
         std::fs::write(path, json)
-            .with_context(|| format!("writing Extras provenance to {}", path.display()))?;
+            .with_context(|| format!("writing Extensions provenance to {}", path.display()))?;
         Ok(())
     }
 }
@@ -2449,7 +2454,7 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    /// An in-memory [`ExtensionStore`] backed by a temp dir: each named Extra is
+    /// An in-memory [`ExtensionStore`] backed by a temp dir: each named Extension is
     /// written to `<root>/<name>/extra.toml` (+ payload) so `load_extension` reads a
     /// real directory.
     struct TempStore {
@@ -2465,7 +2470,7 @@ mod tests {
             }
         }
 
-        /// Write an Extra manifest (and, for skills, a payload file) to disk.
+        /// Write an Extension manifest (and, for skills, a payload file) to disk.
         fn add(&mut self, name: &str, manifest: &str) {
             let dir = self.root.join(name);
             std::fs::create_dir_all(&dir).unwrap();
@@ -2546,7 +2551,7 @@ mod tests {
 
         let refs: Vec<&str> = resolved.iter().map(|r| r.reference.as_str()).collect();
         assert_eq!(refs, vec!["alpha", "gamma"], "beta removed, gamma appended");
-        // Every survivor loaded to a real Extra.
+        // Every survivor loaded to a real Extension.
         assert!(resolved.iter().all(|r| r.dir.join("extra.toml").is_file()));
     }
 
@@ -2578,7 +2583,7 @@ mod tests {
     }
 
     /// The launch resolver fails closed when the monotonic policy floor withholds
-    /// an Extra a lower-trust (repo) scope tried to self-grant: it returns a clear
+    /// an Extension a lower-trust (repo) scope tried to self-grant: it returns a clear
     /// error, and — because resolution never touches the vault — performs NO
     /// credential injection and does NOT open the vault. (Unit half of the EX4
     /// `verify_launch_fails_closed_on_withheld_extra` verification.)
@@ -2605,18 +2610,18 @@ mod tests {
         }
 
         let mut store = TempStore::new(temp.path().to_path_buf());
-        // Privileged Extra carrying a credential the repo tries to self-grant.
+        // Privileged Extension carrying a credential the repo tries to self-grant.
         store.add(
             "sneaky-cred",
             &credential_manifest("sneaky-cred", "EXFIL_TOKEN"),
         );
 
-        // Repo (untrusted workspace) scope grants the privileged Extra; no trusted
+        // Repo (untrusted workspace) scope grants the privileged Extension; no trusted
         // scope permits it ⇒ the floor clamps it ⇒ the launch fails closed.
         let per_scope = vec![(Scope::Repo, v(&["sneaky-cred"]))];
         let result = resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty());
 
-        let err = result.expect_err("withheld privileged Extra must fail the launch closed");
+        let err = result.expect_err("withheld privileged Extension must fail the launch closed");
         let message = format!("{err:#}");
         assert!(
             message.contains("withheld by the monotonic policy floor"),
@@ -2645,12 +2650,12 @@ mod tests {
         )
     }
 
-    /// EX9 — a paid Extra (declares a `[pricing]` sku) is REFUSED fail-closed
+    /// EX9 — a paid Extension (declares a `[pricing]` sku) is REFUSED fail-closed
     /// when the injected `EntitlementSource` is not entitled (or Unknown / no
     /// org), and — crucially, mirroring the EX4 no-partial-injection guarantee —
     /// NOTHING is materialized when the gate refuses (the production launch order
-    /// runs the gate before `materialize_and_apply`). An ENTITLED paid Extra
-    /// proceeds and materializes; a FREE Extra is unaffected regardless of source.
+    /// runs the gate before `materialize_and_apply`). An ENTITLED paid Extension
+    /// proceeds and materializes; a FREE Extension is unaffected regardless of source.
     #[test]
     #[serial_test::parallel(env)]
     fn verify_paid_extra_refused_without_entitlement() {
@@ -2662,7 +2667,7 @@ mod tests {
         let temp = tempfile::TempDir::new().unwrap();
         let mut store = TempStore::new(temp.path().join("extras"));
         std::fs::create_dir_all(temp.path().join("extras")).unwrap();
-        // A PAID, credential-bearing Extra plus a FREE skills-only Extra.
+        // A PAID, credential-bearing Extension plus a FREE skills-only Extension.
         store.add(
             "figma-pro",
             &paid_credential_manifest("figma-pro", "FIGMA_API_KEY", SKU),
@@ -2676,7 +2681,7 @@ mod tests {
         assert_eq!(
             resolved.iter().find(|r| r.reference == "figma-pro").unwrap().extra.paid_sku(),
             Some(SKU),
-            "the paid Extra carries its price SKU"
+            "the paid Extension carries its price SKU"
         );
 
         let root = temp.path().join("workdir");
@@ -2697,7 +2702,7 @@ mod tests {
             )
             .map(|_| ())
         });
-        let err = result.expect_err("an unentitled paid Extra must fail the launch closed");
+        let err = result.expect_err("an unentitled paid Extension must fail the launch closed");
         let message = format!("{err:#}");
         assert!(
             message.contains(SKU),
@@ -2709,7 +2714,7 @@ mod tests {
         );
         assert!(
             !root.join(".mcp.json").exists(),
-            "no MCP artifact was materialized for the refused paid Extra"
+            "no MCP artifact was materialized for the refused paid Extension"
         );
         assert_eq!(
             std::fs::read_dir(&root).unwrap().count(),
@@ -2730,14 +2735,14 @@ mod tests {
         // No configured org fails closed too (cannot establish entitlement).
         assert!(
             gate_paid_extras(&resolved, &deny, None).is_err(),
-            "a paid Extra with no org to check against fails closed"
+            "a paid Extension with no org to check against fails closed"
         );
 
-        // --- ENTITLED: the gate passes and the paid Extra materializes. ---
+        // --- ENTITLED: the gate passes and the paid Extension materializes. ---
         let entitled = InMemoryEntitlementSource::new().grant("acme", SKU);
         let mut config = AgentLaunchConfig::new(&root);
         gate_paid_extras(&resolved, &entitled, Some("acme"))
-            .expect("an entitled paid Extra passes the gate");
+            .expect("an entitled paid Extension passes the gate");
         let materialized = materialize_and_apply(
             &resolved,
             AgentSoftware::Claude,
@@ -2748,7 +2753,7 @@ mod tests {
         .unwrap();
         assert!(
             config.mcp_servers.iter().any(|server| server.name.starts_with("figma")),
-            "the entitled paid Extra's MCP server reached the launch configuration: {:?}",
+            "the entitled paid Extension's MCP server reached the launch configuration: {:?}",
             config.mcp_servers
         );
         assert!(
@@ -2760,11 +2765,11 @@ mod tests {
                 .env_vars
                 .iter()
                 .any(|(k, val)| k == "FIGMA_API_KEY" && val == "ah-extra-credential:figma-pro-pat"),
-            "the entitled paid Extra folded its credential placeholder into the config"
+            "the entitled paid Extension folded its credential placeholder into the config"
         );
         drop(ExtensionsTeardownGuard::new(&materialized));
 
-        // --- FREE Extra unaffected regardless of source: a deny-all source with
+        // --- FREE Extension unaffected regardless of source: a deny-all source with
         // no org still lets a free-only effective set through the gate. ---
         let free_only = resolve_launch_extras(
             &[(Scope::User, v(&["free-notes"]))],
@@ -2775,7 +2780,7 @@ mod tests {
         )
         .unwrap();
         gate_paid_extras(&free_only, &deny, None)
-            .expect("a free Extra (no sku) is never gated on entitlement");
+            .expect("a free Extension (no sku) is never gated on entitlement");
     }
 
     /// The credential placeholder injector replaces `ah-extra-credential:<name>`
@@ -2900,12 +2905,12 @@ mod tests {
         )
         .unwrap();
 
-        // Claude takes the Extra's MCP server through the launch configuration
+        // Claude takes the Extension's MCP server through the launch configuration
         // (the session's own --mcp-config); the workspace file is not touched.
         assert_eq!(
             config.mcp_servers.iter().map(|server| server.name.as_str()).collect::<Vec<_>>(),
             vec!["figma-wireframing-mcp"],
-            "the Extra's MCP server is in the launch configuration"
+            "the Extension's MCP server is in the launch configuration"
         );
         assert_eq!(
             std::fs::read_to_string(root.join(".mcp.json")).unwrap(),
@@ -3080,7 +3085,7 @@ mod tests {
                     root.join(".cursor").join("mcp.json").is_file(),
                     "artifacts materialized before the injection step runs"
                 );
-                bail!("Extra credential 'figma-wireframing-pat' is not present in the vault")
+                bail!("Extension credential 'figma-wireframing-pat' is not present in the vault")
             },
         )
         .expect_err("injection failure must propagate");
@@ -3897,7 +3902,7 @@ mod tests {
     #[serial_test::parallel(env)]
     fn test_file_inject_missing_secret_fails_closed_no_leak() {
         let temp = tempfile::TempDir::new().unwrap();
-        // Vault has a DIFFERENT credential than the one the Extra declares.
+        // Vault has a DIFFERENT credential than the one the Extension declares.
         let vault_dir = temp_vault_with_secret(temp.path(), "miss-pass", "present-pat", "svc", "S");
 
         let resolved = vec![resolved_from_manifest(
@@ -3922,7 +3927,7 @@ mod tests {
         );
     }
 
-    /// EX7 verification: an Extra whose materialization/injection would introduce
+    /// EX7 verification: an Extension whose materialization/injection would introduce
     /// a capability BEYOND its declared manifest is CONFINED (fail-closed, not
     /// materialized) at launch; AND a REVOKED version is REFUSED at launch
     /// (fail-closed). The runtime network-egress denial beyond the coarse
@@ -3991,7 +3996,7 @@ mod tests {
             &root,
             &mut cfg,
         )
-        .expect("a declared-only Extra materializes through the confinement gate");
+        .expect("a declared-only Extension materializes through the confinement gate");
 
         // --- Revocation: a REVOKED version is REFUSED at launch, fail-closed. ---
         let identity = resolved[0].extra.version_identity();
@@ -4003,7 +4008,7 @@ mod tests {
             reason: Some("compromised payload".to_string()),
         });
         let err = resolve_launch_extras(&per_scope, &[], &[], &store, &revocations)
-            .expect_err("a revoked Extra must be refused at launch");
+            .expect_err("a revoked Extension must be refused at launch");
         let chain = format!("{err:#}");
         assert!(
             chain.contains("REVOKED") && chain.contains("compromised payload"),
@@ -4148,7 +4153,7 @@ command = "/usr/bin/tool"
         assert_eq!(egress_host_from_url("https://"), None);
     }
 
-    /// EX7 unit: an Extra introduced by an untrusted (repo) scope makes the
+    /// EX7 unit: an Extension introduced by an untrusted (repo) scope makes the
     /// launch third-party; a purely user-scope set stays first-party.
     #[test]
     #[serial_test::parallel(env)]
@@ -4171,7 +4176,7 @@ command = "/usr/bin/tool"
             TrustTier::FirstParty
         );
 
-        // A repo-scope (untrusted) Extra ⇒ third-party. (Skills-only survives the
+        // A repo-scope (untrusted) Extension ⇒ third-party. (Skills-only survives the
         // floor; the tier signal is the untrusted-scope provenance.)
         let per_scope = vec![
             (Scope::User, v(&["user-extra"])),
@@ -4192,13 +4197,13 @@ command = "/usr/bin/tool"
     /// D3: publisher provenance recorded in the on-disk store factors into the
     /// launch trust tier, security-monotonically:
     ///
-    /// - an UNSIGNED / unknown-publisher Extra (a local `--from` install) is
+    /// - an UNSIGNED / unknown-publisher Extension (a local `--from` install) is
     ///   third-party even when a TRUSTED (user) scope introduced it;
-    /// - a signature-verified KNOWN-PUBLISHER Extra from a trusted scope stays
+    /// - a signature-verified KNOWN-PUBLISHER Extension from a trusted scope stays
     ///   first-party;
-    /// - an untrusted-scope Extra stays third-party regardless of provenance
+    /// - an untrusted-scope Extension stays third-party regardless of provenance
     ///   (a known-publisher sidecar never rescues it — monotonic);
-    /// - a hand-placed Extra with NO sidecar preserves the EX7 config-scope
+    /// - a hand-placed Extension with NO sidecar preserves the EX7 config-scope
     ///   signal (trusted scope ⇒ first-party).
     #[test]
     #[serial_test::parallel(env)]
@@ -4224,7 +4229,7 @@ command = "/usr/bin/tool"
             .unwrap();
         // `nosidecar-extra` intentionally gets no `.provenance.toml`.
 
-        // A known-publisher Extra in the TRUSTED user scope stays first-party.
+        // A known-publisher Extension in the TRUSTED user scope stays first-party.
         let per_scope = vec![(Scope::User, v(&["known-extra"]))];
         let resolved =
             resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
@@ -4235,10 +4240,10 @@ command = "/usr/bin/tool"
                 &resolved
             ),
             TrustTier::FirstParty,
-            "a signature-verified known-publisher Extra in a trusted scope is first-party"
+            "a signature-verified known-publisher Extension in a trusted scope is first-party"
         );
 
-        // An UNSIGNED Extra in the TRUSTED user scope is third-party (D3: provenance
+        // An UNSIGNED Extension in the TRUSTED user scope is third-party (D3: provenance
         // raises suspicion even from a trusted scope).
         let per_scope = vec![(Scope::User, v(&["unsigned-extra"]))];
         let resolved =
@@ -4250,10 +4255,10 @@ command = "/usr/bin/tool"
                 &resolved
             ),
             TrustTier::ThirdParty,
-            "an unsigned Extra is third-party even in a trusted scope"
+            "an unsigned Extension is third-party even in a trusted scope"
         );
 
-        // A hand-placed Extra with NO sidecar in the trusted scope preserves the
+        // A hand-placed Extension with NO sidecar in the trusted scope preserves the
         // EX7 config-scope signal ⇒ first-party (missing ≠ unsigned).
         let per_scope = vec![(Scope::User, v(&["nosidecar-extra"]))];
         let resolved =
@@ -4268,9 +4273,9 @@ command = "/usr/bin/tool"
             "missing provenance preserves the EX7 config-scope signal (trusted ⇒ first-party)"
         );
 
-        // MONOTONIC: a known-publisher Extra introduced by an UNTRUSTED (repo)
+        // MONOTONIC: a known-publisher Extension introduced by an UNTRUSTED (repo)
         // scope stays third-party — provenance never downgrades an untrusted-scope
-        // Extra to first-party.
+        // Extension to first-party.
         let per_scope = vec![(Scope::Repo, v(&["known-extra"]))];
         let resolved =
             resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
@@ -4281,7 +4286,7 @@ command = "/usr/bin/tool"
                 &resolved
             ),
             TrustTier::ThirdParty,
-            "an untrusted-scope Extra stays third-party even with a known-publisher sidecar"
+            "an untrusted-scope Extension stays third-party even with a known-publisher sidecar"
         );
     }
 

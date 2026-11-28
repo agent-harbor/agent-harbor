@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Effective-Extra-set resolution for the CLI launch seam.
+//! Effective-Extension-set resolution for the CLI launch seam.
 //!
 //! The LIVE launch resolution is the **EX12 enablement resolver**
 //! ([`resolve_enablement`]): over the merged `extensions` fragment (EX11 key model

@@ -149,9 +149,9 @@ fn check_metadata(metadata: &cap_std::fs::Metadata, directory: bool) -> Result<(
 
 pub(crate) fn open_root(path: &Path) -> Result<Dir> {
     let root = Dir::open_ambient_dir(path, cap_std::ambient_authority())
-        .with_context(|| format!("open Extra root {}", path.display()))?;
+        .with_context(|| format!("open Extension root {}", path.display()))?;
     check_metadata(
-        &root.dir_metadata().context("inspect Extra root handle")?,
+        &root.dir_metadata().context("inspect Extension root handle")?,
         true,
     )?;
     Ok(root)

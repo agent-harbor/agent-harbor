@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * EX13 — the first SCHEMA-DRIVEN form in the product. This module turns an
- * Extra's `[[options]]` schema (EX10) into a framework-agnostic form model (one
+ * Extension's `[[options]]` schema (EX10) into a framework-agnostic form model (one
  * typed control per option) and validates a candidate option map against it
  * (required + enum + int/bool type constraints), so the WebUI settings dialog,
  * the launch-options dialog, and any other renderer share ONE definition of how

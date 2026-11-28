@@ -439,7 +439,7 @@ fn test_active_proxy_signed_capture_and_security_dimensions() {
             composition_bytes
         );
 
-        // Public mutable Extra is an audit object, never the signed boundary.
+        // Public mutable Extension is an audit object, never the signed boundary.
         let mut audit = load_extension(&src)?;
         audit.manifest.active_proxy_plugins.clear();
         audit.manifest.name = "attacker".into();

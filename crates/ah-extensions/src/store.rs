@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The on-disk Extra store: where an Extra's source tree (`extension.toml`, or
+//! The on-disk Extension store: where an Extension's source tree (`extension.toml`, or
 //! the legacy `extra.toml`, plus its payload) lives, and how a reference name
 //! resolves to its directory.
 //!

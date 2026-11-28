@@ -2,14 +2,14 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * EX13/EX17 — per-task Extras toggle in the launch dialog.
+ * EX13/EX17 — per-task Extensions toggle in the launch dialog.
  *
- * Exercises the `LaunchOptionsModal` per-task Extras section: only
- * `affects_sessions = true` Extras are offered as toggles (a `[[ui_plugins]]`-only
- * Extra is never listed), and toggling one (with a per-task option override)
- * folds it into the structured `extras.with` / `extras.without` carried on the
+ * Exercises the `LaunchOptionsModal` per-task Extensions section: only
+ * `affects_sessions = true` Extensions are offered as toggles (a `[[ui_plugins]]`-only
+ * Extension is never listed), and toggling one (with a per-task option override)
+ * folds it into the structured `extensions.with` / `extensions.without` carried on the
  * task-create request. The projection is the same `ExtensionsRequest` shape the REST
- * `CreateTaskRequest.extras` field consumes.
+ * `CreateTaskRequest.extensions` field consumes.
  */
 
 import { describe, it, expect, vi, afterEach } from 'vitest';
@@ -51,18 +51,18 @@ describe('verify_launch_dialog_per_task_extras_toggle', () => {
     vi.clearAllMocks();
   });
 
-  it('does not offer a [[ui_plugins]]-only Extra as a per-task session toggle', () => {
+  it('does not offer a [[ui_plugins]]-only Extension as a per-task session toggle', () => {
     render(() => (
       <LaunchOptionsModal isOpen={true} onClose={() => {}} onApply={() => {}} extras={OFFERED} />
     ));
 
     expect(screen.getByTestId('extra-toggle-figma-wireframing')).toBeTruthy();
     expect(screen.getByTestId('extra-toggle-spec-review')).toBeTruthy();
-    // The UI-only Extra is filtered out of the per-task toggle list.
+    // The UI-only Extension is filtered out of the per-task toggle list.
     expect(screen.queryByTestId('extra-toggle-dashboard-panel')).toBeNull();
   });
 
-  it('folds a toggled-on Extra + per-task option into the task-create extras.with', () => {
+  it('folds a toggled-on Extension + per-task option into the task-create extensions.with', () => {
     let applied: LaunchOptions | null = null;
     render(() => (
       <LaunchOptionsModal
@@ -73,7 +73,7 @@ describe('verify_launch_dialog_per_task_extras_toggle', () => {
       />
     ));
 
-    // Enable the disabled-by-default Extra, then set its per-task option.
+    // Enable the disabled-by-default Extension, then set its per-task option.
     fireEvent.click(screen.getByTestId('extra-toggle-figma-wireframing'));
     fireEvent.input(screen.getByTestId('extra-option-figma-wireframing-window'), {
       target: { value: '30d' },
@@ -82,13 +82,13 @@ describe('verify_launch_dialog_per_task_extras_toggle', () => {
     fireEvent.click(screen.getByTestId('launch-options-apply'));
 
     expect(applied).not.toBeNull();
-    const extras = applied!.extras;
-    expect(extras.with).toEqual([{ name: 'figma-wireframing', options: { window: '30d' } }]);
+    const extensions = applied!.extensions;
+    expect(extensions.with).toEqual([{ name: 'figma-wireframing', options: { window: '30d' } }]);
     // spec-review stays at its enabled default → no with/without entry.
-    expect(extras.without).toEqual([]);
+    expect(extensions.without).toEqual([]);
   });
 
-  it('records a default-enabled Extra turned off in task-create extras.without', () => {
+  it('records a default-enabled Extension turned off in task-create extensions.without', () => {
     let applied: LaunchOptions | null = null;
     render(() => (
       <LaunchOptionsModal
@@ -99,12 +99,12 @@ describe('verify_launch_dialog_per_task_extras_toggle', () => {
       />
     ));
 
-    // Turn OFF the default-enabled Extra.
+    // Turn OFF the default-enabled Extension.
     fireEvent.click(screen.getByTestId('extra-toggle-spec-review'));
     fireEvent.click(screen.getByTestId('launch-options-apply'));
 
     expect(applied).not.toBeNull();
-    expect(applied!.extras.without).toEqual(['spec-review']);
-    expect(applied!.extras.with).toEqual([]);
+    expect(applied!.extensions.without).toEqual(['spec-review']);
+    expect(applied!.extensions.with).toEqual([]);
   });
 });

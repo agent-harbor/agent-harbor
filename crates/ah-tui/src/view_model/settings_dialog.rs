@@ -115,10 +115,10 @@ pub enum SettingsTab {
     AgentSettings,
     /// Active agents and models selection
     ActiveAgents,
-    /// Per-scope Extras default-set editor (EX17): the TUI mirror of the WebUI
-    /// per-scope Extras default editors, driven by the `extensions_defaults`
+    /// Per-scope Extensions default-set editor (EX17): the TUI mirror of the WebUI
+    /// per-scope Extensions default editors, driven by the `extensions_defaults`
     /// view-model (scope picker + enabled set + disabled badges).
-    Extras,
+    Extensions,
     /// Commercial team-management surface (Org-Team OT7): the TUI mirror of the
     /// WebUI `<PlatformOnly feature="teams">` team admin. Lists the org's teams
     /// with per-team roster expansion + create/rename/delete/add/role/remove
@@ -135,7 +135,7 @@ impl SettingsTab {
             SettingsTab::KeyboardShortcuts => "Keyboard Shortcuts",
             SettingsTab::AgentSettings => "Agent Settings",
             SettingsTab::ActiveAgents => "Active Agents",
-            SettingsTab::Extras => "Extras",
+            SettingsTab::Extensions => "Extensions",
             SettingsTab::Teams => "Teams",
         }
     }
@@ -143,7 +143,7 @@ impl SettingsTab {
     /// Get a label that fits inside a tab cell of `cell_width` columns.
     ///
     /// The settings dialog remains usable at an 80-column terminal width,
-    /// where the full labels no longer fit after adding the Extras and Teams
+    /// where the full labels no longer fit after adding the Extensions and Teams
     /// tabs. Reserve one blank column on either side whenever possible so
     /// adjacent labels stay visually distinct.
     pub fn display_name_for_width(&self, cell_width: u16) -> &'static str {
@@ -153,7 +153,7 @@ impl SettingsTab {
             SettingsTab::KeyboardShortcuts => "Shortcuts",
             SettingsTab::AgentSettings => "Agent",
             SettingsTab::ActiveAgents => "Active",
-            SettingsTab::Extras => "Extras",
+            SettingsTab::Extensions => "Extension",
             SettingsTab::Teams => "Teams",
         };
         let minimal_name = match self {
@@ -161,7 +161,7 @@ impl SettingsTab {
             SettingsTab::KeyboardShortcuts => "Key",
             SettingsTab::AgentSettings => "Agt",
             SettingsTab::ActiveAgents => "Act",
-            SettingsTab::Extras => "Ext",
+            SettingsTab::Extensions => "Ext",
             SettingsTab::Teams => "Tms",
         };
 
@@ -178,7 +178,7 @@ impl SettingsTab {
             SettingsTab::KeyboardShortcuts,
             SettingsTab::AgentSettings,
             SettingsTab::ActiveAgents,
-            SettingsTab::Extras,
+            SettingsTab::Extensions,
             SettingsTab::Teams,
         ]
     }
@@ -189,8 +189,8 @@ impl SettingsTab {
             SettingsTab::General => SettingsTab::KeyboardShortcuts,
             SettingsTab::KeyboardShortcuts => SettingsTab::AgentSettings,
             SettingsTab::AgentSettings => SettingsTab::ActiveAgents,
-            SettingsTab::ActiveAgents => SettingsTab::Extras,
-            SettingsTab::Extras => SettingsTab::Teams,
+            SettingsTab::ActiveAgents => SettingsTab::Extensions,
+            SettingsTab::Extensions => SettingsTab::Teams,
             SettingsTab::Teams => SettingsTab::General,
         }
     }
@@ -202,8 +202,8 @@ impl SettingsTab {
             SettingsTab::KeyboardShortcuts => SettingsTab::General,
             SettingsTab::AgentSettings => SettingsTab::KeyboardShortcuts,
             SettingsTab::ActiveAgents => SettingsTab::AgentSettings,
-            SettingsTab::Extras => SettingsTab::ActiveAgents,
-            SettingsTab::Teams => SettingsTab::Extras,
+            SettingsTab::Extensions => SettingsTab::ActiveAgents,
+            SettingsTab::Teams => SettingsTab::Extensions,
         }
     }
 }
@@ -538,7 +538,7 @@ impl ActiveAgentsTabState {
     }
 }
 
-/// Extras settings tab state (EX17).
+/// Extensions settings tab state (EX17).
 ///
 /// Wraps the framework-agnostic [`ExtensionsDefaultEditorState`] view-model (scope
 /// picker + enabled set + EX16 disabled badges) with the ratatui-facing cursor
@@ -551,7 +551,7 @@ pub struct ExtensionsTabState {
     pub editor: crate::view_model::extensions_defaults::ExtensionsDefaultEditorState,
     /// Currently selected row within the enabled-set list.
     pub selected_row: usize,
-    /// Extras the user turned OFF for the selected scope (overlay over the loaded
+    /// Extensions the user turned OFF for the selected scope (overlay over the loaded
     /// enablement, so the EX16 disabled state is preserved).
     pub disabled_by_user: std::collections::BTreeSet<String>,
     /// The `extensions.<name>.enabled` / `extensions.<name>.options.<key>` fragment writes
@@ -560,7 +560,7 @@ pub struct ExtensionsTabState {
     /// The `extensions.<name>.enabled` keys a REMOVE cleared (mirrors
     /// `fragment_key_for_remove`).
     pub pending_removes: Vec<String>,
-    /// The gating notice when the Extras defaults surface is unavailable (no live
+    /// The gating notice when the Extensions defaults surface is unavailable (no live
     /// server / org, or the endpoint is gated). Mirrors `TeamsTabState::notice`.
     pub notice: Option<String>,
     /// A transient one-line status / action-feedback message (load / save errors,
@@ -676,7 +676,7 @@ impl ExtensionsTabState {
         }
     }
 
-    /// Toggle the selected Extra's enablement for the scope, recording the
+    /// Toggle the selected Extension's enablement for the scope, recording the
     /// `extensions.<name>.enabled` (+ `extensions.<name>.options.<key>` on enable)
     /// fragment-key projection the edit writes. EX16 disabled rows (removed from
     /// the catalog) are not user-toggleable and are left untouched.
@@ -691,7 +691,7 @@ impl ExtensionsTabState {
             return false;
         };
         if entry.is_disabled() {
-            // A removed-from-catalog Extra surfaces remediation; it is not a
+            // A removed-from-catalog Extension surfaces remediation; it is not a
             // user-toggleable enablement row.
             return false;
         }
@@ -712,7 +712,7 @@ impl ExtensionsTabState {
         true
     }
 
-    /// Record a per-task/​per-scope option override for the selected Extra,
+    /// Record a per-task/​per-scope option override for the selected Extension,
     /// writing the `extensions.<name>.options.<key>` fragment-key projection.
     /// Returns true when applied.
     pub fn set_selected_option(&mut self, key: &str, value: &str) -> bool {
@@ -746,7 +746,7 @@ pub struct SettingsDialogState {
     pub agent: AgentSettingsTabState,
     /// Active agents tab state
     pub active_agents: ActiveAgentsTabState,
-    /// Extras default-set editor tab state (EX17)
+    /// Extensions default-set editor tab state (EX17)
     pub extras: ExtensionsTabState,
     /// Commercial team-management tab state (OT7). Holds the org's teams +
     /// roster + gating notice; REST access goes through the injectable
@@ -761,7 +761,7 @@ pub struct SettingsDialogState {
     /// the first time the tab is shown and resets this on every tab switch, so
     /// re-entering the tab re-fetches. Not persisted to config.
     pub teams_synced: bool,
-    /// Whether the live dashboard loop has already loaded the Extras tab's per-scope
+    /// Whether the live dashboard loop has already loaded the Extensions tab's per-scope
     /// defaults for the current visit to that tab (EX17). Mirrors `teams_synced`:
     /// the loop lazily loads the effective set the first time the tab is shown and
     /// resets this on every tab switch, so re-entering re-fetches. Not persisted.
@@ -1084,7 +1084,7 @@ impl SettingsDialogState {
     /// Navigate to next tab
     pub fn next_tab(&mut self) {
         self.active_tab = self.active_tab.next();
-        // Re-fetch the Teams / Extras tab's live state the next time it is shown.
+        // Re-fetch the Teams / Extensions tab's live state the next time it is shown.
         self.teams_synced = false;
         self.extras_synced = false;
     }
@@ -1092,7 +1092,7 @@ impl SettingsDialogState {
     /// Navigate to previous tab
     pub fn previous_tab(&mut self) {
         self.active_tab = self.active_tab.previous();
-        // Re-fetch the Teams / Extras tab's live state the next time it is shown.
+        // Re-fetch the Teams / Extensions tab's live state the next time it is shown.
         self.teams_synced = false;
         self.extras_synced = false;
     }
@@ -1129,7 +1129,7 @@ impl SettingsDialogState {
                     self.active_agents.selected_agent -= 1;
                 }
             }
-            SettingsTab::Extras => {
+            SettingsTab::Extensions => {
                 self.extras.select_previous_row();
             }
             SettingsTab::Teams => {
@@ -1175,7 +1175,7 @@ impl SettingsDialogState {
                     self.active_agents.selected_agent += 1;
                 }
             }
-            SettingsTab::Extras => {
+            SettingsTab::Extensions => {
                 let row_count = self.extras.row_count();
                 if row_count > 0 && self.extras.selected_row + 1 < row_count {
                     self.extras.select_next_row();
@@ -1849,7 +1849,7 @@ impl SettingsDialogState {
             SettingsTab::KeyboardShortcuts => self.handle_keyboard_tab_key(key, settings),
             SettingsTab::AgentSettings => self.handle_agent_tab_key(key),
             SettingsTab::ActiveAgents => self.handle_active_agents_tab_key(key),
-            SettingsTab::Extras => self.handle_extras_tab_key(key),
+            SettingsTab::Extensions => self.handle_extras_tab_key(key),
             SettingsTab::Teams => self.handle_teams_tab_key(key),
         }
     }
@@ -2219,12 +2219,12 @@ impl SettingsDialogState {
         }
     }
 
-    /// Handle key events in the Extras default-set editor tab (EX17).
+    /// Handle key events in the Extensions default-set editor tab (EX17).
     ///
     /// - `Left`/`h`, `Right`/`l`: cycle the scope picker (org → team → workspace →
     ///   repo, wrapping), mirroring the `extensions_defaults` view-model.
     /// - `Up`/`k`, `Down`/`j`: move the enabled-set row cursor.
-    /// - `Space`: toggle the selected Extra's enablement for the scope, recording
+    /// - `Space`: toggle the selected Extension's enablement for the scope, recording
     ///   the `extensions.<name>.enabled` (+ `extensions.<name>.options.<key>`) fragment-key
     ///   projection.
     fn handle_extras_tab_key(&mut self, key: &KeyEvent) -> bool {
@@ -2251,7 +2251,7 @@ impl SettingsDialogState {
 
         match key.code {
             KeyCode::Left | KeyCode::Char('h') if key.modifiers.is_empty() => {
-                // Cycle the Extras scope picker backward (org|team|workspace|repo).
+                // Cycle the Extensions scope picker backward (org|team|workspace|repo).
                 self.extras.editor.select_previous_scope();
                 self.extras.selected_row = 0;
                 true
@@ -2327,7 +2327,7 @@ impl SettingsDialogState {
         self.pending_team_intent.take()
     }
 
-    /// Take the pending Extras-tab edit set, if any (EX17). The TUI loop drains this
+    /// Take the pending Extensions-tab edit set, if any (EX17). The TUI loop drains this
     /// each turn and persists it via `extensions_defaults::perform_extras_edits`. Mirrors
     /// `take_pending_team_intent`; here the fragment-key projection accumulated on
     /// `self.extras` is drained into the structured PUT edit set.
@@ -2946,9 +2946,9 @@ mod tests {
             SettingsTab::AgentSettings
         );
         assert_eq!(SettingsTab::AgentSettings.next(), SettingsTab::ActiveAgents);
-        // ActiveAgents → Extras (EX17) → Teams (OT7) → wraps to General.
-        assert_eq!(SettingsTab::ActiveAgents.next(), SettingsTab::Extras);
-        assert_eq!(SettingsTab::Extras.next(), SettingsTab::Teams);
+        // ActiveAgents → Extensions (EX17) → Teams (OT7) → wraps to General.
+        assert_eq!(SettingsTab::ActiveAgents.next(), SettingsTab::Extensions);
+        assert_eq!(SettingsTab::Extensions.next(), SettingsTab::Teams);
         assert_eq!(SettingsTab::Teams.next(), SettingsTab::General);
 
         assert_eq!(SettingsTab::General.previous(), SettingsTab::Teams);

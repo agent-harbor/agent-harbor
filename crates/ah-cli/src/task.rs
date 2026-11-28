@@ -1192,7 +1192,7 @@ impl TaskCreateArgs {
     /// An entry that does not parse is passed through verbatim for the server
     /// to refuse rather than dropped; [`Self::validate_with_extras`] has
     /// already refused it before any side effect on every real run.
-    fn rest_extras_request(&self) -> Option<ah_rest_api_contract::ExtensionsRequest> {
+    fn rest_extensions_request(&self) -> Option<ah_rest_api_contract::ExtensionsRequest> {
         if self.with_extras.is_empty() {
             return None;
         }
@@ -1308,7 +1308,7 @@ impl TaskCreateArgs {
             delivery: None,
             output: self.rest_output_config(),
             task_executor: Some(TaskExecutorRequest::agent_harbor()),
-            extras: self.rest_extras_request(),
+            extensions: self.rest_extensions_request(),
             // Manager consent boundary for this task: carry the resolved
             // `--auto-answer` categories to the server so the loop driver's
             // Manager knows which blocked questions / async feedback / product
@@ -5623,7 +5623,7 @@ kind = "fixture"
 
         // REST request: bare names stay bare, a pin becomes a version, an
         // option suffix becomes the per-task option map.
-        let request = args.rest_extras_request().expect("--with yields an extras request");
+        let request = args.rest_extensions_request().expect("--with yields an extras request");
         assert_eq!(request.with.len(), 3);
         assert_eq!(
             request.with[0],
@@ -5640,7 +5640,7 @@ kind = "fixture"
         );
         assert_eq!(request.with[2].reference(), "legal-suite@1.0.0");
         assert!(
-            base_task_args().rest_extras_request().is_none(),
+            base_task_args().rest_extensions_request().is_none(),
             "no --with, no extras request"
         );
 

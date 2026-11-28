@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! CLI surface for managing Extras — named bundles of skill files + MCP
+//! CLI surface for managing Extensions — named bundles of skill files + MCP
 //! servers + plugins + the credentials they require (milestone EX5).
 //!
 //! The subcommands (`list | info | add | remove | install | publish`) match the
@@ -21,7 +21,7 @@ pub mod site_pack;
 pub use commands::{ExtensionsArgs, ExtensionsCommands};
 pub use options::{OptionsArgs, OptionsScopeArg};
 
-// The Extra store roots and the management service live in `ah-extras` so the
+// The Extension store roots and the management service live in `ah-extras` so the
 // CLI, the launch path, and the REST server share one definition. Re-exported
 // here for the historical `crate::extensions::…` call sites (e.g. the launch path's
 // `AgentStartArgs::extensions_store_roots`).

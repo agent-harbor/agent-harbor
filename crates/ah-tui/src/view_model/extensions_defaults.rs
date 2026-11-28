@@ -1,19 +1,19 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! EX17 — the TUI mirror of the WebUI per-scope Extras **default editors**.
+//! EX17 — the TUI mirror of the WebUI per-scope Extensions **default editors**.
 //!
 //! Mirrors `webui/app/src/routes/(app)/settings.tsx` `ExtensionsDefaultEditors`: a
 //! `tenant`/`team`/`workspace`/`repo` scope picker over a scope's enabled set, with
 //! per-scope option overrides, the EX16 disabled-badge surfacing (never silently
-//! dropping a removed Extra), and the fragment-key projection an add/remove writes
+//! dropping a removed Extension), and the fragment-key projection an add/remove writes
 //! into the `extensions` config fragment (`extensions.<name>.enabled`,
 //! `extensions.<name>.options.<key>`). This is the framework-agnostic view-model the
 //! TUI Agent Settings Tab default-set editor renders; it holds no ratatui state so
 //! it is unit-testable in isolation (see the tests at the bottom).
 //!
 //! See `specs/TUI-PRD.md` §"Agent Settings Tab" and
-//! `specs/Extras-Marketplace-WebUI.md` §"Per-Workspace / Per-Repository
+//! `specs/Extensions-Marketplace-WebUI.md` §"Per-Workspace / Per-Repository
 //! Default Editors".
 
 use ah_rest_api_contract::{
@@ -107,12 +107,12 @@ impl ExtensionDefaultsScope {
 /// One enabled-set row's state, mirroring the REST `ExtensionEnablementEntry.state`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExtensionEntryState {
-    /// The Extra is enabled at this scope.
+    /// The Extension is enabled at this scope.
     Enabled,
-    /// The Extra was removed from the offered catalog (EX16): surfaced as a
+    /// The Extension was removed from the offered catalog (EX16): surfaced as a
     /// disabled badge/card with its reason + remediation, never silently dropped.
     Disabled {
-        /// Why the Extra was disabled (`extensions.<name>.disabled-reason`).
+        /// Why the Extension was disabled (`extensions.<name>.disabled-reason`).
         reason: Option<String>,
         /// The remediation text/markdown to show (`remediation-file` resolved
         /// markdown when present, else the inline `remediation` string).
@@ -120,10 +120,10 @@ pub enum ExtensionEntryState {
     },
 }
 
-/// One entry of a scope's enabled Extra set with its per-scope option overrides.
+/// One entry of a scope's enabled Extension set with its per-scope option overrides.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtensionDefaultEntry {
-    /// The Extra name.
+    /// The Extension name.
     pub name: String,
     /// Human-readable title (falls back to the name in the picker).
     pub title: Option<String>,
@@ -145,11 +145,11 @@ impl ExtensionDefaultEntry {
     }
 }
 
-/// A disabled-Extra badge the TUI renders in place of a live row (EX16 mirror of
+/// A disabled-Extension badge the TUI renders in place of a live row (EX16 mirror of
 /// the WebUI `buildDisabledCard`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DisabledBadge {
-    /// The Extra name.
+    /// The Extension name.
     pub name: String,
     /// The title (falls back to the name).
     pub title: String,
@@ -165,7 +165,7 @@ pub struct DisabledBadge {
 pub struct ExtensionsDefaultEditorState {
     /// The currently selected scope.
     pub scope: Option<ExtensionDefaultsScope>,
-    /// The Extras enabled AT the selected scope (with per-scope options + state).
+    /// The Extensions enabled AT the selected scope (with per-scope options + state).
     pub entries: Vec<ExtensionDefaultEntry>,
     /// The computed effective UNION(org, team, workspace, repo) presented read-only.
     pub effective: Vec<String>,
@@ -195,7 +195,7 @@ impl ExtensionsDefaultEditorState {
         self.scope = Some(self.scope.unwrap_or(ExtensionDefaultsScope::Org).previous());
     }
 
-    /// The enabled (non-disabled) Extra names at this scope.
+    /// The enabled (non-disabled) Extension names at this scope.
     pub fn enabled_names(&self) -> Vec<&str> {
         self.entries
             .iter()
@@ -204,7 +204,7 @@ impl ExtensionsDefaultEditorState {
             .collect()
     }
 
-    /// The disabled badges (EX16) — one per removed-from-catalog Extra still in the
+    /// The disabled badges (EX16) — one per removed-from-catalog Extension still in the
     /// set, surfaced with its remediation instead of being silently dropped.
     pub fn disabled_badges(&self) -> Vec<DisabledBadge> {
         self.entries
@@ -250,7 +250,7 @@ pub fn fragment_key_for_remove(name: &str) -> String {
 // EX17 — the live `ExtensionsApi` seam (mirror of `team_management::TeamApi`)
 // =============================================================================
 //
-// The Extras tab loads + persists per-scope defaults against a real server the
+// The Extensions tab loads + persists per-scope defaults against a real server the
 // same way the Teams tab loads + edits teams: through an injectable async seam
 // backed by `ah_rest_client::RestClient` in production and a fake in tests. Key
 // handling stays synchronous (it accumulates the `extensions.<name>.enabled` /
@@ -258,11 +258,11 @@ pub fn fragment_key_for_remove(name: &str) -> String {
 // the pair of free functions ([`extras_refresh`] / [`perform_extras_edits`]) the
 // dashboard loop and tests drive.
 
-/// The concise gating notice shown when the Extras defaults surface is not
+/// The concise gating notice shown when the Extensions defaults surface is not
 /// available (no live server / org context, or the endpoint is gated). Mirrors
 /// the Teams tab's `TEAM_UNAVAILABLE_NOTICE`.
 pub const EXTRAS_UNAVAILABLE_NOTICE: &str =
-    "Extras defaults require a running server with an org context.";
+    "Extensions defaults require a running server with an org context.";
 
 /// Error surfaced by the [`ExtensionsApi`] seam. `Unavailable` is the graceful-gating
 /// signal (endpoint gated/absent — 403/404/501 — or no server/org context) and
@@ -270,7 +270,7 @@ pub const EXTRAS_UNAVAILABLE_NOTICE: &str =
 /// failure surfaced on the status line without hiding the tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExtensionsApiError {
-    /// The Extras defaults surface is not available for this deployment / caller.
+    /// The Extensions defaults surface is not available for this deployment / caller.
     Unavailable(String),
     /// A transient / unexpected error performing the request.
     Other(String),
@@ -297,7 +297,7 @@ impl From<ah_rest_client::RestClientError> for ExtensionsApiError {
     }
 }
 
-/// The async seam the Extras tab drives. Backed by `ah_rest_client::RestClient` in
+/// The async seam the Extensions tab drives. Backed by `ah_rest_client::RestClient` in
 /// production (the impl below) and a fake in tests. Each method maps 1:1 onto the
 /// typed `ah-rest-client` extras method — no reimplemented HTTP.
 #[async_trait]
@@ -312,7 +312,7 @@ pub trait ExtensionsApi: Send + Sync {
         scope_key: Option<String>,
     ) -> Result<ExtensionDefaultsResponse, ExtensionsApiError>;
 
-    /// Add/remove Extras at a scope (removals win), each add carrying its
+    /// Add/remove Extensions at a scope (removals win), each add carrying its
     /// per-scope option overrides, and return the updated view.
     async fn set_extra_defaults(
         &self,
@@ -380,14 +380,14 @@ impl ExtensionsApi for ah_rest_client::RestClient {
 }
 
 /// The structured add/remove edit set a `PUT /api/v1/extensions/defaults` takes,
-/// reconstructed from the accumulated fragment-key projection. This is the Extras
+/// reconstructed from the accumulated fragment-key projection. This is the Extensions
 /// analog of `team_management::TeamIntent` — the discrete async action the loop
 /// drains and performs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExtensionsEdits {
-    /// Extras to add to (or update in) the scope's enabled set, with options.
+    /// Extensions to add to (or update in) the scope's enabled set, with options.
     pub add: Vec<ExtensionsWithEntry>,
-    /// Extra names to remove from the scope's enabled set.
+    /// Extension names to remove from the scope's enabled set.
     pub remove: Vec<String>,
 }
 
@@ -400,7 +400,7 @@ impl ExtensionsEdits {
 
 /// Reconstruct the structured [`ExtensionsEdits`] a PUT takes from the accumulated
 /// `extensions.<name>.enabled` / `extensions.<name>.options.<key>` fragment-key projection
-/// the Extras tab keybindings produce. Adds are grouped by Extra name (first-seen
+/// the Extensions tab keybindings produce. Adds are grouped by Extension name (first-seen
 /// order) with their option overrides; removes are the names whose `enabled` key
 /// was cleared. When a name is BOTH re-enabled and removed in the same batch (a
 /// toggle-off-then-on), the add supersedes so the PUT reflects the user's final
@@ -455,7 +455,7 @@ pub fn pending_edits_to_intent(
         if let Some(name) = key.strip_prefix("extensions.").and_then(|r| r.strip_suffix(".enabled"))
         {
             let name = name.to_string();
-            // The final re-enable supersedes an earlier remove of the same Extra.
+            // The final re-enable supersedes an earlier remove of the same Extension.
             if !added.contains(&name) && !remove.contains(&name) {
                 remove.push(name);
             }
@@ -473,7 +473,7 @@ pub async fn extras_refresh(state: &mut ExtensionsTabState, api: &dyn Extensions
         Ok(resp) => state.apply_defaults(scope, resp),
         Err(ExtensionsApiError::Unavailable(_)) => state.apply_gated(),
         Err(ExtensionsApiError::Other(e)) => {
-            state.status = Some(format!("Failed to load Extras defaults: {e}"))
+            state.status = Some(format!("Failed to load Extensions defaults: {e}"))
         }
     }
 }
@@ -488,12 +488,12 @@ pub async fn perform_extras_edits(
     let scope = state.editor.scope.unwrap_or(ExtensionDefaultsScope::Org);
     match api.set_extra_defaults(intent.add, intent.remove, scope, None).await {
         Ok(_) => {
-            state.status = Some("Extras defaults updated".to_string());
+            state.status = Some("Extensions defaults updated".to_string());
             extras_refresh(state, api).await;
         }
         Err(ExtensionsApiError::Unavailable(_)) => state.apply_gated(),
         Err(ExtensionsApiError::Other(e)) => {
-            state.status = Some(format!("Failed to update Extras defaults: {e}"))
+            state.status = Some(format!("Failed to update Extensions defaults: {e}"))
         }
     }
 }
@@ -549,7 +549,7 @@ mod tests {
     }
 
     /// A fake [`ExtensionsApi`] serving a scripted in-memory scope + recording calls, so
-    /// the Extras tab is exercised without a live server. `unavailable` reports the
+    /// the Extensions tab is exercised without a live server. `unavailable` reports the
     /// surface as gated (drives the notice).
     #[derive(Default, Clone)]
     struct FakeExtensionsApi {
@@ -655,7 +655,7 @@ mod tests {
     #[test]
     fn toggle_off_then_on_supersedes_the_remove() {
         // A toggle-off-then-on records BOTH a remove and a re-enable of the same
-        // Extra; the add must win so the removals-win server rule doesn't clobber it.
+        // Extension; the add must win so the removals-win server rule doesn't clobber it.
         let edits = vec![(
             "extensions.figma-wireframing.enabled".to_string(),
             "true".to_string(),
@@ -781,7 +781,7 @@ mod tests {
             ],
         );
 
-        // The disabled Extra is NOT offered as an enabled row …
+        // The disabled Extension is NOT offered as an enabled row …
         assert_eq!(state.enabled_names(), vec!["figma-wireframing"]);
         // … but it is surfaced as a badge with its remediation (never dropped).
         let badges = state.disabled_badges();

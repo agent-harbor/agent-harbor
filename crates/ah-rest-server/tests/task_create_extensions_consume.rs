@@ -68,7 +68,7 @@ static ORG_SCOPE: std::sync::LazyLock<ah_local_db::SessionConfigScope> =
         repo_key: None,
     });
 
-/// Write a plain skill-only Extra `name` into the store root.
+/// Write a plain skill-only Extension `name` into the store root.
 fn write_plain_extra(root: &Path, name: &str) {
     let dir = root.join(name);
     std::fs::create_dir_all(&dir).unwrap();
@@ -87,7 +87,7 @@ fn write_plain_extra(root: &Path, name: &str) {
     .unwrap();
 }
 
-/// Write an Extra `name` whose skill interpolates a `greeting` option (default
+/// Write an Extension `name` whose skill interpolates a `greeting` option (default
 /// `hello`), so a per-task override is observable in the materialized artifact.
 fn write_option_extra(root: &Path, name: &str) {
     let dir = root.join(name);
@@ -133,7 +133,7 @@ async fn verify_task_create_consumes_structured_extras_and_roles() {
     let tmp = tempfile::tempdir().unwrap();
     let store_root = tmp.path().join("store");
     std::fs::create_dir_all(&store_root).unwrap();
-    // The session-affecting Extras available to the task + role.
+    // The session-affecting Extensions available to the task + role.
     write_plain_extra(&store_root, "alpha");
     write_option_extra(&store_root, "delta");
     write_plain_extra(&store_root, "gamma");
@@ -634,7 +634,7 @@ fn connector_task_request(
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
         task_executor: None,
-        extras: Some(ExtensionsRequest {
+        extensions: Some(ExtensionsRequest {
             with: vec![ExtensionsWithEntry::name(connector)],
             ..ExtensionsRequest::default()
         }),

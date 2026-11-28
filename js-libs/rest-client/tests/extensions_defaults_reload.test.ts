@@ -102,7 +102,7 @@ describe('verify_extensions_defaults_and_reload_round_trip', () => {
             {
               name: 'old-metrics',
               reason: 'removed-from-catalog',
-              remediation: 'Install the replacement Extra.',
+              remediation: 'Install the replacement Extension.',
               remediationFile: 'ah-db://acme/old-metrics',
             },
           ],

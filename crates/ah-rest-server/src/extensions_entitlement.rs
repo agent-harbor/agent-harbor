@@ -1,12 +1,12 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! EX9 — the PRODUCTION [`EntitlementSource`] for paid Extras on the **REST
+//! EX9 — the PRODUCTION [`EntitlementSource`] for paid Extensions on the **REST
 //! server** materialization path.
 //!
 //! When the REST task-creation seam consumes a structured `ExtensionsRequest` and
 //! materializes it server-side ([`crate::extensions_consume::consume_task_extras`]),
-//! a PAID Extra (one declaring a `[pricing]` `sku`) must clear the platform
+//! a PAID Extension (one declaring a `[pricing]` `sku`) must clear the platform
 //! entitlement gate before it is materialized — exactly as the local `ah-cli`
 //! launch path does. This module is the server's real, injectable production
 //! [`EntitlementSource`]: a thin HTTP client for the platform entitlement
@@ -23,14 +23,14 @@
 //!
 //! ## Fail-closed posture
 //!
-//! - A **free** Extra (no `[pricing]` sku) is never checked (see the resolver's
+//! - A **free** Extension (no `[pricing]` sku) is never checked (see the resolver's
 //!   EX9 clamp) and always passes.
-//! - A **paid** Extra consults this source. When no platform base URL is
+//! - A **paid** Extension consults this source. When no platform base URL is
 //!   configured (OSS / local deployments where `platform.billing-service-url` is
 //!   unset), every query resolves to [`EntitlementDecision::Unknown`] and the
-//!   gate REFUSES — so a paid Extra can never be materialized on a deployment
+//!   gate REFUSES — so a paid Extension can never be materialized on a deployment
 //!   with no entitlement backend. Only a positively `entitled: true` answer from
-//!   a reachable platform lets a paid Extra through.
+//!   a reachable platform lets a paid Extension through.
 
 use std::time::Duration;
 
@@ -54,7 +54,7 @@ pub const PLATFORM_TOKEN_ENV: &str = "AH_PLATFORM_TOKEN";
 /// [`EntitlementSource::is_entitled`] is a synchronous trait method invoked from
 /// inside the executor's async materialization task, and `ureq` (unlike
 /// `reqwest::blocking`) carries no nested tokio runtime, so it is safe to call
-/// there. Only a PAID Extra ever triggers a network call (free Extras never
+/// there. Only a PAID Extension ever triggers a network call (free Extensions never
 /// consult the source), so the blocking call is rare.
 pub struct PlatformEntitlementSource {
     base_url: Option<String>,
@@ -90,7 +90,7 @@ impl EntitlementSource for PlatformEntitlementSource {
     fn is_entitled(&self, org: &str, sku: &str) -> Result<EntitlementDecision> {
         let Some(url) = self.url_for(org, sku) else {
             return Ok(EntitlementDecision::Unknown {
-                reason: "no platform billing-service-url configured; paid-Extra entitlement \
+                reason: "no platform billing-service-url configured; paid-Extension entitlement \
                          backend (PM1) unreachable"
                     .to_string(),
             });
@@ -134,9 +134,9 @@ pub fn platform_token_from_env() -> Option<String> {
         .filter(|v| !v.trim().is_empty())
 }
 
-/// The deployment's paid-Extra entitlement source: the platform endpoint at
+/// The deployment's paid-Extension entitlement source: the platform endpoint at
 /// `config`'s billing-service URL with the `AH_PLATFORM_TOKEN` bearer, which
-/// answers every paid-Extra query fail-closed `Unknown` when no platform is
+/// answers every paid-Extension query fail-closed `Unknown` when no platform is
 /// configured. The task executor and the hosted dispatch, which assembles a
 /// placed session's prompt, resolve Extensions through the same source.
 pub fn platform_entitlement_source(

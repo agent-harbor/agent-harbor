@@ -1,12 +1,12 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! EX4 / D6 — remote-executor Extra delivery, proven with a REAL container.
+//! EX4 / D6 — remote-executor Extension delivery, proven with a REAL container.
 //!
-//! This test exercises the genuine remote Extra-delivery round-trip at the
+//! This test exercises the genuine remote Extension-delivery round-trip at the
 //! highest hermetic fidelity feasible here: it builds a real delivery bundle
 //! (via the SAME `translate` + `materialize` the local launch seam uses) from a
-//! real on-disk Extra, carries it into a **real** Docker/Podman container as the
+//! real on-disk Extension, carries it into a **real** Docker/Podman container as the
 //! `AH_EXTRAS_BUNDLE_BASE64` env value the launcher relays, runs the **real**
 //! production `common-materialize-extensions` shell step inside the container, and
 //! asserts the per-agent skill + MCP artifacts materialized INSIDE the container
@@ -107,7 +107,7 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-/// Build a real delivery bundle from a real on-disk skill+MCP Extra, targeting
+/// Build a real delivery bundle from a real on-disk skill+MCP Extension, targeting
 /// Claude (which hosts both skills and MCP), reusing the production translator.
 fn build_delivery_bundle() -> (tempfile::TempDir, String) {
     let store_dir = tempfile::TempDir::new().expect("store dir");
@@ -141,7 +141,7 @@ fn build_delivery_bundle() -> (tempfile::TempDir, String) {
     let bundle =
         build_remote_extras_bundle(&resolved, AgentSoftware::Claude, caps.verified_version)
             .unwrap()
-            .expect("skill+MCP Extra yields a non-empty delivery bundle");
+            .expect("skill+MCP Extension yields a non-empty delivery bundle");
     (store_dir, encode_bundle(&bundle))
 }
 

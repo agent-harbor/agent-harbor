@@ -81,7 +81,7 @@ export type {
   FleetShape,
   LeaderPreference,
   FleetConfig,
-  // Extras management types (EX5)
+  // Extensions management types (EX5)
   ExtensionMcpServerInfo,
   ExtensionCredentialInfo,
   ExtensionInfo,
@@ -854,7 +854,7 @@ export type {
   SessionAttachment,
   AttachmentRole,
   DowngradeParticipantRequest,
-  // EX13 — per-Extra options schema + editor surface
+  // EX13 — per-Extension options schema + editor surface
   ExtensionOptionType,
   ExtensionOptionSchema,
   ExtensionOptionsScope,

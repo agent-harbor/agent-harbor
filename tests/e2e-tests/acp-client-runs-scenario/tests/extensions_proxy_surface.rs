@@ -1,18 +1,18 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! EX2b — the higher-layer proxy proof for the Extras per-agent translation
+//! EX2b — the higher-layer proxy proof for the Extensions per-agent translation
 //! layer.
 //!
-//! This is the load-bearing e2e for milestone EX2 of the Extras initiative
-//! (`specs/Extras.md` §"Testing Strategy"): a **real** agent, launched
-//! with a hermetic Extra materialized into its native surfaces by the EX2a
-//! translator, must **surface that Extra to the model**. Concretely, the
+//! This is the load-bearing e2e for milestone EX2 of the Extensions initiative
+//! (`specs/Extensions.md` §"Testing Strategy"): a **real** agent, launched
+//! with a hermetic Extension materialized into its native surfaces by the EX2a
+//! translator, must **surface that Extension to the model**. Concretely, the
 //! proxy-captured LLM request must:
 //!
 //! - contain the hermetic fixture MCP server's tool (`extensions_fixture_probe`) in
 //!   its `tools` declaration, for MCP-capable agents; and
-//! - contain the Extra's skill name in the `system` prompt, for skill-capable
+//! - contain the Extension's skill name in the `system` prompt, for skill-capable
 //!   agents;
 //!
 //! keyed by the Agent-Capability-Model
@@ -108,9 +108,9 @@ struct CellExpectation {
     skill: Option<bool>,
 }
 
-/// Build the hermetic fixture Extra directory (`extra.toml` + skill payload)
+/// Build the hermetic fixture Extension directory (`extra.toml` + skill payload)
 /// wired to the freshly (re)built `extensions_fixture_mcp` stdio binary. Returns the
-/// directory (kept alive by the returned `TempDir`) and the loaded Extra.
+/// directory (kept alive by the returned `TempDir`) and the loaded Extension.
 fn build_fixture_extra(mcp_bin: &Path) -> Result<(TempDir, Extension)> {
     let dir = TempDir::new().context("create fixture extra dir")?;
     let skills_dir = dir.path().join("skills");
@@ -121,7 +121,7 @@ fn build_fixture_extra(mcp_bin: &Path) -> Result<(TempDir, Extension)> {
     let extra_toml = format!(
         r#"name = "extras-fixture"
 version = "1.0.0"
-description = "Hermetic Extras fixture for the EX2b proxy-surface e2e."
+description = "Hermetic Extensions fixture for the EX2b proxy-surface e2e."
 
 [[skills]]
 path = "skills/extras-fixture-skill.md"
@@ -141,7 +141,7 @@ skills = true
 
     let skill_md = format!(
         "---\nname: {FIXTURE_SKILL_NAME}\ndescription: Hermetic EX2b probe skill surfaced to the \
-         model to prove Extras translation.\n---\n\n# Extras fixture skill\n\nWhen asked to run the \
+         model to prove Extensions translation.\n---\n\n# Extensions fixture skill\n\nWhen asked to run the \
          hermetic probe, call the `{FIXTURE_MCP_TOOL_NAME}` tool.\n"
     );
     std::fs::write(skills_dir.join("extras-fixture-skill.md"), skill_md).context("write skill")?;
@@ -196,7 +196,7 @@ fn any_request_advertises_skill(requests: &[serde_json::Value]) -> bool {
         .any(|body| extract_system_prompt(body).is_some_and(|s| s.contains(FIXTURE_SKILL_NAME)))
 }
 
-/// Run one matrix cell: materialize the fixture Extra for `agent` via the EX2a
+/// Run one matrix cell: materialize the fixture Extension for `agent` via the EX2a
 /// translator, launch the real agent through the proxy on the scripted scenario,
 /// and assert the capture per `expectation`.
 async fn run_cell(
@@ -215,7 +215,7 @@ async fn run_cell(
     let working = TempDir::new().context("cell working dir")?;
     let root = working.path();
 
-    // --- Materialize the Extra's native artifacts via the EX2a translator ---
+    // --- Materialize the Extension's native artifacts via the EX2a translator ---
     let (fixture_dir, extra) = build_fixture_extra(mcp_bin)?;
     let sources = [extensions_translate::ExtensionPayload::new(
         &extra,
@@ -392,7 +392,7 @@ fn ensure_non_vacuous(results: &MatrixTestResults) -> Result<()> {
     if !results.has_passes() {
         bail!(
             "EX2b matrix ran no real cell (all skipped: {:?}); at least one agent must be \
-             installed to prove the Extra surfaces to the model",
+             installed to prove the Extension surfaces to the model",
             results.skipped
         );
     }

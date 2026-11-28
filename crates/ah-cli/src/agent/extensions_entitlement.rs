@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! EX9 — the PRODUCTION [`EntitlementSource`] for paid Extras: a thin HTTP
+//! EX9 — the PRODUCTION [`EntitlementSource`] for paid Extensions: a thin HTTP
 //! client for the platform entitlement endpoint
 //! `GET /api/v1/orgs/:org/entitlements/:sku`.
 //!
@@ -11,8 +11,8 @@
 //! entitlement backend is built in the separate `platform/` repo (tracked as
 //! PM1). Until PM1's endpoint is live, this client's live call simply does not
 //! reach a real backend — so a deployment with no configured/served platform
-//! entitlement backend resolves paid Extras to a fail-closed
-//! [`EntitlementDecision::Unknown`], REFUSING them (free / skills-only Extras are
+//! entitlement backend resolves paid Extensions to a fail-closed
+//! [`EntitlementDecision::Unknown`], REFUSING them (free / skills-only Extensions are
 //! unaffected). The response-parsing / decision mapping
 //! ([`parse_entitlement_response`]) is deterministic and unit-tested; the
 //! fail-closed gate itself lives in `ah_extensions::entitlement::enforce_entitlement`
@@ -36,7 +36,7 @@ use ah_extensions::entitlement::{EntitlementDecision, EntitlementSource};
 use anyhow::Result;
 
 /// Env var naming the platform ORG the launch checks entitlement against. Absent
-/// ⇒ no org ⇒ paid Extras fail-closed at the gate (the source is not consulted).
+/// ⇒ no org ⇒ paid Extensions fail-closed at the gate (the source is not consulted).
 pub const PLATFORM_ORG_ENV: &str = "AH_PLATFORM_ORG";
 
 /// Env var carrying an optional bearer token for the platform entitlement call.
@@ -79,9 +79,10 @@ impl EntitlementSource for PlatformEntitlementSource {
     fn is_entitled(&self, org: &str, sku: &str) -> Result<EntitlementDecision> {
         let Some(url) = self.url_for(org, sku) else {
             return Ok(EntitlementDecision::Unknown {
-                reason: "no platform service-base-url configured; paid-Extra entitlement backend \
+                reason:
+                    "no platform service-base-url configured; paid-Extension entitlement backend \
                          (PM1) unreachable"
-                    .to_string(),
+                        .to_string(),
             });
         };
 
@@ -165,14 +166,14 @@ fn urlencode(segment: &str) -> String {
 }
 
 /// Resolve the requesting platform org for the launch entitlement check from the
-/// environment (`AH_PLATFORM_ORG`). `None` ⇒ paid Extras fail-closed.
+/// environment (`AH_PLATFORM_ORG`). `None` ⇒ paid Extensions fail-closed.
 pub fn platform_org_from_env() -> Option<String> {
     std::env::var(PLATFORM_ORG_ENV).ok().filter(|v| !v.trim().is_empty())
 }
 
 /// Resolve the optional platform bearer token (`AH_PLATFORM_TOKEN`).
 ///
-/// A server's launch has no such variable: the token, when a paid Extra needs it,
+/// A server's launch has no such variable: the token, when a paid Extension needs it,
 /// comes on the launch's descriptor ([`ah_proc_contain::launch_secrets`]).
 pub fn platform_token_from_env() -> Option<String> {
     ah_proc_contain::launch_secrets::held()

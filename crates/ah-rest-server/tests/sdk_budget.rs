@@ -618,7 +618,7 @@ fn task_request(workspace: &Path, ceiling: Option<f64>) -> CreateTaskRequest {
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: HashMap::new(),
         webhooks: Vec::new(),
@@ -1752,6 +1752,45 @@ async fn a_misspelled_budget_key_is_refused_rather_than_uncapping_the_task() -> 
     let budget = read_budget(&http, &server, &token, &task_id).await?;
     assert_eq!(budget["total"], 200_000.0, "{budget}");
     assert_eq!(budget["unit"], "tokens", "{budget}");
+
+    stop(server).await;
+    Ok(())
+}
+
+/// A create-task body that still sends the per-task Extension overrides under
+/// their retired key `extras` is refused, naming `extensions`.
+///
+/// The same silent-ignore door as the budget's near-misses: serde drops the
+/// unknown key, so an old client's `{"extras": {"without": [...]}}` would
+/// launch the task WITH the Extensions it asked to remove. The control, the
+/// same body under `extensions`, is created.
+#[tokio::test]
+async fn a_retired_extras_key_is_refused_naming_extensions() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let server = start_server(temp.path()).await?;
+
+    let (status, body) = create_task_raw(&server, &temp.path().join("retired"), |request| {
+        request.insert("extras".to_string(), json!({ "without": ["spec-review"] }));
+    })
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let detail = body["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.contains("\"extensions\"") && detail.contains("\"extras\""),
+        "the refusal names the retired key and its replacement: {body}"
+    );
+
+    let (status, body) = create_task_raw(&server, &temp.path().join("current"), |request| {
+        request.insert(
+            "extensions".to_string(),
+            json!({ "without": ["spec-review"] }),
+        );
+    })
+    .await?;
+    assert!(
+        status.is_success(),
+        "the same overrides under `extensions` are accepted: {body}"
+    );
 
     stop(server).await;
     Ok(())

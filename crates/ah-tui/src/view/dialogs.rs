@@ -182,7 +182,7 @@ pub fn render_settings_dialog(
         SettingsTab::ActiveAgents => {
             render_active_agents_tab(frame, layout[1], settings_state, theme, hit_registry)
         }
-        SettingsTab::Extras => {
+        SettingsTab::Extensions => {
             render_extras_tab(frame, layout[1], settings_state, theme, hit_registry)
         }
         SettingsTab::Teams => {
@@ -831,7 +831,7 @@ fn render_active_agents_tab(
                             choice.display_name.clone().unwrap_or_else(|| choice.model.clone());
 
                         lines.push(Line::from(vec![
-                            // Extra indentation to visually nest models under their agent
+                            // Extension indentation to visually nest models under their agent
                             Span::styled(format!("    {} ", checkbox), checkbox_style),
                             Span::styled(label, style),
                         ]));
@@ -877,9 +877,9 @@ fn render_active_agents_tab(
     frame.render_widget(content, area);
 }
 
-/// Render the Extras default-set editor tab content (EX17).
+/// Render the Extensions default-set editor tab content (EX17).
 ///
-/// Mirrors the WebUI per-scope Extras default editors: a scope picker
+/// Mirrors the WebUI per-scope Extensions default editors: a scope picker
 /// (org|team|workspace|repo) over the selected scope's enabled set (with EX16
 /// disabled badges surfaced, never silently dropped) and the computed effective
 /// UNION shown read-only. Driven by the `extensions_defaults` view-model wrapped in
@@ -898,13 +898,13 @@ fn render_extras_tab(
 
     let mut lines = vec![
         Line::from(
-            Span::styled("Extras Defaults", Style::default().fg(theme.primary))
+            Span::styled("Extensions Defaults", Style::default().fg(theme.primary))
                 .add_modifier(Modifier::BOLD),
         ),
         Line::from(""),
     ];
 
-    // When the Extras defaults surface is gated (no live server / org, or the
+    // When the Extensions defaults surface is gated (no live server / org, or the
     // endpoint is unavailable) render the concise notice instead of the editor —
     // mirroring the Teams tab's gating.
     if let Some(notice) = &extras.notice {
@@ -939,7 +939,7 @@ fn render_extras_tab(
     // Enabled set for the scope, with the disabled (EX16) badges surfaced.
     if extras.editor.entries.is_empty() {
         lines.push(Line::from(vec![Span::styled(
-            "  No Extras enabled at this scope.",
+            "  No Extensions enabled at this scope.",
             Style::default().fg(theme.muted).italic(),
         )]));
     } else {
@@ -981,7 +981,7 @@ fn render_extras_tab(
             }
             lines.push(Line::from(row_spans));
 
-            // EX16: a removed-from-catalog Extra surfaces its remediation.
+            // EX16: a removed-from-catalog Extension surfaces its remediation.
             if let crate::view_model::extensions_defaults::ExtensionEntryState::Disabled {
                 reason,
                 remediation,

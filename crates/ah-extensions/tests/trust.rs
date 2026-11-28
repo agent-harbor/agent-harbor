@@ -12,7 +12,7 @@
 //! - unsigned + `warn`   ⇒ `Ok` with a populated `trust_warning`;
 //! - unsigned + `allow`  ⇒ `Ok`, no warning;
 //! - `require_signature` ⇒ `Err` even when `unsigned = allow`;
-//! - a signed Extra from a trusted publisher installs cleanly under ANY policy
+//! - a signed Extension from a trusted publisher installs cleanly under ANY policy
 //!   (the always-verify Marketplace path is never weakened);
 //! - an untrusted-publisher or tampered artifact fails verification regardless.
 
@@ -57,7 +57,7 @@ fn policy(unsigned: UnsignedDisposition, require_signature: bool) -> TrustPolicy
 #[test]
 fn verify_unsigned_extra_refused_or_warned_per_policy() {
     let tmp = tempfile::tempdir().unwrap();
-    // Isolate the on-disk Extra store; each nextest test is its own process.
+    // Isolate the on-disk Extension store; each nextest test is its own process.
     std::env::set_var("AH_HOME", tmp.path());
     let cfg = scratch_paths(&tmp.path().join("cfg"));
 
@@ -92,7 +92,7 @@ fn verify_unsigned_extra_refused_or_warned_per_policy() {
     let warning = warned.trust_warning.expect("policy `warn` must populate a trust warning");
     assert!(
         warning.contains("UNSIGNED") && warning.contains("unsigned-extra"),
-        "the warning names the Extra + unsigned posture: {warning}"
+        "the warning names the Extension + unsigned posture: {warning}"
     );
     assert!(warned.default.contains(&"unsigned-extra".to_string()));
 
@@ -124,7 +124,7 @@ fn verify_unsigned_extra_refused_or_warned_per_policy() {
     // The default TrustPolicy is `warn` (honest but non-blocking).
     assert_eq!(TrustPolicy::default().unsigned, UnsignedDisposition::Warn);
 
-    // ---- A SIGNED Extra from a trusted publisher installs cleanly under ANY
+    // ---- A SIGNED Extension from a trusted publisher installs cleanly under ANY
     // policy (including `refuse`), because verification against the trust anchor
     // succeeds — the always-verify Marketplace path is not weakened. ----
     let signed_src = tmp.path().join("signed-src");
@@ -144,7 +144,7 @@ fn verify_unsigned_extra_refused_or_warned_per_policy() {
         Some(&market),
         &policy(UnsignedDisposition::Refuse, true),
     )
-    .expect("a signed, trust-anchored Extra installs cleanly under any policy");
+    .expect("a signed, trust-anchored Extension installs cleanly under any policy");
     assert!(outcome.default.contains(&"signed-extra".to_string()));
     assert!(
         outcome.trust_warning.is_none(),

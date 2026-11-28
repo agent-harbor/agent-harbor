@@ -4,9 +4,9 @@
 //! D10 verification: the Marketplace catalog BROWSE endpoint
 //! (`GET /api/v1/marketplace/extensions`).
 //!
-//! Publishes a couple of signed Extras into a hermetic on-disk registry (mirror
+//! Publishes a couple of signed Extensions into a hermetic on-disk registry (mirror
 //! of the EX6 `marketplace` integration-test setup), spins up the mock REST
-//! server, and asserts the browse endpoint enumerates the published Extras with
+//! server, and asserts the browse endpoint enumerates the published Extensions with
 //! their versions, publisher id, and — crucially — the declared-capability audit
 //! surface (MCP hosts, credential scopes, plugins) a reviewer inspects before
 //! install. Also covers the `q` search filter and the empty-registry case.
@@ -105,7 +105,7 @@ async fn wait_for_health(base_url: &str) {
     }
 }
 
-/// A privileged Extra fixture: declares an MCP host + a credential with a
+/// A privileged Extension fixture: declares an MCP host + a credential with a
 /// capability scope + a plugin, so the browse audit surface has content.
 fn write_privileged_extra(dir: &Path, name: &str, version: &str) {
     std::fs::create_dir_all(dir.join("skills")).unwrap();
@@ -124,7 +124,7 @@ fn write_privileged_extra(dir: &Path, name: &str, version: &str) {
     active_proxy_fixture::append_parts(dir).expect("mixed Active Proxy catalog fixture");
 }
 
-/// A plain (non-privileged) Extra fixture — no MCP/credential/plugin surface.
+/// A plain (non-privileged) Extension fixture — no MCP/credential/plugin surface.
 fn write_plain_extra(dir: &Path, name: &str, version: &str) {
     std::fs::create_dir_all(dir.join("skills")).unwrap();
     std::fs::write(
@@ -138,7 +138,7 @@ fn write_plain_extra(dir: &Path, name: &str, version: &str) {
     std::fs::write(dir.join(format!("skills/{name}.md")), "# skill\n").unwrap();
 }
 
-/// Publish two versions of a privileged Extra plus a plain one into `market`.
+/// Publish two versions of a privileged Extension plus a plain one into `market`.
 fn populate_registry(market: &Path) {
     let registry = Registry::new(market);
     let publisher = PublisherIdentity::generate("metacraft");
@@ -152,7 +152,7 @@ fn populate_registry(market: &Path) {
     registry.publish(&load_extension(&plain).unwrap(), &plain, &publisher).unwrap();
 }
 
-/// The browse endpoint enumerates a registry's published Extras with versions,
+/// The browse endpoint enumerates a registry's published Extensions with versions,
 /// publisher id, and the latest version's declared-capability audit surface.
 #[tokio::test]
 async fn browse_marketplace_lists_published_extras_with_capability_surface() {
@@ -173,7 +173,7 @@ async fn browse_marketplace_lists_published_extras_with_capability_surface() {
     let body: MarketplaceBrowseResponse = resp.json().await.expect("browse json");
     log.record(&body);
 
-    // Two published Extras, sorted by name (publishers.toml is not an Extra).
+    // Two published Extensions, sorted by name (publishers.toml is not an Extension).
     assert_eq!(body.extras.len(), 2, "catalog: {:?}", body.extras);
     assert_eq!(body.extras[0].name, "figma-wireframing");
     assert_eq!(body.extras[1].name, "spec-review");
@@ -215,7 +215,7 @@ async fn browse_marketplace_lists_published_extras_with_capability_surface() {
         ah_extensions::active_proxy::ActiveProxyAvailability::GrantBlockedRuntimeUnavailable
     );
 
-    // The plain Extra exposes no privileged capabilities.
+    // The plain Extension exposes no privileged capabilities.
     assert!(!body.extras[1].privileged);
     assert!(body.extras[1].mcp_servers.is_empty());
     assert!(body.extras[1].credentials.is_empty());

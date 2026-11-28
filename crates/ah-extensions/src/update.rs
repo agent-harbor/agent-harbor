@@ -12,11 +12,11 @@
 //! policies come from [`crate::grants::effective_update_policy`] so the owner's
 //! delegation and the administrator ceiling both apply.
 //!
-//! # The Extra moves as one artifact or not at all
+//! # The Extension moves as one artifact or not at all
 //!
-//! An Extra is a single immutable signed artifact. If any changed subject is
+//! An Extension is a single immutable signed artifact. If any changed subject is
 //! refused — by policy, or by a hard check that outranks every policy — then the
-//! whole Extra stays at the version it is on. [`apply_update`] performs **no**
+//! whole Extension stays at the version it is on. [`apply_update`] performs **no**
 //! filesystem or configuration work in that case: it refuses before the install
 //! transaction is entered, so a blocked update cannot leave a staging directory,
 //! a journal, or a partially written fragment behind, and cannot produce a tree
@@ -34,7 +34,7 @@
 //! immediately before committing, because both can move between planning and
 //! applying.
 //!
-//! See [Extras](https://github.com/agent-harbor/agent-harbor/blob/dev/specs/Public/Extras.md#per-plugin-update-authorization).
+//! See [Extensions](https://github.com/agent-harbor/agent-harbor/blob/dev/specs/Public/Extensions.md#per-plugin-update-authorization).
 
 use std::collections::BTreeMap;
 
@@ -68,7 +68,7 @@ use crate::update_policy::{
 ///   record whose rows disagree describes a mixed-version tree, which the
 ///   install transaction cannot produce; reading one means the record was
 ///   edited or corrupted, and guessing which half to believe is exactly the
-///   mistake that would let half an Extra be upgraded.
+///   mistake that would let half an Extension be upgraded.
 ///
 /// Absence is [`InstalledRecordError::NotInstalled`], never an empty revision:
 /// an empty revision would compare "unchanged" against a candidate's package
@@ -138,7 +138,7 @@ pub fn installed_revision(
 /// on, not just the reason it is staying.
 #[derive(Clone, Debug)]
 pub struct PlannedUpdate {
-    /// Extra both snapshots belong to.
+    /// Extension both snapshots belong to.
     pub extra: String,
     /// Rebuilt from the persisted install record, never from a caller's value.
     pub installed: ExtensionRevision,
@@ -198,7 +198,7 @@ impl PlannedUpdate {
     }
 }
 
-/// Evaluate `candidate` against the Extra recorded as installed in `fragment`.
+/// Evaluate `candidate` against the Extension recorded as installed in `fragment`.
 ///
 /// `relation` and `checks` are trusted inputs the management plane must have
 /// established freshly; an omitted check is [`CheckStatus::Unchecked`], which is
@@ -266,7 +266,7 @@ fn resolve_policies(
 /// The order of the guards below is the guarantee: every refusal happens before
 /// [`install_verified_extension`] is entered, so a refused update reserves no
 /// transaction, writes no journal, materializes no staging tree and commits no
-/// fragment. The Extra stays exactly at the version the record already names.
+/// fragment. The Extension stays exactly at the version the record already names.
 ///
 /// Both identities are revalidated here rather than trusted from the plan,
 /// because a plan is a description of a moment: another install may have moved
@@ -317,10 +317,10 @@ pub fn apply_update(
 /// the one failure mode that could let an unreviewed artifact install itself.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum InstalledRecordError {
-    /// No install record exists for this Extra.
-    #[error("no installed record for Extra '{extra}'")]
+    /// No install record exists for this Extension.
+    #[error("no installed record for Extension '{extra}'")]
     NotInstalled {
-        /// Extra that was looked up.
+        /// Extension that was looked up.
         extra: String,
     },
     /// A persisted value does not parse under the strict projection.
@@ -335,7 +335,7 @@ pub enum InstalledRecordError {
     /// record describes a tree that the atomic install transaction cannot
     /// produce, so it is refused rather than half believed.
     #[error(
-        "installed record for part {part:?} names revision {recorded}, but the Extra is recorded \
+        "installed record for part {part:?} names revision {recorded}, but the Extension is recorded \
          as installed at {installed}; a mixed-revision record is refused"
     )]
     MixedRevisions {
@@ -363,12 +363,12 @@ pub enum UpdateError {
     /// The candidate snapshot could not be derived from the verified artifact.
     #[error("{0}")]
     Derivation(String),
-    /// The candidate artifact is a different Extra entirely.
+    /// The candidate artifact is a different Extension entirely.
     #[error("cannot plan an update of '{planned}' from an artifact named '{supplied}'")]
     ExtensionMismatch {
-        /// Extra being updated.
+        /// Extension being updated.
         planned: String,
-        /// Extra the supplied artifact names.
+        /// Extension the supplied artifact names.
         supplied: String,
     },
     /// The artifact handed to [`apply_update`] is not the one that was planned.
@@ -396,14 +396,14 @@ pub enum UpdateError {
     /// The candidate is byte-identical to what is already installed.
     #[error("'{extra}' is already installed at the candidate artifact")]
     AlreadyInstalled {
-        /// Extra in question.
+        /// Extension in question.
         extra: String,
     },
-    /// At least one subject or hard check refuses. The WHOLE Extra stays where
+    /// At least one subject or hard check refuses. The WHOLE Extension stays where
     /// it is; no part of the candidate was installed.
     #[error("{detail}")]
     Blocked {
-        /// Extra that stays where it is.
+        /// Extension that stays where it is.
         extra: String,
         /// Version it remains at.
         version: String,

@@ -10,7 +10,7 @@
  * `@agent-harbor/platform-contract/marketplace` seam (aliased to the platform
  * submodule in vitest.config.ts), like `settings.test.tsx`. The org id comes
  * from the platform context and both parts' live services are the `apiClient`;
- * here both are mocked, so the test pins the wiring (the framework's Extras
+ * here both are mocked, so the test pins the wiring (the framework's Extensions
  * calls, the org id reaching the entitlement reads, the billing gate) without a
  * backend.
  */
@@ -106,7 +106,7 @@ describe('PM2: /portal/marketplace route shell', () => {
     vi.clearAllMocks();
   });
 
-  it('renders the OSS framework’s catalog from the live Extras calls', async () => {
+  it('renders the OSS framework’s catalog from the live Extensions calls', async () => {
     render(() => <MarketplaceRoute />);
     expect(await screen.findByTestId('marketplace-framework')).toBeTruthy();
     expect(await screen.findByText('Figma Wireframing')).toBeTruthy();

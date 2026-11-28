@@ -8,11 +8,11 @@
 //! `roles`), but the task-creation seam used to ignore it. This module is the
 //! server-side consumption seam: at task creation it
 //!
-//! 1. **resolves** the effective session-affecting Extra set through the SHARED
+//! 1. **resolves** the effective session-affecting Extension set through the SHARED
 //!    EX12 enablement resolver ([`ah_extensions::resolve_enablement`]) over the
 //!    merged `extensions` fragment (the org's database `extensions` fragment) plus the
-//!    request's `with`/`without` — so a disabled `affects_sessions = true` Extra
-//!    is excluded (the EX16 fail-safe, preserved), and paid Extras clear the
+//!    request's `with`/`without` — so a disabled `affects_sessions = true` Extension
+//!    is excluded (the EX16 fail-safe, preserved), and paid Extensions clear the
 //!    entitlement gate;
 //! 2. **threads the per-task `options`** into materialization through the SHARED
 //!    translator ([`ah_agents::extensions_translate::translate_with_options`]), so an
@@ -60,7 +60,7 @@ pub fn is_enablement_refusal(error: &anyhow::Error) -> bool {
     error.downcast_ref::<ah_extensions::enablement::FinalStepFailures>().is_some()
 }
 
-/// One resolved, loaded Extra plus the directory it was loaded from (the server
+/// One resolved, loaded Extension plus the directory it was loaded from (the server
 /// analog of the CLI `ResolvedExtension`).
 struct ResolvedExtension {
     extra: Extension,
@@ -69,7 +69,7 @@ struct ResolvedExtension {
 
 /// The injectable seam that resolves a `secret-ref` option's **reference** (the
 /// name of a vault-backed credential) to its secret value, so a
-/// credential-bearing Extra can be materialized with the real secret threaded
+/// credential-bearing Extension can be materialized with the real secret threaded
 /// into its `${options.<key>}` interpolation — never storing plaintext in the
 /// org config / database, exactly as the local `ah-cli` launch path resolves a
 /// `secret-ref` option through the device vault
@@ -95,12 +95,12 @@ pub trait SecretRefResolver: Send + Sync {
     fn resolve(&self, reference: &str) -> Result<Option<String>>;
 }
 
-/// The materialized outcome for one role's effective Extra set.
+/// The materialized outcome for one role's effective Extension set.
 #[derive(Debug, Default)]
 pub struct RoleConsumed {
-    /// The role's effective Extra references (`UNION(task set, role set) \ without`).
+    /// The role's effective Extension references (`UNION(task set, role set) \ without`).
     pub effective: Vec<String>,
-    /// Extras named for the role that were rejected by the EX14 eligibility gate.
+    /// Extensions named for the role that were rejected by the EX14 eligibility gate.
     pub ineligible: Vec<String>,
     /// The root the role's artifacts were materialized under.
     pub root: PathBuf,
@@ -113,13 +113,13 @@ pub struct RoleConsumed {
 /// and the disabled-state exclusions surfaced for audit.
 #[derive(Debug, Default)]
 pub struct ConsumedExtensions {
-    /// The resolved session-affecting Extra references for the task.
+    /// The resolved session-affecting Extension references for the task.
     pub session_extras: Vec<String>,
     /// The native artifacts materialized for the per-task set.
     pub artifacts: Vec<MaterializedArtifact>,
     /// Per-role effective sets + their materializations, keyed by role name.
     pub roles: BTreeMap<String, RoleConsumed>,
-    /// Extras excluded by the disabled-state clamp (EX16), by name.
+    /// Extensions excluded by the disabled-state clamp (EX16), by name.
     pub disabled: Vec<DisabledExclusion>,
     /// The root the per-task artifacts were materialized under.
     pub root: PathBuf,
@@ -144,7 +144,7 @@ pub struct ConsumedExtensions {
 /// subtree is the EX11 key model (`extensions.<name>.enabled` / `.disabled` /
 /// `.options`) the EX12 resolver reads. Only the database layers feed it: the
 /// organization's, and the session's team and workspace layers when it has
-/// them ([`crate::config::DbLayerSelectors::for_session`]), so an Extra a DB
+/// them ([`crate::config::DbLayerSelectors::for_session`]), so an Extension a DB
 /// workspace value enables reaches that workspace's sessions and no other's.
 async fn merged_config_for_session(
     db: &Database,
@@ -205,11 +205,11 @@ fn role_selections(request: &ExtensionsRequest) -> BTreeMap<String, RoleSelectio
         .collect()
 }
 
-/// Build the per-Extra **option override map** threaded into the translator: the
+/// Build the per-Extension **option override map** threaded into the translator: the
 /// stored per-scope `extensions.<name>.options.<key>` values from the merged
 /// fragment, with the per-task option selections (`per_task`, by Extension
 /// name: [`with_options`], or a role's [`RoleSelection::options_over`]) layered
-/// on top (per-task wins). Extras with no stored or per-task options are
+/// on top (per-task wins). Extensions with no stored or per-task options are
 /// omitted.
 ///
 /// Mirrors `extensions_launch::build_launch_option_overrides`, which reads the
@@ -257,14 +257,14 @@ fn build_option_overrides(
             if let Some(resolver) = secret_ref_resolver {
                 match resolver.resolve(value).with_context(|| {
                     format!(
-                        "resolving secret-ref option '{key}' of Extra '{name}' → credential \
+                        "resolving secret-ref option '{key}' of Extension '{name}' → credential \
                          '{value}'"
                     )
                 })? {
                     Some(secret) => *value = secret,
                     None => {
                         return Err(anyhow!(
-                            "refusing to materialize: secret-ref option '{key}' of Extra \
+                            "refusing to materialize: secret-ref option '{key}' of Extension \
                              '{name}' names credential '{value}', which the credential resolver \
                              could not resolve (fail-closed, no plaintext written)"
                         ));
@@ -292,25 +292,25 @@ pub(crate) fn json_scalar_to_string(value: &Json) -> Option<String> {
 }
 
 /// Load every reference from the store, fail-closed on a missing / unresolvable
-/// Extra (no partial materialization).
+/// Extension (no partial materialization).
 fn load_resolved(refs: &[String], store: &dyn ExtensionStore) -> Result<Vec<ResolvedExtension>> {
     let mut out = Vec::with_capacity(refs.len());
     for reference in refs {
         let name = ref_name(reference);
         let dir = store.extra_dir(&name).ok_or_else(|| {
             anyhow!(
-                "refusing to materialize: Extra '{reference}' is not available (no source \
+                "refusing to materialize: Extension '{reference}' is not available (no source \
                  directory found) (fail-closed)"
             )
         })?;
         let extra = load_extension(&dir)
-            .with_context(|| format!("Extra '{reference}' is unresolvable (fail-closed)"))?;
+            .with_context(|| format!("Extension '{reference}' is unresolvable (fail-closed)"))?;
         out.push(ResolvedExtension { extra, dir });
     }
     Ok(out)
 }
 
-/// Translate the resolved Extras (threading the per-Extra option overrides) and
+/// Translate the resolved Extensions (threading the per-Extension option overrides) and
 /// materialize their native artifacts under `root`, reusing the SHARED translate
 /// seam ([`translate_with_options`](extensions_translate::translate_with_options)).
 ///
@@ -368,7 +368,9 @@ fn translate_and_materialize(
         .collect();
     let mut outcome =
         extensions_translate::translate_with_options(&sources, agent, version, option_overrides)
-            .with_context(|| format!("translating {} Extra(s) for {agent:?}", resolved.len()))?;
+            .with_context(|| {
+                format!("translating {} Extension(s) for {agent:?}", resolved.len())
+            })?;
     if for_launch {
         outcome = outcome.for_launch();
     }
@@ -391,7 +393,7 @@ fn translate_and_materialize(
         )?;
     }
     let artifacts = extensions_translate::materialize(&outcome, root)
-        .with_context(|| format!("materializing Extras under {}", root.display()))?;
+        .with_context(|| format!("materializing Extensions under {}", root.display()))?;
     let launch_servers = if outcome.mcp_delivery == McpDelivery::SessionLaunchConfig {
         outcome.mcp_servers.clone()
     } else {
@@ -508,10 +510,10 @@ pub async fn refuse_unlaunchable_connector_set(
 /// worker would block the worker for the duration of the HTTP request (up to
 /// ~5s). Instead we:
 ///
-/// 1. collect the unique paid SKUs among the candidate Extras (a *superset* of
+/// 1. collect the unique paid SKUs among the candidate Extensions (a *superset* of
 ///    what the resolver queries — over-collecting only adds a cheap blocking
 ///    lookup, it never changes a decision, since the resolver only consults the
-///    source for candidates it actually routes). Free Extras carry no SKU and are
+///    source for candidates it actually routes). Free Extensions carry no SKU and are
 ///    skipped, so a free / no-paid task performs **zero** `spawn_blocking` work;
 /// 2. resolve each unique SKU's decision via [`tokio::task::spawn_blocking`], so
 ///    the blocking HTTP runs on the blocking pool. K concurrent paid resolutions
@@ -539,7 +541,7 @@ where
         candidate_names.insert(ref_name(reference));
     }
 
-    // The unique paid SKUs among those candidates (free Extras have no SKU).
+    // The unique paid SKUs among those candidates (free Extensions have no SKU).
     let mut paid_skus: BTreeSet<String> = BTreeSet::new();
     for name in &candidate_names {
         if let Some(sku) = facts(name).and_then(|f| f.paid_sku) {
@@ -570,7 +572,7 @@ where
 
     for handle in handles {
         let (sku, decision) =
-            handle.await.context("paid-Extra entitlement pre-resolve task panicked")?;
+            handle.await.context("paid-Extension entitlement pre-resolve task panicked")?;
         match decision {
             Ok(EntitlementDecision::Entitled) => cache = cache.grant(org_id, &sku),
             // A positive not-entitled is the in-memory source's default; leave it.
@@ -603,7 +605,7 @@ where
 /// Returns `Ok(None)` when there is nothing to consume (no `with`, no `roles`,
 /// and no enabled `extensions.<name>.enabled` key in the org fragment) — a strict
 /// no-op that touches no workspace. **Fails closed** on a missing / unresolvable
-/// Extra. A disabled `affects_sessions = true` Extra is excluded by the resolver
+/// Extension. A disabled `affects_sessions = true` Extension is excluded by the resolver
 /// (EX16 fail-safe) and nothing is materialized for it.
 #[allow(clippy::too_many_arguments)]
 pub async fn consume_task_extras(
@@ -713,7 +715,7 @@ async fn resolve_session_set(
         });
     }
 
-    // Classify an Extra by loading its manifest from the store (an unresolvable
+    // Classify an Extension by loading its manifest from the store (an unresolvable
     // name is treated conservatively as session-affecting with no SKU, matching
     // the resolver's `None` handling).
     let facts = |name: &str| ExtensionFacts::from_store(store, name);
@@ -731,7 +733,7 @@ async fn resolve_session_set(
     // EX9 NON-BLOCKING pre-resolve. `resolve_enablement`'s paid-SKU clamp calls
     // `EntitlementSource::is_entitled` SYNCHRONOUSLY, and the production server
     // source performs a BLOCKING HTTP request (up to ~5s). Running that inline on
-    // a tokio worker starves the runtime under load (N concurrent paid-Extra
+    // a tokio worker starves the runtime under load (N concurrent paid-Extension
     // creations pin N workers). So we resolve the paid decisions OFF the worker on
     // the blocking pool and hand `resolve_enablement` a cached in-memory source
     // whose lookups are instant + non-blocking.
@@ -750,7 +752,7 @@ async fn resolve_session_set(
         Some(org_id),
     );
 
-    // EX9 fail-closed: refuse if any paid Extra failed the entitlement gate.
+    // EX9 fail-closed: refuse if any paid Extension failed the entitlement gate.
     if !enablement.entitlement_refused.is_empty() {
         let details = enablement
             .entitlement_refused
@@ -759,7 +761,7 @@ async fn resolve_session_set(
             .collect::<Vec<_>>()
             .join("; ");
         return Err(anyhow!(
-            "refusing to materialize: {} paid Extra(s) refused by the entitlement gate \
+            "refusing to materialize: {} paid Extension(s) refused by the entitlement gate \
              (fail-closed): {details}",
             enablement.entitlement_refused.len()
         ));
@@ -874,13 +876,13 @@ async fn consume_task_extras_in(
     agent: AgentSoftware,
     version: &str,
     workspace_root: &Path,
-    // The paid-Extra entitlement source. Held as an `Arc` (not a bare `&dyn`) so
+    // The paid-Extension entitlement source. Held as an `Arc` (not a bare `&dyn`) so
     // its *blocking* `is_entitled` HTTP call can be moved OFF the async worker via
     // `tokio::task::spawn_blocking` during the non-blocking pre-resolve below,
     // rather than run inline on the worker inside `resolve_enablement`.
     entitlement: &Arc<dyn EntitlementSource + Send + Sync>,
     // Resolves `secret-ref` option references to their vault secret values so a
-    // credential-bearing Extra materializes with the real secret (never
+    // credential-bearing Extension materializes with the real secret (never
     // plaintext in config/db). `None` on deployments with no server-reachable
     // credential store — secret-refs are then left as references, deferred to
     // launch-time injection on the executor.
@@ -893,7 +895,7 @@ async fn consume_task_extras_in(
     let Some(enablement) = enablement else {
         return Ok(None);
     };
-    // Classify an Extra by loading its manifest from the store, for the
+    // Classify an Extension by loading its manifest from the store, for the
     // per-role eligibility gate below.
     let facts = |name: &str| ExtensionFacts::from_store(store, name);
 
@@ -936,7 +938,7 @@ async fn consume_task_extras_in(
 
         let role_root = root.join(".ah").join("roles").join(&role);
         let role_resolved = load_resolved(&effective, store)?;
-        // Thread BOTH the task's per-task `with` options (so an Extra inherited
+        // Thread BOTH the task's per-task `with` options (so an Extension inherited
         // from the task session set keeps its per-task override in the role) and
         // the role's own `with` options (role wins), mirroring the CLI
         // `apply_launch_role_extensions` reuse of the task option map. Prompt

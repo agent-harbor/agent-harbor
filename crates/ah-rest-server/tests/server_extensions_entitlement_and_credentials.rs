@@ -1,17 +1,17 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Server-side Extras materialization — production-completeness verification:
+//! Server-side Extensions materialization — production-completeness verification:
 //!
 //! * `verify_server_extensions_entitlement_gates_paid` — the REST server
-//!   materialization seam (`consume_task_extras`) drives a PAID Extra (one
+//!   materialization seam (`consume_task_extras`) drives a PAID Extension (one
 //!   declaring a `[pricing]` SKU) through the SAME EX9 entitlement gate the local
 //!   launch path uses, against the injected [`EntitlementSource`]: it is REFUSED
 //!   fail-closed when the org lacks the SKU and MATERIALIZED when the org holds
 //!   it. This proves the server no longer uses an always-refuse empty source but
 //!   the real injectable seam.
 //!
-//! * `verify_server_extras_materializes_credentials` — a credential-bearing Extra
+//! * `verify_server_extras_materializes_credentials` — a credential-bearing Extension
 //!   (a `secret-ref` option naming a vault credential) is materialized with the
 //!   real secret threaded into its `${options.<key>}` artifact via the injected
 //!   [`SecretRefResolver`], while the stored org config / database keeps ONLY the
@@ -48,7 +48,7 @@ static ORG_SCOPE: std::sync::LazyLock<ah_local_db::SessionConfigScope> =
     });
 const PAID_SKU: &str = "extra-figma-pro";
 
-/// Write a PAID skill-only Extra `name` declaring `[pricing]` sku `sku`.
+/// Write a PAID skill-only Extension `name` declaring `[pricing]` sku `sku`.
 fn write_paid_extra(root: &Path, name: &str, sku: &str) {
     let dir = root.join(name);
     std::fs::create_dir_all(&dir).unwrap();
@@ -68,7 +68,7 @@ fn write_paid_extra(root: &Path, name: &str, sku: &str) {
     .unwrap();
 }
 
-/// Write an Extra `name` whose skill interpolates a `secret-ref` option
+/// Write an Extension `name` whose skill interpolates a `secret-ref` option
 /// `api_key`, so a resolved secret is observable in the materialized artifact.
 fn write_secret_ref_extra(root: &Path, name: &str) {
     let dir = root.join(name);
@@ -137,7 +137,7 @@ async fn verify_server_extensions_entitlement_gates_paid() {
     write_paid_extra(&store_root, "figma-pro", PAID_SKU);
 
     let db = Database::open_in_memory().await.expect("db");
-    // Enable the paid Extra in the org fragment.
+    // Enable the paid Extension in the org fragment.
     seed_fragment(
         &db,
         serde_json::json!({ "extensions": { "figma-pro": { "enabled": true } } }),
@@ -165,7 +165,7 @@ async fn verify_server_extensions_entitlement_gates_paid() {
         None,
     )
     .await;
-    let err = refused.expect_err("a paid Extra the org is not entitled to must be REFUSED");
+    let err = refused.expect_err("a paid Extension the org is not entitled to must be REFUSED");
     let msg = format!("{err:#}");
     assert!(
         msg.contains("entitlement gate") && msg.contains("fail-closed"),
@@ -174,10 +174,10 @@ async fn verify_server_extensions_entitlement_gates_paid() {
     // Nothing materialized on refusal.
     assert!(
         files_containing(&workspace_refused, "marker-figma-pro").is_empty(),
-        "a refused paid Extra must materialize NO artifacts"
+        "a refused paid Extension must materialize NO artifacts"
     );
 
-    // (2) The org HOLDS the SKU: the paid Extra clears the gate and materializes.
+    // (2) The org HOLDS the SKU: the paid Extension clears the gate and materializes.
     let workspace_ok = tmp.path().join("ws-ok");
     std::fs::create_dir_all(&workspace_ok).unwrap();
     let grant: SharedEntitlement = Arc::new(InMemoryEntitlementSource::new().grant(ORG, PAID_SKU));
@@ -197,16 +197,16 @@ async fn verify_server_extensions_entitlement_gates_paid() {
     .expect("a non-empty effective set");
     assert!(
         consumed.session_extras.contains(&"figma-pro".to_string()),
-        "the entitled paid Extra must be in the effective set, got: {:?}",
+        "the entitled paid Extension must be in the effective set, got: {:?}",
         consumed.session_extras
     );
     assert!(
         !consumed.artifacts.is_empty(),
-        "the entitled paid Extra must materialize native artifacts"
+        "the entitled paid Extension must materialize native artifacts"
     );
     assert!(
         !files_containing(&workspace_ok, "marker-figma-pro").is_empty(),
-        "the entitled paid Extra's skill must be materialized"
+        "the entitled paid Extension's skill must be materialized"
     );
 }
 
@@ -234,7 +234,7 @@ async fn verify_server_extras_materializes_credentials() {
     let secret = "sk-REAL-SECRET-42"; // the vault value the resolver returns
 
     let db = Database::open_in_memory().await.expect("db");
-    // Enable the Extra and store the `secret-ref` option value as the REFERENCE.
+    // Enable the Extension and store the `secret-ref` option value as the REFERENCE.
     seed_fragment(
         &db,
         serde_json::json!({
@@ -277,7 +277,7 @@ async fn verify_server_extras_materializes_credentials() {
 
     assert!(
         consumed.session_extras.contains(&"credmcp".to_string()),
-        "the credential-bearing Extra must be in the effective set, got: {:?}",
+        "the credential-bearing Extension must be in the effective set, got: {:?}",
         consumed.session_extras
     );
 
@@ -346,12 +346,12 @@ impl EntitlementSource for SlowEntitlementSource {
     }
 }
 
-/// **The regression guard for the runtime-starvation bug.** The paid-Extra
+/// **The regression guard for the runtime-starvation bug.** The paid-Extension
 /// entitlement check performs a BLOCKING call; the server must run it OFF the
-/// async worker (on the blocking pool) so that K concurrent paid-Extra task
+/// async worker (on the blocking pool) so that K concurrent paid-Extension task
 /// creations do NOT pin K async workers.
 ///
-/// We drive K concurrent `consume_task_extras` resolutions of a paid Extra
+/// We drive K concurrent `consume_task_extras` resolutions of a paid Extension
 /// through a [`SlowEntitlementSource`] whose `is_entitled` blocks for 300ms, on a
 /// 2-worker runtime, and assert:
 ///
@@ -361,7 +361,7 @@ impl EntitlementSource for SlowEntitlementSource {
 ///    take.
 /// 2. **The workers stay free** — a trivial concurrent async task (a 1ms-sleep
 ///    loop) keeps making progress while the blocking lookups are in flight.
-/// 3. **Fail-closed is preserved** — an unentitled paid Extra is still refused,
+/// 3. **Fail-closed is preserved** — an unentitled paid Extension is still refused,
 ///    and an entitled one still materializes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn verify_paid_entitlement_check_does_not_block_the_runtime() {
@@ -410,7 +410,7 @@ async fn verify_paid_entitlement_check_does_not_block_the_runtime() {
         })
     };
 
-    // K concurrent paid-Extra resolutions. `join_all` polls them concurrently on
+    // K concurrent paid-Extension resolutions. `join_all` polls them concurrently on
     // this task; each hits its `spawn_blocking` entitlement lookup and yields, so
     // all K blocking lookups run on the blocking pool at once.
     let workspaces: Vec<PathBuf> = (0..K)
@@ -466,11 +466,11 @@ async fn verify_paid_entitlement_check_does_not_block_the_runtime() {
             .expect("a non-empty effective set");
         assert!(
             consumed.session_extras.contains(&"figma-pro".to_string()),
-            "the entitled paid Extra must be in the effective set for #{i}"
+            "the entitled paid Extension must be in the effective set for #{i}"
         );
     }
 
-    // And an UNENTITLED paid Extra is still REFUSED fail-closed (same slow source,
+    // And an UNENTITLED paid Extension is still REFUSED fail-closed (same slow source,
     // different org that holds no grant).
     let deny_in_flight = Arc::new(AtomicUsize::new(0));
     let deny_peak = Arc::new(AtomicUsize::new(0));
@@ -486,7 +486,7 @@ async fn verify_paid_entitlement_check_does_not_block_the_runtime() {
         &db, &ORG_SCOPE, &request, &store, agent, &version, &ws_deny, &deny, None,
     )
     .await;
-    let err = refused.expect_err("an unentitled paid Extra must be refused fail-closed");
+    let err = refused.expect_err("an unentitled paid Extension must be refused fail-closed");
     assert!(
         format!("{err:#}").contains("entitlement gate"),
         "the refusal must be the fail-closed entitlement gate"

@@ -1140,13 +1140,13 @@ function ActiveAgentsSettings() {
 }
 
 /**
- * Extras settings panel (EX5 / D9).
+ * Extensions settings panel (EX5 / D9).
  *
- * Views and edits the effective default Extras set via the `/api/v1/extensions`
+ * Views and edits the effective default Extensions set via the `/api/v1/extensions`
  * REST endpoints (list / add / remove). The `installed` and `clamped` diagnostics
  * from the list response are surfaced as badges so the operator can see which
  * defaults are backed by the local store and which the monotonic policy floor
- * clamped. See `specs/Extras.md`.
+ * clamped. See `specs/Extensions.md`.
  */
 function ExtensionsSettings() {
   const svc = services();
@@ -1171,7 +1171,7 @@ function ExtensionsSettings() {
       setNewExtra('');
       await refetch();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to add Extra');
+      setError(err instanceof Error ? err.message : 'Failed to add Extension');
     } finally {
       setBusy(false);
     }
@@ -1185,7 +1185,7 @@ function ExtensionsSettings() {
       await svc.api.removeExtra(name);
       await refetch();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to remove Extra');
+      setError(err instanceof Error ? err.message : 'Failed to remove Extension');
     } finally {
       setBusy(false);
     }
@@ -1194,9 +1194,9 @@ function ExtensionsSettings() {
   return (
     <div class="max-w-2xl space-y-6">
       <div>
-        <h2 class="text-base font-semibold text-heading">Extras</h2>
+        <h2 class="text-base font-semibold text-heading">Extensions</h2>
         <p class="mt-1 text-sm text-secondary">
-          Manage the default Extras applied to new tasks. Adds and removes edit the user-scoped{' '}
+          Manage the default Extensions applied to new tasks. Adds and removes edit the user-scoped{' '}
           <code>[extensions] default</code> set.
         </p>
       </div>
@@ -1216,7 +1216,7 @@ function ExtensionsSettings() {
           value={newExtra()}
           onInput={event => setNewExtra(event.currentTarget.value)}
           placeholder="extra-name[@version]"
-          aria-label="Extra name to add"
+          aria-label="Extension name to add"
           class="input flex-1"
         />
         <button
@@ -1228,7 +1228,10 @@ function ExtensionsSettings() {
         </button>
       </form>
 
-      <Show when={!extras.loading} fallback={<p class="text-sm text-secondary">Loading Extras…</p>}>
+      <Show
+        when={!extras.loading}
+        fallback={<p class="text-sm text-secondary">Loading Extensions…</p>}
+      >
         <Show
           when={!extras.error}
           fallback={
@@ -1238,7 +1241,7 @@ function ExtensionsSettings() {
               data-testid="extras-list-error"
             >
               <span>
-                The Extras could not be read:{' '}
+                The Extensions could not be read:{' '}
                 {extras.error instanceof Error ? extras.error.message : String(extras.error)}
               </span>
               <button type="button" class="btn btn-secondary btn-sm" onClick={() => void refetch()}>
@@ -1250,7 +1253,7 @@ function ExtensionsSettings() {
           <div class="space-y-3">
             <Show
               when={(list()?.default.length ?? 0) > 0}
-              fallback={<p class="text-sm text-secondary">No default Extras configured.</p>}
+              fallback={<p class="text-sm text-secondary">No default Extensions configured.</p>}
             >
               <For each={list()?.default ?? []}>
                 {name => (
@@ -1312,12 +1315,12 @@ function parseOptionsInput(raw: string): Record<string, string> {
  * editor reads that scope's enabled set (`GET /api/v1/extensions/defaults`) and edits
  * it (`PUT /api/v1/extensions/defaults`), writing the `extensions.<name>.enabled` (and any
  * `extensions.<name>.options.<key>`) keys of the `extensions` fragment at that scope. A
- * disabled Extra in the set renders its EX16 remediation card in place of the row.
- * See `specs/Extras-Marketplace-WebUI.md` §"Per-Workspace / Per-Repository
+ * disabled Extension in the set renders its EX16 remediation card in place of the row.
+ * See `specs/Extensions-Marketplace-WebUI.md` §"Per-Workspace / Per-Repository
  * Default Editors".
  */
 /**
- * The per-scope Extras default editors (EX17 / EX16), a panel of the Extras
+ * The per-scope Extensions default editors (EX17 / EX16), a panel of the Extensions
  * tab. On its own (a component story) it takes its services as a prop.
  */
 export function ExtensionsDefaultEditors(props: { services?: SettingsServices } = {}) {
@@ -1353,7 +1356,7 @@ export function ExtensionsDefaultEditors(props: { services?: SettingsServices } 
       setNewOptions('');
       await refetch();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to enable Extra');
+      setError(err instanceof Error ? err.message : 'Failed to enable Extension');
     } finally {
       setBusy(false);
     }
@@ -1367,7 +1370,7 @@ export function ExtensionsDefaultEditors(props: { services?: SettingsServices } 
       await svc.api.setExtensionDefaults({ scope: scope(), remove: [name] });
       await refetch();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to disable Extra');
+      setError(err instanceof Error ? err.message : 'Failed to disable Extension');
     } finally {
       setBusy(false);
     }
@@ -1378,9 +1381,9 @@ export function ExtensionsDefaultEditors(props: { services?: SettingsServices } 
       <div>
         <h2 class="text-base font-semibold text-heading">Default editors</h2>
         <p class="mt-1 text-sm text-secondary">
-          Toggle Extras into a scope's enabled set with per-scope option overrides. Edits write the{' '}
-          <code>extensions.&lt;name&gt;.enabled</code> keys of the <code>extensions</code> fragment
-          at the chosen scope.
+          Toggle Extensions into a scope's enabled set with per-scope option overrides. Edits write
+          the <code>extensions.&lt;name&gt;.enabled</code> keys of the <code>extensions</code>{' '}
+          fragment at the chosen scope.
         </p>
       </div>
 
@@ -1413,7 +1416,7 @@ export function ExtensionsDefaultEditors(props: { services?: SettingsServices } 
           value={newName()}
           onInput={event => setNewName(event.currentTarget.value)}
           placeholder="extra-name[@version]"
-          aria-label="Extra name to enable"
+          aria-label="Extension name to enable"
           class="input flex-1"
         />
         <input

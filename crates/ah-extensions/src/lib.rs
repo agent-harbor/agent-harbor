@@ -1,11 +1,11 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `ah-extras` — the source-format-neutral **Extra** model (EX0 of the
-//! Extras initiative).
+//! `ah-extras` — the source-format-neutral **Extension** model (EX0 of the
+//! Extensions initiative).
 //!
-//! An *Extra* is a named, versioned bundle a user declares once and reuses
-//! across machines, workspaces, and agents. A single Extra can carry skill
+//! An *Extension* is a named, versioned bundle a user declares once and reuses
+//! across machines, workspaces, and agents. A single Extension can carry skill
 //! files, MCP servers, plugins/extensions, and the credentials those pieces
 //! require. This crate implements the foundation that EX2 (per-agent
 //! translation) and EX3 (layered config) build on:
@@ -17,15 +17,15 @@
 //!   `#[serde(deny_unknown_fields)]` so typos surface as errors, and the
 //!   credential `kind` is constrained to the registered set via
 //!   [`schema::CredentialKind`].
-//! - [`Extra`] is the parsed, validated model plus a blake3 content address
+//! - [`Extension`] is the parsed, validated model plus a blake3 content address
 //!   and a [`VersionIdentity`] combining `name` + `version` + content hash.
 //! - [`load_extension`] is the first-class **add-from-file** primitive: it reads
 //!   an `extension.toml` (or a legacy `extra.toml`) *plus its payload* (the
 //!   referenced skill files) from a
 //!   local directory, validating that referenced payload paths exist. EX5
 //!   `--from` and the EX6 Marketplace download both reduce to this.
-//! - [`resolve`] turns a list of Extras into a deduplicated, ordered
-//!   *effective Extra set*, reporting conflicts (a clashing MCP server name
+//! - [`resolve`] turns a list of Extensions into a deduplicated, ordered
+//!   *effective Extension set*, reporting conflicts (a clashing MCP server name
 //!   or credential injection target) rather than silently merging.
 
 #![forbid(unsafe_code)]

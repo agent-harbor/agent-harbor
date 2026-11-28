@@ -238,7 +238,7 @@ pub fn normalize_create_task_request(
         output,
         task_executor,
         manager,
-        extras,
+        extensions: extras,
         labels,
         sub_session_launch,
         origin,
@@ -360,8 +360,8 @@ pub fn normalize_create_task_request(
         sources.push(("auto-answer", "manager.autoAnswer"));
     }
     if let Some(extras) = extras {
-        body.extras = Some(to_object(extras));
-        sources.push(("extras", "extras"));
+        body.extensions = Some(to_object(extras));
+        sources.push(("extensions", "extensions"));
     }
     let mut supervisor = None;
     if let Some(envelope) = sub_session_launch {
@@ -602,10 +602,10 @@ pub fn launch_request(
         question_automation: None,
         auto_answer_timing: None,
     });
-    let extras = profile.extras.as_ref().and_then(|object| {
+    let extras = profile.extensions.as_ref().and_then(|object| {
         keep(
             d,
-            from_object::<ExtensionsRequest>("extras", "extras", object),
+            from_object::<ExtensionsRequest>("extensions", "extensions", object),
         )
     });
     let sub_session_launch = profile.sub_sessions.as_ref().and_then(|object| {
@@ -666,7 +666,7 @@ pub fn launch_request(
         output: input.output,
         task_executor,
         manager,
-        extras,
+        extensions: extras,
         labels: input.labels.clone(),
         sub_session_launch,
         origin: input.origin.clone(),

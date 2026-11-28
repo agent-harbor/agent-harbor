@@ -1,11 +1,11 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! **EX14 — Per-Role / Sub-Agent Extras at launch.** The launch-path glue that
-//! folds the config-declared per-role Extra sets (the session-loop role config +
+//! **EX14 — Per-Role / Sub-Agent Extensions at launch.** The launch-path glue that
+//! folds the config-declared per-role Extension sets (the session-loop role config +
 //! the `[[review_agents]]` entries) together with the launch-time CLI
 //! `--role-with` / `--role-without` selections, then resolves each role's
-//! effective set against the task's session-affecting Extras via the shared
+//! effective set against the task's session-affecting Extensions via the shared
 //! [`ah_extensions::role`] resolver.
 //!
 //! The heavy lifting (the union/override/eligibility rule) lives in `ah_extensions`
@@ -15,7 +15,7 @@
 //!
 //! See `specs/CLI.md` (`--role-with` / `--role-without`),
 //! `specs/Configuration.md` §"`[extensions]` Section", and the EX14 milestone
-//! in `milestones/Extras.milestones.org`.
+//! in `milestones/Extensions.milestones.org`.
 
 use std::collections::BTreeMap;
 
@@ -28,14 +28,14 @@ use ah_extensions::role::{parse_role_with, parse_role_without};
 
 pub use ah_extensions::role::{review_agents_from_json, session_loop_roles_from_json};
 
-/// Merge the config-declared per-role Extra sets with the launch-time CLI
+/// Merge the config-declared per-role Extension sets with the launch-time CLI
 /// `--role-with` / `--role-without` selections into one map `role → RoleExtensions`.
 ///
 /// Precedence of contributions to a role's set:
 ///
 /// 1. `session_loop_roles` — the general per-role config for the session-loop
 ///    sub-agents (planning / implementation / reviewer / …), keyed by role name.
-/// 2. `review_agents` — each `[[review_agents]]` entry contributes its own Extra
+/// 2. `review_agents` — each `[[review_agents]]` entry contributes its own Extension
 ///    set under its `name` (a review role is just another role by name).
 /// 3. `cli_role_with` — each `ROLE:EXTRA[:key=value]` selection appends the
 ///    reference to that role's `with` (unioned onto the role set at resolve time).
@@ -51,13 +51,13 @@ pub fn collect_role_extensions(
 ) -> Result<BTreeMap<String, RoleExtensions>, String> {
     let mut roles: BTreeMap<String, RoleExtensions> = session_loop_roles.clone();
 
-    // A `[[review_agents]]` entry contributes its Extra set under its role name.
+    // A `[[review_agents]]` entry contributes its Extension set under its role name.
     for reviewer in review_agents {
         if reviewer.role_extensions.is_empty() {
             continue;
         }
         let entry = roles.entry(reviewer.name.clone()).or_default();
-        entry.extras.extend(reviewer.role_extensions.extras.iter().cloned());
+        entry.extensions.extend(reviewer.role_extensions.extensions.iter().cloned());
         entry.with.extend(reviewer.role_extensions.with.iter().cloned());
         entry.without.extend(reviewer.role_extensions.without.iter().cloned());
     }
@@ -75,13 +75,13 @@ pub fn collect_role_extensions(
     Ok(roles)
 }
 
-/// Resolve every role's effective Extra set against the task's session-affecting
+/// Resolve every role's effective Extension set against the task's session-affecting
 /// set (the EX12 session partition), returning a map `role → ResolvedRoleExtensions`.
 ///
 /// Each role's effective set is `UNION(task session-affecting set, role set)`
-/// minus the role's `without`, with any non-`affects_sessions` Extra named for
+/// minus the role's `without`, with any non-`affects_sessions` Extension named for
 /// the role rejected into [`ResolvedRoleExtensions::ineligible`]. `facts` classifies
-/// an Extra by name (its EX10 `affects_sessions` + EX9 SKU).
+/// an Extension by name (its EX10 `affects_sessions` + EX9 SKU).
 pub fn resolve_launch_role_extensions<F>(
     roles: &BTreeMap<String, RoleExtensions>,
     task_session_extras: &[String],

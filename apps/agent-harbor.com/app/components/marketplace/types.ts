@@ -12,7 +12,7 @@
  * `GET /api/v1/marketplace/extensions` endpoint directly.
  */
 
-/** One MCP server an Extra contributes — the network-egress audit surface. */
+/** One MCP server an Extension contributes — the network-egress audit surface. */
 export interface ExtensionMcpServerInfo {
   name: string;
   transport: string;
@@ -20,7 +20,7 @@ export interface ExtensionMcpServerInfo {
   command?: string;
 }
 
-/** One credential an Extra requires — the secret-access audit surface. */
+/** One credential an Extension requires — the secret-access audit surface. */
 export interface ExtensionCredentialInfo {
   name: string;
   kind: string;
@@ -28,7 +28,7 @@ export interface ExtensionCredentialInfo {
   injectAs?: string;
 }
 
-/** A single published Extra summarized for the browse/catalog surface. */
+/** A single published Extension summarized for the browse/catalog surface. */
 export interface MarketplaceExtensionSummary {
   name: string;
   versions?: string[];

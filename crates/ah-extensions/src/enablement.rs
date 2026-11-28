@@ -4,18 +4,18 @@
 //! **EX12 — Enablement Resolution.** The single, shared resolver that turns the
 //! merged `extensions` fragment (the general engine's output, with pins already
 //! applied DURING the merge) plus the per-task/per-role `--with`/`--without`
-//! overrides into the effective Extra set for a task — clamped by the paid-SKU
+//! overrides into the effective Extension set for a task — clamped by the paid-SKU
 //! entitlement gate (EX9) and the admin disabled-state, and routed by the
 //! manifest-derived `affects_sessions` classification (EX10).
 //!
 //! It lives in `ah_extensions` so the CLI, the launch path, and the REST server share
-//! one definition. The pipeline is (matching `specs/Extras.md`
+//! one definition. The pipeline is (matching `specs/Extensions.md`
 //! §"Enablement Resolution"):
 //!
 //! 1. **Base set** = the merged `extensions.<name>.enabled = true` keys
 //!    ([`fragment::enabled_flags`](crate::fragment::enabled_flags)). Because the
 //!    per-extra keys are namespace-disjoint, this is the UNION of every scope's
-//!    enabled Extras **by construction** — there is no bespoke union-of-three
+//!    enabled Extensions **by construction** — there is no bespoke union-of-three
 //!    pass. Pins on `extensions.<name>.enabled` are honored here because they were
 //!    applied while the general engine merged the layers (EX11): a pinned `false`
 //!    is not in the base, a pinned `true` cannot be removed.
@@ -24,18 +24,18 @@
 //!    partition, `--without` beating a simultaneous `--with`, mirroring the
 //!    `manager.auto-answer` post-merge order (this reuses
 //!    [`floor::resolve_extras`](crate::floor::resolve_extras)). A
-//!    `[[ui_plugins]]`-only Extra is workspace-scoped and always-on, so per-task
+//!    `[[ui_plugins]]`-only Extension is workspace-scoped and always-on, so per-task
 //!    overrides do not touch it.
 //! 3. **Clamps.** The base-plus-overrides set is clamped by (a) the paid-SKU
 //!    entitlement gate ([`enforce_entitlement`](crate::entitlement::enforce_entitlement))
-//!    and (b) the disabled-state: an Extra whose merged `extensions.<name>.disabled`
+//!    and (b) the disabled-state: an Extension whose merged `extensions.<name>.disabled`
 //!    key is `true` is excluded and surfaced with its remediation
 //!    (`extensions.<name>.remediation-file` markdown when set, else the inline
 //!    `extensions.<name>.remediation` string). Grant enforcement is NOT a post-merge
 //!    clamp — it is the pins applied during the merge in step 1.
-//! 4. **Routing.** `affects_sessions = true` Extras resolve **per-task and
+//! 4. **Routing.** `affects_sessions = true` Extensions resolve **per-task and
 //!    per-role** ([`ResolvedEnablement::session_extras`]); `[[ui_plugins]]`-only
-//!    (`affects_sessions = false`) Extras resolve **per-`(org, workspace)`** and
+//!    (`affects_sessions = false`) Extensions resolve **per-`(org, workspace)`** and
 //!    are **always-on** for that workspace's surfaces
 //!    ([`ResolvedEnablement::workspace_extras`]), never in a per-task set.
 //!
@@ -54,21 +54,21 @@ use crate::fragment::{DisabledExtension, disabled_extensions, enabled_flags};
 use crate::schema::{ExtensionManifest, load_extension};
 use crate::store::ExtensionStore;
 
-/// The manifest-derived facts the resolver needs about one Extra: where it is
-/// selectable (`affects_sessions`, EX10) and whether it is a paid Extra whose
-/// `paid_sku` must clear the entitlement gate (EX9). Both are read off the Extra
+/// The manifest-derived facts the resolver needs about one Extension: where it is
+/// selectable (`affects_sessions`, EX10) and whether it is a paid Extension whose
+/// `paid_sku` must clear the entitlement gate (EX9). Both are read off the Extension
 /// manifest, never from configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExtensionFacts {
-    /// Whether the Extra affects agent sessions (steers per-task/per-role vs
+    /// Whether the Extension affects agent sessions (steers per-task/per-role vs
     /// per-`(org, workspace)` routing).
     pub affects_sessions: bool,
-    /// The platform entitlement SKU when the Extra is paid, else `None`.
+    /// The platform entitlement SKU when the Extension is paid, else `None`.
     pub paid_sku: Option<String>,
 }
 
 impl ExtensionFacts {
-    /// Derive the resolver facts from a parsed Extra manifest: the EX10
+    /// Derive the resolver facts from a parsed Extension manifest: the EX10
     /// `affects_sessions` accessor and the EX9 `paid_sku`.
     pub fn from_manifest(manifest: &ExtensionManifest) -> Self {
         Self {
@@ -92,53 +92,53 @@ impl ExtensionFacts {
     }
 }
 
-/// An Extra excluded from the effective set because its merged
+/// An Extension excluded from the effective set because its merged
 /// `extensions.<name>.disabled` key is `true` (the pinned admin fail-safe), carrying
 /// the remediation to surface to the operator.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DisabledExclusion {
-    /// The excluded Extra name.
+    /// The excluded Extension name.
     pub name: String,
     /// The remediation to surface: the `extensions.<name>.remediation-file` rendered
     /// markdown when a remediation file is set, else the inline
     /// `extensions.<name>.remediation` string.
     pub remediation: Option<String>,
-    /// The full merged disabled/remediation state for the Extra.
+    /// The full merged disabled/remediation state for the Extension.
     pub state: DisabledExtension,
 }
 
-/// An Extra refused by the paid-SKU entitlement gate (EX9): it declares a
+/// An Extension refused by the paid-SKU entitlement gate (EX9): it declares a
 /// `[pricing]` SKU the requesting org is not entitled to (or entitlement could
 /// not be confirmed — fail-closed).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EntitlementRefusal {
-    /// The refused Extra name.
+    /// The refused Extension name.
     pub name: String,
-    /// The SKU the Extra requires.
+    /// The SKU the Extension requires.
     pub sku: String,
     /// The fail-closed refusal reason (from [`enforce_entitlement`]).
     pub reason: String,
 }
 
-/// The resolved effective Extra set for a task, partitioned by classification and
+/// The resolved effective Extension set for a task, partitioned by classification and
 /// carrying the clamp reports.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ResolvedEnablement {
-    /// `affects_sessions = true` Extras, resolved **per-task and per-role** (the
+    /// `affects_sessions = true` Extensions, resolved **per-task and per-role** (the
     /// merged base with the `--with`/`--without` overrides applied), in
     /// resolution order.
     pub session_extras: Vec<String>,
-    /// `[[ui_plugins]]`-only (`affects_sessions = false`) Extras, resolved
+    /// `[[ui_plugins]]`-only (`affects_sessions = false`) Extensions, resolved
     /// **per-`(org, workspace)`** and always-on for the workspace's surfaces
     /// (per-task overrides do not apply), in name order.
     pub workspace_extras: Vec<String>,
-    /// Extras excluded by the disabled-state clamp, with remediation.
+    /// Extensions excluded by the disabled-state clamp, with remediation.
     pub disabled: Vec<DisabledExclusion>,
-    /// Paid Extras refused by the entitlement gate.
+    /// Paid Extensions refused by the entitlement gate.
     pub entitlement_refused: Vec<EntitlementRefusal>,
 }
 
-/// The remediation to surface for a disabled Extra: the rendered
+/// The remediation to surface for a disabled Extension: the rendered
 /// `remediation-file` markdown when a remediation file is set (falling back to
 /// the inline string if the markdown is absent), else the inline
 /// `extensions.<name>.remediation` string (Enablement Resolution step 3b).
@@ -150,7 +150,7 @@ fn resolve_remediation(state: &DisabledExtension) -> Option<String> {
     }
 }
 
-/// Resolve the effective Extra set for a task from the merged configuration and
+/// Resolve the effective Extension set for a task from the merged configuration and
 /// the per-task/per-role overrides.
 ///
 /// - `merged` is the merged configuration document from
@@ -159,11 +159,11 @@ fn resolve_remediation(state: &DisabledExtension) -> Option<String> {
 /// - `with` / `without` are the per-task/per-role `--with` / `--without`
 ///   overrides. They apply to the **session-affecting** partition only;
 ///   `--without` beats a simultaneous `--with`.
-/// - `facts` classifies an Extra *by name* into its [`ExtensionFacts`]
+/// - `facts` classifies an Extension *by name* into its [`ExtensionFacts`]
 ///   (`affects_sessions` + paid SKU). `None` means the manifest is unavailable;
-///   such an Extra is routed conservatively as session-affecting with no SKU.
-/// - `entitlement` + `org` back the EX9 paid-SKU clamp. A free Extra (no SKU)
-///   never consults the source; a paid Extra is refused fail-closed unless the
+///   such an Extension is routed conservatively as session-affecting with no SKU.
+/// - `entitlement` + `org` back the EX9 paid-SKU clamp. A free Extension (no SKU)
+///   never consults the source; a paid Extension is refused fail-closed unless the
 ///   org is positively entitled.
 ///
 /// See the module docs for the full pipeline.
@@ -183,8 +183,8 @@ where
     // deterministic (name-sorted) set — there is no cross-scope declared order for
     // namespace-disjoint per-extra keys.
     //
-    // Partition the base by classification: session-affecting Extras take the
-    // per-task/per-role overrides; `[[ui_plugins]]`-only Extras are workspace
+    // Partition the base by classification: session-affecting Extensions take the
+    // per-task/per-role overrides; `[[ui_plugins]]`-only Extensions are workspace
     // always-on and untouched by per-task overrides (step 4 routing, applied to
     // the base up front so the overrides only ever move the session partition).
     let mut session_base: Vec<String> = Vec::new();
@@ -201,7 +201,7 @@ where
 
     // Step 2: apply the per-task/per-role overrides to the session partition
     // AFTER the merge (`--without` beats `--with`), mirroring `manager.auto-answer`.
-    // A `--with` may name an Extra that is not in the base; it is classified below
+    // A `--with` may name an Extension that is not in the base; it is classified below
     // and only kept if it is genuinely session-affecting (a per-task request can
     // never conjure a workspace-only surface).
     let session_candidates = resolve_extras(&session_base, with, without);
@@ -213,7 +213,7 @@ where
     for reference in session_candidates {
         let name = ref_identity(&reference);
         let extra_facts = facts(&name);
-        // A `--with`-introduced Extra that is actually `[[ui_plugins]]`-only is
+        // A `--with`-introduced Extension that is actually `[[ui_plugins]]`-only is
         // not a valid per-task addition (workspace surfaces are never per-task):
         // drop it rather than smuggle it into the workspace set.
         if matches!(&extra_facts, Some(f) if !f.affects_sessions) {
@@ -272,8 +272,8 @@ fn clamp_candidate(
         return false;
     }
 
-    // 3a: paid-SKU entitlement clamp (EX9). A free Extra (no SKU) is never
-    // consulted; a paid Extra is refused fail-closed unless positively entitled.
+    // 3a: paid-SKU entitlement clamp (EX9). A free Extension (no SKU) is never
+    // consulted; a paid Extension is refused fail-closed unless positively entitled.
     if let Some(sku) = extra_facts.and_then(|f| f.paid_sku) {
         if let Err(error) = enforce_entitlement(entitlement, org, name, &sku) {
             out.entitlement_refused.push(EntitlementRefusal {

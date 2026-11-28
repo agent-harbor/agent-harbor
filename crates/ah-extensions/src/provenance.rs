@@ -1,21 +1,21 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Publisher-provenance sidecar recorded per installed Extra in the on-disk
-//! store (D3 of the Extras initiative).
+//! Publisher-provenance sidecar recorded per installed Extension in the on-disk
+//! store (D3 of the Extensions initiative).
 //!
-//! At install time [`crate::manage`] records, next to each Extra's source tree
+//! At install time [`crate::manage`] records, next to each Extension's source tree
 //! (`$AH_HOME/extras/<name>/extra.toml`), a `.provenance.toml` sidecar that
-//! captures **how the Extra entered the store** and **whether its source was
+//! captures **how the Extension entered the store** and **whether its source was
 //! vouched for by a signature-verified Marketplace publisher**. The launch trust
 //! tier ([`crate::store`] consumers in `ah-cli`) reads this sidecar so it can
 //! distinguish a known-publisher install from an unsigned/hand-placed one — a
 //! signal the introducing config scope alone cannot carry (a user can add an
-//! unsigned Extra at the trusted user scope).
+//! unsigned Extension at the trusted user scope).
 //!
 //! The sidecar is inert to everything else: it is not `extra.toml`, and
 //! [`crate::load_extension`] folds only the manifest + declared payload files into
-//! the content address, so a `.provenance.toml` never perturbs an Extra's
+//! the content address, so a `.provenance.toml` never perturbs an Extension's
 //! version identity, and the store's `extra_dir` / `installed_extensions` scans key
 //! off `extra.toml` and ignore it.
 
@@ -24,11 +24,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-/// Basename of the per-installed-Extra provenance sidecar in the store, written
+/// Basename of the per-installed-Extension provenance sidecar in the store, written
 /// alongside `extra.toml` under `$AH_HOME/extras/<name>/`.
 pub const PROVENANCE_SIDECAR: &str = ".provenance.toml";
 
-/// How an installed Extra entered the local store.
+/// How an installed Extension entered the local store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum InstallSource {
@@ -47,7 +47,7 @@ pub enum InstallSource {
     LocalFile,
 }
 
-/// Whether an installed Extra's source was vouched for by a signature-verified
+/// Whether an installed Extension's source was vouched for by a signature-verified
 /// publisher. The launch trust tier raises suspicion on anything that is not
 /// [`TrustClass::KnownPublisher`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,11 +61,11 @@ pub enum TrustClass {
     Unsigned,
 }
 
-/// The publisher-provenance record persisted per installed Extra (the
+/// The publisher-provenance record persisted per installed Extension (the
 /// `.provenance.toml` sidecar).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtensionProvenance {
-    /// How the Extra entered the store.
+    /// How the Extension entered the store.
     pub source: InstallSource,
     /// The trust classification of that source.
     pub trust: TrustClass,
@@ -133,18 +133,18 @@ impl ExtensionProvenance {
     }
 
     /// Whether this provenance is a signature-verified known-publisher install
-    /// (the only classification that keeps a trusted-scope Extra first-party).
+    /// (the only classification that keeps a trusted-scope Extension first-party).
     pub fn is_known_publisher(&self) -> bool {
         matches!(self.trust, TrustClass::KnownPublisher)
     }
 
-    /// The sidecar path within a store Extra directory.
+    /// The sidecar path within a store Extension directory.
     pub fn sidecar_path(store_dir: &Path) -> PathBuf {
         store_dir.join(PROVENANCE_SIDECAR)
     }
 
     /// Write this provenance to `<store_dir>/.provenance.toml`, creating the
-    /// directory if needed. Called at install time after the Extra tree is
+    /// directory if needed. Called at install time after the Extension tree is
     /// materialized into the store.
     pub fn write_to_store_dir(&self, store_dir: &Path) -> Result<()> {
         let path = Self::sidecar_path(store_dir);
@@ -156,8 +156,8 @@ impl ExtensionProvenance {
             .with_context(|| format!("failed to write provenance sidecar {}", path.display()))
     }
 
-    /// Load the provenance sidecar from a store Extra directory, or `None` when
-    /// it is absent (a pre-existing / hand-placed Extra) or unreadable. Consumers
+    /// Load the provenance sidecar from a store Extension directory, or `None` when
+    /// it is absent (a pre-existing / hand-placed Extension) or unreadable. Consumers
     /// treat `None` as **unknown** provenance and must not silently promote it to
     /// a known-publisher classification.
     pub fn load_from_store_dir(store_dir: &Path) -> Option<Self> {

@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! EX0 verification tests for the Extra manifest parser, the add-from-file
+//! EX0 verification tests for the Extension manifest parser, the add-from-file
 //! primitive, and the effective-set resolver.
 
 use std::path::PathBuf;
@@ -200,12 +200,12 @@ fn verify_add_extra_from_local_directory() {
         "empty version is rejected"
     );
 
-    // --- Dedup + order: the same Extra referenced twice collapses to one. ---
+    // --- Dedup + order: the same Extension referenced twice collapses to one. ---
     let effective = resolve(vec![extra.clone(), extra.clone()]).expect("dedup resolves");
-    assert_eq!(effective.len(), 1, "identical Extras are deduplicated");
+    assert_eq!(effective.len(), 1, "identical Extensions are deduplicated");
     assert_eq!(effective.extras[0].name(), "figma-wireframing");
 
-    // --- MCP-name conflict: a second Extra redeclaring MCP server "figma". ---
+    // --- MCP-name conflict: a second Extension redeclaring MCP server "figma". ---
     let mcp_clash = Extension::from_str(
         r#"
 name = "figma-alt"
@@ -233,7 +233,7 @@ url = "https://example.com/figma"
         other => panic!("expected McpServerConflict, got: {other}"),
     }
 
-    // --- Credential-injection conflict: a second Extra injecting env FIGMA_API_KEY. ---
+    // --- Credential-injection conflict: a second Extension injecting env FIGMA_API_KEY. ---
     let inject_clash = Extension::from_str(
         r#"
 name = "figma-token-clone"
@@ -283,9 +283,9 @@ path = "skills/missing.md"
     );
 }
 
-/// Privilege classification for the monotonic policy floor (EX3): an Extra is
+/// Privilege classification for the monotonic policy floor (EX3): an Extension is
 /// privileged iff it carries a credential, an MCP server, or a plugin; a
-/// skills-only Extra is non-privileged / repo-appropriate.
+/// skills-only Extension is non-privileged / repo-appropriate.
 #[test]
 fn verify_extra_privilege_classification() {
     // The figma-wireframing fixture carries both a credential and an MCP server
@@ -293,10 +293,10 @@ fn verify_extra_privilege_classification() {
     let figma = Extension::from_str(&fixture_manifest()).expect("parse figma fixture");
     assert!(
         figma.is_privileged(),
-        "an Extra carrying a credential + MCP server must be privileged"
+        "an Extension carrying a credential + MCP server must be privileged"
     );
 
-    // A skills-only Extra is non-privileged (repo-appropriate).
+    // A skills-only Extension is non-privileged (repo-appropriate).
     let skills_only = Extension::from_str(
         r#"
 name = "repo-skill"
@@ -310,10 +310,10 @@ path = "skills/repo-skill.md"
     .expect("parse skills-only extra");
     assert!(
         !skills_only.is_privileged(),
-        "a skills-only Extra must be non-privileged"
+        "a skills-only Extension must be non-privileged"
     );
 
-    // A credential-only Extra is privileged (secret access).
+    // A credential-only Extension is privileged (secret access).
     let cred_only = Extension::from_str(
         r#"
 name = "cred-only"
@@ -329,10 +329,10 @@ inject_as = { env = "SOME_PAT" }
     .expect("parse cred-only extra");
     assert!(
         cred_only.is_privileged(),
-        "a credential-bearing Extra must be privileged"
+        "a credential-bearing Extension must be privileged"
     );
 
-    // An MCP-only Extra is privileged (unsandboxed server).
+    // An MCP-only Extension is privileged (unsandboxed server).
     let mcp_only = Extension::from_str(
         r#"
 name = "mcp-only"
@@ -348,6 +348,6 @@ url = "https://example.com/mcp"
     .expect("parse mcp-only extra");
     assert!(
         mcp_only.is_privileged(),
-        "an MCP-server-bearing Extra must be privileged"
+        "an MCP-server-bearing Extension must be privileged"
     );
 }

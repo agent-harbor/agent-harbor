@@ -4,7 +4,7 @@
 //! **EX13 — per-task `--with` option overrides.** The shared parser for the CLI
 //! `--with <name>[@version][:key=value[,key=value…]]` selector, mirroring the
 //! structured [`ExtensionsWithEntry`](../../ah_rest_api_contract) REST selector: a
-//! per-task Extra addition that MAY carry an inline option-override map layered
+//! per-task Extension addition that MAY carry an inline option-override map layered
 //! over the resolved scope options for that one task (EX12 override layering).
 //!
 //! It lives in `ah_extensions` so the CLI launch path and the `ah extensions options`
@@ -24,7 +24,7 @@ pub struct WithSelector {
 }
 
 impl WithSelector {
-    /// The bare Extra name (reference with any `@version` suffix stripped).
+    /// The bare Extension name (reference with any `@version` suffix stripped).
     pub fn name(&self) -> &str {
         self.reference.split('@').next().unwrap_or(&self.reference)
     }
@@ -48,7 +48,7 @@ pub fn parse_with_selector(input: &str) -> Result<WithSelector, String> {
     };
     if reference.is_empty() {
         return Err(format!(
-            "invalid --with selector '{input}': empty Extra name"
+            "invalid --with selector '{input}': empty Extension name"
         ));
     }
 

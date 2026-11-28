@@ -1,12 +1,12 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Per-agent **Extras translation layer** (EX2 of the Extras initiative).
+//! Per-agent **Extensions translation layer** (EX2 of the Extensions initiative).
 //!
-//! An [`Extra`](ah_extensions::Extra) is a source-format-neutral bundle of skill
+//! An [`Extension`](ah_extensions::Extension) is a source-format-neutral bundle of skill
 //! files, MCP servers, plugins, and the credentials those pieces require
-//! (EX0, `crates/ah-extras`). This module translates a resolved set of Extras
-//! into each supported agent's **native** surfaces, following the Extras.md
+//! (EX0, `crates/ah-extras`). This module translates a resolved set of Extensions
+//! into each supported agent's **native** surfaces, following the Extensions.md
 //! §"Per-Agent Translation" table:
 //!
 //! | Piece  | Claude Code                      | Cursor             | Goose                     | Codex         |
@@ -34,11 +34,11 @@
 //! non-file contributions (skill configs, MCP server configs, credential env
 //! mappings) fold into an [`AgentLaunchConfig`] via [`apply_to_launch_config`].
 //!
-//! ## Where an Extra's MCP servers are delivered
+//! ## Where an Extension's MCP servers are delivered
 //!
 //! For an agent whose launcher hands the session its MCP servers in a
 //! configuration file of the session's own (Claude Code's `--mcp-config`,
-//! written under the session's home), a launch delivers an Extra's MCP servers
+//! written under the session's home), a launch delivers an Extension's MCP servers
 //! that way and writes no native MCP file into the workspace
 //! ([`McpDelivery::SessionLaunchConfig`], chosen by [`launch_mcp_delivery`] and
 //! set with [`TranslationOutcome::for_launch`]). A workspace file would be the
@@ -61,7 +61,7 @@ use ah_extensions::{
 use crate::mcp_config::{McpServerConfig, McpTransportType, merge_and_write_mcp_config};
 use crate::traits::{AgentLaunchConfig, SkillConfig};
 
-/// The env-var value prefix used to stand in for a not-yet-resolved Extra
+/// The env-var value prefix used to stand in for a not-yet-resolved Extension
 /// credential during EX2 translation.
 ///
 /// EX2 produces the *target mapping* only; the launch-time injector (EX4)
@@ -70,18 +70,18 @@ use crate::traits::{AgentLaunchConfig, SkillConfig};
 /// materialized artifact never leaks a credential.
 pub const EXTRA_CREDENTIAL_ENV_PLACEHOLDER_PREFIX: &str = "ah-extra-credential:";
 
-/// One Extra plus the local directory it was loaded from (needed to read skill
+/// One Extension plus the local directory it was loaded from (needed to read skill
 /// payloads referenced by relative path).
 #[derive(Clone, Copy)]
 pub struct ExtensionPayload<'a> {
-    /// The parsed, validated Extra.
+    /// The parsed, validated Extension.
     pub extra: &'a Extension,
     /// The directory `extra.toml` and its payload live under.
     pub dir: &'a Path,
 }
 
 impl<'a> ExtensionPayload<'a> {
-    /// Construct a source from an Extra and its on-disk directory.
+    /// Construct a source from an Extension and its on-disk directory.
     pub fn new(extra: &'a Extension, dir: &'a Path) -> Self {
         ExtensionPayload { extra, dir }
     }
@@ -90,12 +90,12 @@ impl<'a> ExtensionPayload<'a> {
 /// Errors from translation / materialization.
 #[derive(Debug, thiserror::Error)]
 pub enum TranslationError {
-    /// A skill payload referenced by an Extra could not be read.
+    /// A skill payload referenced by an Extension could not be read.
     #[error("failed to read skill payload {path:?} for extra '{extra}': {source}")]
     SkillRead {
         /// The payload path that failed.
         path: PathBuf,
-        /// The Extra that referenced it.
+        /// The Extension that referenced it.
         extra: String,
         /// The underlying IO error.
         #[source]
@@ -111,12 +111,12 @@ pub enum TranslationError {
         message: String,
     },
 
-    /// Resolving or interpolating an Extra's `${options.<key>}` failed (an
+    /// Resolving or interpolating an Extension's `${options.<key>}` failed (an
     /// unknown option key, a missing required option, or an unterminated /
     /// unresolved reference).
     #[error("option error for extra '{extra}': {source}")]
     Options {
-        /// The Extra whose options could not be resolved.
+        /// The Extension whose options could not be resolved.
         extra: String,
         /// The underlying option error.
         #[source]
@@ -124,7 +124,7 @@ pub enum TranslationError {
     },
 }
 
-/// Which Extra piece a diagnostic is about.
+/// Which Extension piece a diagnostic is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExtensionPieceKind {
     /// A skill file.
@@ -169,7 +169,7 @@ pub struct UnsupportedPiece {
     /// The piece's name (MCP server name, skill name, plugin name), or empty
     /// for a bare `[requires]` demand with no concrete piece attached.
     pub piece_name: String,
-    /// The Extra that contributed the piece.
+    /// The Extension that contributed the piece.
     pub extra: String,
     /// Whether this is a hard "unsupported" or an honest "unverified".
     pub reason: UnsupportedReason,
@@ -177,7 +177,7 @@ pub struct UnsupportedPiece {
     pub message: String,
 }
 
-/// A credential injection the translator resolved from an Extra's `inject_as`.
+/// A credential injection the translator resolved from an Extension's `inject_as`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedCredential {
     /// The credential name (vault lookup key).
@@ -188,7 +188,7 @@ pub struct PlannedCredential {
     pub scopes: Vec<String>,
     /// Where the resolved secret should be injected at launch.
     pub target: InjectTarget,
-    /// The Extra that declared it.
+    /// The Extension that declared it.
     pub extra: String,
 }
 
@@ -204,11 +204,11 @@ pub struct PlannedPlugin {
     /// The native install action for the target agent (e.g. a Goose
     /// `--with-extension <source>` argument, or a note for file-based agents).
     pub native_action: String,
-    /// The Extra that declared it.
+    /// The Extension that declared it.
     pub extra: String,
 }
 
-/// The result of translating a set of Extras for one target agent.
+/// The result of translating a set of Extensions for one target agent.
 #[derive(Debug, Clone)]
 pub struct TranslationOutcome {
     /// The target agent.
@@ -248,7 +248,7 @@ pub enum McpDelivery {
     SessionLaunchConfig,
 }
 
-/// How a local launch of `agent` delivers an Extra's MCP servers.
+/// How a local launch of `agent` delivers an Extension's MCP servers.
 ///
 /// [`McpDelivery::SessionLaunchConfig`] for an agent whose launcher writes
 /// [`AgentLaunchConfig::mcp_servers`] into a session-owned file it passes to
@@ -296,11 +296,11 @@ pub struct MaterializedArtifact {
     pub kind: ArtifactKind,
 }
 
-/// Translate a set of Extras into the native contributions for one target
+/// Translate a set of Extensions into the native contributions for one target
 /// `(agent, version)`, consulting the capability facets and emitting honest
 /// [`UnsupportedPiece`] diagnostics for anything the agent cannot host.
 ///
-/// Every Extra's `${options.<key>}` references are resolved from the Extra's
+/// Every Extension's `${options.<key>}` references are resolved from the Extension's
 /// declared defaults only ([`ExtensionManifest::resolve_options`] with an empty
 /// override map). Use [`translate_with_options`] to thread per-scope/per-task
 /// option overrides (EX12/EX13) into the materialized artifacts.
@@ -312,10 +312,10 @@ pub fn translate(
     translate_with_options(sources, agent, version, &BTreeMap::new())
 }
 
-/// Translate a set of Extras into the native contributions for one target
-/// `(agent, version)`, threading the per-Extra **option overrides** map
+/// Translate a set of Extensions into the native contributions for one target
+/// `(agent, version)`, threading the per-Extension **option overrides** map
 /// (`extra name → { option key → value }`) into `${options.<key>}` interpolation
-/// (EX12/EX13). An Extra with no entry in `option_overrides` resolves from its
+/// (EX12/EX13). An Extension with no entry in `option_overrides` resolves from its
 /// declared defaults only, exactly like [`translate`].
 ///
 /// The overrides are the resolved per-task option map — the stored per-scope
@@ -347,7 +347,7 @@ pub fn translate_with_options(
         let extra_name = extra.name().to_string();
         let manifest = &extra.manifest;
 
-        // Resolve `${options.<key>}` values for this Extra: the per-task/per-scope
+        // Resolve `${options.<key>}` values for this Extension: the per-task/per-scope
         // overrides threaded in by the caller (EX12/EX13), with the manifest's
         // declared defaults filling any option the overrides do not set. Values
         // interpolate into skill content and MCP-server fields below so an
@@ -439,7 +439,7 @@ pub fn translate_with_options(
         }
 
         // --- `[requires]` demand vector -----------------------------------
-        // Cross-check the declared demand against the facets even when an Extra
+        // Cross-check the declared demand against the facets even when an Extension
         // carries no concrete piece of that kind (e.g. `requires.mcp = true`
         // with the servers declared elsewhere): a bare demand the agent cannot
         // meet is still surfaced, never silently ignored.

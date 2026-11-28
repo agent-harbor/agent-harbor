@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! EX16 launch fail-safe: a disabled `affects_sessions = true` Extra is EXCLUDED
+//! EX16 launch fail-safe: a disabled `affects_sessions = true` Extension is EXCLUDED
 //! from the launch effective set — nothing is materialized or injected — and the
 //! exclusion is reported with its remediation, mirroring the EX4 no-partial-injection
 //! posture.
@@ -12,7 +12,7 @@
 //! share) over a merged `extensions` fragment produced by the EX16 removal → disabled
 //! transition (org sets + pins `disabled`, retaining `enabled`), then threads the
 //! resulting per-task session set through the CLI's real per-role launch glue
-//! (`ah_cli::role_extensions::resolve_launch_role_extensions`) to prove the disabled Extra
+//! (`ah_cli::role_extensions::resolve_launch_role_extensions`) to prove the disabled Extension
 //! is not injected via the role fan-out either.
 
 use std::collections::BTreeMap;
@@ -62,7 +62,7 @@ fn verify_disabled_session_extra_not_injected() {
     assert!(disabled_extra.manifest.affects_sessions());
 
     // ── The org fragment after an EX16 removal → disabled transition ─────────
-    // The org had both Extras enabled; an admin removed `figma-bridge`, which set +
+    // The org had both Extensions enabled; an admin removed `figma-bridge`, which set +
     // pinned `disabled` (with remediation) while retaining the enabling key.
     let mut org = ExtensionsFragment::new();
     org.set_enabled(DISABLED, true).set_enabled(LIVE, true);
@@ -75,13 +75,13 @@ fn verify_disabled_session_extra_not_injected() {
             reason: Some("removed from the offered catalog".to_string()),
             remediation: Some("Contact your admin.".to_string()),
             remediation_file: Some(format!("ah-db://acme|team-a/{DISABLED}")),
-            markdown: Some("## Removed\nInstall the replacement Extra.".to_string()),
+            markdown: Some("## Removed\nInstall the replacement Extension.".to_string()),
         },
     );
     let org_layer =
         InjectedLayer::with_fragment_and_pins(Scope::DbOrg, document, FRAGMENT_NAME, enforced);
 
-    // A higher-precedence repo layer tries to re-enable the removed Extra — the org
+    // A higher-precedence repo layer tries to re-enable the removed Extension — the org
     // pin must keep it disabled through the merge (no resurrection).
     let mut repo = ExtensionsFragment::new();
     repo.set_enabled(DISABLED, true);
@@ -110,8 +110,8 @@ fn verify_disabled_session_extra_not_injected() {
         Some("acme"),
     );
 
-    // The disabled Extra is NOT in the launch effective (session) set — nothing to
-    // materialize or inject — while the live Extra survives.
+    // The disabled Extension is NOT in the launch effective (session) set — nothing to
+    // materialize or inject — while the live Extension survives.
     assert_eq!(out.session_extras, v(&[LIVE]));
     assert!(!out.session_extras.iter().any(|n| n == DISABLED));
     assert!(out.workspace_extras.is_empty());
@@ -122,16 +122,16 @@ fn verify_disabled_session_extra_not_injected() {
     assert_eq!(out.disabled[0].name, DISABLED);
     assert_eq!(
         out.disabled[0].remediation.as_deref(),
-        Some("## Removed\nInstall the replacement Extra.")
+        Some("## Removed\nInstall the replacement Extension.")
     );
     assert_eq!(
         out.disabled[0].state.reason.as_deref(),
         Some("removed from the offered catalog")
     );
 
-    // ── The role fan-out cannot re-inject the disabled Extra either ─────────
+    // ── The role fan-out cannot re-inject the disabled Extension either ─────────
     // The per-task session set feeding the CLI role launch glue is the resolver's
-    // effective session set (which already excludes the disabled Extra).
+    // effective session set (which already excludes the disabled Extension).
     let config_json = serde_json::json!({
         "roles": { "planning": { "extras": [LIVE] } },
     });
@@ -145,10 +145,10 @@ fn verify_disabled_session_extra_not_injected() {
     for (role, resolved_role) in &per_role {
         assert!(
             !resolved_role.effective.iter().any(|n| n == DISABLED),
-            "role '{role}' must not inject the disabled Extra: {:?}",
+            "role '{role}' must not inject the disabled Extension: {:?}",
             resolved_role.effective
         );
     }
-    // The live Extra still attaches to the role (the launch is not broken).
+    // The live Extension still attaches to the role (the launch is not broken).
     assert!(per_role["planning"].effective.iter().any(|n| n == LIVE));
 }

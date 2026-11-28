@@ -3,14 +3,14 @@
 
 //! The **`extensions` named config fragment** (EX11; renamed from `extras` by
 //! Enabled-Practices EP1): the single, source-agnostic
-//! home for *all* Extras state — enablement, per-extra options, and the admin
+//! home for *all* Extensions state — enablement, per-extra options, and the admin
 //! disabled/remediation state — expressed as per-extra keys in the
 //! Configuration-System Reform's `config_fragments` table (CFG3) and merged by
-//! the general engine (CFG1). Extras adds **no bespoke tables**: this module is
+//! the general engine (CFG1). Extensions adds **no bespoke tables**: this module is
 //! the typed read/write *projection* over the generic fragment document, so the
 //! CLI / REST / WebUI edit the same subtree the resolver reads.
 //!
-//! Keys, per Extra `<name>` (a `name[@version]` reference):
+//! Keys, per Extension `<name>` (a `name[@version]` reference):
 //!
 //! - **Enablement:** [`enabled_key`] → `extensions.<name>.enabled = true | false`.
 //! - **Options:** [`option_key`] → `extensions.<name>.options.<key> = <value>`.
@@ -20,7 +20,7 @@
 //!   [`disabled_md_key`] rendered markdown.
 //!
 //! Because the keys are **per-extra** and namespace-disjoint, the effective
-//! enabled set is the UNION of every scope's enabled Extras **by construction**
+//! enabled set is the UNION of every scope's enabled Extensions **by construction**
 //! under the standard merge — no bespoke union-of-three pass. Security-critical
 //! grants and the admin disabled marker ride the reform's universal **pins**
 //! (the fragment's `enforced` array): a pinned `extensions.<name>.enabled` binds
@@ -120,7 +120,7 @@ pub fn per_extension_entries(subtree: &Map<String, J>) -> impl Iterator<Item = (
     subtree.iter().filter(|(name, _)| !is_reserved_extension_name(name))
 }
 
-/// The dotted key path for an Extra's enablement: `extensions.<name>.enabled`.
+/// The dotted key path for an Extension's enablement: `extensions.<name>.enabled`.
 pub fn enabled_key(name: &str) -> String {
     format!("extensions.{name}.enabled")
 }
@@ -159,13 +159,13 @@ pub fn remediation_file_key(name: &str) -> String {
 }
 
 /// A builder for the `extras` fragment's `(document, enforced)` pair — the typed
-/// write projection a CLI/REST/WebOnboarding editor uses to persist Extras state
+/// write projection a CLI/REST/WebOnboarding editor uses to persist Extensions state
 /// into one scope's fragment (via the CFG3 store) or to inject it into the merge
 /// (via [`config_core::InjectedLayer`]). Accumulates per-extra keys into an
 /// `extensions`-rooted document plus the `enforced` pins array.
 #[derive(Debug, Clone, Default)]
 pub struct ExtensionsFragment {
-    /// The `extensions.*` subtree keyed by Extra name.
+    /// The `extensions.*` subtree keyed by Extension name.
     extras: Map<String, J>,
     /// The non-overridable pins (dotted key paths) carried in `enforced`.
     pins: Vec<String>,
@@ -177,7 +177,7 @@ impl ExtensionsFragment {
         Self::default()
     }
 
-    /// Mutable access to one Extra's per-extra object, creating it if absent.
+    /// Mutable access to one Extension's per-extra object, creating it if absent.
     fn entry(&mut self, name: &str) -> &mut Map<String, J> {
         self.extras
             .entry(name.to_string())
@@ -330,7 +330,7 @@ pub fn per_extra_entry<'a>(document: &'a mut J, name: &str) -> &'a mut Map<Strin
 
 /// Whether an `extensions`-rooted fragment document carries an enablement row for
 /// `name` (`extensions.<name>.enabled` present, regardless of its value). Only orgs
-/// that actually enabled an Extra need the removal → disabled fail-safe.
+/// that actually enabled an Extension need the removal → disabled fail-safe.
 pub fn has_enabled_key(document: &J, name: &str) -> bool {
     document
         .get("extensions")
@@ -416,17 +416,17 @@ pub fn remove_enabled(document: &mut J, enforced: &mut Vec<String>, name: &str) 
 
 /// **EX16 explicit-removal transition**: clear BOTH the disabled keys (and the
 /// disabled pin) and the enabling key (and its pin). A deliberate removal takes
-/// the Extra out of the fragment entirely, unlike the fail-safe disabled state.
+/// the Extension out of the fragment entirely, unlike the fail-safe disabled state.
 pub fn clear_all(document: &mut J, enforced: &mut Vec<String>, name: &str) {
     clear_disabled(document, enforced, name);
     remove_enabled(document, enforced, name);
 }
 
-/// One Extra's admin disabled/remediation state, read back from the merged
+/// One Extension's admin disabled/remediation state, read back from the merged
 /// configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DisabledExtension {
-    /// The Extra name (the `extensions.<name>` key segment).
+    /// The Extension name (the `extensions.<name>` key segment).
     pub name: String,
     /// `extensions.<name>.disabled-reason`, if set.
     pub reason: Option<String>,
@@ -443,14 +443,14 @@ fn extras_subtree(merged: &J) -> Option<&Map<String, J>> {
     merged.get("extensions").and_then(|v| v.as_object())
 }
 
-/// Read an optional string field off one Extra's per-extra object.
+/// Read an optional string field off one Extension's per-extra object.
 fn str_field(entry: &J, key: &str) -> Option<String> {
     entry.get(key).and_then(|v| v.as_str()).map(|s| s.to_string())
 }
 
-/// The set of Extra names whose merged `extensions.<name>.enabled` key is `true`.
+/// The set of Extension names whose merged `extensions.<name>.enabled` key is `true`.
 /// This is the raw enablement flag set — [`effective_enabled_set`] additionally
-/// removes the admin-disabled Extras.
+/// removes the admin-disabled Extensions.
 pub fn enabled_flags(merged: &J) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     if let Some(obj) = extras_subtree(merged) {
@@ -463,7 +463,7 @@ pub fn enabled_flags(merged: &J) -> BTreeSet<String> {
     out
 }
 
-/// The admin-disabled Extras (merged `extensions.<name>.disabled == true`), keyed by
+/// The admin-disabled Extensions (merged `extensions.<name>.disabled == true`), keyed by
 /// name, each carrying its reason / remediation string / remediation file /
 /// markdown.
 pub fn disabled_extensions(merged: &J) -> BTreeMap<String, DisabledExtension> {
@@ -488,7 +488,7 @@ pub fn disabled_extensions(merged: &J) -> BTreeMap<String, DisabledExtension> {
 }
 
 /// The effective enabled set from merged config **by construction**: the union
-/// of every scope's `extensions.<name>.enabled = true` keys, minus any Extra whose
+/// of every scope's `extensions.<name>.enabled = true` keys, minus any Extension whose
 /// merged `extensions.<name>.disabled` key is `true` (the pinned admin fail-safe).
 ///
 /// This is the EX11 configuration projection of the base default set; EX12

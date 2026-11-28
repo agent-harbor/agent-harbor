@@ -390,13 +390,14 @@ export interface CreateTaskRequest {
    */
   allowedTools?: string[];
   /**
-   * Per-task Extra overrides (`--with` / `--without`, EX13). Carries the
+   * Per-task Extension overrides (`--with` / `--without`, EX13). Carries the
    * structured `with` selectors (with optional per-task `options`) and the
-   * `without` removals the launch dialog assembles from its per-task Extras
+   * `without` removals the launch dialog assembles from its per-task Extensions
    * toggles. Omitted (default) falls through to the layered `[extensions] default`
-   * set, exactly like the Rust `CreateTaskRequest.extras` field.
+   * set, exactly like the Rust `CreateTaskRequest.extensions` field. The key was
+   * `extras` before the Extensions rebrand; the server refuses it now.
    */
-  extras?: ExtensionsRequest;
+  extensions?: ExtensionsRequest;
   /**
    * The front-end that creates the task, which its sessions record as their
    * origin (specs/Session-Lifecycle.md FES-AREQ10). The WebUI sends `webui`.
@@ -2829,14 +2830,14 @@ export interface PromptHistoryResponse {
 }
 
 // =============================================================================
-// Extras Management Types (EX5 — `/api/v1/extensions`)
+// Extensions Management Types (EX5 — `/api/v1/extensions`)
 // =============================================================================
 // These mirror the Rust contract types in
 // `crates/ah-rest-api-contract/src/types.rs` (camelCase serde). See
-// `specs/Extras.md` §"REST surface".
+// `specs/Extensions.md` §"REST surface".
 
 /**
- * A single MCP server contributed by an Extra, summarized for {@link ExtensionInfo}.
+ * A single MCP server contributed by an Extension, summarized for {@link ExtensionInfo}.
  */
 export interface ExtensionMcpServerInfo {
   /** The MCP server name (the key the translator materializes it under). */
@@ -2850,7 +2851,7 @@ export interface ExtensionMcpServerInfo {
 }
 
 /**
- * A single credential an Extra requires, summarized for {@link ExtensionInfo}.
+ * A single credential an Extension requires, summarized for {@link ExtensionInfo}.
  */
 export interface ExtensionCredentialInfo {
   /** The credential name (the vault key it is looked up under). */
@@ -2864,26 +2865,26 @@ export interface ExtensionCredentialInfo {
 }
 
 /**
- * An Extra's parsed manifest summary — the payload of `GET /api/v1/extensions/{name}`.
+ * An Extension's parsed manifest summary — the payload of `GET /api/v1/extensions/{name}`.
  */
 export interface ExtensionInfo {
-  /** The Extra name. */
+  /** The Extension name. */
   name: string;
   /** The semantic version string. */
   version: string;
   /** One-line human-readable description. */
   description: string;
-  /** Whether the Extra is security-critical (obeys the monotonic policy floor). */
+  /** Whether the Extension is security-critical (obeys the monotonic policy floor). */
   privileged: boolean;
-  /** The Extra's content address (blake3 over the manifest + payload). */
+  /** The Extension's content address (blake3 over the manifest + payload). */
   contentAddress: string;
-  /** Skill payload paths (relative to the Extra root). */
+  /** Skill payload paths (relative to the Extension root). */
   skills?: string[];
-  /** MCP servers contributed by the Extra. */
+  /** MCP servers contributed by the Extension. */
   mcpServers?: ExtensionMcpServerInfo[];
-  /** Credentials the Extra requires from the vault. */
+  /** Credentials the Extension requires from the vault. */
   credentials?: ExtensionCredentialInfo[];
-  /** Plugin names the Extra installs. */
+  /** Plugin names the Extension installs. */
   plugins?: string[];
 }
 
@@ -2913,7 +2914,7 @@ export interface ExtensionsListResponse {
   extensions?: ExtensionListing[];
   /** The effective layered default set (after the monotonic policy floor). */
   default: string[];
-  /** Extra names installed in the local store. */
+  /** Extension names installed in the local store. */
   installed: string[];
   /** Diagnostics for privileged grants clamped by the policy floor. */
   clamped?: string[];
@@ -2923,7 +2924,7 @@ export interface ExtensionsListResponse {
  * Request for `POST /api/v1/extensions` (add).
  */
 export interface AddExtensionRequest {
-  /** The Extra reference to add: `name` (add) or `name[@version]` (install). */
+  /** The Extension reference to add: `name` (add) or `name[@version]` (install). */
   name: string;
   /** The config scope to edit: `user` (default), `repo`, or `repo-user`. */
   scope?: string;
@@ -2939,11 +2940,11 @@ export interface AddExtensionRequest {
 export interface ExtensionsMutationResponse {
   /** The scope that was edited (`user` | `repo` | `repo-user`). */
   scope: string;
-  /** The Extra reference that was added/removed. */
+  /** The Extension reference that was added/removed. */
   reference: string;
   /** The resulting `[extensions] default` list at the edited scope. */
   default: string[];
-  /** An honest warning when a privileged Extra is added at an untrusted scope. */
+  /** An honest warning when a privileged Extension is added at an untrusted scope. */
   floorWarning?: string;
 }
 
@@ -3084,11 +3085,11 @@ export interface ExtensionRevokeRequest {
 }
 
 // =============================================================================
-// Per-Extra Options schema + editor surface (EX13) — schema-driven dialogs
+// Per-Extension Options schema + editor surface (EX13) — schema-driven dialogs
 // =============================================================================
 
 /**
- * The declared type of an Extra `[[options]]` field (EX10), mirroring the Rust
+ * The declared type of an Extension `[[options]]` field (EX10), mirroring the Rust
  * `OptionType`: `string | bool | int | enum | secret-ref | duration`. A
  * `secret-ref` option names a vault credential and is NEVER carried as a
  * plaintext secret. A `duration` value is a string in the configuration
@@ -3097,7 +3098,7 @@ export interface ExtensionRevokeRequest {
 export type ExtensionOptionType = 'string' | 'bool' | 'int' | 'enum' | 'secret-ref' | 'duration';
 
 /**
- * One `[[options]]` field of an Extra's typed options schema — the shape `info`
+ * One `[[options]]` field of an Extension's typed options schema — the shape `info`
  * returns and the schema-driven form renders one control per entry.
  */
 export interface ExtensionOptionSchema {
@@ -3113,7 +3114,7 @@ export interface ExtensionOptionSchema {
   default?: string;
   /** The allowed values when `type === 'enum'`. */
   enum?: string[];
-  /** Whether a value (override or default) is required for the Extra to resolve. */
+  /** Whether a value (override or default) is required for the Extension to resolve. */
   required?: boolean;
 }
 
@@ -3134,11 +3135,11 @@ export interface SetExtensionOptionsRequest {
 }
 
 /**
- * Response for `GET /api/v1/extensions/{name}/options` — the Extra's options schema
+ * Response for `GET /api/v1/extensions/{name}/options` — the Extension's options schema
  * plus the stored value at each scope and the resolved effective map.
  */
 export interface ExtensionOptionsResponse {
-  /** The Extra name. */
+  /** The Extension name. */
   name: string;
   /** The declared `[[options]]` schema (drives the form). */
   schema: ExtensionOptionSchema[];
@@ -3149,23 +3150,23 @@ export interface ExtensionOptionsResponse {
 }
 
 // =============================================================================
-// Disabled-Extra state & remediation (EX16) — the removal → disabled fail-safe
+// Disabled-Extension state & remediation (EX16) — the removal → disabled fail-safe
 // =============================================================================
 // The `GET /api/v1/extensions` enablement entry carries `state` plus, when disabled,
 // the remediation the WebUI/TUI render as a disabled card. Mirrors the merged
 // `extensions.<name>.disabled` / `disabled-reason` / `remediation` /
 // `remediation-file` fragment keys (camelCase serde).
 
-/** An Extra's enablement state on the enablement list surface. */
+/** An Extension's enablement state on the enablement list surface. */
 export type ExtensionEnablementState = 'enabled' | 'disabled';
 
 /**
  * One entry of the `GET /api/v1/extensions` enablement list — the effective state of
- * an offered Extra for the caller's scopes. A `disabled` entry (an admin removal,
+ * an offered Extension for the caller's scopes. A `disabled` entry (an admin removal,
  * EX16) is never silently omitted; it carries the remediation to surface.
  */
 export interface ExtensionEnablementEntry {
-  /** The Extra name. */
+  /** The Extension name. */
   name: string;
   /** Human-readable title, when known. */
   title?: string;
@@ -3175,7 +3176,7 @@ export interface ExtensionEnablementEntry {
   affectsSessions?: boolean;
   /** `enabled` or `disabled`. */
   state: ExtensionEnablementState;
-  /** Why the Extra was disabled (`extensions.<name>.disabled-reason`), when disabled. */
+  /** Why the Extension was disabled (`extensions.<name>.disabled-reason`), when disabled. */
   disabledReason?: string;
   /** The inline remediation message string (`extensions.<name>.remediation`). */
   remediation?: string;
@@ -3184,18 +3185,18 @@ export interface ExtensionEnablementEntry {
   /** The pre-rendered remediation markdown, when the server resolved the
    *  `remediationFile` through the `ah-file-ref` resolver (CFG7). */
   remediationMarkdown?: string;
-  /** The Extra's stored option overrides at the scope this entry belongs to
+  /** The Extension's stored option overrides at the scope this entry belongs to
    *  (`extensions.<name>.options.<key>`), surfaced by the default editors. */
   options?: Record<string, string>;
 }
 
 /**
- * One `with` selector on a task's per-task Extra overrides (EX13), mirroring the
+ * One `with` selector on a task's per-task Extension overrides (EX13), mirroring the
  * Rust `ExtensionsWithEntry`: a bare `name[@version]` OR a structured selector with
  * an optional per-task `options` override map.
  */
 export interface ExtensionsWithEntry {
-  /** The Extra name. */
+  /** The Extension name. */
   name: string;
   /** An optional pinned version (`name@version`). */
   version?: string;
@@ -3204,20 +3205,20 @@ export interface ExtensionsWithEntry {
 }
 
 /**
- * Per-task Extra overrides carried on {@link CreateTaskRequest.extras} — the REST
+ * Per-task Extension overrides carried on {@link CreateTaskRequest.extensions} — the REST
  * surface of the `--with` / `--without` launch flags, mirroring the Rust
  * `ExtensionsRequest` (`crates/ah-rest-api-contract/src/types.rs`). Resolved on the
  * executor AFTER the layered `[extensions] default` merges:
  * `effective = (layered_default ∪ with) \ without`. Only `affects_sessions = true`
- * Extras are eligible here — a `[[ui_plugins]]`-only Extra is a workspace surface,
+ * Extensions are eligible here — a `[[ui_plugins]]`-only Extension is a workspace surface,
  * not a per-task session toggle. Each `with` entry is a structured
  * {@link ExtensionsWithEntry} carrying an optional per-task `options` override map
  * layered over the resolved scope options for that one task (EX13).
  */
 export interface ExtensionsRequest {
-  /** Extras to add to the effective set for this task. */
+  /** Extensions to add to the effective set for this task. */
   with?: ExtensionsWithEntry[];
-  /** Extra names to remove from the effective set for this task (removals win). */
+  /** Extension names to remove from the effective set for this task (removals win). */
   without?: string[];
 }
 
@@ -3230,13 +3231,13 @@ export interface ExtensionsRequest {
 // `crates/ah-rest-api-contract/src/types.rs` (camelCase serde).
 
 /**
- * A single published Extra in a Marketplace registry, summarized for the
+ * A single published Extension in a Marketplace registry, summarized for the
  * browse/catalog surface: its name, versions, publisher, and the declared
  * capability-audit surface (MCP hosts, credential scopes, plugins) a reviewer
  * inspects before install.
  */
 export interface MarketplaceExtensionSummary {
-  /** The Extra name. */
+  /** The Extension name. */
   name: string;
   /** Every published version, sorted ascending (lexical). */
   versions?: string[];
@@ -3246,21 +3247,21 @@ export interface MarketplaceExtensionSummary {
   publisherId: string;
   /** One-line human-readable description (from the latest manifest). */
   description: string;
-  /** Whether the Extra is security-critical (obeys the monotonic policy floor). */
+  /** Whether the Extension is security-critical (obeys the monotonic policy floor). */
   privileged: boolean;
   /** The latest version's content address (blake3 over the manifest + payload). */
   contentAddress: string;
-  /** Skill payload paths (relative to the Extra root). */
+  /** Skill payload paths (relative to the Extension root). */
   skills?: string[];
-  /** MCP servers the Extra contributes — the network-egress audit surface. */
+  /** MCP servers the Extension contributes — the network-egress audit surface. */
   mcpServers?: ExtensionMcpServerInfo[];
-  /** Credentials the Extra requires, with declared scopes — the secret-access audit surface. */
+  /** Credentials the Extension requires, with declared scopes — the secret-access audit surface. */
   credentials?: ExtensionCredentialInfo[];
-  /** Plugin names the Extra installs. */
+  /** Plugin names the Extension installs. */
   plugins?: string[];
   /** Human-readable title (from the latest manifest), when known. */
   title?: string;
-  /** The `[[ui_plugins]]` workspace surfaces the Extra bundles (`panel` /
+  /** The `[[ui_plugins]]` workspace surfaces the Extension bundles (`panel` /
    *  `inbox-item` / `slot`, and the commercial `activity-feed`). Landed under
    *  the SAME install path as the agent pieces — the unified install (EX17). */
   uiPlugins?: string[];
@@ -3268,26 +3269,26 @@ export interface MarketplaceExtensionSummary {
 
 /**
  * Response for `GET /api/v1/marketplace/extensions`: the registry that was browsed
- * plus the published-Extra catalog (already filtered by any `q` search term).
+ * plus the published-Extension catalog (already filtered by any `q` search term).
  */
 export interface MarketplaceBrowseResponse {
   /** The registry root that was enumerated. */
   registry: string;
-  /** The published Extras, sorted by name (matching `q` when provided). */
+  /** The published Extensions, sorted by name (matching `q` when provided). */
   extras?: MarketplaceExtensionSummary[];
 }
 
 // =============================================================================
 // Per-scope default editors (EX17) — `GET/PUT /api/v1/extensions/defaults`
 // =============================================================================
-// The per-scope enabled-set surface: read a scope's enabled Extras (with their
+// The per-scope enabled-set surface: read a scope's enabled Extensions (with their
 // state + option overrides) and the computed effective UNION, and edit the set
 // (add/remove) writing the `extensions.<name>.enabled` (+ `extensions.<name>.options.*`)
-// keys of the `extensions` config fragment at that scope. Mirrors API.md §Extras.
+// keys of the `extensions` config fragment at that scope. Mirrors API.md §Extensions.
 
 /**
  * Response for `GET /api/v1/extensions/defaults?scope=…` — a scope's enabled set
- * (each entry carrying its `state` + option overrides, so a disabled Extra
+ * (each entry carrying its `state` + option overrides, so a disabled Extension
  * surfaces its remediation card in the editor) plus the computed effective
  * UNION(org, team, workspace, repo) presented to the user.
  */
@@ -3298,14 +3299,14 @@ export interface ExtensionDefaultsResponse {
   workspaceId?: string;
   /** The repo id, when the scope is `repo`. */
   repoId?: number;
-  /** The Extras enabled AT this scope (with per-scope option overrides + state). */
+  /** The Extensions enabled AT this scope (with per-scope option overrides + state). */
   enabled: ExtensionEnablementEntry[];
   /** The computed effective UNION set across org/team/workspace/repo. */
   effective?: ExtensionEnablementEntry[];
 }
 
 /**
- * Request body for `PUT /api/v1/extensions/defaults` — add/remove Extras from a
+ * Request body for `PUT /api/v1/extensions/defaults` — add/remove Extensions from a
  * scope's enabled set (removals win). Each `add` entry is the structured
  * {@link ExtensionsWithEntry} (`{ name, version?, options? }`), so an add can carry
  * the per-scope `extensions.<name>.options.<key>` overrides in one write.
@@ -3317,9 +3318,9 @@ export interface SetExtensionDefaultsRequest {
   workspaceId?: string;
   /** The repo id, when the scope is `repo`. */
   repoId?: number;
-  /** Extras to add to (or update in) the scope's enabled set. */
+  /** Extensions to add to (or update in) the scope's enabled set. */
   add?: ExtensionsWithEntry[];
-  /** Extra names to remove from the scope's enabled set. */
+  /** Extension names to remove from the scope's enabled set. */
   remove?: string[];
 }
 
@@ -3333,7 +3334,7 @@ export interface SetExtensionDefaultsRequest {
 
 /** One entry of the reloaded marketplace catalog (offered-set projection). */
 export interface MarketplaceCatalogEntry {
-  /** The Extra name. */
+  /** The Extension name. */
   name: string;
   /** The offered version. */
   version: string;
@@ -3343,15 +3344,15 @@ export interface MarketplaceCatalogEntry {
 
 /** The offered-catalog `added` / `removed` diff a reload reports. */
 export interface MarketplaceReloadDiff {
-  /** Extras newly present in the offered set. */
+  /** Extensions newly present in the offered set. */
   added?: MarketplaceCatalogEntry[];
-  /** Extras no longer present in the offered set. */
+  /** Extensions no longer present in the offered set. */
   removed?: MarketplaceCatalogEntry[];
 }
 
 /** A disabled transition a `removed` catalog entry drove (with its remediation). */
 export interface MarketplaceReloadDisabled {
-  /** The Extra name that transitioned to `disabled`. */
+  /** The Extension name that transitioned to `disabled`. */
   name: string;
   /** Why it was disabled (e.g. `removed-from-catalog`). */
   reason?: string;
@@ -3367,7 +3368,7 @@ export interface MarketplaceReloadResult {
   catalog: MarketplaceCatalogEntry[];
   /** The added/removed diff versus the previous offered set. */
   diff?: MarketplaceReloadDiff;
-  /** The Extras a `removed` entry drove to `disabled` (pinned) with remediation. */
+  /** The Extensions a `removed` entry drove to `disabled` (pinned) with remediation. */
   disabled?: MarketplaceReloadDisabled[];
 }
 
@@ -3393,7 +3394,7 @@ export interface ConfigReloadResponse {
 }
 
 // =============================================================================
-// Per-Extra SKU catalog + entitlement surface (PM1) — `/api/v1/catalog/extras`,
+// Per-Extension SKU catalog + entitlement surface (PM1) — `/api/v1/catalog/extras`,
 // `/api/v1/orgs/:org/entitlements/:sku`, `/api/v1/orgs/:org/extensions/:sku/checkout`
 // =============================================================================
 // Mirror the Rust `ExtraSku` (`ah-platform-api/src/extra_catalog.rs`) and
@@ -3401,22 +3402,22 @@ export interface ConfigReloadResponse {
 // serde. Consumed by the in-product Marketplace feature-slot (PM2).
 
 /**
- * A per-Extra SKU catalog entry — the price-book row a PAID Extra entitles
+ * A per-Extension SKU catalog entry — the price-book row a PAID Extension entitles
  * against. `id` is the stable `extra-*` SKU carried in the entitlement check URL
  * and the checkout body. Served (unauthenticated) by `GET /api/v1/catalog/extras`.
  */
 export interface ExtraSku {
   /** The stable price-catalog SKU (e.g. `extra-figma-pro`). */
   id: string;
-  /** Human-readable Extra name for the catalog UI. */
+  /** Human-readable Extension name for the catalog UI. */
   name: string;
-  /** A short description of what the paid Extra provides. */
+  /** A short description of what the paid Extension provides. */
   description: string;
   /** The billing unit for the price (e.g. `seat/month`, `org/month`). */
   unit: string;
-  /** The recurring price in whole US cents per `unit` (always > 0 for a paid Extra). */
+  /** The recurring price in whole US cents per `unit` (always > 0 for a paid Extension). */
   priceCents: number;
-  /** Whether a customer can self-serve subscribe to the Extra (vs contact-sales). */
+  /** Whether a customer can self-serve subscribe to the Extension (vs contact-sales). */
   selfServe: boolean;
 }
 
@@ -3428,7 +3429,7 @@ export interface ExtraSku {
 export interface EntitlementCheck {
   /** The queried SKU, echoed back. */
   sku: string;
-  /** Whether the org is entitled to the Extra right now (fail-safe). */
+  /** Whether the org is entitled to the Extension right now (fail-safe). */
   entitled: boolean;
   /** The underlying state (`active`/`revoked`/`expired`/`suspended`/`none`/`unknown`). */
   state: string;

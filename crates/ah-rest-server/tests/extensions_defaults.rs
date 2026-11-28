@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! EX17 verification: the per-scope Extras-defaults editor surface
+//! EX17 verification: the per-scope Extensions-defaults editor surface
 //! (`GET/PUT /api/v1/extensions/defaults`), backed by the EX11 `extras` config
 //! fragment.
 //!
@@ -12,7 +12,7 @@
 //! - `verify_extensions_defaults_put_writes_fragment` `PUT`s an enable + option at
 //!   the org scope, proving the read-modify-write persists to the fragment
 //!   (unrelated keys preserved), the subsequent `GET` reflects it, and a
-//!   pinned-disabled Extra (EX16) is NOT re-enabled by a higher-scope enable.
+//!   pinned-disabled Extension (EX16) is NOT re-enabled by a higher-scope enable.
 //! - `verify_extensions_defaults_workspace_scope_refuses_legacy_and_unknown_keys`
 //!   (WA1): the workspace scope is keyed by the `ws_<ULID>` identity, so a
 //!   legacy integer key is `400` and an unknown identity `404`.
@@ -140,8 +140,8 @@ async fn verify_extensions_defaults_get_reads_fragment() {
     let (base_url, _handle, state) = spawn_mock_server().await;
     let org_id = TenantContext::default().org_id().as_str().to_string();
 
-    // Seed the org fragment: one enabled Extra with an option, plus an EX16
-    // admin-disabled Extra (which must still surface as a disabled entry).
+    // Seed the org fragment: one enabled Extension with an option, plus an EX16
+    // admin-disabled Extension (which must still surface as a disabled entry).
     let mut frag = ExtensionsFragment::new();
     frag.set_enabled("repo-stats", true)
         .set_option("repo-stats", "window", "90d")
@@ -181,16 +181,16 @@ async fn verify_extensions_defaults_get_reads_fragment() {
     );
 }
 
-/// `PUT` enabling an Extra + setting an option persists (RMW; unrelated keys
-/// preserved) and the subsequent `GET` reflects it; a pinned-disabled Extra
+/// `PUT` enabling an Extension + setting an option persists (RMW; unrelated keys
+/// preserved) and the subsequent `GET` reflects it; a pinned-disabled Extension
 /// (EX16) is not re-enabled by a higher-scope write.
 #[tokio::test]
 async fn verify_extensions_defaults_put_writes_fragment() {
     let (base_url, _handle, state) = spawn_mock_server().await;
     let org_id = TenantContext::default().org_id().as_str().to_string();
 
-    // Seed the org fragment with an unrelated enabled Extra (must survive the RMW)
-    // and a pinned-disabled Extra (EX16 fail-safe: a higher-scope enable must not
+    // Seed the org fragment with an unrelated enabled Extension (must survive the RMW)
+    // and a pinned-disabled Extension (EX16 fail-safe: a higher-scope enable must not
     // resurrect it).
     let mut frag = ExtensionsFragment::new();
     frag.set_enabled("keep-me", true)
@@ -200,7 +200,7 @@ async fn verify_extensions_defaults_put_writes_fragment() {
         .pin_disabled("blocked");
     seed_fragment(&state, &org_id, FragmentScope::Org, "", frag).await;
 
-    // PUT: enable a new Extra at the org scope, carrying a per-scope option.
+    // PUT: enable a new Extension at the org scope, carrying a per-scope option.
     let mut options = BTreeMap::new();
     options.insert("api-base".to_string(), "https://figma.example".to_string());
     let put_resp = put_defaults(
@@ -266,7 +266,7 @@ async fn verify_extensions_defaults_put_writes_fragment() {
         Some(ExtensionEnablementState::Enabled)
     );
 
-    // A higher-scope (workspace) enable of the pinned-disabled Extra does NOT
+    // A higher-scope (workspace) enable of the pinned-disabled Extension does NOT
     // re-enable it: the org pin binds, so the effective union keeps it disabled.
     // The workspace scope is keyed by a catalog workspace's identity.
     let workspace: ah_rest_api_contract::Workspace = Client::new()
@@ -307,7 +307,7 @@ async fn verify_extensions_defaults_put_writes_fragment() {
     assert_eq!(
         entry(effective, "blocked").map(|e| e.state),
         Some(ExtensionEnablementState::Disabled),
-        "pinned-disabled Extra is not re-enabled by a higher-scope write"
+        "pinned-disabled Extension is not re-enabled by a higher-scope write"
     );
 }
 

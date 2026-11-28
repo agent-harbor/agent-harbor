@@ -4,7 +4,7 @@
 //! The EX18 **atomic installed-store / config-fragment transaction**.
 //!
 //! An install moves two pieces of durable state that must never disagree: the
-//! Extra's byte tree in the installed store, and the `extras` configuration
+//! Extension's byte tree in the installed store, and the `extras` configuration
 //! fragment that records the revision, the approvals that were used, the
 //! resolved per-part state and the update policy. This module moves them
 //! together.
@@ -14,7 +14,7 @@
 //! - **One artifact.** Every installed byte comes from a single
 //!   [`VerifiedArtifact`] snapshot, materialized into a private staging
 //!   directory. The live tree is *replaced by rename*, never written into, so a
-//!   tree that mixes files from two Extra versions cannot be produced.
+//!   tree that mixes files from two Extension versions cannot be produced.
 //! - **All or nothing.** The fragment is committed only after the store rename
 //!   succeeds; a failure at any earlier point leaves both sides untouched, and a
 //!   failure of the fragment commit rolls the store back.
@@ -22,7 +22,7 @@
 //!   parts this revision actually contains, inside the same commit.
 //! - **Honest failure.** A part whose *required* grant is missing is installed
 //!   and recorded as `grant-blocked`; it is not skipped, and the other parts of
-//!   the same Extra keep their honest state. An optional facility that was not
+//!   the same Extension keep their honest state. An optional facility that was not
 //!   approved is simply absent from the effective envelope.
 //! - **Crash recovery.** A journal describes the in-flight move and the intended
 //!   fragment, so [`recover_interrupted_installs`] can complete or undo an
@@ -32,7 +32,7 @@
 //!   than to a fall-through. See [`recover_interrupted_installs`] for the table.
 //! - **No lost grant record.** The fragment half is an optimistic
 //!   compare-and-swap on [`FragmentGeneration`], so two concurrent installs of
-//!   different Extras cannot erase each other's `installed` / `grants` / `parts`
+//!   different Extensions cannot erase each other's `installed` / `grants` / `parts`
 //!   records. The loser is refused with [`InstallError::FragmentConflict`] and
 //!   its store move is rolled back.
 //!
@@ -47,7 +47,7 @@
 //! [`crate::runtime_grant_projection`]. A `Granted` row is therefore an upper
 //! bound on later authority, never a standing permission.
 //!
-//! See [Extras](https://github.com/agent-harbor/agent-harbor/blob/dev/specs/Public/Extras.md#capability-bearing-parts-and-grants).
+//! See [Extensions](https://github.com/agent-harbor/agent-harbor/blob/dev/specs/Public/Extensions.md#capability-bearing-parts-and-grants).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -118,7 +118,7 @@ impl Default for FragmentDocument {
 /// store that has never been committed to. A caller reads a generation with the
 /// document and hands it back to [`FragmentStore::commit`], which refuses the
 /// write if the store has moved on. This is what stops two concurrent installs
-/// of *different* Extras from erasing each other's grant records — see
+/// of *different* Extensions from erasing each other's grant records — see
 /// [`InstallError::FragmentConflict`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -418,7 +418,7 @@ pub struct InstallRequest<'a> {
 /// The committed result of an install.
 #[derive(Clone, Debug)]
 pub struct InstallOutcome {
-    /// Extra name.
+    /// Extension name.
     pub extra: String,
     /// Installed version string.
     pub version: String,
@@ -441,7 +441,7 @@ impl InstallOutcome {
     }
 }
 
-/// Install one verified Extra, moving the store and the fragment together.
+/// Install one verified Extension, moving the store and the fragment together.
 ///
 /// Every validation that can refuse the whole artifact happens before a single
 /// byte is written. After that the commit is a rename sequence with a journal;
@@ -757,7 +757,7 @@ impl PendingEntry {
 pub struct UnresolvedJournal {
     /// Where the journal now lives (the quarantine path when `quarantined`).
     pub path: PathBuf,
-    /// Extra the journal names, when it could be parsed at all.
+    /// Extension the journal names, when it could be parsed at all.
     pub extra: Option<String>,
     /// Operator-facing explanation.
     pub detail: String,
@@ -768,11 +768,11 @@ pub struct UnresolvedJournal {
 /// The outcome of one recovery sweep.
 ///
 /// A sweep is *complete* when nothing is left unresolved. An unresolved entry
-/// is never a silently dropped journal: it names the file, the Extra (when
+/// is never a silently dropped journal: it names the file, the Extension (when
 /// known) and the reason, so `ah extensions doctor` can surface it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RecoveryReport {
-    /// Extras whose interrupted transaction reached a terminal state, in the
+    /// Extensions whose interrupted transaction reached a terminal state, in the
     /// order the journals were processed.
     pub recovered: Vec<String>,
     /// The subset of `recovered` that was completed by committing the intended
@@ -1054,7 +1054,7 @@ fn quarantine(path: &Path) -> (PathBuf, bool) {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PendingInstall {
-    /// Extra the transaction belongs to.
+    /// Extension the transaction belongs to.
     pub extra: String,
     /// Live store directory the transaction installs into.
     pub live: PathBuf,
@@ -1192,7 +1192,7 @@ pub enum InstallError {
     /// The artifact carries only a legacy signature, which authenticates the
     /// key tuple but not the publisher account, so it cannot seed grants.
     #[error(
-        "Extra '{0}' was not published with an account-authenticated signature; a legacy \
+        "Extension '{0}' was not published with an account-authenticated signature; a legacy \
          artifact cannot seed account-bound capability grants"
     )]
     UnauthenticatedPublisher(String),
@@ -1207,12 +1207,12 @@ pub enum InstallError {
     /// Two declarations claim the same typed part identity.
     #[error("duplicate capability-bearing part identity '{0}'")]
     DuplicatePart(String),
-    /// An approval names a different Extra than the one being installed.
-    #[error("owner approval for Extra '{subject_extra}' cannot be applied to '{extra}'")]
+    /// An approval names a different Extension than the one being installed.
+    #[error("owner approval for Extension '{subject_extra}' cannot be applied to '{extra}'")]
     ForeignGrant {
-        /// Extra being installed.
+        /// Extension being installed.
         extra: String,
-        /// Extra the stray approval belongs to.
+        /// Extension the stray approval belongs to.
         subject_extra: String,
     },
     /// Grant persistence/authority failure, including the repository invariant.
@@ -1263,7 +1263,7 @@ pub enum InstallError {
          {journal} describes the pending transaction: {detail}"
     )]
     Unrecovered {
-        /// Extra whose transaction is pending.
+        /// Extension whose transaction is pending.
         extra: String,
         /// Retained journal path.
         journal: PathBuf,

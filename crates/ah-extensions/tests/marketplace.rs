@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! EX6 verification: the Extras Marketplace publish authorization path.
+//! EX6 verification: the Extensions Marketplace publish authorization path.
 //!
 //! Covers the `verify_marketplace_publish_requires_publication_approve`
 //! milestone test — outward publish is gated by `publication.approve`, denials
@@ -43,7 +43,7 @@ id = "sam"
 roles = ["contributor"]
 "#;
 
-/// Write a small, valid Extra source tree at `dir`.
+/// Write a small, valid Extension source tree at `dir`.
 fn write_extra(dir: &Path, name: &str) {
     std::fs::create_dir_all(dir.join("skills")).unwrap();
     std::fs::write(
@@ -69,7 +69,7 @@ fn scratch_paths(root: &Path) -> Paths {
     }
 }
 
-/// Publishing an Extra outward requires `publication.approve`: an unauthorized
+/// Publishing an Extension outward requires `publication.approve`: an unauthorized
 /// publish is denied (specific error) and audit-logged with requester + role;
 /// org-internal publish to `.ah/org/extensions` works WITHOUT the grant; and an
 /// authorized outward publish succeeds, signs a verifiable artifact, while a
@@ -221,13 +221,13 @@ fn verify_marketplace_publish_requires_publication_approve() {
 }
 
 /// Install from a signed registry fetches, verifies the signature, and reduces
-/// to the add-from-file primitive: the Extra lands in the store and the default
+/// to the add-from-file primitive: the Extension lands in the store and the default
 /// set, exactly as `add --from` does. A tampered artifact is rejected before it
 /// can be installed.
 #[test]
 fn test_install_verifies_signature_before_add() {
     let tmp = tempfile::tempdir().unwrap();
-    // Isolate the on-disk Extra store to this scratch dir. Each nextest test
+    // Isolate the on-disk Extension store to this scratch dir. Each nextest test
     // runs in its own process, so this env mutation does not leak.
     std::env::set_var("AH_HOME", tmp.path());
 
@@ -255,7 +255,7 @@ fn test_install_verifies_signature_before_add() {
     .expect("marketplace install fetches, verifies, and adds");
     assert!(outcome.default.contains(&"installable".to_string()));
 
-    // The add-from-file primitive materialized the Extra into the store.
+    // The add-from-file primitive materialized the Extension into the store.
     let store_file = ah_extensions::extensions_store_root().join("installable/extension.toml");
     let legacy_store_file = ah_extensions::extensions_store_root().join("installable/extra.toml");
     assert!(
@@ -285,7 +285,7 @@ fn test_install_verifies_signature_before_add() {
     );
 }
 
-/// Write a valid Extra source tree at `dir` pinned to `version`.
+/// Write a valid Extension source tree at `dir` pinned to `version`.
 fn write_extra_versioned(dir: &Path, name: &str, version: &str) {
     std::fs::create_dir_all(dir.join("skills")).unwrap();
     std::fs::write(
@@ -300,21 +300,21 @@ fn write_extra_versioned(dir: &Path, name: &str, version: &str) {
 }
 
 /// D4: a Marketplace install PROPAGATES the source registry's revocations (for
-/// the installed Extra name) into the LOCAL launch revocation list
+/// the installed Extension name) into the LOCAL launch revocation list
 /// (`$AH_HOME/extras/revocations.toml`, the file the launch path consults). A
 /// publisher-side revocation of a sibling version is thereby carried to the
 /// local list so it is enforced at launch — without a separate local
 /// `ah extensions revoke`. Propagation is scoped to the installed name (unrelated
-/// Extras are not imported), idempotent (re-install adds no duplicate), and
+/// Extensions are not imported), idempotent (re-install adds no duplicate), and
 /// non-clobbering (a pre-existing local revocation survives).
 #[test]
 fn install_propagates_registry_revocations_to_local_list() {
     let tmp = tempfile::tempdir().unwrap();
-    // Isolate the on-disk Extra store (and its local revocations.toml) to this
+    // Isolate the on-disk Extension store (and its local revocations.toml) to this
     // scratch dir. Each nextest test runs in its own process.
     std::env::set_var("AH_HOME", tmp.path());
 
-    // Publish two sibling versions of `demo`, plus an unrelated Extra `other`.
+    // Publish two sibling versions of `demo`, plus an unrelated Extension `other`.
     let market = tmp.path().join("market");
     let registry = Registry::new(&market);
     let publisher = PublisherIdentity::generate("metacraft");
@@ -377,7 +377,7 @@ fn install_propagates_registry_revocations_to_local_list() {
     );
     assert!(
         !names.iter().any(|(n, _)| *n == "other"),
-        "unrelated Extra not imported: {names:?}"
+        "unrelated Extension not imported: {names:?}"
     );
 
     // Re-install is idempotent: the demo@1.0.0 entry is not duplicated.

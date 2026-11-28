@@ -96,8 +96,8 @@ fn test_tab_navigation_forward() {
     writeln!(log, "After next_tab: {:?}", state.active_tab).expect("write log");
     assert_eq!(
         state.active_tab,
-        SettingsTab::Extras,
-        "Should move to Extras tab (log: {log_hint})"
+        SettingsTab::Extensions,
+        "Should move to Extensions tab (log: {log_hint})"
     );
 
     state.next_tab();
@@ -142,8 +142,8 @@ fn test_tab_navigation_backward() {
     writeln!(log, "After previous_tab: {:?}", state.active_tab).expect("write log");
     assert_eq!(
         state.active_tab,
-        SettingsTab::Extras,
-        "Should move to Extras tab (log: {log_hint})"
+        SettingsTab::Extensions,
+        "Should move to Extensions tab (log: {log_hint})"
     );
 
     state.previous_tab();
@@ -736,18 +736,18 @@ fn test_tab_enum_helpers() {
     assert_eq!(tab.previous(), SettingsTab::General);
 
     let tab = SettingsTab::ActiveAgents;
-    assert_eq!(tab.next(), SettingsTab::Extras);
+    assert_eq!(tab.next(), SettingsTab::Extensions);
 
-    let tab = SettingsTab::Extras;
-    assert_eq!(tab.display_name(), "Extras");
-    // Extras now precedes the Teams tab (OT7) in the cycle.
+    let tab = SettingsTab::Extensions;
+    assert_eq!(tab.display_name(), "Extensions");
+    // Extensions now precedes the Teams tab (OT7) in the cycle.
     assert_eq!(tab.next(), SettingsTab::Teams);
     assert_eq!(tab.previous(), SettingsTab::ActiveAgents);
 
     let tab = SettingsTab::Teams;
     assert_eq!(tab.display_name(), "Teams");
     assert_eq!(tab.next(), SettingsTab::General);
-    assert_eq!(tab.previous(), SettingsTab::Extras);
+    assert_eq!(tab.previous(), SettingsTab::Extensions);
 
     assert_eq!(SettingsTab::all().len(), 6);
 }
@@ -769,7 +769,14 @@ fn test_settings_tab_labels_fit_narrow_dialog_cells() {
     writeln!(log, "Narrow tab labels: {labels:?}").expect("write log");
     assert_eq!(
         labels,
-        vec!["General", "Shortcuts", "Agent", "Active", "Extras", "Teams"],
+        vec![
+            "General",
+            "Shortcuts",
+            "Agent",
+            "Active",
+            "Extension",
+            "Teams"
+        ],
         "narrow labels must remain unambiguous (log: {log_hint})"
     );
     assert!(
@@ -2851,7 +2858,7 @@ fn test_agent_settings_navigation_bounds_checking() {
     );
 }
 
-/// EX17 — the Extras default-set editor tab is wired into the SettingsTab cycle,
+/// EX17 — the Extensions default-set editor tab is wired into the SettingsTab cycle,
 /// renders the scope picker + enabled set, and its keybindings edit the
 /// `extensions.<name>.enabled` / `extensions.<name>.options.<key>` fragment projection.
 #[test]
@@ -2872,32 +2879,35 @@ fn verify_tui_extras_settings_tab_in_cycle() {
     let (mut log, log_path) = common::create_test_log("extras_tab_cycle");
     let log_hint = log_path.display().to_string();
 
-    // (1) The Extras tab is present in the cycle.
+    // (1) The Extensions tab is present in the cycle.
     assert!(
-        SettingsTab::all().contains(&SettingsTab::Extras),
-        "Extras tab must be in SettingsTab::all() (log: {log_hint})"
+        SettingsTab::all().contains(&SettingsTab::Extensions),
+        "Extensions tab must be in SettingsTab::all() (log: {log_hint})"
     );
-    assert_eq!(SettingsTab::ActiveAgents.next(), SettingsTab::Extras);
-    // Extras now precedes the Teams tab (OT7); Teams wraps back to General.
-    assert_eq!(SettingsTab::Extras.next(), SettingsTab::Teams);
+    assert_eq!(SettingsTab::ActiveAgents.next(), SettingsTab::Extensions);
+    // Extensions now precedes the Teams tab (OT7); Teams wraps back to General.
+    assert_eq!(SettingsTab::Extensions.next(), SettingsTab::Teams);
     assert_eq!(SettingsTab::Teams.next(), SettingsTab::General);
-    assert_eq!(SettingsTab::Extras.previous(), SettingsTab::ActiveAgents);
+    assert_eq!(
+        SettingsTab::Extensions.previous(),
+        SettingsTab::ActiveAgents
+    );
 
     let settings = create_test_settings();
     let mut state = SettingsDialogState::new(&settings, None);
 
-    // Cycle forward from General to the Extras tab (General → Kbd → Agent →
-    // ActiveAgents → Extras).
+    // Cycle forward from General to the Extensions tab (General → Kbd → Agent →
+    // ActiveAgents → Extensions).
     for _ in 0..4 {
         state.next_tab();
     }
     assert_eq!(
         state.active_tab,
-        SettingsTab::Extras,
-        "Four next_tab steps should land on Extras (log: {log_hint})"
+        SettingsTab::Extensions,
+        "Four next_tab steps should land on Extensions (log: {log_hint})"
     );
 
-    // Seed the editor with an enabled Extra carrying an option override plus a
+    // Seed the editor with an enabled Extension carrying an option override plus a
     // removed-from-catalog (EX16) disabled entry.
     let mut opts = BTreeMap::new();
     opts.insert("project".to_string(), "storefront".to_string());
@@ -2946,7 +2956,7 @@ fn verify_tui_extras_settings_tab_in_cycle() {
     writeln!(log, "rendered extras tab:\n{text}").expect("write log");
     assert!(
         text.contains("Scope:"),
-        "Extras tab must render the scope picker (log: {log_hint})"
+        "Extensions tab must render the scope picker (log: {log_hint})"
     );
     assert!(
         text.contains("Org"),
@@ -2954,7 +2964,7 @@ fn verify_tui_extras_settings_tab_in_cycle() {
     );
     assert!(
         text.contains("Figma Wireframing"),
-        "Extras tab must render the enabled set (log: {log_hint})"
+        "Extensions tab must render the enabled set (log: {log_hint})"
     );
 
     // (3a) The scope picker keybinding cycles the scope (Right / l → Team).
@@ -2963,14 +2973,14 @@ fn verify_tui_extras_settings_tab_in_cycle() {
     assert_eq!(
         state.extras.editor.scope,
         Some(ExtensionDefaultsScope::Team),
-        "Right arrow must advance the Extras scope picker (log: {log_hint})"
+        "Right arrow must advance the Extensions scope picker (log: {log_hint})"
     );
     // Return to the Org scope for the projection assertions.
     let left = KeyEvent::new(KeyCode::Left, KeyModifiers::empty());
     assert!(state.handle_key_event(&left, &settings));
     assert_eq!(state.extras.editor.scope, Some(ExtensionDefaultsScope::Org));
 
-    // (3b) Space on the selected enabled Extra records the remove projection …
+    // (3b) Space on the selected enabled Extension records the remove projection …
     state.extras.selected_row = 0;
     let space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::empty());
     assert!(state.handle_key_event(&space, &settings));
@@ -3004,7 +3014,7 @@ fn verify_tui_extras_settings_tab_in_cycle() {
     );
     assert!(
         state.has_unsaved_changes,
-        "Toggling an Extra must mark unsaved changes (log: {log_hint})"
+        "Toggling an Extension must mark unsaved changes (log: {log_hint})"
     );
 }
 
@@ -3438,7 +3448,7 @@ async fn verify_dashboard_drives_team_intent() {
 }
 
 // ---------------------------------------------------------------------------
-// EX17 — the Extras defaults tab wired into the live dashboard loop
+// EX17 — the Extensions defaults tab wired into the live dashboard loop
 // ---------------------------------------------------------------------------
 
 use ah_rest_api_contract::{
@@ -3449,7 +3459,7 @@ use ah_tui::view_model::extensions_defaults::{
     EXTRAS_UNAVAILABLE_NOTICE, ExtensionDefaultsScope, ExtensionsApi, ExtensionsApiError,
 };
 
-/// Build an enabled REST Extras entry (with optional per-scope option overrides).
+/// Build an enabled REST Extensions entry (with optional per-scope option overrides).
 fn ex17_entry(
     name: &str,
     options: Option<std::collections::BTreeMap<String, String>>,
@@ -3468,7 +3478,7 @@ fn ex17_entry(
 }
 
 /// A fake [`ExtensionsApi`] serving a scripted in-memory scope and recording the
-/// add/remove edit set the tab PUTs, so the Extras tab is exercised through the
+/// add/remove edit set the tab PUTs, so the Extensions tab is exercised through the
 /// loop's drive function without a live server. `unavailable` reports the surface
 /// as gated, driving the notice.
 #[derive(Default, Clone)]
@@ -3540,7 +3550,7 @@ impl ExtensionsApi for FakeExtensionsApi {
     }
 }
 
-/// EX17 — the **live dashboard loop** drives the Extras tab through the `ExtensionsApi`
+/// EX17 — the **live dashboard loop** drives the Extensions tab through the `ExtensionsApi`
 /// seam. This exercises `dashboard_loop::drive_extras_tab_dialog` — the exact
 /// function `run_dashboard` calls after each key event / on tick — with an injected
 /// fake `ExtensionsApi`, proving that: (1) entering the tab loads the per-scope defaults
@@ -3556,10 +3566,10 @@ async fn verify_dashboard_drives_extras_intent() {
     let (mut log, log_path) = common::create_test_log("dashboard_drives_extras_intent");
     let log_hint = log_path.display().to_string();
 
-    // (0) The Extras tab is wired into the cycle.
+    // (0) The Extensions tab is wired into the cycle.
     assert!(
-        SettingsTab::all().contains(&SettingsTab::Extras),
-        "Extras tab must be in SettingsTab::all() (log: {log_hint})"
+        SettingsTab::all().contains(&SettingsTab::Extensions),
+        "Extensions tab must be in SettingsTab::all() (log: {log_hint})"
     );
 
     // A fake scope served by the injected `ExtensionsApi` seam (no live server).
@@ -3573,17 +3583,17 @@ async fn verify_dashboard_drives_extras_intent() {
 
     let settings = create_test_settings();
     let mut state = SettingsDialogState::new(&settings, None);
-    state.active_tab = SettingsTab::Extras;
+    state.active_tab = SettingsTab::Extensions;
 
-    // (1) The loop's first pass over the Extras tab loads the defaults via the seam.
+    // (1) The loop's first pass over the Extensions tab loads the defaults via the seam.
     let changed = drive_extras_tab_dialog(&mut state, Some(&ctx)).await;
     assert!(
         changed,
-        "loop's initial Extras-tab sync must report a change (log: {log_hint})"
+        "loop's initial Extensions-tab sync must report a change (log: {log_hint})"
     );
     assert!(
         fake.calls.lock().unwrap().iter().any(|c| c == "get"),
-        "loop must load Extras defaults through the seam (log: {log_hint})"
+        "loop must load Extensions defaults through the seam (log: {log_hint})"
     );
     assert_eq!(
         state.extras.editor.entries.len(),
@@ -3592,7 +3602,7 @@ async fn verify_dashboard_drives_extras_intent() {
     );
     assert!(
         !state.extras.is_gated(),
-        "a live Extras context must not gate the tab (log: {log_hint})"
+        "a live Extensions context must not gate the tab (log: {log_hint})"
     );
     assert!(
         state.extras_synced,
@@ -3636,11 +3646,11 @@ async fn verify_dashboard_drives_extras_intent() {
     );
     assert!(
         !state.extras.has_pending(),
-        "loop must drain the pending Extras edits (log: {log_hint})"
+        "loop must drain the pending Extensions edits (log: {log_hint})"
     );
     assert!(
         fake.calls.lock().unwrap().iter().any(|c| c == "set"),
-        "loop must PUT the Extras edits through the seam (log: {log_hint})"
+        "loop must PUT the Extensions edits through the seam (log: {log_hint})"
     );
 
     // The PUT carried the add entry WITH the option override …
@@ -3653,10 +3663,10 @@ async fn verify_dashboard_drives_extras_intent() {
         Some("storefront"),
         "the add entry must carry the option override (log: {log_hint})"
     );
-    // … and the remove of the toggled-off Extra.
+    // … and the remove of the toggled-off Extension.
     assert!(
         fake.last_remove.lock().unwrap().contains(&"repo-stats".to_string()),
-        "the PUT must remove the toggled-off Extra (log: {log_hint})"
+        "the PUT must remove the toggled-off Extension (log: {log_hint})"
     );
 
     // The model reloaded from the seam: repo-stats is gone, figma keeps the option.
@@ -3683,9 +3693,9 @@ async fn verify_dashboard_drives_extras_intent() {
     )
     .expect("write log");
 
-    // (3) No live Extras context → the loop degrades to the gated notice.
+    // (3) No live Extensions context → the loop degrades to the gated notice.
     let mut gated = SettingsDialogState::new(&settings, None);
-    gated.active_tab = SettingsTab::Extras;
+    gated.active_tab = SettingsTab::Extensions;
     let changed = drive_extras_tab_dialog(&mut gated, None).await;
     assert!(
         changed,
@@ -3693,7 +3703,7 @@ async fn verify_dashboard_drives_extras_intent() {
     );
     assert!(
         gated.extras.is_gated(),
-        "no Extras context must gate the tab, not crash (log: {log_hint})"
+        "no Extensions context must gate the tab, not crash (log: {log_hint})"
     );
     assert_eq!(
         gated.extras.notice.as_deref(),

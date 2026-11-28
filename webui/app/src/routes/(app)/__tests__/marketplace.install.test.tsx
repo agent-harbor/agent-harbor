@@ -141,7 +141,7 @@ function renderMarketplace() {
 describe('verify_webui_marketplace_install_over_unified_model', () => {
   beforeEach(() => {
     browseMarketplace.mockResolvedValue(CATALOG);
-    // Effective set is empty before install, then carries the installed Extra.
+    // Effective set is empty before install, then carries the installed Extension.
     listExtras.mockResolvedValueOnce({
       default: [],
       installed: [],
@@ -194,7 +194,7 @@ describe('verify_webui_marketplace_install_over_unified_model', () => {
     expect(screen.getByTestId('ui-plugin-figma-wireframing').textContent).toContain('figma-panel');
   });
 
-  it('installs an Extra over the unified model and reflects it in the effective set', async () => {
+  it('installs an Extension over the unified model and reflects it in the effective set', async () => {
     renderMarketplace();
     await waitFor(() => expect(screen.getByLabelText('Install figma-wireframing')).toBeTruthy());
 

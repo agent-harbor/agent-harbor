@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! EX9 — paid-Extra manifest `[pricing]` sku parse/validate + the injectable
+//! EX9 — paid-Extension manifest `[pricing]` sku parse/validate + the injectable
 //! `EntitlementSource` decision mapping (fail-closed).
 
 use ah_extensions::{
@@ -9,11 +9,11 @@ use ah_extensions::{
     enforce_entitlement,
 };
 
-/// A paid Extra declares `[pricing]` with a non-empty `sku`; a free Extra omits
+/// A paid Extension declares `[pricing]` with a non-empty `sku`; a free Extension omits
 /// the table entirely (`paid_sku() == None`).
 #[test]
 fn verify_paid_manifest_sku_parses_and_validates() {
-    // Paid: a skills-only Extra that additionally declares a price SKU.
+    // Paid: a skills-only Extension that additionally declares a price SKU.
     let paid = Extension::from_str(
         "name = \"figma-pro\"\nversion = \"1.0.0\"\ndescription = \"paid figma\"\n\n\
          [pricing]\nsku = \"extra-figma-pro\"\n\n\

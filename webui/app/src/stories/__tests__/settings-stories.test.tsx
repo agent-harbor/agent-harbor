@@ -2,7 +2,7 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The Settings page stories and the Extras default editors' stories render
+ * The Settings page stories and the Extensions default editors' stories render
  * over the stand-in services (WTA-AREQ5, WTA-AREQ10): no request leaves the
  * story, the page's tab row is there, and the editors show the stand-in's
  * `org` scope.
@@ -53,7 +53,7 @@ describe('the Settings stories run over the stand-ins', () => {
     });
   }
 
-  it('the Extras default editors show the stand-in org scope', async () => {
+  it('the Extensions default editors show the stand-in org scope', async () => {
     renderStory(extrasStories.Default as StoryLike);
     expect(await screen.findByText('Spec Review')).toBeTruthy();
   });

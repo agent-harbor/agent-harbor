@@ -3697,7 +3697,7 @@ the built-in of the same name.
 
 ✓ Read-only parts of both, built in M6 (agent-proposed, pending human
 approval). The Marketplace route (`webui/app/src/routes/(app)/marketplace.tsx`)
-has a **Department Connectors** tab beside its Extras tab. It reads the
+has a **Department Connectors** tab beside its Extensions tab. It reads the
 connector and preset catalogs (`GET /api/v1/extensions?category=saas-connector`
 and `?category=department-preset`, [REST: Extensions](REST-Service/API.md#extensions))
 and groups them:

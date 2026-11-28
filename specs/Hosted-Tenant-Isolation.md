@@ -966,7 +966,7 @@ through the same function (`crate::session_prompt`), records it in
 unchanged. Assembly happens once, when the session is placed
 (`hosted_placement::place_session`), before its row exists: from the request
 that creates it — a task request's Extension selection, its per-role
-selections (`extras.roles.<role>`) included, is consumed there and kept
+selections (`extensions.roles.<role>`) included, is consumed there and kept
 nowhere in memory — at the configuration scope the session will have (its
 organization, team, workspace and repository), or from its parent's recorded
 snapshot for a sub-session and its parent's snapshot for a fork. The snapshot

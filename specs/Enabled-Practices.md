@@ -142,7 +142,7 @@ sub-session inherits from the first session in its `parent_session_ids` that
 recorded a snapshot, including the parent's per-task option selections, its
 task request's per-role selections and the virtual files it read; a
 sub-session with no such parent assembles from its own configuration. A REST
-task request's per-role selection (`extras.roles.<role>.with/without`) shapes
+task request's per-role selection (`extensions.roles.<role>.with/without`) shapes
 that role's prompt as it shapes the role's materialized Extensions, its
 options layered over the task's.
 

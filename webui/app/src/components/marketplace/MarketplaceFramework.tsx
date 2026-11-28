@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * EX17 — the OSS Marketplace FRAMEWORK (browse / install / manage). This is the
- * always-rendered, OSS-available surface of the unified Extras model: it browses
+ * always-rendered, OSS-available surface of the unified Extensions model: it browses
  * the offered catalog (`GET /api/v1/marketplace/extensions`), reloads it through the
  * admin-gated general config reload (`POST /api/v1/config/reload` with the
  * `marketplace` subsystem, EX15), and installs an Extension in-product over the
@@ -19,7 +19,7 @@
  *
  * Only the paid-purchase / entitlement flow and multi-tenant admin are commercial
  * (rendered by the `MarketplacePage` behind `PlatformOnly`); everything here is
- * OSS. See `specs/Extras-Marketplace-WebUI.md`.
+ * OSS. See `specs/Extensions-Marketplace-WebUI.md`.
  */
 
 import { createResource, createSignal, For, Show } from 'solid-js';
@@ -39,7 +39,7 @@ import { ExtensionGrants } from './ExtensionGrants';
 /** The scopes an install can record enablement at (EX11 fragment tiers). */
 const INSTALL_SCOPES: ExtensionOptionsScope[] = ['org', 'team', 'workspace', 'repo'];
 
-/** A one-line summary of the Extra's landed pieces, split agent vs UI. */
+/** A one-line summary of the Extension's landed pieces, split agent vs UI. */
 function pieceSummary(extra: MarketplaceExtensionSummary): {
   agent: string[];
   ui: string[];
@@ -262,8 +262,8 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
         <div>
           <h1 class="text-xl font-semibold text-heading">Marketplace</h1>
           <p class="mt-1 text-sm text-secondary">
-            Browse the offered catalog and install an Extra in-product. Installing lands the Extra's
-            agent pieces and its workspace UI surfaces under the one install path.
+            Browse the offered catalog and install an Extension in-product. Installing lands the
+            Extension's agent pieces and its workspace UI surfaces under the one install path.
           </p>
         </div>
         <div class="flex items-center gap-2">
@@ -327,7 +327,7 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
         >
           <Show
             when={(catalog()?.extras?.length ?? 0) > 0}
-            fallback={<p class="text-sm text-secondary">No Extras offered.</p>}
+            fallback={<p class="text-sm text-secondary">No Extensions offered.</p>}
           >
             <div class="space-y-3" data-testid="marketplace-catalog">
               <For each={catalog()?.extras ?? []}>
@@ -419,7 +419,7 @@ export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
       </Show>
 
       <div class="rounded-xl border border-default bg-surface-overlay p-4">
-        <h2 class="text-sm font-semibold text-heading">Effective default Extras</h2>
+        <h2 class="text-sm font-semibold text-heading">Effective default Extensions</h2>
         <p class="mt-1 text-xs text-secondary">The layered enabled set installs reflect into.</p>
         <div class="mt-2 flex flex-wrap gap-1.5" data-testid="effective-set">
           <For

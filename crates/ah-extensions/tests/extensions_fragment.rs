@@ -1,11 +1,11 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! EX11 verification: ALL Extras state — enablement, options, and the admin
+//! EX11 verification: ALL Extensions state — enablement, options, and the admin
 //! disabled/remediation state — is the `extras` named config fragment merged by
 //! the general engine (CFG1). These tests assert the fragment's per-extra keys
 //! merge across scopes as a union by construction, that grant pins bind higher
-//! layers, and that the pinned disabled marker excludes an Extra as a fail-safe.
+//! layers, and that the pinned disabled marker excludes an Extension as a fail-safe.
 
 use ah_extensions::fragment::{
     ExtensionsFragment, disabled_extensions, effective_enabled_set, enabled_flags,
@@ -28,15 +28,15 @@ fn empty_paths(dir: &TempDir) -> Paths {
 
 /// The `extensions.<name>.enabled` keys at the org/team/workspace/repo scopes merge
 /// through the general engine: because the per-extra keys are namespace-disjoint,
-/// different scopes enabling different Extras accumulate as a UNION by
-/// construction (no bespoke union pass), and a same-Extra conflict resolves by
+/// different scopes enabling different Extensions accumulate as a UNION by
+/// construction (no bespoke union pass), and a same-Extension conflict resolves by
 /// layer precedence (higher scope wins).
 #[test]
 fn verify_extensions_fragment_enablement_keys_merge_across_scopes() {
     let dir = TempDir::new().unwrap();
     let paths = empty_paths(&dir);
 
-    // Each scope enables a *different* Extra (disjoint keys), plus a same-Extra
+    // Each scope enables a *different* Extension (disjoint keys), plus a same-Extension
     // conflict on `echo`: org says false, repo says true (no pin).
     let mut org = ExtensionsFragment::new();
     org.set_enabled("alpha", true).set_enabled("echo", false);
@@ -55,7 +55,7 @@ fn verify_extensions_fragment_enablement_keys_merge_across_scopes() {
     ];
     let resolved = load_all_with_injected(&paths, None, &injected).unwrap();
 
-    // Union by construction: every scope's enabled Extra accumulates, and the
+    // Union by construction: every scope's enabled Extension accumulates, and the
     // `echo` conflict resolves to `true` because the repo scope out-ranks org.
     let enabled = effective_enabled_set(&resolved.json);
     assert_eq!(
@@ -66,7 +66,7 @@ fn verify_extensions_fragment_enablement_keys_merge_across_scopes() {
             .collect()
     );
 
-    // The same-Extra conflict resolved by layer precedence (DbRepo > DbOrg).
+    // The same-Extension conflict resolved by layer precedence (DbRepo > DbOrg).
     assert_eq!(resolved.json["extensions"]["echo"]["enabled"], true);
     assert_eq!(
         resolved.provenance.winner["extensions.echo.enabled"],
@@ -125,7 +125,7 @@ fn verify_extras_enablement_pin_enforced() {
 }
 
 /// `extensions.<name>.disabled = true` pinned in the org fragment (with reason /
-/// remediation / markdown) excludes the Extra from the resolved set even when a
+/// remediation / markdown) excludes the Extension from the resolved set even when a
 /// higher layer sets `enabled = true` and tries to clear `disabled`; provenance
 /// names the owning fragment + pin state, and the remediation markdown is carried.
 #[test]
@@ -137,10 +137,13 @@ fn verify_disabled_marker_is_pinned_config_and_excludes() {
     let mut org = ExtensionsFragment::new();
     org.set_disabled("gamma", true)
         .set_disabled_reason("gamma", "removed from the offered catalog")
-        .set_disabled_md("gamma", "## Gamma removed\nInstall the replacement Extra.")
+        .set_disabled_md(
+            "gamma",
+            "## Gamma removed\nInstall the replacement Extension.",
+        )
         .set_remediation(
             "gamma",
-            "install the replacement Extra from https://example.test/x",
+            "install the replacement Extension from https://example.test/x",
         )
         .set_remediation_file("gamma", "ah-db://acme|team-a/gamma")
         .pin_disabled("gamma");
@@ -176,11 +179,11 @@ fn verify_disabled_marker_is_pinned_config_and_excludes() {
     );
     assert_eq!(
         gamma.markdown.as_deref(),
-        Some("## Gamma removed\nInstall the replacement Extra.")
+        Some("## Gamma removed\nInstall the replacement Extension.")
     );
     assert_eq!(
         gamma.remediation.as_deref(),
-        Some("install the replacement Extra from https://example.test/x")
+        Some("install the replacement Extension from https://example.test/x")
     );
     assert_eq!(
         gamma.remediation_file.as_deref(),

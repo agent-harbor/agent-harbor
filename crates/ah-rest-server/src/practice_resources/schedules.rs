@@ -82,6 +82,12 @@ fn target_for(
     }
     serde_json::from_value::<CreateTaskRequest>(payload.clone())
         .map_err(|error| format!("the task template is not a valid task request: {error}"))?;
+    if crate::handlers::tasks::task_payload_uses_retired_extras_key(&payload) {
+        return Err(format!(
+            "the task template: {}",
+            crate::handlers::tasks::RETIRED_EXTRAS_KEY_REFUSAL
+        ));
+    }
     Ok(ScheduledTaskSpec::Task {
         task_payload_json: payload,
     })

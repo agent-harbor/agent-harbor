@@ -812,7 +812,7 @@ fn remote_rest_create_task_request_for_session(
         delivery: None,
         output,
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: session
             .task
@@ -1603,7 +1603,7 @@ const EXTENSION_MCP_CONFIG_FILE_NAME: &str = "extension-mcp.json";
 /// left is removed and `None` is returned.
 ///
 /// Every launch writes it afresh from the request stored with the session
-/// ([`stored_task_extras_request`]): the first launch, and a relaunch, which
+/// ([`stored_task_extensions_request`]): the first launch, and a relaunch, which
 /// cannot reuse the first launch's file because a park removes it
 /// ([`TaskExecutor::cleanup_session_socket`]) and a restarted server may run
 /// with another private directory.
@@ -1675,16 +1675,16 @@ fn push_brokered_connectors_env(
 }
 
 /// The Extensions request stored with a session
-/// ([`crate::models::InternalSession::extras_request`]): `None` when its task
+/// ([`crate::models::InternalSession::extensions_request`]): `None` when its task
 /// named no Extension, an error naming the reason when one was stored but
 /// cannot be read. Every launch of the session reads it from there (the first,
 /// and a relaunch after a park or a server restart), so none of them runs
 /// without the Extensions its task asked for.
-fn stored_task_extras_request(
+fn stored_task_extensions_request(
     internal_session: &crate::models::InternalSession,
     session_id: &str,
 ) -> Result<Option<ah_rest_api_contract::ExtensionsRequest>> {
-    match internal_session.extras_request.as_ref() {
+    match internal_session.extensions_request.as_ref() {
         None => Ok(None),
         Some(crate::models::StoredExtensionsRequest::Request { request }) => {
             Ok(Some(request.clone()))
@@ -4892,14 +4892,14 @@ impl TaskExecutor {
         }
         // The task's Extensions reach the relaunched agent as on its first
         // launch: their MCP configuration is rebuilt from the request stored with
-        // the session (`stored_task_extras_request`), because the file the first
+        // the session (`stored_task_extensions_request`), because the file the first
         // launch wrote does not survive a park (`cleanup_session_socket`) or a
         // server restart. A request that cannot be read, or Extensions that can
         // no longer be resolved or materialized, refuse the relaunch.
         let mut brokered_connectors = Vec::new();
-        if let Some(extras_request) = stored_task_extras_request(&session, session_id)? {
+        if let Some(extensions_request) = stored_task_extensions_request(&session, session_id)? {
             let (mcp_config, brokered) = self
-                .consume_task_extras(session_id, &session, None, &extras_request)
+                .consume_task_extras(session_id, &session, None, &extensions_request)
                 .await
                 .with_context(|| format!("refusing to relaunch session {session_id}"))?;
             if let Some(mcp_config) = mcp_config {
@@ -5720,7 +5720,7 @@ impl TaskExecutor {
         session_id: &str,
         internal_session: &crate::models::InternalSession,
     ) -> Result<()> {
-        let Ok(Some(request)) = stored_task_extras_request(internal_session, session_id) else {
+        let Ok(Some(request)) = stored_task_extensions_request(internal_session, session_id) else {
             // No request, or an unreadable one (consumption refuses that).
             return Ok(());
         };
@@ -6765,18 +6765,18 @@ impl TaskExecutor {
         // which refuses the launch. A disabled `affects_sessions = true` Extra is
         // excluded by the resolver (EX16 fail-safe).
         // The request is the one stored with the session
-        // (`InternalSession::extras_request`), so a relaunch reads the same one;
+        // (`InternalSession::extensions_request`), so a relaunch reads the same one;
         // one stored but unreadable refuses the launch.
-        let stored_extras = stored_task_extras_request(&internal_session, session_id);
-        let task_extras_request = stored_extras.as_ref().ok().cloned().flatten();
-        let consumed = match (&stored_extras, task_extras_request.as_ref()) {
+        let stored_extras = stored_task_extensions_request(&internal_session, session_id);
+        let task_extensions_request = stored_extras.as_ref().ok().cloned().flatten();
+        let consumed = match (&stored_extras, task_extensions_request.as_ref()) {
             (Err(error), _) => Some(Err(anyhow::anyhow!("{error:#}"))),
-            (Ok(_), Some(extras_request)) => Some(
+            (Ok(_), Some(extensions_request)) => Some(
                 self.consume_task_extras(
                     session_id,
                     &internal_session,
                     provisioned_workspace.as_deref(),
-                    extras_request,
+                    extensions_request,
                 )
                 .await,
             ),
@@ -6830,7 +6830,7 @@ impl TaskExecutor {
             &self.db,
             session_id,
             &internal_session.session,
-            task_extras_request.as_ref(),
+            task_extensions_request.as_ref(),
             &self.entitlement_source,
         )
         .await

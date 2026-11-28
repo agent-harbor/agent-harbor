@@ -1,9 +1,9 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The Extras Marketplace registry: signed, versioned, content-addressed
+//! The Extensions Marketplace registry: signed, versioned, content-addressed
 //! publishing and the fetch→verify half of install
-//! (`specs/Extras.md` §"Extras Marketplace").
+//! (`specs/Extensions.md` §"Extensions Marketplace").
 //!
 //! A *registry* is a filesystem root (an outward Marketplace mirror, or a
 //! workspace's org-internal `.ah/org/extensions/` set) laid out as:
@@ -133,7 +133,7 @@ impl PublisherIdentity {
         }
     }
 
-    /// Sign a legacy Extra version tuple, without authenticating the account.
+    /// Sign a legacy Extension version tuple, without authenticating the account.
     /// Retained for wire/API compatibility; new publications use
     /// [`Self::sign_for_account`].
     pub fn sign(&self, identity: &VersionIdentity) -> [u8; 64] {
@@ -141,7 +141,7 @@ impl PublisherIdentity {
             .sign_extra(&identity.name, &identity.version, &identity.content_hash)
     }
 
-    /// Sign an Extra version identity together with this publisher's account.
+    /// Sign an Extension version identity together with this publisher's account.
     pub fn sign_for_account(&self, identity: &VersionIdentity) -> [u8; 64] {
         self.signer.sign_extra_for_account(
             &self.publisher_id,
@@ -364,7 +364,7 @@ impl VerifiedArtifact {
     /// The *revision* these signed bytes constitute: the verified content hash.
     ///
     /// Persisted grants bind to this value, so consent given for one revision
-    /// can never be inherited by a later publication of the same Extra.
+    /// can never be inherited by a later publication of the same Extension.
     pub fn revision(&self) -> &str {
         &self.identity.content_hash
     }
@@ -440,7 +440,7 @@ impl VerifiedArtifact {
 /// Compatibility name for the immutable evidence returned by a verified fetch.
 pub type VerifiedFetch = VerifiedArtifact;
 
-/// A published Extra enumerated from a registry root for the Marketplace
+/// A published Extension enumerated from a registry root for the Marketplace
 /// browse/catalog surface: its name, every available version, the publisher id
 /// that signed the latest version, and the capability-audit summary (MCP hosts,
 /// credential scopes, plugins) parsed from the latest version's manifest. This
@@ -449,7 +449,7 @@ pub type VerifiedFetch = VerifiedArtifact;
 /// contract without re-reading the registry.
 #[derive(Debug, Clone)]
 pub struct PublishedExtension {
-    /// The Extra name (the registry `<root>/<name>` directory).
+    /// The Extension name (the registry `<root>/<name>` directory).
     pub name: String,
     /// Every published version, sorted ascending (lexical).
     pub versions: Vec<String>,
@@ -473,7 +473,7 @@ pub struct PublishedArtifact {
     pub publisher_id: String,
 }
 
-/// A filesystem Extras registry rooted at `root` (an outward Marketplace mirror
+/// A filesystem Extensions registry rooted at `root` (an outward Marketplace mirror
 /// or a workspace's `.ah/org/extensions/`).
 pub struct Registry {
     root: PathBuf,
@@ -570,7 +570,7 @@ impl Registry {
         }
     }
 
-    /// Publish a validated Extra loaded from `src_dir`, signing it with
+    /// Publish a validated Extension loaded from `src_dir`, signing it with
     /// `publisher` and writing the signed, versioned, content-addressed artifact.
     pub fn publish(
         &self,
@@ -578,14 +578,14 @@ impl Registry {
         src_dir: &Path,
         publisher: &PublisherIdentity,
     ) -> Result<PublishedArtifact> {
-        // A public Extra has mutable typed fields. Neither that object nor a
+        // A public Extension has mutable typed fields. Neither that object nor a
         // previously loaded path is authority to sign a different byte tree.
         let snapshot = PayloadSnapshot::capture(src_dir).map_err(|error| {
             // Keep typed payload/policy diagnostics intact while distinguishing
             // raw directory-enumeration errors from later publication I/O.
             if error.is::<std::io::Error>() {
                 error.context(format!(
-                    "capture Extra publish source {}",
+                    "capture Extension publish source {}",
                     src_dir.display()
                 ))
             } else {
@@ -597,21 +597,21 @@ impl Registry {
             || captured.raw_manifest() != extra.raw_manifest()
             || captured.manifest != extra.manifest
         {
-            bail!("stale or modified Extra does not match captured publish source");
+            bail!("stale or modified Extension does not match captured publish source");
         }
         let identity = captured.version_identity();
         validate_registry_component(&identity.name)?;
         validate_registry_component(&identity.version)?;
         self.load_publishers()?.validate_designation(&publisher.designation())?;
         std::fs::create_dir_all(&self.root)
-            .with_context(|| format!("create Extra registry root {}", self.root.display()))?;
+            .with_context(|| format!("create Extension registry root {}", self.root.display()))?;
         let root = open_root(&self.root)?;
         match root.create_dir(&identity.name) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => {
                 return Err(error)
-                    .with_context(|| format!("create Extra name directory {}", identity.name));
+                    .with_context(|| format!("create Extension name directory {}", identity.name));
             }
         }
         let name_dir = child_dir(&root, &identity.name)?;
@@ -620,7 +620,7 @@ impl Registry {
         // unavailable reserved generation; it cannot overwrite an older one.
         name_dir
             .create_dir(&identity.version)
-            .context("immutable Extra version already exists or cannot be reserved")?;
+            .context("immutable Extension version already exists or cannot be reserved")?;
         let destination = child_dir(&name_dir, &identity.version)?;
         self.register_publisher(&publisher.designation())?;
         let artifact_dir = self.artifact_dir(&identity.name, &identity.version);
@@ -689,7 +689,7 @@ impl Registry {
         versions
     }
 
-    /// Enumerate every published Extra in this registry root for the Marketplace
+    /// Enumerate every published Extension in this registry root for the Marketplace
     /// browse/catalog surface. For each `<root>/<name>/` directory that holds at
     /// least one published version, returns the name, all versions, the
     /// publisher id from the latest version's sidecar, and the capability-audit
@@ -729,7 +729,7 @@ impl Registry {
             };
             let artifact = child_dir(&child_dir(&root, &name)?, &latest_version)?;
             let snapshot = PayloadSnapshot::capture_dir(&artifact).with_context(|| {
-                format!("failed to load published Extra '{name}@{latest_version}'")
+                format!("failed to load published Extension '{name}@{latest_version}'")
             })?;
             published.push(PublishedExtension {
                 name,
@@ -758,14 +758,14 @@ impl Registry {
                     Ok(v.to_string())
                 } else {
                     bail!(
-                        "Extra '{name}@{v}' is not published in registry {}",
+                        "Extension '{name}@{v}' is not published in registry {}",
                         self.root.display()
                     )
                 }
             }
             None => self.versions(name).pop().ok_or_else(|| {
                 anyhow::anyhow!(
-                    "Extra '{name}' is not published in registry {}",
+                    "Extension '{name}' is not published in registry {}",
                     self.root.display()
                 )
             }),
@@ -1027,7 +1027,7 @@ mod tests {
         );
     }
 
-    /// Write a fixture Extra whose manifest declares an MCP host + a credential
+    /// Write a fixture Extension whose manifest declares an MCP host + a credential
     /// with capability scopes + a plugin, so the browse catalog's audit summary
     /// has something to surface.
     fn write_privileged_fixture(dir: &Path, name: &str, version: &str) {
@@ -1053,7 +1053,7 @@ mod tests {
         let registry = Registry::new(&market);
         let publisher = PublisherIdentity::generate("metacraft");
 
-        // Publish two versions of a privileged Extra + a second plain Extra.
+        // Publish two versions of a privileged Extension + a second plain Extension.
         for version in ["1.0.0", "1.2.0"] {
             let src = tmp.path().join(format!("figma-{version}"));
             write_privileged_fixture(&src, "figma-wireframing", version);
@@ -1064,7 +1064,7 @@ mod tests {
         registry.publish(&load_extension(&plain).unwrap(), &plain, &publisher).unwrap();
 
         let catalog = registry.list_published().unwrap();
-        // Sorted by name; only the two published Extras (not publishers.toml).
+        // Sorted by name; only the two published Extensions (not publishers.toml).
         assert_eq!(catalog.len(), 2, "catalog: {catalog:?}");
         assert_eq!(catalog[0].name, "figma-wireframing");
         assert_eq!(catalog[1].name, "spec-review");
@@ -1094,7 +1094,7 @@ mod tests {
         );
         assert_eq!(figma.info.plugins, vec!["figma-plugin".to_string()]);
 
-        // The plain Extra surfaces no privileged capabilities.
+        // The plain Extension surfaces no privileged capabilities.
         assert!(!catalog[1].info.privileged);
         assert!(catalog[1].info.mcp_servers.is_empty());
     }

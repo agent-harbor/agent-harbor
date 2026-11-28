@@ -975,7 +975,7 @@ mod tests {
             "output",
             "taskExecutor",
             "manager",
-            "extras",
+            "extensions",
             "labels",
             "webhooks",
             "fleet",

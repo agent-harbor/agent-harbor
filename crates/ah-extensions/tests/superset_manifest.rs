@@ -49,7 +49,7 @@ default = "30d"
 label   = "Rollup window"
 "#;
 
-/// A pure `[[ui_plugins]]`-only Extra: no agent-affecting piece, so
+/// A pure `[[ui_plugins]]`-only Extension: no agent-affecting piece, so
 /// `affects_sessions` derives `false`.
 const SUPERSET_UI_ONLY: &str = r#"
 name    = "stats-panel"
@@ -88,15 +88,15 @@ fn verify_superset_manifest_parses_and_derives_affects_sessions() {
     );
     assert!(
         m.affects_sessions(),
-        "agent-affecting Extra derives affects_sessions = true"
+        "agent-affecting Extension derives affects_sessions = true"
     );
 
-    // --- UI-only Extra derives false. ---
+    // --- UI-only Extension derives false. ---
     let ui_only = Extension::from_str(SUPERSET_UI_ONLY).expect("ui-only manifest parses");
     assert!(ui_only.manifest.affects_sessions.is_none());
     assert!(
         !ui_only.manifest.affects_sessions(),
-        "a [[ui_plugins]]-only Extra derives affects_sessions = false"
+        "a [[ui_plugins]]-only Extension derives affects_sessions = false"
     );
 
     // --- An explicit declaration overrides the derivation (both directions). ---
@@ -135,7 +135,7 @@ path = "skills/query-stats.md"
     );
 }
 
-/// Write a self-contained superset Extra (manifest + skill payload + one UI
+/// Write a self-contained superset Extension (manifest + skill payload + one UI
 /// plugin dir) under `dir`, with the given `ah-plugin.json` body.
 fn write_superset_extra(dir: &Path, plugin_json: &str) {
     std::fs::write(

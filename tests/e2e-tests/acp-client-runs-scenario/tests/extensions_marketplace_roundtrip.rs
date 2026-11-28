@@ -1,22 +1,22 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! EX6b — the Extras Marketplace publish→install→real-session roundtrip e2e for
-//! milestone `EX6: Extras Marketplace`.
+//! EX6b — the Extensions Marketplace publish→install→real-session roundtrip e2e for
+//! milestone `EX6: Extensions Marketplace`.
 //!
 //! This is the marketplace-layer companion to the EX5b add-from-file e2e
 //! (`extensions_cli_add_from_file.rs`) and the EX4b flagship
-//! (`extensions_live_launch.rs`). It proves that installing a signed Extra FROM A
+//! (`extensions_live_launch.rs`). It proves that installing a signed Extension FROM A
 //! MARKETPLACE shares the SAME integration-tested add-from-file → live-session
 //! path those two exercise — i.e. the Marketplace adds NO separate
 //! download-and-apply code, only a fetch→verify front-half in front of the EX0
 //! add-from-file primitive.
 //!
-//! Where EX5b drives `ah extensions add <name> --from <dir>` to land the Extra, this
+//! Where EX5b drives `ah extensions add <name> --from <dir>` to land the Extension, this
 //! e2e drives the REAL Marketplace CLI end-to-end, per cell:
 //!
 //! 1. **Publish.** `ah extensions publish <src_dir> --marketplace <registry_dir>
-//!    --as <requester>` signs + versions + content-addresses the Extra and
+//!    --as <requester>` signs + versions + content-addresses the Extension and
 //!    writes it into a hermetic local registry `TempDir`. The workspace has no
 //!    `.ah/org/`, so the requester resolves to the spec's solo-developer context
 //!    (implicitly holds `publication.approve`) and the outward publish is
@@ -31,17 +31,17 @@
 //!    user-scope `[extensions] default`. Asserted: the CLI (NOT a direct `--from`)
 //!    wrote the store tree AND the config, proving fetch+verify+add-from-file.
 //! 3. **Launch.** `ah <agent> --non-interactive --llm-api <proxy>` launches the
-//!    real agent end-to-end over the installed Extra; the production
+//!    real agent end-to-end over the installed Extension; the production
 //!    resolve→materialize→inject runs, and the assertions mirror EX4b/EX5b's two
 //!    tiers, keyed by the target's Agent-Capability-Model facet.
 //!
 //! **Tier 1 — launch-machinery guarantees (every cell, capture-independent).**
-//! The real `ah <agent>` launch of the installed credential-bearing Extra:
+//! The real `ah <agent>` launch of the installed credential-bearing Extension:
 //! - succeeds (fail-closed injection did NOT trip — the vault secret resolved);
 //! - records **effective-set provenance** (`effective-set.json`) listing the
-//!   Extra + its `env:FIGMA_API_KEY` credential scope, with **no secret**;
+//!   Extension + its `env:FIGMA_API_KEY` credential scope, with **no secret**;
 //! - leaves the credential **absent from the repo tree**; and
-//! - a second `ah <agent> --without <name>` launch **removes** the Extra.
+//! - a second `ah <agent> --without <name>` launch **removes** the Extension.
 //!
 //! **Tier 2 — the load-bearing model-facing proof.**
 //! - **Claude Code (MCP)** — the proxy-captured LLM request advertises the
@@ -49,7 +49,7 @@
 //!   materialized, and the injected `FIGMA_API_KEY` is observed by the
 //!   agent-spawned fixture MCP server. `--without` then makes the tool
 //!   disappear from the captured requests.
-//! - **Codex (skills + MCP)** — the Extra's skill + MCP config materialize into
+//! - **Codex (skills + MCP)** — the Extension's skill + MCP config materialize into
 //!   the isolated `CODEX_HOME` Codex reads, and the skill's name + description
 //!   surface in the model instruction surface of a real proxy-captured request.
 //! - **OpenCode (Unverified facet)** — Tier 1 only (honest absence).
@@ -84,11 +84,11 @@ use tracing::info;
 /// signal that the materialized skill (not something else) surfaced.
 const FIXTURE_SKILL_NAME: &str = "extras-fixture-skill-ex6b";
 
-/// The Extra's name (its registry key, store directory + the `[extensions] default`
+/// The Extension's name (its registry key, store directory + the `[extensions] default`
 /// reference).
 const EXTRA_NAME: &str = "figma-wireframing";
 
-/// The Extra's published version (matches the source manifest below).
+/// The Extension's published version (matches the source manifest below).
 const EXTRA_VERSION: &str = "1.0.0";
 
 /// The publisher id / requester who signs + publishes the artifact. With no
@@ -167,7 +167,7 @@ enum CellSurface {
     /// `FIGMA_API_KEY` is observed by the agent-spawned MCP server, and
     /// `--without` removes the tool from requests.
     Mcp,
-    /// Skill-capable cell (Codex): the Extra's skill + MCP config materialize
+    /// Skill-capable cell (Codex): the Extension's skill + MCP config materialize
     /// into the isolated `CODEX_HOME` Codex reads, Codex consumes that home, and
     /// the skill surfaces (name + description) in the model instruction surface
     /// of a real proxy-captured request.
@@ -202,7 +202,7 @@ fn init_git_workspace(workspace: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Write the figma-wireframing-style Extra SOURCE tree under `<parent>/<name>/`
+/// Write the figma-wireframing-style Extension SOURCE tree under `<parent>/<name>/`
 /// (a directory OUTSIDE the store AND outside the registry — `ah extensions publish`
 /// copies it into the registry, and `ah extensions install` later fetches it back).
 /// Returns the source directory to pass to `publish`. The layout matches the
@@ -218,7 +218,7 @@ fn write_extra_source(parent: &Path, mcp_bin: &Path, dump_path: &Path) -> Result
     let extra_toml = format!(
         r#"name = "{EXTRA_NAME}"
 version = "{EXTRA_VERSION}"
-description = "Hermetic figma-wireframing-style Extra for the EX6b Marketplace roundtrip e2e."
+description = "Hermetic figma-wireframing-style Extension for the EX6b Marketplace roundtrip e2e."
 
 [[skills]]
 path = "skills/{EXTRA_NAME}.md"
@@ -245,7 +245,7 @@ skills = true
 
     let skill_md = format!(
         "---\nname: {FIXTURE_SKILL_NAME}\ndescription: Hermetic EX6b figma-wireframing probe skill \
-         surfaced to the model to prove Marketplace-installed Extras injection at launch.\n---\n\n# \
+         surfaced to the model to prove Marketplace-installed Extensions injection at launch.\n---\n\n# \
          Figma wireframing fixture skill\n\nWhen asked to run the hermetic probe, call the \
          `{FIXTURE_MCP_TOOL_NAME}` tool.\n"
     );
@@ -295,7 +295,7 @@ fn read_user_default(ah_home: &Path) -> Vec<String> {
 
 /// Drive the REAL `ah extensions publish <src_dir> --marketplace <registry_dir>
 /// --as <PUBLISHER_ID>` binary (same binary-resolution + env as the launch),
-/// signing + versioning + content-addressing the Extra into the hermetic local
+/// signing + versioning + content-addressing the Extension into the hermetic local
 /// registry. The subprocess cwd is a directory with NO `.ah/org/`, so the
 /// requester resolves to the spec's solo-developer context (holds
 /// `publication.approve`) and the outward publish is authorized.
@@ -595,7 +595,7 @@ async fn drive_ah_launch(
     Ok(collect_captured_requests(capture_root))
 }
 
-/// Whether the effective-set provenance under `home` lists the Extra.
+/// Whether the effective-set provenance under `home` lists the Extension.
 fn provenance_lists_extra(home: &Path) -> Result<bool> {
     match find_file(home, "effective-set.json") {
         None => Ok(false),
@@ -669,7 +669,7 @@ fn assert_published_artifact(agent: AgentType, registry_dir: &Path) -> Result<()
     Ok(())
 }
 
-/// Run one matrix cell: publish the figma-wireframing Extra into a hermetic
+/// Run one matrix cell: publish the figma-wireframing Extension into a hermetic
 /// local Marketplace registry, install it via the REAL `ah extensions install
 /// --marketplace` CLI (fetch → verify → add-from-file), then a real `ah <agent>`
 /// launch of it through the proxy. Every cell asserts the published artifact,
@@ -706,7 +706,7 @@ async fn run_cell(
     // org context (implicitly authorized for `publication.approve`).
     std::fs::create_dir_all(&publish_cwd).context("create publish cwd")?;
 
-    // --- Build the Extra SOURCE dir OUTSIDE the store and the registry ---
+    // --- Build the Extension SOURCE dir OUTSIDE the store and the registry ---
     let src_dir = write_extra_source(&source_root, mcp_bin, &dump_path)?;
 
     // ==================================================================
@@ -768,7 +768,7 @@ async fn run_cell(
     seal_vault(&ah_home)?;
 
     // ==================================================================
-    // Launch A: the installed user-default Extra is active.
+    // Launch A: the installed user-default Extension is active.
     // ==================================================================
     let ws_a = root.path().join("ws-active");
     let cap_a = root.path().join("cap-active");
@@ -779,7 +779,7 @@ async fn run_cell(
         drive_ah_launch(ah_bin, agent, &ah_home, &home_a, &ws_a, &cap_a, false).await?;
 
     // Tier 1 — (a) effective-set provenance under the session home lists the
-    // Extra + its credential scope, with no secret material.
+    // Extension + its credential scope, with no secret material.
     let prov_path = find_file(&home_a, "effective-set.json").ok_or_else(|| {
         anyhow::anyhow!(
             "{:?}: no effective-set.json provenance under {}; the launch-time resolver did not \
@@ -791,7 +791,7 @@ async fn run_cell(
     let prov_text = std::fs::read_to_string(&prov_path).context("read provenance")?;
     if !prov_text.contains(EXTRA_NAME) {
         bail!(
-            "{:?}: provenance does not list the Marketplace-installed Extra '{EXTRA_NAME}': \
+            "{:?}: provenance does not list the Marketplace-installed Extension '{EXTRA_NAME}': \
              {prov_text}",
             agent
         );
@@ -880,7 +880,7 @@ async fn run_cell(
             );
         }
         CellSurface::Skill => {
-            // The Extra's skill AND MCP config are materialized into the isolated
+            // The Extension's skill AND MCP config are materialized into the isolated
             // `CODEX_HOME` Codex actually reads for a host-home custom-API launch
             // (the EX4 materialization-root fix); see `extensions_live_launch.rs`.
             let codex_home = find_dir(&home_a, "codex-custom-api-homes")
@@ -896,7 +896,7 @@ async fn run_cell(
             let skill_md = codex_home.join("skills").join(FIXTURE_SKILL_NAME).join("SKILL.md");
             if !skill_md.is_file() {
                 bail!(
-                    "{:?}: the Extra skill was NOT materialized into the CODEX_HOME Codex reads \
+                    "{:?}: the Extension skill was NOT materialized into the CODEX_HOME Codex reads \
                      (expected {}); the materialization-root fix regressed",
                     agent,
                     skill_md.display()
@@ -915,7 +915,7 @@ async fn run_cell(
                 std::fs::read_to_string(codex_home.join("config.toml")).unwrap_or_default();
             if !config_toml.contains("[mcp_servers.extensions_fixture]") {
                 bail!(
-                    "{:?}: the Extra MCP server was NOT materialized into the CODEX_HOME Codex \
+                    "{:?}: the Extension MCP server was NOT materialized into the CODEX_HOME Codex \
                      reads (config.toml at {} lacks [mcp_servers.extensions_fixture])",
                     agent,
                     codex_home.display()
@@ -924,14 +924,14 @@ async fn run_cell(
             let codex_consumed = codex_home.join("skills").join(".system").exists()
                 || config_toml.contains("[projects.");
             info!(
-                "EX6b cell {:?}: Tier 2 — Extra skill + MCP config materialized into the isolated \
+                "EX6b cell {:?}: Tier 2 — Extension skill + MCP config materialized into the isolated \
                  CODEX_HOME Codex reads ({}); codex_consumed_home={}",
                 agent,
                 codex_home.display(),
                 codex_consumed
             );
 
-            // THE model-facing proof for the skill-capable cell: the Extra's
+            // THE model-facing proof for the skill-capable cell: the Extension's
             // skill surfaces in the model instruction surface of a real
             // proxy-captured request (the on-disk skill catalog, rendered into a
             // developer block — loaded synchronously at session init, so
@@ -945,7 +945,7 @@ async fn run_cell(
                     .filter_map(ah_agents::extensions_fixture::extract_system_prompt)
                     .collect();
                 bail!(
-                    "{:?}: the Extra skill '{}' did NOT surface in any proxy-captured request's \
+                    "{:?}: the Extension skill '{}' did NOT surface in any proxy-captured request's \
                      model-facing instruction surface (system/developer blocks). {} request(s) \
                      captured. Instruction surfaces: {:?}",
                     agent,
@@ -955,7 +955,7 @@ async fn run_cell(
                 );
             }
             info!(
-                "EX6b cell {:?}: Tier 2 — Extra skill surfaced in the proxy-captured model \
+                "EX6b cell {:?}: Tier 2 — Extension skill surfaced in the proxy-captured model \
                  instruction surface (skill catalog developer block)",
                 agent
             );
@@ -966,17 +966,17 @@ async fn run_cell(
     }
 
     // ==================================================================
-    // Launch B: `--without figma-wireframing` removes the Extra.
+    // Launch B: `--without figma-wireframing` removes the Extension.
     // ==================================================================
     let ws_b = root.path().join("ws-without");
     let cap_b = root.path().join("cap-without");
     let requests_b = drive_ah_launch(ah_bin, agent, &ah_home, &home_b, &ws_b, &cap_b, true).await?;
 
     // Tier 1 removal: the effective set resolves empty, so NO provenance for the
-    // Extra is recorded under this launch's session home.
+    // Extension is recorded under this launch's session home.
     if provenance_lists_extra(&home_b)? {
         bail!(
-            "{:?}: --without {EXTRA_NAME} still recorded the Extra in the effective-set provenance",
+            "{:?}: --without {EXTRA_NAME} still recorded the Extension in the effective-set provenance",
             agent
         );
     }
@@ -991,12 +991,12 @@ async fn run_cell(
     if matches!(surface, CellSurface::Mcp) && any_request_advertises_tool(&requests_b) {
         bail!(
             "{:?}: --without {EXTRA_NAME} still advertised the fixture MCP tool in the captured \
-             requests; the Extra was not removed",
+             requests; the Extension was not removed",
             agent
         );
     }
     info!(
-        "EX6b cell {:?}: --without removed the Extra (no provenance / artifacts / tool)",
+        "EX6b cell {:?}: --without removed the Extension (no provenance / artifacts / tool)",
         agent
     );
 
@@ -1021,7 +1021,7 @@ fn ensure_non_vacuous(results: &MatrixTestResults) -> Result<()> {
     if !results.has_passes() {
         bail!(
             "EX6b matrix ran no real cell (all skipped: {:?}); at least one agent must be \
-             installed to prove the Marketplace-installed Extra becomes live in a real session",
+             installed to prove the Marketplace-installed Extension becomes live in a real session",
             results.skipped
         );
     }
@@ -1030,13 +1030,13 @@ fn ensure_non_vacuous(results: &MatrixTestResults) -> Result<()> {
 
 /// EX6b verification.
 ///
-/// Matrixed across agents. Every cell first publishes a signed, versioned Extra
+/// Matrixed across agents. Every cell first publishes a signed, versioned Extension
 /// into a hermetic local Marketplace registry via the REAL `ah extensions publish
 /// --marketplace` CLI (asserting the signed artifact landed), then installs it
 /// via the REAL `ah extensions install --marketplace` CLI (fetch → verify signature
 /// → add-from-file, asserting it lands the store tree AND appends to `[extensions]
 /// default`), then asserts the same launch-machinery + model-facing guarantees
-/// as the EX4b flagship over the installed Extra — proving the Marketplace
+/// as the EX4b flagship over the installed Extension — proving the Marketplace
 /// install shares the integration-tested add-from-file → live-session path.
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_marketplace_install_roundtrip_via_proxy() -> Result<()> {

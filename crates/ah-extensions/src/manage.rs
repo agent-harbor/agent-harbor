@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The Extras management service: pure, data-returning operations shared by the
+//! The Extensions management service: pure, data-returning operations shared by the
 //! `ah extensions` CLI and the REST surface (`/api/v1/extensions`), so the two never
 //! diverge.
 //!
@@ -96,7 +96,7 @@ impl ExtensionsScope {
     }
 }
 
-/// One MCP server the Extra declares — the network-egress / command-execution
+/// One MCP server the Extension declares — the network-egress / command-execution
 /// audit surface (EX7). An `http`/`sse` server reaches `url`; a `stdio`/`local`
 /// server executes `command`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,14 +105,14 @@ pub struct McpServerAudit {
     pub name: String,
     /// The transport (`stdio` | `local` | `http` | `sse`).
     pub transport: String,
-    /// The egress endpoint for `http`/`sse` transports (the network the Extra
+    /// The egress endpoint for `http`/`sse` transports (the network the Extension
     /// reaches), if declared.
     pub url: Option<String>,
     /// The executed command for `stdio`/`local` transports, if declared.
     pub command: Option<String>,
 }
 
-/// One credential the Extra requires — the secret-access audit surface (EX7),
+/// One credential the Extension requires — the secret-access audit surface (EX7),
 /// including the declared capability `scopes` the secret is limited to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CredentialAudit {
@@ -127,17 +127,17 @@ pub struct CredentialAudit {
     pub inject_as: String,
 }
 
-/// A parsed Extra manifest summary (the `info` payload) — the capability-audit
+/// A parsed Extension manifest summary (the `info` payload) — the capability-audit
 /// surface presented before install and recorded for review.
 #[derive(Debug, Clone)]
 pub struct ExtensionInfoData {
-    /// The Extra name.
+    /// The Extension name.
     pub name: String,
     /// The semantic version string.
     pub version: String,
     /// One-line description.
     pub description: String,
-    /// Warning that the Extra requests security-sensitive access, not a grant.
+    /// Warning that the Extension requests security-sensitive access, not a grant.
     pub privileged: bool,
     /// The blake3 content address over the manifest + payload.
     pub content_address: String,
@@ -160,8 +160,8 @@ pub struct ExtensionInfoData {
 }
 
 impl ExtensionInfoData {
-    /// Summarize an already-loaded Extra's manifest into the capability-audit
-    /// surface. Shared by the installed-Extra `info` path and the Marketplace
+    /// Summarize an already-loaded Extension's manifest into the capability-audit
+    /// surface. Shared by the installed-Extension `info` path and the Marketplace
     /// browse catalog ([`crate::market::Registry::list_published`]).
     pub fn from_extra(extra: &Extension) -> Self {
         let manifest = &extra.manifest;
@@ -214,7 +214,7 @@ pub struct DefaultSet {
 pub struct MutationOutcome {
     /// The resulting `[extensions] default` list at the edited scope.
     pub default: Vec<String>,
-    /// An honest warning when a privileged Extra is added at an untrusted scope
+    /// An honest warning when a privileged Extension is added at an untrusted scope
     /// (the EX3 monotonic policy floor may clamp it at launch).
     pub floor_warning: Option<String>,
     /// An honest warning when an UNSIGNED/untrusted source was installed under
@@ -223,7 +223,7 @@ pub struct MutationOutcome {
     pub trust_warning: Option<String>,
 }
 
-/// Disposition for an unsigned/untrusted Extra source under the trust policy —
+/// Disposition for an unsigned/untrusted Extension source under the trust policy —
 /// the runtime classification of `[extensions.trust] unsigned`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnsignedDisposition {
@@ -309,14 +309,14 @@ impl TrustPolicy {
         match self.unsigned_disposition() {
             UnsignedDisposition::Allow => Ok(None),
             UnsignedDisposition::Warn => Ok(Some(format!(
-                "Extra '{name}' is being installed from an UNSIGNED / untrusted source (no \
+                "Extension '{name}' is being installed from an UNSIGNED / untrusted source (no \
                  trust-anchored signature). Its declared capabilities are not vouched for by a \
                  publisher key. Review `ah extensions info {name}` before enabling it. \
                  (`[extensions.trust] unsigned = \"refuse\"` to fail closed.)"
             ))),
             UnsignedDisposition::Refuse => bail!(
-                "refusing to install Extra '{name}': the source is UNSIGNED / untrusted and the \
-                 trust policy is `refuse` (or `require-signature = true`). Install a signed Extra \
+                "refusing to install Extension '{name}': the source is UNSIGNED / untrusted and the \
+                 trust policy is `refuse` (or `require-signature = true`). Install a signed Extension \
                  from a Marketplace registry, or relax `[extensions.trust]`."
             ),
         }
@@ -340,7 +340,7 @@ pub fn effective_default(provenance: &Provenance) -> DefaultSet {
     }
 }
 
-/// Extra names installed in the local store (`<root>/<name>/extension.toml`, or
+/// Extension names installed in the local store (`<root>/<name>/extension.toml`, or
 /// the legacy `extra.toml`).
 pub fn installed_extensions() -> Vec<String> {
     let mut names = Vec::new();
@@ -366,26 +366,26 @@ pub fn installed_extensions() -> Vec<String> {
     names
 }
 
-/// Locate an Extra's source directory in the local store.
+/// Locate an Extension's source directory in the local store.
 pub fn store_dir_for(name: &str) -> Option<PathBuf> {
     DirExtensionStore::new(extensions_store_roots()).extra_dir(name)
 }
 
-/// Load and summarize an installed Extra's manifest.
+/// Load and summarize an installed Extension's manifest.
 pub fn extension_info(name: &str) -> Result<ExtensionInfoData> {
     let dir = store_dir_for(name).ok_or_else(|| {
         anyhow::anyhow!(
-            "Extra '{name}' is not installed in the local store ({}); add it with \
+            "Extension '{name}' is not installed in the local store ({}); add it with \
              `ah extensions add {name} --from <path>`",
             extensions_store_root().display()
         )
     })?;
     let extra = load_extension(&dir)
-        .with_context(|| format!("failed to load Extra '{name}' from {}", dir.display()))?;
+        .with_context(|| format!("failed to load Extension '{name}' from {}", dir.display()))?;
     Ok(ExtensionInfoData::from_extra(&extra))
 }
 
-/// Recursively copy an Extra source tree into the store at `dst`, replacing any
+/// Recursively copy an Extension source tree into the store at `dst`, replacing any
 /// existing tree so a re-add is idempotent.
 fn materialize_into_store(src: &Path, dst: &Path) -> Result<()> {
     if src == dst {
@@ -418,13 +418,13 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
 }
 
 /// The shared add-from-file path: validate the source with [`load_extension`],
-/// materialize it into the store under `name`, and return the loaded Extra.
+/// materialize it into the store under `name`, and return the loaded Extension.
 fn add_from_file(name: &str, from: &Path) -> Result<Extension> {
     let extra = load_extension(from)
-        .with_context(|| format!("failed to load Extra from {}", from.display()))?;
+        .with_context(|| format!("failed to load Extension from {}", from.display()))?;
     if extra.manifest.name != name {
         bail!(
-            "Extra manifest name '{}' does not match the requested name '{name}' \
+            "Extension manifest name '{}' does not match the requested name '{name}' \
              (the store key and the `[extensions] default` reference must agree)",
             extra.manifest.name
         );
@@ -462,21 +462,21 @@ fn validate_host_compatibility(extra: &Extension) -> Result<()> {
 }
 
 /// Record the D3 publisher-provenance sidecar (`.provenance.toml`) for a
-/// just-installed Extra in the store, so the launch trust tier can later tell a
+/// just-installed Extension in the store, so the launch trust tier can later tell a
 /// known-publisher install from an unsigned/hand-placed one. Written AFTER the
 /// tree is materialized (materialization clears the store dir first).
 fn record_provenance(name: &str, provenance: &ExtensionProvenance) -> Result<()> {
     provenance
         .write_to_store_dir(&extensions_store_root().join(name))
-        .with_context(|| format!("failed to record install provenance for Extra '{name}'"))
+        .with_context(|| format!("failed to record install provenance for Extension '{name}'"))
 }
 
-/// Build the honest floor warning for a privileged Extra added at an untrusted
+/// Build the honest floor warning for a privileged Extension added at an untrusted
 /// scope, or `None` when it does not apply.
 fn floor_warning(scope: ExtensionsScope, privileged: bool, name: &str) -> Option<String> {
     if scope.is_untrusted() && privileged {
         Some(format!(
-            "Extra '{name}' is privileged (requests security-sensitive access; not authority) and is being added at \
+            "Extension '{name}' is privileged (requests security-sensitive access; not authority) and is being added at \
              the untrusted '{}' scope. The monotonic policy floor may CLAMP this request at launch \
              unless a trusted (user/system) scope already permits it. See `ah config \
              --explain-security`.",
@@ -488,8 +488,8 @@ fn floor_warning(scope: ExtensionsScope, privileged: bool, name: &str) -> Option
 }
 
 /// Array-aware read-modify-write of the `[extensions] default` list in a single
-/// scope's config file. De-duplicates by Extra **name identity** (a bare `name`
-/// and a pinned `name@version` are the same Extra), then either appends
+/// scope's config file. De-duplicates by Extension **name identity** (a bare `name`
+/// and a pinned `name@version` are the same Extension), then either appends
 /// `element` (`add = true`) or drops every entry sharing its identity
 /// (`add = false`). When the resulting list is empty the key is removed entirely
 /// rather than leaving a `default = []` that would wholesale-clear lower scopes
@@ -601,13 +601,13 @@ pub fn add_extra(
         let privileged = match store_dir_for(name) {
             Some(dir) => {
                 let extra = load_extension(&dir).with_context(|| {
-                    format!("failed to load Extra '{name}' from {}", dir.display())
+                    format!("failed to load Extension '{name}' from {}", dir.display())
                 })?;
                 validate_host_compatibility(&extra)?;
                 extra.is_privileged()
             }
             None => bail!(
-                "Extra '{name}' is not installed in the local store; pass `--from <path>` to add \
+                "Extension '{name}' is not installed in the local store; pass `--from <path>` to add \
                  it from a local source, or `ah extensions install {name}` (Marketplace — EX6)"
             ),
         };
@@ -624,7 +624,7 @@ pub fn add_extra(
 }
 
 /// Remove `name` from the `[extensions] default` set at `scope`, optionally purging
-/// the Extra's files from the store.
+/// the Extension's files from the store.
 pub fn remove_extra(
     paths: &Paths,
     name: &str,
@@ -660,7 +660,7 @@ pub fn install_extra(
 ) -> Result<MutationOutcome> {
     let reference = spec
         .parse::<ExtensionRef>()
-        .map_err(|err| anyhow::anyhow!("invalid Extra reference '{spec}': {err}"))?;
+        .map_err(|err| anyhow::anyhow!("invalid Extension reference '{spec}': {err}"))?;
     let name = reference.name.clone();
 
     let (staged, trust_warning): (Extension, Option<String>) = if let Some(from) = from {
@@ -694,7 +694,7 @@ pub fn install_extra(
         // D3: record KNOWN-PUBLISHER provenance — the artifact's Ed25519 signature
         // verified against the registry trust anchor for `publisher_id`, binding
         // the exact installed bytes. The launch trust tier reads this to keep a
-        // signature-verified Extra first-party even in a trusted scope, and to
+        // signature-verified Extension first-party even in a trusted scope, and to
         // distinguish it from an unsigned local install.
         record_provenance(
             &name,
@@ -710,7 +710,7 @@ pub fn install_extra(
         // the file `resolve_launch_extras` consults). A Marketplace publisher who
         // revokes a version is then refused at launch too, without a separate
         // local `ah extensions revoke`. Scoped to the installed name so an install of
-        // one Extra never imports revocations for unrelated Extras; de-duplicating
+        // one Extension never imports revocations for unrelated Extensions; de-duplicating
         // and non-clobbering so a re-install adds no duplicate and a local
         // `ah extensions revoke` entry always survives. `fetch_verified` already
         // refused the *installed* version if it was revoked, so this carries the
@@ -732,7 +732,7 @@ pub fn install_extra(
     } else {
         bail!(
             "no install source: provide `--from <path>` to install '{spec}' from a local source, \
-             or `--marketplace <dir>` to fetch+verify a signed, versioned Extra from a registry \
+             or `--marketplace <dir>` to fetch+verify a signed, versioned Extension from a registry \
              (both reduce to the same add-from-file path)."
         );
     };
@@ -750,7 +750,7 @@ pub fn install_extra(
 /// applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PublishTarget {
-    /// The outward Extras Marketplace — gated by `publication.approve`.
+    /// The outward Extensions Marketplace — gated by `publication.approve`.
     Outward,
     /// The org-internal `.ah/org/extensions` set — no outward grant required
     /// (per the spec, editing `.ah/org/` is `org.change`, not
@@ -773,11 +773,11 @@ impl PublishTarget {
 pub enum PublishError {
     /// The requester lacks `publication.approve` for an outward publish.
     #[error(
-        "outward publish of Extra '{name}' denied: requester '{requester}' (roles: [{roles}]) \
+        "outward publish of Extension '{name}' denied: requester '{requester}' (roles: [{roles}]) \
          lacks the `{PUBLICATION_GRANT}` grant"
     )]
     NotAuthorized {
-        /// The Extra name that was to be published.
+        /// The Extension name that was to be published.
         name: String,
         /// The requesting person id.
         requester: String,
@@ -802,7 +802,7 @@ pub enum PublishError {
 /// grant source + signing key. The requester + grant source are explicit so a
 /// caller (or test) can drive authorized and unauthorized cases deterministically.
 pub struct PublishRequest<'a> {
-    /// The Extra source directory to publish.
+    /// The Extension source directory to publish.
     pub path: &'a Path,
     /// The registry root to publish into (a Marketplace mirror dir for
     /// `Outward`, or a `.ah/org/extensions` dir for `OrgInternal`).
@@ -828,14 +828,14 @@ pub struct PublishOutcome {
     pub target: &'static str,
 }
 
-/// Publish an Extra: validate it, enforce the `publication.approve` gate on an
+/// Publish an Extension: validate it, enforce the `publication.approve` gate on an
 /// outward publish (org-internal publishes are ungated), sign its version
 /// identity, and write the signed, versioned, content-addressed artifact. Every
 /// decision — allowed or denied — is recorded to `audit`.
 pub fn publish_extra(req: PublishRequest, audit: &dyn PublishAuditSink) -> Result<PublishOutcome> {
-    // Validate the Extra up front so a malformed tree fails before any gate/audit.
+    // Validate the Extension up front so a malformed tree fails before any gate/audit.
     let extra = load_extension(req.path)
-        .with_context(|| format!("failed to load Extra from {}", req.path.display()))?;
+        .with_context(|| format!("failed to load Extension from {}", req.path.display()))?;
     let name = extra.manifest.name.clone();
     let roles = req.org.roles_of(req.requester);
 
@@ -881,7 +881,7 @@ pub fn publish_extra(req: PublishRequest, audit: &dyn PublishAuditSink) -> Resul
     let registry = Registry::new(req.registry_root);
     let artifact = registry
         .publish(&extra, req.path, req.publisher)
-        .with_context(|| format!("failed to publish Extra '{name}'"))?;
+        .with_context(|| format!("failed to publish Extension '{name}'"))?;
 
     let grant = match req.target {
         PublishTarget::Outward => Some(PUBLICATION_GRANT),

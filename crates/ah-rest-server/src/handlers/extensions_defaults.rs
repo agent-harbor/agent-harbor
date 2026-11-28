@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The per-scope Extras-defaults editor surface (EX17) —
+//! The per-scope Extensions-defaults editor surface (EX17) —
 //! `GET/PUT /api/v1/extensions/defaults`.
 //!
 //! This is the server side of the WebUI per-scope defaults editors + the launch
@@ -21,12 +21,12 @@
 //! - **PUT** read-modify-writes the scope fragment: `add` sets
 //!   `extensions.<name>.enabled = true` (+ any option overrides), `remove` sets
 //!   `extensions.<name>.enabled = false` (removals win), preserving every unrelated
-//!   key and the fragment's `enforced` pins — so a pinned-disabled Extra (EX16)
+//!   key and the fragment's `enforced` pins — so a pinned-disabled Extension (EX16)
 //!   is never resurrected by a higher-scope enable. It then re-reads and returns
 //!   the updated view.
 //!
-//! See `specs/Extras.md` §"Configuration-Backed Enablement" and
-//! `specs/REST-Service/API.md` §"Extras".
+//! See `specs/Extensions.md` §"Configuration-Backed Enablement" and
+//! `specs/REST-Service/API.md` §"Extensions".
 
 use std::collections::BTreeMap;
 
@@ -66,7 +66,7 @@ fn parse_scope(token: &str) -> ServerResult<ExtensionOptionsScope> {
         .ok_or_else(|| ServerError::BadRequest(format!("unknown extras-defaults scope '{token}'")))
 }
 
-/// Whether the authenticated principal may write the per-scope Extras defaults.
+/// Whether the authenticated principal may write the per-scope Extensions defaults.
 /// Mirrors the config-reload gate posture (EX15): an org owner / admin (or a
 /// platform admin) is authorized; every other role — and an unauthenticated
 /// caller carrying no role — is refused.
@@ -117,13 +117,13 @@ async fn resolve_scope(
     }
 }
 
-/// Read an optional string field off one Extra's per-extra object.
+/// Read an optional string field off one Extension's per-extra object.
 fn str_field(entry: &Value, key: &str) -> Option<String> {
     entry.get(key).and_then(|v| v.as_str()).map(str::to_string)
 }
 
 /// Extract the `extensions.<name>.options.<key>` overrides as a `key → stringified
-/// value` map, or `None` when the Extra carries no options.
+/// value` map, or `None` when the Extension carries no options.
 fn options_map(entry: &Value) -> Option<BTreeMap<String, String>> {
     let opts = entry.get("options")?.as_object()?;
     if opts.is_empty() {
@@ -140,7 +140,7 @@ fn options_map(entry: &Value) -> Option<BTreeMap<String, String>> {
     Some(out)
 }
 
-/// Build one enablement entry from an Extra's per-extra object in an
+/// Build one enablement entry from an Extension's per-extra object in an
 /// `extras`-rooted document. A `disabled = true` marker (EX16) surfaces the
 /// remediation the WebUI renders as a disabled card.
 fn entry_from_value(name: &str, entry: &Value) -> ExtensionEnablementEntry {
@@ -164,7 +164,7 @@ fn entry_from_value(name: &str, entry: &Value) -> ExtensionEnablementEntry {
     }
 }
 
-/// The enablement entries carried by an `extras`-rooted document: every Extra
+/// The enablement entries carried by an `extras`-rooted document: every Extension
 /// with `enabled = true` (the enabled set) plus every `disabled = true` marker
 /// (EX16 — never silently omitted). Works on a single scope fragment (the
 /// at-scope set) and on the merged document (the effective UNION) alike.
@@ -252,7 +252,7 @@ async fn build_defaults_response(
 
 /// `GET /api/v1/extensions/defaults?scope=org|team|workspace|repo[&workspaceId=…|&repoId=…]`
 ///
-/// Read a scope's enabled Extra set (each entry carrying its per-scope option
+/// Read a scope's enabled Extension set (each entry carrying its per-scope option
 /// overrides + EX16 disabled state) plus the computed effective UNION across
 /// scopes. Backed by the EX11 `extensions` config fragment.
 #[utoipa::path(
@@ -288,7 +288,7 @@ pub async fn get_extra_defaults(
 
 /// `PUT /api/v1/extensions/defaults`
 ///
-/// Add/remove Extras from a scope's enabled set (removals win) — writing the
+/// Add/remove Extensions from a scope's enabled set (removals win) — writing the
 /// `extensions.<name>.enabled` (+ `extensions.<name>.options.<key>`) keys of the EX11
 /// `extensions` config fragment at the chosen scope (read-modify-write, preserving
 /// unrelated keys + pins), then re-read and return the updated view.

@@ -1,15 +1,15 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! D8 verification: the FIRST-CLASS `figma-wireframing` Extra that `ah` ships
+//! D8 verification: the FIRST-CLASS `figma-wireframing` Extension that `ah` ships
 //! in its standard library (`ah-lib/extensions/figma-wireframing/`) is a genuine,
-//! valid Extra — it parses and validates through the REAL `load_extension`
+//! valid Extension — it parses and validates through the REAL `load_extension`
 //! add-from-file primitive with its real manifest AND its real skill payload.
 //!
-//! This is the motivating worked example of the Extras initiative: the Figma
+//! This is the motivating worked example of the Extensions initiative: the Figma
 //! wireframing setup (official Figma MCP + a `figma-pat` credential + the
 //! `figma-wireframing` skill) that once had to be hand-wired into `.mcp.json`
-//! now collapses into ONE shipped Extra declaration. The CLI `ah extensions add
+//! now collapses into ONE shipped Extension declaration. The CLI `ah extensions add
 //! --from` half of the proof lives in `crates/ah-cli/tests`.
 
 use std::path::PathBuf;
@@ -17,15 +17,15 @@ use std::path::PathBuf;
 use ah_domain_types::McpTransportType;
 use ah_extensions::{CredentialKind, Extension, InjectTarget, load_extension};
 
-/// Absolute path to the shipped Extra directory under `ah-lib/`.
+/// Absolute path to the shipped Extension directory under `ah-lib/`.
 fn shipped_extension_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../ah-lib/extensions/figma-wireframing")
         .canonicalize()
-        .expect("shipped figma-wireframing Extra directory exists under ah-lib/")
+        .expect("shipped figma-wireframing Extension directory exists under ah-lib/")
 }
 
-/// The shipped `figma-wireframing` Extra loads through the real add-from-file
+/// The shipped `figma-wireframing` Extension loads through the real add-from-file
 /// primitive: its manifest declares the official Figma HTTP MCP, a `figma-pat`
 /// `bearer_token` credential injected as `env FIGMA_API_KEY`, and the
 /// `figma-wireframing` skill — and its skill payload is actually present and
@@ -36,7 +36,7 @@ fn verify_shipped_figma_wireframing_extra_loads() {
 
     // Load through the REAL add-from-file primitive (manifest + payload); a
     // missing/unreadable skill payload would fail here.
-    let extra = load_extension(&dir).expect("load_extension reads the shipped Extra directory");
+    let extra = load_extension(&dir).expect("load_extension reads the shipped Extension directory");
     let manifest = &extra.manifest;
 
     // Identity.
@@ -52,7 +52,7 @@ fn verify_shipped_figma_wireframing_extra_loads() {
     assert_eq!(manifest.skills[0].path, "skills/figma-wireframing.md");
     assert!(
         dir.join(&manifest.skills[0].path).is_file(),
-        "the shipped Extra's skill payload must exist"
+        "the shipped Extension's skill payload must exist"
     );
 
     // MCP server: the official Figma remote Dev-Mode HTTP server.
@@ -79,11 +79,11 @@ fn verify_shipped_figma_wireframing_extra_loads() {
     assert!(manifest.requires.mcp);
     assert!(manifest.requires.skills);
 
-    // The shipped Extra is PRIVILEGED (it grants MCP + secret access) — the
+    // The shipped Extension is PRIVILEGED (it grants MCP + secret access) — the
     // trust surface EX7's confirm-before-install gate keys on.
     assert!(
         extra.is_privileged(),
-        "an Extra with an MCP server + credential is privileged"
+        "an Extension with an MCP server + credential is privileged"
     );
 
     // The payload is folded into the content address: loading the directory

@@ -6,11 +6,11 @@
  *
  * Drives the CONSUMER of the launch dialog (`DraftTaskCardView`, which owns the
  * `<LaunchOptionsModal>`), not just the modal in isolation: it opens the dialog,
- * toggles a per-task Extra with a schema-driven option, and applies. The consumer
- * threads the dialog's structured `extras` request onto a real `CreateTaskRequest`
+ * toggles a per-task Extension with a schema-driven option, and applies. The consumer
+ * threads the dialog's structured `extensions` request onto a real `CreateTaskRequest`
  * (via `buildDraftTaskRequest`, the exact builder the DraftContext submit path
- * uses), so this asserts the per-task Extra actually reaches
- * `CreateTaskRequest.extras.with` — the value carried to the server.
+ * uses), so this asserts the per-task Extension actually reaches
+ * `CreateTaskRequest.extensions.with` — the value carried to the server.
  */
 
 import { describe, it, expect, afterEach } from 'vitest';
@@ -34,7 +34,7 @@ const REPO: DraftRepository = {
   url: 'https://github.com/example/agent-harbor.git',
 };
 
-// The session-affecting Extras the launch dialog offers as per-task toggles.
+// The session-affecting Extensions the launch dialog offers as per-task toggles.
 const OFFERED: LaunchExtensionOption[] = [
   {
     name: 'figma-wireframing',
@@ -101,18 +101,18 @@ describe('verify_launch_dialog_extras_reach_create_task_request', () => {
     cleanup();
   });
 
-  it('applies the launch dialog and carries the per-task Extra into CreateTaskRequest.extras.with', () => {
+  it('applies the launch dialog and carries the per-task Extension into CreateTaskRequest.extensions.with', () => {
     let created: CreateTaskRequest | null = null;
 
     // The consumer's apply handler builds the REAL CreateTaskRequest the same way
-    // the DraftContext submit path does — threading options.extras through.
+    // the DraftContext submit path does — threading options.extensions through.
     const onApplyLaunchOptions = (options: LaunchOptions) => {
       created = buildDraftTaskRequest({
         prompt: 'Wire the payment webhook',
         repository: REPO,
         branch: 'main',
         agents: [{ type: 'claude-code', version: 'latest', instances: 1 }],
-        extras: options.extras,
+        extensions: options.extensions,
       });
     };
 
@@ -124,7 +124,7 @@ describe('verify_launch_dialog_extras_reach_create_task_request', () => {
     // owns the modal — this drives the whole surface, not just the modal).
     fireEvent.click(screen.getByLabelText('Launch options'));
 
-    // Enable the (default-off) session Extra, then set its per-task option.
+    // Enable the (default-off) session Extension, then set its per-task option.
     fireEvent.click(screen.getByTestId('extra-toggle-figma-wireframing'));
     fireEvent.input(screen.getByTestId('extra-option-figma-wireframing-window'), {
       target: { value: '30d' },
@@ -134,14 +134,14 @@ describe('verify_launch_dialog_extras_reach_create_task_request', () => {
     fireEvent.click(screen.getByTestId('launch-options-apply'));
 
     expect(created).not.toBeNull();
-    // The per-task Extra reached the task-create request's structured extras.with.
-    expect(created!.extras).toEqual({
+    // The per-task Extension reached the task-create request's structured extensions.with.
+    expect(created!.extensions).toEqual({
       with: [{ name: 'figma-wireframing', options: { window: '30d' } }],
       without: [],
     });
   });
 
-  it('omits extras from the request when the launch dialog offers none / none deviate', () => {
+  it('omits extensions from the request when the launch dialog offers none / none deviate', () => {
     let created: CreateTaskRequest | null = null;
     const onApplyLaunchOptions = (options: LaunchOptions) => {
       created = buildDraftTaskRequest({
@@ -149,7 +149,7 @@ describe('verify_launch_dialog_extras_reach_create_task_request', () => {
         repository: REPO,
         branch: 'main',
         agents: [{ type: 'claude-code', version: 'latest', instances: 1 }],
-        extras: options.extras,
+        extensions: options.extensions,
       });
     };
 
@@ -159,8 +159,8 @@ describe('verify_launch_dialog_extras_reach_create_task_request', () => {
     fireEvent.click(screen.getByTestId('launch-options-apply'));
 
     expect(created).not.toBeNull();
-    // An empty extras request stays OFF the payload so the server keeps using the
+    // An empty extensions request stays OFF the payload so the server keeps using the
     // layered `[extensions] default` set unchanged.
-    expect(created!.extras).toBeUndefined();
+    expect(created!.extensions).toBeUndefined();
   });
 });

@@ -6249,11 +6249,11 @@ export class ApiClient {
   }
 
   // ===========================================================================
-  // Extras Management (EX5 — `/api/v1/extensions`)
+  // Extensions Management (EX5 — `/api/v1/extensions`)
   // ===========================================================================
 
   /**
-   * Lists the effective default Extra set plus the installed store.
+   * Lists the effective default Extension set plus the installed store.
    *
    * Backed by `GET /api/v1/extensions`. The `default` list is the layered set after
    * the monotonic policy floor; `installed` is the local store; `clamped` names
@@ -6266,23 +6266,23 @@ export class ApiClient {
   }
 
   /**
-   * Gets an Extra's parsed manifest summary (capability audit surface).
+   * Gets an Extension's parsed manifest summary (capability audit surface).
    *
    * Backed by `GET /api/v1/extensions/{name}`.
    *
-   * @param name - The Extra name
-   * @returns The Extra's manifest summary
+   * @param name - The Extension name
+   * @returns The Extension's manifest summary
    */
   async getExtra(name: string): Promise<ExtensionInfo> {
     return this.request(`/extensions/${encodeURIComponent(name)}`);
   }
 
   /**
-   * Adds an Extra to the `[extensions] default` set at the chosen scope.
+   * Adds an Extension to the `[extensions] default` set at the chosen scope.
    *
    * Backed by `POST /api/v1/extensions`. The scope defaults to `user` server-side.
    *
-   * @param request - The Extra reference plus optional scope/source
+   * @param request - The Extension reference plus optional scope/source
    * @returns The mutation result, including any policy-floor warning
    */
   async addExtra(request: AddExtensionRequest): Promise<ExtensionsMutationResponse> {
@@ -6293,12 +6293,12 @@ export class ApiClient {
   }
 
   /**
-   * Removes an Extra from the `[extensions] default` set at the chosen scope.
+   * Removes an Extension from the `[extensions] default` set at the chosen scope.
    *
    * Backed by `DELETE /api/v1/extensions/{name}`. Pass `purge` to also delete the
-   * Extra's files from the local store.
+   * Extension's files from the local store.
    *
-   * @param name - The Extra name to remove
+   * @param name - The Extension name to remove
    * @param options - Optional scope (`user` default) and purge flag
    * @returns The mutation result
    */
@@ -6316,12 +6316,12 @@ export class ApiClient {
   }
 
   /**
-   * Gets an Extra's `[[options]]` schema plus stored + resolved option values
+   * Gets an Extension's `[[options]]` schema plus stored + resolved option values
    * (EX13). The schema drives the settings + launch-options dialogs.
    *
    * Backed by `GET /api/v1/extensions/{name}/options`.
    *
-   * @param name - The Extra name
+   * @param name - The Extension name
    * @returns The options schema and stored/resolved values
    */
   async getExtensionOptions(name: string): Promise<ExtensionOptionsResponse> {
@@ -6329,14 +6329,14 @@ export class ApiClient {
   }
 
   /**
-   * Persists an Extra's option map at the chosen scope (EX13): writes
+   * Persists an Extension's option map at the chosen scope (EX13): writes
    * `extensions.{name}.options.{key}` into the `extensions` fragment at
    * `org`/`team`/`workspace`/`repo`. For a `secret-ref` option the value is the
    * vault credential reference — never a plaintext secret.
    *
    * Backed by `PUT /api/v1/extensions/{name}/options`.
    *
-   * @param name - The Extra name
+   * @param name - The Extension name
    * @param request - The scope + option map to persist
    * @returns The updated options view (schema + stored + resolved)
    */
@@ -6355,9 +6355,9 @@ export class ApiClient {
   // ===========================================================================
 
   /**
-   * Reads a scope's enabled Extra set (each entry carrying its `state` + option
+   * Reads a scope's enabled Extension set (each entry carrying its `state` + option
    * overrides) plus the computed effective UNION set (EX17). The default editors
-   * render this per scope, surfacing a disabled Extra's remediation card.
+   * render this per scope, surfacing a disabled Extension's remediation card.
    *
    * Backed by `GET /api/v1/extensions/defaults?scope=…[&workspaceId=…|&repoId=…]`.
    *
@@ -6377,7 +6377,7 @@ export class ApiClient {
   }
 
   /**
-   * Edits a scope's enabled Extra set (EX17): `add` structured
+   * Edits a scope's enabled Extension set (EX17): `add` structured
    * `{ name, version?, options? }` entries and/or `remove` names (removals win),
    * writing the `extensions.<name>.enabled` (and any `extensions.<name>.options.<key>`
    * overrides) keys of the `extensions` config fragment at the chosen scope.
@@ -6424,18 +6424,18 @@ export class ApiClient {
   // ===========================================================================
 
   /**
-   * Browses the Extras PUBLISHED in a Marketplace registry — the registry
+   * Browses the Extensions PUBLISHED in a Marketplace registry — the registry
    * catalog counterpart to {@link listExtras} (which lists the local store).
    *
-   * Backed by `GET /api/v1/marketplace/extensions`. Each returned Extra carries its
+   * Backed by `GET /api/v1/marketplace/extensions`. Each returned Extension carries its
    * available versions, publisher id, and the latest version's declared
    * capability-audit surface (MCP hosts, credential scopes, plugins) so the
    * surface can be reviewed before install.
    *
    * @param options - Optional `registry` root to browse (defaults to the
    *   server's workspace `.ah/org/extensions`) and a `q` search term matched against
-   *   each Extra's name + description.
-   * @returns The published-Extra catalog for the browsed registry
+   *   each Extension's name + description.
+   * @returns The published-Extension catalog for the browsed registry
    */
   async browseMarketplace(options?: {
     registry?: string;
@@ -6449,28 +6449,28 @@ export class ApiClient {
   }
 
   // ===========================================================================
-  // Per-Extra SKU catalog + entitlement + checkout (PM1/PM2)
+  // Per-Extension SKU catalog + entitlement + checkout (PM1/PM2)
   // ===========================================================================
 
   /**
-   * Lists the paid Extra SKU catalog — the price-book rows a paid Extra entitles
+   * Lists the paid Extension SKU catalog — the price-book rows a paid Extension entitles
    * against. Backed by `GET /api/v1/catalog/extras` (unauthenticated static
    * registry, mirroring `catalog/machine-classes`). Each entry carries its
    * `id` (`extra-*` SKU), display copy, billing `unit`, `priceCents`, and whether
    * it is `selfServe`. Consumed by the in-product Marketplace feature-slot (PM2).
    *
-   * @returns The paid Extra SKU catalog
+   * @returns The paid Extension SKU catalog
    */
   async listExtraCatalog(): Promise<ExtraSku[]> {
     return this.request('/catalog/extras');
   }
 
   /**
-   * Checks an organization's entitlement for a paid Extra SKU. Backed by
+   * Checks an organization's entitlement for a paid Extension SKU. Backed by
    * `GET /api/v1/orgs/:org/entitlements/:sku` (cookie-session; a non-member is
    * denied `403`). Fail-safe: a stale, non-active, or absent entitlement yields
    * `entitled: false` with a `reason`. This is the same endpoint the agent-harbor
-   * client gate (EX9) consumes at Extra launch.
+   * client gate (EX9) consumes at Extension launch.
    *
    * @param orgId - Organization ID
    * @param sku - The `extra-*` SKU to check
@@ -6483,7 +6483,7 @@ export class ApiClient {
   }
 
   /**
-   * Creates a Stripe Checkout session for purchasing a paid Extra. Backed by
+   * Creates a Stripe Checkout session for purchasing a paid Extension. Backed by
    * `POST /api/v1/orgs/:org/extensions/:sku/checkout` (cookie-session + CSRF;
    * requires `ManageBilling`). The caller redirects the browser to the returned
    * URL; on completion the platform reconciles the per-SKU entitlement via the

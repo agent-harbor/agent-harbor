@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! EX12/EX13/EX14 LIVE launch wiring: the `ah` CLI local launch path resolves the
-//! effective Extra set through the EX12 enablement resolver
+//! effective Extension set through the EX12 enablement resolver
 //! (`ah_extensions::resolve_enablement`, surfaced on the launch seam as
 //! `ah_cli::agent::extensions_launch::resolve_launch_enablement`) — OFF the EX3
 //! `[extensions] default` array/floor model — and threads the per-task option map
 //! (EX13) and per-role sets (EX14) into the materialized artifacts.
 //!
-//! This drives the REAL rewired launch functions end-to-end against a real Extra
+//! This drives the REAL rewired launch functions end-to-end against a real Extension
 //! store, asserting REAL materialized output on disk (not just the resolver
 //! return value):
 //!
@@ -18,7 +18,7 @@
 //!     artifact (the `${options.<key>}` substitution is present);
 //! (c) a per-role `--role-with` set materializes for that role under its own
 //!     role-scoped root; and
-//! (d) a disabled `affects_sessions = true` Extra is excluded from the launch set
+//! (d) a disabled `affects_sessions = true` Extension is excluded from the launch set
 //!     — nothing materialized for it (the EX16 fail-safe on the live path).
 
 use std::collections::BTreeMap;
@@ -48,8 +48,8 @@ fn v(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| s.to_string()).collect()
 }
 
-/// Write a skills-only Extra into `store/<name>/` whose SKILL.md interpolates the
-/// Extra's `window` option via `${options.window}` (default `7d`).
+/// Write a skills-only Extension into `store/<name>/` whose SKILL.md interpolates the
+/// Extension's `window` option via `${options.window}` (default `7d`).
 fn write_optionful_skill(store: &Path, name: &str) {
     let dir = store.join(name);
     fs::create_dir_all(&dir).unwrap();
@@ -78,7 +78,7 @@ default = "7d"
     .unwrap();
 }
 
-/// Write a plain skills-only Extra (no options) into `store/<name>/`.
+/// Write a plain skills-only Extension (no options) into `store/<name>/`.
 fn write_plain_skill(store: &Path, name: &str) {
     let dir = store.join(name);
     fs::create_dir_all(&dir).unwrap();
@@ -169,15 +169,15 @@ fn verify_live_launch_uses_enablement_resolver_with_options_and_roles() {
     let resolved_refs: Vec<String> = launch.resolved.iter().map(|r| r.reference.clone()).collect();
     assert_eq!(resolved_refs, v(&[LIVE, ROLE_ADD]));
 
-    // (d) The disabled Extra is excluded from the launch set and reported with its
+    // (d) The disabled Extension is excluded from the launch set and reported with its
     // remediation — nothing will be materialized for it.
     assert!(
         !launch.enablement.session_extras.iter().any(|n| n == DISABLED),
-        "the disabled Extra must not be in the launch set"
+        "the disabled Extension must not be in the launch set"
     );
     assert!(
         !launch.resolved.iter().any(|r| r.reference == DISABLED),
-        "the disabled Extra must not be loaded for materialization"
+        "the disabled Extension must not be loaded for materialization"
     );
     assert_eq!(launch.enablement.disabled.len(), 1);
     assert_eq!(launch.enablement.disabled[0].name, DISABLED);
@@ -219,10 +219,10 @@ fn verify_live_launch_uses_enablement_resolver_with_options_and_roles() {
         !live_skill.contains("${options.window}") && !live_skill.contains("90d"),
         "the option placeholder is interpolated (not the stored 90d, not left raw): {live_skill:?}"
     );
-    // The disabled Extra materialized NOTHING.
+    // The disabled Extension materialized NOTHING.
     assert!(
         !task_root.join(".claude").join("skills").join(DISABLED).exists(),
-        "the disabled Extra must not materialize any artifact"
+        "the disabled Extension must not materialize any artifact"
     );
 
     // ── (c) A per-role `--role-with` set materializes for that role ──────────
@@ -270,7 +270,7 @@ fn verify_live_launch_uses_enablement_resolver_with_options_and_roles() {
     let role_add_skill = read_skill(&role_root, ROLE_ADD);
     assert!(
         role_add_skill.contains(&format!("# {ROLE_ADD}")),
-        "the per-role Extra materialized its skill under the role root"
+        "the per-role Extension materialized its skill under the role root"
     );
     // The role's copy of `repo-stats` also carries the interpolated option.
     let role_live_skill = read_skill(&role_root, LIVE);
@@ -280,7 +280,7 @@ fn verify_live_launch_uses_enablement_resolver_with_options_and_roles() {
     );
     assert!(
         role_materialized.artifacts.len() >= 2,
-        "the role materialized both effective Extras: {:?}",
+        "the role materialized both effective Extensions: {:?}",
         role_materialized.artifacts
     );
 }
@@ -352,7 +352,7 @@ fn verify_remote_bundle_threads_options() {
         &overrides,
     )
     .expect("remote bundle builds (fail-closed on error)")
-    .expect("a skill Extra yields a non-empty delivery bundle");
+    .expect("a skill Extension yields a non-empty delivery bundle");
 
     // Deliver: materialize the bundle into a temp "remote" HOME, exactly as the
     // in-executor hook does.

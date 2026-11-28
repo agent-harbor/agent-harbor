@@ -3,12 +3,12 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * EX16 — the removal → disabled fail-safe render model. When an admin removes an
- * offered Extra, dependent enablement rows transition to `state = disabled`
+ * offered Extension, dependent enablement rows transition to `state = disabled`
  * (retained, not deleted, and pinned) and carry admin remediation. This module
  * turns a {@link ExtensionEnablementEntry} into a framework-agnostic **disabled-card**
  * model (the badge + the remediation markdown that replaces the live surface), so
  * the WebUI settings surface, the marketplace panel, and any `[[ui_plugins]]`
- * host share ONE definition of how a disabled Extra renders.
+ * host share ONE definition of how a disabled Extension renders.
  *
  * Pure data (no DOM), so it is unit-testable under vitest and reusable by
  * React/native renderers alike. It mirrors the Rust resolver's remediation choice
@@ -19,7 +19,7 @@
 
 import type { ExtensionEnablementEntry } from './types.js';
 
-/** The badge a settings/marketplace row shows for an Extra's enablement state. */
+/** The badge a settings/marketplace row shows for an Extension's enablement state. */
 export type ExtensionStateBadge = 'enabled' | 'disabled';
 
 /** The settings badge for one enablement entry (EX16 surfaces disabled state so
@@ -34,7 +34,7 @@ export function isDisabledExtra(entry: ExtensionEnablementEntry): boolean {
 }
 
 /**
- * The remediation markdown to render for a disabled Extra: the resolved
+ * The remediation markdown to render for a disabled Extension: the resolved
  * `remediationFile` markdown when a remediation file is set (falling back to the
  * inline `remediation` string if the markdown has not been resolved), else the
  * inline `remediation` string. `undefined` when the admin attached neither.
@@ -46,15 +46,15 @@ export function remediationMarkdown(entry: ExtensionEnablementEntry): string | u
   return entry.remediation;
 }
 
-/** The rendered disabled-card model a UI draws in place of the Extra's surface. */
+/** The rendered disabled-card model a UI draws in place of the Extension's surface. */
 export interface DisabledExtensionCard {
-  /** The Extra name. */
+  /** The Extension name. */
   name: string;
   /** The title (falls back to the name). */
   title: string;
   /** The state badge — always `'disabled'` for a card. */
   badge: 'disabled';
-  /** Why the Extra was disabled, for the card header. */
+  /** Why the Extension was disabled, for the card header. */
   reason?: string;
   /** The remediation markdown rendered in the card body (see
    *  {@link remediationMarkdown}). */
@@ -62,7 +62,7 @@ export interface DisabledExtensionCard {
   /**
    * True when the card REPLACES a live `[[ui_plugins]]` surface
    * (`affectsSessions === false`): the disabled panel is shown instead of the
-   * live surface. A session-affecting disabled Extra is simply greyed and never
+   * live surface. A session-affecting disabled Extension is simply greyed and never
    * injected — it has no live surface to replace.
    */
   replacesSurface: boolean;
@@ -70,7 +70,7 @@ export interface DisabledExtensionCard {
 
 /**
  * Build the disabled-card model for a disabled enablement entry, or `null` when
- * the entry is not disabled (an enabled Extra renders its normal row/surface).
+ * the entry is not disabled (an enabled Extension renders its normal row/surface).
  */
 export function buildDisabledCard(entry: ExtensionEnablementEntry): DisabledExtensionCard | null {
   if (!isDisabledExtra(entry)) {
@@ -88,7 +88,7 @@ export function buildDisabledCard(entry: ExtensionEnablementEntry): DisabledExte
     badge: 'disabled',
     ...(entry.disabledReason === undefined ? {} : { reason: entry.disabledReason }),
     ...(markdown === undefined ? {} : { markdown }),
-    // A `[[ui_plugins]]`-only Extra (affectsSessions === false) replaces its live
+    // A `[[ui_plugins]]`-only Extension (affectsSessions === false) replaces its live
     // surface with the card; a session-affecting one has no surface to replace.
     replacesSurface: entry.affectsSessions === false,
   };

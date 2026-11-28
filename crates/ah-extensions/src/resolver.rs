@@ -1,22 +1,22 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Extra reference parsing and the effective-set resolver.
+//! Extension reference parsing and the effective-set resolver.
 //!
 //! [`ExtensionRef`] parses `name[@version]` references. [`resolve`] turns a list
-//! of [`Extra`]s into a deduplicated, ordered [`EffectiveExtensionSet`], reporting
+//! of [`Extension`]s into a deduplicated, ordered [`EffectiveExtensionSet`], reporting
 //! conflicts — a clashing MCP server name or credential injection target
-//! across two Extras — as errors rather than silently merging them.
+//! across two Extensions — as errors rather than silently merging them.
 
 use std::collections::HashMap;
 use std::str::FromStr;
 
 use crate::schema::{Extension, ExtensionError};
 
-/// A typed `name[@version]` Extra reference.
+/// A typed `name[@version]` Extension reference.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExtensionRef {
-    /// The Extra name.
+    /// The Extension name.
     pub name: String,
     /// An optional pinned version. `None` means "latest / unpinned".
     pub version: Option<String>,
@@ -69,15 +69,15 @@ impl std::fmt::Display for ExtensionRef {
     }
 }
 
-/// A deduplicated, ordered set of Extras with no cross-Extra conflicts.
+/// A deduplicated, ordered set of Extensions with no cross-Extension conflicts.
 #[derive(Clone, Debug)]
 pub struct EffectiveExtensionSet {
-    /// The effective Extras, in first-seen order.
+    /// The effective Extensions, in first-seen order.
     pub extras: Vec<Extension>,
 }
 
 impl EffectiveExtensionSet {
-    /// The number of Extras in the effective set.
+    /// The number of Extensions in the effective set.
     pub fn len(&self) -> usize {
         self.extras.len()
     }
@@ -88,14 +88,14 @@ impl EffectiveExtensionSet {
     }
 }
 
-/// Resolve a list of [`Extra`]s into a deduplicated, ordered
+/// Resolve a list of [`Extension`]s into a deduplicated, ordered
 /// [`EffectiveExtensionSet`].
 ///
-/// - **Dedup**: an Extra that appears twice with the *same* version identity
+/// - **Dedup**: an Extension that appears twice with the *same* version identity
 ///   (name + version + content hash) is collapsed to its first occurrence,
 ///   preserving order. The same `name` with a *different* identity is an
 ///   ambiguous request and yields [`ExtensionError::VersionConflict`].
-/// - **Conflicts across the deduped set**: two different Extras that declare
+/// - **Conflicts across the deduped set**: two different Extensions that declare
 ///   the same MCP server name yield [`ExtensionError::McpServerConflict`]; two
 ///   that inject a credential into the same target yield
 ///   [`ExtensionError::CredentialInjectionConflict`]. These are reported, never
@@ -127,9 +127,9 @@ where
         effective.push(extra);
     }
 
-    // Cross-Extra conflict detection over the deduplicated set. Within a single
-    // Extra, uniqueness is already enforced by `ExtensionManifest::validate`, so any
-    // collision here is genuinely across two distinct Extras.
+    // Cross-Extension conflict detection over the deduplicated set. Within a single
+    // Extension, uniqueness is already enforced by `ExtensionManifest::validate`, so any
+    // collision here is genuinely across two distinct Extensions.
     let mut mcp_owner: HashMap<String, String> = HashMap::new();
     let mut inject_owner: HashMap<String, String> = HashMap::new();
     for extra in &effective {

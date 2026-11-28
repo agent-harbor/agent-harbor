@@ -9,7 +9,7 @@
 //! `--with`/`--without` overrides apply after the merge (`--without` winning a
 //! tie), the set is clamped by the merge-time pins + the paid-SKU entitlement
 //! gate + the pinned disabled-state (surfaced with remediation), the classification
-//! routes session-affecting vs `[[ui_plugins]]`-only Extras, and a database-repo
+//! routes session-affecting vs `[[ui_plugins]]`-only Extensions, and a database-repo
 //! vs in-tree disagreement rides the reform's conflict warning (CFG3).
 
 use ah_extensions::enablement::{ExtensionFacts, resolve_enablement};
@@ -35,7 +35,7 @@ fn v(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| s.to_string()).collect()
 }
 
-/// Every Extra is a free, session-affecting Extra (the common case for the union
+/// Every Extension is a free, session-affecting Extension (the common case for the union
 /// / override tests).
 fn all_session_free(_name: &str) -> Option<ExtensionFacts> {
     Some(ExtensionFacts {
@@ -53,7 +53,7 @@ fn verify_effective_set_is_union_of_scope_keys() {
     let dir = TempDir::new().unwrap();
     let paths = empty_paths(&dir);
 
-    // Each scope enables a DIFFERENT (disjoint) Extra.
+    // Each scope enables a DIFFERENT (disjoint) Extension.
     let mut org = ExtensionsFragment::new();
     org.set_enabled("alpha", true);
     let mut team = ExtensionsFragment::new();
@@ -98,9 +98,9 @@ fn verify_effective_set_is_union_of_scope_keys() {
 }
 
 /// The resolution is clamped by all three EX12 gates at once: a pinned-`false`
-/// Extra never enters the base (a lower scope cannot re-enable it — the pin was
-/// applied DURING the merge), an unentitled paid Extra is refused fail-closed, and
-/// a pinned `extensions.<name>.disabled = true` Extra is excluded and reported with its
+/// Extension never enters the base (a lower scope cannot re-enable it — the pin was
+/// applied DURING the merge), an unentitled paid Extension is refused fail-closed, and
+/// a pinned `extensions.<name>.disabled = true` Extension is excluded and reported with its
 /// remediation.
 #[test]
 fn verify_resolution_clamped_by_pins_entitlement_and_disabled() {
@@ -117,7 +117,7 @@ fn verify_resolution_clamped_by_pins_entitlement_and_disabled() {
         .set_disabled("gone", true)
         .set_disabled_reason("gone", "removed from the offered catalog")
         .set_remediation_file("gone", "ah-db://acme|team-a/gone")
-        .set_disabled_md("gone", "## Gone\nInstall the replacement Extra.")
+        .set_disabled_md("gone", "## Gone\nInstall the replacement Extension.")
         .pin_disabled("gone");
     // A higher-precedence repo layer tries to re-enable `forbidden` and to enable
     // `gone` — both must lose to the org pins.
@@ -155,19 +155,19 @@ fn verify_resolution_clamped_by_pins_entitlement_and_disabled() {
     // `forbidden` never appears (pinned false during the merge).
     assert!(!out.session_extras.iter().any(|n| n == "forbidden"));
 
-    // The paid Extra is refused fail-closed with its SKU.
+    // The paid Extension is refused fail-closed with its SKU.
     assert_eq!(out.entitlement_refused.len(), 1);
     assert_eq!(out.entitlement_refused[0].name, "paidx");
     assert_eq!(out.entitlement_refused[0].sku, "sku-paidx");
     assert!(out.entitlement_refused[0].reason.contains("not entitled"));
 
-    // The disabled Extra is excluded and surfaced with its remediation (the
+    // The disabled Extension is excluded and surfaced with its remediation (the
     // `remediation-file` markdown, since a remediation file is set).
     assert_eq!(out.disabled.len(), 1);
     assert_eq!(out.disabled[0].name, "gone");
     assert_eq!(
         out.disabled[0].remediation.as_deref(),
-        Some("## Gone\nInstall the replacement Extra.")
+        Some("## Gone\nInstall the replacement Extension.")
     );
     assert_eq!(
         out.disabled[0].state.reason.as_deref(),
@@ -175,9 +175,9 @@ fn verify_resolution_clamped_by_pins_entitlement_and_disabled() {
     );
 }
 
-/// An `affects_sessions = true` Extra resolves per-task (session set, responsive
+/// An `affects_sessions = true` Extension resolves per-task (session set, responsive
 /// to per-task overrides) while a `[[ui_plugins]]`-only (`affects_sessions =
-/// false`) Extra resolves per-`(org, workspace)` and is always-on — never in a
+/// false`) Extension resolves per-`(org, workspace)` and is always-on — never in a
 /// per-task effective set, and a per-task `--without` cannot remove it. The
 /// classification is manifest-derived (EX10's `affects_sessions()` accessor).
 #[test]
@@ -237,12 +237,12 @@ path = "ui/stats-panel"
         None,
     );
 
-    // The session-affecting Extra resolves per-task; the UI-only Extra resolves
+    // The session-affecting Extension resolves per-task; the UI-only Extension resolves
     // per-(org, workspace) and is always-on.
     assert_eq!(out.session_extras, v(&["repo-stats"]));
     assert_eq!(out.workspace_extras, v(&["stats-panel"]));
-    // The UI-only Extra never appears in the per-task (session) set, and the
-    // session-only Extra never appears in the workspace set.
+    // The UI-only Extension never appears in the per-task (session) set, and the
+    // session-only Extension never appears in the workspace set.
     assert!(!out.session_extras.iter().any(|n| n == "stats-panel"));
     assert!(!out.workspace_extras.iter().any(|n| n == "repo-stats"));
 }

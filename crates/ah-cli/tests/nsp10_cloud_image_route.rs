@@ -364,7 +364,7 @@ fn task_request(
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
-        extras,
+        extensions: extras,
         manager: None,
         labels: HashMap::new(),
         webhooks: Vec::new(),

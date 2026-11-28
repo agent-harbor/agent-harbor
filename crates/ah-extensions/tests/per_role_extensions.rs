@@ -1,10 +1,10 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! EX14 verification: a `[[review_agents]]` entry carries its own Extra set, and
+//! EX14 verification: a `[[review_agents]]` entry carries its own Extension set, and
 //! the per-role resolver (`ah_extensions::resolve_role_extensions`) computes the
 //! reviewer's effective set as `UNION(task session-affecting set, role set)` minus
-//! the role's `without`, rejecting a non-`affects_sessions` Extra named for the
+//! the role's `without`, rejecting a non-`affects_sessions` Extension named for the
 //! role.
 
 use ah_extensions::Extension;
@@ -25,7 +25,7 @@ fn v(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| s.to_string()).collect()
 }
 
-/// Build the classifier from real Extra manifests so `affects_sessions` reflects
+/// Build the classifier from real Extension manifests so `affects_sessions` reflects
 /// the EX10 `affects_sessions()` derivation (skills/MCP/credentials/plugins →
 /// `true`; `[[ui_plugins]]`-only → `false`).
 fn classifier() -> impl Fn(&str) -> Option<ExtensionFacts> {
@@ -102,13 +102,13 @@ path = "ui/stats-panel"
 
 /// A `[[review_agents]]` entry with `extras` / `with` / `without` resolves the
 /// reviewer's effective set as `UNION(task session-affecting set, role set)` minus
-/// the role's `without`, and a non-`affects_sessions` Extra named for the role is
+/// the role's `without`, and a non-`affects_sessions` Extension named for the role is
 /// rejected (reported, never silently materialized).
 #[test]
 fn verify_review_agent_carries_own_extras() {
-    // A review role declares its own Extras: a base `extras` set, an added `with`
+    // A review role declares its own Extensions: a base `extras` set, an added `with`
     // (one eligible, one UI-only/ineligible), and a `without` that removes a task
-    // Extra from the union.
+    // Extension from the union.
     let config: AgentsConfig = toml::from_str(
         r#"
 [[review_agents]]
@@ -117,21 +117,21 @@ model = "sonnet"
 blocking = true
 prompt_file = ".agents/reviewers/migrations.md"
 trigger = "path:migrations/**"
-extras = ["schema-lint"]
+extensions = ["schema-lint"]
 with = ["spec-review", "stats-panel"]
 without = ["legacy-linter"]
 "#,
     )
-    .expect("[[review_agents]] with extras/with/without parses");
+    .expect("[[review_agents]] with extensions/with/without parses");
 
     let reviewer = &config.review_agents[0];
-    // The pre-existing review-harness fields still parse alongside the new Extra
+    // The pre-existing review-harness fields still parse alongside the new Extension
     // fields.
     assert_eq!(reviewer.name, "migrations");
     assert_eq!(reviewer.model.as_deref(), Some("sonnet"));
     assert_eq!(reviewer.blocking, Some(true));
 
-    // The role set = extras ∪ with (dedup, order-preserving).
+    // The role set = extensions ∪ with (dedup, order-preserving).
     assert_eq!(
         reviewer.role_extensions.additions(),
         v(&["schema-lint", "spec-review", "stats-panel"])
@@ -159,10 +159,10 @@ without = ["legacy-linter"]
     assert_eq!(out.effective, v(&["figma", "schema-lint", "spec-review"]));
     assert_eq!(out.role, "migrations");
 
-    // The role's own `without` removed the task Extra from the union.
+    // The role's own `without` removed the task Extension from the union.
     assert!(!out.effective.iter().any(|n| n == "legacy-linter"));
 
-    // The `[[ui_plugins]]`-only Extra named for the role is REJECTED (reported,
+    // The `[[ui_plugins]]`-only Extension named for the role is REJECTED (reported,
     // not silently dropped) and never materializes for the role.
     assert!(!out.effective.iter().any(|n| n == "stats-panel"));
     assert_eq!(out.ineligible.len(), 1);

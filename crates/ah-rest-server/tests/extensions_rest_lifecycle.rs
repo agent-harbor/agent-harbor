@@ -1,11 +1,11 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! HTTP-level regression coverage for the complete Extras management surface.
+//! HTTP-level regression coverage for the complete Extensions management surface.
 //!
 //! The handlers intentionally share their implementation with the CLI, but the
 //! route wiring and JSON contracts still need an end-to-end REST test. This
-//! scenario drives every Extras route against a hermetic `AH_HOME`, workspace,
+//! scenario drives every Extensions route against a hermetic `AH_HOME`, workspace,
 //! and Marketplace registry.
 
 use std::env;
@@ -44,17 +44,17 @@ impl TestLog {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target"))
             .join("test-logs/extras-http");
-        std::fs::create_dir_all(&root).expect("persistent Extras HTTP log directory");
+        std::fs::create_dir_all(&root).expect("persistent Extensions HTTP log directory");
         let path = root.join(format!(
             "ah-rest-extras-{name}-{}-{nonce}.log",
             std::process::id()
         ));
-        let file = File::create(&path).expect("create Extras REST test log");
+        let file = File::create(&path).expect("create Extensions REST test log");
         Self { path, file }
     }
 
     fn record(&mut self, message: impl AsRef<str>) {
-        writeln!(self.file, "{}", message.as_ref()).expect("write Extras REST test log");
+        writeln!(self.file, "{}", message.as_ref()).expect("write Extensions REST test log");
     }
 }
 
@@ -109,7 +109,7 @@ struct CurrentDirGuard {
 impl CurrentDirGuard {
     fn set(path: &Path) -> Self {
         let previous = env::current_dir().expect("read current directory");
-        env::set_current_dir(path).expect("enter isolated Extras workspace");
+        env::set_current_dir(path).expect("enter isolated Extensions workspace");
         Self { previous }
     }
 }
@@ -142,7 +142,7 @@ async fn spawn_mock_server() -> RunningServer {
     let bound = server.bind().await.expect("bind mock server");
     let base_url = format!("http://{}", bound.local_addr());
     let handle = tokio::spawn(async move {
-        bound.serve().await.expect("serve Extras REST test");
+        bound.serve().await.expect("serve Extensions REST test");
     });
 
     let client = Client::new();
@@ -168,7 +168,7 @@ async fn spawn_mock_server() -> RunningServer {
 }
 
 fn write_extra_source(root: &Path, name: &str) {
-    std::fs::create_dir_all(root.join("skills")).expect("create Extra skill directory");
+    std::fs::create_dir_all(root.join("skills")).expect("create Extension skill directory");
     std::fs::write(
         root.join("extra.toml"),
         format!(
@@ -176,9 +176,9 @@ fn write_extra_source(root: &Path, name: &str) {
              [[skills]]\npath = \"skills/{name}.md\"\n"
         ),
     )
-    .expect("write Extra manifest");
+    .expect("write Extension manifest");
     std::fs::write(root.join(format!("skills/{name}.md")), "# REST fixture\n")
-        .expect("write Extra skill");
+        .expect("write Extension skill");
 }
 
 async fn send_json<T: DeserializeOwned>(
@@ -197,12 +197,12 @@ async fn send_json<T: DeserializeOwned>(
         .unwrap_or_else(|error| panic!("decode response body as JSON: {error}; body: {body}"))
 }
 
-/// Exercise every implemented Extras and Extras-Marketplace HTTP route with
+/// Exercise every implemented Extensions and Extensions-Marketplace HTTP route with
 /// real filesystem side effects and signed-registry verification.
 #[tokio::test]
 async fn extensions_rest_lifecycle_covers_management_and_marketplace_routes() {
     let mut log = TestLog::new("lifecycle");
-    let temp = tempfile::tempdir().expect("create Extras REST scratch directory");
+    let temp = tempfile::tempdir().expect("create Extensions REST scratch directory");
     let ah_home = temp.path().join("ah-home");
     let workspace = temp.path().join("workspace");
     let source = temp.path().join("source");
@@ -415,5 +415,5 @@ async fn extensions_rest_lifecycle_covers_management_and_marketplace_routes() {
             || ah_home.join("extras/rest-fixture/extra.toml").is_file()
     );
 
-    log.record("PASS: all seven Extras REST routes completed");
+    log.record("PASS: all seven Extensions REST routes completed");
 }

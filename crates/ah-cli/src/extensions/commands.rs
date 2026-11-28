@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `ah extensions <SUBCOMMAND>` — manage Extras and the declared/default set.
+//! `ah extensions <SUBCOMMAND>` — manage Extensions and the declared/default set.
 //!
 //! Thin argv + rendering layer over [`ah_extensions::manage`], which holds the
 //! shared (CLI + REST) logic.
@@ -58,14 +58,16 @@ fn confirm_unsigned_install(
         Ok(Some(_)) => {
             if std::io::stdin().is_terminal() {
                 eprint!(
-                    "Extra '{name}' is PRIVILEGED (requests security-sensitive access) and is being \
+                    "Extension '{name}' is PRIVILEGED (requests security-sensitive access) and is being \
                      installed from an UNSIGNED source. Install anyway? [y/N] "
                 );
                 std::io::stderr().flush().ok();
                 let mut answer = String::new();
                 std::io::stdin().read_line(&mut answer)?;
                 if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-                    bail!("aborted: install of unsigned privileged Extra '{name}' not confirmed");
+                    bail!(
+                        "aborted: install of unsigned privileged Extension '{name}' not confirmed"
+                    );
                 }
             }
             Ok(())
@@ -84,7 +86,7 @@ fn revoke(
 ) -> Result<()> {
     let reference: ExtensionRef = spec
         .parse()
-        .map_err(|err| anyhow::anyhow!("invalid Extra reference '{spec}': {err}"))?;
+        .map_err(|err| anyhow::anyhow!("invalid Extension reference '{spec}': {err}"))?;
     let version = reference.version.clone().ok_or_else(|| {
         anyhow::anyhow!("revoke requires a pinned version: `ah extensions revoke <NAME@VERSION>`")
     })?;
@@ -164,26 +166,26 @@ pub enum ExtensionsCommands {
     /// false` there (or, with `--clear`, remove the key). The only command that
     /// turns off a built-in enabled by default. Purges nothing.
     Disable(super::enablement::EnablementArgs),
-    /// Show an Extra's manifest: skills, MCP servers, plugins, required
+    /// Show an Extension's manifest: skills, MCP servers, plugins, required
     /// credentials, declared capabilities.
     Info {
-        /// The Extra name (as stored under `$AH_HOME/extras/<name>`).
+        /// The Extension name (as stored under `$AH_HOME/extras/<name>`).
         name: String,
     },
-    /// Edit or show an Extra's typed `[[options]]` (EX13). `--set KEY=VALUE
+    /// Edit or show an Extension's typed `[[options]]` (EX13). `--set KEY=VALUE
     /// [--scope org|team|workspace|repo]` writes the stored option at the chosen
     /// scope into the `extensions` fragment; with no `--set`, prints the resolved
     /// effective option map (stored scope options + defaults + per-task `--with`
     /// overrides), resolving `secret-ref` options through the vault under
     /// `--resolve`.
     Options(super::options::OptionsArgs),
-    /// Add an Extra to the default set at the chosen scope. `--from <PATH>`
+    /// Add an Extension to the default set at the chosen scope. `--from <PATH>`
     /// adds from a local file/directory (the primitive the Marketplace install
     /// reduces to).
     Add {
-        /// The Extra name to add to the default set.
+        /// The Extension name to add to the default set.
         name: String,
-        /// Add the Extra from this local file/directory (the add-from-file
+        /// Add the Extension from this local file/directory (the add-from-file
         /// primitive). When omitted, `<NAME>` must already exist in the store.
         #[arg(long)]
         from: Option<PathBuf>,
@@ -191,27 +193,27 @@ pub enum ExtensionsCommands {
         #[arg(long, value_enum, default_value_t = ScopeArg::User)]
         scope: ScopeArg,
         /// Skip the interactive confirm-before-install prompt for a privileged /
-        /// unsigned Extra (required in non-interactive contexts to auto-approve).
+        /// unsigned Extension (required in non-interactive contexts to auto-approve).
         #[arg(long)]
         yes: bool,
     },
-    /// Remove an Extra from the default set at the chosen scope.
+    /// Remove an Extension from the default set at the chosen scope.
     Remove {
-        /// The Extra name to remove from the default set.
+        /// The Extension name to remove from the default set.
         name: String,
         /// The config scope to edit (default: user).
         #[arg(long, value_enum, default_value_t = ScopeArg::User)]
         scope: ScopeArg,
-        /// Also delete the Extra's files from the local store.
+        /// Also delete the Extension's files from the local store.
         #[arg(long)]
         purge: bool,
     },
-    /// Fetch a signed Extra from a registry, verify its signature, and add it
+    /// Fetch a signed Extension from a registry, verify its signature, and add it
     /// (reduces to add-from-file). `--marketplace <DIR>` fetches+verifies from a
     /// signed registry root; `--from <PATH>` installs from a local source over
     /// the same code path.
     Install {
-        /// The Extra reference: `NAME` or `NAME@VERSION`.
+        /// The Extension reference: `NAME` or `NAME@VERSION`.
         spec: String,
         /// Install from this local file/directory (the add-from-file path the
         /// Marketplace install reduces to).
@@ -225,16 +227,16 @@ pub enum ExtensionsCommands {
         #[arg(long, value_enum, default_value_t = ScopeArg::User)]
         scope: ScopeArg,
         /// Skip the interactive confirm-before-install prompt for a privileged /
-        /// unsigned Extra (required in non-interactive contexts to auto-approve).
+        /// unsigned Extension (required in non-interactive contexts to auto-approve).
         #[arg(long)]
         yes: bool,
     },
-    /// Revoke an Extra version in a registry: a compromised/withdrawn
+    /// Revoke an Extension version in a registry: a compromised/withdrawn
     /// `name@version` is recorded in the registry's `revocations.toml` and is
     /// refused at install AND at launch. Also writes the local store's
     /// `revocations.toml` (consulted at launch) unless `--marketplace` is given.
     Revoke {
-        /// The Extra reference to revoke: `NAME@VERSION` (a bare `NAME` revokes
+        /// The Extension reference to revoke: `NAME@VERSION` (a bare `NAME` revokes
         /// every version).
         spec: String,
         /// The registry root whose `revocations.toml` to edit. When omitted, the
@@ -258,12 +260,12 @@ pub enum ExtensionsCommands {
     /// wrote; it is not meant to be run by hand.
     #[command(name = "connector-call", hide = true)]
     ConnectorCall(super::connector_call::ConnectorCallArgs),
-    /// Publish an Extra: sign + version + content-address it and write the
+    /// Publish an Extension: sign + version + content-address it and write the
     /// artifact to a registry. An outward publish requires the
     /// `publication.approve` grant; `--org-internal` publishes to the workspace's
     /// `.ah/org/extensions` set without it.
     Publish {
-        /// The Extra directory to publish.
+        /// The Extension directory to publish.
         path: PathBuf,
         /// Publish to the workspace's org-internal `.ah/org/extensions` set (ungated)
         /// instead of an outward Marketplace registry.
@@ -629,9 +631,9 @@ fn list_extras(config: &ConfigResult, category: Option<&str>, json: bool) -> Res
     println!();
 
     if set.effective.is_empty() {
-        println!("Default Extras (effective, after the policy floor): (none)");
+        println!("Default Extensions (effective, after the policy floor): (none)");
     } else {
-        println!("Default Extras (effective, after the policy floor):");
+        println!("Default Extensions (effective, after the policy floor):");
         for reference in &set.effective {
             println!("  - {reference}");
         }
@@ -688,7 +690,7 @@ fn info_extra(config: &ConfigResult, name: &str, json: bool) -> Result<()> {
         return Ok(());
     }
 
-    println!("Extra: {} ({})", info.name, info.version);
+    println!("Extension: {} ({})", info.name, info.version);
     println!("  {}", info.description);
     println!(
         "  privileged: {} (requests security-sensitive access; warning, not authority)",
@@ -790,7 +792,7 @@ fn report_mutation(
         return;
     }
     println!(
-        "Extra '{reference}' {verb} the [extensions] default set at the {} scope.",
+        "Extension '{reference}' {verb} the [extensions] default set at the {} scope.",
         scope.as_str()
     );
     if outcome.default.is_empty() {

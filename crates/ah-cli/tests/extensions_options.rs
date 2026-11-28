@@ -7,7 +7,7 @@
 //! options` binary end-to-end against an isolated `AH_HOME` + a test vault:
 //!
 //! - `--set key=value --scope org` writes the stored option into the EX11
-//!   `extensions` fragment at the chosen scope, validated against the Extra's
+//!   `extensions` fragment at the chosen scope, validated against the Extension's
 //!   `[[options]]` schema (an out-of-enum value is rejected);
 //! - the resolve view fills declared defaults and reports the winning scope;
 //! - `--with <name>:key=value` overrides the stored scope option for that one
@@ -29,7 +29,7 @@ use serde_json::Value;
 const SECRET_PLAINTEXT: &str = "figd_SUPER_SECRET_TOKEN_9Z_do_not_persist";
 const VAULT_PASSPHRASE: &str = "extras-options-test-passphrase";
 
-/// Write a skills-only Extra source declaring a typed `[[options]]` schema (a
+/// Write a skills-only Extension source declaring a typed `[[options]]` schema (a
 /// `string` with a default, a `secret-ref`, and an `enum` with a default).
 fn write_extra_with_options(store: &Path, name: &str) {
     let dir = store.join(name);
@@ -127,7 +127,7 @@ fn verify_cli_options_set_and_per_task_override() {
             .expect("seal service credential");
     }
 
-    // 2. Install the Extra source with a typed options schema into the store.
+    // 2. Install the Extension source with a typed options schema into the store.
     write_extra_with_options(&ah_home.join("extras"), "repo-stats");
 
     // 3. `--set window=90d --scope org` writes the stored string option.

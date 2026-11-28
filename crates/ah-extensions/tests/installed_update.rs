@@ -3,14 +3,14 @@
 
 //! EX18 update decisions made against the **installed artifact**.
 //!
-//! Every Extra here is really published, really signed and really installed, so
+//! Every Extension here is really published, really signed and really installed, so
 //! "what is installed" is the record the atomic install transaction committed
 //! rather than a value the test hands to the decision engine. The regressions
 //! below are about three things the pure comparator cannot express on its own:
 //!
 //! 1. the installed side is reconstructed from the persisted record, and a
 //!    record that cannot be read back exactly is refused rather than defaulted;
-//! 2. an Extra moves as one artifact — one refusing part keeps the WHOLE Extra
+//! 2. an Extension moves as one artifact — one refusing part keeps the WHOLE Extension
 //!    at its current version, with no half-applied tree and no transaction
 //!    residue;
 //! 3. the administrator ceiling and the hard checks still outrank the owner's
@@ -53,7 +53,7 @@ type R<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const EXTRA: &str = "mixed-updates";
 
-/// The five capability-bearing parts the fixture Extra always declares.
+/// The five capability-bearing parts the fixture Extension always declares.
 fn key(part_type: PartType, part_id: &str) -> PartKey {
     PartKey {
         part_type,
@@ -74,7 +74,7 @@ fn proxy_key() -> PartKey {
     key(PartType::ActiveProxy, "corrector")
 }
 
-/// Exactly which pieces of the Extra a published version carries.
+/// Exactly which pieces of the Extension a published version carries.
 ///
 /// One field per independently changeable subject, so a test can publish a
 /// release that changes precisely one part and nothing else — which is what
@@ -107,7 +107,7 @@ fn write_source(root: &Path, shape: &Shape) -> R {
     fs::write(
         root.join("extra.toml"),
         format!(
-            "name='{EXTRA}'\nversion='{}'\ndescription='Signed mixed Extra'\n\n\
+            "name='{EXTRA}'\nversion='{}'\ndescription='Signed mixed Extension'\n\n\
              [[skills]]\npath='skill.md'\n\n\
              [[credentials]]\nname='figma-token'\nkind='api_key'\n\
              inject_as={{ env = 'FIGMA_API_KEY' }}\n\n\
@@ -447,7 +447,7 @@ fn installed_revision_is_rebuilt_from_the_committed_record_and_fails_closed() {
             InstalledRecordError::NotInstalled {
                 extra: EXTRA.to_string()
             },
-            "an Extra with no install record has no installed revision at all"
+            "an Extension with no install record has no installed revision at all"
         );
         for missing in [
             "payload-digest",
@@ -653,7 +653,10 @@ fn one_refusing_part_keeps_the_whole_extra_at_its_installed_version() {
                 ..
             }) => {
                 assert_eq!(extra, EXTRA);
-                assert_eq!(version, "1.0.0", "the Extra stays at its installed version");
+                assert_eq!(
+                    version, "1.0.0",
+                    "the Extension stays at its installed version"
+                );
                 assert_eq!(parts, &vec![proxy_key()]);
             }
             other => panic!("expected a blocked update, got {other:?}"),
@@ -942,7 +945,7 @@ fn applying_revalidates_the_candidate_and_the_record_it_was_planned_against() {
         assert_tree_is(&world.store, &V1)?;
         assert_no_transaction_residue(&world.store, &world.fragment, log)?;
 
-        // An Extra the plan is not about cannot be planned at all.
+        // An Extension the plan is not about cannot be planned at all.
         let foreign = plan_update(
             &world.fragment.load()?.fragment,
             "some-other-extra",

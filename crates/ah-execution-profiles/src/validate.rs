@@ -301,7 +301,7 @@ pub fn validate_contribution(
     }
     rest_shape::<RepoConfig>(&valid, "repository-source", "repo", origin, &mut out);
     rest_shape::<TaskExecutorRequest>(&valid, "task-executor", "taskExecutor", origin, &mut out);
-    rest_shape::<ExtensionsRequest>(&valid, "extras", "extras", origin, &mut out);
+    rest_shape::<ExtensionsRequest>(&valid, "extensions", "extensions", origin, &mut out);
     rest_shape::<RuntimeConfig>(&valid, "runtime", "runtime", origin, &mut out);
     if let Some(fleet) =
         rest_shape::<FleetConfig>(&valid, "executor.fleet", "fleet", origin, &mut out)

@@ -613,7 +613,7 @@ fn stale_source_and_mutated_public_manifest_are_rejected_before_registry_effects
             let publisher = PublisherIdentity::from_seed("publisher", [10; 32]);
             let error = registry.publish(&loaded, &source, &publisher).unwrap_err();
             writeln!(log, "{mutation}: {error:#}")?;
-            assert!(error.to_string().contains("stale or modified Extra"));
+            assert!(error.to_string().contains("stale or modified Extension"));
             assert!(
                 !market.exists(),
                 "must not establish trust or reserve a version for stale input"
@@ -651,7 +651,7 @@ fn published_versions_never_overwrite_bytes_signature_or_publisher_anchor() {
             let expected = if variant == "key" {
                 "different key"
             } else {
-                "immutable Extra version"
+                "immutable Extension version"
             };
             assert!(error.to_string().contains(expected));
             assert_eq!(
@@ -764,7 +764,7 @@ fn test_publisher_lock_failure_reports_stage_and_keeps_generation_hidden() {
         fs::remove_dir(&lock)?;
         let error = registry.publish(&load_extension(&source)?, &source, &publisher).unwrap_err();
         writeln!(log, "failed generation remains reserved: {error:#}")?;
-        assert!(error.to_string().contains("immutable Extra version"));
+        assert!(error.to_string().contains("immutable Extension version"));
         fs::write(
             source.join("extra.toml"),
             MANIFEST.replace("1.0.0", "1.0.1"),

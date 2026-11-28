@@ -4059,7 +4059,7 @@ async fn hosted_task_prompt_is_recorded_when_placed_and_survives_a_restart() {
         }],
         "taskExecutor": {"engine": "native"},
         "labels": {"agentHarbor.executorId": cell.a.executor_id, "role": "implementation"},
-        "extras": {"roles": {"implementation": {"with": [{"name": "selected-guidance"}]}}}
+        "extensions": {"roles": {"implementation": {"with": [{"name": "selected-guidance"}]}}}
     });
     let started = std::time::Instant::now();
     let created = cell.post("/api/v1/tasks", Auth::Member(&cell.a), body).await;

@@ -309,7 +309,7 @@ fn test_active_proxy_strict_schema_and_inert_install() {
     });
 }
 
-/// Write a minimal, non-privileged (skills-only) Extra source tree at
+/// Write a minimal, non-privileged (skills-only) Extension source tree at
 /// `<parent>/<name>/` and return its directory.
 fn write_extra_source(parent: &Path, name: &str, version: &str) -> std::path::PathBuf {
     let dir = parent.join(name);
@@ -385,12 +385,12 @@ fn verify_ah_extras_subcommands() {
     };
     assert!(
         stored.join("extra.toml").is_file() || stored.join("extension.toml").is_file(),
-        "the Extra tree must land in the store at {}",
+        "the Extension tree must land in the store at {}",
         stored.display()
     );
     assert!(
         stored.join("SKILL.md").is_file(),
-        "the Extra payload (skill file) must be copied into the store"
+        "the Extension payload (skill file) must be copied into the store"
     );
     assert_eq!(
         read_user_default(&ah_home),
@@ -398,7 +398,7 @@ fn verify_ah_extras_subcommands() {
         "add --from must append the name to the user [extensions] default set"
     );
 
-    // 2. `add` a second Extra at the (default) user scope.
+    // 2. `add` a second Extension at the (default) user scope.
     let (ok, _o, err) = run_extras(
         &ah_home,
         &[
@@ -413,7 +413,7 @@ fn verify_ah_extras_subcommands() {
     assert_eq!(
         read_user_default(&ah_home),
         vec!["my-extra".to_string(), "other-extra".to_string()],
-        "both Extras present in declaration order"
+        "both Extensions present in declaration order"
     );
 
     // 3. Dedup-by-name: re-adding `my-extra` does not duplicate it.
@@ -447,7 +447,7 @@ fn verify_ah_extras_subcommands() {
         .collect();
     assert!(
         default.contains(&"my-extra".to_string()) && default.contains(&"other-extra".to_string()),
-        "list default reports both Extras: {default:?}"
+        "list default reports both Extensions: {default:?}"
     );
     let installed: Vec<String> = list["installed"]
         .as_array()
@@ -469,7 +469,7 @@ fn verify_ah_extras_subcommands() {
     assert_eq!(info["version"], "1.0.0");
     assert_eq!(
         info["privileged"], false,
-        "skills-only Extra is non-privileged"
+        "skills-only Extension is non-privileged"
     );
     let skills: Vec<String> = info["skills"]
         .as_array()
@@ -483,7 +483,7 @@ fn verify_ah_extras_subcommands() {
         "info lists the skill path"
     );
 
-    // 6. `remove` drops the Extra from the default set.
+    // 6. `remove` drops the Extension from the default set.
     let (ok, _o, err) = run_extras(&ah_home, &["extensions", "remove", "my-extra"]);
     assert!(ok, "remove should succeed; stderr: {err}");
     assert_eq!(
@@ -568,35 +568,35 @@ fn verify_launch_flags_override_after_merge() {
     );
 
     // Removals always win even against a simultaneous `--with` of the same
-    // Extra (the auto-answer rule: a per-invocation removal is not resurrected).
+    // Extension (the auto-answer rule: a per-invocation removal is not resurrected).
     let removal_wins = resolve_extras(&composed.effective, &["b".to_string()], &["b".to_string()]);
     assert!(
         !removal_wins.contains(&"b".to_string()),
-        "a `--without` beats a simultaneous `--with` of the same Extra: {removal_wins:?}"
+        "a `--without` beats a simultaneous `--with` of the same Extension: {removal_wins:?}"
     );
 }
 
-/// D8: the FIRST-CLASS `figma-wireframing` Extra that `ah` ships in its
+/// D8: the FIRST-CLASS `figma-wireframing` Extension that `ah` ships in its
 /// standard library (`ah-lib/extensions/figma-wireframing/`) installs through the
 /// REAL `ah extensions add --from` binary path — the same add-from-file primitive
 /// the Marketplace install reduces to. This proves the shipped worked-example
-/// Extra (official Figma MCP + `figma-pat` credential + skill) genuinely
+/// Extension (official Figma MCP + `figma-pat` credential + skill) genuinely
 /// replaces the hand-wired plaintext `.mcp.json` setup: it lands the store
 /// tree AND appends to the `[extensions] default` set. No real Figma token or
 /// network is involved — the credential is sealed into the vault out-of-band.
 #[test]
 fn verify_shipped_figma_wireframing_extra_installs_via_add_from() {
-    // The shipped Extra directory, relative to this crate (crates/ah-cli).
+    // The shipped Extension directory, relative to this crate (crates/ah-cli).
     let shipped = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../ah-lib/extensions/figma-wireframing")
         .canonicalize()
-        .expect("shipped figma-wireframing Extra exists under ah-lib/");
+        .expect("shipped figma-wireframing Extension exists under ah-lib/");
 
     let temp = tempfile::TempDir::new().unwrap();
     let ah_home = temp.path().join("ah-home");
     fs::create_dir_all(&ah_home).unwrap();
 
-    // `add --from` the shipped dir. The Extra is PRIVILEGED (MCP + credential),
+    // `add --from` the shipped dir. The Extension is PRIVILEGED (MCP + credential),
     // so pass `--yes` to auto-approve the EX7 confirm-before-install gate
     // deterministically in this non-interactive context.
     let (ok, _out, err) = run_extras(
@@ -612,10 +612,10 @@ fn verify_shipped_figma_wireframing_extra_installs_via_add_from() {
     );
     assert!(
         ok,
-        "add --from the shipped Extra should succeed; stderr: {err}"
+        "add --from the shipped Extension should succeed; stderr: {err}"
     );
 
-    // The Extra tree (manifest + skill payload) lands in the store.
+    // The Extension tree (manifest + skill payload) lands in the store.
     let stored = if ah_home.join("extensions/figma-wireframing").exists() {
         ah_home.join("extensions/figma-wireframing")
     } else {
@@ -623,19 +623,19 @@ fn verify_shipped_figma_wireframing_extra_installs_via_add_from() {
     };
     assert!(
         stored.join("extra.toml").is_file() || stored.join("extension.toml").is_file(),
-        "the shipped Extra must land in the store at {}",
+        "the shipped Extension must land in the store at {}",
         stored.display()
     );
     assert!(
         stored.join("skills").join("figma-wireframing.md").is_file(),
-        "the shipped Extra's skill payload must be copied into the store"
+        "the shipped Extension's skill payload must be copied into the store"
     );
 
     // The name is appended to the `[extensions] default` set.
     assert_eq!(
         read_user_default(&ah_home),
         vec!["figma-wireframing".to_string()],
-        "add --from must append the shipped Extra to the user [extensions] default set"
+        "add --from must append the shipped Extension to the user [extensions] default set"
     );
 
     // `info --json` reports the parsed manifest, including the figma MCP + the
