@@ -2,7 +2,7 @@
 
 * Document
 :PROPERTIES:
-:next_steps: Land the managed-configuration isolation of the remaining test harnesses (assigned 2026-11-27). M0–M6 are complete (M6, the interim Linux late-endpoint fix, landed 2026-11-28 in =7494772871f=); the remaining work Native-Session-Migration.md names elsewhere (more install targets than Claude Code, more live-state extractors than AntiGravity) is outside R1–R8
+:next_steps: None in R1–R8. M0–M6 are complete (M6, the interim Linux late-endpoint fix, landed 2026-11-28 in =7494772871f=), and so is the managed-configuration isolation of the remaining test harnesses (=da56130cfff=, 2026-11-28); both reach =agents= through the landing queue; the remaining work Native-Session-Migration.md names elsewhere (more install targets than Claude Code, more live-state extractors than AntiGravity) is outside R1–R8
 :last_updated: 2026-11-28
 :current_milestone: M6
 :executive_summary: Complete (M0–M6; M6 is the interim Linux fix for a daemon endpoint created after a sandbox starts, which now hides each state root whole). agy references resolve to transcript_full.jsonl; ID and cwd come from the source; ah session migrate installs into $CLAUDE_CONFIG_DIR/projects/<slug>/<id>.jsonl stamped with the installed claude --version, reports live state (running crons re-armed through a prompt appended to the resume command and written to --rearm-prompt-file; one-shot waits and background commands dropped), warns when the agy source is still live, and with --verify has the installed claude resume the exact bytes first (temporary store, loopback model endpoint, history checked from the request claude builds). An E2E test resumes a migrated session in the real claude against the scenario mock LLM. User guide: docs/guides/migrating-sessions.md.
@@ -58,7 +58,27 @@ Assigned by the campaign manager on 2026-11-27, outside R1-R8:
 - Test processes load the host's managed configuration layer
   (=issues/2026-11-25-test-processes-load-the-hosts-managed-configuration-layer-and-enroll-with-its-real-servers.org=,
   deleted by its fix): the launcher crate was fixed and guarded first;
-  =scripts/run-test-suite.sh= now covers every other harness (2026-11-28).
+  =scripts/run-test-suite.sh= now covers every other harness, in
+  =da56130cfff= (2026-11-28). It exports =AH_MANAGED_CONFIG=, when unset,
+  to a file of the run's temp root that nothing creates; a caller's value
+  is kept and an enclosing run's default replaced (Local-State-Channels.md
+  § "Test processes", approved by the campaign manager on 2026-11-28).
+  Evidence, all through =scripts/run-test-suite.sh= with =AH_BIN= unset:
+  - =run_test_suite_points_the_managed_config_into_its_temp_root=
+    (=crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs=;
+    unset, caller-named and nested starts) failed before the change on m3
+    ("AH_MANAGED_CONFIG must be exported") and passes after it, on m3
+    (1 passed) and on =nixos-ci-bare-003= (1 passed, =mc-guard.log=);
+  - =config-core=: 146 run, 146 passed, on m3 and on =nixos-ci-bare-003=
+    (=mc-config-core.log=), with =AH_MANAGED_CONFIG= in the run's temp
+    root. 003 is the host whose per-account managed file signed a test
+    daemon in to the real fleet server, and the file is still present
+    there;
+  - =cargo-test-catalog= on m3: 821 of 823. The two failures predate this
+    change on =agents= and are filed in agent-harbor-pm: the PTY resource
+    guard (=ah-cli/src/sandbox.rs=, =launcher_task_window.rs=; owners WA3b
+    and TUI-Workspace-Tools) and the nextest build guard of =554ad921a16=
+    refusing the shared-pgcrypto authority check.
 
 Recorded during that work for their owners and not fixed here, by the
 campaign manager's decision of 2026-11-27. They are filed in agent-harbor-pm
