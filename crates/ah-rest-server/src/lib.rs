@@ -97,6 +97,7 @@ pub mod feedback_relay;
 pub mod fleet_assignment;
 pub mod fleet_balance;
 pub mod fleet_feed;
+pub mod fleet_lifecycle_relay;
 pub mod fleet_upstream;
 pub mod gateway_event_ingest;
 pub mod git_invocation;
@@ -143,6 +144,7 @@ pub mod mock_account_limits;
 pub mod mock_control;
 pub mod mock_control_store;
 pub mod mock_dependencies;
+pub mod mock_fleet;
 pub mod mock_spend_ledger;
 pub mod models;
 pub mod named_starting_point_maintenance;
@@ -152,6 +154,8 @@ pub mod oauth_token_crypto;
 pub mod operation_effects;
 pub mod operation_execution;
 pub mod operation_registry;
+/// WA3b — the operations a session subset is composed of, through `ah`.
+pub mod subset_operations;
 /// The outbound address policy, moved to `ah-outbound-address` so the
 /// repository state fetcher shares it; re-exported under its old path.
 pub use ah_outbound_address as outbound_address;

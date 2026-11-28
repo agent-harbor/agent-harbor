@@ -229,6 +229,10 @@ def write_plain(client: Client, markdown: str, brief: tpl.Brief) -> pl.Plain:
         except (json.JSONDecodeError, AttributeError, TypeError) as error:
             problems = [f"reply is not the plain layer's JSON ({error})"]
         else:
+            # Labelled by title rather than letter (2026-11-27), one per option: take them in order.
+            if (len(plain.options) == len(labels) and not any(o.label in labels for o in plain.options)):
+                for option, label in zip(plain.options, labels, strict=True):
+                    option.label = label
             problems = pl.validate(plain, brief)
             if not problems:
                 return plain

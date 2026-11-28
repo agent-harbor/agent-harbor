@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: fixed (2026-11-27: the focused recipe bounds the build to the binaries an exact filter names; an unbounded filter still builds the whole package)
+  :status: fixed (2026-11-27: dev-bin/cargo narrows a filtered nextest build of a heavy package to the binaries its filter names exactly, or refuses it; the focused recipe bounds its own build too)
   :recorded: 2026-11-27
   :observed_in: nixos-ci-bare-002 (spec-review-attach, =agent-harbor-wt-verify2=; ra-db-routing), home-pc (fes-m2), overnight 2026-11-26/27; agent-harbor =agents= at about 73d4702ccb
   :area: Justfile =test-rust-package-focused= (and the recipes built the same way); =cargo nextest run -p <pkg> -E <filter>=
@@ -78,5 +78,44 @@
   in =scripts/test_just_variadic_args.py= (the real recipe: the run and the
   pre-build both carry the bound; an unbounded filter gains nothing).
 
-  Still open: a filter that is not exact (=binary(/regex/)=, =test(...)=
-  alone) still builds every test target of the package; the recipe says so.
+* The guard every nextest run goes through (2026-11-27)
+
+  The recipe was not the only way in: a plain =cargo nextest run -p
+  ah-rest-server --locked --no-fail-fast -E "test(/read_cache/) |
+  binary(/account_limits/)"= (hub-perf-roster's =~/roster-hotfix-run.sh= on
+  home-pc) ran away the same way, taking =/home= there from 126 to 28 GB.
+  So the bound moved to =dev-bin/cargo=, in front of every =cargo= of the dev
+  shell, as its =cargo test= block already was. The choice is NARROW OR
+  REFUSE, not warn: a warning does not stop an unattended script, and making
+  the binaries opt-in would change every test target of two packages.
+
+  For =cargo nextest run|list|archive= naming packages (=-p=) with at least
+  100 test targets (=ah-cli=: 475, =ah-rest-server=: 387), and a filter (=-E=
+  or name filters) but no target options of its own:
+
+  - one package, and a filter that names its binaries exactly: the build is
+    narrowed to them (=--test=, =--lib=, =--bin= inserted), with a note;
+  - otherwise: refused before cargo runs, with the ways to bound it (name
+    the binaries in the filter, =--test= / =--lib=) and the opt-in
+    =AH_ALLOW_FULL_PACKAGE_BUILD=1= for a whole-package build made on
+    purpose.
+
+  Unchanged: a run without a filter (the whole package, on purpose), a light
+  package, =--workspace= or no package, target options the caller gave, and
+  every other cargo command. Without =python3= or the script, the wrapper
+  runs cargo as before, and an internal error in the guard never blocks a
+  build. =test-tpwi-m18-credential-isolation=, whose filter mixes =test(...)=
+  terms across four packages, opts in, with a comment. Every other =ah-cli= /
+  =ah-rest-server= run in the Justfile and the workflows passes =--test=
+  already.
+
+  Not covered: =dev-bin/cargo.cmd= (Windows), and nextest run as
+  =cargo-nextest= directly rather than through =cargo=.
+
+  Tests: =scripts/test_focused_test_targets.py= =Guard= (the decisions) and
+  =DevBinCargo= (the real wrapper in front of a recording cargo: narrowed,
+  refused before cargo runs, passed; it fails against the wrapper without
+  the guard).
+
+  Still open: a filter that is not exact (=binary(/regex/)=, a glob,
+  =test(...)= alone) cannot be narrowed; on a heavy package it is refused.

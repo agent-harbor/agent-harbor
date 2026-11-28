@@ -76,8 +76,15 @@ class CascadedTalker(Talker):
     answers_superseded_requests = True
 
     def __init__(self, *, stt_url, llm_url, tts_url, instructions, llm_model="local-default", stt_model=None,
-                 tts_model="kokoro", voice="af_heart", name=None):
+                 tts_model="kokoro", voice="af_heart", name=None, stt_language="en", stt_prompt=None,
+                 warm_text="Hello."):
+        """`stt_language`: the language STT is pinned to (the API's `language`; None lets
+        Whisper detect it). `stt_prompt`: Whisper's initial prompt for every turn (the
+        brief's identifiers, call_mode.CallLanguage.stt_prompt), or None. `warm_text`:
+        what warm() asks TTS to say. The Bulgarian cascades pass "bg", the Bulgarian
+        test's identifier prompt and a Bulgarian word (call_server.cascade_talker)."""
         super().__init__()
+        self.stt_language, self.stt_prompt, self.warm_text = stt_language, stt_prompt, warm_text
         self.stt_url, self.llm_url, self.tts_url = stt_url, llm_url.rstrip("/"), tts_url.rstrip("/")
         self.instructions = instructions
         self.llm_model, self.stt_model, self.tts_model, self.voice = llm_model, stt_model, tts_model, voice
@@ -93,7 +100,7 @@ class CascadedTalker(Talker):
 
     async def connect(self, timeout=15):
         self.http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, sock_connect=timeout))
-        self.stt = HttpSTT(self.stt_url, self.stt_model)
+        self.stt = HttpSTT(self.stt_url, self.stt_model, language=self.stt_language)
         self._emit("ready")
 
     async def close(self):
@@ -134,7 +141,7 @@ class CascadedTalker(Talker):
                 await resp.read()
             out["llm_secs"] = round(time.monotonic() - t0, 3)
             t0 = time.monotonic()
-            tts = {"model": self.tts_model, "voice": self.voice, "input": "Hello.", "response_format": "pcm"}
+            tts = {"model": self.tts_model, "voice": self.voice, "input": self.warm_text, "response_format": "pcm"}
             async with self.http.post(f"{self.tts_url}/audio/speech", json=tts) as resp:
                 resp.raise_for_status()
                 await resp.read()
@@ -157,7 +164,7 @@ class CascadedTalker(Talker):
         text = ""
         if pcm:
             try:
-                text = (await self.stt.transcribe(pcm)).strip()
+                text = (await self.stt.transcribe(pcm, prompt=self.stt_prompt)).strip()
             except Exception as e:  # noqa: BLE001 - reported as the talker's error; the turn is empty
                 self._emit("error", text=f"STT failed: {e}")
         if text:

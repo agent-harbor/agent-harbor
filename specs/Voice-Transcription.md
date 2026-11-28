@@ -1,7 +1,7 @@
 ---
 title: Voice Transcription and Correction
 status: Draft
-last_updated: 2026-11-23
+last_updated: 2026-11-27
 ---
 
 # Voice Transcription and Correction
@@ -251,7 +251,10 @@ collecting.
 `$XDG_DATA_HOME/agent-harbor/voice-collection/` elsewhere: the directory is mode 0700 and its
 files 0600. The mode uploads and sends nothing anywhere, except what a shadow strategy is allowed
 to send (below); copying the records to another host is the user's own action. Deleting the
-directory deletes everything collected.
+directory deletes everything collected. Rough notes
+([Communication-Channels.md](Communication-Channels.md#rough-notes)) are kept by the hub that
+transcribed them under the same directory modes and redaction, in a sibling `voice-notes/`
+directory, whether or not collection is enabled. _Approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr; the phone proposal, rough notes)._
 
 **Retention.** Records older than `retention_days` (default 30) are deleted at the next start.
 

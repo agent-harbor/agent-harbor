@@ -857,7 +857,10 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// them:
 ///
 /// * `vcs_activity_commits`: what the consumer read of each commit;
-/// * `vcs_activity_reports`: the last pass's counts.
+/// * `vcs_activity_reports`: the last pass's counts;
+/// * `vcs_authors` and `vcs_author_features`: the author registry's stored
+///   sources (migration `20261127000100_vcs_activity_authors`), which only
+///   that consumer and the local `ah vcs-activity authors` read and write.
 ///
 /// The inbox cursors (REST-Service/API.md "Inbox cursors"; migration
 /// `20261127004100_inbox_cursors`), each user's walk through the inbox. They
@@ -873,7 +876,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 48] = [
+const UNSERVED_TENANT_TABLES: [&str; 50] = [
     "agents",
     "runtimes",
     "operations",
@@ -921,6 +924,8 @@ const UNSERVED_TENANT_TABLES: [&str; 48] = [
     "workspace_breaker_states",
     "vcs_activity_commits",
     "vcs_activity_reports",
+    "vcs_authors",
+    "vcs_author_features",
     "inbox_cursors",
 ];
 

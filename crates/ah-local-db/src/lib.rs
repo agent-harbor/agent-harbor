@@ -543,6 +543,7 @@ pub use task_wait_events::{
 };
 pub use vcs_activity::{
     VcsActivityCommit, VcsActivityStore, VcsActivityStoreError, VcsActivityStoreResult,
+    VcsAuthorFeatureRecord, VcsAuthorRecord, VcsAuthorStore,
 };
 /// Durable workflow-graph runs and their node instances (Graph-Workflows
 /// GW4): one row per (task, key), controller steps committed by
@@ -1016,7 +1017,7 @@ pub use chat_history::{
 pub use chat_history_keys::{
     ChatHistoryKeySource, ChatHistoryKeyStorage, ChatHistoryMasterKeyLoader, KeyStorePlatform,
     KeyStoreSource, KeystoreInteraction, TEST_INJECTED_KEYS_DIR_ENV, TEST_ISOLATED_OS_STORE_ENV,
-    TEST_RUN_MARKER_ENVS, TestKeyCustody, UnavailableKeySource,
+    TEST_RUN_MARKER_ENVS, TestKeyCustody, UnavailableKeySource, read_master_key_file,
 };
 
 #[cfg(test)]

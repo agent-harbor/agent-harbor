@@ -1,0 +1,22 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# The service's own venv (/opt/svc in the Dockerfile): HTTP, resampling, BgTTS on torch CPU.
+# piper-tts (GPL-3.0) is NOT here: it gets its own venv (requirements-piper.txt), and this
+# interpreter never imports it (piper_proc.py).
+# torch/torchaudio come from PyTorch's CPU index (the Dockerfile's --index-url).
+torch==2.9.1
+torchaudio==2.9.1
+numpy==2.5.5
+aiohttp==3.14.5
+soundfile==0.14.0
+safetensors==0.8.0
+einops==0.8.2
+huggingface_hub==0.36.2
+json5==0.17.3
+jsonargparse==4.53.0
+julius==0.2.8
+ruamel.yaml==0.19.1
+PyYAML==6.0.4
+# MioCodec, MIT, at the revision BgTTS-38M-V2 was tested with (../bulgarian/requirements-tts.txt).
+miocodec @ https://github.com/Aratako/MioCodec/archive/f41765d4d6f48649461fbb0c67add80169ce0f00.tar.gz
