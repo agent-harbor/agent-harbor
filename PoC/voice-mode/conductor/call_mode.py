@@ -117,13 +117,18 @@ DECISION_CLAUSE = (
 # illusion of talking to a single brain"): speech never mentions a thinking
 # assistant or handing anything on; the talker says "Let me check" or "Let
 # me think about this", and the call keeps that promise (FOLLOW_UP below).
+# The project's own terms (the operator after window 4b, 2026-11-28: "I don't want
+# identifiers and the like, but terminology from the glossary should be freely used").
 PLAIN_VOICE_CLAUSE = (
     "\n\nSpeak in plain words, as to a busy person who cannot see the brief: say why the decision matters "
     "and what each option means for the user, from the brief's plain words when it has them. Do not read "
     "out identifiers: pull request or issue numbers, commit hashes or revisions, file names or paths, task, "
     "milestone or question ids, configuration keys, host names. Say what each stands for instead (\"the "
     "change to the voice server\"), unless the user asks for the identifier itself; then give it exactly as "
-    "the brief writes it. You and everything that helps you are one mind to the user: Never mention an "
+    "the brief writes it. Use the project's own terms freely, as the brief writes them: the terms of its "
+    "glossary and the names its specs give to components, requirements and milestones are words the user "
+    "knows; do not swap them for everyday words or explain them. "
+    "You and everything that helps you are one mind to the user: Never mention an "
     "assistant, an agent, a colleague or anyone you would pass a question to. When the brief does not answer "
     "a question, say \"Let me check.\" or \"Let me think about this.\" and stop there; what you find will "
     "reach you, and you tell it as your own: never say \"the agent\", \"the assistant\" or \"they found\"; say "
@@ -171,10 +176,16 @@ def wants_to_end(text: str) -> bool:
 # The inbox call (specs/Voice-Channel.md § The Inbox Voice Mode): the user may
 # skip an item or move on. Only an utterance that is the phrase itself counts,
 # so "what happens next?" or "the next step" does not move the call on.
+# Window 4b: the recognizer clipped "go on to the next item" to "on the next item",
+# so "(go) on (to) the next item|one|question" counts too, its noun required ("on
+# the next step" and "on the next call, ..." do not move on).
 _NEXT = re.compile(
-    r"^\s*(?:(?:ok(?:ay)?|alright|right|so|fine|good)[,.!]?\s*)?(?:let'?s\s+)?(?:go\s+(?:on\s+)?to\s+the\s+)?"
-    r"(?:next(?:\s+(?:item|one|question))?|skip(?:\s+(?:it|this(?:\s+one)?))?|move\s+on"
-    r"(?:\s+to\s+the\s+next(?:\s+(?:item|one))?)?)(?:\s*,?\s*please)?\s*[.!]?\s*$",
+    r"^\s*(?:(?:ok(?:ay)?|alright|right|so|fine|good)[,.!]?\s*)?(?:let'?s\s+)?"
+    r"(?:(?:go\s+)?on\s+(?:to\s+)?the\s+next\s+(?:item|one|question)"
+    r"|(?:go\s+(?:on\s+)?to\s+the\s+)?next(?:\s+(?:item|one|question))?"
+    r"|skip(?:\s+(?:it|this(?:\s+one)?))?"
+    r"|mov(?:e|ing)\s+on(?:\s+to\s+the\s+next(?:\s+(?:item|one|question))?)?)"
+    r"(?:\s*,?\s*please)?\s*[.!]?\s*$",
     re.IGNORECASE,
 )
 

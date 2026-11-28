@@ -636,3 +636,13 @@ async def test_vuc_d1_rebuffering_turns_stutter_into_fewer_pauses(tmp_path):
     rebuffered = await _slow_talker_call(tmp_path, "call-b", 0.6)
     assert rebuffered["audio"]["server_player"]["underruns"] < stutter["audio"]["server_player"]["underruns"]
     assert rebuffered["audio"]["talker_chunks"]["bytes"] == stutter["audio"]["talker_chunks"]["bytes"]
+
+
+def test_window_4b_the_talker_uses_the_projects_own_terms_and_still_no_identifiers():
+    """The operator after window 4b (2026-11-28): the voice "is trying to dumb down the
+    terminology"; the glossary's terms and the specs' names are used freely."""
+    tail = call_talker_instructions("Harbor")[len(talker_instructions("Harbor", brief=True)):]
+    assert "the project's own terms" in tail and "glossary" in tail
+    assert "components, requirements and milestones" in tail
+    assert "do not swap them for everyday words" in tail
+    assert "Do not read out identifiers" in tail  # unchanged

@@ -82,13 +82,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Awaitable, Callable
 
-from aiohttp import WSMsgType, web
+from aiohttp import WSCloseCode, WSMsgType, web
 
 from audio_io import FRAME_BYTES
 from call_mode import LANGUAGES, KINDS, CallConductor, WsOutput, item_context, talker_is_shared
 from talker_prompts import brief_item
 from call_record import CallRecord
 from talker_choices import BUILT_IN, find, public
+from talker_choices import DEFAULT as DEFAULT_TALKER
 
 # The live responders the page can choose per call (answers of 2026-11-25,
 # Q2 (c)): the built-in ones, plus any from --talkers (talker_choices.py; VMP's
@@ -162,7 +163,7 @@ class Ring:
     call_id: str
     kind: str
     brief: Brief
-    talker: str = "minicpm"
+    talker: str = DEFAULT_TALKER
     record: CallRecord | None = None
     answered_by: object = None
     conductor: CallConductor | None = None
@@ -183,6 +184,7 @@ class Ring:
     item_idx: int = 0
     item_tasks: list = field(default_factory=list)
     next_prepared: asyncio.Task | None = None
+    brain_session: asyncio.Task | None = None  # the first item's assistant session, made while it rings
     item_info: list = field(default_factory=list)
     old_brains: list = field(default_factory=list)
     emit: object = None
@@ -240,7 +242,18 @@ class CallServer:
         app.router.add_get("/call-demo/health", self.health)
         if self.static_dir is not None:
             app.router.add_get("/{path:.*}", self.static)
+        app.on_shutdown.append(self._on_shutdown)
         return app
+
+    async def _on_shutdown(self, _app):
+        """The server is stopping (SIGTERM): close every page, so its handler ends and
+        a call in progress finishes as the page closing would. aiohttp closes the port,
+        then waits for open handlers and never closes a WebSocket itself; in window 4b
+        an open page kept the server alive after SIGTERM until it was killed.
+        https://docs.aiohttp.org/en/stable/web_advanced.html#graceful-shutdown"""
+        for ws in list(self.pages):
+            with contextlib.suppress(Exception):
+                await ws.close(code=WSCloseCode.GOING_AWAY, message=b"server shutting down")
 
     async def static(self, request):
         """A file of the bundle, or index.html for a client route (a path with
@@ -265,8 +278,8 @@ class CallServer:
             body = await request.json()
         except (json.JSONDecodeError, UnicodeDecodeError):
             body = {}
-        problem = await self.stage(body.get("kind", "urgent"), body.get("delay_s", 0), body.get("talker", "minicpm"),
-                                   arm=body.get("arm"), order=body.get("order"))
+        problem = await self.stage(body.get("kind", "urgent"), body.get("delay_s", 0),
+                                   body.get("talker", DEFAULT_TALKER), arm=body.get("arm"), order=body.get("order"))
         if problem:
             return web.json_response({"error": problem}, status=409 if "already" in problem else 400)
         return web.json_response({"staged": True, "pages": len(self.pages)})
@@ -278,7 +291,7 @@ class CallServer:
     def _in_call(self):
         return self.ring is not None and self.ring.conductor is not None
 
-    async def stage(self, kind, delay_s, talker="minicpm", arm=None, order=None) -> str | None:
+    async def stage(self, kind, delay_s, talker=DEFAULT_TALKER, arm=None, order=None) -> str | None:
         """Ring every page after `delay_s`; a problem string when refused.
 
         For an inbox call (items_provider): `arm` is "long" or "reset" (the
@@ -374,6 +387,9 @@ class CallServer:
                 # (a second conversation would swap its KV cache); Answer refuses the call.
                 warm["error"] = "the talker is in use by another client"
                 return parts
+            if announce and ring.items and parts.brain is not None and hasattr(parts.brain, "prepare_session"):
+                # The first item's fresh assistant session (window 4b), beside the talker's warming.
+                ring.brain_session = asyncio.create_task(parts.brain.prepare_session())
             await parts.talker.inject_text(brief_item(summary_for(brief, self._language(ring.talker).code)),
                                            role="system", respond=False)
             if hasattr(parts.talker, "warm"):
@@ -397,6 +413,9 @@ class CallServer:
         """A ring that ends unanswered: stop its preparation, close what it made."""
         task, ring.prepared = ring.prepared, None
         await CallServer._release_task(task)
+        session, ring.brain_session = ring.brain_session, None
+        if session is not None and not session.done():
+            session.cancel()  # a session the brain made anyway is its spare, for the next fresh item
 
     @staticmethod
     async def _release_task(task):
@@ -468,7 +487,7 @@ class CallServer:
             return
         kind = m.get("type")
         if kind == "stage":
-            problem = await self.stage(m.get("kind", "urgent"), m.get("delay_s", 0), m.get("talker", "minicpm"),
+            problem = await self.stage(m.get("kind", "urgent"), m.get("delay_s", 0), m.get("talker", DEFAULT_TALKER),
                                        arm=m.get("arm"), order=m.get("order"))
             if problem:
                 await ws.send_json({"type": "error", "message": problem})
@@ -621,7 +640,16 @@ class CallServer:
             ring.record.data.update(arm=ring.arm, order=ring.order, items=ring.item_info)
         brain = parts.brain
         if brain is not None and hasattr(brain, "item"):
-            fresh = ring.arm == "reset" and idx > 0
+            if idx == 0 and ring.brain_session is not None:
+                task, ring.brain_session = ring.brain_session, None
+                try:
+                    await task  # the switch takes the session it made; without it, it makes one
+                except Exception as e:  # noqa: BLE001
+                    self.log(f"{ring.call_id}: no assistant session prepared while it rang: {e}")
+            # A call's first item is a fresh session too: one brain serves call after
+            # call, and window 4b's verdicts judged the previous call's item when its
+            # primed session got the new brief only as a pending switch.
+            fresh = ring.arm == "reset" or idx == 0
             history = None
             if fresh and ring.record is not None:
                 history = str(ring.record.write_private(HISTORY_FILE, self._history_text(ring)))
@@ -1038,7 +1066,7 @@ def main(argv=None):
     ap.add_argument("--no-warm", action="store_true",
                     help="prepare the talker at Answer, not while the call rings (for the before/after)")
     ap.add_argument("--talkers", help="a JSON file of more talker choices (talker_choices.py); the built-in "
-                                      "minicpm and cascade are always offered unless a file entry replaces them")
+                                      "cascade and minicpm are always offered unless a file entry replaces them")
     ap.add_argument("--brief-dir", help="stage calls from a brief written by ../call-demo/brief_from_session.py "
                                         "(situation.json, brief.md, summary.txt) instead of the demo brief")
     ap.add_argument("--brief-dirs", help="an inbox call over several such briefs (comma-separated directories): "

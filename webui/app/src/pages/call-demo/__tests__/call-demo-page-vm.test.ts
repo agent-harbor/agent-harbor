@@ -46,7 +46,8 @@ describe('createCallDemoPageVM', () => {
     expect(client.stage).toHaveBeenCalledWith({
       kind: 'urgent',
       delaySeconds: 0,
-      talker: 'minicpm',
+      // The cascade is the default (the operator after window 4b, 2026-11-28).
+      talker: 'cascade',
       arm: 'long',
     });
   });
@@ -147,7 +148,8 @@ describe('createCallDemoPageVM', () => {
 
   it('offers the talkers the server is configured with, and labels the one in the call', () => {
     const { vm, emit } = setup();
-    expect(vm.talkers().map(t => t.id)).toEqual(['minicpm', 'cascade']);
+    expect(vm.talkers().map(t => t.id)).toEqual(['cascade', 'minicpm']);
+    expect(vm.talker()).toBe('cascade');
     emit({
       type: 'hello',
       kinds: ['urgent', 'call_request'],

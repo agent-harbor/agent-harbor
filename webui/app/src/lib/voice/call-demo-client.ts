@@ -389,7 +389,8 @@ export function createCallDemoClient(
   return {
     phase: () => phase,
     ring: () => ring,
-    stage: ({ kind, delaySeconds = 0, talker = 'minicpm', arm }) =>
+    // The cascade is the default talker (the operator after window 4b, 2026-11-28).
+    stage: ({ kind, delaySeconds = 0, talker = 'cascade', arm }) =>
       sendJson({ type: 'stage', kind, delay_s: delaySeconds, talker, ...(arm ? { arm } : {}) }),
     answer: async () => {
       if (phase !== 'ringing' || !ring) return;

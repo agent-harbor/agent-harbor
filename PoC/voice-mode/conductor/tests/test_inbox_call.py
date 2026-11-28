@@ -96,6 +96,17 @@ def test_next_phrases():
         assert not call_mode.wants_next(text), text
 
 
+def test_window_4b_a_move_on_the_recognizer_clipped_still_moves_on():
+    """Window 4b, call 6: "go on to the next item" was heard as "on the next item"; the
+    call stayed on item 1 and its talker said "There are no further decisions"."""
+    for text in ("on the next item", "On to the next item.", "Go on to the next one.", "Let's go on to the next item.",
+                 "Moving on.", "OK, on to the next one", "move on to the next question"):
+        assert call_mode.wants_next(text), text
+    for text in ("on the next item we need the logs", "Is there a next item?", "On the next call, ask me again.",
+                 "Go on.", "on the next step"):
+        assert not call_mode.wants_next(text), text
+
+
 def test_the_so_far_stitch_names_the_items_done_their_decisions_and_what_is_open():
     text = call_mode.so_far_text([
         {"title": "Who may withdraw terms", "decisions": ["Require the partner role."], "open": []},
@@ -162,7 +173,10 @@ async def test_a_call_goes_through_every_item_in_the_order_it_records(arm, tmp_p
         assert [t for t in texts_in if t.startswith("[call brief]")] == [
             "[call brief] Summary of item 3.", "[call brief] Summary of item 1.", "[call brief] Summary of item 2."]
         assert sum(1 for t in texts_in if t.startswith("[next item]")) == 2
-        assert [b["fresh"] for b in h.brain.items] == [False, False, False]
+        # Window 4b: a call's first item is a fresh assistant session (one brain serves
+        # call after call), prepared while it rang.
+        assert [b["fresh"] for b in h.brain.items] == [True, False, False]
+        assert h.brain.prepared == 1
     else:
         # A fresh talker per item; each later one starts with the "so far" stitch.
         assert len(sessions) == 3
@@ -172,14 +186,14 @@ async def test_a_call_goes_through_every_item_in_the_order_it_records(arm, tmp_p
             assert len(briefs) == 1
             if k:
                 assert texts_in[0].startswith("[so far]") or any(t.startswith("[so far]") for t in texts_in)
-        assert [b["fresh"] for b in h.brain.items] == [False, True, True]
+        assert [b["fresh"] for b in h.brain.items] == [True, True, True]
         # The earlier items' transcripts are on file for the assistant, not primed.
         history = h.brain.items[2]["history"]
         text = Path(history).read_text()
         # The call's items 1 and 2 (the fixtures speak in the call's order), not item 3's.
         assert "Tell me about item 1?" in text and "Tell me about item 2?" in text
         assert "Tell me about item 3?" not in text
-        assert h.brain.prepared >= 1  # the next item's assistant session was prepared ahead
+        assert h.brain.prepared >= 3  # the first at the ring; the next item's assistant session was prepared ahead
     # One verdict per item.
     assert sorted(v["item"] for v in h.brain.verdicts) == [1, 2, 3]
     for n in (1, 2, 3):

@@ -204,3 +204,20 @@ def test_the_report_has_an_items_section_for_an_inbox_call(tmp_path):
     assert "## Items (reset arm, order [1, 0])" in text
     assert "seam 2.30 s" in text and "leaked from item 1" in text and "1117" in text
     assert "verdict-1.md" in text and "verdict-2.md: none" in text
+
+
+def test_window_4b_an_inbox_calls_verdict_section_shows_each_items_verdict(tmp_path):
+    """Window 4b: an inbox call writes verdict-<n>.md, and the Verdict section said
+    "no verdict.md in this record" for every call."""
+    call = tmp_path / "call-4"
+    call.mkdir()
+    rec = inbox_record()
+    rec["decisions"] = [{"turn": 2, "text": "Require the partner role", "item": 1}]
+    (call / "call.json").write_text(json.dumps(rec))
+    (call / "verdict-1.md").write_text("# Verdict\n\nDecision: Require the partner role.\n")
+    text = ca.report(call)
+    section = text[text.index("## Verdict"):]
+    assert "no verdict.md" not in section
+    assert "### Item 1: " in section and "Decision: Require the partner role." in section
+    assert "### Item 2: " in section and "(no verdict-2.md)" in section
+    assert "1 of 1 recorded decisions appear in the verdicts" in section

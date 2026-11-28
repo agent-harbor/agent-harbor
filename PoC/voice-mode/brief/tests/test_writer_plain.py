@@ -102,3 +102,26 @@ def test_options_labelled_by_their_title_are_taken_in_order():
     script = Script(json.dumps(reply))
     plain = writer.write_plain(Client(transport=script), MD, BRIEF)
     assert [o.label for o in plain.options] == ["A", "B"] and len(script.requests) == 1
+
+
+def test_the_projects_terms_are_offered_to_the_writer_and_survive_into_the_summary(monkeypatch):
+    """The operator after window 4b (2026-11-28): the voice "is trying to dumb down the
+    terminology"; glossary terms are used freely, identifiers still are not."""
+    monkeypatch.setattr(writer, "SUMMARY_TOKEN_LIMIT", 10_000)
+    reply = plain_json(situation="The Manager Agent's cloud machine is still running and costing money.")
+    script = Script(reply)
+    plain = writer.write_plain(Client(transport=script), MD, BRIEF, terms=["Manager Agent", "Session Status"])
+    sent = script.requests[0]["messages"][0]["content"]
+    assert "does not know the project's internal names" not in sent
+    assert "Manager Agent, Session Status" in sent and "glossary" in sent
+    assert len(script.requests) == 1  # a term is not an identifier: no retry
+    md = pl.render(BRIEF, plain)
+    summary, *_ = writer.write_summary(Client(transport=Script("The written summary.")), md, "urgent",
+                                       lambda s: len(s.split()))
+    assert "Manager Agent" in summary
+
+
+def test_without_terms_the_writer_is_told_there_are_none():
+    script = Script(plain_json())
+    writer.write_plain(Client(transport=script), MD, BRIEF)
+    assert "(none in the glossary)" in script.requests[0]["messages"][0]["content"]

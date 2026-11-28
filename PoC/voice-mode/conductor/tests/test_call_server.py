@@ -244,7 +244,7 @@ async def test_vuc_d1_every_page_sees_the_call_being_prepared():
             page = await h.page()
             await page.send_json({"type": "stage", "kind": "urgent"})
             first = await next_json(page, "warming")
-            assert first["state"] == "preparing" and first["talker"] == "minicpm"
+            assert first["state"] == "preparing" and first["talker"] == "cascade"  # the default (window 4b)
             ready = await next_json(page, "warming")
             assert ready["state"] == "ready" and ready["secs"] >= 0.25
             await page.close()
@@ -441,8 +441,8 @@ async def test_the_page_is_offered_the_configured_talkers_and_may_stage_any_of_t
     async with Server("subset") as talker, Harness(talker, talkers=load_choices(path)) as h:
         page = await h.http.ws_connect(h.server.make_url("/call-demo/ws"))
         hello = await page.receive_json(timeout=5)
-        assert hello["talkers"] == [{"id": "minicpm", "label": "MiniCPM-o speech-to-speech"},
-                                    {"id": "cascade", "label": "Cascaded (Whisper → Qwen → Kokoro)"},
+        assert hello["talkers"] == [{"id": "cascade", "label": "Cascaded (Whisper → Qwen → Kokoro)"},
+                                    {"id": "minicpm", "label": "MiniCPM-o speech-to-speech (experimental)"},
                                     {"id": "cascade-bg-piper", "label": "Cascade (bg, Piper)"}]
         await page.send_json({"type": "stage", "kind": "urgent", "talker": "cascade-bg-bgtts"})
         assert "talker must be one of" in (await next_json(page, "error"))["message"]
@@ -654,7 +654,7 @@ async def test_vuc_d1_a_declined_call_leaves_no_record(tmp_path):
         page = await h.page()
         await page.send_json({"type": "stage", "kind": "urgent"})
         ring = await next_json(page, "ring")
-        assert ring["talker"] == "minicpm"
+        assert ring["talker"] == "cascade"
         await page.send_json({"type": "decline", "call_id": ring["call_id"]})
         await next_json(page, "ring_ended")
         assert not (tmp_path / "rec").exists() or not any((tmp_path / "rec").iterdir())
@@ -683,3 +683,26 @@ async def test_vuc_d1_the_server_serves_the_static_page_bundle(tmp_path):
         # The WebSocket and the ring endpoint still win over the fallback.
         page = await h.page()
         await page.close()
+
+
+async def test_window_4b_a_shutdown_with_a_page_open_ends_at_once():
+    """Window 4b: SIGTERM closed the port, but the server lived on, as aiohttp waits
+    for open handlers and an open page's WebSocket is one; both servers needed
+    SIGKILL. A shutdown closes every page (going away) and ends within seconds."""
+    async with Server("subset") as talker:
+        h = Harness(talker)
+        await h.__aenter__()
+        try:
+            ws = await h.page()
+            started = time.monotonic()
+            async with asyncio.timeout(10):
+                closing = asyncio.create_task(h.server.close())
+                msg = await ws.receive()
+                while msg.type in (WSMsgType.TEXT, WSMsgType.BINARY):
+                    msg = await ws.receive()
+                await closing
+            assert time.monotonic() - started < 5
+            assert ws.close_code == 1001  # going away
+            assert h.call_server.pages == set()
+        finally:
+            await h.http.close()

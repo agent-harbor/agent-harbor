@@ -252,3 +252,44 @@ def test_when_no_term_is_found_the_headers_words_are_tried(tmp_path):
     snap = bfs.Snapshot(root=root, repo="specs", revision="abc", taken_at="t", workspace="/w")
     record = bfs.situation(session, session.questions[0], snap)
     assert [log["source"] for log in record["input"]["logs"]] == ["infra/terms.md, Withdrawal of terms"]
+
+
+def test_the_glossary_terms_the_brief_uses_reach_the_plain_words_writer(tmp_path):
+    """The operator after window 4b (2026-11-28): the project's own terms are used
+    freely. The snapshot's specs/Glossary.md gives them; only those the brief uses
+    are offered to the plain-words writer."""
+    from llm import Client
+
+    replies = [
+        json.dumps({"title": "Standby logins", "situation": "The Manager Agent waits on FX-Q1.",
+                    "questions": [{"question": "How should the standby get logins?",
+                                   "options": [{"label": "A", "description": "Second login per account."},
+                                               {"label": "B", "description": "Shadow copy."}],
+                                   "recommendation": "A", "reason": "No shared refresh token."}],
+                    "facts": {"identifiers": ["FX-Q1"], "figures": []}}),
+        json.dumps({"situation": "The Manager Agent needs a backup way to stay signed in.",
+                    "why_it_matters": "Without it, every agent loses its logins.",
+                    "options": [{"label": "A", "meaning": "You sign in once more per account."},
+                                {"label": "B", "meaning": "The backup borrows a copy."}],
+                    "recommendation": "Sign in once more."}),
+        "This call is about the backup login proxy.",
+    ]
+    sent = []
+
+    def transport(body):
+        sent.append(body)
+        return {"choices": [{"message": {"content": replies.pop(0)}, "finish_reason": "stop"}], "usage": {}}
+
+    root = snapshot(tmp_path)
+    (root / "specs").mkdir(exist_ok=True)
+    (root / "specs" / "Glossary.md").write_text("# Glossary\n\n**Manager Agent**\n\n- x\n\n**Session Status**\n\n- y\n")
+    assert bfs.glossary_terms(root) == ["Manager Agent", "Session Status"]
+    session = bfs.find_session(bfs.parse_harvest(HARVEST), "host-a:ai:23")
+    snap = bfs.Snapshot(root=root, repo="agent-harbor", revision="1541b88988d0", taken_at="2026-11-26T10:30:21Z",
+                        workspace="/home/u/ws")
+    written = bfs.write(Client(transport=transport), bfs.situation(session, session.questions[0], snap),
+                        "call_request", count=lambda s: len(s.split()), terms=bfs.glossary_terms(root))
+    plain_prompt = sent[1]["messages"][0]["content"]
+    assert "Manager Agent" in plain_prompt.split("=== CALL BRIEF ===")[0]
+    assert "Session Status" not in plain_prompt.split("=== CALL BRIEF ===")[0]  # not in this brief
+    assert "Manager Agent" in written.summary

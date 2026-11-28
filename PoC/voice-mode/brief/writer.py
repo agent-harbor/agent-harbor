@@ -208,14 +208,19 @@ def _plain_label(raw: str, labels: list[str]) -> str:
     return raw.strip().rstrip(".").strip()
 
 
-def write_plain(client: Client, markdown: str, brief: tpl.Brief) -> pl.Plain:
+def write_plain(client: Client, markdown: str, brief: tpl.Brief, terms=()) -> pl.Plain:
     """The brief's plain-language layer (plain.py): what it is about, why it
     matters, what each option of the first question means for the user, and
     the recommendation, with no identifiers. Plain words that still name
-    identifiers, or miss an option, are asked for once more; then LlmError."""
+    identifiers, or miss an option, are asked for once more; then LlmError.
+
+    `terms`: the project's glossary terms the brief uses (glossary.py), which the
+    plain words keep as they are (the operator after window 4b, 2026-11-28)."""
     labels = [o.label for o in brief.questions[0].options] if brief.questions else []
-    messages = [{"role": "user", "content": fill(prompt("writer_plain.txt"), brief=markdown,
-                                                 labels=", ".join(labels))}]
+    # The brief last: its own text is never taken for a placeholder.
+    messages = [{"role": "user", "content": fill(prompt("writer_plain.txt"), labels=", ".join(labels),
+                                                 terms=", ".join(terms) or "(none in the glossary)",
+                                                 brief=markdown)}]
     problems: list[str] = []
     for attempt in range(2):
         reply = client.chat(messages, PLAIN_MAX_TOKENS, json_schema=plain_schema())

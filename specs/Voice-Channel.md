@@ -6,7 +6,7 @@ last_updated: 2026-11-27
 
 # Voice Channel
 
-<!-- cspell:words ASR TTS VAD WebRTC WebSockets MCP getUserMedia getDisplayMedia sideband orchestrator-workers -->
+<!-- cspell:words ASR TTS VAD WebRTC WebSockets MCP getUserMedia getDisplayMedia sideband orchestrator-workers WCALL -->
 
 ## Summary
 
@@ -394,6 +394,16 @@ The prompt must contain:
   itself; then it gives it exactly as the brief writes it. The implementation must test, on the
   staged call's fixtures, that the opening and the answers to the brief's questions name no
   identifier the user did not ask for. _Approved 2026-11-26 by Zahary Karadjov (call-demo question 5, S3 (i); relayed by voice-mgr)._
+
+  **Proposed, not approved (call-demo question 17, B):** The project's own terms are not identifiers. The
+  live responder and the thinking assistant use the terms of the project's glossary
+  ([Glossary](Glossary.md)) and the names its specs give to components, requirements and milestones
+  freely, as the brief writes them, without swapping them for everyday words or explaining them. An
+  identifier (a requirement's or milestone's id among them) is still said in other words. The brief's
+  plain words keep the glossary terms the brief uses, and the implementation must test that such a term
+  survives into the talker summary. _(From the operator's feedback after window 4b, 2026-11-28: "I don't
+  want identifiers and the like, but terminology from the glossary should be freely used.")_
+
 - A clarification/fallback contract: only act on clear audio or text; when audio
   is unclear, partial, noisy, silent, or unintelligible, or the request is vague
   or incomplete, ask one brief clarification or fallback question before acting.

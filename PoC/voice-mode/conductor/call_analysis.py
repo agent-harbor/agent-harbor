@@ -334,7 +334,23 @@ def report(call_dir) -> str:
     lines += ["## Verdict", ""]
     verdict = call_dir / "verdict.md"
     decisions = [d.get("text") or "" for d in rec.get("decisions") or []]
-    if verdict.exists():
+    items = rec.get("items") or []
+    if items:
+        # An inbox call: one verdict-<n>.md per item (window 4b read none of them).
+        texts = []
+        for item in items:
+            path = call_dir / f"verdict-{item.get('n')}.md"
+            lines += [f"### Item {item.get('n')}: {item.get('title') or ''}", ""]
+            if path.exists():
+                texts.append(path.read_text())
+                lines.append(texts[-1].strip())
+            else:
+                lines.append(f"(no {path.name})")
+            lines.append("")
+        joined = "\n".join(texts)
+        matched = [d for d in decisions if d and d.strip().rstrip(".") in joined]
+        lines.append(f"- {len(matched)} of {len(decisions)} recorded decisions appear in the verdicts")
+    elif verdict.exists():
         text = verdict.read_text()
         lines.append(text.strip())
         lines.append("")

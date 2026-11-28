@@ -303,11 +303,25 @@ class Written:
     within_limit: bool
 
 
-def write(client, record: dict, kind: str, count) -> Written:
+def glossary_terms(root: Path) -> list[str]:
+    """The terms of the snapshot's glossary (specs/Glossary.md), or none without one."""
+    import glossary  # noqa: PLC0415 - beside ../brief
+
+    path = root / "specs" / "Glossary.md"
+    try:
+        return glossary.terms(path.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return []
+
+
+def write(client, record: dict, kind: str, count, terms=()) -> Written:
     """The model's part (../brief/writer.py): the brief, its plain words
     (../brief/plain.py: no identifiers, inserted first), then the talker
     summary, which leads with the plain words. `count` gives a summary's
-    talker tokens."""
+    talker tokens. `terms`: the project's glossary terms (glossary_terms); those
+    the brief uses are kept as they are in the plain words (the operator after
+    window 4b, 2026-11-28)."""
+    import glossary  # noqa: PLC0415
     import plain as pl  # noqa: PLC0415 - the writer's modules, beside ../brief
     import writer  # noqa: PLC0415
 
@@ -317,7 +331,8 @@ def write(client, record: dict, kind: str, count) -> Written:
     if title != brief.title:
         markdown = markdown.replace(f"# Call brief: {brief.title}", f"# Call brief: {title}", 1)
         brief.title = title
-    markdown = pl.with_plain(markdown, writer.write_plain(client, markdown, brief))
+    markdown = pl.with_plain(markdown, writer.write_plain(client, markdown, brief,
+                                                          terms=glossary.used_in(list(terms), markdown)))
     summary, tokens, within, _attempts, _ = writer.write_summary(client, markdown, kind, count)
     return Written(markdown=markdown, summary=summary, tokens=tokens, within_limit=within)
 
@@ -344,6 +359,9 @@ def main(argv=None) -> int:
     ap.add_argument("--llm", help="the writer's model base URL (default: ../brief/llm.py's)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--situation-only", action="store_true", help="write situation.json only, no model")
+    ap.add_argument("--glossary", action="append", default=[],
+                    help="a glossary whose terms the plain words keep (default: the snapshot's specs/Glossary.md); "
+                         "may be given more than once")
     opts = ap.parse_args(argv)
 
     session = find_session(parse_harvest(Path(opts.harvest).read_text()), opts.session)
@@ -361,7 +379,12 @@ def main(argv=None) -> int:
     from tokens import TalkerTokenizer  # noqa: PLC0415
 
     client = Client(opts.llm) if opts.llm else Client()
-    written = write(client, record, opts.kind, TalkerTokenizer().talker_item_tokens)
+    terms = glossary_terms(snap.root)
+    for path in opts.glossary:
+        import glossary  # noqa: PLC0415 - beside ../brief
+
+        terms += [t for t in glossary.terms(Path(path).read_text(encoding="utf-8")) if t not in terms]
+    written = write(client, record, opts.kind, TalkerTokenizer().talker_item_tokens, terms=terms)
     _write_private(out / "brief.md", written.markdown)
     _write_private(out / "summary.txt", written.summary)
     print(f"brief.md, summary.txt ({written.tokens} talker tokens"
