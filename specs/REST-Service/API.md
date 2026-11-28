@@ -1,7 +1,7 @@
 ## Agent Harbor REST Service — Purpose and Specification
 
 <!-- cspell:words unenroll underutilization readbacks shuold prefilter autoc -->
-<!-- cspell:ignore Awork -->
+<!-- cspell:ignore Awork WCALL -->
 
 ### Purpose
 
@@ -6163,6 +6163,7 @@ updates. Interventions record consent-aware proposed actions; consented
 - `GET /api/v1/voice/notes/proposals`, `POST /api/v1/voice/notes/proposals/{proposalId}/accept`, `POST /api/v1/voice/notes/proposals/{proposalId}/drop`, `PATCH /api/v1/voice/notes/proposals/{proposalId}` — review the proposals; accept returns the committed id as [What OK Commits](../Voice-Dictation-Intents.md#what-ok-commits) says.
 
 _Approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr; the phone proposal, rough notes)._
+
 - `DELETE /api/v1/voice/calls/{callId}` — finalize a persistent call and return final events.
 - `POST /api/v1/manager/call-requests` — publish a call request with its brief and questions; returns a request id ([Voice-Channel.md → The Prepared Call](../Voice-Channel.md#the-prepared-call)).
 - `GET /api/v1/manager/call-requests/{requestId}/brief` — the call brief as a context resource.
@@ -6906,6 +6907,15 @@ Endpoints for TaskDetails page file browsing and diff viewing:
   - `page`, `perPage`: Pagination
 
 - `GET /api/v1/sessions/{id}/files/{filePath}` → Get detailed file information and metadata.
+
+  A file the session did not change is described too, with `status: "unchanged"` and no line
+  counts, and `…/files/content/{filePath}` serves it read-only
+  ([Clickable-Identifiers.md](../Clickable-Identifiers.md) § WebUI). The path must stay inside
+  the workspace: an absolute path, a `..` component or a symlink is refused (`400`), and a path
+  that is not a regular file there is `404`. A finished session's file comes from its ending
+  snapshot; a snapshot view's from that snapshot, never from the live workspace. The durable
+  inspection bundle of a destroyed VM or devcontainer keeps only the files the session changed,
+  so there an unchanged file is `404`.
 
   Response `200 OK`:
 
