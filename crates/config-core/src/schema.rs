@@ -140,6 +140,17 @@ pub struct SchemaRoot {
     /// status row (`specs/Session-Viewer-Status-Bar.md` § Configuration).
     pub tui: Option<ah_config_types::ui::TuiSection>,
 
+    /// The tools the session TUI opens in a task's workspace
+    /// (`[workspace-tools]`: `terminal`, `changes`, `editor`, `placement`).
+    /// See `specs/Configuration.md` § `[workspace-tools]` Section; resolved,
+    /// with the `tui-user-shell` alias, by
+    /// `ah_config_types::workspace_tools::WorkspaceToolsKeys::resolve`. The
+    /// schema is the section's own, as for `sandbox`, so a misspelled key
+    /// inside it is reported by name.
+    #[serde(default, rename = "workspace-tools")]
+    #[schemars(with = "ah_config_types::workspace_tools::WorkspaceToolsConfig")]
+    pub workspace_tools: Option<ah_config_types::workspace_tools::WorkspaceToolsConfig>,
+
     /// Inbound-email (agent mailbox) address model: `inbound-email.mail-domain`
     /// or `inbound-email.address-template`. See `specs/Communication-Channels.md`
     /// §"Inbound email: agent mailboxes" and `specs/Configuration.md`

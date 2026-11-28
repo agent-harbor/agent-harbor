@@ -5218,6 +5218,11 @@ test-verify-electron-linux-staging:
 test-release-cli-build-bins:
     @python3 -I "{{root-dir}}/tests/release_cli_build_bins_test.py"
 
+# ah-cli names no Unix-only ah-server module unguarded: that breaks the Windows
+# build only after hours of compiling (release dry run 45768959783).
+test-ah-cli-unix-only-server-modules:
+    @python3 -I "{{root-dir}}/tests/ah_cli_unix_only_server_modules_test.py"
+
 # Validate that the Nix-bundler agent-harbor-fs .deb and .rpm link the same
 # executables beside the bundler's own link, and that the whole agent-harbor
 # package is refused.
