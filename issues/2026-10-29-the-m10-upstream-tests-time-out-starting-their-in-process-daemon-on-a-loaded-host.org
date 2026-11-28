@@ -44,3 +44,8 @@
     comparison was made).
   - specs/Auto-Daemonization.md § AHR streaming upstream (what J2 and J3
     verify).
+  - 2026-11-27 (lu-m7): a possible cause to check, not shown to be this one's:
+    =2026-11-27-a-fresh-daemon-still-migrating-daemon-sqlite-takes-over-15-s-to-write-daemon-pid-on-a-loaded-host=.
+    There, a fresh daemon had created =daemon.sqlite= and
+    =daemon.sqlite.migrate.lock= but not yet =daemon.pid= when another test's
+    15 s deadline passed at load about 220-300.

@@ -2417,7 +2417,7 @@ async fn upgrade_apply_hands_an_older_daemon_over_to_the_installed_version() -> 
     );
     assert!(
         idle_stdout.ends_with(
-            "viewers\tnot available in this build\nagents\tnot available in this build\n"
+            "viewers\tnot available in this build\nagents\tnot judged (no daemon runs)\n"
         ),
         "{idle_stdout}"
     );
@@ -2486,6 +2486,19 @@ async fn upgrade_apply_hands_an_older_daemon_over_to_the_installed_version() -> 
             )
             .as_str()
         ),
+        "{handed_stdout}"
+    );
+    // Step (3) read the successor step (1) handed over to: its PID file
+    // advertised the REST endpoint within the wait, and its session list was
+    // read. No session runs, so nothing is pending, and `specs/Live-Upgrades.md`
+    // § CLI, step (3) ("Until the route is built …"), says: "With no pending
+    // session the step prints `agents\tno agent upgrade pending`". A
+    // session list that cannot be read would print `not judged (…)`, and a
+    // successor that never advertises its endpoint `not available on this
+    // daemon (…)`. Both fail here.
+    assert_eq!(
+        handed_stdout.lines().find(|line| line.starts_with("agents\t")),
+        Some("agents\tno agent upgrade pending"),
         "{handed_stdout}"
     );
 

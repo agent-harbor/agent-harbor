@@ -3619,6 +3619,90 @@ them identically:
 
   `agent` is `claude-code` or `codex`. `native_session_id` is the agent's own session id (a Claude Code session id, a Codex thread id), as a lower-case hyphenated UUID. `continuation_id` is an optional client-chosen UUID: a repeated request with it answers the same continuation. Response `202 Accepted`: `{ "session_id": "…", "executor": "byo-…", "agent": "claude-code", "native_session_id": "4a0c…", "status": "queued" }`. Response `400` for a malformed request (a native id that is not such a UUID among them). Response `409` naming the executor when it is not one of the caller's connected executors, or does not advertise `sessions.resume` with `native` in its `sources` (an executor built before FSA7b), with the connected ones listed, or when `continuation_id` names another session. Response `503` as for `…/continuations/launch`.
 
+#### `POST /api/v1/upgrades/agents` (per-user daemon only)
+
+_Amendment (Live-Upgrades LU-M7). Approved by the operator (Zahary) on 2026-11-26 ("Approve as written"), via the manager agent-upgrades._ This asks the
+daemon to upgrade the agents of running sessions now, whatever their
+`[upgrades]` policy ([Live-Upgrades.md § CLI](../Live-Upgrades.md#cli)
+`ah upgrade <AGENT>…` and `apply` step (3)).
+
+Only the per-user daemon serves it, since only the daemon holds the runners'
+control connections. A hub and the hosted control plane answer `404`, and a
+daemon that predates the route does the same. The CLI reads a `404` as "this
+server cannot upgrade agents" and reports it per session; it is not a failure
+of the command.
+
+**Authorization** is that of the daemon's other mutating session routes
+(`POST /api/v1/sessions/{id}/stop`, `/pause`): the server's ordinary
+authentication, then each named session is resolved with the caller's tenant
+context (`require_tenant_session`).
+
+- A session of another tenant or user is not upgraded. With `sessions` the
+  request is answered `404` for it, as `stop` answers.
+- `agents` and `all` select only the caller's tenant's sessions.
+
+Request:
+
+```json
+{ "sessions": ["01J…"], "agents": ["claude"], "all": false, "mode": "asap" }
+```
+
+- **Selection.** Exactly one of `sessions`, `agents` or `all: true` names the
+  running sessions. `agents` matches the agent the daemon's own session row
+  names, never the agent-writable record. Any other combination is answered
+  `400`.
+- **`mode`** is `asap` (the default) or `now`. `now` is answered `400` by a
+  daemon whose build has no `PrepareUpgradeNow` frame. A daemon that has it
+  sends `PrepareUpgradeNow` only to runners that are not `runner_behind`. A
+  runner that is behind gets the `asap` request, and its entry carries
+  `now_unavailable: "runner_behind"`.
+
+Response `200`:
+
+```json
+{
+  "sessions": [
+    {
+      "id": "01J…",
+      "agent": "claude",
+      "outcome": "asked",
+      "from": "2.1.312",
+      "to": "2.1.320",
+      "agent_upgrade_state": "waiting_for_checkpoint"
+    }
+  ]
+}
+```
+
+There is one entry per selected running session. `agent_upgrade_state` is
+the session's state after the request (`waiting_for_checkpoint`, `upgrading`,
+or absent), so the CLI prints its line without a second read.
+
+`outcome` is one of:
+
+- `asked`: `PrepareUpgrade` (or `PrepareUpgradeNow`) was delivered to the
+  runner. This covers a session already `waiting_for_checkpoint` from an
+  earlier request: the runner prepares once per pending change, so asking
+  again is safe. It also covers a session showing `failed (<reason>)`:
+  `note_requested` clears that mark.
+- `current`: the daemon's recheck finds no other executable for a new launch
+  of the session's agent.
+- `unknown_agent`: the daemon cannot judge the session (no agent record, or an
+  agent it does not know), so nothing is asked.
+- `not_delivered`: sending failed (`send_prepare_upgrade` returned an error),
+  so the request is not recorded as asked (`note_request_undelivered`).
+- `already_upgrading`: the runner announced `RunnerReplacing` and its fence is
+  not closed (`UpgradeFrames::state` reads `Upgrading`). Nothing is sent.
+
+With `mode: now`, a runner that is `runner_behind` gets the `asap` request.
+Its entry reads `asked` with `now_unavailable: "runner_behind"`.
+
+An explicit request is not held back by the eager trigger's once-per-change
+rule, so it may ask again about a change whose upgrade was aborted or rolled
+back. Afterwards the change is recorded as asked, so the next eager tick
+does not repeat it. A request that was not delivered is not recorded as asked
+(`note_request_undelivered`).
+
 #### Paginated Event History
 
 Fast endpoint for the Task Details page — loads the most recent events first and supports lazy scroll-up loading.

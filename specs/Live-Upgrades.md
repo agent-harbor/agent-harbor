@@ -2684,6 +2684,57 @@ ah upgrade (<AGENT>… | --all | --session <SESSION_ID>…) [--asap | --now]
     LU-M4 and LU-M6 land, steps (2) and (3) print
     `viewers\tnot available in this build` and
     `agents\tnot available in this build` and do not fail the command.
+    (Step (3)'s lines are now those of the amendment below.)
+- _Amendment (LU-M7, Approved by the operator (Zahary) on 2026-11-26 ("Approve as written"), via the manager agent-upgrades):_ both forms reach the daemon
+  through `POST /api/v1/upgrades/agents`
+  ([REST-Service/API.md](REST-Service/API.md)).
+  - **Step (3) of `apply`** sends, under the policy in force for each session
+    (`--policy`, else `[upgrades]`), a request for the sessions whose agent
+    upgrade is pending and whose policy is `eager`. A pending session under
+    `new-sessions` is reported as `kept (new-sessions)` and not asked. The step
+    prints one `agents` line per pending session, with the outcome. It fails
+    only on `not_delivered`.
+    - A `404` from a server without the route (a hub, or a daemon that
+      predates it) prints `not available on this daemon` for each session, and
+      is not a failure.
+    - The step reads the sessions from the daemon step (1) left running,
+      through the REST endpoint its PID file advertises. After a hand-over,
+      the successor step (1) waited for may advertise the endpoint a moment
+      after it takes over the PID file, so the step waits for it, for at most
+      10 s. A daemon that advertises none by then prints one line,
+      `agents\tnot available on this daemon (<why>)`, as one without the route
+      does (its sessions cannot be listed, so there is no line per session),
+      and is not a failure.
+      _Amendment (review of lu-m7-step3, 2026-11-26, reported to the operator; not part of the approved text):_ so
+      does a PID file that cannot be read, and a daemon seen running that
+      exits during the wait. With no daemon running the step prints
+      `agents\tnot judged (no daemon runs)`: runners outlive their daemon, so
+      that is not "no session".
+    - A session whose upgrade is already under way prints its state
+      (`waiting for checkpoint`, `upgrading <from>→<to>`, § Display) in place
+      of a plan, whatever the policy, and is not asked again.
+      _Amendment (review of lu-m7-step3, 2026-11-26, reported to the operator; not part of the approved text):_ this
+      needs the daemon to carry the state (LU-M6 item 8); until then the plan
+      is printed.
+    - With `--json`, each session's entry names the policy in force
+      (`policy`; absent when it cannot be read) and where it came from
+      (`policy_source`: `flag` for `--policy`, `config` for `[upgrades]`).
+    - Until the route is built, an `eager` session prints
+      `eager: not asked (not available in this build)`, and a session whose
+      policy cannot be read prints `not asked (policy unreadable: <reason>)`.
+      With no pending session the step prints
+      `agents\tno agent upgrade pending`, and when the daemon's sessions cannot
+      be read, `agents\tnot judged (<why>)`. None of these fails the command.
+      _Amendment (review of lu-m7-step3, 2026-11-26, reported to the operator; not part of the approved text):_ the
+      `<why>` of that line reads
+      `the daemon's sessions could not be read: <reason>`.
+    - `apply`'s exit status speaks only for the steps that ran.
+  - **`ah upgrade <AGENT>…`** sends the named agents (or `--all`, or
+    `--session`) with `mode` `asap` or `now`. It prints one line per session.
+    With `now` it also prints the stop deadline and the outcome deadline
+    (`notify_wait_secs + fallback_wait_secs` plus 30 s, then plus 120 s; 180 s
+    and 300 s by default, § Stop and resume).
+
 - `ah upgrade <AGENT>…` (for example `ah upgrade claude codex`): LU-AREQ4
   ([OD-13](#od-13-what-upgrade-now-waits-for)). It upgrades every running session of the named agents (`--all`:
   of every agent), or the sessions given with `--session`, to the
