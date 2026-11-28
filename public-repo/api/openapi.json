@@ -16128,6 +16128,133 @@
           }
         }
       },
+      "InboxCursorAhead": {
+        "type": "object",
+        "description": "The targets of the next presses, if nothing changes in between (proposed,\n§ \"Fast Next and Prev\").",
+        "required": [
+          "next",
+          "prev",
+          "basedOn"
+        ],
+        "properties": {
+          "basedOn": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The `cursorVersion` these were computed at.",
+            "minimum": 0
+          },
+          "next": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The item ids the next presses of Next land on, at most\n[`INBOX_CURSOR_AHEAD`]; fewer when the walk has nowhere further to go."
+          },
+          "prev": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The same for Prev."
+          }
+        }
+      },
+      "InboxCursorMoveRequest": {
+        "type": "object",
+        "description": "The optional body of a cursor move (proposed, § \"Fast Next and Prev\").\nAn empty body is a move by the server's rules alone.",
+        "properties": {
+          "expectedVersion": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The `cursorVersion` the press was made against. In a burst of presses\nfrom one `ahead`, press *k* sends `ahead.basedOn + k - 1`, the version\nthe earlier presses leave.",
+            "minimum": 0
+          },
+          "landedOn": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The item id the front-end already switched to. When `expectedVersion`\nis current and the item is listed, the cursor lands on it, so the\nserver agrees with what the operator sees."
+          }
+        },
+        "additionalProperties": false
+      },
+      "InboxCursorMoveResponse": {
+        "type": "object",
+        "description": "The answer to `POST /api/v1/inbox/cursors/{name}/next` and `…/prev`.",
+        "required": [
+          "visitedDepth",
+          "cursorVersion",
+          "ahead"
+        ],
+        "properties": {
+          "ahead": {
+            "$ref": "#/components/schemas/InboxCursorAhead"
+          },
+          "cursorVersion": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "item": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxItem",
+                "description": "The item landed on, as `GET /api/v1/inbox` lists it; `null` when there\nwas nowhere to move, and then the cursor is unchanged."
+              }
+            ]
+          },
+          "visitedDepth": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "InboxCursorPosition": {
+        "type": "object",
+        "description": "Where a cursor is: on `GET /api/v1/inbox?cursor=<name>` and in a `changed`\nframe's `cursors`.",
+        "required": [
+          "name",
+          "visitedDepth",
+          "cursorVersion",
+          "ahead"
+        ],
+        "properties": {
+          "ahead": {
+            "$ref": "#/components/schemas/InboxCursorAhead"
+          },
+          "cursorVersion": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many moves it has made.",
+            "minimum": 0
+          },
+          "itemId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The item it is on, `null` when on none (never moved, or its item left\nthe inbox)."
+          },
+          "name": {
+            "type": "string",
+            "description": "The cursor's name."
+          },
+          "visitedDepth": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many items its visited stack holds.",
+            "minimum": 0
+          }
+        }
+      },
       "InboxDegradedServer": {
         "type": "object",
         "description": "A connected server missing from a merged inbox, and why.",
@@ -16296,6 +16423,17 @@
               {
                 "$ref": "#/components/schemas/InboxBackfill",
                 "description": "How far the server has come building the persisted wait state of the\nsessions it had before it kept one (`specs/REST-Service/API.md`\n§ Inbox, `specs/Session-Activity-States.md` § The wait state is kept\nper session): absent once every session has a complete row, and on a\nserver that keeps none. While present, the items list only the\nsessions whose wait is known."
+              }
+            ]
+          },
+          "cursor": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxCursorPosition",
+                "description": "The cursor named by `?cursor=<name>`, where it is and where the next\npresses go (`specs/REST-Service/API.md` § \"Inbox cursors\"). Absent\nwithout the parameter."
               }
             ]
           },

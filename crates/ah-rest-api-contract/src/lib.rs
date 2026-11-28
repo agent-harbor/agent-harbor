@@ -31,6 +31,7 @@ pub mod execution_profiles;
 pub mod fleet;
 pub mod fleet_balance;
 pub mod fleet_servers;
+pub mod inbox_cursors;
 pub mod inbox_events;
 pub mod link_map;
 pub mod llm_proxy;
@@ -92,6 +93,7 @@ pub use error::*;
 pub use execution_profiles::*;
 pub use fleet::*;
 pub use fleet_servers::*;
+pub use inbox_cursors::*;
 pub use inbox_events::*;
 pub use link_map::{
     LinkResolution, LinkSpan, LinkTarget, ResolvePathRequest, ResolvePathResponse, SPAN_ACTIVITY,
@@ -300,6 +302,10 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SpendApprovalErrorBody,
             SpendNextApprover,
             InboxResponse,
+            InboxCursorMoveRequest,
+            InboxCursorMoveResponse,
+            InboxCursorPosition,
+            InboxCursorAhead,
             InboxDegradedServer,
             InboxBackfill,
             CreateProposalRequest,

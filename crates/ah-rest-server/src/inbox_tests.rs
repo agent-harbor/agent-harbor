@@ -1192,6 +1192,7 @@ fn served(items: Vec<InboxItem>, next_change: Option<u64>) -> InboxResponse {
         degraded: Vec::new(),
         backfill: None,
         unknown: 0,
+        cursor: None,
     }
 }
 
