@@ -43,6 +43,10 @@
   - The hook's command line, read from =/proc/<pid>/cmdline= at 01:10 on
     2026-11-28: 32 =-p= packages, starting with the three named above.
   - The staged diff: one file, =crates/ah-rest-server/src/webui_assets.rs=.
+  - The same commit, retried on 2026-11-28 without =nice= under =timeout 3h=,
+    =MemoryMax=16G= and =CARGO_BUILD_JOBS=8=, was killed by the kernel's OOM
+    killer at the cap after 1 h 16 min (systemd: "16G memory peak",
+    =oom-kill=): the selection does not fit in 16 GB at 8 jobs either.
 
 * Related
 
