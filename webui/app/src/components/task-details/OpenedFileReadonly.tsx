@@ -34,9 +34,7 @@ export function OpenedFileReadonly(props: OpenedFileReadonlyProps): JSX.Element 
           {opened().line !== undefined ? `:${opened().line}` : ''}
         </span>
         <div class="flex items-center gap-2">
-          <span class="rounded bg-surface-hover px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-muted">
-            read-only
-          </span>
+          <span class="chip chip-neutral">read-only</span>
           <button
             type="button"
             class="rounded px-2 py-1 text-xs text-muted transition-colors hover:text-heading"

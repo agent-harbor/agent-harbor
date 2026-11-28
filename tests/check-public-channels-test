@@ -131,7 +131,11 @@ expect() {
   pass
 }
 # expect_only CHANNEL STATUS...: CHANNEL has STATUS and every other channel is OK
-CHANNELS="website github-release-repo downloads-macos-tarball downloads-macos-dmg downloads-linux-portable apt yum arch apk homebrew-tap-release homebrew-formula homebrew-cask install-script nixpkgs-fork"
+# The CLI-only Homebrew formula is retired (PKG-AREQ10): a current tap has no
+# formula and the probe prints no line for it. The recorded tap still had it,
+# so the recorded run has one more line, homebrew-formula (RETIRED).
+CHANNELS="website github-release-repo downloads-macos-tarball downloads-macos-dmg downloads-linux-portable apt yum arch apk homebrew-tap-release homebrew-cask install-script nixpkgs-fork"
+RECORDED_CHANNELS="website github-release-repo downloads-macos-tarball downloads-macos-dmg downloads-linux-portable apt yum arch apk homebrew-tap-release homebrew-formula homebrew-cask install-script nixpkgs-fork"
 # An optional fourth argument names a channel that reads the same fixtures
 # (the install script requests the same DMG URLs as downloads-macos-dmg) and so
 # has the same status.
@@ -156,11 +160,11 @@ run_probe 0.6.17
 if [ "$rc" -ne 1 ]; then fail "[$CASE] a repository with lagging channels must exit 1, got $rc"; else pass; fi
 if [ "$(printf '%s\n' "$out" | grep -c .)" -ne 14 ]; then fail "[$CASE] want exactly one line per channel (14), got: $out"; else pass; fi
 # the order is the table's order, website first (PKG-AREQ2)
-if [ "$(printf '%s\n' "$out" | awk -F' [|] ' '{ printf "%s ", $1 }' | sed 's/ $//')" != "$CHANNELS" ]; then
+if [ "$(printf '%s\n' "$out" | awk -F' [|] ' '{ printf "%s ", $1 }' | sed 's/ $//')" != "$RECORDED_CHANNELS" ]; then
   fail "[$CASE] channel order: $(printf '%s\n' "$out" | awk -F' [|] ' '{ printf "%s ", $1 }')"
 else pass; fi
 # every line has the documented shape
-if printf '%s\n' "$out" | grep -qvE '^[a-z0-9-]+ \| [^|]+ \| https://[^ |]+ \| (OK|LAGS|UNREADABLE|MACOS|INFO)(: .+)?$'; then
+if printf '%s\n' "$out" | grep -qvE '^[a-z0-9-]+ \| [^|]+ \| https://[^ |]+ \| (OK|LAGS|UNREADABLE|RETIRED|MACOS|INFO)(: .+)?$'; then
   fail "[$CASE] a line does not match '<channel> | <version> | <url> | <STATUS>[: detail]'"
 else pass; fi
 expect website UNREADABLE "not found" "HTTP 404 anonymously"
@@ -170,27 +174,33 @@ expect github-release-repo INFO "not found" "HTTP 404"
 expect downloads-macos-tarball OK 0.6.17
 expect downloads-macos-dmg OK 0.6.17
 expect downloads-linux-portable OK 0.6.17
-expect apt LAGS 0.6.17 "agent-harbor=1.0, agent-harbor-fs=1.0"
-expect yum LAGS 0.6.17 "agent-harbor=1.0, agent-harbor-fs=1.0"
+# The version found is agent-harbor's, the key package since BPP-M2p: the
+# stale 1.0 one outranks the release. Each repository also still carries the
+# retired agent-harbor-cli (PKG-AREQ10), which LAGS outranks in the status.
+expect apt LAGS 1.0 "agent-harbor=1.0, agent-harbor-fs=1.0"
+expect apt LAGS 1.0 "carries the retired agent-harbor-cli=0.6.17 (PKG-AREQ10)"
+expect yum LAGS 1.0 "agent-harbor=1.0, agent-harbor-fs=1.0"
+expect yum LAGS 1.0 "carries the retired agent-harbor-cli=0.6.17"
 expect arch UNREADABLE "not found" "HTTP 404"
-expect apk OK 0.6.17
+expect apk RETIRED 0.6.17 "carries the retired agent-harbor-cli=0.6.17 (PKG-AREQ10)"
 expect homebrew-tap-release OK 0.6.17
-expect homebrew-formula OK 0.6.17
+expect homebrew-formula RETIRED 0.6.17 "agent-harbor/homebrew-tap must delete Formula/agent-harbor.rb"
 expect homebrew-cask UNREADABLE "not found" "HTTP 404"
 expect install-script MACOS 0.6.17 "PKG-AREQ4"
 expect nixpkgs-fork LAGS 0.6.16 "serves 0.6.16"
 if grep -q 'github-release-repo' <<<"$err"; then
   fail "[$CASE] the internal release repository must not appear in the failure summary: $err"
 else pass; fi
-if ! grep -q 'not current: website(UNREADABLE) apt(LAGS) yum(LAGS) arch(UNREADABLE) homebrew-cask(UNREADABLE) install-script(MACOS) nixpkgs-fork(LAGS)' <<<"$err"; then
+if ! grep -q 'not current: website(UNREADABLE) apt(LAGS) yum(LAGS) arch(UNREADABLE) apk(RETIRED) homebrew-formula(RETIRED) homebrew-cask(UNREADABLE) install-script(MACOS) nixpkgs-fork(LAGS)' <<<"$err"; then
   fail "[$CASE] the summary on stderr must name every channel that is not current: $err"
 else pass; fi
 # the same bytes against the next version: every readable channel lags
 CASE="recorded-next-version"
 run_probe v0.6.18
-for c in apt yum apk homebrew-tap-release homebrew-formula nixpkgs-fork; do
+for c in apt yum apk homebrew-tap-release nixpkgs-fork; do
   expect "$c" LAGS "" ""
 done
+expect homebrew-formula RETIRED
 expect arch UNREADABLE "" "HTTP 404"
 CASE=recorded
 
@@ -201,7 +211,7 @@ scenario current
 run_probe 0.6.17
 if [ "$rc" -ne 0 ]; then fail "[$CASE] want exit 0, got $rc: $out"; else pass; fi
 for c in $CHANNELS; do expect "$c" OK; done
-if ! grep -q 'all 14 channels serve v0.6.17' <<<"$err"; then fail "[$CASE] success summary missing: $err"; else pass; fi
+if ! grep -q 'all 13 channels serve v0.6.17' <<<"$err"; then fail "[$CASE] success summary missing: $err"; else pass; fi
 # website is checked first and reports the releases link it followed
 if [ "$(printf '%s\n' "$out" | head -n 1 | cut -d' ' -f1)" != website ]; then fail "[$CASE] the website must be probed first"; else pass; fi
 # the version argument may be given with or without "v"
@@ -313,12 +323,12 @@ lag_case downloads-linux-portable "latest alias is not v0.6.17"
 scenario lag-apt
 sub "$APT_BODY" 's/^Version: 0:0\.6\.17-1$/Version: 0:0.6.16-1/'
 lag_case apt "agent-harbor-ai-tools=0.6.16"
-if [ "$(field apt 2)" != "0.6.16" ]; then fail "[lagging apt] version found is agent-harbor-cli's"; else pass; fi
+if [ "$(field apt 2)" != "0.6.16" ]; then fail "[lagging apt] version found is agent-harbor's"; else pass; fi
 
-scenario lag-apt-missing-cli
+scenario lag-apt-missing-key
 # the key package gone altogether
-awk 'BEGIN{RS="";ORS="\n\n"} !/Package: agent-harbor-cli/' "${W}/${APT_BODY}" >"${W}/apt.tmp" && mv "${W}/apt.tmp" "${W}/${APT_BODY}"
-lag_case apt "agent-harbor-cli absent"
+awk 'BEGIN{RS="";ORS="\n\n"} $0 !~ /(^|\n)Package: agent-harbor(\n|$)/' "${W}/${APT_BODY}" >"${W}/apt.tmp" && mv "${W}/apt.tmp" "${W}/${APT_BODY}"
+lag_case apt "agent-harbor absent"
 
 scenario lag-yum
 zst_edit "$YUM_PRIMARY" 's/ver="0\.6\.17"/ver="0.6.16"/g'
@@ -326,20 +336,16 @@ lag_case yum "0.6.16"
 
 scenario lag-arch
 retar_edit "$ARCH_BODY" 's/0:0\.6\.17-1/0:0.6.16-1/g'
-lag_case arch "agent-harbor-cli=0.6.16"
+lag_case arch "agent-harbor=0.6.16"
 
 scenario lag-apk
 retar_edit "$APK_BODY" 's/^V:0\.6\.17-r1/V:0.6.16-r1/'
-lag_case apk "agent-harbor-cli=0.6.16"
+lag_case apk "agent-harbor=0.6.16"
 
 scenario lag-tap-release
 redirect_head "$TAP_HEAD" v0.6.16
 lag_case homebrew-tap-release "serves 0.6.16"
 
-scenario lag-formula
-sub "$FORMULA_BODY" 's/RELEASE_VERSION = "0\.6\.17"/RELEASE_VERSION = "0.3.19"/'
-lag_case homebrew-formula "serves 0.3.19"
-if [ "$(field homebrew-formula 2)" != "0.3.19" ]; then fail "[lagging formula] version found"; else pass; fi
 
 scenario lag-cask
 sub "$CASK_BODY" 's/version "0\.6\.17"/version "0.6.16"/'
@@ -414,8 +420,8 @@ info_case() { # info_case CHANNEL DETAIL-SUBSTRING (every other channel OK, exit
     expect "$c" OK
   done
   if [ "$rc" -ne 0 ]; then fail "[$CASE] an INFO row must not fail the run, got exit $rc: $out"; else pass; fi
-  if ! grep -q 'all 13 channels serve v0.6.17 (1 informational row' <<<"$err"; then
-    fail "[$CASE] the summary must count 13 public channels and 1 informational row: $err"
+  if ! grep -q 'all 12 channels serve v0.6.17 (1 informational row' <<<"$err"; then
+    fail "[$CASE] the summary must count 12 public channels and 1 informational row: $err"
   else pass; fi
 }
 
@@ -524,13 +530,10 @@ scenario un-tap-release
 drop "$TAP_HEAD"
 unreadable_case homebrew-tap-release "no fixture for HEAD"
 
-scenario un-formula-noversion
-printf 'class AgentHarbor < Formula\nend\n' >"${W}/${FORMULA_BODY}"
-unreadable_case homebrew-formula "no RELEASE_VERSION"
-
+# A formula that cannot be read is not known to be gone.
 scenario un-formula-missing
-drop "$FORMULA_BODY"
-unreadable_case homebrew-formula "no fixture body for GET"
+drop "$FORMULA_HEAD"
+unreadable_case homebrew-formula "no fixture for GET"
 
 scenario un-cask-404
 printf 'HTTP/2 404 \n' >"${W}/${CASK_HEAD}"
@@ -560,6 +563,62 @@ scenario un-nix-noversion
 printf '{ stdenv }: stdenv.mkDerivation { pname = "x"; }\n' >"${W}/${NIX_BODY}"
 unreadable_case nixpkgs-fork "no version attribute"
 
+# --- 4b. PKG-AREQ10: the retired CLI-only package and formula ---------------
+# Each channel that still serves one of them is RETIRED, and only it; the run
+# fails. The recorded indexes and tap carried both.
+
+retired_case() { # retired_case CHANNEL DETAIL
+  CASE="retired $1"
+  run_probe 0.6.17
+  expect_only "$1" RETIRED "$2"
+}
+
+scenario retired-apt
+cp "${recorded}/${APT_BODY}" "${W}/${APT_BODY}"
+sub "$APT_BODY" 's/^Version: 1\.0$/Version: 0:0.6.17-1/'
+retired_case apt "carries the retired agent-harbor-cli=0.6.17 (PKG-AREQ10)"
+if [ "$(field apt 2)" != "0.6.17" ]; then fail "[retired apt] version found must be agent-harbor's"; else pass; fi
+
+scenario retired-yum
+cp "${recorded}/${YUM_PRIMARY}" "${W}/${YUM_PRIMARY}"
+zst_edit "$YUM_PRIMARY" 's/ver="1\.0"/ver="0.6.17"/g'
+retired_case yum "carries the retired agent-harbor-cli=0.6.17"
+
+scenario retired-arch
+cp "${recorded}/${ARCH_TGZ_BODY}" "${W}/${ARCH_TGZ_BODY}"
+cp "${W}/${ARCH_TGZ_BODY}" "${W}/${ARCH_BODY}"
+retired_case arch "carries the retired agent-harbor-cli=0.6.17"
+
+scenario retired-apk
+cp "${recorded}/${APK_BODY}" "${W}/${APK_BODY}"
+retired_case apk "carries the retired agent-harbor-cli=0.6.17"
+
+# The retired package does not hide a lag, and takes no part in it.
+scenario retired-and-lagging-apk
+cp "${recorded}/${APK_BODY}" "${W}/${APK_BODY}"
+retar_edit "$APK_BODY" 's/^V:0\.6\.17-r1/V:0.6.16-r1/'
+CASE="retired-and-lagging apk"
+run_probe 0.6.17
+expect apk LAGS 0.6.16 "carries the retired agent-harbor-cli=0.6.16"
+
+scenario retired-formula
+cp "${recorded}/${FORMULA_BODY}" "${W}/${FORMULA_BODY}"
+cp "${recorded}/${FORMULA_HEAD}" "${W}/${FORMULA_HEAD}"
+CASE="retired formula"
+run_probe 0.6.17
+expect homebrew-formula RETIRED 0.6.17 "the CLI-only formula is retired in favour of the cask (PKG-AREQ10)"
+for c in $CHANNELS; do expect "$c" OK; done
+if [ "$rc" -ne 1 ]; then fail "[$CASE] exit status: want 1, got $rc"; else pass; fi
+if ! grep -q 'not current: homebrew-formula(RETIRED)' <<<"$err"; then fail "[$CASE] summary: $err"; else pass; fi
+
+# A formula without a version is still the retired formula.
+scenario retired-formula-noversion
+printf 'HTTP/2 200 \ncontent-type: text/plain; charset=utf-8\n' >"${W}/${FORMULA_HEAD}"
+printf 'class AgentHarbor < Formula\nend\n' >"${W}/${FORMULA_BODY}"
+CASE="retired formula without a version"
+run_probe 0.6.17
+expect homebrew-formula RETIRED "not found"
+
 # --- 5. PKG-AREQ4: no Intel macOS entry, the website says Apple Silicon -------
 
 macos_case() { # macos_case CHANNEL DETAIL
@@ -583,10 +642,6 @@ macos_case downloads-macos-dmg "Intel build offered at ${PC_DOWNLOADS_URL}/macos
 scenario mac-tarball-intel
 sub "$HEAD_INTEL_TAR" 's|^HTTP/2 404|HTTP/2 200|'
 macos_case downloads-macos-tarball "Intel build offered at ${PC_DOWNLOADS_URL}/macos/v0.6.17/ah-macos-x86_64.tar.gz"
-
-scenario mac-formula-intel
-sub "$FORMULA_BODY" 's/X86_64_SHA256 = ""/X86_64_SHA256 = "0123abcd"/'
-macos_case homebrew-formula "x86_64 (Intel) macOS checksum"
 
 scenario mac-cask-intel
 printf 'cask "agent-harbor" do\n  version "0.6.17"\n  sha256 arm: "aa", intel: "bb"\n  url "https://example.invalid/AgentHarbor-#{version}-x86_64.dmg"\nend\n' >"${W}/${CASK_BODY}"
@@ -717,10 +772,18 @@ check "pc_last_header_block drops the proxy CONNECT response" bash -c '
 check "recorded headers carry no cookie" bash -c '! grep -rilE "set-cookie|_gh_sess" "$1"' _ "$recorded"
 check "pc_packages_verdict takes the highest version per package" bash -c '
   source "$1"
-  got="$(printf "a\t1.0\na\t0.6.17\ncli\t0.6.17\n" | pc_packages_verdict 0.6.17 cli)"
+  got="$(printf "a\t1.0\na\t0.6.17\nkey\t0.6.17\n" | pc_packages_verdict 0.6.17 key)"
   [ "$got" = "$(printf "0.6.17\tLAGS\thighest version differs from 0.6.17: a=1.0")" ] || exit 1
-  got="$(printf "a\t0.6.17\ncli\t0.6.17\n" | pc_packages_verdict 0.6.17 cli)"
+  got="$(printf "a\t0.6.17\nkey\t0.6.17\n" | pc_packages_verdict 0.6.17 key)"
   [ "$got" = "$(printf "0.6.17\tOK\t-")" ]' _ "${root}/scripts/lib/public-channels.sh"
+check "pc_packages_verdict reports a retired package as RETIRED, outside the version comparison" bash -c '
+  source "$1"
+  got="$(printf "key\t0.6.17\nold\t0.3.0\n" | pc_packages_verdict 0.6.17 key old)"
+  [ "$got" = "$(printf "0.6.17\tRETIRED\tcarries the retired old=0.3.0 (PKG-AREQ10)")" ] || exit 1
+  got="$(printf "key\t0.6.16\nold\t0.6.17\n" | pc_packages_verdict 0.6.17 key old)"
+  [ "$got" = "$(printf "0.6.16\tLAGS\thighest version differs from 0.6.17: key=0.6.16; carries the retired old=0.6.17 (PKG-AREQ10)")" ] || exit 1
+  got="$(printf "old\t0.6.17\n" | pc_packages_verdict 0.6.17 key old)"
+  [ "$got" = "$(printf -- "-\tLAGS\thighest version differs from 0.6.17: key absent; carries the retired old=0.6.17 (PKG-AREQ10)")" ]' _ "${root}/scripts/lib/public-channels.sh"
 check "the library never calls exit and sets no shell options" bash -c '! grep -nE "^[[:space:]]*(exit|set -[a-z])" "$1"' _ "${root}/scripts/lib/public-channels.sh"
 
 # --- result ------------------------------------------------------------------

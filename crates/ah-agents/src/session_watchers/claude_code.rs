@@ -55,7 +55,8 @@ use uuid::Uuid;
 use super::{
     DEFAULT_POLL_INTERVAL, EntryParseFailures, IgnoredRecordReason, IncrementalJsonlParser,
     ParentChainGate, SessionEntryType, SessionFileEvent, SessionFileWatcher, SessionWatcherError,
-    SessionWatcherResult, WatchStart, byte_offset_reached_end, reopen_session_file_if_size_changed,
+    SessionWatcherResult, TailWake, WatchStart, byte_offset_reached_end,
+    reopen_session_file_if_size_changed,
 };
 
 // Re-export Claude session entry types for parsing
@@ -495,6 +496,9 @@ pub struct ClaudeCodeSessionWatcher {
     /// one-shot read does not depend on how fast the watcher runs (a starved
     /// watcher on a loaded host). Always zero outside those tests.
     read_pause: Duration,
+    /// How the watch loop waits at the end of the file for more
+    /// ([`SessionFileWatcher::set_tail_wake`]).
+    tail_wake: TailWake,
     /// Shutdown signal sender (used to stop the background task)
     shutdown_tx: Option<mpsc::Sender<()>>,
 }
@@ -530,6 +534,7 @@ impl ClaudeCodeSessionWatcher {
             parse_failures: EntryParseFailures::new(),
             complete_read: false,
             read_pause: Duration::ZERO,
+            tail_wake: TailWake::polling(),
             shutdown_tx: None,
         }
     }
@@ -1073,6 +1078,7 @@ impl ClaudeCodeSessionWatcher {
             parse_failures: Arc::clone(&self.parse_failures),
             complete_read: self.complete_read,
             read_pause: self.read_pause,
+            tail_wake: self.tail_wake.clone(),
             shutdown_tx: None,
         }
     }
@@ -1130,7 +1136,7 @@ impl ClaudeCodeSessionWatcher {
                         "ClaudeCodeSessionWatcher: File not found, waiting: {}",
                         session_path.display()
                     );
-                    tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+                    watcher.tail_wake.wait().await;
                 }
                 Err(e) => {
                     warn!(
@@ -1274,7 +1280,14 @@ impl ClaudeCodeSessionWatcher {
                             error
                         ),
                     }
-                    tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+                    // A record held for a parent is released by the clock
+                    // ([`ParentChainGate::release_expired`]) at the top of
+                    // the loop: while one is held the wait is a poll.
+                    if gate.held_count() > 0 {
+                        watcher.tail_wake.wait_at_most(DEFAULT_POLL_INTERVAL).await;
+                    } else {
+                        watcher.tail_wake.wait().await;
+                    }
                 }
                 Ok(bytes_read) => {
                     let data = &buffer[..bytes_read];
@@ -1346,6 +1359,9 @@ impl ClaudeCodeSessionWatcher {
 /// [`super::signal_watch_task_stop`].
 impl Drop for ClaudeCodeSessionWatcher {
     fn drop(&mut self) {
+        if self.shutdown_tx.is_some() {
+            self.tail_wake.interrupt();
+        }
         super::signal_watch_task_stop(&self.running, &mut self.shutdown_tx);
     }
 }
@@ -1418,6 +1434,7 @@ impl SessionFileWatcher for ClaudeCodeSessionWatcher {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(()).await;
         }
+        self.tail_wake.interrupt();
 
         debug!(
             "ClaudeCodeSessionWatcher: Stopped watching {}",
@@ -1452,6 +1469,10 @@ impl SessionFileWatcher for ClaudeCodeSessionWatcher {
 
     fn prepare_complete_read(&mut self) {
         self.complete_read = true;
+    }
+
+    fn set_tail_wake(&mut self, wake: TailWake) {
+        self.tail_wake = wake;
     }
 
     /// Every byte has been parsed, whatever the causal gate still holds:

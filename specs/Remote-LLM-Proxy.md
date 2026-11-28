@@ -316,6 +316,7 @@ only once every OpenAI account is really exhausted.
 | ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | This file                                                                          | Requirements, the proxy service, the decision index, the key integration tests                                                                             |
 | [Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md)                       | Per agent and launch path, what the proxy serves; the gaps G1-G14 against RLP-AREQ1; the evidence E1-E18                                                   |
+| [Remote-LLM-Proxy-Usage-Metrics.md](Remote-LLM-Proxy-Usage-Metrics.md)             | Token counts by type, list-price dollars and rate-limit headroom as Prometheus series (RUM-AREQ1-5); proposed                                              |
 | [Remote-LLM-Proxy-Trust.md](Remote-LLM-Proxy-Trust.md)                             | Device proxy tokens, CA distribution and the name constraints a device accepts, CA trust and key custody (RLP-AREQ2-4); decisions Q11, Q26, Q28-Q30, Q62   |
 | [Remote-LLM-Proxy-Launch.md](Remote-LLM-Proxy-Launch.md)                           | `ah <agent>` in remote mode: the device relay, per-agent scope, refusals, guests (RLP-AREQ5); Q31, Q63-Q66                                                 |
 | [Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md)                 | Single-holder ownership of rotating logins: the holder record, the proxy's refresh and journal, failure codes; decisions Q10, Q17, Q21, Q23, Q24           |
@@ -570,8 +571,8 @@ response time, tokens, credential and rate-limit wait), `backends` (per
 
 Every metric is prefixed `ah_llm_proxy_`. Labels are agent names, account
 names, window kinds and scopes, request outcomes, health states, switch
-reasons, shim outcomes, pass-on causes, backend names and the closed
-selection, admission and limit-event sets below; no token, token
+reasons, shim outcomes, pass-on causes, backend names, cold-cache causes
+and turn classes, and the closed selection, admission and limit-event sets below; no token, token
 digest, credential, device id or capture session id is exported.
 
 | Metric                                                                                                                                                                                                                                                        | Type           | Served by    |
@@ -596,11 +597,18 @@ digest, credential, device id or capture session id is exported.
 | `limits_passed_on_total{agent,cause}`                                                                                                                                                                                                                         | counter        | serve-remote |
 | `account_unspent_limit_loss_ratio_total{agent,account,window,cause}`, `account_windows_ended_total{agent,account,window,outcome}` (LOSS-AREQ1)                                                                                                                | counter        | serve-remote |
 | `account_unspent_ratio{agent,account,window}`, `account_hours_to_reset{agent,account,window}` (LOSS-AREQ2)                                                                                                                                                    | gauge          | serve-remote |
+| `cold_cache_turns_total{agent,account,cause}`, `cold_cache_write_tokens_total{agent,account,cause}`, `cold_cache_loss_input_token_equivalents_total{agent,account,cause}` (LOSS-AREQ3; absent until the first cold turn)                                      | counter        | serve-remote |
+| `cold_cache_classified_turns_total{class}` (LOSS-AREQ4; the seven classes from the first scrape)                                                                                                                                                              | counter        | serve-remote |
 | `ingest_buffer_entries`; `ingest_dropped_total`, `ingest_rejected_total`                                                                                                                                                                                      | gauge; counter | serve-remote |
 | `token_verifier_last_good_tokens`; `token_verifier_stale_acceptances_total` (decision Q117)                                                                                                                                                                   | gauge; counter | serve-remote |
 | `ca_not_after_timestamp_seconds`                                                                                                                                                                                                                              | gauge          | serve-remote |
 | `prepared_sessions`, `prompt_tokens_total`, `completion_tokens_total`                                                                                                                                                                                         | gauge; counter | proxy        |
 | `backend_healthy{backend}`, `backend_circuit_open{backend}`, `backend_active_requests{backend}`                                                                                                                                                               | gauge          | proxy        |
+
+The usage families (`usage_tokens_total`, `usage_reasoning_tokens_total`, `usage_exchanges_total`,
+`usage_list_price_cost_usd_total`, `usage_unpriced_exchanges_total`, `account_ratelimit_*`) are specified in
+[Remote-LLM-Proxy-Usage-Metrics.md](Remote-LLM-Proxy-Usage-Metrics.md) and exported since EWS12
+([Usage metrics](#usage-metrics) below).
 
 The names follow the Prometheus naming practice
 (<https://prometheus.io/docs/practices/naming/>): base units (seconds, not
@@ -636,7 +644,9 @@ ordering by weekly reset changed which account was chosen and `false` otherwise
 name every other family carries; the family adds no other free text. Counters
 start again at zero with a restart. The latest binding of each account is also
 kept in the proxy host's store file `account-bindings.json`, which
-`ah credentials status` reads on that host; it is not a field of any API payload.
+`ah credentials status` reads on that host and from which the host uploads each
+account's latest record to the hub with its limit batches (EWS10,
+`specs/Account-Limits-Dashboard.md` § "Push: every collection point to the hub").
 
 The RLP-AREQ7 series exist only while they say something. `account_health_cause`
 has one sample, `1`, for the cause of an account's current unhealthy mark
@@ -703,24 +713,33 @@ session id, prompt, model or path.
   not openings, and named, affinity and associated bindings are bound without
   admission (`MAS-INV5`) and not counted. `deferred` is the
   `409 remote_proxy_admission_deferred` answer, with `cause` `five_hour` or
-  `weekly` from its wait. `overridden` is a binding as `five_hour_override` (`cause` the
-  override's window), or a `load_fallback` binding of an account at or above its
-  cap, with `cause` `max_concurrent`: the path on which the cap is not enforced.
+  `weekly` from its wait, or `max_concurrent` for the `concurrency_cap` wait of an
+  opening whose every account is at its bound. `overridden` is a binding as
+  `five_hour_override` or `weekly_override` (`cause` the override's window), a
+  binding as `cap_override` (`cause` `max_concurrent`, the fail-safe cap it goes
+  above), or a `load_fallback` binding of an account at or above its cap, with
+  `cause` `max_concurrent`.
   `unavailable` is a binding whose account's gate could not decide (`cause` its
   window), `admitted` one the gate admitted (`cause` `none`), and `denied` an
-  opening refused with no account and no wait (`cause` `max_concurrent` when every
-  candidate past the hard exclusions was at its bound, `other` otherwise).
-  `entitlement_unknown` belongs to the closed set and is exported at `0`; no code
-  path produces it yet.
+  unnamed opening refused with no account and no wait (`cause` `max_concurrent`
+  when every candidate past the hard exclusions was at its bound, `other`
+  otherwise). A `load_fallback` binding below the cap (every candidate limited or
+  backed off) is `overridden` with `cause` `other`. Two pairs belong to the closed
+  set and are exported at `0` although no code path produces them yet:
+  `entitlement_unknown` (no entitlement check refuses an account today), and
+  `denied` with `max_concurrent` (an opening whose candidates are all at their cap
+  is bound as `cap_override` or waits, so the cap never refuses one).
 - `account_max_concurrent_sessions{agent,account}` is the per-account cap in
   force: the bound the admission stage applied at the account's latest selection,
-  else the configured `max-concurrent-per-account`, so
+  else the configured `max-concurrent-per-account`, for every account the proxy
+  host serves, so
   `account_live_sessions > on (agent, account) account_max_concurrent_sessions`
   finds accounts over their cap.
   `account_over_cap_bindings_total{agent,reason}` counts a new binding made while
-  the account's live sessions were already at or above that cap, by the binding's
-  `reason` (the `account_bindings_total` spelling), which shows how an account
-  goes over its cap.
+  the account's live sessions on this proxy host (the sessions
+  `account_live_sessions` counts) were already at or above that cap, by the
+  binding's `reason` (the `account_bindings_total` spelling, every reason exported
+  at `0`), which shows how an account goes over its cap.
 - `account_limit_events_total{agent,window,cause}` counts one event when an
   account's window goes from not limited to limited (a provider `429` that marks
   it, or a header reading whose status becomes `limited`; the repeats while it
@@ -729,18 +748,62 @@ session id, prompt, model or path.
   from the sessions live on the account at that instant: `placed` when at least
   one of them was bound by Agent Harbor's choice (`policy`, `only_account`,
   `load_fallback`, `switched`, `session_affinity`, `native_session_affinity`,
-  `associated_account`), `forced` when all of them are bound as `named` or
-  `five_hour_override` (the two forced launches `MAS-AREQ2`'s measure lists),
+  `associated_account`), `forced` when all of them are bound as `named` or as an
+  override, `five_hour_override`, `weekly_override` or `cap_override` (the named
+  account and the explicit override after a warning that `MAS-AREQ2`'s measure
+  lists; the two later overrides are launched with a warning as the first is),
   `outside` when none is live (spending outside Agent Harbor). Affinity and
   associated bindings count as placed because they continue a placement Agent
   Harbor made or follow its repository policy; counting them as forced would make
-  the selection look better in the measure that audits it.
+  the selection look better in the measure that audits it. A request detoured to
+  the account (decision Q95) counts as one placed session on it. Only account-wide
+  windows count (a scoped window, one model's, does not hold the account back),
+  and the overage window never does: a successful response to an account without
+  extra usage carries `-overage-status: rejected`, which says extra usage is not
+  available, not that the account is limited. The sessions are mapped to accounts as `account_live_sessions` maps them.
+  The proxy sees a limit only in the answer to a request, whose session is then
+  live, so `outside` is exported at `0` and stays there while the proxy is the
+  only observer; spending outside Agent Harbor is measured elsewhere.
 - `account_weekly_limit_interrupted_sessions_total{agent,account,five_hour_state}`
   adds, when an account's account-wide weekly window enters a limit, the number of
   sessions live on the account at that instant. `five_hour_state` (`present`,
   `absent`, `unknown`; AL48-SEL) is read at the same instant from the limit
   snapshot the selection reads, so `MAS-AREQ9`'s population is the selector
   `five_hour_state="absent"`.
+
+#### Usage metrics
+
+The tokens, list-price dollars and coverage of the traffic the proxy relays are
+specified in [Remote-LLM-Proxy-Usage-Metrics.md](Remote-LLM-Proxy-Usage-Metrics.md)
+(RUM-AREQ1 to RUM-AREQ5); the families exported so far (milestone EWS12) are:
+
+- `usage_tokens_total{agent,provider,account,model,type}` (RUM-AREQ1, EWS12 S1);
+- `usage_reasoning_tokens_total{agent,provider,account,model}` (RUM-AREQ1, EWS12 S1);
+- `usage_exchanges_total{agent,provider,account,model,usage}` (RUM-AREQ2, EWS12 S1),
+  which also counts, as `absent`, each fault answer the proxy replays or detours,
+  under the account that attempt was sent on.
+- `usage_list_price_cost_usd_total{agent,provider,account,model,source}` (RUM-AREQ3,
+  EWS12 S2): the API-equivalent list price, `source` `provider_reported` (the
+  provider's own `usage.cost`) or `price_table`, computed by the function the session
+  viewer's `request_cost` uses;
+- `usage_unpriced_exchanges_total{agent,provider,account,model}` (RUM-AREQ3, EWS12 S2):
+  exchanges with usage that cannot be priced, which add no dollar.
+- `account_ratelimit_limit`, `account_ratelimit_remaining` and
+  `account_ratelimit_reset_timestamp_seconds{agent,account,resource}` (RUM-AREQ4,
+  EWS12 S3): gauges of the headroom an API-key account's provider reports
+  (`anthropic-ratelimit-<resource>-*`, `x-ratelimit-*-<resource>`), `resource` in
+  `requests`, `tokens`, `input_tokens`, `output_tokens`, from its latest response; a
+  subscription account's unified windows set none (they are
+  `account_window_*`), so the family is empty on a fleet of subscription accounts.
+
+The two rare series (`usage_unpriced_exchanges_total` and the `provider_reported`
+dollars) are exported at `0` for every account served and every allow-listed model
+of its provider from the first scrape; the others are created at their first
+increment.
+
+`agent` and `account` are written as every `account_*` family writes them, and
+`model` is an id of the price table's section of the exchange's provider, else
+`other` (RUM-AREQ5).
 
 ## Decisions
 
@@ -870,6 +933,7 @@ in the file named.
 | Q116 | A fault body is classified on its decoded content (gzip, deflate, br, zstd, stacked); the agent gets the bytes unchanged                                    | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
 | Q117 | Operator decisions, 2026-11-10: an unanswered introspection keeps a token's last good answer (kept across restarts); only a server answer ends it           | [LLM-Request-Capture.md § Hub outages](LLM-Request-Capture.md#device-token-hub-outages)          |
 | Q118 | An unnamed session whose account is removed or inactive is moved to another; the relay passes on its re-registration refusal, backing off to 5 min          | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
+| Q127 | An ACP client's `codex-acp` (Q96) carries the user's hook trust as Q101 does, in the bridge's `CODEX_CONFIG` object; not the deprecated bridge              | [Placeholder logins § Decisions](Remote-LLM-Proxy-Placeholder-Logins.md#decisions)               |
 
 ## Open Questions
 

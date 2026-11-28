@@ -23,6 +23,8 @@
 //! - `amp` - Amp agent
 //! - `grok-build` - Grok Build CLI agent
 //! - `muse` - Meta Muse Code CLI agent
+//! - `zcode` - Z.ai ZCode CLI agent
+//! - `minimax-code` - MiniMax Code CLI agent (`mcode`)
 //! - `windsurf` - Windsurf agent
 //!
 //! # Sandbox Enforcement
@@ -111,6 +113,7 @@ pub use ah_extensions as ah_extras;
 
 // `<agent> --version` probing for version-stamped session formats
 pub mod installed_version;
+pub mod version_probe_cache;
 
 // Claude Code session writer
 pub mod claude_code;
@@ -305,6 +308,19 @@ pub mod grok;
 
 #[cfg(feature = "muse")]
 pub mod muse;
+
+#[cfg(feature = "zcode")]
+pub mod zcode;
+
+// ZCode session writer
+#[cfg(feature = "zcode")]
+pub mod zcode_session;
+
+#[cfg(feature = "minimax-code")]
+pub mod minimax_code;
+
+#[cfg(feature = "minimax-code")]
+pub mod minimax_code_session;
 
 pub mod antigravity;
 pub mod antigravity_gui;
@@ -519,6 +535,17 @@ pub fn muse() -> muse::MuseAgent {
     muse::MuseAgent::new()
 }
 
+#[cfg(feature = "zcode")]
+pub fn zcode() -> zcode::ZcodeAgent {
+    zcode::ZcodeAgent::new()
+}
+
+/// Create a MiniMax Code agent executor
+#[cfg(feature = "minimax-code")]
+pub fn minimax_code() -> minimax_code::MinimaxCodeAgent {
+    minimax_code::MinimaxCodeAgent::new()
+}
+
 pub fn antigravity() -> antigravity::AntiGravityAgent {
     antigravity::AntiGravityAgent::new()
 }
@@ -584,6 +611,12 @@ pub fn agent_by_name(name: &str) -> Option<Box<dyn AgentExecutor>> {
         #[cfg(feature = "muse")]
         "muse" => Some(Box::new(muse::MuseAgent::new())),
 
+        #[cfg(feature = "zcode")]
+        "zcode" => Some(Box::new(zcode::ZcodeAgent::new())),
+
+        #[cfg(feature = "minimax-code")]
+        "minimax-code" | "mcode" => Some(Box::new(minimax_code::MinimaxCodeAgent::new())),
+
         "agy" => Some(Box::new(antigravity::AntiGravityAgent::new())),
         "antigravity" => {
             let home =
@@ -645,6 +678,12 @@ pub fn available_agents() -> Vec<&'static str> {
 
         #[cfg(feature = "muse")]
         agents.push("muse");
+
+        #[cfg(feature = "zcode")]
+        agents.push("zcode");
+
+        #[cfg(feature = "minimax-code")]
+        agents.push("minimax-code");
 
         agents.push("agy");
         agents.push("antigravity");
@@ -828,6 +867,10 @@ mod tests {
             "grok",
             #[cfg(feature = "muse")]
             "muse",
+            #[cfg(feature = "zcode")]
+            "zcode",
+            #[cfg(feature = "minimax-code")]
+            "minimax-code",
             #[cfg(feature = "opencode")]
             "opencode",
             #[cfg(feature = "amp")]
@@ -1179,6 +1222,8 @@ mod tests {
             AgentSoftware::Antigravity => Some("antigravity"),
             AgentSoftware::Acp => cfg!(feature = "acp").then_some("acp"),
             AgentSoftware::Muse => cfg!(feature = "muse").then_some("muse"),
+            AgentSoftware::Zcode => cfg!(feature = "zcode").then_some("zcode"),
+            AgentSoftware::MinimaxCode => cfg!(feature = "minimax-code").then_some("minimax-code"),
             // Browser-automation agents: no CLI adapter drives them.
             AgentSoftware::CloudCodex
             | AgentSoftware::CloudCopilot

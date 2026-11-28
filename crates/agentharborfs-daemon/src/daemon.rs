@@ -279,6 +279,229 @@ pub enum CloseDelete {
     Deferred,
 }
 
+/// Whether `pid` is `ancestor` or a descendant of it, by the kernel's parent
+/// links. Without them (Windows, until the interpose daemon there attests
+/// parents: WA3d) only `ancestor` itself qualifies, which fails closed.
+fn pid_is_self_or_descendant(pid: u32, ancestor: u32) -> bool {
+    #[cfg(unix)]
+    {
+        crate::peer_credentials::is_self_or_descendant(pid, ancestor)
+    }
+    #[cfg(not(unix))]
+    {
+        pid == ancestor
+    }
+}
+
+/// Whether `pid` still runs. Without a way to ask (no Unix), every process
+/// counts as alive, which keeps a branch in use rather than deleting it
+/// under a running process.
+fn pid_is_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        crate::peer_credentials::process_is_alive(pid)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+/// A branch's scoped endpoint (`branch.endpoint`): a socket on which every
+/// connection is bound to the branch's scope
+/// (`specs/AgentHarborFS/AgentHarborFS-Control-Messages.md` § Bound control
+/// channels).
+#[derive(Debug)]
+pub struct ScopedEndpoint {
+    path: PathBuf,
+    revoked: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ScopedEndpoint {
+    /// The endpoint's socket path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Stop accepting connections and remove the socket. Connections
+    /// already accepted keep their scope until they close.
+    fn revoke(&self) {
+        self.revoked.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Wake the accept loop so it sees the flag and exits.
+        #[cfg(unix)]
+        let _ = UnixStream::connect(&self.path);
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Open (or look up) the scoped endpoint of `branch_id` and serve it on a
+/// thread of its own. Every connection accepted there is handled with
+/// [`ConnectionOptions::scoped_branch`] set, so it is bound to the branch's
+/// scope whatever process makes it, and the endpoint lives until the branch
+/// is deleted ([`AgentHarborFsDaemon::revoke_scoped_endpoint`]).
+#[cfg(unix)]
+pub fn open_scoped_endpoint(
+    daemon: &Arc<Mutex<AgentHarborFsDaemon>>,
+    branch_id: BranchId,
+) -> Result<PathBuf, String> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut guard = daemon.lock().unwrap();
+    if branch_id == BranchId::DEFAULT
+        || guard.core.lock().unwrap().branch_root_node_id(branch_id).is_err()
+    {
+        return Err(format!("branch {branch_id} does not exist"));
+    }
+    if let Some(existing) = guard.scoped_endpoints.get(&branch_id) {
+        return Ok(existing.path.clone());
+    }
+    let dir = guard
+        .scoped_endpoint_dir
+        .clone()
+        .ok_or_else(|| "this daemon serves no scoped endpoints".to_string())?;
+    std::fs::create_dir_all(&dir)
+        .and_then(|()| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)))
+        .map_err(|e| {
+            format!(
+                "cannot prepare the endpoint directory {}: {e}",
+                dir.display()
+            )
+        })?;
+    // The directory may be under a shared `/tmp` (see
+    // `scoped_endpoint_dir_for`): one another user made is never used.
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::symlink_metadata(&dir).map_err(|e| {
+            format!(
+                "cannot examine the endpoint directory {}: {e}",
+                dir.display()
+            )
+        })?;
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        if !meta.is_dir() || meta.uid() != me {
+            return Err(format!(
+                "the endpoint directory {} is not a directory of this user's",
+                dir.display()
+            ));
+        }
+    }
+    // One endpoint per branch, in a directory of this daemon's own: a file
+    // left there is a stale endpoint of a branch of this daemon.
+    let path = dir.join(format!("{branch_id}.s"));
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path)
+        .map_err(|e| format!("cannot bind the scoped endpoint {}: {e}", path.display()))?;
+    let revoked = Arc::new(AtomicBool::new(false));
+    guard.scoped_endpoints.insert(
+        branch_id,
+        ScopedEndpoint {
+            path: path.clone(),
+            revoked: revoked.clone(),
+        },
+    );
+    drop(guard);
+
+    let daemon = daemon.clone();
+    let serving = path.clone();
+    std::thread::Builder::new()
+        .name(format!("afs-endpoint-{branch_id}"))
+        .spawn(move || {
+            for stream in listener.incoming() {
+                if revoked.load(Ordering::SeqCst) {
+                    break;
+                }
+                match stream {
+                    Ok(stream) => {
+                        let daemon = daemon.clone();
+                        std::thread::spawn(move || {
+                            handle_client_connection_with_options(
+                                stream,
+                                daemon,
+                                ConnectionOptions {
+                                    remote_mode: false,
+                                    scoped_branch: Some(branch_id),
+                                },
+                            );
+                        });
+                    }
+                    Err(e)
+                        if matches!(e.raw_os_error(), Some(c) if c == libc::EMFILE || c == libc::ENFILE) =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    Err(e) => {
+                        error!(
+                            component = COMPONENT,
+                            endpoint = %serving.display(),
+                            error = %e,
+                            "scoped endpoint accept failed; the endpoint stops"
+                        );
+                        break;
+                    }
+                }
+            }
+        })
+        .map_err(|e| format!("cannot start the scoped endpoint's thread: {e}"))?;
+    info!(
+        component = COMPONENT,
+        branch_id = %branch_id,
+        endpoint = %path.display(),
+        "opened a scoped endpoint"
+    );
+    Ok(path)
+}
+
+/// The directory a daemon serving `socket` keeps its scoped endpoints in:
+/// beside the socket, named after it so two daemons sharing a directory keep
+/// apart, and short, because a Unix socket path is limited to `SUN_LEN`
+/// (108 bytes on Linux, 104 on macOS) and each endpoint adds its branch id.
+///
+/// When an endpoint beside the socket would not fit (a socket that itself
+/// barely fits, as under a deep temporary directory on macOS), the directory
+/// is `/tmp/.afsep-<euid>-<tag>` instead: short, per user, and still a
+/// function of the socket alone, so whatever must name a daemon's endpoints
+/// (the hidden paths of a session) derives the same directory.
+/// [`open_scoped_endpoint`] refuses that directory unless this user owns it.
+pub fn scoped_endpoint_dir_for(socket: &Path) -> PathBuf {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    socket.hash(&mut hasher);
+    let tag = format!("{:08x}", hasher.finish() as u32);
+    let beside = socket.parent().unwrap_or_else(|| Path::new(".")).join(format!(".afsep-{tag}"));
+    if beside.as_os_str().len() + 1 + SCOPED_ENDPOINT_NAME_LEN <= SUN_PATH_MAX {
+        return beside;
+    }
+    #[cfg(unix)]
+    // SAFETY: geteuid has no preconditions.
+    let user = unsafe { libc::geteuid() };
+    #[cfg(not(unix))]
+    let user = 0u32;
+    PathBuf::from("/tmp").join(format!(".afsep-{user}-{tag}"))
+}
+
+/// The longest Unix socket path, without the terminating NUL (`unix(7)`,
+/// <https://man7.org/linux/man-pages/man7/unix.7.html>: `sun_path` is 108
+/// bytes on Linux; it is 104 on macOS).
+pub(crate) const SUN_PATH_MAX: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
+
+/// The length of a scoped endpoint's file name: a 16-hex-digit branch id and
+/// `.s`.
+pub(crate) const SCOPED_ENDPOINT_NAME_LEN: usize = 18;
+
+/// Scoped endpoints on Windows come with the long-lived per-user interpose
+/// daemon (WA3d).
+#[cfg(not(unix))]
+pub fn open_scoped_endpoint(
+    _daemon: &Arc<Mutex<AgentHarborFsDaemon>>,
+    _branch_id: BranchId,
+) -> Result<PathBuf, String> {
+    Err("scoped endpoints on Windows need the long-lived interpose daemon (WA3d)".to_string())
+}
+
 fn get_client_pid_helper(daemon: &Arc<Mutex<AgentHarborFsDaemon>>, client_pid: u32) -> PID {
     let daemon_guard = daemon.lock().unwrap();
     daemon_guard.registered_pid(client_pid).unwrap_or_else(|| PID::new(client_pid))
@@ -969,6 +1192,13 @@ pub struct AgentHarborFsDaemon {
     /// run during `drop_branch_with_hook` can evict cached fds in a
     /// single linear pass.
     sessions: HashMap<Vec<u8>, SessionState>,
+    /// Where scoped endpoints (`branch.endpoint`) are created; `None` until
+    /// the daemon's launcher sets it ([`Self::set_scoped_endpoint_dir`]),
+    /// and then `branch.endpoint` is refused.
+    scoped_endpoint_dir: Option<PathBuf>,
+    /// The scoped endpoint of each branch that has one. Revoked when the
+    /// branch is deleted.
+    scoped_endpoints: HashMap<BranchId, ScopedEndpoint>,
     /// Windows cross-process HANDLE tracking (M3.10).  Keyed by
     /// `(target_pid, target_handle)`; populated by
     /// `Request::AnnounceCrossProcessHandle` and consulted by
@@ -1159,6 +1389,8 @@ impl AgentHarborFsDaemon {
             process_owners: HashMap::new(),
             default_owner: None,
             sessions: HashMap::new(),
+            scoped_endpoint_dir: None,
+            scoped_endpoints: HashMap::new(),
             #[cfg(windows)]
             cross_proc_handles: HashMap::new(),
             #[cfg(windows)]
@@ -1353,6 +1585,8 @@ impl AgentHarborFsDaemon {
             process_owners: HashMap::new(),
             default_owner: owner_override,
             sessions: HashMap::new(),
+            scoped_endpoint_dir: None,
+            scoped_endpoints: HashMap::new(),
             #[cfg(windows)]
             cross_proc_handles: HashMap::new(),
             #[cfg(windows)]
@@ -3361,20 +3595,32 @@ impl AgentHarborFsDaemon {
         Ok(resolved_path.to_string_lossy().to_string())
     }
 
+    /// Snapshot the branch `requested`, or the caller's own branch when the
+    /// request names none: the branch `pid` is bound to, or the default
+    /// branch for an unbound caller.
+    ///
+    /// `bound` is the caller's binding as [`Self::bound_connection_gate`]
+    /// decided it (that gate refuses a bound caller's branch outside its
+    /// scope); a snapshot taken on a bound connection joins its scope.
     pub fn handle_snapshot_create(
         &mut self,
         pid: u32,
         name: Option<String>,
+        requested: Option<BranchId>,
+        bound: Option<BranchId>,
         session_id: &str,
     ) -> Result<ProtoSnapshotInfo, String> {
         let pid = PID::new(pid);
         let name_bytes = name.as_ref().map(|s| s.as_bytes().to_vec());
+        let target = requested.or(bound).unwrap_or(BranchId::DEFAULT);
 
+        // A snapshot taken on a bound connection records that scope with
+        // itself (persisted with it in a persistent store).
         let snapshot_id = self
             .core
             .lock()
             .unwrap()
-            .snapshot_create(name.as_deref())
+            .snapshot_create_for_branch_within(target, name.as_deref(), bound)
             .map_err(|e| format!("snapshot_create failed: {:?}", e))?;
 
         debug!(
@@ -3382,6 +3628,7 @@ impl AgentHarborFsDaemon {
             session_id = %session_id,
             operation = "snapshot_create",
             pid = pid.as_u32(),
+            branch_id = %target,
             snapshot_id = %snapshot_id,
             "snapshot created"
         );
@@ -3392,13 +3639,24 @@ impl AgentHarborFsDaemon {
         })
     }
 
-    pub fn handle_snapshot_list(&self) -> Result<Vec<ProtoSnapshotInfo>, String> {
-        let snapshots = self.core.lock().unwrap().snapshot_list();
+    /// The snapshots the caller may see: all of them for an unbound caller,
+    /// those in its scope for a bound one (`bound`, from
+    /// [`Self::bound_connection_gate`]), each with its source branch and
+    /// whether it is an orphan (the version-2 `snapshot.list` reply;
+    /// [`genesis_snapshots_to_v1`] gives the version-1 one).
+    pub fn handle_snapshot_list(
+        &self,
+        bound: Option<BranchId>,
+    ) -> Result<Vec<SnapshotGenesisInfo>, String> {
+        let snapshots = self.core.lock().unwrap().snapshot_records();
         Ok(snapshots
             .into_iter()
-            .map(|(id, name)| ProtoSnapshotInfo {
-                id: snapshot_id_to_vec(id),
-                name: name.map(|s| s.into_bytes()),
+            .filter(|s| bound.is_none_or(|root| self.snapshot_in_scope(root, s.id)))
+            .map(|s| SnapshotGenesisInfo {
+                id: snapshot_id_to_vec(s.id),
+                name: s.name.map(String::into_bytes),
+                source_branch: s.source_branch.map(branch_id_to_vec).unwrap_or_default(),
+                orphaned: s.orphaned,
             })
             .collect())
     }
@@ -3480,17 +3738,40 @@ impl AgentHarborFsDaemon {
         path_policy: Option<agentharborfs_core::PathPolicyConfig>,
         session_id: &str,
     ) -> Result<BranchCreateOutcome, String> {
+        self.handle_branch_create_within(
+            snapshot_id,
+            name,
+            workspace_prefix,
+            path_policy,
+            None,
+            session_id,
+        )
+    }
+
+    /// Create a branch of `snapshot_id` on behalf of a channel bound to
+    /// `within` (`None`: unbound), which the branch records as the scope
+    /// that created it.
+    fn handle_branch_create_within(
+        &mut self,
+        snapshot_id: SnapshotId,
+        name: Option<String>,
+        workspace_prefix: Option<String>,
+        path_policy: Option<agentharborfs_core::PathPolicyConfig>,
+        within: Option<BranchId>,
+        session_id: &str,
+    ) -> Result<BranchCreateOutcome, String> {
         let name_bytes = name.as_ref().map(|s| s.as_bytes().to_vec());
 
         let branch_id = self
             .core
             .lock()
             .unwrap()
-            .branch_create_from_snapshot_with_policy(
+            .branch_create_from_snapshot_within(
                 snapshot_id,
                 name.as_deref(),
                 workspace_prefix,
                 path_policy,
+                within,
             )
             .map_err(|e| format!("branch_create failed: {:?}", e))?;
 
@@ -3526,16 +3807,428 @@ impl AgentHarborFsDaemon {
         }
     }
 
-    pub fn handle_branch_list(&self) -> Vec<ProtoBranchInfo> {
+    /// The branches the caller may see: all of them for an unbound caller,
+    /// those in its scope for a bound one (`bound`, from
+    /// [`Self::bound_connection_gate`]).
+    ///
+    /// Each branch carries its genesis parent (the version-2 `branch.list`
+    /// reply; [`genesis_branches_to_v1`] gives the version-1 one).
+    pub fn handle_branch_list(&self, bound: Option<BranchId>) -> Vec<BranchGenesisInfo> {
         let branches = self.core.lock().unwrap().branch_list();
         branches
             .into_iter()
-            .map(|b| ProtoBranchInfo {
+            .filter(|b| bound.is_none_or(|root| self.branch_in_scope(root, b.id)))
+            .map(|b| BranchGenesisInfo {
                 id: branch_id_to_vec(b.id),
                 name: b.name.map(|s| s.into_bytes()),
                 parent: b.parent.map(snapshot_id_to_vec).unwrap_or_else(|| vec![0u8; 16]),
+                parent_branch: b.parent_branch.map(branch_id_to_vec).unwrap_or_default(),
             })
             .collect()
+    }
+
+    /// `branch.create` on a connection bound to `root`: a branch of
+    /// `snapshot_id` (which the gate found in `root`'s scope) that takes
+    /// `root`'s path policy and workspace prefix, and joins `root`'s scope.
+    ///
+    /// A child cannot carry a policy of its own: a branch made with the
+    /// host's policy would let the session loosen its own confinement by
+    /// binding itself into it.
+    pub fn handle_bound_branch_create(
+        &mut self,
+        root: BranchId,
+        snapshot_id: SnapshotId,
+        name: Option<String>,
+        session_id: &str,
+    ) -> Result<BranchCreateOutcome, String> {
+        let (workspace_prefix, path_policy) = {
+            let core = self.core.lock().unwrap();
+            (
+                core.branch_workspace_prefix(root),
+                core.branch_path_policy(root),
+            )
+        };
+        self.handle_branch_create_within(
+            snapshot_id,
+            name,
+            workspace_prefix,
+            path_policy,
+            Some(root),
+            session_id,
+        )
+    }
+
+    /// Whether `branch` is in the scope of a connection bound to `root`
+    /// (`crate::bound_scope`), by the core's `created_within` records.
+    pub fn branch_in_scope(&self, root: BranchId, branch: BranchId) -> bool {
+        let core = self.core.lock().unwrap();
+        crate::bound_scope::branch_in_scope(root, branch, |b| core.branch_created_within(b))
+    }
+
+    /// Whether `snapshot` is in the scope of a connection bound to `root`.
+    pub fn snapshot_in_scope(&self, root: BranchId, snapshot: SnapshotId) -> bool {
+        let core = self.core.lock().unwrap();
+        crate::bound_scope::snapshot_in_scope(root, snapshot, |s| core.snapshot_created_within(s))
+    }
+
+    /// The branch the process `pid` is bound to, which makes its
+    /// connections *bound* (`crate::bound_scope`); `None` when it is not
+    /// bound.
+    pub fn bound_branch_of(&self, pid: u32) -> Option<BranchId> {
+        self.core.lock().unwrap().interpose_bound_branch(pid)
+    }
+
+    /// Whether `request` is a branch or snapshot request that
+    /// [`Self::bound_connection_gate`] must decide. Checked before taking
+    /// any lock, so file operations do not pay for the gate.
+    pub fn is_scoped_control_request(request: &Request) -> bool {
+        matches!(
+            request,
+            Request::SnapshotCreate(_)
+                | Request::SnapshotList(_)
+                | Request::SnapshotExport(_)
+                | Request::SnapshotExportRelease(_)
+                | Request::SnapshotInfo(_)
+                | Request::SnapshotDelete(_)
+                | Request::BranchCreate(_)
+                | Request::BranchList(_)
+                | Request::BranchBind(_)
+                | Request::BranchUnbind(_)
+                | Request::BranchDelete(_)
+                | Request::BranchEndpoint(_)
+                | Request::CloseSession(_)
+                | Request::InterposeSetGet(_)
+                | Request::DaemonStateProcesses(_)
+                | Request::DaemonStateStats(_)
+                | Request::DaemonStateFilesystem(_)
+                | Request::DaemonStateBackstore(_)
+        )
+    }
+
+    /// The branch whose scope a connection from `client_pid` is confined to,
+    /// or `None` for an unbound connection.
+    ///
+    /// On a scoped endpoint (`endpoint`) every connection is bound: to the
+    /// process's own binding when that lies within the endpoint's scope (a
+    /// binding moves down), else to the endpoint's branch. On the unbound
+    /// endpoint it is the process's binding, if any.
+    pub fn connection_scope(
+        &self,
+        client_pid: u32,
+        endpoint: Option<BranchId>,
+    ) -> Option<BranchId> {
+        let bound = self.bound_branch_of(client_pid);
+        match endpoint {
+            None => bound,
+            Some(endpoint) => match bound {
+                Some(b) if self.branch_in_scope(endpoint, b) => Some(b),
+                _ => Some(endpoint),
+            },
+        }
+    }
+
+    /// Decide a branch or snapshot request from `client_pid`, whose pid the
+    /// kernel attested (`crate::peer_credentials`).
+    ///
+    /// Returns the caller's binding (`None`: an unbound caller, which this
+    /// gate does not restrict) for the request's handler to act on, or the
+    /// response refusing the request. A bound caller is confined to its
+    /// branch's scope (`crate::bound_scope`):
+    ///
+    /// - `snapshot.create` of a branch outside the scope, and
+    ///   `snapshot.export` or `snapshot.info` of a snapshot outside it, are
+    ///   `outside_branch_scope`;
+    /// - `branch.create` with an empty `from` (a blank branch reads the lower
+    ///   layer: the baseline under interpose) or from a snapshot outside the
+    ///   scope is `outside_branch_scope`; one naming a path policy or a
+    ///   workspace prefix is `branch_policy_inherited`;
+    /// - `branch.bind` to a branch outside the scope, or of a process that is
+    ///   not the caller or its descendant, and every `branch.unbind`, are
+    ///   `bound_connection_rebind`.
+    ///
+    /// An id the daemon does not hold is outside every scope, so the answer
+    /// reveals nothing about other sessions.
+    pub fn bound_connection_gate(
+        &self,
+        client_pid: u32,
+        endpoint: Option<BranchId>,
+        request: &Request,
+    ) -> Result<Option<BranchId>, Box<Response>> {
+        use crate::bound_scope::{BoundRefusal, REFUSAL_CODE};
+        let Some(root) = self.connection_scope(client_pid, endpoint) else {
+            return Ok(None);
+        };
+        let refuse = |refusal: BoundRefusal| {
+            warn!(
+                component = COMPONENT,
+                client_pid,
+                bound_branch = %root,
+                refusal = %refusal.message(),
+                "refused a request from a bound connection"
+            );
+            Err(Box::new(Response::error(
+                refusal.message(),
+                Some(REFUSAL_CODE),
+            )))
+        };
+        let invalid = |err: String| Err(Box::new(Response::error(err, Some(22))));
+        let snapshot_in_scope = |bytes: &[u8]| match parse_snapshot_id_bytes(bytes) {
+            Ok(id) => Ok(self.snapshot_in_scope(root, id)),
+            Err(err) => Err(err),
+        };
+
+        match request {
+            Request::SnapshotCreate((_, req)) => {
+                if let Some(bytes) = &req.branch_id {
+                    match parse_branch_id_bytes(bytes) {
+                        Ok(id) if !self.branch_in_scope(root, id) => {
+                            return refuse(BoundRefusal::OutsideScope);
+                        }
+                        Ok(_) => {}
+                        Err(err) => return invalid(err),
+                    }
+                }
+            }
+            // Out of scope first (the answer names nothing the caller does
+            // not already hold), then refused as daemon-wide: an export is a
+            // host directory outside every branch.
+            Request::SnapshotExport((_, req)) => match snapshot_in_scope(&req.snapshot) {
+                Ok(true) => return refuse(BoundRefusal::DaemonScope("snapshot.export")),
+                Ok(false) => return refuse(BoundRefusal::OutsideScope),
+                Err(err) => return invalid(err),
+            },
+            Request::SnapshotExportRelease(_) => {
+                return refuse(BoundRefusal::DaemonScope("snapshot.export release"));
+            }
+            Request::InterposeSetGet((_, req)) if req.value.is_some() => {
+                return refuse(BoundRefusal::DaemonScope("interpose.set"));
+            }
+            Request::DaemonStateProcesses(_) => {
+                return refuse(BoundRefusal::DaemonScope("daemon_state.processes"));
+            }
+            Request::DaemonStateStats(_) => {
+                return refuse(BoundRefusal::DaemonScope("daemon_state.stats"));
+            }
+            Request::DaemonStateFilesystem(_) => {
+                return refuse(BoundRefusal::DaemonScope("daemon_state.filesystem"));
+            }
+            Request::DaemonStateBackstore(_) => {
+                return refuse(BoundRefusal::DaemonScope("backstore.status"));
+            }
+            Request::BranchDelete((_, req)) => match parse_branch_id_bytes(&req.branch) {
+                Ok(id) if id == root => return refuse(BoundRefusal::OwnBranchImmutable),
+                Ok(id) if !self.branch_in_scope(root, id) => {
+                    return refuse(BoundRefusal::OutsideScope);
+                }
+                Ok(_) => {}
+                Err(err) => return invalid(err),
+            },
+            Request::CloseSession((_, req)) => {
+                // An unknown token names nothing in scope; it gets the same
+                // answer as another session's token.
+                match self.sessions.get(&req.cleanup_token).map(|s| s.branch_id) {
+                    Some(id) if id == root => return refuse(BoundRefusal::OwnBranchImmutable),
+                    Some(id) if self.branch_in_scope(root, id) => {}
+                    _ => return refuse(BoundRefusal::OutsideScope),
+                }
+            }
+            Request::BranchEndpoint((_, req)) => match parse_branch_id_bytes(&req.branch) {
+                Ok(id) if !self.branch_in_scope(root, id) => {
+                    return refuse(BoundRefusal::OutsideScope);
+                }
+                Ok(_) => {}
+                Err(err) => return invalid(err),
+            },
+            // A bound caller deletes only a snapshot in its scope; an id the
+            // daemon does not hold gets the same answer as another session's.
+            Request::SnapshotDelete((_, req)) => match snapshot_in_scope(&req.snapshot) {
+                Ok(true) => {}
+                Ok(false) => return refuse(BoundRefusal::OutsideScope),
+                Err(err) => return invalid(err),
+            },
+            Request::SnapshotInfo((_, req)) => match snapshot_in_scope(&req.id) {
+                Ok(true) => {}
+                Ok(false) => return refuse(BoundRefusal::OutsideScope),
+                Err(err) => return invalid(err),
+            },
+            Request::BranchCreate((_, req)) => {
+                if req.path_policy_json.is_some() || req.workspace_prefix.is_some() {
+                    return refuse(BoundRefusal::PolicyInherited);
+                }
+                if req.from.is_empty() {
+                    return refuse(BoundRefusal::OutsideScope);
+                }
+                match snapshot_in_scope(&req.from) {
+                    Ok(true) => {}
+                    Ok(false) => return refuse(BoundRefusal::OutsideScope),
+                    Err(err) => return invalid(err),
+                }
+            }
+            Request::BranchBind((_, req)) => {
+                match parse_branch_id_bytes(&req.branch) {
+                    Ok(id) if !self.branch_in_scope(root, id) => {
+                        return refuse(BoundRefusal::Rebind(
+                            "a bound process may bind only to its own branch or below it",
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(err) => return invalid(err),
+                }
+                let target = req.pid.unwrap_or(client_pid);
+                if !pid_is_self_or_descendant(target, client_pid) {
+                    return refuse(BoundRefusal::Rebind(
+                        "a bound process may bind only itself or its descendants",
+                    ));
+                }
+            }
+            Request::BranchUnbind(_) => {
+                return refuse(BoundRefusal::Rebind("a bound process cannot unbind"));
+            }
+            // Lists are filtered by their handlers.
+            _ => {}
+        }
+        Ok(Some(root))
+    }
+
+    /// Where `branch.endpoint` creates scoped endpoints. The daemon binary
+    /// sets it beside its own socket; a daemon without it refuses
+    /// `branch.endpoint`.
+    pub fn set_scoped_endpoint_dir(&mut self, dir: PathBuf) {
+        self.scoped_endpoint_dir = Some(dir);
+    }
+
+    /// Bind a newly connected process the way the connection's facts say
+    /// (`specs/AgentHarborFS/AgentHarborFS-Control-Messages.md` § Bound
+    /// control channels, "How the server knows a channel is bound"):
+    ///
+    /// - on a scoped endpoint (`endpoint`), a process not already bound
+    ///   within the endpoint's scope is bound to the endpoint's branch, so
+    ///   its file operations are served there too, also when it was
+    ///   reparented before it connected;
+    /// - on the unbound endpoint, a process that is not bound takes the
+    ///   binding of its nearest bound ancestor by the kernel's parent links,
+    ///   also when a process between them never connected (so never
+    ///   registered a parent link of its own).
+    ///
+    /// `kernel_ancestry` is false where the parent links are not the
+    /// kernel's (a remote-mode daemon, Windows until WA3d).
+    pub fn adopt_connection_binding(
+        &mut self,
+        pid: u32,
+        endpoint: Option<BranchId>,
+        kernel_ancestry: bool,
+    ) -> Result<(), String> {
+        let bound = self.bound_branch_of(pid);
+        match endpoint {
+            Some(endpoint) => {
+                let within = bound.is_some_and(|b| self.branch_in_scope(endpoint, b));
+                if !within {
+                    self.handle_branch_bind(endpoint, pid)?;
+                }
+            }
+            None if bound.is_none() && kernel_ancestry => {
+                #[cfg(unix)]
+                for ancestor in crate::peer_credentials::ancestors(pid) {
+                    if let Some(branch) = self.bound_branch_of(ancestor) {
+                        debug!(
+                            component = COMPONENT,
+                            pid,
+                            ancestor,
+                            branch_id = %branch,
+                            "binding a new process to its nearest bound ancestor's branch"
+                        );
+                        self.handle_branch_bind(branch, pid)?;
+                        break;
+                    }
+                }
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
+    /// `branch.delete`: delete `branch_id` only, returning the bytes
+    /// reclaimed. Branches made from its snapshots stay
+    /// (`specs/CLI/snapshot.md` § `delete`). Without `force` a branch a live
+    /// process is bound to is refused (`EBUSY`); a binding left by a process
+    /// that has exited does not count. The branch's scoped endpoint is
+    /// revoked and its session tokens are forgotten.
+    ///
+    /// Errors carry the wire `code`: `EPERM` for the default branch, `ENOENT`
+    /// for an unknown branch, `EBUSY` for one in use.
+    /// `snapshot.delete`: delete `snapshot_id` and reclaim what only it
+    /// held, returning the bytes reclaimed. `EBUSY` (16) while a live branch
+    /// was made from it (an orphan snapshot included: it goes when its last
+    /// dependent does, or by this request after that). A snapshot the daemon
+    /// does not hold is already deleted (`Ok(0)`).
+    pub fn handle_snapshot_delete(
+        &mut self,
+        snapshot_id: SnapshotId,
+    ) -> Result<u64, (String, u32)> {
+        let core = self.core.lock().unwrap();
+        match core.snapshot_delete_reclaiming(snapshot_id) {
+            Ok(reclaimed) => Ok(reclaimed),
+            Err(agentharborfs_core::FsError::Busy) => Err((
+                format!("snapshot {snapshot_id} is in use: a live branch was made from it"),
+                16,
+            )),
+            Err(err) => Err((
+                format!("snapshot_delete failed: {err:?}"),
+                fs_error_to_errno(&err),
+            )),
+        }
+    }
+
+    pub fn handle_branch_delete(
+        &mut self,
+        branch_id: BranchId,
+        force: bool,
+    ) -> Result<u64, (String, u32)> {
+        if branch_id == BranchId::DEFAULT {
+            return Err(("the default branch cannot be deleted".to_string(), 1));
+        }
+        let core = self.core.lock().unwrap();
+        if core.branch_root_node_id(branch_id).is_err() {
+            return Err((format!("branch {branch_id} does not exist"), 2));
+        }
+        let live: Vec<u32> = core
+            .branch_bound_pids(branch_id)
+            .into_iter()
+            .filter(|pid| pid_is_alive(*pid))
+            .collect();
+        if !force && !live.is_empty() {
+            return Err((
+                format!(
+                    "branch {branch_id} is in use: {} live process(es) are bound to it",
+                    live.len()
+                ),
+                16,
+            ));
+        }
+        // Cached passthrough fds pin the branch's objects; drop them first,
+        // as close_session does.
+        #[cfg(unix)]
+        {
+            let _ = core.walk_branch_nodes(branch_id, |node_id| {
+                drop(core.take_passthrough_fd(branch_id, node_id));
+            });
+        }
+        let reclaimed = core
+            .branch_delete(branch_id, true)
+            .map_err(|e| (format!("branch_delete failed: {e:?}"), 5))?;
+        drop(core);
+        self.sessions.retain(|_, session| session.branch_id != branch_id);
+        self.revoke_scoped_endpoint(branch_id);
+        Ok(reclaimed)
+    }
+
+    /// Stop serving `branch_id`'s scoped endpoint, if it has one: no new
+    /// connection reaches it, and its socket is removed.
+    pub fn revoke_scoped_endpoint(&mut self, branch_id: BranchId) {
+        let Some(endpoint) = self.scoped_endpoints.remove(&branch_id) else {
+            return;
+        };
+        endpoint.revoke();
     }
 
     pub fn handle_branch_bind(&mut self, branch_id: BranchId, pid: u32) -> Result<(), String> {
@@ -3584,6 +4277,7 @@ impl AgentHarborFsDaemon {
         // the EBUSY-on-umount that future cached-fd work would
         // otherwise produce.
         self.evict_session_resources(branch_id)?;
+        self.revoke_scoped_endpoint(branch_id);
 
         debug!(
             component = COMPONENT,
@@ -4073,6 +4767,10 @@ pub struct ConnectionOptions {
     /// capability, advertises FD-less + command-exec capabilities back in the
     /// acknowledgement line, and rejects a non-remote shim with a typed error.
     pub remote_mode: bool,
+    /// Set on a branch's scoped endpoint (`branch.endpoint`): every
+    /// connection there is bound to that branch's scope, whatever process
+    /// makes it.
+    pub scoped_branch: Option<BranchId>,
 }
 
 /// Handle a complete client connection with explicit [`ConnectionOptions`].
@@ -4109,7 +4807,69 @@ pub fn handle_client_connection_with_options(
         _ => return,
     };
 
-    let client_pid = handshake.process.pid;
+    // Who the client is. On Unix the kernel says so (`SO_PEERCRED`,
+    // `LOCAL_PEERPID`, and the kernel's parent link): the pid decides which
+    // branch the connection is bound to, and the parent decides which
+    // binding a new process inherits, so neither may come from the
+    // handshake, which the client writes (`crate::peer_credentials`). A
+    // connection whose peer the kernel cannot name is refused.
+    //
+    // A remote-mode daemon is reached through an SSH stream-forward, so its
+    // socket peer is the forwarder, not the remote process; there the
+    // handshake's values are all there is (`specs/SSH-Remote-Sessions.md`).
+    // On Windows the handshake pid is kept here; the requests that act on a
+    // process use `GetNamedPipeClientProcessId` themselves (`windows_fd_open`).
+    #[cfg(unix)]
+    let (client_pid, client_ppid, client_uid, client_gid) = if options.remote_mode {
+        (
+            handshake.process.pid,
+            handshake.process.ppid,
+            handshake.process.uid,
+            handshake.process.gid,
+        )
+    } else {
+        match crate::peer_credentials::peer_process(&stream) {
+            Ok(peer) => {
+                if peer.pid != handshake.process.pid || peer.ppid != handshake.process.ppid {
+                    debug!(
+                        component = COMPONENT,
+                        kernel_pid = peer.pid,
+                        kernel_ppid = peer.ppid,
+                        claimed_pid = handshake.process.pid,
+                        claimed_ppid = handshake.process.ppid,
+                        "the handshake's pid or ppid differs from the kernel's; using the kernel's"
+                    );
+                }
+                if peer.uid != handshake.process.uid || peer.gid != handshake.process.gid {
+                    debug!(
+                        component = COMPONENT,
+                        kernel_uid = peer.uid,
+                        kernel_gid = peer.gid,
+                        claimed_uid = handshake.process.uid,
+                        claimed_gid = handshake.process.gid,
+                        "the handshake's uid or gid differs from the kernel's; using the kernel's"
+                    );
+                }
+                (peer.pid, peer.ppid, peer.uid, peer.gid)
+            }
+            Err(err) => {
+                error!(
+                    component = COMPONENT,
+                    error = %err,
+                    claimed_pid = handshake.process.pid,
+                    "refusing a connection whose peer process the kernel does not name"
+                );
+                return;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let (client_pid, client_ppid, client_uid, client_gid) = (
+        handshake.process.pid,
+        handshake.process.ppid,
+        handshake.process.uid,
+        handshake.process.gid,
+    );
     let session_id = String::from_utf8_lossy(&handshake.session_id).to_string();
 
     info!(
@@ -4152,15 +4912,25 @@ pub fn handle_client_connection_with_options(
     // --- Registration phase ---
     {
         let mut daemon = daemon.lock().unwrap();
-        if let Err(err) = daemon.register_process(
-            client_pid,
-            handshake.process.ppid,
-            handshake.process.uid,
-            handshake.process.gid,
-        ) {
+        if let Err(err) = daemon.register_process(client_pid, client_ppid, client_uid, client_gid) {
             error!(
                 component = COMPONENT,
                 "AgentHarborFsDaemon: register_process failed for pid {}: {}", client_pid, err
+            );
+            return;
+        }
+        // The parent links are the kernel's only for a local Unix daemon.
+        let kernel_ancestry = cfg!(unix) && !options.remote_mode;
+        if let Err(err) =
+            daemon.adopt_connection_binding(client_pid, options.scoped_branch, kernel_ancestry)
+        {
+            // A connection that should be bound but cannot be is refused:
+            // serving it unbound would serve the default branch.
+            error!(
+                component = COMPONENT,
+                client_pid,
+                error = %err,
+                "refusing a connection whose binding cannot be established"
             );
             return;
         }
@@ -4287,6 +5057,28 @@ pub fn handle_client_connection_with_options(
                                 break 'dispatch;
                             }
                         }
+                        // A connection from a process bound to a branch is
+                        // confined to that branch's scope
+                        // (`crate::bound_scope`). The gate decides each
+                        // branch and snapshot request once, and its handler
+                        // acts on the binding the gate checked.
+                        let request_bound =
+                            if AgentHarborFsDaemon::is_scoped_control_request(&request) {
+                                let gate = daemon.lock().unwrap().bound_connection_gate(
+                                    client_pid,
+                                    options.scoped_branch,
+                                    &request,
+                                );
+                                match gate {
+                                    Ok(bound) => bound,
+                                    Err(response) => {
+                                        send_response(&mut stream, &response);
+                                        break 'dispatch;
+                                    }
+                                }
+                            } else {
+                                None
+                            };
                         match request {
                             Request::SnapshotExport((_, export_req)) => {
                                 let snapshot_id =
@@ -4394,9 +5186,25 @@ pub fn handle_client_connection_with_options(
                                     None => None,
                                 };
 
+                                // The branch to snapshot; none means the
+                                // caller's own (the gate checked a bound
+                                // caller's request against its scope).
+                                let requested = match snapshot_req.branch_id.as_deref() {
+                                    None => None,
+                                    Some(bytes) => match parse_branch_id_bytes(bytes) {
+                                        Ok(id) => Some(id),
+                                        Err(err) => {
+                                            let response = Response::error(err, Some(22));
+                                            send_response(&mut stream, &response);
+                                            break 'dispatch;
+                                        }
+                                    },
+                                };
                                 match daemon.lock().unwrap().handle_snapshot_create(
                                     pid.as_u32(),
                                     name,
+                                    requested,
+                                    request_bound,
                                     "unused-session",
                                 ) {
                                     Ok(snapshot_info) => {
@@ -6497,10 +7305,17 @@ pub fn handle_client_connection_with_options(
                                     send_response(&mut stream, &response);
                                 }
                             }
-                            Request::SnapshotList(_version) => {
-                                match daemon.lock().unwrap().handle_snapshot_list() {
+                            Request::SnapshotList(_) => {
+                                if let Err(err) = validate_request(&request) {
+                                    let response = Response::error(err.to_string(), Some(22));
+                                    send_response(&mut stream, &response);
+                                    break 'dispatch;
+                                }
+                                let with_genesis = request.wants_genesis();
+                                match daemon.lock().unwrap().handle_snapshot_list(request_bound) {
                                     Ok(snapshots) => {
-                                        let response = Response::snapshot_list(snapshots);
+                                        let response =
+                                            Response::snapshot_list_reply(with_genesis, snapshots);
                                         send_response(&mut stream, &response);
                                     }
                                     Err(err) => {
@@ -6553,7 +7368,22 @@ pub fn handle_client_connection_with_options(
                                         }
                                     });
 
-                                let result = if branch_req.from.is_empty() {
+                                let result = if let Some(root) = request_bound {
+                                    // A bound caller: the gate refused an
+                                    // empty `from`, a snapshot outside its
+                                    // scope and a policy of its own.
+                                    match parse_snapshot_id_bytes(&branch_req.from) {
+                                        Ok(snapshot_id) => {
+                                            daemon.lock().unwrap().handle_bound_branch_create(
+                                                root,
+                                                snapshot_id,
+                                                name,
+                                                "unused-session",
+                                            )
+                                        }
+                                        Err(err) => Err(err),
+                                    }
+                                } else if branch_req.from.is_empty() {
                                     daemon.lock().unwrap().handle_branch_create_blank_with_policy(
                                         name,
                                         path_policy,
@@ -6599,9 +7429,18 @@ pub fn handle_client_connection_with_options(
                                     }
                                 }
                             }
-                            Request::BranchList(_version) => {
-                                let branch_infos = daemon.lock().unwrap().handle_branch_list();
-                                let response = Response::branch_list(branch_infos);
+                            Request::BranchList(_) => {
+                                if let Err(err) = validate_request(&request) {
+                                    let response = Response::error(err.to_string(), Some(22));
+                                    send_response(&mut stream, &response);
+                                    break 'dispatch;
+                                }
+                                let branch_infos =
+                                    daemon.lock().unwrap().handle_branch_list(request_bound);
+                                let response = Response::branch_list_reply(
+                                    request.wants_genesis(),
+                                    branch_infos,
+                                );
                                 send_response(&mut stream, &response);
                             }
                             Request::BranchBind((_version, branch_req)) => {
@@ -6642,6 +7481,67 @@ pub fn handle_client_connection_with_options(
                                         send_response(&mut stream, &response);
                                     }
                                 }
+                            }
+                            Request::BranchUnbind(_) => {
+                                // The gate refused it for a bound caller.
+                                // Unbinding is not served otherwise either.
+                                let response = Response::error(
+                                    "unsupported request (lib)".to_string(),
+                                    Some(3),
+                                );
+                                send_response(&mut stream, &response);
+                            }
+                            Request::BranchDelete((_version, delete_req)) => {
+                                // The gate allowed a bound caller only a
+                                // strict descendant in its scope.
+                                let response = match parse_branch_id_bytes(&delete_req.branch) {
+                                    Err(err) => Response::error(err, Some(22)),
+                                    Ok(branch_id) => match daemon
+                                        .lock()
+                                        .unwrap()
+                                        .handle_branch_delete(branch_id, delete_req.force)
+                                    {
+                                        Ok(reclaimed) => Response::branch_delete(
+                                            delete_req.branch.clone(),
+                                            reclaimed,
+                                        ),
+                                        Err((err, code)) => Response::error(err, Some(code)),
+                                    },
+                                };
+                                send_response(&mut stream, &response);
+                            }
+                            Request::SnapshotDelete((_version, delete_req)) => {
+                                // The gate allowed a bound caller only a
+                                // snapshot in its scope.
+                                let response = match parse_snapshot_id_bytes(&delete_req.snapshot) {
+                                    Err(err) => Response::error(err, Some(22)),
+                                    Ok(snapshot_id) => match daemon
+                                        .lock()
+                                        .unwrap()
+                                        .handle_snapshot_delete(snapshot_id)
+                                    {
+                                        Ok(reclaimed) => Response::snapshot_delete(
+                                            delete_req.snapshot.clone(),
+                                            reclaimed,
+                                        ),
+                                        Err((err, code)) => Response::error(err, Some(code)),
+                                    },
+                                };
+                                send_response(&mut stream, &response);
+                            }
+                            Request::BranchEndpoint((_version, endpoint_req)) => {
+                                let response = match parse_branch_id_bytes(&endpoint_req.branch) {
+                                    Err(err) => Response::error(err, Some(22)),
+                                    Ok(branch_id) => match open_scoped_endpoint(&daemon, branch_id)
+                                    {
+                                        Ok(path) => Response::branch_endpoint(
+                                            endpoint_req.branch.clone(),
+                                            path.to_string_lossy().into_owned().into_bytes(),
+                                        ),
+                                        Err(err) => Response::error(err, Some(2)),
+                                    },
+                                };
+                                send_response(&mut stream, &response);
                             }
                             Request::CloseSession((_version, close_req)) => {
                                 // Stage-A close-session (Milestone 1, 2026-06-01).
@@ -7964,5 +8864,46 @@ mod test_hook_tests {
         assert_eq!(pattern.as_deref(), Some("PANIC_TRIGGER"));
         assert_eq!(stat_panic_pattern(|_| Some(String::new())), None);
         assert_eq!(stat_panic_pattern(|_| None), None);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod scoped_endpoint_dir_tests {
+    use super::{SCOPED_ENDPOINT_NAME_LEN, SUN_PATH_MAX, scoped_endpoint_dir_for};
+    use std::path::Path;
+
+    /// Every scoped endpoint (`<dir>/<16-hex branch id>.s`) must fit a Unix
+    /// socket path (`unix(7)`: 108 bytes with the terminator on Linux, 104 on
+    /// macOS). Beside a socket with a short path the directory stays beside
+    /// it; beside a long one (a daemon socket that itself barely fits, as in
+    /// a deep temporary directory on macOS) it moves to a short per-user
+    /// directory under `/tmp`, and is still a function of the socket alone.
+    /// Red before (macOS, m3, 2026-11-26): `branch.endpoint` failed with
+    /// "path must be shorter than SUN_LEN" for a daemon socket under
+    /// `/Users/Shared/.aht-*/run-*/agentharborfs-a2-endpoint-*/`.
+    #[test]
+    fn a_scoped_endpoint_path_always_fits_a_unix_socket_path() {
+        let short = Path::new("/run/user/1000/afs/agentharborfs.sock");
+        assert_eq!(
+            scoped_endpoint_dir_for(short).parent(),
+            short.parent(),
+            "a short socket keeps its endpoints beside it"
+        );
+        let long_dir = format!("/Users/Shared/{}", "d".repeat(SUN_PATH_MAX - 30));
+        let long = Path::new(&long_dir).join("agentharborfs.sock");
+        let dir = scoped_endpoint_dir_for(&long);
+        assert!(
+            dir.as_os_str().len() + 1 + SCOPED_ENDPOINT_NAME_LEN <= SUN_PATH_MAX,
+            "{} does not fit",
+            dir.display()
+        );
+        assert!(dir.starts_with("/tmp"), "{}", dir.display());
+        assert_eq!(dir, scoped_endpoint_dir_for(&long), "deterministic");
+        let other = Path::new(&long_dir).join("other.sock");
+        assert_ne!(
+            dir,
+            scoped_endpoint_dir_for(&other),
+            "two daemons keep apart"
+        );
     }
 }

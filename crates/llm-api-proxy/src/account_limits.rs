@@ -111,6 +111,14 @@ pub trait AccountLimitSink: Send + Sync + fmt::Debug {
     fn ingest_snapshot(&self) -> Option<IngestSnapshot> {
         None
     }
+
+    /// The proxy host recorded a binding in its store (milestone EWS10): a
+    /// sink that uploads the host's bindings ([`IngestBufferSink::with_binding_store`])
+    /// sends the new record now, even with no observation to send beside it.
+    /// Every other sink has nothing to do.
+    fn bindings_recorded(&self) -> BoxFuture<'_, anyhow::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// The counters of an [`IngestBufferSink`] at one instant.
@@ -195,6 +203,74 @@ impl AccountLimitSink for DaemonDatabaseSink {
                 .with_context(|| format!("read the limit windows of {account_id}"))?;
             Ok(rows.into_iter().map(|row| row.values).collect())
         })
+    }
+}
+
+/// Sink (a) when a daemon answers (RA-M1b S3): the observations are posted to
+/// the daemon ([`IngestBufferSink`], which the daemon commits and de-duplicates
+/// per account and window), and the cached windows the proxy still reads
+/// (`exhausted_window`, [`AccountLimitSink::latest_windows`]) come from the
+/// daemon database through one read-only connection. The proxy then opens the
+/// file for no write and runs no migration.
+#[derive(Debug)]
+pub struct DaemonIngestSink {
+    ingest: IngestBufferSink,
+    path: PathBuf,
+    org_id: String,
+    reader: tokio::sync::OnceCell<ah_local_db::AnyPool>,
+}
+
+impl DaemonIngestSink {
+    /// Post through `ingest`; read the windows of the database at `path`.
+    pub fn new(ingest: IngestBufferSink, path: PathBuf, org_id: String) -> Self {
+        Self {
+            ingest,
+            path,
+            org_id,
+            reader: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    /// The read-only pool of one connection, opened on the first read; a
+    /// failed open is retried on the next.
+    async fn reader(&self) -> anyhow::Result<&ah_local_db::AnyPool> {
+        self.reader
+            .get_or_try_init(|| async {
+                ah_local_db::connection::open_sqlite_read_only_with_max(&self.path, 1)
+                    .await
+                    .with_context(|| {
+                        format!("open the daemon database {} read-only", self.path.display())
+                    })
+            })
+            .await
+    }
+}
+
+impl AccountLimitSink for DaemonIngestSink {
+    fn record(&self, observations: Vec<WindowObservation>) -> BoxFuture<'_, anyhow::Result<()>> {
+        self.ingest.record(observations)
+    }
+
+    fn latest_windows<'a>(
+        &'a self,
+        account_id: &'a str,
+    ) -> BoxFuture<'a, anyhow::Result<Vec<WindowValues>>> {
+        Box::pin(async move {
+            let pool = self.reader().await?;
+            let rows = AccountLimitStore::new(pool)
+                .latest_windows(&self.org_id, Some(account_id))
+                .await
+                .with_context(|| format!("read the limit windows of {account_id}"))?;
+            Ok(rows.into_iter().map(|row| row.values).collect())
+        })
+    }
+
+    fn ingest_snapshot(&self) -> Option<IngestSnapshot> {
+        self.ingest.ingest_snapshot()
+    }
+
+    fn bindings_recorded(&self) -> BoxFuture<'_, anyhow::Result<()>> {
+        self.ingest.bindings_recorded()
     }
 }
 
@@ -345,6 +421,114 @@ pub struct IngestBufferSink {
     dropped: std::sync::atomic::AtomicU64,
     /// Observations the receiver refused for good ([`Self::rejected`]).
     rejected: std::sync::atomic::AtomicU64,
+    /// The proxy host's binding records still to upload (sink (c) only).
+    bindings: Option<BindingOutbox>,
+}
+
+/// The binding records of the proxy host's store that the hub has not
+/// acknowledged (milestone EWS10; `specs/Account-Limits-Dashboard.md` § "Push:
+/// every collection point to the hub", "Bindings (EWS10 …)": "The proxy host
+/// sends the records it wrote since the hub last acknowledged them").
+///
+/// The store file holds one record per account, the latest
+/// (`ah_credentials::account_bindings::record_account_binding` replaces it),
+/// so at most one per account is ever pending, and it is the newest. A record
+/// is pending while its `at_ms` is later than the newest the hub acknowledged
+/// for its account. The acknowledged times are kept in memory only: a
+/// restarted proxy host sends every record of its store once more, which the
+/// hub's newest-wins rule (an equal `at_ms` changes nothing) makes a no-op,
+/// and persisting them would only save that one resend per account.
+///
+/// The file is read again only after [`AccountLimitSink::bindings_recorded`]
+/// says it changed (and on the first flush), not on every flush: the sink
+/// flushes on every response that carries limit headers, and only this
+/// process writes the file.
+#[derive(Debug)]
+struct BindingOutbox {
+    credentials_dir: PathBuf,
+    state: std::sync::Mutex<BindingOutboxState>,
+}
+
+#[derive(Debug, Default)]
+struct BindingOutboxState {
+    /// Read the store file again before choosing what to send.
+    stale: bool,
+    /// The store file's records as last read, by account id.
+    records: std::collections::BTreeMap<String, ah_account_limits::LatestBinding>,
+    /// The newest `at_ms` the hub acknowledged (or refused for good) per
+    /// account.
+    acknowledged: std::collections::HashMap<String, i64>,
+}
+
+impl BindingOutbox {
+    fn new(credentials_dir: PathBuf) -> Self {
+        Self {
+            credentials_dir,
+            state: std::sync::Mutex::new(BindingOutboxState {
+                stale: true,
+                ..BindingOutboxState::default()
+            }),
+        }
+    }
+
+    fn lock(&self) -> anyhow::Result<std::sync::MutexGuard<'_, BindingOutboxState>> {
+        self.state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("the account bindings outbox is poisoned"))
+    }
+
+    /// The store file changed: read it before the next batch.
+    fn mark_stale(&self) -> anyhow::Result<()> {
+        self.lock()?.stale = true;
+        Ok(())
+    }
+
+    /// At most `limit` pending records, one per account, in account order,
+    /// leaving out the accounts of `sent` (those this flush already sent).
+    fn pending(
+        &self,
+        limit: usize,
+        sent: &std::collections::HashSet<String>,
+    ) -> anyhow::Result<Vec<ah_rest_api_contract::AccountBindingUpload>> {
+        let mut state = self.lock()?;
+        if state.stale {
+            state.stale = false;
+            // A missing, unparsable or foreign file has no records
+            // (`read_account_bindings`); the writer replaces it atomically, so
+            // a read never sees half a write.
+            state.records =
+                ah_credentials::account_bindings::read_account_bindings(&self.credentials_dir)
+                    .map(|file| file.accounts)
+                    .unwrap_or_default();
+        }
+        Ok(state
+            .records
+            .iter()
+            .filter(|(account_id, record)| {
+                !sent.contains(*account_id)
+                    && state.acknowledged.get(*account_id).is_none_or(|acked| record.at_ms > *acked)
+            })
+            .take(limit)
+            .map(
+                |(account_id, record)| ah_rest_api_contract::AccountBindingUpload {
+                    account_id: account_id.clone(),
+                    reason: record.reason.clone(),
+                    reset_ordering_decided: record.reset_ordering_decided,
+                    at_ms: record.at_ms,
+                },
+            )
+            .collect())
+    }
+
+    /// Never send `sent` again: the hub stored them, or refused them for good.
+    fn settle(&self, sent: &[ah_rest_api_contract::AccountBindingUpload]) -> anyhow::Result<()> {
+        let mut state = self.lock()?;
+        for upload in sent {
+            let acked = state.acknowledged.entry(upload.account_id.clone()).or_insert(upload.at_ms);
+            *acked = (*acked).max(upload.at_ms);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -413,7 +597,17 @@ impl IngestBufferSink {
             flushing: tokio::sync::Mutex::new(()),
             dropped: std::sync::atomic::AtomicU64::new(0),
             rejected: std::sync::atomic::AtomicU64::new(0),
+            bindings: None,
         }
+    }
+
+    /// Also upload the proxy host's binding records, kept in the store
+    /// `credentials_dir` (`ah_credentials::account_bindings`), with the
+    /// batches (milestone EWS10, [`BindingOutbox`]). Only the remote proxy's
+    /// sink (c) does: the hub refuses bindings from any other sender.
+    pub fn with_binding_store(mut self, credentials_dir: PathBuf) -> Self {
+        self.bindings = Some(BindingOutbox::new(credentials_dir));
+        self
     }
 
     /// How many observations the buffer dropped because it was full.
@@ -519,10 +713,23 @@ impl IngestBufferSink {
     /// refused again, and at the head of the buffer it would hold back every
     /// later observation until the buffer overflowed. The refusal is still
     /// returned, after the rest is flushed, so the recorder logs it.
+    ///
+    /// With a binding store ([`Self::with_binding_store`], milestone EWS10)
+    /// each batch also carries up to 500 of the host's unacknowledged binding
+    /// records, and a batch goes with bindings alone when no observation is
+    /// buffered. They are settled when the acknowledgement names `bindings`,
+    /// or when the batch is refused for good (retried, it would be refused
+    /// again and hold back the observations beside it). An acknowledgement
+    /// that does not name them (a hub older than EWS10) keeps them for the
+    /// next flush. One flush sends each account's record at most once, so a
+    /// flush always ends: a record written meanwhile waits for the next one,
+    /// which [`AccountLimitSink::bindings_recorded`] starts.
     pub async fn flush(&self) -> anyhow::Result<()> {
         let _flushing = self.flushing.lock().await;
         let mut refusal: Option<anyhow::Error> = None;
         let mut renumbered = 0;
+        // The accounts whose bindings this flush has had an answer for.
+        let mut bindings_sent = std::collections::HashSet::new();
         loop {
             let batch: Vec<(i64, WindowObservation)> = {
                 let buffer = self.lock_buffer()?;
@@ -533,9 +740,17 @@ impl IngestBufferSink {
                     .cloned()
                     .collect()
             };
-            let Some(last_seq) = batch.last().map(|(seq, _)| *seq) else {
-                return refusal.map_or(Ok(()), Err);
+            let bindings = match &self.bindings {
+                Some(outbox) => outbox.pending(
+                    ah_rest_api_contract::ACCOUNT_LIMIT_BINDINGS_MAX_BATCH,
+                    &bindings_sent,
+                )?,
+                None => Vec::new(),
             };
+            let last_seq = batch.last().map(|(seq, _)| *seq);
+            if last_seq.is_none() && bindings.is_empty() {
+                return refusal.map_or(Ok(()), Err);
+            }
             let body = ah_rest_api_contract::AccountLimitObservationsBatch {
                 sent_at_ms: unix_now_ms(),
                 observations: batch
@@ -549,16 +764,39 @@ impl IngestBufferSink {
                 facts: Vec::new(),
                 roster: None,
                 device_status: None,
+                // The proxy host's latest binding per account that the hub
+                // has not acknowledged (milestone EWS10); empty for sink (b).
+                bindings,
             };
             match self.poster.post(&body).await? {
                 IngestAnswer::Acked(ack) => {
-                    if ack.acked_through_seq < last_seq {
-                        anyhow::bail!(
-                            "the receiver acknowledged {} of a batch through {last_seq}",
-                            ack.acked_through_seq
-                        );
+                    if let Some(last_seq) = last_seq {
+                        if ack.acked_through_seq < last_seq {
+                            anyhow::bail!(
+                                "the receiver acknowledged {} of a batch through {last_seq}",
+                                ack.acked_through_seq
+                            );
+                        }
+                        self.remove_through(ack.acked_through_seq)?;
                     }
-                    self.remove_through(ack.acked_through_seq)?;
+                    bindings_sent.extend(body.bindings.iter().map(|b| b.account_id.clone()));
+                    if let Some(outbox) =
+                        self.bindings.as_ref().filter(|_| !body.bindings.is_empty())
+                    {
+                        if ack
+                            .accepted
+                            .iter()
+                            .any(|member| member == ah_rest_api_contract::batch_member::BINDINGS)
+                        {
+                            outbox.settle(&body.bindings)?;
+                        } else {
+                            debug!(
+                                bindings = body.bindings.len(),
+                                "account limits: the receiver did not acknowledge the bindings \
+                                 (a hub older than EWS10); kept for the next flush"
+                            );
+                        }
+                    }
                 }
                 IngestAnswer::SequenceTaken { resume_after_seq }
                     if renumbered < MAX_RENUMBERS_PER_FLUSH =>
@@ -578,7 +816,14 @@ impl IngestBufferSink {
                     );
                 }
                 IngestAnswer::Status(status) if is_permanent_refusal(status) => {
-                    let removed = self.remove_through(last_seq)?;
+                    bindings_sent.extend(body.bindings.iter().map(|b| b.account_id.clone()));
+                    if let Some(outbox) = &self.bindings {
+                        outbox.settle(&body.bindings)?;
+                    }
+                    let removed = match last_seq {
+                        Some(last_seq) => self.remove_through(last_seq)?,
+                        None => 0,
+                    };
                     let total = self
                         .rejected
                         .fetch_add(removed, std::sync::atomic::Ordering::Relaxed)
@@ -590,7 +835,9 @@ impl IngestBufferSink {
                         "account limits: the receiver refused a batch for good; dropped it"
                     );
                     refusal = Some(anyhow::anyhow!(
-                        "the receiver refused {removed} limit observations: HTTP {status}"
+                        "the receiver refused {removed} limit observations and {} bindings: \
+                         HTTP {status}",
+                        body.bindings.len()
                     ));
                 }
                 IngestAnswer::Status(status) => {
@@ -631,6 +878,16 @@ impl AccountLimitSink for IngestBufferSink {
 
     fn ingest_snapshot(&self) -> Option<IngestSnapshot> {
         Some(self.snapshot())
+    }
+
+    fn bindings_recorded(&self) -> BoxFuture<'_, anyhow::Result<()>> {
+        Box::pin(async move {
+            let Some(outbox) = &self.bindings else {
+                return Ok(());
+            };
+            outbox.mark_stale()?;
+            self.flush().await
+        })
     }
 }
 

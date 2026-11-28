@@ -31,6 +31,9 @@ vi.mock('~/lib/api', async () => {
   return {
     // The real EX16 disabled-card model — the editor surfaces genuine cards.
     buildDisabledCard: actual.buildDisabledCard,
+    // The Telemetry and Public Badge tabs' clients (live services); unused here.
+    telemetryHealthClient: {},
+    telemetryBadgeClient: {},
     apiClient: {
       listExtras,
       addExtra,

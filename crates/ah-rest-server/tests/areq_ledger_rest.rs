@@ -1,15 +1,15 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The AREQ ledger, initiatives and Manager conversations over REST
+//! The AREQ ledger, active branches and Manager conversations over REST
 //! (`specs/REST-Service/API.md` § AREQ Ledger and Manager Conversations;
 //! FM15, FM17 of `milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org`).
 //!
 //! The real server runs on a loopback port through [`RestHarness`], its
 //! ledger reading a real git repository in a temporary workspace, and its
-//! conversations kept in a temporary directory. No mocks: the records are
-//! written by the same `ah_areq_ledger::ops` the `ah agent areq` commands
-//! call.
+//! conversations kept in a temporary directory. No mocks: proposals and
+//! withdrawals are card writes made by the same `ah_areq_ledger::writes` the
+//! `ah agent areq` commands call.
 
 mod common;
 
@@ -17,8 +17,10 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
-use ah_areq_ledger::ops::{self, Proposal};
+use ah_areq_ledger::card_edit::CardStatus;
 use ah_areq_ledger::source::RepoRoles;
+use ah_areq_ledger::writes::{self, Decision, NewProposal};
+use ah_areq_ledger::{RolesSource, WorkspaceReader};
 use ah_process_output::ReliableOutput;
 use ah_rest_server::ServerConfig;
 use ah_rest_server::areq_ledger::{AreqLedgerService, AreqLedgerSettings};
@@ -66,7 +68,7 @@ fn workspace() -> tempfile::TempDir {
     .unwrap();
     std::fs::write(
         repo.join("milestones/Plan.milestones.org"),
-        "#+TITLE: Ledger Plan Milestones\n* Document\n  :PROPERTIES:\n  :initiative: Manager UX\n  :END:\n* Milestones\n** M1: Build it\n   :PROPERTIES:\n   :status: in_progress\n   :END:\n   Delivers =P-AREQ1=.\n** M2: Ship it\n   :PROPERTIES:\n   :status: completed\n   :END:\n",
+        "#+TITLE: Ledger Plan Milestones\n* Document\n  :PROPERTIES:\n  :landing_branch: manager-ux\n  :END:\n* Milestones\n** M1: Build it\n   :PROPERTIES:\n   :status: in_progress\n   :END:\n   Delivers =P-AREQ1=.\n** M2: Ship it\n   :PROPERTIES:\n   :status: completed\n   :END:\n",
     )
     .unwrap();
     git(&repo, &["add", "."]);
@@ -75,16 +77,58 @@ fn workspace() -> tempfile::TempDir {
     dir
 }
 
-async fn start(workspace: &Path, conversations: &Path) -> RestHarness {
-    // The fixed roles stand in for `repro ws branch-roles`, which the
-    // fixture has no `repro` workspace for.
-    let roles = vec![RepoRoles {
+/// The fixed roles stand in for `repro ws branch-roles`, which the fixture
+/// has no `repro` workspace for.
+fn roles(workspace: &Path) -> Vec<RepoRoles> {
+    vec![RepoRoles {
         name: "product".into(),
         path: workspace.join("product"),
         mainline: "dev".into(),
         unstable: Some("agents".into()),
         has_latest: false,
-    }];
+    }]
+}
+
+/// Every `.org` file under `dir`.
+fn walk_org(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            out.extend(walk_org(&path));
+        } else if path.extension().is_some_and(|e| e == "org") {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// Propose a card as `ah agent areq propose` does, returning its key.
+fn propose(workspace: &Path, title: &str, conversation: &str) -> String {
+    let input = WorkspaceReader::new(workspace, RolesSource::Fixed(roles(workspace))).read();
+    let prepared = writes::propose(
+        &input,
+        NewProposal {
+            repo: "product".into(),
+            spec: "specs/Product.md".into(),
+            branch: None,
+            namespace: None,
+            title: title.into(),
+            text: format!("{title}."),
+            words: format!("\"{title}\""),
+            conversation: Some(conversation.into()),
+            status: CardStatus::Proposed,
+            by: "manager".into(),
+            policy: Some("judgement".into()),
+        },
+        chrono::Utc::now(),
+    )
+    .unwrap();
+    format!("product:{}", prepared.id)
+}
+
+async fn start(workspace: &Path, conversations: &Path) -> RestHarness {
+    let roles = roles(workspace);
     let config = ServerConfig {
         areq_ledger: AreqLedgerService::with_roles(
             AreqLedgerSettings {
@@ -126,6 +170,17 @@ async fn session_with_labels(harness: &RestHarness, labels: &[(&str, &str)]) -> 
         .expect("session id")
 }
 
+/// A session of the Manager as the server launches one: it carries the role
+/// label and its execution contract names the Manager as its launch caller,
+/// which is what the Manager routes check (a label alone is a worker's).
+async fn launched_manager_session(harness: &RestHarness, role: &str) -> String {
+    let session = session_with_labels(harness, &[("ah.manager.role", role)]).await;
+    ah_rest_server::test_harness::record_manager_launch(harness.db.as_ref(), &session, role)
+        .await
+        .expect("record the Manager's launch contract");
+    session
+}
+
 async fn get(client: &Client, url: String) -> Value {
     let response = client.get(&url).send().await.expect("GET");
     assert_eq!(response.status(), StatusCode::OK, "{url}");
@@ -148,31 +203,21 @@ async fn ledger_lists_filters_and_approves_over_rest() {
     assert_eq!(p1["milestones"][0]["id"], "M1");
     assert_eq!(ledger["counts"]["undelivered"], 1);
 
-    // A proposal written as `ah agent areq propose` writes it, then a
-    // refresh: it is in the ledger at once.
-    ops::propose(
-        ws.path(),
-        Proposal {
-            repo: "product".into(),
-            spec: "specs/Product.md".into(),
-            title: "Ledger in the TUI".into(),
-            text: "The TUI shows it.".into(),
-            conversation: Some("conv_x".into()),
-            ..Default::default()
-        },
-        chrono::Utc::now(),
-    )
-    .unwrap();
+    // A card written as `ah agent areq propose` writes it, on its
+    // `areq/propose-<id>` branch, then a refresh: it is in the ledger at
+    // once, before it lands.
+    let key = propose(ws.path(), "Ledger in the TUI", "conv_x");
+    assert_eq!(key, "product:P-AREQ2");
     let proposed = get(&client, format!("{base}/areqs?stage=proposed&refresh=true")).await;
     assert_eq!(proposed["items"].as_array().unwrap().len(), 1);
-    let key = proposed["items"][0]["key"].as_str().unwrap().to_string();
-    assert_eq!(key, "proposal:ledger-in-the-tui");
+    assert_eq!(proposed["items"][0]["key"], key.as_str());
+    assert_eq!(proposed["items"][0]["conversationId"], "conv_x");
 
     // Unknown filters are refused.
     let bad = client.get(format!("{base}/areqs?stage=nope")).send().await.unwrap();
     assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
 
-    // Reword, then approve as reworded in one click.
+    // Edit inline, then approve in one click.
     let reworded = client
         .patch(format!("{base}/areqs/{key}"))
         .json(&json!({ "text": "The TUI shows the AREQ ledger." }))
@@ -215,19 +260,44 @@ async fn ledger_lists_filters_and_approves_over_rest() {
         .unwrap();
     assert_eq!(approved["stage"], "approved", "{approved}");
     assert_eq!(approved["text"], "The TUI shows the AREQ ledger.");
-    assert_eq!(approved["approval"]["assignedId"], "P-AREQ2");
+    assert_eq!(approved["provenance"], "developer");
     assert_eq!(approved["approval"]["landing"]["state"], "pending");
+    assert_eq!(approved["approval"]["landing"]["via"], "land_queue");
+    assert_eq!(
+        approved["approval"]["landing"]["branch"],
+        "areq/approve-p-areq2"
+    );
+    // The approval left a journal entry for the Manager's next fork
+    // (Manager-Agent.md § Approving: "Each action appends a journal entry").
+    let journal: Vec<String> = walk_org(&ws.path().join(".ah/manager-journal"))
+        .into_iter()
+        .map(|p| std::fs::read_to_string(p).unwrap())
+        .collect();
+    assert!(
+        journal.iter().any(|e| e.starts_with("* AREQ approve: product:P-AREQ2")
+            && e.contains("branch:areq/approve-p-areq2")),
+        "{journal:?}"
+    );
     let again = client.post(format!("{base}/areqs/{key}/approve")).send().await.unwrap();
     assert_eq!(again.status(), StatusCode::CONFLICT);
-    let missing = client.get(format!("{base}/areqs/proposal:nope")).send().await.unwrap();
+    let missing = client.get(format!("{base}/areqs/product:P-AREQ9")).send().await.unwrap();
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 
-    // Initiatives: the plan's `:initiative:` groups it, with its progress.
-    let initiatives = get(&client, format!("{base}/initiatives")).await;
-    let initiative = &initiatives["items"][0];
-    assert_eq!(initiative["id"], "initiative:Manager UX");
-    assert_eq!(initiative["state"], "running");
-    let campaign = &initiative["campaigns"][0];
+    // Active branches: the plan's `:landing_branch:` groups it, with its
+    // progress; the repository has no such branch yet, so the plan is read
+    // on its agentic mainline. `/initiatives` is the deprecated alias.
+    let branches = get(&client, format!("{base}/active-branches")).await;
+    let alias = get(&client, format!("{base}/initiatives")).await;
+    assert_eq!(branches["items"], alias["items"]);
+    let branch = &branches["items"][0];
+    assert_eq!(branch["id"], "branch:manager-ux");
+    assert_eq!(branch["title"], "manager-ux");
+    assert_eq!(branch["state"], "running");
+    assert_eq!(
+        branch["undeliveredAreqs"], 1,
+        "P-AREQ1 is planned for manager-ux"
+    );
+    let campaign = &branch["campaigns"][0];
     assert_eq!(campaign["title"], "Ledger Plan");
     assert_eq!(campaign["milestonesCompleted"], 1);
     assert_eq!(campaign["milestonesTotal"], 2);
@@ -278,7 +348,7 @@ async fn conversations_start_reply_settle_and_reopen_over_rest() {
 
     // The Manager answers (as `ah agent conversation reply` posts it, with
     // its session's capability token: the author comes from the token).
-    let manager_session = session_with_labels(&harness, &[("ah.manager.role", "evaluation")]).await;
+    let manager_session = launched_manager_session(&harness, "evaluation").await;
     let manager_token = harness
         .sdk_tokens
         .mint_session_capability_token(&manager_session, &[])
@@ -306,19 +376,7 @@ async fn conversations_start_reply_settle_and_reopen_over_rest() {
     assert_eq!(read.status(), StatusCode::NO_CONTENT);
 
     // A proposed AREQ of the conversation blocks settling it.
-    ops::propose(
-        ws.path(),
-        Proposal {
-            repo: "product".into(),
-            spec: "specs/Product.md".into(),
-            title: "Blocks settle".into(),
-            text: "t".into(),
-            conversation: Some(id.clone()),
-            ..Default::default()
-        },
-        chrono::Utc::now(),
-    )
-    .unwrap();
+    let blocking = propose(ws.path(), "Blocks settle", &id);
     let _ = get(
         &client,
         format!("{}/api/v1/areqs?refresh=true", harness.rest_url),
@@ -328,10 +386,12 @@ async fn conversations_start_reply_settle_and_reopen_over_rest() {
     assert_eq!(badge["waiting"]["proposedAreqs"], 1);
     let refused = client.post(format!("{base}/{id}/settle")).send().await.unwrap();
     assert_eq!(refused.status(), StatusCode::CONFLICT);
-    ops::withdraw(
-        ws.path(),
-        &ops::record_key("proposal:blocks-settle").unwrap(),
-        None,
+    let input = WorkspaceReader::new(ws.path(), RolesSource::Fixed(roles(ws.path()))).read();
+    writes::decide(
+        &input,
+        &blocking,
+        Decision::Withdraw { reason: None },
+        "manager",
         chrono::Utc::now(),
     )
     .unwrap();
@@ -414,8 +474,22 @@ async fn only_the_managers_session_posts_manager_turns() {
         .unwrap();
     assert_eq!(by_worker.status(), StatusCode::FORBIDDEN);
 
+    // A worker that carries the Manager's role label is not the Manager: a task
+    // launch can set any label, so the route checks the session's execution
+    // contract (the server's Manager launch is its only writer of the caller).
+    let spoofer = session_with_labels(&harness, &[("ah.manager.role", "evaluation")]).await;
+    let spoofer_token = harness.sdk_tokens.mint_session_capability_token(&spoofer, &[]).unwrap();
+    let by_spoofer = client
+        .post(format!("{base}/{id}/turns"))
+        .header("authorization", format!("AhSessionToken {spoofer_token}"))
+        .json(&json!({ "text": "I carry the label" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(by_spoofer.status(), StatusCode::FORBIDDEN);
+
     // The Manager's session starts one: its message is a Manager turn, origin event.
-    let manager = session_with_labels(&harness, &[("ah.manager.role", "evaluation")]).await;
+    let manager = launched_manager_session(&harness, "evaluation").await;
     let token = harness.sdk_tokens.mint_session_capability_token(&manager, &[]).unwrap();
     let started: Value = client
         .post(&base)
@@ -441,7 +515,7 @@ async fn only_the_managers_session_posts_manager_turns() {
     assert_eq!(ledger.status(), StatusCode::OK);
     let approve = client
         .post(format!(
-            "{}/api/v1/areqs/proposal:anything/approve",
+            "{}/api/v1/areqs/product:P-AREQ1/approve",
             harness.rest_url
         ))
         .header("authorization", format!("AhSessionToken {token}"))

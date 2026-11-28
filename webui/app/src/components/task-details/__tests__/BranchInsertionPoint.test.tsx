@@ -14,7 +14,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, cleanup, fireEvent, waitFor } from '@solidjs/testing-library';
 
-import { BranchInsertionPoint } from '../BranchInsertionPoint';
+import { BranchInsertionPoint } from '@agent-harbor/webui-shared/components/task-details/BranchInsertionPoint';
 
 describe('M14: BranchInsertionPoint Component Tests', () => {
   afterEach(() => {

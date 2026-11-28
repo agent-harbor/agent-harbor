@@ -1,12 +1,12 @@
 ---
 title: Eye Tracking
 status: Draft
-last_updated: 2026-11-21
+last_updated: 2026-11-23
 ---
 
 # Eye Tracking
 
-<!-- cspell:words Tobii WebGazer visionOS ARKit iPadOS TrueDepth PolySpatial dwelled -->
+<!-- cspell:words Tobii WebGazer visionOS ARKit iPadOS TrueDepth PolySpatial dwelled recalibrated Foveated foveating -->
 
 > **Status:** ☐ Planned. Nothing is implemented. The REST delivery of gaze
 > records is planned as FES-M16
@@ -62,8 +62,13 @@ never leaves the front-end as coordinates or camera frames.
 
 - Controlling the UI by gaze (selecting, scrolling or clicking by looking).
 - Attention analytics, or any use of gaze outside an utterance's span.
+  (☑ _Amendment approved by the operator, 2026-11-25:_ one exception,
+  the opt-in [reading estimate](#reading-estimate-statusapproved), which
+  reduces gaze records to word counts inside the front-end.)
 - Recording or transmitting camera frames or raw gaze coordinates.
-- Diagnosing or measuring the user (reading speed, fatigue, health).
+- Diagnosing or measuring the user (reading speed, fatigue, health). The
+  reading estimate uses a fixed reading cap, not a measured speed, and is
+  not a diagnosis.
 - Working around a platform's gaze privacy restrictions.
 
 ## Terms
@@ -116,18 +121,24 @@ source is available. Each adapter answers with:
   Measurements), or the class default until measured.
 
 The front-end uses the available source with the highest expected quality
-(Q-C2). The user may pin a source or turn gaze off. With no source, it
-uses the **baseline** below. The choice, and why, is shown in the gaze
+(Q-C2). A source whose calibration is not current counts at half its
+expected quality until it is recalibrated (an initial guess, to be measured
+in VUC-E2 to VUC-E4). The user may pin a source or turn gaze off. With no
+source, with gaze off, or when the pinned source is unavailable, it uses
+the **baseline** below, and the gaze settings say which of these applies.
+_(Calibration and the pinned-source rule: approved 2026-11-23 by Zahary Karadjov.)_ The choice, and why, is shown in the gaze
 settings.
 
 ### Source classes
 
-| Class                             | Adapter reads                                                             | Calibration                                                    | Quality basis                                       |
-| --------------------------------- | ------------------------------------------------------------------------- | -------------------------------------------------------------- | --------------------------------------------------- |
-| `dedicated_tracker` (Tobii-class) | the vendor SDK, through a native helper the front-end talks to            | vendor calibration                                             | the vendor's accuracy for the device, then measured |
-| `webcam`                          | a face and iris landmark model on camera frames, in the front-end process | a short click-target calibration, refined by the user's clicks | measured; expected lower                            |
-| `os_gaze`                         | a platform gaze API where one gives apps a gaze point                     | the platform's                                                 | the platform's, then measured                       |
-| `baseline` (no gaze)              | the selection, the cursor or caret, the viewport, the last scroll target  | none                                                           | fixed low values per signal, then measured          |
+| Class                             | Adapter reads                                                                                                                                       | Calibration                                                    | Quality basis                                       |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- | --------------------------------------------------- |
+| `dedicated_tracker` (Tobii-class) | the vendor SDK, through a native helper the front-end talks to                                                                                      | vendor calibration                                             | the vendor's accuracy for the device, then measured |
+| `webcam`                          | a face and iris landmark model on camera frames, in the front-end process                                                                           | a short click-target calibration, refined by the user's clicks | measured; expected lower                            |
+| `os_gaze`                         | a platform gaze API where one gives apps a gaze point                                                                                               | the platform's                                                 | the platform's, then measured                       |
+| `baseline` (no gaze)              | the selection, the cursor or caret, the viewport (the last scroll target: not a record source until it has a `source` value and a measured quality) | none                                                           | fixed low values per signal, then measured          |
+
+A selection counts while the page keeps it, even when it is off screen. _Approved 2026-11-26 by Zahary Karadjov (S-1, G17, G18; relayed by voice-mgr)._
 
 ### Capture and hit-testing (front-end)
 
@@ -165,6 +176,8 @@ interface GazeRecord {
 }
 ```
 
+A `viewport` record names the object under the viewport's centre line. _Approved 2026-11-26 by Zahary Karadjov (S-1, G16; relayed by voice-mgr)._
+
 **How quality is computed.** It is the source's measured hit rate for an
 object of that size, scaled by the record's own evidence:
 
@@ -178,8 +191,19 @@ object of that size, scaled by the record's own evidence:
 - **The evidence:** the dwell, the sample confidence where the source gives
   one, and whether calibration is current.
 
+A measured figure replaces a class default as the share of the signal's records whose object is
+the right one, not as the share of all items it anchors right. The replacement is approved by name
+(VUC-F1). _Approved 2026-11-26 by Zahary Karadjov (S-1, G20; relayed by voice-mgr)._
+
 Agent Harbor refuses a record that carries coordinates or an image, or a
-`ref` it cannot resolve for the session or page in question.
+`ref` it cannot resolve for the session or page in question. A request that
+carries gaze records names that session and page
+(`gazeContext: { session, page }`), and every `ref` is resolved against it.
+The records keep the snake*case field names above inside the camelCase REST
+API. Records from one gaze source must not overlap in time, and a request
+with overlapping records from one source is refused; baseline signals
+(selection, cursor, viewport) may overlap each other and the gaze records.
+*(approved 2026-11-23 by Zahary Karadjov.)\_
 
 ### Pairing utterances with gaze
 
@@ -191,6 +215,9 @@ each of these can be matched to the record of its moment:
 
 - a deictic word ("this", "here", "that line");
 - an item boundary ("next", "also", "and on the test").
+
+A feedback item's moment is from its first word's start minus the lead to its last word's end.
+_Approved 2026-11-26 by Zahary Karadjov (S-1, G15; relayed by voice-mgr)._
 
 ## Consumers
 
@@ -206,10 +233,37 @@ tracker, a webcam and the baseline.
 3. **Anchoring.** Each feedback item is anchored to the best-scoring object
    of its moment ([Voice Dictation Intents → Anchoring Feedback](Voice-Dictation-Intents.md#anchoring-feedback)).
    The read-back shows the anchor and its source; an anchor below
-   `min_anchor_quality` is offered as a choice instead of applied.
+   `min_anchor_quality` is offered as a choice instead of applied. An object's score is the sum,
+   over the records on it, of each record's overlap with the moment times its quality. The
+   highest score wins. An anchor from the viewport alone is offered as a choice, never applied.
+   _Approved 2026-11-26 by Zahary Karadjov (S-1, G14, G19; relayed by voice-mgr)._
 4. **Context for agents.** In a prepared call, and in what a session
    receives, gaze context is delivered with the transcript
    ([Voice Channel](Voice-Channel.md)).
+
+## Reading estimate `[status:approved]`
+
+Proposed 2026-11-24 and approved by the operator on 2026-11-25 ("Approve the amendment"), for
+[FBAL-AREQ12](Fleet-Balance/Fleet-Balance.md#fbal-areq12-operator-capacity-is-the-fourth-capacity):
+operator capacity estimates how much the operator reads, "slighly more
+accurately when gaze tracking hardware is available - there is already a
+spec for this" (the operator, verbatim). A fifth consumer, separate from the
+four above:
+
+<!-- cspell:ignore slighly -->
+
+- **What it computes.** In the front-end, for each gaze record whose object is
+  text: `min(words(object), dwell_ms / 1000 × cap_wpm / 60) × quality`,
+  summed per surface per minute
+  ([Operator-Capacity.md → S6](Fleet-Balance/Operator-Capacity.md#s6-estimated-reading)).
+  `cap_wpm` is a fixed ceiling (default 300), not the user's measured speed.
+- **What leaves the front-end.** Only the per-minute word count per surface,
+  to the user's local daemon. No `ref`, `label`, timing, dwell or quality
+  leaves it, and the records it reads are the ring buffer's, discarded as
+  they are today.
+- **Consent.** Its own opt-in (`operator_signals.reading.gaze`), on top of
+  `eye_tracking.enabled`, disclosed separately; the eye-tracking stop control
+  stops it too.
 
 ## Privacy and Consent
 
@@ -231,17 +285,17 @@ tracker, a webcam and the baseline.
 ## Platforms and Hardware
 
 What each source class can do, as public sources state it (read
-2026-11-20). None of it has been tried in Agent Harbor.
+2026-11-20; the visionOS and iOS rows re-checked 2026-11-22, VUC-E5). None of it has been tried in Agent Harbor.
 
-| Source                                      | Platforms                                                                                                                                                             | What it gives an app                                                                                                                                                                                                                                                                                                                                                                                | Licence and other limits                                                                                                                                                                                                                                                                                                                                   | Status                                                                        |
-| ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
-| **Tobii Pro SDK** (research-grade trackers) | Windows 10/11 64-bit, macOS 13/14 (x86_64 and ARM64), Ubuntu 22.04 ([Tobii Pro SDK platforms](https://developer.tobiipro.com/tobiiprosdk/platform-and-language.html)) | gaze samples from Tobii Pro trackers, in Python, C and .NET                                                                                                                                                                                                                                                                                                                                         | free for analytical use with Tobii Pro trackers; with a consumer Tobii device it needs a special licence key, and medical or high-risk uses need one too ([Tobii Pro SDK](https://www.tobii.com/products/software/applications-and-developer-kits/tobii-pro-sdk))                                                                                          | unverified on our hardware                                                    |
-| **Tobii consumer trackers** (gaming class)  | Windows (vendor runtime)                                                                                                                                              | gaze through the vendor's consumer SDKs                                                                                                                                                                                                                                                                                                                                                             | per Tobii, other SDKs "do not include a license for analytical use" ([Tobii Pro SDK](https://www.tobii.com/products/software/applications-and-developer-kits/tobii-pro-sdk)). Whether pairing gaze with speech counts as analytical use is a **question for Tobii** (Q-C7)                                                                                 | not offered until licensed                                                    |
-| **Windows gaze input**                      | Windows 10 and later, with a supported tracker                                                                                                                        | the `Windows.Devices.Input.Preview` gaze input API                                                                                                                                                                                                                                                                                                                                                  | from memory, **to verify**                                                                                                                                                                                                                                                                                                                                 | unverified                                                                    |
-| **Webcam, face and iris landmarks**         | any front-end with camera access (browser `getUserMedia`, native)                                                                                                     | an estimated gaze point                                                                                                                                                                                                                                                                                                                                                                             | WebGazer.js: about 100 px accuracy, self-calibrating from clicks, client-side only, GPL ([WebGazer](https://github.com/brownhci/WebGazer); [coverage](https://readabilitymatters.org/articles/webgazer-scalable-webcam-eye-tracking-using-user-interactions)). A permissively licensed landmark model is the alternative (Q-C6); which one is to be chosen | unverified; expected accurate to a hunk or section rather than a line (guess) |
-| **visionOS**                                | Apple Vision Pro                                                                                                                                                      | **no continuous gaze**: hover effects are applied by the system outside the app process, and an app sees gaze only at the start of a pinch ([Apple forums 748912](https://developer.apple.com/forums/thread/748912), [835881](https://developer.apple.com/forums/thread/835881); [Unity PolySpatial](https://docs.unity3d.com/Packages/com.unity.polyspatial.visionos@1.0/manual/HoverEffect.html)) | Apple's privacy design                                                                                                                                                                                                                                                                                                                                     | **not available**; re-checked each visionOS release (Q-C5)                    |
-| **ARKit face tracking** (iPhone, iPad)      | iOS and iPadOS 12+, TrueDepth or Neural Engine devices                                                                                                                | `ARFaceAnchor.lookAtPoint` and the eye transforms: a gaze direction in face space, which the app projects to the screen ([ARKit `lookAtPoint`](https://developer.apple.com/documentation/arkit/arfaceanchor/lookatpoint))                                                                                                                                                                           | developers report that the projection is hard and drifts ([Apple forums 675755](https://developer.apple.com/forums/thread/675755), [803872](https://developer.apple.com/forums/thread/803872))                                                                                                                                                             | no Agent Harbor app on these platforms; deferred (Q-C5)                       |
-| **macOS, Linux**                            | —                                                                                                                                                                     | no platform gaze API is known to this draft (**guess**); trackers through vendor SDKs, webcams through the webcam adapter                                                                                                                                                                                                                                                                           | —                                                                                                                                                                                                                                                                                                                                                          | —                                                                             |
+| Source                                      | Platforms                                                                                                                                                             | What it gives an app                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Licence and other limits                                                                                                                                                                                                                                                                                                                                   | Status                                                                                                                             |
+| ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| **Tobii Pro SDK** (research-grade trackers) | Windows 10/11 64-bit, macOS 13/14 (x86_64 and ARM64), Ubuntu 22.04 ([Tobii Pro SDK platforms](https://developer.tobiipro.com/tobiiprosdk/platform-and-language.html)) | gaze samples from Tobii Pro trackers, in Python, C and .NET                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | free for analytical use with Tobii Pro trackers; with a consumer Tobii device it needs a special licence key, and medical or high-risk uses need one too ([Tobii Pro SDK](https://www.tobii.com/products/software/applications-and-developer-kits/tobii-pro-sdk))                                                                                          | unverified on our hardware                                                                                                         |
+| **Tobii consumer trackers** (gaming class)  | Windows (vendor runtime)                                                                                                                                              | gaze through the vendor's consumer SDKs                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | per Tobii, other SDKs "do not include a license for analytical use" ([Tobii Pro SDK](https://www.tobii.com/products/software/applications-and-developer-kits/tobii-pro-sdk)). Whether pairing gaze with speech counts as analytical use is a **question for Tobii** (Q-C7)                                                                                 | not offered until licensed                                                                                                         |
+| **Windows gaze input**                      | Windows 10 and later, with a supported tracker                                                                                                                        | the `Windows.Devices.Input.Preview` gaze input API                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | from memory, **to verify**                                                                                                                                                                                                                                                                                                                                 | unverified                                                                                                                         |
+| **Webcam, face and iris landmarks**         | any front-end with camera access (browser `getUserMedia`, native)                                                                                                     | an estimated gaze point                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | WebGazer.js: about 100 px accuracy, self-calibrating from clicks, client-side only, GPL ([WebGazer](https://github.com/brownhci/WebGazer); [coverage](https://readabilitymatters.org/articles/webgazer-scalable-webcam-eye-tracking-using-user-interactions)). A permissively licensed landmark model is the alternative (Q-C6); which one is to be chosen | unverified; expected accurate to a hunk or section rather than a line (guess)                                                      |
+| **visionOS**                                | Apple Vision Pro                                                                                                                                                      | **no continuous gaze**: the system applies hover effects outside the app process, "without your app ever knowing what the user is looking at" ([privacy best practices](https://developer.apple.com/documentation/visionos/adopting-best-practices-for-privacy); [HIG: Eyes](https://developer.apple.com/design/human-interface-guidelines/eyes)). Since visionOS 27.0 an Apple-approved Foveated Streaming provider extension receives a gaze direction for foveating a stream ([`FoveatedStreamingProviderFocusRegion`](https://developer.apple.com/documentation/foveatedstreaming/foveatedstreamingproviderfocusregion)); the host app does not, and other uses are outside the entitlement's purpose | Apple's privacy design                                                                                                                                                                                                                                                                                                                                     | **not available**; re-checked 2026-11-22 against visionOS 27.2.1 and 27.3 beta 2 (VUC-E5); re-checked each visionOS release (Q-C5) |
+| **ARKit face tracking** (iPhone, iPad)      | iOS and iPadOS 12+, TrueDepth or Neural Engine devices                                                                                                                | `ARFaceAnchor.lookAtPoint` and the eye transforms: a gaze direction in face space, which the app projects to the screen ([ARKit `lookAtPoint`](https://developer.apple.com/documentation/arkit/arfaceanchor/lookatpoint))                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | developers report that the projection is hard and drifts ([Apple forums 675755](https://developer.apple.com/forums/thread/675755), [803872](https://developer.apple.com/forums/thread/803872))                                                                                                                                                             | no Agent Harbor app on these platforms; deferred (Q-C5); re-checked 2026-11-22 against iOS 27.2.1 and 27.3 beta 2: unchanged       |
+| **macOS, Linux**                            | —                                                                                                                                                                     | no platform gaze API is known to this draft (**guess**); trackers through vendor SDKs, webcams through the webcam adapter                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | —                                                                                                                                                                                                                                                                                                                                                          | —                                                                                                                                  |
 
 How accurate each source is on the anchoring and correction measures below
 is decided by measurement, one milestone per source.

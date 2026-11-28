@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * What the dashboard's ViewModel may reach (specs/WebUI-Testing-Architecture.md,
- * WTA-AREQ9). The dashboard has three routes (`index.csr.tsx`, which the CSR
- * build promotes to `index.tsx`, `index.tsx` and `index.ssr.tsx`) that share one
+ * WTA-AREQ9). The dashboard has three routes (`dashboard.csr.tsx`, which the CSR
+ * build promotes to `dashboard.tsx`, `dashboard.tsx` and `dashboard.ssr.tsx`) that share one
  * page and differ in where the data comes from, how a team is chosen and whether
  * the plugin inbox exists. All of that is in the services a route supplies; the
  * ViewModel and the View are the same for all three, and a Storybook story
@@ -19,13 +19,17 @@
 
 import type { DraftTask, apiClient } from '../../lib/api.js';
 import type { SessionsResponse, TasksResponse } from '../../lib/server-data.js';
-import type { RepositoryCatalog } from '../../state/repository-catalog';
+import type { RepositoryCatalog } from '@agent-harbor/webui-shared/state/repository-catalog';
 import type {
   SessionDiffRead,
   SessionShareCreate,
   SessionEventsSubscribe,
 } from '../../contexts/SessionCardServicesContext';
-import type { HandoffResponseBody, RoutedNotification } from '../../viewmodel/browser-handoff-vm';
+import type { PluginInboxTransport } from '../../components/plugins/LivePluginInbox';
+import type {
+  HandoffResponseBody,
+  RoutedNotification,
+} from '@agent-harbor/webui-shared/viewmodel/browser-handoff-vm';
 
 /** The agents the server offers: `GET /api/v1/agents`. */
 export type AgentsResponse = Awaited<ReturnType<typeof apiClient.listAgents>>;
@@ -54,6 +58,8 @@ export interface DashboardPluginInbox {
   eventsUrl: () => string;
   /** The viewer's tenant, which the inbox stream is bound to. */
   tenant: () => string | undefined;
+  /** The snapshots' source and the actions' sink; absent: the live stream and endpoint. */
+  transport?: PluginInboxTransport;
 }
 
 /**

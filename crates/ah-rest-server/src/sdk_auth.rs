@@ -482,6 +482,14 @@ impl std::fmt::Debug for SessionCapabilityClaims {
 }
 
 impl SdkTokenIssuer {
+    /// How long a session capability token minted by this issuer lives
+    /// ([`Self::mint_session_capability_token`]). A Manager session's
+    /// credential ([`crate::manager_consent::ManagerCredentials`]) lives
+    /// exactly as long, so the two end together.
+    pub fn session_capability_ttl(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(u64::try_from(self.ttl_secs).unwrap_or(0))
+    }
+
     /// Mint the session capability token for `session_id`, listing `sources`.
     ///
     /// Signed with the same key as SDK tokens (one deployment key, verified by
@@ -1144,6 +1152,10 @@ fn authorize_session_sdk_tail(method: &Method, tail: &str) -> Result<(), ServerE
         "/result" => allow_method(method, &[Method::POST]),
         "/pause" | "/resume" | "/stop" => allow_method(method, &[Method::POST]),
         "/branch" => allow_method(method, &[Method::POST]),
+        // The session's own effective capability policy (APR-AREQ11), for
+        // the agent and the Connector Tool Gateway acting for it; the handler
+        // also refuses a token minted for another session of the task.
+        "/capability-policy" => allow_method(method, &[Method::GET]),
         _ => Err(sdk_forbidden()),
     }
 }

@@ -38,7 +38,10 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ah_cli::extras::gateway::{Interceptor, ProposalSink, load_connector_policy, run_proxy};
+use ah_cli::extras::gateway::{
+    HoldRefusal, Interceptor, ProposalSink, hold_refusal, load_connector_policy, run_proxy,
+};
+use ah_cli::extras::gateway_policy::PolicySource;
 use ah_mcp_connector::test_support::{InterceptingProxy, TestCa};
 use ah_rest_api_contract::{CreateProposalRequest, CreateProposalResponse};
 use ah_rest_server::ServerConfig;
@@ -60,8 +63,28 @@ struct ServerSink {
 }
 
 impl ProposalSink for ServerSink {
-    async fn hold(&self, request: CreateProposalRequest) -> Result<CreateProposalResponse, String> {
-        self.client.create_proposal(&request).await.map_err(|error| error.to_string())
+    async fn hold(
+        &self,
+        request: CreateProposalRequest,
+    ) -> Result<CreateProposalResponse, HoldRefusal> {
+        self.client
+            .create_proposal(&request)
+            .await
+            .map_err(|error| hold_refusal(&error))
+    }
+}
+
+/// The gateway's read of its session's effective capability policy
+/// (`GET /api/v1/sessions/{id}/capability-policy`), on the same client.
+impl PolicySource for ServerSink {
+    async fn effective_policy(
+        &self,
+        session_id: &str,
+    ) -> Result<ah_rest_api_contract::SessionEffectivePolicy, String> {
+        self.client
+            .session_capability_policy(session_id)
+            .await
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -195,7 +218,7 @@ async fn the_packaged_legal_policy_passes_reads_and_refuses_deletion_drafts_and_
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    let expected: Vec<&str> = policy.read_only_tools.iter().map(String::as_str).collect();
+    let expected: Vec<&str> = policy.read_only_tool_names().collect();
     assert_eq!(listed, expected);
 
     // The read reached PandaDoc and came back normalised.

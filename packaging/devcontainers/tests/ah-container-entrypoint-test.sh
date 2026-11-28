@@ -83,11 +83,13 @@ daemon_uid="$(id -u "$daemon_user")"
 mkdir -p "$scratch/bin" "$scratch/nodaemon-bin"
 cat >"$scratch/bin/agentharborfs-daemon" <<'FAKE'
 #!/usr/bin/env bash
-# Fake daemon: records its argv, PID and uid, then serves the socket.
+# Fake daemon: records its argv, PID, uid and no-new-privileges flag, then
+# serves the socket.
 set -u
 socket="$1"
 record="${FAKE_DAEMON_RECORD:?}"
-printf 'start pid=%s uid=%s args=%s\n' "$$" "$(id -u)" "$*" >>"$record"
+nnp="$(sed -n 's/^NoNewPrivs:[[:space:]]*//p' /proc/self/status)"
+printf 'start pid=%s uid=%s nnp=%s args=%s\n' "$$" "$(id -u)" "$nnp" "$*" >>"$record"
 case "${FAKE_DAEMON_MODE:-serve}" in
 exit-at-start) exit 42 ;;
 never-bind) exec sleep 300 ;;
@@ -212,8 +214,8 @@ check "the daemon has no branch view" bash -c '! grep -q -- --branch-view <<<"$1
 check "the daemon runs as uid $daemon_uid" grep -q "uid=$daemon_uid " <<<"$record"
 check "state directory is 2750 and owned by the daemon account" \
   test "$(mode_owner "$scratch/start/state")" = "2750 $daemon_uid"
-check "store is 2750 and owned by the daemon account" \
-  test "$(mode_owner "$scratch/start/state/store" 2>/dev/null)" = "2750 $daemon_uid"
+check "store is 700 and owned by the daemon account (W1)" \
+  test "$(mode_owner "$scratch/start/state/store" 2>/dev/null)" = "700 $daemon_uid"
 check "socket is 660 and owned by the daemon account" \
   test "$(mode_owner "$scratch/start/state/agentharborfs.sock" 2>/dev/null)" = "660 $daemon_uid"
 check "socket group is $daemon_group" \
@@ -223,6 +225,7 @@ check "nothing under the state directory is owned by root" \
 check "the workload is given the socket" \
   test "$(cat "$scratch/start/workload.pid.socket")" = "$scratch/start/state/agentharborfs.sock"
 check "the daemon's PID is recorded" test -n "$(current_daemon_pid start)"
+check "the daemon runs with no-new-privileges (W3)" grep -q '^start .* nnp=1 ' <<<"$record"
 check "readiness time is reported" grep -q 'agentharborfs-daemon ready in [0-9]* ms' "$scratch/start/out.log"
 
 # ── 2. a death during the workload restarts the daemon on the same store ───
@@ -232,6 +235,8 @@ check "a killed daemon is restarted" wait_for 100 pid_file_changed start "$first
 check "the restart uses the same store" \
   test "$(grep -c -- "--backstore-root $scratch/start/state/store" "$scratch/start/daemon.record" 2>/dev/null || true)" -ge 2
 check "the workload keeps running across the restart" alive "$(cat "$scratch/start/workload.pid")"
+check "the restarted daemon also runs with no-new-privileges (W3)" \
+  bash -c '[ "$(grep -c "^start " "$1")" -ge 2 ] && ! grep -q "^start .* nnp=0 " "$1"' _ "$scratch/start/daemon.record"
 check "the restart is recorded" grep -q 'exited with status .* while the container workload was running; restarting' "$scratch/start/out.log"
 
 # ── 3. the workload's status is the container's; TERM stops the daemon ────
@@ -276,6 +281,21 @@ check "with a request the container ends" wait_for 100 exited "$ep_pid"
 status_of "$ep_pid"
 check "with a request the status is non-zero" test "$last_status" -ne 0
 
+# ── 5b. a named agentharborfs-fuse keeps setuid helpers usable (W3) ───────
+# FUSE mounting needs the setuid fusermount3, so the flag is not set. When
+# the test itself already runs with no-new-privileges (some sandboxes set
+# it), every child inherits it and the exception cannot be observed.
+start_entrypoint fuse AH_FS_SNAPSHOTS=agentharborfs-fuse -- test-workload
+wait_for 100 test -s "$scratch/fuse/workload.pid" || true
+if [ "$(sed -n 's/^NoNewPrivs:[[:space:]]*//p' /proc/self/status)" = 0 ]; then
+  check "with agentharborfs-fuse named the daemon runs without no-new-privileges (W3)" \
+    grep -q '^start .* nnp=0 ' "$scratch/fuse/daemon.record"
+else
+  echo "note: the test runs with no-new-privileges; the agentharborfs-fuse exception is checked by the Docker and NixOS tests"
+fi
+echo 0 >"$scratch/fuse/stop"
+status_of "$ep_pid"
+
 # ── 6. a start failure is fatal ────────────────────────────────────────────
 start_entrypoint early FAKE_DAEMON_MODE=exit-at-start -- test-workload
 status_of "$ep_pid"
@@ -299,6 +319,8 @@ set -e
 check "an image without the daemon fails at start" test "$nodaemon_status" -ne 0
 check "and runs no workload" test ! -e "$scratch/nodaemon/workload.pid"
 check "the missing daemon is named" grep -q 'agentharborfs-daemon is not on PATH' "$scratch/nodaemon/out.log"
+check "the refusal says a hybrid-based image must add the daemon (W2)" \
+  grep -q 'an image built on agent-harbor-nix-on-ubuntu-base must add the daemon in its own layer' "$scratch/nodaemon/out.log"
 
 # ── 7. no command and no terminal: keep-alive until signalled ──────────────
 start_entrypoint keepalive --

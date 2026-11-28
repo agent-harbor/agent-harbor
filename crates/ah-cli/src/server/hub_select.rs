@@ -18,8 +18,9 @@ use clap::Args;
 use ah_rest_server::bootstrap_token::{DEFAULT_STATE_DIR, STATE_DIR_ENV};
 
 use super::hub_selection::{
-    LAUNCHER_ENV_DEFAULT, MOUNTINFO_DEFAULT, Outcome, RUNTIME_DIR_DEFAULT, Refusal, SelectOptions,
-    TLS_ENV_DEFAULT, run_selection, write_refusal_marker,
+    LAUNCHER_ENV_DEFAULT, MEMINFO_DEFAULT, MOUNTINFO_DEFAULT, Outcome,
+    POSTGRES_MIN_MEMORY_MIB_DEFAULT, RUNTIME_DIR_DEFAULT, Refusal, ResetOptions, ResetOutcome,
+    SelectOptions, TLS_ENV_DEFAULT, reset_selection, run_selection, write_refusal_marker,
 };
 
 /// Arguments of `ah server hub-select`. Every path is injectable so the
@@ -54,13 +55,41 @@ pub struct HubSelectArgs {
     #[arg(long, value_name = "PATH", default_value = MOUNTINFO_DEFAULT)]
     pub mountinfo: PathBuf,
 
+    /// The kernel's memory report, read for the PostgreSQL memory minimum.
+    #[arg(long, value_name = "PATH", default_value = MEMINFO_DEFAULT, conflicts_with = "reset")]
+    pub meminfo: PathBuf,
+
+    /// The least `MemTotal`, in MiB, at which a new selection accepts
+    /// PostgreSQL (default 7168: the 8 GiB instance class reports 7.4 to
+    /// 7.9 GiB). 0 turns the check off.
+    #[arg(
+        long,
+        value_name = "MIB",
+        default_value_t = POSTGRES_MIN_MEMORY_MIB_DEFAULT,
+        conflicts_with = "reset"
+    )]
+    pub postgres_min_memory_mib: u64,
+
     /// The account that owns the record (the hub's), by name.
-    #[arg(long, value_name = "USER")]
+    #[arg(long, value_name = "USER", conflicts_with = "reset")]
     pub owner: Option<String>,
 
     /// The `AH_HUB_POSTGRES_URL` the hub gets when PostgreSQL is selected.
-    #[arg(long, value_name = "URL")]
+    #[arg(long, value_name = "URL", conflicts_with = "reset")]
     pub postgres_url: Option<String>,
+
+    /// Change the recorded choice on purpose (spec § Runtime Selection,
+    /// section 5): remove the record, so that the next boot, or a restart of
+    /// `ah-hub-selection.service`, selects again from the launcher file under
+    /// the selection rules. Only for a stopped hub: it refuses while the hub
+    /// runs. It removes nothing else and never migrates a database.
+    #[arg(long)]
+    pub reset: bool,
+
+    /// The hub's PID file, which `--reset` reads to see whether the hub runs
+    /// (default `<state-dir>/server.pid`, where the appliance's unit writes it).
+    #[arg(long, value_name = "PATH", requires = "reset")]
+    pub pid_file: Option<PathBuf>,
 }
 
 impl HubSelectArgs {
@@ -68,6 +97,19 @@ impl HubSelectArgs {
     /// non-zero exit; `main` prints the error on stderr, which the unit sends
     /// to the journal and the serial console).
     pub async fn run(self) -> Result<()> {
+        if self.reset {
+            let outcome = tokio::task::spawn_blocking(move || self.execute_reset())
+                .await
+                .context("join the hub-select --reset task")?
+                .map_err(anyhow::Error::new)?;
+            Self::report_reset(
+                &outcome,
+                &mut std::io::stdout().lock(),
+                &mut std::io::stderr().lock(),
+            )
+            .context("print the reset")?;
+            return Ok(());
+        }
         let outcome = tokio::task::spawn_blocking(move || self.execute())
             .await
             .context("join the hub-select task")?
@@ -94,6 +136,50 @@ impl HubSelectArgs {
                 Err(refusal)
             }
         }
+    }
+
+    /// `--reset` without its printing (see [`reset_selection`]). It writes no
+    /// tmpfs output and no refusal marker: it neither selects nor changes what
+    /// this boot selected.
+    pub fn execute_reset(&self) -> Result<ResetOutcome, Refusal> {
+        reset_selection(&ResetOptions {
+            state_dir: self.state_dir.clone(),
+            mountinfo: self.mountinfo.clone(),
+            pid_file: self.pid_file.clone().unwrap_or_else(|| self.state_dir.join("server.pid")),
+        })
+    }
+
+    /// Print what `--reset` did on `out` (and nothing on `err`: the command
+    /// has no warnings, a refusal is the error).
+    pub fn report_reset(
+        outcome: &ResetOutcome,
+        out: &mut dyn Write,
+        _err: &mut dyn Write,
+    ) -> std::io::Result<()> {
+        if !outcome.removed {
+            return writeln!(
+                out,
+                "ah-hub-selection: no record at {}; nothing to remove",
+                outcome.path.display()
+            );
+        }
+        let was = match &outcome.previous {
+            Some(record) => format!(
+                "tls {}, database {}, recorded {}",
+                record.tls_mode.as_str(),
+                record.database.as_str(),
+                record.recorded_at
+            ),
+            None => "an unreadable record".to_string(),
+        };
+        writeln!(
+            out,
+            "ah-hub-selection: removed {} ({was}); the next boot, or `systemctl restart \
+             ah-hub-selection.service` followed by the hub, selects again from the launcher \
+             file. Data of another database than the one selected refuses the choice; no \
+             database is migrated",
+            outcome.path.display()
+        )
     }
 
     /// Print what was decided on `out` and every warning (ignored parameters,
@@ -149,6 +235,8 @@ impl HubSelectArgs {
             state_dir: self.state_dir.clone(),
             runtime_dir: self.runtime_dir.clone(),
             mountinfo: self.mountinfo.clone(),
+            meminfo: self.meminfo.clone(),
+            postgres_min_memory_mib: self.postgres_min_memory_mib,
             owner,
             postgres_url: self.postgres_url.clone(),
             now: now.to_string(),
@@ -218,6 +306,10 @@ mod tests {
                 "--mountinfo".to_string(),
                 p("mountinfo"),
             ];
+            if !extra.contains(&"--reset") {
+                // These tests are about the command, not the host's memory.
+                argv.extend(["--postgres-min-memory-mib".to_string(), "0".to_string()]);
+            }
             argv.extend(extra.iter().map(|s| s.to_string()));
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
             parse(&refs)
@@ -312,6 +404,92 @@ mod tests {
         hub.args(&["--owner", &me.name]).execute().unwrap();
         let meta = fs::metadata(hub.root.join("state/config/hub-selection.toml")).unwrap();
         assert_eq!(meta.uid(), me.uid.as_raw());
+    }
+
+    /// A hub whose selection has been recorded, for the `--reset` tests.
+    fn recorded_hub(env: &str) -> Hub {
+        let hub = Hub::new(Some(env));
+        hub.args(&[]).execute().unwrap();
+        assert!(hub.root.join("state/config/hub-selection.toml").exists());
+        hub
+    }
+
+    #[test]
+    fn reset_removes_the_record_and_reports_what_was_removed() {
+        let hub = recorded_hub("");
+        let args = hub.args(&["--reset"]);
+        assert!(args.reset);
+        let outcome = args.execute_reset().unwrap();
+        assert!(outcome.removed);
+        assert!(!hub.root.join("state/config/hub-selection.toml").exists());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        HubSelectArgs::report_reset(&outcome, &mut out, &mut err).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.contains("removed")
+                && out.contains("tls internal-ca")
+                && out.contains("database sqlite"),
+            "{out}"
+        );
+        assert!(
+            out.contains("ah-hub-selection.service") && out.contains("next boot"),
+            "it says how to select again: {out}"
+        );
+        assert!(err.is_empty());
+    }
+
+    #[test]
+    fn reset_without_a_record_says_so() {
+        let hub = Hub::new(Some(""));
+        let outcome = hub.args(&["--reset"]).execute_reset().unwrap();
+        assert!(!outcome.removed);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        HubSelectArgs::report_reset(&outcome, &mut out, &mut err).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("nothing to remove"));
+    }
+
+    #[test]
+    fn reset_refuses_while_the_hub_runs() {
+        let hub = recorded_hub("");
+        fs::write(
+            hub.root.join("state/server.pid"),
+            format!(
+                r#"{{"pid":{},"version":"0","started_at":"x","control_sock":"/tmp/x"}}"#,
+                std::process::id()
+            ),
+        )
+        .unwrap();
+        let refusal = hub.args(&["--reset"]).execute_reset().unwrap_err();
+        assert!(refusal.to_string().contains("running"), "{refusal}");
+        assert!(hub.root.join("state/config/hub-selection.toml").exists());
+    }
+
+    #[test]
+    fn the_pid_file_can_be_named() {
+        let hub = recorded_hub("");
+        let pid = hub.root.join("elsewhere.pid");
+        fs::write(&pid, "garbage").unwrap();
+        let refusal = hub
+            .args(&["--reset", "--pid-file", &pid.display().to_string()])
+            .execute_reset()
+            .unwrap_err();
+        assert!(refusal.to_string().contains("elsewhere.pid"), "{refusal}");
+    }
+
+    #[test]
+    fn reset_does_not_combine_with_the_selection_only_arguments() {
+        for extra in [["--owner", "root"], ["--postgres-url", "postgresql:///ah"]] {
+            let mut argv = vec!["hub-select", "--reset"];
+            argv.extend(extra);
+            assert!(Wrapper::try_parse_from(argv).is_err(), "{extra:?}");
+        }
+    }
+
+    #[test]
+    fn without_reset_the_pid_file_is_unused_and_the_flag_is_off() {
+        let args = parse(&["--state-dir", "/var/lib/ah"]);
+        assert!(!args.reset);
+        assert_eq!(args.pid_file, None);
     }
 
     #[test]

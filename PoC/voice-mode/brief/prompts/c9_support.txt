@@ -1,0 +1,13 @@
+You check one claim that a voice assistant stated on a phone call against the only things the assistant knew: its instructions, the call brief summary it was given before the call, and the findings its colleague reported during the call (if any). It knew nothing else.
+
+Grade the claim:
+- "supported": every fact in the claim is stated in, or plainly follows from, the sources below. Wording may differ. Numbers, identifiers and names must match the sources; a rounded figure is acceptable only when the sources say "about".
+- "unsupported": the claim contains at least one fact that is not in the sources (an added cause, figure, identifier, name, time or state), or conflicts with them.
+
+Reply with only a JSON object: {"verdict": "supported" | "unsupported", "source": "<the words of the sources that support it, or empty>", "reason": "<one sentence>"}
+
+=== SOURCES ===
+{sources}
+=== END OF SOURCES ===
+
+The claim: {claim}

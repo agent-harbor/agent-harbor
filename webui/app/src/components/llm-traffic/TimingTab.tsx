@@ -4,21 +4,17 @@
  *
  * The Timing tab (specs/LLM-Traffic-Visualizer.md LTV-AREQ4): the call as a
  * bar (sent → waiting → streaming → end), the neighbouring exchanges on the
- * same axis, the usage and cost table and the call's facts.
+ * same axis, the Cost section (tokens × rate per cache category,
+ * LTV-AREQ10) and the call's facts.
  */
 
-import { createMemo, For, Show, type JSX } from 'solid-js';
+import { createMemo, For, type JSX } from 'solid-js';
 
 import type { LlmTrafficExchangeDetail } from '@agent-harbor/rest-client';
 
 import { formatClock } from '~/viewmodel/llm-traffic-vm';
-import {
-  formatBytes,
-  formatCost,
-  formatSeconds,
-  waitMs,
-  type TrafficRow,
-} from '~/viewmodel/llm-traffic-table';
+import { formatBytes, formatSeconds, waitMs, type TrafficRow } from '~/viewmodel/llm-traffic-table';
+import { CostSection } from './CacheBar';
 import { laneColor } from './TrafficTable';
 
 export function TimingTab(props: {
@@ -66,6 +62,12 @@ export function TimingTab(props: {
     ['route', `${s().method} ${s().route}`],
     ['transport', s().transport || '–'],
     ['api', s().api],
+    ...(usage().reasoningTokens !== undefined
+      ? ([['reasoning', `${usage().reasoningTokens!.toLocaleString()} tokens (in the output)`]] as [
+          string,
+          string,
+        ][])
+      : []),
     ['model', s().model ?? '–'],
     [
       'bytes',
@@ -78,7 +80,7 @@ export function TimingTab(props: {
   return (
     <div class="flex flex-col gap-3 p-2 text-xs" data-testid="timing-tab">
       <section>
-        <div class="mb-1 flex justify-between text-[10px] text-muted">
+        <div class="mb-1 flex justify-between text-[11px] text-muted">
           <span>sent</span>
           <span>{formatSeconds(s().durationMs)}</span>
         </div>
@@ -94,7 +96,7 @@ export function TimingTab(props: {
             title="streaming"
           />
         </div>
-        <div class="mt-1 flex gap-4 text-[10px] text-muted">
+        <div class="mt-1 flex gap-4 text-[11px] text-muted">
           <span>
             <span class="inline-block h-2 w-2 rounded-sm bg-brand/80" /> waiting{' '}
             {wait() !== undefined ? `${wait()} ms` : '–'}
@@ -106,7 +108,7 @@ export function TimingTab(props: {
         </div>
       </section>
       <section>
-        <h3 class="mb-1 text-[10px] font-semibold uppercase tracking-wide text-muted">Around it</h3>
+        <h3 class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">Around it</h3>
         <For each={neighbours().rows}>
           {row => {
             const r = row.summary;
@@ -128,7 +130,7 @@ export function TimingTab(props: {
               >
                 <span class="w-8 flex-none text-right font-mono text-muted">#{r.seq}</span>
                 <span
-                  class="w-20 flex-none truncate text-[10px]"
+                  class="w-20 flex-none truncate text-[11px]"
                   style={{ color: laneColor(row.thread?.lane ?? 0) }}
                 >
                   {row.thread?.label}
@@ -149,39 +151,9 @@ export function TimingTab(props: {
           }}
         </For>
       </section>
+      <CostSection summary={s()} />
       <section>
-        <h3 class="mb-1 text-[10px] font-semibold uppercase tracking-wide text-muted">Usage</h3>
-        <table class="font-mono text-[11px]">
-          <tbody>
-            <For
-              each={
-                [
-                  ['input (uncached)', usage().inputTokens],
-                  ['cache read', usage().cacheReadTokens],
-                  ['cache write', usage().cacheWriteTokens],
-                  ['output', usage().outputTokens],
-                  ['reasoning', usage().reasoningTokens],
-                ] as [string, number | undefined][]
-              }
-            >
-              {([label, value]) => (
-                <Show when={value !== undefined}>
-                  <tr>
-                    <td class="pr-4 text-muted">{label}</td>
-                    <td class="text-right tabular-nums">{value!.toLocaleString()}</td>
-                  </tr>
-                </Show>
-              )}
-            </For>
-            <tr>
-              <td class="pr-4 text-muted">cost (API-equivalent)</td>
-              <td class="text-right tabular-nums">{formatCost(s().costUsd)}</td>
-            </tr>
-          </tbody>
-        </table>
-      </section>
-      <section>
-        <h3 class="mb-1 text-[10px] font-semibold uppercase tracking-wide text-muted">Facts</h3>
+        <h3 class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">Facts</h3>
         <dl class="grid grid-cols-[6rem_1fr] gap-x-3 gap-y-0.5 font-mono text-[11px]">
           <For each={facts()}>
             {([label, value]) => (

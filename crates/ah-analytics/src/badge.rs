@@ -300,6 +300,10 @@ pub struct BadgeOpenPullRequest {
     /// session's command named one (the default branch then decides).
     /// Private, like the fingerprint.
     pub base_branch: Option<String>,
+    /// When a session first opened the request, Unix seconds: the periodic
+    /// detector stops watching a request older than the badge's longest
+    /// window (§1 item 5, "Periodic detection").
+    pub opened_at: u64,
 }
 
 /// The requests the owner's sessions opened and none has seen merged, folded
@@ -318,6 +322,7 @@ pub fn open_pull_requests<'a>(
     #[derive(Default)]
     struct Fold {
         opened: bool,
+        opened_at: Option<u64>,
         merged: bool,
         head: Option<(u64, String)>,
         base: Option<(u64, String)>,
@@ -346,7 +351,12 @@ pub fn open_pull_requests<'a>(
             ))
             .or_default();
         match observation.action {
-            BadgePullRequestAction::Opened => fold.opened = true,
+            BadgePullRequestAction::Opened => {
+                fold.opened = true;
+                fold.opened_at = Some(fold.opened_at.map_or(observation.observed_at, |at| {
+                    at.min(observation.observed_at)
+                }));
+            }
             BadgePullRequestAction::Merged | BadgePullRequestAction::MergeObserved => {
                 fold.merged = true;
             }
@@ -373,6 +383,7 @@ pub fn open_pull_requests<'a>(
                 pr_number,
                 head_sha,
                 base_branch: fold.base.map(|(_, base)| base),
+                opened_at: fold.opened_at.unwrap_or_default(),
             })
         })
         .collect()
@@ -693,6 +704,10 @@ mod tests {
         assert_eq!(
             keys,
             vec![(1, "github", h2.as_str()), (3, "github", h1.as_str())]
+        );
+        assert!(
+            open.iter().all(|r| r.opened_at == 10),
+            "the earliest opening time: {open:?}"
         );
         let github_three = ledger_observations(
             "c",

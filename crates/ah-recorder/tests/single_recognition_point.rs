@@ -302,7 +302,9 @@ fn is_webui_test_or_fixture(name: &str) -> bool {
 /// identifiers: global (`g`) regexes, which find every occurrence in a text
 /// rather than validate one value, whose pattern holds a URL scheme, hex
 /// digits, a file extension, a path run (a character class with `/`) or a
-/// requirement id.
+/// requirement id. A shape inside a negative lookaround (`(?!...)`,
+/// `(?<!...)`) is one the regex refuses to match, not one it scans for, so
+/// those groups are read as absent.
 fn identifier_scanning_regexes(text: &str) -> Vec<String> {
     const SHAPES: &[&str] = &[
         "https?",
@@ -324,11 +326,57 @@ fn identifier_scanning_regexes(text: &str) -> Vec<String> {
         if !flags.contains('g') {
             continue;
         }
+        let pattern = without_negative_lookarounds(pattern);
+        let pattern = pattern.as_str();
         let path_run =
             char_classes(pattern).any(|class| class.contains('/') && class.contains("A-Z"));
         if path_run || SHAPES.iter().any(|shape| pattern.contains(shape)) {
             out.push(literal.chars().take(60).collect());
         }
+    }
+    out
+}
+
+/// `pattern` with its negative lookaround groups (`(?!...)`, `(?<!...)`)
+/// removed, nested groups, escapes and character classes included.
+fn without_negative_lookarounds(pattern: &str) -> String {
+    let bytes = pattern.as_bytes();
+    let mut out = String::with_capacity(pattern.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &pattern[i..];
+        if rest.starts_with("(?!") || rest.starts_with("(?<!") {
+            // Skip to the parenthesis that closes this group.
+            let mut depth = 0usize;
+            let mut in_class = false;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'\\' => i += 1,
+                    b'[' if !in_class => in_class = true,
+                    b']' if in_class => in_class = false,
+                    b'(' if !in_class => depth += 1,
+                    b')' if !in_class => {
+                        depth -= 1;
+                        if depth == 0 {
+                            i += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Copy one token: an escape pair, or one character.
+        let len = if bytes[i] == b'\\' { 2 } else { 1 };
+        let end = (i + len).min(bytes.len());
+        // Patterns are ASCII where they matter; keep any multi-byte character whole.
+        let end = (end..=pattern.len())
+            .find(|&e| pattern.is_char_boundary(e))
+            .unwrap_or(pattern.len());
+        out.push_str(&pattern[i..end]);
+        i = end;
     }
     out
 }
@@ -441,6 +489,7 @@ const VALIDATE = /^https?:\/\/[^\s]*$/i;
 const HALF = a / b / c;
 // const COMMENTED = /0-9a-f/g;
 const PLACEHOLDER = /\$\{options\.([A-Za-z0-9_.-]+)\}/g;
+const RELATIVE_MD_LINK = /(?<!!)\[([^\]]+)\]\((?!https?:|mailto:|#)[^)\s]+\)/g;
 "#;
     let found = identifier_scanning_regexes(source);
     assert_eq!(found.len(), 2, "{found:?}");

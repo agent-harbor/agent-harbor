@@ -8,7 +8,8 @@
  *
  * The snapshot leaves out what changes between two recordings of one
  * scenario (times, event indices, the number of the recorder's own
- * observations): it is the rows as a reader sees them.
+ * observations, the order in which parallel or concurrent calls finish): it
+ * is the rows as a reader sees them.
  */
 
 import { describe, expect, it } from 'vitest';
@@ -34,6 +35,35 @@ function stable(text: string): string {
     .replace(/"nickname":"[^"]*"/g, '"nickname":"<name>"');
 }
 
+/** A sub-agent's `Done (… · 10s)` without its time: how long it ran is the run's own. */
+function withoutDuration(detail: string): string {
+  return detail.replace(/\d[\d.]*(?:ms|s|m|h)(?: \d[\d.]*(?:ms|s|m|h))*\)$/, '<time>)');
+}
+
+/** A command row that succeeded: a call, or a group of them ("Ran 3 commands", "Used 2 tools"). */
+function ranCommand(row: ActivityRow): boolean {
+  return (
+    row.category === 'command' && (row.kind === 'event' || row.kind === 'group') && row.failed === 0
+  );
+}
+
+/**
+ * Commands that succeeded, as one block: their count and the calls, sorted.
+ * Calls the agent made in parallel finish in any order, so which neighbours
+ * fall into one "Ran N commands" group (a failure landing between them splits
+ * it) is the run's own; that they ran, and how many, is the rules'. The count
+ * is of the calls listed (the recorder's own rows are left out, as below); a
+ * single call is its own row, as the rules show it.
+ */
+function describeCommands(rows: readonly ActivityRow[], depth: number): string[] {
+  const calls = rows
+    .flatMap(row => (row.kind === 'group' ? row.members : [row]))
+    .filter(row => row.kind !== 'technical' && row.kind !== 'hidden');
+  if (calls.length <= 1) return describeRows(calls, depth);
+  const head = `${'  '.repeat(depth)}${'commands'.padEnd(10)}${'command'.padEnd(9)}${calls.length} calls, however grouped`;
+  return [head, ...describeRows(calls, depth + 1).sort()];
+}
+
 function describeRows(rows: readonly ActivityRow[], depth = 0): string[] {
   const lines: string[] = [];
   rows.forEach((row, index) => {
@@ -55,12 +85,27 @@ function describeRows(rows: readonly ActivityRow[], depth = 0): string[] {
         row.kind === 'summary'
           ? `${pad}summary   Worked · ${row.detail}`
           : `${pad}${row.kind.padEnd(10)}${row.category.padEnd(9)}${row.title}`;
-      lines.push(head, ...describeRows(row.members, depth + 1).sort());
+      // A summary's commands are one block (describeCommands).
+      const commands = row.kind === 'summary' ? row.members.filter(ranCommand) : [];
+      const others = row.members.filter(member => !commands.includes(member));
+      const members = [
+        ...describeRows(others, depth + 1),
+        ...(commands.length > 0 ? describeCommands(commands, depth + 1) : []),
+      ];
+      lines.push(head, ...members.sort());
       return;
     }
     const state = row.state === 'ok' ? '' : ` [${row.state}]`;
     const title = stable(row.title.split('\n')[0]!).slice(0, 90);
-    const detail = row.detail ? ` · ${stable(row.detail).slice(0, 70)}` : '';
+    // A search that succeeded is listed without its output's first line:
+    // `grep -r` lists the files in the file system's order, not the rules'.
+    const shown =
+      row.category === 'search' && row.state === 'ok'
+        ? ''
+        : row.category === 'subagent'
+          ? withoutDuration(row.detail)
+          : row.detail;
+    const detail = shown ? ` · ${stable(shown).slice(0, 70)}` : '';
     const line = `${pad}${row.kind.padEnd(10)}${row.category.padEnd(9)}${title}${detail}${state}`;
     lines.push(line, ...describeRows(row.members, depth + 1));
   });
@@ -71,21 +116,47 @@ function describeRows(rows: readonly ActivityRow[], depth = 0): string[] {
  * The rows as blocks (a row and its members), the blocks of each stretch of
  * work between two messages sorted: calls the agent made in parallel finish
  * in any order, so their place in a stretch is the run's own, not the rules'.
+ * A stretch's commands that succeeded are one block (describeCommands).
+ *
+ * While a sub-agent runs, its calls and the parent's interleave by timing: a
+ * child's command lands before or after a message of the parent's. So the
+ * commands that start inside a sub-agent's span (up to its last event) are
+ * one block, listed when the span ends, whatever stretch they fell in.
  */
 function describeStable(rows: readonly ActivityRow[]): string {
   const out: string[] = [];
   let stretch: string[] = [];
+  let commands: ActivityRow[] = [];
+  let spanEnd = -1;
+  let spanCommands: ActivityRow[] = [];
   const flush = () => {
+    if (commands.length > 0) stretch.push(describeCommands(commands, 0).join('\n'));
     out.push(...stretch.sort());
     stretch = [];
+    commands = [];
+  };
+  const endSpan = () => {
+    flush();
+    if (spanCommands.length > 0) out.push(describeCommands(spanCommands, 0).join('\n'));
+    spanCommands = [];
+    spanEnd = -1;
   };
   rows.forEach((row, index) => {
+    const events = rowEvents(row);
+    if (spanEnd >= 0 && events.length > 0 && Math.min(...events) > spanEnd) endSpan();
     const block = describeRows([row]).join('\n');
     if (index === 0 && row.kind === 'hidden') {
       out.push('· hidden ·');
       return;
     }
     if (!block || row.kind === 'hidden') return;
+    if (ranCommand(row)) {
+      (spanEnd >= 0 ? spanCommands : commands).push(row);
+      return;
+    }
+    if (row.kind === 'event' && row.category === 'subagent') {
+      spanEnd = Math.max(spanEnd, ...events);
+    }
     const message =
       row.kind === 'event' &&
       (row.category === 'user' || row.category === 'message' || row.category === 'question');
@@ -94,7 +165,7 @@ function describeStable(rows: readonly ActivityRow[]): string {
       out.push(block);
     } else stretch.push(block);
   });
-  flush();
+  endSpan();
   return out.join('\n');
 }
 

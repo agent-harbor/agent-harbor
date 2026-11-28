@@ -18,6 +18,14 @@
 //! accounts, and when the governed repositories restrict anything the
 //! environment fallback is refused rather than launching on ambient
 //! credentials nobody can attribute to a permitted account.
+//!
+//! Every implicit step is bounded by the fail-safe concurrency cap and the
+//! admission stage of the selection library
+//! (`specs/Credentials-Management.md` § Five-hour admission, "Every binding
+//! path"): a task hint or configured default at its account's bound, or on an
+//! account the gate refuses, is skipped, and the single-active-account
+//! shortcut goes through the selection. Only the explicit `--account` (and the
+//! person's pick at the interactive prompt) is outside them (`MAS-INV5`).
 
 use ah_credentials::config::EffectiveRepoLlmPolicy;
 use ah_credentials::{
@@ -403,6 +411,15 @@ async fn resolve_account_noting(
                     "Task metadata referenced account '{}' for {:?}, which is at a usage limit until {}; continuing resolution",
                     account.name, agent, until
                 );
+            } else if !pin_may_bind(credentials_config, resolution_config, &account).await? {
+                // The fail-safe cap holds at every binding path: a hint is a
+                // preference (rule 2), so it never binds a new session to an
+                // account at its concurrency bound or one the admission stage
+                // refuses; the launch spills to the selection below.
+                info!(
+                    "Task metadata referenced account '{}' for {:?}, which is at its concurrency cap or refused by admission; continuing resolution",
+                    account.name, agent
+                );
             } else if !has_launch_readable_credential_file(
                 credentials_config,
                 &account,
@@ -457,6 +474,14 @@ async fn resolve_account_noting(
                     "Config default account '{}' for {:?} is at a usage limit until {}, continuing resolution",
                     account.name, agent, until
                 );
+            } else if !pin_may_bind(credentials_config, resolution_config, &account).await? {
+                // A configured default is a preference too (rule 2): never a
+                // new session above its account's concurrency bound or on an
+                // account the admission stage refuses.
+                info!(
+                    "Config default account '{}' for {:?} is at its concurrency cap or refused by admission, continuing resolution",
+                    account.name, agent
+                );
             } else if has_launch_readable_credential_file(
                 credentials_config,
                 &account,
@@ -491,6 +516,11 @@ async fn resolve_account_noting(
                     info!(
                         "Config default account '{}' for {:?} (via alias) is at a usage limit until {}, continuing resolution",
                         account.name, agent, until
+                    );
+                } else if !pin_may_bind(credentials_config, resolution_config, &account).await? {
+                    info!(
+                        "Config default account '{}' for {:?} (via alias) is at its concurrency cap or refused by admission, continuing resolution",
+                        account.name, agent
                     );
                 } else if has_launch_readable_credential_file(
                     credentials_config,
@@ -586,13 +616,28 @@ async fn resolve_account_noting(
             Ok(ResolvedCredentials::EnvironmentFallback)
         }
         1 => {
-            let account = active_accounts.into_iter().next().unwrap();
+            // The lone account is still a new binding: the selection decides
+            // it under its concurrency bound and the admission stage, like any
+            // other implicit choice (the fail-safe cap holds at every binding
+            // path). An interactive launch is never refused, so it is the
+            // launch's account in every case; above its bound only by the
+            // selection's logged `cap_override`.
+            let selected = crate::agent::credential_selection::select_credential_with_load(
+                credentials_config,
+                agent,
+                &active_accounts,
+                resolution_config.repo_policy.as_ref(),
+                &resolution_config.live_session_counts,
+                resolution_config.limit_snapshots.as_ref(),
+            )
+            .await
+            .context("Failed to select credential")?;
             info!(
-                "Using only active account '{}' for {:?}",
-                account.name, agent
+                "Using only active account '{}' for {:?} ({})",
+                selected.account.name, agent, selected.reason
             );
-            announce(Some(&account), std::slice::from_ref(&account));
-            Ok(ResolvedCredentials::Account(Box::new(account)))
+            announce(Some(&selected.account), &active_accounts);
+            Ok(ResolvedCredentials::Account(Box::new(selected.account)))
         }
         _ => {
             // Multiple accounts - apply selection strategy or prompt
@@ -627,6 +672,29 @@ async fn resolve_account_noting(
             Ok(ResolvedCredentials::Account(Box::new(selected.account)))
         }
     }
+}
+
+/// Whether a task's account hint or the configured default account may bind
+/// this launch's new session to `account`: below its concurrency bound and not
+/// refused by the admission stage, decided as the selection would for the
+/// launch (an interactive one, as [`crate::agent::credential_selection::select_credential_with_load`]
+/// selects). Neither is an operator's override: only `--account` is
+/// (`specs/Credentials-Management.md` § Accounts known to be at a limit, rule
+/// 2, and § Five-hour admission, "Every binding path"; `MAS-INV5`).
+async fn pin_may_bind(
+    credentials_config: &CredentialsConfig,
+    resolution_config: &AccountResolutionConfig,
+    account: &Account,
+) -> Result<bool> {
+    crate::agent::credential_selection::implicit_choice_may_bind(
+        credentials_config,
+        &resolution_config.agent,
+        account,
+        &resolution_config.live_session_counts,
+        resolution_config.limit_snapshots.as_ref(),
+        ah_credentials::LaunchClass::Interactive,
+    )
+    .await
 }
 
 /// Split `accounts` into those a launch on this host can use and those it
@@ -2317,6 +2385,278 @@ mod tests {
             .unwrap(),
         );
         assert_eq!(picked, "fc10-exhausted");
+    }
+
+    // =========================================================================
+    // EWS9 S2b: the fail-safe cap ahead of every strategy (the manager's
+    // direction of 2026-11-17; SEL-T-136). The single-active-account shortcut,
+    // a task's account hint and the configured default account are implicit
+    // choices (rule 2 of "Accounts known to be at a limit": a pin is a
+    // preference, only `--account` overrides): none of them binds a new
+    // session to an account at its concurrency bound or to one the admission
+    // stage refused. The launcher's cap is the configured
+    // `max-concurrent-per-account`, 2 when unset as here; the scored strategy
+    // decides the rest, so these tests isolate the resolution steps.
+    // =========================================================================
+
+    /// Two active Claude accounts with launch-readable credentials: `hinted`,
+    /// the most recently used, which carries the alias `work`, and `spare`.
+    async fn hinted_and_spare(config: &CredentialsConfig) {
+        let registry = AccountRegistry::new(config.clone());
+        registry.load().await.ok();
+        let now = Utc::now();
+        for (age, name) in ["hinted", "spare"].iter().enumerate() {
+            let mut account = make_account(name, AgentSoftware::Claude, AccountStatus::Active);
+            account.last_used = now - chrono::Duration::hours(age as i64);
+            account.created = account.last_used - chrono::Duration::hours(1);
+            if *name == "hinted" {
+                account.aliases = vec!["work".to_string()];
+            }
+            registry.add_account(account.clone()).await.unwrap();
+            write_test_credentials(config, &account).await;
+        }
+        registry.save().await.unwrap();
+    }
+
+    /// `hinted`'s 5-hour window as the gate refuses it with one live session:
+    /// 95 % of its 1 000 requests spent and 4 hours left, its week 10 % used.
+    fn hinted_refused_by_the_gate() -> std::sync::Arc<dyn ah_credentials::LimitSnapshotSource> {
+        use ah_credentials::RateLimitInfo;
+        use ah_credentials::account_limits::WindowKind;
+        let now = Utc::now();
+        std::sync::Arc::new(
+            ah_credentials::InMemoryLimitSnapshots::new()
+                .with_window(
+                    AgentSoftware::Claude,
+                    "hinted",
+                    WindowKind::Rolling5h,
+                    RateLimitInfo {
+                        requests_limit: Some(1_000),
+                        requests_remaining: Some(50),
+                        reset_at: Some(now + chrono::Duration::hours(4)),
+                        window_seconds: Some(5 * 3_600),
+                        observed_at: now,
+                        ..RateLimitInfo::default()
+                    },
+                )
+                .with_window(
+                    AgentSoftware::Claude,
+                    "hinted",
+                    WindowKind::Weekly,
+                    RateLimitInfo {
+                        usage_percent: Some(10),
+                        reset_at: Some(now + chrono::Duration::days(5)),
+                        window_seconds: Some(604_800),
+                        observed_at: now,
+                        ..RateLimitInfo::default()
+                    },
+                ),
+        )
+    }
+
+    /// The resolution of a launch with no `--account` under `limits`, with
+    /// `hinted_live` live sessions on `hinted`.
+    fn with_hinted_live(
+        limits: std::sync::Arc<dyn ah_credentials::LimitSnapshotSource>,
+        hinted_live: u32,
+    ) -> AccountResolutionConfig {
+        let mut resolution = fc10_resolution(limits, None);
+        resolution.live_session_counts =
+            ah_credentials::LiveSessionCounts::from([("hinted".to_string(), hinted_live)]);
+        resolution
+    }
+
+    /// Where `pinned` (a task hint or a configured default naming `hinted`)
+    /// takes the launch: `hinted` below its bound, `spare` at its bound or
+    /// refused by the gate.
+    async fn assert_the_pin_is_bounded(
+        config: &CredentialsConfig,
+        pinned: impl Fn(AccountResolutionConfig) -> AccountResolutionConfig,
+        what: &str,
+    ) {
+        // Below its bound the pin is honoured, so the cases after it are not
+        // decided by the strategy alone.
+        for (limits, hinted_live, expected, case) in [
+            (no_limit_snapshots(), 1, "hinted", "below its bound"),
+            (no_limit_snapshots(), 2, "spare", "at its bound"),
+            (
+                hinted_refused_by_the_gate(),
+                1,
+                "spare",
+                "refused by the gate",
+            ),
+        ] {
+            let resolution = pinned(with_hinted_live(limits, hinted_live));
+            let picked = resolved_name(resolve_account(config, &resolution).await.unwrap());
+            assert_eq!(picked, expected, "{what} {case}");
+        }
+    }
+
+    /// A task's account hint never binds a new session to an account at its
+    /// bound or refused by the gate: the launch spills to the selection.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_task_hint_binds_no_account_at_its_cap_or_refused() {
+        let temp_dir = TempDir::new().unwrap();
+        let mut config = make_test_config(&temp_dir);
+        config.selection_strategy = SelectionStrategy::Balanced;
+        hinted_and_spare(&config).await;
+        assert_the_pin_is_bounded(
+            &config,
+            |mut resolution| {
+                resolution.task_account_hint = Some("hinted".to_string());
+                resolution
+            },
+            "task hint",
+        )
+        .await;
+    }
+
+    /// SEL-T-136 at the `ah review codebase` fan-out's later waves (EWS9 S3,
+    /// MUT-120). The fan-out plans every reviewer's account once, before any
+    /// reviewer starts, but the review loop starts them in waves
+    /// (`runBounded`), so a reviewer of a later wave binds after sessions
+    /// started meanwhile. Its planned account reaches its launcher as
+    /// `--account-hint`, never as a named `--account`, and the launcher
+    /// re-checks it at its own bind: taken while the account still has room,
+    /// left for the selection once the account reached its bound or the gate
+    /// refused it after the plan was made.
+    ///
+    /// No mocks: the production envelope rendering, the production
+    /// launcher-flag parser and conversion, and the production resolution
+    /// over a temporary registry with invented signed-in accounts.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_later_wave_reviewer_rechecks_its_planned_account_at_its_bind() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Launcher {
+            #[command(flatten)]
+            flags: crate::common_agent_flags::CommonAgentFlags,
+        }
+        let temp_dir = TempDir::new().unwrap();
+        let mut config = make_test_config(&temp_dir);
+        config.selection_strategy = SelectionStrategy::Balanced;
+        hinted_and_spare(&config).await;
+
+        // The plan: the fan-out assigned `hinted` to a first-wave and a
+        // later-wave reviewer.
+        let common =
+            crate::review::reparse(&["--agent=claude".to_string()]).expect("the invocation parses");
+        let reviewers = ["first-wave".to_string(), "later-wave".to_string()];
+        let planned = [Some("hinted".to_string()), Some("hinted".to_string())];
+        let envelope =
+            crate::review::launch_envelope_with_accounts(&common, &reviewers, &planned, "run-1")
+                .expect("the envelope builds");
+        let mut hints = Vec::new();
+        for reviewer in &reviewers {
+            // The executor drops its sandbox sentinel before the launcher
+            // parses the line.
+            let args: Vec<String> = envelope
+                .launcher_args(Some(reviewer))
+                .expect("the slot renders")
+                .into_iter()
+                .filter(|arg| arg != "__enable_sandbox")
+                .collect();
+            assert!(
+                !args.iter().any(|arg| arg == "--account"),
+                "{reviewer}: the planned account is no named --account: {args:?}"
+            );
+            let parsed = Launcher::try_parse_from(std::iter::once("ah".to_string()).chain(args))
+                .expect("the reviewer's launcher parses its line");
+            let start = parsed
+                .flags
+                .into_agent_start_args(AgentSoftware::Claude)
+                .expect("the launch arguments convert");
+            assert_eq!(start.account, None, "{reviewer}");
+            hints.push(start.account_hint);
+        }
+        assert_eq!(
+            hints,
+            [Some("hinted".to_string()), Some("hinted".to_string())]
+        );
+
+        // Each reviewer's launcher binds under the load of its own moment.
+        let mut decided = 0;
+        for (limits, hinted_live, expected, case) in [
+            (no_limit_snapshots(), 1, "hinted", "first wave, room left"),
+            (no_limit_snapshots(), 2, "spare", "later wave, at its bound"),
+            (
+                hinted_refused_by_the_gate(),
+                1,
+                "spare",
+                "later wave, refused by the gate",
+            ),
+        ] {
+            let mut resolution = with_hinted_live(limits, hinted_live);
+            resolution.task_account_hint = hints[1].clone();
+            let picked = resolved_name(resolve_account(&config, &resolution).await.unwrap());
+            assert_eq!(picked, expected, "{case}");
+            decided += 1;
+        }
+        assert_eq!(decided, 3, "vacuity: every wave was decided");
+    }
+
+    /// The configured default account, named by its name or by its alias,
+    /// never binds a new session to an account at its bound or refused by
+    /// the gate: the launch spills to the selection.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_configured_default_binds_no_account_at_its_cap_or_refused() {
+        for default in ["hinted", "work"] {
+            let temp_dir = TempDir::new().unwrap();
+            let mut config = make_test_config(&temp_dir);
+            config.selection_strategy = SelectionStrategy::Balanced;
+            config.default_accounts.insert("claude".to_string(), default.to_string());
+            hinted_and_spare(&config).await;
+            assert_the_pin_is_bounded(&config, |resolution| resolution, default).await;
+        }
+    }
+
+    /// The single-active-account shortcut is no way past the cap: a lone
+    /// account at its bound is still the launch's account (an interactive
+    /// launch is never refused, and account resolution launches
+    /// interactively), but only through the logged `cap_override` of the
+    /// selection; below its bound nothing is overridden.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_lone_active_account_goes_above_its_cap_only_by_the_logged_override() {
+        let temp_dir = TempDir::new().unwrap();
+        let mut config = make_test_config(&temp_dir);
+        config.selection_strategy = SelectionStrategy::Balanced;
+        let registry = AccountRegistry::new(config.clone());
+        registry.load().await.ok();
+        let lone = make_account("lone", AgentSoftware::Claude, AccountStatus::Active);
+        registry.add_account(lone.clone()).await.unwrap();
+        write_test_credentials(&config, &lone).await;
+        registry.save().await.unwrap();
+        let resolution = |live: u32| {
+            let mut resolution = fc10_resolution(no_limit_snapshots(), None);
+            resolution.live_session_counts =
+                ah_credentials::LiveSessionCounts::from([("lone".to_string(), live)]);
+            resolution
+        };
+
+        let below = resolution(1);
+        let (resolved, logged) =
+            crate::agent::credential_selection::warnings_while(resolve_account(&config, &below))
+                .await;
+        assert_eq!(resolved_name(resolved.unwrap()), "lone");
+        assert!(!logged.contains("cap_override"), "{logged}");
+
+        let at_cap = resolution(2);
+        let (resolved, logged) =
+            crate::agent::credential_selection::warnings_while(resolve_account(&config, &at_cap))
+                .await;
+        assert_eq!(resolved_name(resolved.unwrap()), "lone");
+        let line = logged
+            .lines()
+            .find(|line| line.contains("cap_override"))
+            .unwrap_or_else(|| panic!("no logged cap_override: {logged:?}"));
+        assert!(
+            line.contains("WARN") && line.contains("account=lone"),
+            "{line}"
+        );
     }
 
     /// Verifies effective_agent_for_account returns account's agent type.

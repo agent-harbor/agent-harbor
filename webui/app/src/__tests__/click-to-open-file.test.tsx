@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * Session-Viewer-UI-Extensions M6 — click-to-open-file in the WebUI diff
- * sidebar. These render the REAL activity timeline (`ActivityTimeline` →
+ * sidebar. These render the REAL activity timeline (`ActivityFeed` →
  * `ThoughtCard` → `LinkifiedText`) driven by real `link_spans` source-map
  * events, and the REAL sidebar open path (`createFileLinkOpener` +
  * `OpenedFileReadonly` + `FileDiff`) the Task Details route wires up. Nothing
@@ -17,11 +17,11 @@ import { describe, it, expect, afterEach, vi } from 'vitest';
 import { render, screen, fireEvent, cleanup, waitFor } from '@solidjs/testing-library';
 import { createSignal, Show } from 'solid-js';
 
-import { ActivityTimeline } from '../components/task-details/ActivityTimeline';
+import { ActivityFeed } from '../components/task-details/ActivityFeed';
 import { OpenedFileReadonly } from '../components/task-details/OpenedFileReadonly';
-import { FileDiff } from '../components/task-details/FileDiff';
+import { FileDiff } from '@agent-harbor/webui-shared/components/task-details/FileDiff';
 import { createFileLinkOpener, type OpenedReadonlyFile } from '../lib/file-link-opener';
-import type { ModifiedFile } from '../components/task-details/file-types';
+import type { ModifiedFile } from '@agent-harbor/webui-shared/components/task-details/file-types';
 import type { LinkTarget } from '@agent-harbor/webui-shared/lib/hit-test';
 import type { SessionEvent } from '../lib/api';
 
@@ -77,7 +77,7 @@ describe('M6 WebUI click-to-open-file', () => {
     const pathEnd = pathStart + 'src/foo.rs'.length;
 
     render(() => (
-      <ActivityTimeline
+      <ActivityFeed
         sessionId={sessionId}
         subscribeToSessionEvents={noopSubscribe}
         // SSE history can win the race with the REST recent-events response.
@@ -100,7 +100,7 @@ describe('M6 WebUI click-to-open-file', () => {
     const pathEnd = pathStart + 'src/foo.rs'.length;
 
     render(() => (
-      <ActivityTimeline
+      <ActivityFeed
         sessionId={sessionId}
         subscribeToSessionEvents={noopSubscribe}
         initialEvents={[
@@ -167,7 +167,7 @@ describe('M6 WebUI click-to-open-file', () => {
 
       return (
         <div>
-          <ActivityTimeline
+          <ActivityFeed
             sessionId={sessionId}
             subscribeToSessionEvents={noopSubscribe}
             onOpenFileLink={openFileLink}
@@ -250,7 +250,7 @@ describe('M6 WebUI click-to-open-file', () => {
 
       return (
         <div>
-          <ActivityTimeline
+          <ActivityFeed
             sessionId={sessionId}
             subscribeToSessionEvents={noopSubscribe}
             onOpenFileLink={openFileLink}

@@ -7,8 +7,9 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
+import { expect, userEvent, within } from 'storybook/test';
 import { AccountMenu } from './AccountMenu';
-import type { AccountMenuData } from '~/viewmodel/account-menu-vm';
+import type { AccountMenuData } from '@agent-harbor/webui-shared/viewmodel/account-menu-vm';
 
 const localData: AccountMenuData = {
   mode: 'local',
@@ -137,4 +138,23 @@ export const NoExecutors: Story = {
       ],
     },
   },
+};
+
+/** A play function: open the menu with its trigger, as the operator does. */
+async function openMenu({ canvasElement }: { canvasElement: HTMLElement }) {
+  const trigger = canvasElement.querySelector<HTMLElement>('button[aria-haspopup="menu"]')!;
+  await userEvent.click(trigger);
+  await expect(within(canvasElement).getByRole('button', { expanded: true })).toBeInTheDocument();
+}
+
+/** Local mode with the menu open: executors and the manager. */
+export const LocalModeOpen: Story = {
+  args: { data: localData },
+  play: openMenu,
+};
+
+/** Platform mode with the menu open: the user and the team sections. */
+export const PlatformModeOpen: Story = {
+  args: { data: platformData },
+  play: openMenu,
 };

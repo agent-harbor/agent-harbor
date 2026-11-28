@@ -2,11 +2,18 @@
 # Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# Collect the electron-builder Linux packages for a given arch into dist/:
-# exactly one AppImage, one .deb and one .rpm of that architecture, or fail
-# without copying anything. electron-builder writes to
-# electron-app/release/<app-version>/; the app version comes from
-# electron-app/package.json (read without needing node on PATH).
+# Collect the electron-builder Linux AppImage for a given arch into dist/:
+# exactly one AppImage of that architecture, or fail without copying anything.
+# electron-builder writes to electron-app/release/<app-version>/; the app
+# version comes from electron-app/package.json (read without needing node on
+# PATH).
+#
+# The AppImage is electron-builder's only Linux output (BPP-M2p;
+# specs/Packaging.md PKG-AREQ10). Its .deb and .rpm, which up to v0.6.17 were
+# collected beside it, were also named `agent-harbor` and put two packages of
+# one name in the YUM repository; the nFPM `agent-harbor` package carries the
+# app instead. A .deb or .rpm that an older build left in the release directory
+# is never collected.
 #
 # electron-builder 26.18.1 names the x64 AppImage `<productName>-<version>.AppImage`,
 # with no architecture, and the arm64 one `<productName>-<version>-arm64.AppImage`
@@ -24,16 +31,8 @@ set -euo pipefail
 ARCH="${1:?usage: collect-electron-artifacts.sh <x64|arm64>}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# The .deb and .rpm carry the Debian and RPM architecture names.
 case "$ARCH" in
-x64)
-  deb_glob="*_amd64.deb"
-  rpm_glob="*.x86_64.rpm"
-  ;;
-arm64)
-  deb_glob="*_arm64.deb"
-  rpm_glob="*.aarch64.rpm"
-  ;;
+x64 | arm64) ;;
 *)
   echo "unknown arch: ${ARCH} (expected x64 or arm64)" >&2
   exit 2
@@ -74,21 +73,13 @@ appimages=()
 if [[ -n "$appimage_list" ]]; then
   mapfile -t appimages <<<"$appimage_list"
 fi
-mapfile -t debs < <(find "$search_dir" -maxdepth 1 -type f -name "$deb_glob" | sort)
-mapfile -t rpms < <(find "$search_dir" -maxdepth 1 -type f -name "$rpm_glob" | sort)
 
-# Every format is checked before anything is copied, so a failed collection
-# leaves no partial set in dist/ for a later upload step to publish.
-status=0
-only_one AppImage "${appimages[@]}" || status=1
-only_one .deb "${debs[@]}" || status=1
-only_one .rpm "${rpms[@]}" || status=1
-if [[ $status -ne 0 ]]; then
-  exit 1
-fi
+# Checked before anything is copied, so a failed collection leaves nothing in
+# dist/ for a later upload step to publish.
+only_one AppImage "${appimages[@]}" || exit 1
 
 mkdir -p dist
-cp -- "${appimages[0]}" "${debs[0]}" "${rpms[0]}" dist/
+cp -- "${appimages[0]}" dist/
 
 echo "Collected ${ARCH} artifacts:"
 ls -la dist/

@@ -6,11 +6,12 @@
 //! conversation and AREQ tools; `specs/Manager-Agent.md` `FM-AREQ41`..`FM-AREQ49`).
 //!
 //! `ah agent areq` works on the workspace directly: `list` and `show`
-//! compute the ledger from the workspace's repositories and records (the
-//! same `ah_areq_ledger` computation the server runs), and `propose`,
-//! `track` and `withdraw` write `.ah/areqs` records, then ask the local
-//! daemon to recompute so the proposal is in every session's sidebar when the
-//! command returns. `ah agent conversation` goes through the daemon's REST
+//! compute the ledger from the workspace's repositories (the same
+//! `ah_areq_ledger` computation the server runs). `propose` and `withdraw`
+//! edit the card in its spec file on an `areq/<kind>-<id>` branch and push
+//! it the way that branch takes spec edits; `track` appends a Manager
+//! Journal entry. Each then asks the local daemon to recompute, so the AREQ
+//! is in every session's sidebar when the command returns. `ah agent conversation` goes through the daemon's REST
 //! API, which keeps the conversation registry.
 //!
 //! The mutating commands run only inside an agent session, and talk to the
@@ -23,7 +24,9 @@
 
 use std::path::{Path, PathBuf};
 
-use ah_areq_ledger::ops::{self, Proposal, TrackChanges, record_key};
+use ah_areq_ledger::card_edit::CardStatus;
+use ah_areq_ledger::ops::{self, TrackChanges};
+use ah_areq_ledger::writes::{self, Decision, NewProposal};
 use ah_areq_ledger::{AreqFilter, LedgerPolicy, RolesSource, StageClock, WorkspaceReader, compute};
 use ah_rest_api_contract::areq_ledger::{
     AreqEntry, AreqListResponse, AreqStage, Conversation, ConversationListResponse,
@@ -95,7 +98,7 @@ impl WorkspaceRootArg {
 pub enum AreqCommands {
     /// Propose an AREQ distilled from the operator's words (FM-AREQ41, FM-AREQ43)
     Propose(ProposeArgs),
-    /// Keep an AREQ's initiative, milestones and sessions current (FM-AREQ43)
+    /// Keep the milestones and sessions working on an AREQ current (FM-AREQ43)
     Track(TrackArgs),
     /// Retract your own proposal before the operator decides on it
     Withdraw(WithdrawArgs),
@@ -115,7 +118,7 @@ pub struct LandArgs {
     pub root: WorkspaceRootArg,
     #[command(flatten)]
     pub rest: RestTargetArgs,
-    /// `proposal:<slug>` of an approved proposal
+    /// `<repo>:<ID>` of a card with a prepared write (an approval, an edit, …)
     pub key: String,
     /// The handle the landing queue sends its notices to, `<host>:<window>@<manager>`
     #[arg(long, value_name = "HANDLE", env = "AH_LAND_QUEUE_SESSION")]
@@ -134,6 +137,9 @@ pub struct ProposeArgs {
     /// The governing spec file, relative to the repository
     #[arg(long, value_name = "PATH")]
     pub spec: String,
+    /// An active branch to write it on (default: the repository's agentic mainline)
+    #[arg(long)]
+    pub branch: Option<String>,
     /// The id namespace (default: the one most cards of the spec file use)
     #[arg(long, value_name = "NS")]
     pub namespace: Option<String>,
@@ -148,14 +154,27 @@ pub struct ProposeArgs {
     pub text: Option<String>,
     #[arg(long, value_name = "FILE")]
     pub text_file: Option<PathBuf>,
-    /// The operator's words it came from, or a pointer to the turn
+    /// The operator's words it came from
     #[arg(long)]
-    pub origin: Option<String>,
-    /// The conversation it was proposed in (default: the current one, if known)
+    pub origin: String,
+    /// The conversation it was proposed in
     #[arg(long)]
     pub conversation: Option<String>,
-    #[arg(long)]
-    pub initiative: Option<String>,
+    /// `approved` writes it approved by the approval policy (FM-AREQ50);
+    /// refused under `[areq-ledger] approval = "manual"`
+    #[arg(long, value_enum, default_value_t = ProposeStatus::Proposed)]
+    pub status: ProposeStatus,
+    /// The handle the landing queue sends its notices to; without one the
+    /// card is prepared but not pushed
+    #[arg(long, value_name = "HANDLE", env = "AH_LAND_QUEUE_SESSION")]
+    pub session: Option<String>,
+}
+
+/// The status `ah agent areq propose` writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum ProposeStatus {
+    Proposed,
+    Approved,
 }
 
 #[derive(Args, Clone, Debug)]
@@ -164,10 +183,8 @@ pub struct TrackArgs {
     pub root: WorkspaceRootArg,
     #[command(flatten)]
     pub rest: RestTargetArgs,
-    /// `<repo>:<ID>` or `proposal:<slug>`
+    /// `<repo>:<ID>`
     pub key: String,
-    #[arg(long)]
-    pub initiative: Option<String>,
     /// `<milestones file> (<ID>)`, repeatable
     #[arg(long = "milestone", value_name = "FILE#ID")]
     pub milestones: Vec<String>,
@@ -185,10 +202,14 @@ pub struct WithdrawArgs {
     pub root: WorkspaceRootArg,
     #[command(flatten)]
     pub rest: RestTargetArgs,
-    /// `proposal:<slug>`
+    /// `<repo>:<ID>` of the caller's own proposed card
     pub key: String,
     #[arg(long)]
     pub reason: Option<String>,
+    /// The handle the landing queue sends its notices to; without one the
+    /// edit is prepared but not pushed
+    #[arg(long, value_name = "HANDLE", env = "AH_LAND_QUEUE_SESSION")]
+    pub session: Option<String>,
 }
 
 #[derive(Args, Clone, Debug)]
@@ -203,10 +224,16 @@ pub struct ListArgs {
     /// Only the undelivered inventory (FM-AREQ44)
     #[arg(long)]
     pub undelivered: bool,
+    /// Only agent-added AREQs awaiting the operator's post-hoc review (FM-AREQ50)
+    #[arg(long)]
+    pub approved_by_policy: bool,
     #[arg(long)]
     pub stuck: bool,
     #[arg(long)]
     pub repo: Option<String>,
+    /// Only AREQs whose card is on this branch
+    #[arg(long)]
+    pub branch: Option<String>,
 }
 
 #[derive(Args, Clone, Debug)]
@@ -285,7 +312,8 @@ fn require_manager_session(command: &str) -> Result<String> {
                 "{SESSION_ID_ENV} is not set, so this is not a session"
             ))
         })?;
-    if std::env::var(SESSION_TOKEN_ENV).map_or(true, |v| v.trim().is_empty()) {
+    if ah_proc_contain::server_secrets::var(SESSION_TOKEN_ENV).map_or(true, |v| v.trim().is_empty())
+    {
         return Err(refuse(format!(
             "{SESSION_TOKEN_ENV} is not set, so the daemon cannot tell which session this is"
         )));
@@ -309,7 +337,9 @@ enum Daemon {
 
 impl Daemon {
     async fn connect(rest: &RestTargetArgs, config: &Config) -> Result<Self> {
-        let token = std::env::var(SESSION_TOKEN_ENV).ok().filter(|v| !v.trim().is_empty());
+        let token = ah_proc_contain::server_secrets::var(SESSION_TOKEN_ENV)
+            .ok()
+            .filter(|v| !v.trim().is_empty());
         let Some(token) = token else {
             return Ok(Daemon::Rest(Box::new(
                 rest.client_or_observe_local_daemon(config).await?,
@@ -419,23 +449,109 @@ async fn refresh_daemon(rest: &RestTargetArgs, config: &Config) {
     }
 }
 
+/// `zahary/founder`, `zahary`, or `policy:judgement`.
+fn approver_text(approver: &ah_rest_api_contract::areq_ledger::AreqApprover) -> String {
+    use ah_rest_api_contract::areq_ledger::AreqApprover;
+    match approver {
+        AreqApprover::Person(p) => person_text(p),
+        AreqApprover::Policy { policy } => format!("policy:{policy}"),
+    }
+}
+
+fn person_text(p: &ah_rest_api_contract::areq_ledger::AreqPerson) -> String {
+    match &p.role {
+        Some(role) => format!("{}/{role}", p.person),
+        None => p.person.clone(),
+    }
+}
+
+/// One override as its card writes it.
+fn override_text(o: &ah_rest_api_contract::areq_ledger::AreqOverride) -> String {
+    match (&o.by, &o.over, &o.at) {
+        (Some(by), Some(over), Some(at)) => format!(
+            "{} over {}, {at}: {}",
+            person_text(by),
+            person_text(over),
+            o.message
+        ),
+        _ => o.message.clone(),
+    }
+}
+
 fn entry_line(entry: &AreqEntry) -> String {
     let id = entry.id.clone().unwrap_or_else(|| entry.key.clone());
     let stuck = if entry.stuck { " STUCK" } else { "" };
+    // An agent-added AREQ carries its own badge (FM-AREQ50).
+    let by_policy = match &entry.approved_by {
+        Some(ah_rest_api_contract::areq_ledger::AreqApprover::Policy { policy }) => {
+            format!(" (by policy:{policy})")
+        }
+        _ => String::new(),
+    };
+    let place = match &entry.active_branch {
+        Some(branch) => format!("{}@{branch}", entry.repo),
+        None => entry.repo.clone(),
+    };
     format!(
-        "{:<20} {:<24} {}{stuck}  [{}]",
+        "{:<20} {:<24} {}{by_policy}{stuck}  [{place}]",
         entry.stage.as_str(),
         id,
         entry.title,
-        entry.repo
     )
 }
 
-fn show_record_result(json: bool, key: &str, verb: &str) -> Result<()> {
+/// Append the journal entry a write leaves for the Manager's next fork. A
+/// failure is reported on stderr: the write itself stands.
+fn journal_write(root: &std::path::Path, prepared: &writes::Prepared) {
+    let slug = format!("areq-{}-{}", prepared.kind.as_str(), prepared.id);
+    if let Err(error) = ah_areq_ledger::journal::append_entry(
+        root,
+        &prepared.journal_entry(),
+        &slug,
+        chrono::Utc::now(),
+    ) {
+        tracing::warn!(areq = %prepared.id, %error, "the journal entry for this AREQ write was not written");
+    }
+}
+
+/// Push the write just prepared on `key` along its route, when a landing
+/// queue handle is given; otherwise leave it prepared, as the result says.
+fn push_write(
+    root: &std::path::Path,
+    key: &str,
+    session: Option<&str>,
+) -> Result<Option<ah_areq_ledger::landing::Landed>> {
+    let Some(session) = session.filter(|s| !s.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let input = WorkspaceReader::new(root, RolesSource::Repro).read();
+    Ok(Some(ah_areq_ledger::landing::land(&input, key, session)?))
+}
+
+fn show_write_result(
+    json: bool,
+    key: &str,
+    prepared: &writes::Prepared,
+    landed: Option<&ah_areq_ledger::landing::Landed>,
+    verb: &str,
+) -> Result<()> {
     if json {
-        print_json(&serde_json::json!({ "key": key, "result": verb }))
-    } else {
-        write_stdout_line(format!("{verb} {key}"))
+        return print_json(&serde_json::json!({
+            "key": key,
+            "id": prepared.id,
+            "result": verb,
+            "branch": prepared.branch,
+            "target": prepared.target,
+            "landing": landed.map(|l| serde_json::json!({ "state": l.state, "url": l.url, "message": l.message })),
+        }));
+    }
+    write_stdout_line(format!("{verb} {key}"))?;
+    match landed {
+        Some(landed) => write_stdout_line(&landed.message),
+        None => write_stdout_line(format!(
+            "prepared {} for {}; `ah agent areq land {key} --session <handle>` pushes it",
+            prepared.branch, prepared.target
+        )),
     }
 }
 
@@ -447,6 +563,8 @@ pub async fn run_areq(command: AreqCommands, config: &Config, json: bool) -> Res
                 stages: args.stages,
                 repo: args.repo,
                 undelivered: args.undelivered,
+                approved_by_policy: args.approved_by_policy,
+                branch: args.branch,
                 stuck: args.stuck,
                 ..AreqFilter::default()
             };
@@ -490,6 +608,18 @@ pub async fn run_areq(command: AreqCommands, config: &Config, json: bool) -> Res
             if !entry.sessions.is_empty() {
                 write_stdout_line(format!("sessions: {}", entry.sessions.join(", ")))?;
             }
+            if let Some(branch) = &entry.active_branch {
+                write_stdout_line(format!("active branch: {branch}"))?;
+            }
+            if let Some(approver) = &entry.approved_by {
+                write_stdout_line(format!("approved by: {}", approver_text(approver)))?;
+            }
+            for o in &entry.overrides {
+                write_stdout_line(format!("overridden: {}", override_text(o)))?;
+            }
+            if let Some(origin) = &entry.origin {
+                write_stdout_line(format!("origin: {origin}"))?;
+            }
             write_stdout_line("")?;
             write_stdout_line(&entry.text)
         }
@@ -502,69 +632,101 @@ pub async fn run_areq(command: AreqCommands, config: &Config, json: bool) -> Res
                     .with_context(|| format!("reading {}", file.display()))?,
                 (None, None) => bail!("give --text or --text-file"),
             };
-            let record = ops::propose(
-                &root,
-                Proposal {
+            let policy =
+                crate::areq_ledger_settings::configured_approval_policy_for(&args.repo, &args.spec);
+            let status = match args.status {
+                ProposeStatus::Proposed => CardStatus::Proposed,
+                ProposeStatus::Approved => {
+                    if policy == "manual" {
+                        bail!(
+                            "the approval policy is `manual` ([areq-ledger] approval): every AREQ an agent writes waits for the operator; propose it without --status approved"
+                        );
+                    }
+                    CardStatus::ApprovedByPolicy(policy.clone())
+                }
+            };
+            let input = WorkspaceReader::new(&root, RolesSource::Repro).read();
+            let prepared = writes::propose(
+                &input,
+                NewProposal {
                     repo: args.repo,
                     spec: args.spec,
+                    branch: args.branch,
                     namespace: args.namespace,
                     title: args.title,
                     text,
-                    origin: args.origin,
+                    words: args.origin,
                     conversation: args.conversation,
-                    proposed_by: Some(session),
-                    initiative: args.initiative,
+                    status,
+                    by: session,
+                    policy: Some(policy),
                 },
                 chrono::Utc::now(),
             )?;
+            journal_write(&root, &prepared);
+            let key = format!("{}:{}", prepared.repo, prepared.id);
+            let landed = push_write(&root, &key, args.session.as_deref())?;
             refresh_daemon(&args.rest, config).await;
-            show_record_result(json, &record.key.ledger_key(), "proposed")
+            show_write_result(json, &key, &prepared, landed.as_ref(), "proposed")
         }
         AreqCommands::Track(args) => {
             require_manager_session("areq track")?;
             let root = args.root.resolve()?;
-            let key = record_key(&args.key)?;
-            ops::track(
+            let (tracking, entry) = ops::track(
                 &root,
-                &key,
+                &args.key,
                 &TrackChanges {
-                    initiative: args.initiative,
                     milestones: args.milestones,
                     sessions: args.sessions,
                     remove: args.remove,
                 },
+                chrono::Utc::now(),
             )?;
             refresh_daemon(&args.rest, config).await;
-            show_record_result(json, &args.key, "tracked")
+            if json {
+                return print_json(&serde_json::json!({
+                    "key": tracking.key,
+                    "milestones": tracking.milestones,
+                    "sessions": tracking.sessions,
+                    "entry": entry,
+                }));
+            }
+            write_stdout_line(format!("tracked {} in {}", tracking.key, entry.display()))
         }
         AreqCommands::Land(args) => {
             let root = args.root.resolve()?;
-            let key = record_key(&args.key)?;
             let input = WorkspaceReader::new(&root, RolesSource::Repro).read();
-            let landing = ah_areq_ledger::landing::land(&root, &input, &key, &args.session)?;
+            let landed = ah_areq_ledger::landing::land(&input, &args.key, &args.session)?;
             refresh_daemon(&args.rest, config).await;
             if json {
                 return print_json(&serde_json::json!({
                     "key": args.key,
-                    "state": landing.state,
-                    "branch": landing.branch,
-                    "url": landing.url,
-                    "message": landing.message,
+                    "state": landed.state,
+                    "branch": landed.branch,
+                    "target": landed.target,
+                    "url": landed.url,
+                    "message": landed.message,
                 }));
             }
-            write_stdout_line(format!(
-                "{}: {}",
-                landing.state,
-                landing.message.unwrap_or_default()
-            ))
+            write_stdout_line(format!("{:?}: {}", landed.state, landed.message))
         }
         AreqCommands::Withdraw(args) => {
-            require_manager_session("areq withdraw")?;
+            let session = require_manager_session("areq withdraw")?;
             let root = args.root.resolve()?;
-            let key = record_key(&args.key)?;
-            ops::withdraw(&root, &key, args.reason.as_deref(), chrono::Utc::now())?;
+            let input = WorkspaceReader::new(&root, RolesSource::Repro).read();
+            let prepared = writes::decide(
+                &input,
+                &args.key,
+                Decision::Withdraw {
+                    reason: args.reason,
+                },
+                &session,
+                chrono::Utc::now(),
+            )?;
+            journal_write(&root, &prepared);
+            let landed = push_write(&root, &args.key, args.session.as_deref())?;
             refresh_daemon(&args.rest, config).await;
-            show_record_result(json, &args.key, "withdrawn")
+            show_write_result(json, &args.key, &prepared, landed.as_ref(), "withdrawn")
         }
     }
 }
@@ -648,6 +810,12 @@ pub enum ConversationCommands {
         #[arg(long, value_enum)]
         state: Option<StateFilter>,
     },
+    /// The conversation the calling Manager session is serving, if any
+    /// (its `currentSessionId`, FM-AREQ27)
+    Current {
+        #[command(flatten)]
+        rest: RestTargetArgs,
+    },
     /// A conversation's turns, oldest first (FM-AREQ47)
     History {
         #[command(flatten)]
@@ -670,6 +838,16 @@ fn message_text(message: Option<String>, file: Option<PathBuf>) -> Result<String
         }
         (None, None) => bail!("give --message or --message-file"),
     }
+}
+
+/// The conversation whose current session (the one that answered its
+/// latest Manager turn, and gets its next message while it is live) is
+/// `session`.
+fn current_conversation<'a>(
+    list: &'a ConversationListResponse,
+    session: &str,
+) -> Option<&'a ConversationSummary> {
+    list.items.iter().find(|c| c.current_session_id.as_deref() == Some(session))
 }
 
 fn summary_line(summary: &ConversationSummary) -> String {
@@ -729,6 +907,7 @@ pub async fn run_conversation(
                 origin: Some(origin),
                 split_from,
                 origin_reason: why,
+                origin_event: None,
             };
             let created: Conversation =
                 Daemon::connect(&rest, config).await?.post_json(BASE, &request).await?;
@@ -814,6 +993,24 @@ pub async fn run_conversation(
             }
             Ok(())
         }
+        ConversationCommands::Current { rest } => {
+            let session =
+                std::env::var(SESSION_ID_ENV).ok().filter(|v| !v.trim().is_empty()).ok_or_else(
+                    || anyhow!("{SESSION_ID_ENV} is not set: only a session serves a conversation"),
+                )?;
+            let list: ConversationListResponse = Daemon::connect(&rest, config)
+                .await?
+                .get_json(&format!("{BASE}?state=all"))
+                .await?;
+            let current = current_conversation(&list, &session);
+            if json {
+                return print_json(&current);
+            }
+            match current {
+                Some(item) => write_stdout_line(summary_line(item)),
+                None => write_stdout_line(format!("session {session} serves no conversation")),
+            }
+        }
         ConversationCommands::History {
             rest,
             conversation,
@@ -845,5 +1042,36 @@ pub async fn run_conversation(
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn summary(id: &str, current: Option<&str>) -> serde_json::Value {
+        serde_json::json!({
+            "id": id, "title": id, "origin": "operator", "originReason": null,
+            "splitFrom": null, "state": "active",
+            "createdAt": "2026-11-25T09:00:00Z", "lastActivityAt": "2026-11-25T09:00:00Z",
+            "settledAt": null, "settleNote": null, "hidesAt": null, "unread": false,
+            "turnCount": 2, "lastTurn": null,
+            "waiting": { "proposedAreqs": 0, "feedbackRequests": 0 },
+            "summary": null, "currentSessionId": current
+        })
+    }
+
+    #[test]
+    fn the_current_conversation_is_the_one_the_session_answered_last() {
+        let list: ConversationListResponse = serde_json::from_value(serde_json::json!({
+            "items": [summary("conv_a", Some("ses_1")), summary("conv_b", Some("ses_2")), summary("conv_c", None)],
+            "hideSettledAfterSecs": 259200
+        }))
+        .unwrap();
+        assert_eq!(
+            current_conversation(&list, "ses_2").map(|c| c.id.as_str()),
+            Some("conv_b")
+        );
+        assert!(current_conversation(&list, "ses_9").is_none());
     }
 }

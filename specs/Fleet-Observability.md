@@ -266,7 +266,7 @@ presence state machine; this requirement adds no states of its own.
 
 ### FOBS-AREQ12: A connection attempt that gets no answer ends
 
-⚠ Partial: the 15 s bound is implemented for the executor's dial to the fleet endpoint; the setting that changes it is planned. Operator decision, 2026-11-04 (D9): configurable, 15 s by default.
+⚠ Partial: the bound is implemented for the executor's dial to the fleet endpoint, 15 s unless `network.quic-handshake-timeout` sets it machine-wide ([Configuration.md](Configuration.md#keys)); the per-hub override of §7 is not implemented, because the daemon dials the hubs of `enrollments.toml` and no `[servers.<name>]` (later `[hubs.<name>]`) entry names them. Operator decision, 2026-11-04 (D9): configurable, 15 s by default.
 
 A QUIC handshake to a server that does not answer gives up after a bounded
 time and is retried with the existing back-off. The bound is a setting,
@@ -451,14 +451,14 @@ intended behaviour. A session routed nowhere is reported by
 
 ### 3.5 LLM proxy
 
-| Event                         | Level                                                                                     | Fields                                                                                                                                                                                                                          | When                                                                                                                                                                                                                                                                      |
-| ----------------------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `llm_proxy_started`           | INFO                                                                                      | `version`, `commit`, `listen`, `mode`, `admin_enabled`                                                                                                                                                                          | Start; WARN `llm_proxy_exposed` when it listens beyond loopback with a provider key and no client authentication. ✓ (`proxy`, `serve-remote`, `raw-tls-mitm`; only `proxy` can be exposed: `serve-remote` always authenticates and the MITM holds no key)                 |
-| `llm_proxy_request_completed` | DEBUG ([FOBS-AREQ13](#fobs-areq13-the-llm-proxy-is-diagnosable-without-flooding-its-log)) | `request_id`, `provider`, `model`, `client_status`, `upstream_status`, `duration_ms`, `wait_ms`                                                                                                                                 | Every request.                                                                                                                                                                                                                                                            |
-| `llm_proxy_upstream_failed`   | WARN                                                                                      | `request_id`, `provider`, `upstream_status`, `client_status`, `error`                                                                                                                                                           | An upstream failure, with the status the client was given.                                                                                                                                                                                                                |
-| `llm_proxy_request_refused`   | WARN                                                                                      | `peer`, `reason`, `device_id` when the credential resolved to one, otherwise `credential_digest` (the first 8 hex characters of its digest) ([FOBS-AREQ13](#fobs-areq13-the-llm-proxy-is-diagnosable-without-flooding-its-log)) | An unauthenticated or unauthorized client. ⚠ Partial: `serve-remote`'s unauthenticated refusals; its refusals of an authenticated device (no capture session, unusable capture session) are still INFO without `peer`, and the forwarding proxy authenticates no client. |
-| `llm_proxy_fell_through`      | WARN                                                                                      | `model`, `provider`                                                                                                                                                                                                             | A local-model request is routed to a cloud provider: a local backend advertises the model and none is available. Also carries `request_id`. ✓                                                                                                                             |
-| device relay refusals         | WARN                                                                                      | the fields of `relay_log.rs`                                                                                                                                                                                                    | Unchanged.                                                                                                                                                                                                                                                                |
+| Event                         | Level                                                                                     | Fields                                                                                                                                                                                                                          | When                                                                                                                                                                                                                                                                                                                                                                                     |
+| ----------------------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `llm_proxy_started`           | INFO                                                                                      | `version`, `commit`, `listen`, `mode`, `admin_enabled`                                                                                                                                                                          | Start; WARN `llm_proxy_exposed` when it listens beyond loopback with a provider key and no client authentication. ✓ (`proxy`, `serve-remote`, `raw-tls-mitm`; only `proxy` can be exposed: `serve-remote` always authenticates and the MITM holds no key)                                                                                                                                |
+| `llm_proxy_request_completed` | DEBUG ([FOBS-AREQ13](#fobs-areq13-the-llm-proxy-is-diagnosable-without-flooding-its-log)) | `request_id`, `provider`, `model`, `client_status`, `upstream_status`, `duration_ms`, `wait_ms`                                                                                                                                 | Every request. ✓ for the forwarding proxy: logged once its handler has answered, so `client_status` is what the client got; a request with no HTTP answer of its own (a Responses WebSocket turn, a Cursor stream) or whose client went away before it was answered logs it "not reported". `provider` is the provider or local backend. ⚠ `serve-remote` does not log it yet.          |
+| `llm_proxy_upstream_failed`   | WARN                                                                                      | `request_id`, `provider`, `upstream_status`, `client_status`, `error`                                                                                                                                                           | An upstream failure, with the status the client was given: the provider or local backend could not be reached or read, refused the request, or answered with an error status (4xx or 5xx). A refusal the proxy makes itself (a spend limit, a parked session) is not one. `error` is scrubbed with `redact_secrets` and cut to 1 KiB. ✓ for the forwarding proxy; ⚠ not `serve-remote`. |
+| `llm_proxy_request_refused`   | WARN                                                                                      | `peer`, `reason`, `device_id` when the credential resolved to one, otherwise `credential_digest` (the first 8 hex characters of its digest) ([FOBS-AREQ13](#fobs-areq13-the-llm-proxy-is-diagnosable-without-flooding-its-log)) | An unauthenticated or unauthorized client. ⚠ Partial: `serve-remote`'s unauthenticated refusals; its refusals of an authenticated device (no capture session, unusable capture session) are still INFO without `peer`, and the forwarding proxy authenticates no client.                                                                                                                |
+| `llm_proxy_fell_through`      | WARN                                                                                      | `model`, `provider`                                                                                                                                                                                                             | A local-model request is routed to a cloud provider: a local backend advertises the model and none is available. Also carries `request_id`. ✓                                                                                                                                                                                                                                            |
+| device relay refusals         | WARN                                                                                      | the fields of `relay_log.rs`                                                                                                                                                                                                    | Unchanged.                                                                                                                                                                                                                                                                                                                                                                               |
 
 ## 4. Introspection and the `ah` commands that read it
 
@@ -639,6 +639,11 @@ introspection's. `server` is the catalog name (bounded by the catalog), and
 | `ah_llm_proxy_fallthrough_total`               | counter     | `provider`                                                                                | LLM proxy |
 | `ah_llm_proxy_requests_total` (exists)         | counter     | `outcome`, `provider`, `client_status_class`                                              | LLM proxy |
 
+☐ Planned: the daemon's per-author VCS activity series (`ah_vcs_author_*`)
+are user data, not process health, and are not in this table; they use this
+section's naming and §5.1's surfaces ([VCS-Activity-Metrics.md](VCS-Activity-Metrics.md),
+proposed, VAM-M5 after FOBS-M8).
+
 ### 5.1 Where metrics are read
 
 Each process exposes its metrics through the surfaces its configuration
@@ -652,6 +657,159 @@ enables, in the `[observability.metrics]` table
 | OpenTelemetry | `otlp = true`                            | off     | The same metrics pushed over OTLP through the exporter of [OpenTelemetry-Observability-Export.md](OpenTelemetry-Observability-Export.md), to whichever collector `[telemetry.otel]` names (Grafana, Datadog, Honeycomb and others).                                     |
 
 A disabled surface opens no listener and starts no exporter.
+
+### 5.2 Fleet balance and operator capacity metrics
+
+☐ Planned (proposed 2026-11-24, awaiting the operator). Serves
+[FBAL-AREQ14](Fleet-Balance/Fleet-Balance.md#fbal-areq14-the-capacity-metrics-are-ready-for-prometheus-and-grafana).
+The metrics of the [balance](Fleet-Balance/Balance-Model.md) (the four
+capacities: inference, compute, backlog and operator) and of
+[operator capacity](Fleet-Balance/Operator-Capacity.md). They follow §5's
+rules: rendered from the balance snapshot and the operator signals that the
+REST reads serve, so a metric and the fleet summary cannot disagree; no label
+carries a session id, a person's name or free text. `pool` is the pool
+identifier of the snapshot (bounded by the workspace's requirement classes).
+
+**Where.** The hub renders the balance and the response metrics for the
+fleet it serves; a daemon that computes the balance of its machine alone (no
+server, [Fleet-Popup.md → Data feed](Fleet-Balance/Fleet-Popup.md#data-feed))
+renders them for that machine. The **attention metrics** are rendered only by
+the operator's own daemon, from its local store, and appear on a hub only if
+that operator set `operator_signals.share = "hub"`, and then only to them
+([Operator-Capacity.md → Privacy](Fleet-Balance/Operator-Capacity.md#privacy-and-consent)).
+They are served on the surfaces of §5.1: `ah daemon metrics`, the Prometheus
+`/metrics` endpoint (`prometheus.listen`), and OTLP (`otlp = true`). Over
+OTLP each metric is an instrument of the same name with its UCUM unit (`s`,
+`{session}`, `h`, `{char}`, `{word}`, `1`): a gauge is an OTLP `Gauge`, a
+counter a monotonic `Sum`, a histogram an explicit-bucket `Histogram` with
+the buckets below. Because the names already carry their unit and `_total`,
+a collector's Prometheus exporter or remote write yields the names below
+unchanged.
+
+**Balance** (hub; daemon without a server):
+
+| Metric                                       | Type      | Unit          | Labels                                                                      | HELP                                                                                                        |
+| -------------------------------------------- | --------- | ------------- | --------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `ah_fleet_balance_sessions`                  | gauge     | sessions      | `pool`, `resource` (`inference`, `compute`, `backlog`, `operator`)          | Sustainable sessions the resource supplies over the balance horizon.                                        |
+| `ah_fleet_balance_throughput_sessions`       | gauge     | sessions      | `pool`                                                                      | Throughput of the pool: the smallest of the four supplies.                                                  |
+| `ah_fleet_balance_binding`                   | gauge 0/1 | —             | `pool`, `resource`                                                          | 1 when the reported balance state names the resource as binding.                                            |
+| `ah_fleet_balance_state`                     | gauge 0/1 | —             | `pool`, `state` (`balanced`, a resource or `+`-joined resources, `unknown`) | 1 for the pool's reported balance state.                                                                    |
+| `ah_fleet_balance_deficit_sessions`          | gauge     | sessions      | `pool`                                                                      | Sessions the binding resource must grow by before the next resource binds; absent when balanced or unknown. |
+| `ah_fleet_balance_waiting_on_operator`       | gauge     | items         | `pool`, `kind` (`specs`, `plans`, `initiatives`, `inbox`, `issues`)         | Work waiting on the operator's decision, not counted in the backlog supply.                                 |
+| `ah_fleet_balance_loss_session_hours_total`  | counter   | session-hours | `pool`, `resource`                                                          | Session-hours the other resources could have run while this resource bound.                                 |
+| `ah_fleet_quota_expired_session_hours_total` | counter   | session-hours | `provider`, `plan`                                                          | Session-hours of quota that reset unused (exists in Balance-Model.md).                                      |
+| `ah_executor_idle_seconds_total`             | counter   | seconds       | `executor`, `ownership`                                                     | Seconds an executor ran no session (exists in Balance-Model.md).                                            |
+
+**Operator: response and waiting** (hub; S1 and S2):
+
+| Metric                                             | Type      | Unit                     | Labels                                                                                                          | HELP                                                                                 |
+| -------------------------------------------------- | --------- | ------------------------ | --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `ah_operator_response_seconds`                     | histogram | seconds                  | `kind`, `channel`                                                                                               | Wall-clock time from an operator item entering the inbox to the operator's response. |
+| `ah_operator_response_present_seconds`             | histogram | seconds                  | `kind`                                                                                                          | The same wait, counted only while the operator was present.                          |
+| `ah_operator_responses_total`                      | counter   | items                    | `kind`, `exit` (`answered`, `withdrawn`, `snoozed`), `responder` (`operator`, `manager`, `auto_answer`, `none`) | Operator items that left the inbox, by how they left and who answered.               |
+| `ah_operator_waiting_sessions`                     | gauge     | sessions                 | `kind`                                                                                                          | Sessions waiting on the operator now.                                                |
+| `ah_operator_oldest_wait_seconds`                  | gauge     | seconds                  | `clock` (`wall`, `present`)                                                                                     | Age of the oldest item waiting on the operator.                                      |
+| `ah_operator_wait_session_seconds_total`           | counter   | session-seconds          | `kind`                                                                                                          | Session-seconds spent waiting on the operator.                                       |
+| `ah_operator_target_response_seconds`              | gauge     | seconds                  | —                                                                                                               | The configured target response time (fleet.balance.operator.target-response).        |
+| `ah_operator_present`                              | gauge 0/1 | —                        | —                                                                                                               | 1 while the operator is present.                                                     |
+| `ah_operator_verdict`                              | gauge 0/1 | —                        | `verdict` (`room`, `ok`, `overwhelmed`, `away`, `unknown`)                                                      | 1 for the current operator-capacity verdict.                                         |
+| `ah_operator_attention_seconds_per_session_hour`   | gauge     | seconds per session-hour | `basis` (`measured`, `responses_only`, `priors`)                                                                | Operator attention one session needs per hour of running (a).                        |
+| `ah_operator_attention_available_seconds_per_hour` | gauge     | seconds per hour         | `basis`                                                                                                         | Operator attention available per hour over the balance horizon (A_H).                |
+
+**Operator: attention signals** (the operator's own daemon; S3 to S6):
+
+| Metric                                     | Type      | Unit    | Labels                                                                                                                                                                          | HELP                                                                         |
+| ------------------------------------------ | --------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| `ah_operator_handling_seconds`             | histogram | seconds | `kind`, `channel`                                                                                                                                                               | Active time from the operator opening an operator item to their response.    |
+| `ah_operator_surface_active_seconds_total` | counter   | seconds | `surface` (`inbox`, `session`, `review`, `spec`, `manager`, `fleet`, `launcher`, `settings`, `voice`, `other`), `front_end` (`webui`, `desktop`, `tray`, `tui`, `ide`, `voice`) | Seconds the operator was active in an Agent Harbor surface.                  |
+| `ah_operator_input_characters_total`       | counter   | chars   | `surface`, `mode` (`typed`, `dictated`, `pasted`)                                                                                                                               | Characters the operator entered into Agent Harbor, by how they were entered. |
+| `ah_operator_input_events_total`           | counter   | events  | `surface`, `action` (`answer`, `approve`, `reject`, `message`, `review_comment`, `interrupt`, `dismiss`, `remedy_accept`, `other`)                                              | Input actions the operator took.                                             |
+| `ah_operator_voice_seconds_total`          | counter   | seconds | `direction` (`spoken`, `listened`)                                                                                                                                              | Seconds the operator spoke to, or listened to, a voice channel.              |
+| `ah_operator_read_words_estimated_total`   | counter   | words   | `surface`, `method` (`viewport`, `gaze`)                                                                                                                                        | Estimated words of shown content the operator read; an estimate, by method.  |
+
+**Operator remedies** (hub):
+
+| Metric                                  | Type    | Unit      | Labels                                                                                                    | HELP                                                        |
+| --------------------------------------- | ------- | --------- | --------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| `ah_operator_dreaming_sessions_total`   | counter | sessions  | `outcome` (`completed`, `failed`, `skipped`)                                                              | Dreaming sessions run over past sessions.                   |
+| `ah_operator_interview_questions_total` | counter | questions | `source` (`dreaming`, `first_principles`), `answer` (`accept`, `edit`, `reject`, `ask_each_time`, `skip`) | Operator interview questions asked, by source and answer.   |
+| `ah_operator_policies_codified_total`   | counter | policies  | `destination` (`behavior_file`, `spec`, `knowledge_base`)                                                 | Policies codified from operator interviews, by destination. |
+
+**Away hours** (hub; daemon without a server; ☐ proposed 2026-11-25,
+[Away-Hours.md](Fleet-Balance/Away-Hours.md#metrics)):
+
+| Metric                                       | Type      | Unit          | Labels                                                                          | HELP                                                                                         |
+| -------------------------------------------- | --------- | ------------- | ------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| `ah_operator_away_seconds_total`             | counter   | seconds       | —                                                                               | Seconds in away windows.                                                                     |
+| `ah_fleet_away_capacity_session_hours_total` | counter   | session-hours | `resource` (`compute`, `inference`, `combined`)                                 | Sustainable session-hours the resource offered during away windows (`I_away` for inference). |
+| `ah_fleet_away_unused_session_hours_total`   | counter   | session-hours | `resource`                                                                      | Of those, session-hours no session used.                                                     |
+| `ah_fleet_away_worked_session_hours_total`   | counter   | session-hours | `origin` (`trigger_binding`, `scheduled_task`, `manager`, `remedy`, `operator`) | Session-hours run during away windows, by the origin of the session's task.                  |
+| `ah_fleet_away_unused_share`                 | gauge     | ratio         | `resource`                                                                      | Unused share over `fleet.balance.away.span`, as evaluated for `away-capacity-unused`.        |
+| `ah_fleet_away_capacity_unused`              | gauge 0/1 | —             | —                                                                               | 1 while the `away-capacity-unused` evidence holds.                                           |
+| `ah_fleet_away_spare`                        | gauge 0/1 | —             | —                                                                               | 1 while the `fleet.away_spare` condition holds.                                              |
+| `ah_fleet_away_spare_sessions`               | gauge     | sessions      | `resource`                                                                      | Spare sustainable sessions now, while the operator is away; absent while present.            |
+
+**Low backlog** (hub; ☐ proposed 2026-11-26,
+[Backlog-Remedies.md](Fleet-Balance/Backlog-Remedies.md#the-low-backlog-condition-fleetbacklog_low)):
+
+| Metric                   | Type      | Unit  | Labels | HELP                                                                                       |
+| ------------------------ | --------- | ----- | ------ | ------------------------------------------------------------------------------------------ |
+| `ah_fleet_backlog_cover` | gauge     | ratio | `pool` | Ready work (the backlog supply) over the sessions compute and inference could run.         |
+| `ah_fleet_backlog_low`   | gauge 0/1 | —     | —      | 1 while the `fleet.backlog_low` condition holds (ready work low after a period of plenty). |
+
+**Label values.** `kind` (operator item kinds, the inbox's and the
+balance's): `question`, `turn_end`, `permission`, `login`, `approval`,
+`feedback`, `budget`, `spec_review`, `plan_review`, `initiative`,
+`issue_decision`. `channel`: `webui`, `desktop`, `tray`, `tui`, `ide`,
+`voice`, `messaging`, `email`, `cli`, `unknown`.
+
+**Buckets.** `ah_operator_response_seconds` and
+`ah_operator_response_present_seconds`: 15, 30, 60, 120, 300, 600, 900,
+1800, 3600, 7200, 14400, 28800, 86400. `ah_operator_handling_seconds`: 5,
+10, 30, 60, 120, 300, 600, 1800.
+
+#### Reference Grafana dashboard
+
+☐ Planned, shipped as `ah-lib/observability/grafana/fleet-balance.json` for
+import. "Agent Harbor: fleet balance", a `pool` variable (default `any`):
+
+| Panel                      | Visualization  | Query (PromQL)                                                                                                                                                                                                                          | Reading                                                                                                                                                   |
+| -------------------------- | -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Four capacities            | Time series    | `ah_fleet_balance_sessions{pool="$pool"}` by `resource`; `ah_fleet_balance_throughput_sessions{pool="$pool"}` dashed                                                                                                                    | One unit, one axis; the lowest line is the throughput                                                                                                     |
+| Balance against throughput | Bar gauge      | `ah_fleet_balance_sessions{pool="$pool"} / on(pool) group_left ah_fleet_balance_throughput_sessions{pool="$pool"}`, max 2.5, thresholds 1 and 1.25                                                                                      | The fleet dialog's capacity bars against the throughput rule, as ratios                                                                                   |
+| Binding resource           | State timeline | `max by (resource) (ah_fleet_balance_binding{pool="$pool"})`                                                                                                                                                                            | Which resource bound, and for how long                                                                                                                    |
+| Operator response latency  | Time series    | `histogram_quantile(0.5, sum by (le) (rate(ah_operator_response_present_seconds_bucket[1h])))`, the same at 0.9, threshold `ah_operator_target_response_seconds`                                                                        | Median and p90 present latency against the target                                                                                                         |
+| Waiting on you             | Stat           | `sum(ah_operator_waiting_sessions)`, `ah_operator_oldest_wait_seconds{clock="present"}`                                                                                                                                                 | The queue now                                                                                                                                             |
+| Who answers                | Bar chart      | `sum by (responder) (increase(ah_operator_responses_total{exit="answered"}[1d]))`                                                                                                                                                       | The share the manager absorbs; rises as policies are codified                                                                                             |
+| Capacity lost by factor    | Bar chart      | `sum by (resource) (increase(ah_fleet_balance_loss_session_hours_total{pool="$pool"}[1d]))`                                                                                                                                             | Session-hours lost to each limit per day                                                                                                                  |
+| Attention by surface       | Time series    | `sum by (surface) (increase(ah_operator_surface_active_seconds_total[1h])) / 60`                                                                                                                                                        | Minutes per hour in each surface (the operator's own daemon only)                                                                                         |
+| Input and reading          | Time series    | `sum by (mode) (increase(ah_operator_input_characters_total[1h]))`; `sum by (method) (increase(ah_operator_read_words_estimated_total[1h]))`                                                                                            | What the operator puts in and takes out (their own daemon only)                                                                                           |
+| Policies codified          | Stat           | `sum by (destination) (increase(ah_operator_policies_codified_total[7d]))`                                                                                                                                                              | The remedy's output, beside the latency it should lower                                                                                                   |
+| Resolved without you       | Stat           | `sum(increase(ah_operator_responses_total{exit="answered",responder=~"manager\|auto_answer"}[7d])) / sum(increase(ah_operator_responses_total{exit="answered"}[7d]))`                                                                   | The share of blocked items the fleet resolved without the operator; the fleet dialog's "Resolved without you" (Fleet-Summary.md § The operator's numbers) |
+| Away hours                 | Bar chart      | `sum by (resource) (increase(ah_fleet_away_unused_session_hours_total[7d])) / sum by (resource) (increase(ah_fleet_away_capacity_session_hours_total[7d]))`; `sum by (origin) (increase(ah_fleet_away_worked_session_hours_total[7d]))` | Capacity unused while the operator was away, and what used it; falls as an away-hours policy works                                                        |
+
+The two attention panels are empty on a hub unless the operator shares their
+signals; the dashboard says so in their descriptions.
+
+**Proposed for the fleet dialog's details** (2026-11-25, to reconcile with the
+metrics collection the operator has another session implementing;
+[Fleet-Summary.md → Data sources and gaps](Fleet-Balance/Fleet-Summary.md#data-sources-and-gaps),
+G10 to G13). _Amended 2026-11-26:_ G10 proposes no metric of its own. Its
+tokens and API-rate dollars are the proxy's existing families
+([Remote-LLM-Proxy-Usage-Metrics.md](Remote-LLM-Proxy-Usage-Metrics.md)):
+`ah_llm_proxy_usage_tokens_total{agent,provider,account,model,type}` and
+`ah_llm_proxy_usage_list_price_cost_usd_total{agent,provider,account,model,source}`,
+summed by `model`. Subscription or API billing is not a label there: it
+comes from `account`, whose stored credential is either a subscription
+(OAuth or session) or an API key. How that join is exported for dashboards
+(an account info series, or the hub's join only) is the one point left to
+reconcile.
+
+| Metric                       | Type    | Unit     | Labels                                                            | Meaning                                  |
+| ---------------------------- | ------- | -------- | ----------------------------------------------------------------- | ---------------------------------------- |
+| `ah_sessions`                | gauge   | sessions | `project`, `agent`, `state` (`working`, `waiting`)                | Sessions now, per project and agent      |
+| `ah_git_commits_total`       | counter | commits  | `repository`                                                      | Commits made in the fleet's repositories |
+| `ah_git_lines_changed_total` | counter | lines    | `repository`, `language`, `change` (`added`, `edited`, `removed`) | Lines changed by those commits           |
 
 ## 6. Tests
 

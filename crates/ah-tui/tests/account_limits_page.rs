@@ -131,6 +131,7 @@ fn account(id: &str, provider: &str, windows: Vec<AccountLimitWindow>) -> Accoun
         created_at_ms: None,
         vault_credentials: Vec::new(),
         view: None,
+        latest_binding: None,
     }
 }
 

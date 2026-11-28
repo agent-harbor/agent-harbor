@@ -20,6 +20,8 @@ import {
   NOTION_KNOWLEDGE,
   QUICKBOOKS_ACCOUNTING,
   STRIPE_FINANCE,
+  STRIPE_FROM_AN_OLDER_SERVER,
+  STRIPE_WRITE_KEY_MISSING,
 } from '~/test/fixtures/department-connectors';
 
 type Entry = Parameters<typeof connectorCard>[0];
@@ -36,20 +38,26 @@ function argsFor(entry: Entry) {
 export default {
   title: 'Components/Portal/ConfigureCredentialsWizard',
   component: ConfigureCredentialsWizard,
-  parameters: {
-    backgrounds: {
-      options: { dark: { name: 'dark', value: '#030712' } },
-    },
-  },
+  parameters: {},
   globals: { backgrounds: { value: 'dark' } },
 } satisfies Meta<typeof ConfigureCredentialsWizard>;
 
 type Story = StoryObj<typeof ConfigureCredentialsWizard>;
 
-/** Stripe: a ready session key and the executor's write key (status not reported). */
+/** Stripe: a ready session key and a ready executor write key. */
 export const SessionAndExecutor: Story = { args: argsFor(STRIPE_FINANCE) };
 
-/** QuickBooks (operator option 4): only the executor's OAuth sign-in. */
+/** Stripe: the session key ready, the executor's write key not sealed. */
+export const ExecutorMissing: Story = {
+  args: { ...argsFor(STRIPE_FINANCE), health: credentialHealth(STRIPE_WRITE_KEY_MISSING) },
+};
+
+/** Stripe against a server from before `role`: the executor's state is not reported. */
+export const OlderServer: Story = {
+  args: { ...argsFor(STRIPE_FINANCE), health: credentialHealth(STRIPE_FROM_AN_OLDER_SERVER) },
+};
+
+/** QuickBooks (operator option 4): only the executor's OAuth sign-in, not sealed. */
 export const ExecutorOnly: Story = { args: argsFor(QUICKBOOKS_ACCOUNTING) };
 
 /** DocuSign & PandaDoc: one OAuth sign-in missing, one token sealed. */

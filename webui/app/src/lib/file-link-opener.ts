@@ -19,7 +19,7 @@ import type {
   SessionFileQuery,
 } from '@agent-harbor/rest-client';
 import type { LinkTarget } from '@agent-harbor/webui-shared/lib/hit-test';
-import type { FilePreviewState } from '../components/task-details/FileDiff';
+import type { FilePreviewState } from '@agent-harbor/webui-shared/components/task-details/FileDiff';
 
 /** The subset of the REST client the read-only file open needs. */
 export interface FileContentApi {

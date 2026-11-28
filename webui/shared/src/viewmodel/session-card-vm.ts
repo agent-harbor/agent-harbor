@@ -10,7 +10,7 @@
  *
  * **Architecture Note**: ViewModels store state as ENUMS, not presentation values.
  * The View layer (SessionCardView) maps `sessionStatus` to icons/colors via a
- * View-layer helper (getStatusDisplay). This enables i18n and theme flexibility.
+ * View-layer status ring (ProgressDot, progressDotTone). This enables i18n and theme flexibility.
  *
  * **Architecture Pattern**: This is a pure ViewModel with no SolidJS or
  * framework dependencies. All calculations are synchronous and derive state
@@ -64,7 +64,7 @@ export function reportedOutcome(value: string | undefined): ReportedOutcome | un
 
 // NOTE: Status → display mapping (icons, colors, CSS classes) belongs in the View layer.
 // The ViewModel exposes only the enum value `sessionStatus: SessionStatus`.
-// See: components/task-feed/session/SessionStatusDisplay.ts for the View-layer mapping.
+// See: components/task-details/ProgressDot.tsx (progressDotTone) for the View-layer mapping.
 
 /** Maximum number of characters shown in the prompt before truncation. */
 const PROMPT_TRUNCATION_LENGTH = 60;

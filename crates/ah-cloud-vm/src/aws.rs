@@ -1033,7 +1033,8 @@ impl AwsEc2Orchestrator {
     }
 
     /// The enrollment launch: `RunInstances` of `image` (resolved already)
-    /// or of `opts.image` (resolved here), with `bootstrap` as `UserData`.
+    /// or of `opts.image` (resolved here), with `bootstrap` as `UserData` and
+    /// `InstanceInitiatedShutdownBehavior=terminate`.
     fn create_with_image(
         &self,
         opts: &VmCreateOptions,
@@ -1055,7 +1056,15 @@ impl AwsEc2Orchestrator {
                 user_data_b64,
                 ah_vm_id: Some(bootstrap.vm_id.clone()),
                 instance_type: None,
-                terminate_on_guest_shutdown: false,
+                // Every enrollment launch is a session (or warm-pool) host:
+                // its in-guest TTL backup powers it off at the deadline, and
+                // `terminate` makes that end the instance and its volume
+                // instead of leaving a stopped, still-billed instance for the
+                // reaper (`specs/Cloud-VM-Adapters.md` § "Running a session
+                // on a plain base instance (CVA-AREQ3)", "Launching": "as for
+                // a session image"). A launch whose builds must survive a
+                // guest power-off uses `launch_plain_base` instead.
+                terminate_on_guest_shutdown: true,
                 tag_volumes: false,
                 image,
             },
@@ -1114,9 +1123,9 @@ impl AwsEc2Orchestrator {
     /// (`specs/Cloud-VM-Adapters.md` § "Running a session on a plain base
     /// instance"), so the in-guest TTL backup's shutdown terminates the
     /// instance; a delivery whose builds run over the SSH channel leaves
-    /// EC2's default (`stop`). (The session image's enrollment launch does
-    /// not set it yet, although the spec says it does:
-    /// `issues/2026-11-22-an-aws-session-image-launch-does-not-terminate-on-guest-shutdown.org`.)
+    /// EC2's default (`stop`). The session image's enrollment launch
+    /// ([`Self::create_vm_with_resolved_image`] and the other enrollment
+    /// entry points) always sets it.
     pub fn launch_plain_base(
         &self,
         opts: &VmCreateOptions,

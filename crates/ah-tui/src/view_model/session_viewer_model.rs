@@ -61,7 +61,9 @@ pub static SESSION_VIEWER_MODE: crate::view_model::input::InputMinorMode =
         KeyboardOperation::MoveToNextField,
         KeyboardOperation::MoveToPreviousField,
         KeyboardOperation::DismissOverlay,
-        KeyboardOperation::DraftNewTask,
+        // New conversation, `n` (operator decision Q3 of 2026-11-21); not
+        // while the task entry has the focus, where `n` is a letter.
+        KeyboardOperation::NewConversation,
         // Runtime switch to the Agent Activity UI (Session-Viewer-UI-Extensions
         // M2). Resolved through this minor-mode table so the native viewer can
         // flip to the Activity view without tearing down the session.
@@ -259,9 +261,11 @@ pub enum SessionViewerMouseAction {
     /// The previous inbox item (LRK-AREQ7); no widget of the row runs it
     /// (Prev stays a key, SVSB-AREQ14).
     InboxPrev,
-    /// Click on the bell or on `Alt+] Next in inbox` (SVSB-AREQ14): the next
-    /// inbox item.
+    /// Click on `Alt+] Next in inbox` (SVSB-AREQ14): the next inbox item.
     InboxNext,
+    /// Click on the bell (SVSB-AREQ14, operator decision Q1 of 2026-11-21):
+    /// the inbox list.
+    OpenInbox,
     /// Click on `<key> New conversation` (SVSB-AREQ14): what
     /// `keys:draft-new-task` does, without the leader.
     NewConversation,
@@ -525,8 +529,18 @@ pub struct SessionViewerViewModel {
     /// Current snapshot index for task entry navigation (in live mode)
     pub current_snapshot_index: Option<usize>,
 
-    /// Prevented-halts count for this session, fed from the analytics store
-    /// (Session-Analytics M1). Surfaced by the "N halts prevented" indicator.
+    /// Prevented-halts count for this session, as the session's host published
+    /// it (`specs/Prevented-Halts-Metric.md` PHM-AREQ1): the daemon on the
+    /// session event stream, or the live recorder to the viewer it hosts.
+    /// Surfaced by the "N halts prevented" indicator.
+    ///
+    /// Set only from that publication — `SwitchableSession::feed_session_event`
+    /// forwards `ah_core::SessionEvent::PreventedHalts` here. This view model
+    /// never counts events, so there is exactly one implementation of the
+    /// counting rule (`ah_analytics::PreventedHaltsDerivation`). Zero until a
+    /// publication arrives; the host publishes the fold over a session's
+    /// stored history as soon as the stream opens, so a session with episodes
+    /// is not shown as zero for longer than that first frame takes.
     pub halts_prevented: usize,
 
     /// Aggregated snapshot disk footprint for the session (Session-Analytics
@@ -682,10 +696,11 @@ pub struct SessionViewerViewModel {
     /// a step focuses a pane.
     pub navigation_notice: Option<String>,
 
-    /// Whether the switch affordance's key is typed after the leader: in the
-    /// live recorder's native view, where every bare key is the agent's
-    /// (SVSB-AREQ1, SVSB-AREQ14).
-    pub switch_after_leader: bool,
+    /// Whether the status row leaves the switch affordance out: in the live
+    /// recorder's native view (SVSB-AREQ4; operator, 2026-11-21), where the
+    /// switch is reached through the leader (`t`) and the command palette.
+    /// The Agent Activity view and the post-record viewer keep it.
+    pub switch_hidden_in_row: bool,
 
     /// The session's current model for the `model` widget (SVSB-AREQ14),
     /// set like [`Self::footer_cost`]; `None` hides it.
@@ -841,12 +856,12 @@ impl SessionViewerViewModel {
             footer_context_percent: None,
             footer_cost: None,
             footer_model: None,
-            switch_after_leader: false,
+            switch_hidden_in_row: false,
             navigation_notice: None,
             status_shortcuts: crate::view::status_bar::StatusShortcuts::without_leader(
                 crate::live_keys::primary_key_label(
                     &crate::Settings::default().keymap(),
-                    KeyboardOperation::DraftNewTask,
+                    KeyboardOperation::NewConversation,
                 ),
             ),
             footer_runway: None,
@@ -1196,6 +1211,9 @@ impl SessionViewerViewModel {
 
         // Check SESSION_VIEWER_MODE
         if let Some(op) = SESSION_VIEWER_MODE.resolve_key_to_operation(key, &settings) {
+            if self.new_conversation_is_typed(&op) {
+                return false;
+            }
             if self.should_forward_to_agent(&op) {
                 return false;
             }
@@ -1203,6 +1221,17 @@ impl SessionViewerViewModel {
         }
 
         false
+    }
+
+    /// Whether `operation` is New conversation's bare key where it is not
+    /// ours: typed into the focused task entry, where it is a letter
+    /// (operator decision Q3 of 2026-11-21: `n` "no text field focused"), or
+    /// in the live recorder, where bare keys are the agent's and New
+    /// conversation follows the leader.
+    fn new_conversation_is_typed(&self, operation: &KeyboardOperation) -> bool {
+        *operation == KeyboardOperation::NewConversation
+            && (self.focus_element == SessionViewerFocusState::TaskEntry
+                || self.session_mode == SessionViewerMode::LiveRecording)
     }
 
     /// Whether the given operation should be forwarded to the agent PTY rather than
@@ -1327,7 +1356,10 @@ impl SessionViewerViewModel {
 
         // Try session viewer operations.
         // In LiveRecording mode, agent-passthrough keys (Tab/Shift+Tab) are skipped.
-        if let Some(operation) = SESSION_VIEWER_MODE.resolve_key_to_operation(&key, &settings) {
+        if let Some(operation) = SESSION_VIEWER_MODE
+            .resolve_key_to_operation(&key, &settings)
+            .filter(|operation| !self.new_conversation_is_typed(operation))
+        {
             if self.should_forward_to_agent(&operation) {
                 tracing::debug!(
                     "resolve_key_to_operation (SESSION_VIEWER): {:?} -> {:?} (forwarding to agent)",
@@ -1587,7 +1619,7 @@ impl SessionViewerViewModel {
                 }
                 return vec![];
             }
-            KeyboardOperation::DraftNewTask => {
+            KeyboardOperation::DraftNewTask | KeyboardOperation::NewConversation => {
                 debug!(operation = ?operation, "Resolved keyboard operation in session viewer");
                 if !self.task_entry_visible {
                     // Show task entry at latest snapshot for new draft
@@ -1868,6 +1900,11 @@ impl SessionViewerViewModel {
     }
 
     /// Set the prevented-halts count surfaced by the status-bar indicator.
+    ///
+    /// The only production caller is
+    /// `SwitchableSession::feed_session_event`, forwarding the count the
+    /// session's host published (`specs/Prevented-Halts-Metric.md`
+    /// PHM-AREQ1). Nothing in this crate derives the number.
     pub fn set_halts_prevented(&mut self, count: usize) {
         self.halts_prevented = count;
     }

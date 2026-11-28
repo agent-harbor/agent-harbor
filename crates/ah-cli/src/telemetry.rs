@@ -37,7 +37,10 @@
 //!   `AH_TELEMETRY_SESSION`. [`RecorderExport::finish`] flushes it when the
 //!   recording ends.
 //! - **Daemon.** [`DaemonTelemetry`] installs the daemon's exporter at
-//!   startup and flushes it at shutdown.
+//!   startup, with the daemon's stable `service.instance.id` (this host's
+//!   device id) on its resource, and flushes it at shutdown. Its
+//!   [`DaemonTelemetry::emitter`] is the host emitter the daemon's own
+//!   producers record through (the VCS activity metrics consumer).
 //! - **Commands.** `ah telemetry status [--json]` and
 //!   `ah telemetry test-export` ([`TelemetryArgs`]).
 
@@ -316,6 +319,49 @@ pub fn export_daemon_launch_env() {
     }
 }
 
+/// The telemetry vendors' credentials an agent launch took out of this
+/// process's environment ([`withhold_vendor_credentials_from_the_environment`]),
+/// as (name, value).
+static WITHHELD_VENDOR_CREDENTIALS: std::sync::Mutex<Vec<(String, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Take every variable that can hold a telemetry vendor credential
+/// (`ah_otel::vendor::credential_env_names_in`, for the table this process
+/// hands on) out of this process's environment, and keep the values for the
+/// exporters this launch still starts ([`withheld_vendor_credentials`]). An
+/// agent launch calls it before it starts the agent, so the agent, which
+/// exports nothing, and whatever it runs inherit none of them, whichever way it
+/// is started (specs/OpenTelemetry-Observability-Export.md § "Exporter
+/// Lifecycle", "Vendor credentials stop at the exporters"). A nested `ah` the
+/// agent starts therefore finds none and reports its export as missing a
+/// credential.
+#[allow(unused_unsafe)] // remove_var is unsafe in Rust 2024
+pub(crate) fn withhold_vendor_credentials_from_the_environment() {
+    let names = ah_otel::vendor::credential_env_names_in(&|name| std::env::var(name).ok());
+    let mut withheld =
+        WITHHELD_VENDOR_CREDENTIALS.lock().unwrap_or_else(|poison| poison.into_inner());
+    for name in names {
+        if let Ok(value) = std::env::var(&name) {
+            withheld.retain(|(held, _)| *held != name);
+            withheld.push((name.clone(), value));
+        }
+        // Safety: as the launch's other scrubs of its environment
+        // (`agent::start::scrub_internal_env_vars`).
+        unsafe { std::env::remove_var(&name) };
+    }
+}
+
+/// The credentials [`withhold_vendor_credentials_from_the_environment`] took,
+/// for a process this launch starts that exports: the request-capture wrapper
+/// and the remote relay (`llm-api-proxy`), which remove them again from the
+/// agent they start.
+pub(crate) fn withheld_vendor_credentials() -> Vec<(String, String)> {
+    WITHHELD_VENDOR_CREDENTIALS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone()
+}
+
 /// The `AH_TELEMETRY_OTEL` value [`export_launch_env`] exported from this
 /// process's own configuration (so `ah telemetry status` does not report its
 /// own table as inherited).
@@ -421,9 +467,20 @@ impl DaemonTelemetry {
     /// Install the daemon's exporter, when its table enables one. A refused
     /// table is logged and the daemon runs without export.
     pub fn install() -> Self {
+        Self::install_with_instance_id(daemon_instance_id())
+    }
+
+    /// [`Self::install`] with `service_instance_id` on the exporter's
+    /// resource (`None`: none).
+    pub fn install_with_instance_id(service_instance_id: Option<String>) -> Self {
         let lookup = |name: &str| std::env::var(name).ok();
         let result = process_table(&lookup).and_then(|table| match table {
-            Some((table, _)) => ah_otel::launch::start_pipeline(&table, component::SERVER, &lookup),
+            Some((table, _)) => ah_otel::launch::start_pipeline_with_instance_id(
+                &table,
+                component::SERVER,
+                &lookup,
+                service_instance_id,
+            ),
             None => Ok(None),
         });
         match result {
@@ -449,6 +506,20 @@ impl DaemonTelemetry {
         self.pipeline.as_ref()
     }
 
+    /// The host emitter over the daemon's exporter, when installed: the
+    /// recorder's telemetry shield (the built-in secret patterns and the URL
+    /// credential stripper; the daemon's own producers hold no session
+    /// secrets) and no content, since metrics never carry any.
+    pub fn emitter(&self) -> Option<TelemetryEmitter> {
+        self.pipeline.as_ref().map(|pipeline| {
+            TelemetryEmitter::new(
+                Arc::clone(pipeline),
+                ah_recorder::telemetry::recorder_telemetry_shield(),
+                ContentPolicy::default(),
+            )
+        })
+    }
+
     /// Flush and stop the exporter (bounded by [`DAEMON_SHUTDOWN_FLUSH`]).
     pub async fn shutdown(self) {
         if let Some(pipeline) = self.pipeline {
@@ -457,6 +528,27 @@ impl DaemonTelemetry {
                     "the daemon's OpenTelemetry exporter did not finish its final export in time"
                 );
             }
+        }
+    }
+}
+
+/// The daemon's `service.instance.id`: this host's device id
+/// (`ah_device_id`, per host and OS user, so one per user's daemon; stable
+/// across restarts), which a Prometheus backend receiving OTLP maps to the
+/// `instance` label, so two machines' daemons stay two instances
+/// (`specs/VCS-Activity-Metrics.md` § "Grafana recipes"). `None` when it
+/// cannot be derived (logged): the resource then has no instance id.
+pub fn daemon_instance_id() -> Option<String> {
+    let id = crate::config::load_host_config()
+        .and_then(|config| crate::servers_proxy::this_device_id(&config));
+    match id {
+        Ok(id) => Some(id),
+        Err(error) => {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                "the daemon's OpenTelemetry resource has no service.instance.id"
+            );
+            None
         }
     }
 }

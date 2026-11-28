@@ -50,7 +50,21 @@ OLD_ACTION_PREFIX = "metacraft-labs/nixos-modules/.github/"
 # 57 since the end-user Docker image was discontinued (19179fda70c3): release.yml
 # lost build-docker-amd64 and build-docker-arm64, one setup-nix call each.
 # Removing calls narrows the reviewed surface; nothing new needs review.
-EXPECTED_SETUP_CALLS = 57
+# 58 since BPP-M4 (a): fleet-pin-sign-macos.yml (PKG-AREQ9) sets up Nix once,
+# with the read-only attic inputs, nix-github-token and devshell, as
+# release.yml's build-macos does.
+# 59 since hub-hot-paths.yml (69b801123b2, "ci(hub-hot-paths): report-only p99
+# regression gate for the hub harness") sets up Nix once. Reviewed as the
+# sibling contract requires: its single call passes only `attic-token` (the
+# PULL-only ATTIC_PULL_TOKEN), `trusted-public-keys`, `substituters` and
+# `devshell` -- no `attic-cache`, no `attic-endpoint`, and no retired Cachix
+# marker, i.e. the same read-only shape the reviewed calls above pass. That
+# workflow landed 2026-11-25 without moving this constant, so `expected 58
+# exact setup-nix calls, found 59` was red on BOTH `agents` (cfb6ad19b8) and
+# `origin/agents` (ad93664c45), measured 2026-11-26. Adding a caller widens the
+# reviewed surface, which is why the input set is recorded here rather than the
+# count alone.
+EXPECTED_SETUP_CALLS = 59
 
 # The runner housekeeping steps reclaim the store through
 # scripts/ci-reclaim-nix-store.sh, which calls `nix-collect-garbage` only when
@@ -72,10 +86,10 @@ GC_COMMAND = "nix-collect-garbage"
 GC_ALLOWED_FLAGS = frozenset(
     {"--delete-old", "-d", "--delete-older-than", "--max-freed", "--dry-run"}
 )
-EXPECTED_PLATFORM_REV = "c4e8dda68da3a2a320ba8702f43f7842d04b2ca8"
+EXPECTED_PLATFORM_REV = "ad3f71b8d4f9bc1b5a14d2cc88c2cf00f992ba6a"
 EXPECTED_PLATFORM_LOCKED_IDENTITY = {
-    "lastModified": 1795365665,
-    "narHash": "sha256-kAPYbnmJP041NUKj9ZBwZdbfnIfDqc9yHQoSPgbUpCQ=",
+    "lastModified": 1795775408,
+    "narHash": "sha256-Vd2a9mCXmN6D/vkpyzPHXQwyO7vsTGTExVysMeUGDRs=",
     "owner": "agent-harbor",
     "repo": "platform",
     "rev": EXPECTED_PLATFORM_REV,
@@ -324,8 +338,34 @@ def validate_sources(overrides: dict[Path, str] | None = None) -> None:
         f"{RECLAIM_SCRIPT.name} must call {GC_COMMAND}, or nothing reclaims a full store",
     )
 
+    # Both spellings of ONE declaration, because the property is about the input
+    # and not about its formatting. `flake.nix` declares it as an attribute set
+    #
+    #     nixos-modules = {
+    #       url = "github:metacraft-labs/devops-modules";
+    #       inputs.reprobuild.follows = "";
+    #     };
+    #
+    # which is semantically identical to `nixos-modules.url = "...";` -- the key
+    # is still `nixos-modules`, which is what every `follows` and call site is
+    # keyed on, and it still selects devops-modules once. The single-line literal
+    # alone was red on `agents` AND on `origin/agents` (measured 2026-11-27 at
+    # ad93664c45: flake.nix:105 carries the attribute-set form upstream too), so
+    # this check was reporting a formatting change as a lost input. Counting both
+    # forms and still requiring EXACTLY ONE keeps the property intact: a second
+    # declaration, or a renamed key, still fails.
+    nixos_modules_selections = flake.count(
+        'nixos-modules.url = "github:metacraft-labs/devops-modules";'
+    ) + len(
+        re.findall(
+            r'nixos-modules\s*=\s*\{[^{}]*?url\s*=\s*'
+            r'"github:metacraft-labs/devops-modules";',
+            flake,
+            re.S,
+        )
+    )
     require(
-        flake.count('nixos-modules.url = "github:metacraft-labs/devops-modules";') == 1,
+        nixos_modules_selections == 1,
         "flake input must retain its key while selecting devops-modules exactly once",
     )
     require(

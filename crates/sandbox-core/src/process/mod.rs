@@ -606,7 +606,9 @@ pub enum ProcessEnvironmentPolicy {
     #[default]
     Inherit,
     /// Remove the supervisor environment immediately before `exec` and install
-    /// only `ProcessConfig::env` plus the sandbox identity marker.
+    /// only `ProcessConfig::env` plus the sandbox identity markers
+    /// (`container=agent-harbor-sandbox`, and the agent-sandbox marker
+    /// `ah_domain_types::agent_harbor_state::AGENT_SANDBOX_ENV`).
     Clear,
 }
 
@@ -882,6 +884,11 @@ impl ChildEnv {
     /// Remove every variable.
     fn clear(&mut self) {
         self.vars.clear();
+    }
+
+    /// Remove `key`; a no-op when it is not set.
+    pub(crate) fn remove(&mut self, key: &str) {
+        self.vars.retain(|(k, _)| k != key);
     }
 
     /// `KEY=VALUE` strings for `execve`. A variable whose name is empty or
@@ -1208,15 +1215,18 @@ impl Default for ProcessConfig {
 /// The mount namespace serves two genuinely different purposes in this product,
 /// and they need different mount trees:
 ///
-/// - [`Sandbox`](Self::Sandbox) is *process isolation*: on top of the
-///   path-preserving bind it also installs a private `/proc`, an isolated `/tmp`
+/// - [`Sandbox`](Self::Sandbox) is *process isolation*: it makes the tree
+///   recursively private (host mounts made or removed after it starts do not
+///   reach it), and on top of the path-preserving bind it also installs a private `/proc`, an isolated `/tmp`
 ///   tmpfs, tmpfs masks over the user's credential directories and prohibited
 ///   devices, and read-only host identity files. That is what `ah sandbox`
 ///   means, and every one of those steps exists to keep an untrusted agent away
 ///   from something.
 /// - [`PathPreservingViewOnly`](Self::PathPreservingViewOnly) is *path
-///   preservation and nothing else*: make the tree private, put the branch's
-///   working copy at the path the repository normally occupies, run the command.
+///   preservation and nothing else*: make the tree a recursive slave of the
+///   caller's (so the view's binds never propagate out, while the caller's
+///   later mounts and unmounts still reach the view), put the branch's working
+///   copy at the path the repository normally occupies, run the command.
 ///   It is what `ah branch exec` / `ah branch enter` need, because
 ///   `specs/Composable-Branch-Agent-Workflow.md` makes the branch (filesystem
 ///   isolation) and the sandbox (process isolation) two *composable* layers:
@@ -1230,8 +1240,9 @@ pub enum MountNamespaceScope {
     /// The full process-isolation mount tree (the default, unchanged behavior).
     #[default]
     Sandbox,
-    /// Only a private mount tree plus the configured binds, so the command sees
-    /// the prepared working copy at the original repository path.
+    /// Only a recursive-slave mount tree plus the configured binds, so the
+    /// command sees the prepared working copy at the original repository path
+    /// and otherwise follows the caller's mount table.
     PathPreservingViewOnly,
 }
 
@@ -1843,6 +1854,14 @@ impl ProcessManager {
         let mut keep_fds = vec![child_to_parent_write, parent_to_child_read, fds.log];
         keep_fds.extend(self.config.resolver_control_fd);
         keep_fds.extend(self.launch_options.pinned_binds.iter().map(|bind| bind.fd));
+        // The setup helper builds the mount tree, which it must do with
+        // the kernel's own calls: a caller bound to an AgentHarborFS
+        // interpose branch (`ah sandbox` inside `ah branch exec`) carries
+        // the interpose shim, which would turn the helper's mkdir, symlink
+        // and mount-target lookups into operations of the branch. The helper
+        // starts without it and the workload gets it back.
+        let mut helper_env = ChildEnv::inherited();
+        let workload_preload = setup_helper::withhold_interpose_shim(&mut helper_env);
         let setup_exec = match setup_helper::SetupExec::prepare(
             &setup_helper::SetupPayload::new(
                 self,
@@ -1851,9 +1870,11 @@ impl ProcessManager {
                 supervisor_pid,
                 supervisor_cwd,
                 &fds,
+                workload_preload.clone(),
             ),
-            &ChildEnv::inherited(),
+            &helper_env,
             &keep_fds,
+            workload_preload.is_some(),
         ) {
             Ok(setup_exec) => setup_exec,
             Err(e) => {
@@ -2469,9 +2490,15 @@ impl ProcessManager {
 
     /// Mount /proc filesystem correctly for PID namespace
     ///
-    /// In a new mount namespace, the mount tree inherits the parent's mount propagation.
-    /// We need to make the root mount private first, otherwise mount operations will
-    /// propagate back to the parent namespace and fail with EPERM.
+    /// In a new mount namespace the mount tree starts with the parent's
+    /// propagation: when the namespace's user namespace is less privileged than
+    /// the parent's, the kernel has already turned every shared mount it copied
+    /// into a *slave* of the parent's peer group ("locked" propagation, see
+    /// mount_namespaces(7) and `Documentation/filesystems/sharedsubtree.rst`).
+    /// Before mounting anything we cut the outward direction explicitly, so no
+    /// mount made here can propagate back to the parent namespace. How far the
+    /// link to the parent is cut depends on the [`MountNamespaceScope`]; see the
+    /// comment at the propagation change below.
     fn mount_proc(
         &self,
         host: &HostIdentity,
@@ -2480,25 +2507,53 @@ impl ProcessManager {
     ) -> Result<()> {
         info!("Mounting /proc for PID namespace");
 
-        // Make the entire mount tree private to prevent propagation to parent namespace.
-        // This is equivalent to: mount --make-rprivate /
-        // Without this, mounting in a user namespace fails with EPERM because the kernel
-        // refuses to propagate mount events from an unprivileged namespace.
+        // Stop our mounts from propagating out to the parent namespace before
+        // making any. Both choices below do that: a private mount and a slave
+        // mount alike never send mount events to the parent (a slave only
+        // *receives* them), so the binds that follow stay inside this namespace
+        // either way, and neither choice leaves an unprivileged namespace trying
+        // to propagate to a more privileged one.
+        //
+        // - A path-preserving branch view goes recursive SLAVE
+        //   (`mount --make-rslave /`). It promises the caller's filesystem plus
+        //   the branch at the repository path, so it must keep following the
+        //   host: a host unmount has to reach the view, or every mount the host
+        //   had when the view started stays pinned for as long as the command
+        //   runs (an agent session: days). That pinned the ZFS test tree busy on
+        //   a CI host; see issues/2026-11-23-a-branch-view-captures-the-zfs-
+        //   test-trees-mounts-and-the-exact-cleanup-then-refuses-an-empty-test-
+        //   tree-it-cannot-destroy.org.
+        // - The full sandbox stays recursive PRIVATE (`mount --make-rprivate /`).
+        //   That is a deliberate scope decision for now: a hardened view should
+        //   not start seeing new host mounts appear under it. The cost is the
+        //   same pinning of host mounts the branch view had; whether the sandbox
+        //   should go slave too (and then mask what it must not see) is left to
+        //   the sandbox, as recorded in the issue above.
+        let (propagation, propagation_name) =
+            if self.mount_namespace_scope == MountNamespaceScope::PathPreservingViewOnly {
+                (MsFlags::MS_SLAVE, "slave")
+            } else {
+                (MsFlags::MS_PRIVATE, "private")
+            };
         mount(
             None::<&str>,
             "/",
             None::<&str>,
-            MsFlags::MS_REC | MsFlags::MS_PRIVATE,
+            MsFlags::MS_REC | propagation,
             None::<&str>,
         )
         .map_err(|e| {
-            warn!("Failed to make root mount private: {}", e);
-            Error::Execution(format!("Failed to make root mount private: {}", e))
+            warn!("Failed to make root mount tree {}: {}", propagation_name, e);
+            Error::Execution(format!(
+                "Failed to make root mount tree {}: {}",
+                propagation_name, e
+            ))
         })?;
-        debug!("Made root mount tree private");
+        debug!("Made root mount tree {}", propagation_name);
 
-        // A path-preserving view stops here plus the binds: the tree is private,
-        // so the binds cannot escape to the host, and nothing else about the
+        // A path-preserving view stops here plus the binds: the tree is a
+        // recursive slave, so the binds cannot escape to the host while host
+        // mounts and unmounts still reach the view, and nothing else about the
         // caller's filesystem is altered. See [`MountNamespaceScope`] for why a
         // branch view must not be hardened like a sandbox.
         if self.mount_namespace_scope == MountNamespaceScope::PathPreservingViewOnly {
@@ -2987,7 +3042,8 @@ impl ProcessManager {
 
     /// Hide Agent Harbor's sensitive state
     /// ([`ah_domain_types::agent_harbor_state`]): the daemon and CLI
-    /// databases, the key files, `recordings/` and the credential vault, and
+    /// databases, the key files, `recordings/`, the credential vault, the
+    /// daemon's own endpoints (`daemon.sock`, `acp.sock`, `server.pid`), and
     /// the rest of the `sensitive-data` set it resolves: the mail and chat
     /// client stores ([`ah_domain_types::client_stores`]) and the person's
     /// browser profile directories ([`ah_domain_types::browser_stores`]),
@@ -3009,7 +3065,8 @@ impl ProcessManager {
         mounted_overlays: &[std::path::PathBuf],
     ) -> Result<()> {
         use ah_domain_types::agent_harbor_state::{
-            StatePlatform, agent_harbor_sensitive_paths_on_host, entries_of_state_root,
+            StatePlatform, agent_harbor_sensitive_paths_on_host, daemon_endpoints_of_state_root,
+            entries_of_state_root,
         };
         let lookup = |key: &str| child_env.get(key).map(std::ffi::OsStr::to_os_string);
         let mut paths = agent_harbor_sensitive_paths_on_host(StatePlatform::Linux, &lookup);
@@ -3017,11 +3074,16 @@ impl ProcessManager {
         // resolved it (`ProcessManager::with_agent_harbor_daemon_dir`): the
         // workload's environment may not name that daemon, because
         // `ah agent start` removes `AH_HOME` and `AH_DAEMON_DB_PATH` before
-        // it launches.
+        // it launches. Its endpoints (`daemon.sock`, `acp.sock`, `server.pid`)
+        // are hidden with the rest: in a visible `AH_HOME` the control socket
+        // would otherwise be one `connect(2)` away (SDS1, note of 2026-11-25).
         if let Some(daemon_dir) =
             protected.daemon_step_up_factors.as_deref().and_then(std::path::Path::parent)
         {
-            for entry in entries_of_state_root(daemon_dir) {
+            for entry in entries_of_state_root(daemon_dir).chain(daemon_endpoints_of_state_root(
+                StatePlatform::Linux,
+                daemon_dir,
+            )) {
                 if !paths.contains(&entry) {
                     paths.push(entry);
                 }
@@ -3050,10 +3112,14 @@ impl ProcessManager {
         for path in &paths {
             if !path.exists() {
                 // Nothing to cover yet. A mount can only cover an existing
-                // path; the roots themselves are never hidden (they hold the
-                // daemon socket under `AH_HOME`; see
+                // path; the roots themselves are never hidden (they hold what
+                // the workload uses: the task-manager socket's
+                // `run/task-manager/` leaf, the agents' managed homes; see
                 // `ah_domain_types::agent_harbor_state`). An entry created
-                // later, while this sandbox runs, is NOT hidden from it. In
+                // later, while this sandbox runs, is NOT hidden from it: that
+                // includes a daemon endpoint bound by a daemon that starts or
+                // restarts during the session (issue
+                // `2026-11-25-a-daemon-endpoint-created-after-a-linux-sandbox-starts-is-visible-to-it`). In
                 // general the sandbox does not create a missing entry itself,
                 // because an empty placeholder would change how its owner
                 // creates it (a key file, a database). The exceptions are the
@@ -4364,6 +4430,10 @@ impl ProcessManager {
         if self.environment_policy == ProcessEnvironmentPolicy::Clear {
             // Keep the identity marker authoritative, matching exec_as_pid1().
             cmd.env("container", "agent-harbor-sandbox");
+            cmd.env(
+                ah_domain_types::agent_harbor_state::AGENT_SANDBOX_ENV,
+                ah_domain_types::agent_harbor_state::AGENT_SANDBOX_ENV_VALUE,
+            );
         }
 
         let _child = cmd

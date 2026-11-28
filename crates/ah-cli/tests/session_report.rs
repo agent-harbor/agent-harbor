@@ -1570,8 +1570,10 @@ async fn test_cli_launch_terminal_task_status() {
                 agent: None,
                 workers: &[],
                 priority: ah_domain_types::SessionPriority::default(),
+                origin_front_end: ah_domain_types::OriginFrontEnd::Cli,
                 description: None,
                 name: None,
+                manager: None,
             })
             .await;
         std::env::set_var("AH_DETACHED_SESSION_ID", &id);
@@ -1684,8 +1686,10 @@ async fn test_cli_launch_terminal_task_status_and_git_boundaries() {
         agent: None,
         workers: &[],
         priority: ah_domain_types::SessionPriority::default(),
+        origin_front_end: ah_domain_types::OriginFrontEnd::Cli,
         description: None,
         name: None,
+        manager: None,
     };
     let first_id = uuid::Uuid::new_v4().to_string();
     let first = RunSessions::with_database_path(&fixture.database, &first_id).await.unwrap();
@@ -1758,8 +1762,10 @@ async fn test_a_held_session_without_a_report_is_not_blamed_on_its_id() {
             agent: Some(ah_domain_types::AgentSoftware::Claude),
             workers: &[],
             priority: Default::default(),
+            origin_front_end: ah_domain_types::OriginFrontEnd::Cli,
             description: None,
             name: None,
+            manager: None,
         })
         .await;
     assert!(

@@ -10,8 +10,9 @@
 //!
 //! - the daemon database (`daemon.sqlite`) and the CLI state database
 //!   (`state.db`), with their SQLite `-wal`, `-shm` and `-journal` companions;
-//! - the key files (`chat-history.master.key`, `sandbox-capability.key`) and
-//!   the step-up factors (`step-up-factors.json`);
+//! - the key files (`chat-history.master.key`, `sandbox-capability.key`, and
+//!   `daemon-db.key`, the Linux key file of the daemon key that encrypts
+//!   `daemon.sqlite`) and the step-up factors (`step-up-factors.json`);
 //! - the session recordings (`recordings/`);
 //! - the connector proposal directory and its approver credential (`connector-proposals/`);
 //! - the credential vault (`credentials/vault/`), the credential registry's
@@ -19,12 +20,17 @@
 //!   (`credentials/temp/`);
 //! - the remote-server API keys `ah server add` stores beside the user
 //!   configuration file (`keys/<name>.apikey`, `ah_cli::server_catalog`), in
-//!   every directory a user `config.toml` can live in.
+//!   every directory a user `config.toml` can live in;
+//! - on Linux and macOS, the daemon's own endpoints in each state root
+//!   ([`DAEMON_ENDPOINT_FILE_NAMES`]: `daemon.sock`, `acp.sock`, `server.pid`),
+//!   since 2026-11-25 (SDS1's note of that date).
 //!
 //! The set names **entries** inside Agent Harbor's directories rather than the
 //! directories themselves. The directories also hold things a sandboxed session
-//! legitimately uses: the daemon's control socket lives in `$AH_HOME` when that
-//! is set, logs live next to `daemon.sqlite`, and the session's own artifact
+//! legitimately uses: the task-manager socket an `AH_HOME` daemon binds in
+//! `$AH_HOME/run/task-manager/` (`specs/Auto-Daemonization.md` AD-AREQ10),
+//! the agents' managed homes under `$AH_HOME/agents/`, the user `config.toml`,
+//! logs next to `daemon.sqlite`, and the session's own artifact
 //! directory (`recordings/<session>/artifacts`, granted read-write to the
 //! session) lies inside `recordings/`. Each backend keeps such an explicitly
 //! granted path reachable when it hides an ancestor of it (Linux carries the
@@ -45,8 +51,8 @@
 //! the file it names as a user configuration directory; `AH_DAEMON_DB_PATH`,
 //! `AH_CHAT_HISTORY_KEY_FILE` and `AH_RECORDINGS_DIR` add their explicit paths
 //! (for `AH_DAEMON_DB_PATH` also the database's SQLite companions and the
-//! `sandbox-capability.key` and `step-up-factors.json` the daemon keeps beside
-//! it).
+//! `sandbox-capability.key`, `daemon-db.key` and `step-up-factors.json` the
+//! daemon keeps beside it).
 //!
 //! The platform is a value ([`StatePlatform`]) and the environment is a lookup
 //! function, so the macOS and Windows sets are computed and tested on every
@@ -73,11 +79,71 @@ pub const SENSITIVE_STATE_FILE_NAMES: &[&str] = &[
     "state.db-journal",
     "chat-history.master.key",
     "sandbox-capability.key",
+    // The daemon key's Linux key file (SDS3), beside `daemon.sqlite`: with it a
+    // sandboxed agent could decrypt the daemon database it cannot open.
+    DAEMON_DB_KEY_FILE_NAME,
     // The step-up factors (SDS6): the history passphrase's Argon2id verifier,
     // which a sandboxed agent could brute-force offline, and the step-up
     // passkeys, which it must not be able to replace.
     "step-up-factors.json",
 ];
+
+/// File names inside a state root of the daemon's own endpoints, hidden on
+/// Linux and macOS ([`daemon_endpoints_of_state_root`]): its control socket
+/// (`ah_server::paths::default_control_socket_path`), its ACP socket
+/// (`ah_acp_bridge::default_uds_path`) and its PID file
+/// (`ah_server::paths::default_pid_file_path`), each of which an `AH_HOME`
+/// daemon keeps in `$AH_HOME`.
+///
+/// A sandboxed workload needs none of them. It is handed the task-manager
+/// socket, which an `AH_HOME` daemon binds in its own `run/task-manager/`
+/// leaf (`specs/Auto-Daemonization.md` AD-AREQ10) and the launch carries;
+/// and a workload that could connect to the control socket could ask the
+/// daemon to change what it launches next. The control socket refuses such
+/// requests to a sandboxed peer on its own (`ah_server::rpc::server`'s launch
+/// boundary); hiding the socket is the other half
+/// (`specs/Sensitive-Data-Sources.md` SDS1, note of 2026-11-25).
+///
+/// The transition path `task-manager.sock` beside them is not named: older
+/// clients still use it, and it serves the task-manager protocol the carried
+/// leaf serves anyway.
+pub const DAEMON_ENDPOINT_FILE_NAMES: &[&str] = &["daemon.sock", "acp.sock", "server.pid"];
+
+/// The daemon's endpoints in `root` ([`DAEMON_ENDPOINT_FILE_NAMES`]) on
+/// `platform`: on Linux and macOS, the platforms whose control socket can
+/// attest its peer and whose sandboxes the decision of 2026-11-25 covers;
+/// none on Windows.
+pub fn daemon_endpoints_of_state_root(
+    platform: StatePlatform,
+    root: &Path,
+) -> impl Iterator<Item = PathBuf> + '_ {
+    let names: &[&str] = match platform {
+        StatePlatform::Linux | StatePlatform::MacOs => DAEMON_ENDPOINT_FILE_NAMES,
+        StatePlatform::Windows => &[],
+    };
+    names.iter().map(move |name| root.join(name))
+}
+
+/// The file name of the daemon key's Linux key file (SDS3,
+/// `ah_local_db::history::migration::DAEMON_DB_KEY_FILE_NAME`), kept beside
+/// `daemon.sqlite` when the key is not in the Secret Service
+/// (`specs/Encrypted-Chat-History-Database.md` § "Encrypting `daemon.sqlite`
+/// (SDS3)").
+pub const DAEMON_DB_KEY_FILE_NAME: &str = "daemon-db.key";
+
+/// The environment variable every launcher of an agent's sandbox sets in the
+/// sandboxed workload, to `1` ([`AGENT_SANDBOX_ENV_VALUE`]): what a process
+/// reads to know it runs in an agent's sandbox, so that it never tries to
+/// load the daemon key (`specs/Encrypted-Chat-History-Database.md` § "Who
+/// loads the daemon key", `ah_local_db::daemon_db_key`). On Linux the
+/// sandbox's setup helper sets it last, after the caller's environment and
+/// after a cleared environment, so neither the caller nor an inherited value
+/// can drop it (`sandbox_core`). It is a convenience, not the protection: the
+/// sandbox hides the key's storage ([`DAEMON_DB_KEY_FILE_NAME`]).
+pub const AGENT_SANDBOX_ENV: &str = "AH_AGENT_SANDBOX";
+
+/// The value of [`AGENT_SANDBOX_ENV`] in a sandboxed workload.
+pub const AGENT_SANDBOX_ENV_VALUE: &str = "1";
 
 /// The directory, beside the daemon database, holding the approver credential
 /// of the Department SaaS connector proposals
@@ -290,6 +356,12 @@ pub fn agent_harbor_state_roots(
             &mut roots.explicit_paths,
             db.with_file_name("sandbox-capability.key"),
         );
+        // And the key file of the daemon key (SDS3,
+        // `ah_local_db::history::migration::daemon_database_key_loader`).
+        push_unique(
+            &mut roots.explicit_paths,
+            db.with_file_name(DAEMON_DB_KEY_FILE_NAME),
+        );
         // And its connector proposal directory (`ah_cli::daemon::runtime`).
         push_unique(
             &mut roots.explicit_paths,
@@ -327,7 +399,9 @@ pub fn agent_harbor_sensitive_paths(platform: StatePlatform, env: EnvLookup<'_>)
     let roots = agent_harbor_state_roots(platform, env);
     let mut out = Vec::new();
     for root in &roots.state_roots {
-        for entry in entries_of_state_root(root) {
+        for entry in
+            entries_of_state_root(root).chain(daemon_endpoints_of_state_root(platform, root))
+        {
             push_unique(&mut out, entry);
         }
     }
@@ -393,7 +467,9 @@ pub fn agent_harbor_sensitive_paths_on_host(
             if SENSITIVE_STATE_DIR_NAMES.iter().any(|name| child == root.join(name)) {
                 continue;
             }
-            for entry in entries_of_state_root(&child) {
+            for entry in entries_of_state_root(&child)
+                .chain(daemon_endpoints_of_state_root(platform, &child))
+            {
                 if std::fs::symlink_metadata(&entry).is_ok() {
                     push_unique(&mut out, entry);
                 }
@@ -741,6 +817,7 @@ mod tests {
             "/home/u/.local/share/agent-harbor/daemon.sqlite",
             "/home/u/.local/share/agent-harbor/daemon.sqlite-wal",
             "/home/u/.local/share/agent-harbor/sandbox-capability.key",
+            "/home/u/.local/share/agent-harbor/daemon-db.key",
             "/home/u/.local/share/agent-harbor/step-up-factors.json",
             "/home/u/.local/share/agent-harbor/recordings",
             "/home/u/.config/agent-harbor/credentials/vault",
@@ -859,6 +936,7 @@ mod tests {
             "/db/d.sqlite-wal",
             "/db/d.sqlite-shm",
             "/db/sandbox-capability.key",
+            "/db/daemon-db.key",
             "/db/step-up-factors.json",
             "/keys/h.key",
             "/rec",
@@ -868,8 +946,9 @@ mod tests {
                 "missing {expected}: {set:?}"
             );
         }
-        // `$AH_HOME` also holds the daemon's control socket, which sandboxed
-        // sessions reach the daemon through: the root itself stays visible.
+        // `$AH_HOME` also holds what sandboxed sessions use (the task-manager
+        // socket's `run/task-manager/` leaf, the agents' managed homes): the
+        // root itself stays visible.
         assert!(!set.contains(&PathBuf::from("/ah")));
         assert!(!set.contains(&PathBuf::from("/home/u/.local/state/agent-harbor")));
     }
@@ -914,6 +993,107 @@ mod tests {
             ],
         );
         assert!(!set.iter().any(|p| p.starts_with("relative")), "{set:?}");
+    }
+
+    /// SDS1, note of 2026-11-25: the daemon's control socket (`daemon.sock`),
+    /// ACP socket (`acp.sock`) and PID file (`server.pid`) are hidden in every
+    /// state root on Linux and macOS, `$AH_HOME` included, because the
+    /// workload is handed the task-manager socket in its own `run/task-manager/`
+    /// leaf (`specs/Auto-Daemonization.md` AD-AREQ10) and needs nothing else
+    /// of the root. The roots and that leaf stay visible.
+    #[test]
+    fn the_daemon_endpoints_of_every_state_root_are_hidden_on_linux_and_macos() {
+        /// A platform, its environment and the state roots it resolves.
+        type Case<'a> = (StatePlatform, &'a [(&'a str, &'a str)], &'a [&'a str]);
+        let cases: [Case<'_>; 2] = [
+            (
+                StatePlatform::Linux,
+                &[("HOME", "/home/u"), ("AH_HOME", "/home/u/.agent-harbor")],
+                &[
+                    "/home/u/.local/state/agent-harbor",
+                    "/home/u/.local/share/agent-harbor",
+                    "/home/u/.agent-harbor",
+                ],
+            ),
+            (
+                StatePlatform::MacOs,
+                &[("HOME", "/Users/u"), ("AH_HOME", "/Users/u/.agent-harbor")],
+                &[
+                    "/Users/u/Library/Application Support/agent-harbor",
+                    "/Users/u/.agent-harbor",
+                ],
+            ),
+        ];
+        for (platform, env, roots) in cases {
+            let set = paths(platform, env);
+            for root in roots.iter().map(PathBuf::from) {
+                for name in ["daemon.sock", "acp.sock", "server.pid"] {
+                    assert!(
+                        set.contains(&root.join(name)),
+                        "{platform:?}: missing {}: {set:?}",
+                        root.join(name).display()
+                    );
+                }
+                let leaf = root.join("run").join("task-manager");
+                for visible in [
+                    root.clone(),
+                    root.join("run"),
+                    leaf.clone(),
+                    leaf.join("task-manager.sock"),
+                ] {
+                    assert!(
+                        !set.iter().any(|hidden| visible.starts_with(hidden)),
+                        "{platform:?}: {} must stay reachable: {set:?}",
+                        visible.display()
+                    );
+                }
+            }
+        }
+    }
+
+    /// Windows keeps them: the approved scope of 2026-11-25 is Linux and
+    /// macOS, the platforms whose control socket can attest its peer.
+    #[test]
+    fn windows_keeps_the_daemon_endpoints_out_of_the_set() {
+        let set = paths(
+            StatePlatform::Windows,
+            &[
+                ("USERPROFILE", r"C:\Users\u"),
+                ("LOCALAPPDATA", r"C:\Users\u\AppData\Local"),
+                ("APPDATA", r"C:\Users\u\AppData\Roaming"),
+                ("AH_HOME", r"C:\ah"),
+            ],
+        );
+        assert!(
+            !set.iter().any(|path| path.ends_with("daemon.sock")
+                || path.ends_with("acp.sock")
+                || path.ends_with("server.pid")),
+            "{set:?}"
+        );
+    }
+
+    /// A development build's per-worktree state directory holds its own
+    /// daemon's PID file and, under `AH_HOME`, sockets; the host scan hides
+    /// those that exist, as it hides the directory's other entries.
+    #[test]
+    fn host_scan_hides_the_daemon_endpoints_of_worktree_subdirectories() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("state").join("agent-harbor");
+        let worktree = root.join("agent-harbor-1a2b3c4d");
+        std::fs::create_dir_all(&worktree).expect("mkdir");
+        std::fs::write(worktree.join("server.pid"), b"{}").expect("seed");
+        let env = env_of(&[(
+            "XDG_STATE_HOME",
+            &dir.path().join("state").to_string_lossy(),
+        )]);
+        let set = agent_harbor_sensitive_paths_on_host(StatePlatform::Linux, &|key| {
+            env.get(key).cloned()
+        });
+        assert!(set.contains(&worktree.join("server.pid")), "{set:?}");
+        assert!(
+            !set.contains(&worktree.join("daemon.sock")),
+            "absent entries are not added"
+        );
     }
 
     #[test]

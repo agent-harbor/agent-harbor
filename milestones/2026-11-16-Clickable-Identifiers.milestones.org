@@ -131,7 +131,7 @@ the design the spec states against measurements and against what is already on =
 
 ** CLK2: Registry, the single annotation stage, and the file kind on top of it
 :PROPERTIES:
-:status: completed
+:status: in_progress
 :complexity: large
 :depends_on: CLK1
 :END:
@@ -143,18 +143,18 @@ Serves =CLK-AREQ1=, =CLK-AREQ2= (the mechanism), =CLK-AREQ5=, =CLK-AREQ9=.
   themselves with a normalizer, a source and a candidate list per entry; sources push additions
   and removals; lookup of a token returns zero, one or many targets in time independent of the
   registry size.
-- [x] Implement the one annotation stage in the recorder at the AHR-writer boundary, over the
+- [ ] Implement the one annotation stage in the recorder at the AHR-writer boundary, over the
   changed rows of the vt100 grid and over the text of every outgoing session event (thoughts,
   messages, tool results), emitting the existing source-map spans (extended with the kind).
-- [x] Move the file kind onto the registry and the stage; delete the second resolver at the
+- [ ] Move the file kind onto the registry and the stage; delete the second resolver at the
   =ah serve= forwarding seam (FM3, FM4) and the raw-byte scanner, so no code recognizes
   identifiers outside the stage. No viewer contains identifier detection.
-- [x] Point the code and generated-API comments that still cite the former spec name
+- [ ] Point the code and generated-API comments that still cite the former spec name
   (=Click-To-Open-File.md=, in =crates/=, =js-libs/=, =webui/= and the generated =openapi.json=
   copies) at =specs/Clickable-Identifiers.md=, regenerating the generated files with their generator.
 - [x] Keep the wire format and the replay property: spans live in the AHR as =RecAgentEvent=
   records and replay reproduces them.
-- [x] Every previously passing file-path test still passes unchanged (the file kind's behavior
+- [ ] Every previously passing file-path test still passes unchanged (the file kind's behavior
   is CLK-AREQ1 and does not change).
 
 *** Verification
@@ -524,11 +524,12 @@ Serves =CLK-AREQ10= and the glossary kind of =CLK-AREQ2=.
   index, last place in kind precedence, longest-term-wins and whole-word matching.
 - [ ] The glossary target in the source map (term, definition, anchor) and its entry in the shared
   style table, read by both viewers.
-- [ ] The tooltip after the configurable delay (=session-viewer.tooltip-delay-ms=, default 500) in
+- [ ] The tooltip after the configurable delay (=session-viewer.tooltip-delay-ms=, default 500) on hover, and at once on a click, in
   the WebUI terminal, the WebUI timeline, the terminal viewer's native-TUI view and its Agent
   Activity view; dismissal on pointer move-off and when the term leaves the screen.
 - [ ] The glossary kind's open command and placement keys (=open.glossary.*=), default: the glossary
-  file at the entry.
+  file at the entry, reached from an "open in glossary" action in the tooltip (a click on the term
+  itself shows the tooltip at once instead of opening the file).
 - [ ] Spec changes the work needs, in the same change, reported to the manager.
 
 *** Verification
@@ -537,7 +538,7 @@ Serves =CLK-AREQ10= and the glossary kind of =CLK-AREQ2=.
   status: pending
   file: crates/ah-identifiers/tests/glossary_kind.rs
 - test_name: e2e_glossary_tooltip_after_delay_on_every_surface
-  description: One scenario prints a term; a hover shorter than the delay shows nothing, one that rests for the delay shows the definition, moving away or scrolling the term off dismisses it; asserted on all four surfaces. A tooltip that appears instantly or never fails it.
+  description: One scenario prints a term; a hover shorter than the delay shows nothing, one that rests for the delay shows the definition, a click shows it at once, moving away or scrolling the term off dismisses it; asserted on all four surfaces. A tooltip that appears instantly or never fails it.
   status: pending
   file: tests/e2e-tests/acp-client-runs-scenario/tests/clickable_identifiers_matrix.rs
 

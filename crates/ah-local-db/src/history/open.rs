@@ -31,7 +31,7 @@ use fs2::FileExt as _;
 use sqlx::Row as _;
 
 use super::fts_store::{Fts5HistoryStore, history_database_key, history_database_path_beside};
-use super::migration::{backup_before_migration, copy_conversations, drop_legacy_history_tables};
+use super::migration::{CopyPacing, backup_before_migration, copy_conversations_paced};
 use super::pg_session_index::PgSessionIndex;
 use super::pg_store::PgContentStore;
 use super::sessions::{ChatSessionStore, SessionIndexStore};
@@ -91,10 +91,23 @@ impl HistoryBackend {
     /// The coding-session index. Over PostgreSQL it lives on the content
     /// store's relation ([`PgSessionIndex`]).
     pub fn into_index(self) -> Arc<dyn SessionIndexStore> {
+        self.into_index_with(None)
+    }
+
+    /// [`Self::into_index`] for a server configured with `index_features`:
+    /// over PostgreSQL the index writes and searches with them (the default
+    /// ones when `None`); `history.sqlite` was built with them when it was
+    /// opened ([`open_history_backend_with`]).
+    pub fn into_index_with(
+        self,
+        index_features: Option<super::HistoryIndexFeatures>,
+    ) -> Arc<dyn SessionIndexStore> {
         match self {
             Self::Sealed(store) => Arc::new(store),
             Self::Paged(store) => Arc::new(store),
-            Self::Content(_) => Arc::new(PgSessionIndex::new()),
+            Self::Content(_) => Arc::new(PgSessionIndex::with_features(
+                index_features.unwrap_or_default(),
+            )),
         }
     }
 }
@@ -135,6 +148,35 @@ fn migration_lock_path(history: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// The marker that records a completed copy: `<history.sqlite>.sds3-migrated`.
+///
+/// The online open never drops or `VACUUM`s `daemon.sqlite`: on a 44 GB
+/// database one `DROP TABLE` held the write lock for over an hour (every
+/// write failed after the busy timeout) and the `VACUUM` after it rewrites
+/// the whole file. The legacy tables stay in place, and this marker is what
+/// tells the next open the copy is done, since `has_legacy_history` would
+/// otherwise stay true for ever and re-run the copy on every open.
+fn migrated_marker_path(history: &Path) -> PathBuf {
+    let mut name = history.as_os_str().to_os_string();
+    name.push(".sds3-migrated");
+    PathBuf::from(name)
+}
+
+/// Whether a completed copy is recorded for `history`. A marker without its
+/// `history.sqlite` (the file was deleted) does not count: the legacy tables
+/// are still there and are copied again.
+fn migration_recorded(history: &Path) -> bool {
+    history.exists() && migrated_marker_path(history).exists()
+}
+
+/// Whether the SDS3 migration recorded a completed copy for the
+/// `daemon.sqlite` at `daemon`: its marker, and the `history.sqlite` beside
+/// it. The offline `drop-legacy-history` step requires it.
+#[must_use]
+pub fn migration_recorded_beside(daemon: &Path) -> bool {
+    migration_recorded(&history_database_path_beside(daemon))
+}
+
 /// Turn the SDS8 store `sync` into the store that serves the history (see
 /// the module documentation), migrating what `daemon.sqlite` still holds on
 /// the first open.
@@ -142,9 +184,10 @@ fn migration_lock_path(history: &Path) -> PathBuf {
 /// The migration takes `<history.sqlite>.migrate.lock`, so two processes
 /// opening at once migrate once; it backs `daemon.sqlite` up first
 /// ([`backup_before_migration`]), copies idempotently and resumably, and
-/// drops the legacy tables only after a completed copy. A failed drop is
-/// logged and retried at the next open: the copy is complete, and nothing
-/// reads the legacy tables any more.
+/// records the completed copy in a marker ([`migrated_marker_path`]). It does
+/// not drop the legacy tables or `VACUUM` `daemon.sqlite` (that is an
+/// explicit offline step, `drop_legacy_history_tables`): nothing reads the
+/// tables any more.
 ///
 /// # Errors
 ///
@@ -153,16 +196,59 @@ fn migration_lock_path(history: &Path) -> PathBuf {
 pub async fn open_history_backend(
     sync: EncryptedChatHistoryStore,
 ) -> ChatHistoryResult<HistoryBackend> {
+    open_history_backend_with(sync, None).await
+}
+
+/// [`open_history_backend`] for a server configured with `index_features`
+/// (`[history] index-features`): a `history.sqlite` built with other
+/// features has its affected index tables rebuilt before it is returned
+/// ([`Fts5HistoryStore::apply_index_features`]); `None` keeps the features
+/// the store was built with. The other stores ignore it: the SDS8 store's
+/// blind index has no features, and the PostgreSQL index's are the
+/// database's (`super::pg_session_index`).
+///
+/// # Errors
+///
+/// As [`open_history_backend`], and a failed rebuild.
+pub async fn open_history_backend_with(
+    sync: EncryptedChatHistoryStore,
+    index_features: Option<super::HistoryIndexFeatures>,
+) -> ChatHistoryResult<HistoryBackend> {
+    // Boxed, as each step is a large future (an open may migrate and rebuild).
+    let backend = Box::pin(open_history_backend_unconfigured(sync)).await?;
+    if let (HistoryBackend::Paged(store), Some(wanted)) = (&backend, index_features) {
+        if store.index_features() != wanted {
+            let report = Box::pin(store.apply_index_features(wanted)).await?;
+            tracing::info!(
+                features = %wanted.to_canonical(),
+                records = report.records,
+                segments = report.segments,
+                "history.sqlite: rebuilt the index tables for the configured index features"
+            );
+        }
+    }
+    Ok(backend)
+}
+
+async fn open_history_backend_unconfigured(
+    sync: EncryptedChatHistoryStore,
+) -> ChatHistoryResult<HistoryBackend> {
     let Some(daemon) = sqlite_file(sync.pool()).await? else {
         return Ok(HistoryBackend::Sealed(sync));
     };
     let history_path = history_database_path_beside(&daemon);
     let key = history_database_key(sync.keys().master_key());
+    // A marker whose `history.sqlite` is gone (deleted to migrate again) is
+    // stale: opening would create an empty file that the marker then vouches
+    // for.
+    if !history_path.exists() {
+        let _ = std::fs::remove_file(migrated_marker_path(&history_path));
+    }
     let cache_key = CacheKey::of(&history_path, &key);
-    // The legacy check runs on every open, so rows an older binary wrote
-    // since, or a drop that failed, are taken over on the next open even
-    // when the store comes from the cache.
-    let legacy = has_legacy_history(sync.pool()).await?;
+    // The legacy check runs on every open until the completed copy is
+    // recorded in the marker, so rows an older binary wrote before then are
+    // taken over even when the store comes from the cache.
+    let legacy = !migration_recorded(&history_path) && has_legacy_history(sync.pool()).await?;
     if let Some(cached) = cache_key.as_ref().and_then(cached_store) {
         if legacy {
             migrate_on_first_open(&sync, &cached, &daemon, &history_path).await?;
@@ -275,7 +361,7 @@ async fn migrate_on_first_open(
     .map_err(|error| ChatHistoryError::DatabaseOpen(format!("the migration lock: {error}")))?;
     // Another process may have migrated while this one waited.
     let result = async {
-        if !has_legacy_history(sync.pool()).await? {
+        if migration_recorded(history) || !has_legacy_history(sync.pool()).await? {
             return Ok(());
         }
         let daemon_path = daemon.to_path_buf();
@@ -283,9 +369,13 @@ async fn migrate_on_first_open(
             .await
             .map_err(|error| ChatHistoryError::DatabaseOpen(error.to_string()))?
             .map_err(into_store_error)?;
-        let report = copy_conversations(&EncryptedHistoryStore::new(sync.clone()), target)
-            .await
-            .map_err(into_store_error)?;
+        let report = copy_conversations_paced(
+            &EncryptedHistoryStore::new(sync.clone()),
+            target,
+            CopyPacing::BACKGROUND,
+        )
+        .await
+        .map_err(into_store_error)?;
         tracing::info!(
             sessions = report.sessions_copied,
             conversations = report.copied,
@@ -294,11 +384,13 @@ async fn migrate_on_first_open(
             backup = %backup.display(),
             "chat history: migrated daemon.sqlite's history into history.sqlite"
         );
-        if let Err(error) = drop_legacy_history_tables(sync).await {
+        // No DROP and no VACUUM here: record that the copy is complete.
+        if let Err(error) =
+            tokio::fs::write(migrated_marker_path(history), b"sds3 copy complete\n").await
+        {
             tracing::warn!(
                 error = %error,
-                "chat history: the migrated tables of daemon.sqlite were not dropped; the next \
-                 open tries again"
+                "chat history: could not record the completed migration; the next open copies again"
             );
         }
         Ok(())

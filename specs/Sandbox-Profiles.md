@@ -140,6 +140,8 @@ Baseline requirements:
   macOS uses Seatbelt and Windows uses AppContainer plus Job Objects
   ([macOS](Sandboxing/Local-Sandboxing-on-macOS.md), [Windows](Sandboxing/Local-Sandboxing-on-Windows.md)).
 - `devcontainer`: an OCI dev container (Docker or Podman), with an image.
+  A session fork can target a new container of this kind
+  ([Devcontainer-Forking.md](Devcontainer-Forking.md)).
 - `vm`: a virtual machine through `VmOrchestrator` (Tart, Lima, QEMU, Hyper-V,
   cloud adapters; see [Dev-VM-Sessions](Dev-VM-Sessions.md)).
 - `disabled`: runs on the host. Policy-gated, for already-isolated environments

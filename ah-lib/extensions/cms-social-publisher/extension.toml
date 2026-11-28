@@ -19,18 +19,31 @@
 # nor runs them. A local preview (`cms.preview.render`) is a read tool: it
 # renders in the connector and sends nothing.
 #
-# The scopes are the read scopes; executing an approved write (M7e) also
-# needs each provider's write scope (Webflow `cms:write`, X `tweet.write`,
-# LinkedIn `w_organization_social`; WordPress.com `posts` covers both).
+# The session's scopes are the read scopes; executing an approved write
+# (M7e) also needs each provider's write scope (Webflow `cms:write`, X
+# `tweet.write`, LinkedIn `w_organization_social`).
 #
-# Each provider has its own credential; a launch needs all four today (an
-# open item of M4 and M5). Not declared yet: the post-publish engagement poll
-# (decision N). There is no
-# `broker_only` field: every connector credential is brokered (decision G).
+# The session gets no WordPress.com credential (operator option 2, approved
+# 2026-11-23): WordPress.com's one `posts` scope is "Read and manage posts"
+# (https://developer.wordpress.com/docs/oauth2/), so any WordPress.com
+# sign-in a session held could publish. WordPress.com therefore has no
+# [[credentials]] entry, its read `wordpress.posts.list` (the posts, and the
+# scheduled queue as `status: future`) is write-gated, and each WordPress.com
+# call runs only as an approved proposal's execution, in the server's
+# executor with `wordpress-com-write-oauth`
+# (specs/Department-SaaS-Connectors.md, "WordPress.com gives the session no
+# credential" and Marketing and CRM connector handlers, "WordPress.com: every
+# call is an approved call"). Webflow, X and LinkedIn keep their read-only
+# session credentials and their reads run unattended.
+#
+# Each of those three providers has its own session credential; a launch
+# needs all three today (an open item of M4 and M5). Not declared yet: the
+# post-publish engagement poll (decision N). There is no `broker_only` field:
+# every connector credential is brokered (decision G).
 name = "cms-social-publisher"
 version = "1.0.0"
 title = "CMS & Social Publishing Connector"
-description = "Read-only WordPress.com posts and queue, Webflow CMS items, X and LinkedIn posts with engagement, local previews, and write-gated live publication proposals."
+description = "Read-only Webflow CMS items, X and LinkedIn posts with engagement and local previews; WordPress.com posts and queue, each read held for approval and run by the server (the agent's session holds no WordPress.com credential); and write-gated live publication proposals."
 readme = "README.md"
 categories = ["saas-connector"]
 
@@ -42,13 +55,6 @@ name = "cms-social"
 type = "stdio"
 command = "ah-mcp-connector"
 args = ["cms-social", "--mode", "${options.access_mode}"]
-
-[[credentials]]
-name = "wordpress-com-oauth"
-service = "wordpress-com"
-kind = "oauth_subscription"
-scopes = ["posts"]
-inject_as = { env = "WORDPRESS_COM_ACCESS_TOKEN" }
 
 [[credentials]]
 name = "webflow-site-token"
@@ -74,9 +80,8 @@ inject_as = { env = "LINKEDIN_ACCESS_TOKEN" }
 # The write scopes of an approved publication: only the server's
 # approved-call executor receives these, never the session
 # (specs/Department-SaaS-Connectors.md, "The executor's write credential").
-# WordPress.com's one `posts` scope covers reading and writing, so its
-# session sign-in cannot be narrowed to reads; the executor still uses its
-# own.
+# `wordpress-com-write-oauth` is the only WordPress.com credential: an
+# approved WordPress.com read runs with it too.
 [[executor_credentials]]
 name = "wordpress-com-write-oauth"
 service = "wordpress-com"
@@ -128,17 +133,22 @@ allowed_egress_hosts = [
 ]
 shield_patterns = ["crm_contact_pii"]
 read_only_tools = [
-  "wordpress.posts.list",
-  "webflow.items.list",
-  "x.posts.list",
-  "linkedin.posts.list",
-  "cms.preview.render",
+  { tool = "webflow.items.list", capability = "cms.read" },
+  { tool = "x.posts.list", capability = "social.read" },
+  { tool = "linkedin.posts.list", capability = "social.read" },
+  { tool = "cms.preview.render", capability = "cms.preview" },
 ]
+# The WordPress.com read is `cms.read`, whose bundle routes it to
+# `publication.approve`, the category the publications use, with no amount
+# (a read moves no money), its proposals (and, once approved, the posts in
+# each one's execution receipt) under the department inbox, and is
+# `idempotent`: a `GET` sent again changes nothing.
 write_gated_tools = [
-  { tool = "wordpress.posts.publish", approval_category = "publication.approve", artifact_dir = "departments/marketing/outbox/posts" },
-  { tool = "webflow.items.publish", approval_category = "publication.approve", artifact_dir = "departments/marketing/outbox/posts" },
-  { tool = "x.posts.create", approval_category = "publication.approve", artifact_dir = "departments/marketing/outbox/social" },
-  { tool = "linkedin.posts.create", approval_category = "publication.approve", artifact_dir = "departments/marketing/outbox/social" },
+  { tool = "wordpress.posts.list", capability = "cms.read", artifact_dir = "departments/marketing/inbox/wordpress/reads", idempotent = true },
+  { tool = "wordpress.posts.publish", capability = "cms.publish.public", artifact_dir = "departments/marketing/outbox/posts" },
+  { tool = "webflow.items.publish", capability = "cms.publish.public", artifact_dir = "departments/marketing/outbox/posts" },
+  { tool = "x.posts.create", capability = "social.post.public", artifact_dir = "departments/marketing/outbox/social" },
+  { tool = "linkedin.posts.create", capability = "social.post.public", artifact_dir = "departments/marketing/outbox/social" },
 ]
 forbidden_tools = [
   "wordpress.posts.delete",

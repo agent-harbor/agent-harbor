@@ -300,3 +300,7 @@
     the opposite side of the same shared dataset, where a second checkout
     cannot use a daemon already serving it.
   - =specs/Privileged-Session-Prerequisites.md= BP-2, BP-8.
+  - =issues/2026-11-23-a-branch-view-captures-the-zfs-test-trees-mounts-and-the-exact-cleanup-then-refuses-an-empty-test-tree-it-cannot-destroy.org=:
+    a third holder behind the same "dataset is busy", an =ah branch exec=
+    view whose private mount tree keeps the test tree mounted after the
+    host unmounts it, and the cleanup failing on an empty baseline tree.

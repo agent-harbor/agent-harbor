@@ -176,6 +176,39 @@ pub(crate) fn withhold_vault_secret_env(
     }
 }
 
+/// The telemetry vendors' credential variables (the presets' defaults and each
+/// variable the inherited `[telemetry.otel]` table names,
+/// `ah_otel::vendor::credential_env_names_in`) that `cmd`, the recorded command,
+/// must not inherit: all of them when it is the agent, none when it is one of
+/// Agent Harbor's own processes that export ([`exports_telemetry`]), which
+/// withholds them from the agent itself. The agent exports nothing
+/// (specs/OpenTelemetry-Observability-Export.md § "Exporter Lifecycle").
+pub(crate) fn telemetry_credentials_withheld_from(cmd: &str) -> Vec<String> {
+    if exports_telemetry(cmd) {
+        return Vec::new();
+    }
+    ah_otel::vendor::credential_env_names_in(&|name| std::env::var(name).ok())
+}
+
+/// Whether the recorded command is an Agent Harbor process that exports and so
+/// needs the vendor credentials: `ah` (a recorder's `ah agent start`, which
+/// withholds them where it starts the agent) or `llm-api-proxy` (the
+/// request-capture wrapper, which withholds them from the agent it starts).
+/// Recognised by the executable's name, or as this very executable.
+fn exports_telemetry(cmd: &str) -> bool {
+    let path = std::path::Path::new(cmd);
+    let named = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| stem == "ah" || stem == "llm-api-proxy");
+    named
+        || std::env::current_exe()
+            .ok()
+            .and_then(|own| std::fs::canonicalize(own).ok())
+            .zip(std::fs::canonicalize(path).ok())
+            .is_some_and(|(own, recorded)| own == recorded)
+}
+
 fn should_inherit_ambient_env_var(
     key: &std::ffi::OsStr,
     explicit_env: &[(String, String)],
@@ -797,11 +830,15 @@ impl PtyRecorder {
         // requested them; otherwise a nested recorder/test harness can inherit
         // an unrelated LD_PRELOAD/DYLD shim and fail before the PTY child starts.
         // So are the variables this spawn's caller withholds (`env_remove`).
+        // The telemetry vendors' credentials stop here unless the recorded
+        // command exports itself (`telemetry_credentials_withheld_from`).
+        let mut withheld = config.env_remove.clone();
+        withheld.extend(telemetry_credentials_withheld_from(cmd));
         for key in ambient_command_trace_env_keys()
             .iter()
             .chain(ambient_vault_secret_env_keys())
             .copied()
-            .chain(config.env_remove.iter().map(String::as_str))
+            .chain(withheld.iter().map(String::as_str))
         {
             if !has_env_var(&env_vars, key) {
                 cmd_builder.env_remove(key);
@@ -826,7 +863,7 @@ impl PtyRecorder {
         // no-op semantically on Unix (the values match `vars_os`) and fixes
         // the lost-`PATH` bug on Windows.
         for (key, value) in std::env::vars_os() {
-            if should_inherit_ambient_env_var(&key, &env_vars, &config.env_remove) {
+            if should_inherit_ambient_env_var(&key, &env_vars, &withheld) {
                 cmd_builder.env(key, value);
             }
         }
@@ -3019,6 +3056,122 @@ mod tests {
         assert!(exited);
     }
 
+    /// Linux without `pidfd_open` (kernels before 5.3: ENOSYS; seccomp
+    /// profiles that deny it: EPERM) keeps the timed path (PTYE-AREQ2): the
+    /// recorder still starts, delivers all output before `Exit`, reports the
+    /// status, and a shutdown of an idle child still ends it. The syscall's
+    /// failure is injected (`fail_pidfd_open_on_this_thread`): a test host
+    /// cannot otherwise produce either condition.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn without_pidfd_open_the_recorder_falls_back_to_the_timed_path() {
+        for errno in [libc::ENOSYS, libc::EPERM] {
+            crate::pty_wait::fail_pidfd_open_on_this_thread(Some(errno));
+            let spawned = PtyRecorder::spawn(
+                "sh",
+                &[
+                    "-c".to_string(),
+                    "printf one; sleep 0.3; printf two; exit 4".to_string(),
+                ],
+                PtyRecorderConfig::default(),
+            );
+            let idle = PtyRecorder::spawn(
+                "sh",
+                &["-c".to_string(), "exec sleep 60".to_string()],
+                PtyRecorderConfig::default(),
+            );
+            crate::pty_wait::fail_pidfd_open_on_this_thread(None);
+
+            let (recorder, mut events) = spawned.expect("spawn without pidfd_open");
+            assert!(
+                recorder.waiter.is_none(),
+                "errno {errno}: a waiter was registered"
+            );
+            let (capture, _killer, _controller) = recorder.start_capture_and_get_killer();
+            let (seen, exited) = collect_until_exit(&mut events, Duration::from_secs(10));
+            capture.join().expect("no panic").expect("capture succeeds");
+            assert!(exited, "errno {errno}: no Exit event; saw {seen:?}");
+            assert_eq!(data_of(&seen), "onetwo", "errno {errno}");
+            assert!(
+                matches!(seen.last(), Some(PtyEvent::Exit { code: Some(4), .. })),
+                "errno {errno}: {seen:?}"
+            );
+
+            let (recorder, mut events) = idle.expect("spawn an idle child without pidfd_open");
+            assert!(recorder.waiter.is_none());
+            let (capture, mut killer, _controller) = recorder.start_capture_and_get_killer();
+            thread::sleep(Duration::from_millis(300));
+            let started = Instant::now();
+            killer.kill().expect("terminate the idle child");
+            let (seen, exited) = collect_until_exit(&mut events, Duration::from_secs(10));
+            capture.join().expect("no panic").expect("capture succeeds");
+            assert!(exited, "errno {errno}: no Exit after kill; saw {seen:?}");
+            assert!(started.elapsed() < Duration::from_secs(3), "errno {errno}");
+        }
+    }
+
+    /// A recorder's whole life (spawn, capture, exit, drop) leaves no
+    /// descriptor behind in the recording process on Linux: not the master,
+    /// the pidfd, nor the wake-up eventfd (PTYE-AREQ2). Many recorders run in
+    /// one long-lived `ah` process, so a per-session leak accumulates. The
+    /// count relies on nextest's process per test (the `just` recipes).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_finished_recorder_leaves_no_descriptor_open() {
+        let open_fds = || -> Vec<String> {
+            let mut fds: Vec<String> = std::fs::read_dir("/proc/self/fd")
+                .expect("/proc/self/fd")
+                .filter_map(|entry| {
+                    let entry = entry.ok()?;
+                    let target = std::fs::read_link(entry.path()).ok()?;
+                    Some(format!(
+                        "{} -> {}",
+                        entry.file_name().to_string_lossy(),
+                        target.display()
+                    ))
+                })
+                .collect();
+            fds.sort();
+            fds
+        };
+        // One recorder first, so lazily created process-wide descriptors
+        // (none expected, but not this test's subject) exist before counting.
+        let run = |script: &str| {
+            let (recorder, mut events) = PtyRecorder::spawn(
+                "sh",
+                &["-c".to_string(), script.to_string()],
+                PtyRecorderConfig::default(),
+            )
+            .expect("spawn the child");
+            assert!(recorder.waiter.is_some(), "the event-driven path is in use");
+            let (capture, killer, controller) = recorder.start_capture_and_get_killer();
+            let (seen, exited) = collect_until_exit(&mut events, Duration::from_secs(10));
+            capture.join().expect("no panic").expect("capture succeeds");
+            assert!(exited, "no Exit; saw {seen:?}");
+            drop((killer, controller, events));
+        };
+        run("printf warmup");
+        let before = open_fds();
+        for _ in 0..5 {
+            // Exits seen at EOF, and exits the pidfd reports while a
+            // descendant still holds the slave: the second is the path where
+            // the waiter itself closes its pidfd.
+            run("printf x; sleep 0.05; printf y");
+            run("printf x; sleep 0.3 & exit 0");
+        }
+        // The input-delivery thread lets go of its descriptor as it ends.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut after = open_fds();
+        while after.len() > before.len() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+            after = open_fds();
+        }
+        assert!(
+            after.len() <= before.len(),
+            "descriptors leaked by 5 recorders:\nbefore: {before:#?}\nafter: {after:#?}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn pty_child_killer_terminates_background_process_group_members() {
@@ -3618,6 +3771,50 @@ mod tests {
             "the ambient PWD must not survive the environment re-inheritance \
              sweep — if it does, this test is asserting nothing"
         );
+    }
+
+    /// The telemetry vendors' credentials stop at the processes that export
+    /// (OpenTelemetry export M8, specs/OpenTelemetry-Observability-Export.md
+    /// § "Exporter Lifecycle"): the recorded agent gets none, neither the
+    /// presets' defaults nor a variable the inherited table names, while a
+    /// recorded `ah` or `llm-api-proxy`, which export and withhold them from the
+    /// agent themselves, keep them. Read from the command the recorder spawns.
+    #[test]
+    fn a_recorded_agent_inherits_no_telemetry_vendor_credential() {
+        // nextest gives each test its own process, so this cannot race a sibling.
+        let table = r#"{"enabled":false,"preset":"custom","endpoint":"http://127.0.0.1:9","api_key_env":"OUR_TABLE_API_KEY"}"#;
+        std::env::set_var(ah_otel::TELEMETRY_OTEL_ENV, table);
+        let credentials = [
+            "DD_API_KEY",
+            "LANGFUSE_SECRET_KEY",
+            "HONEYCOMB_API_KEY",
+            "OUR_TABLE_API_KEY",
+        ];
+        for name in credentials {
+            std::env::set_var(name, "telemetry-vendor-credential-value");
+        }
+        let config = PtyRecorderConfig::default();
+        let agent = PtyRecorder::build_pty_command("claude", &[], &config);
+        assert!(
+            agent.get_env(ah_otel::TELEMETRY_OTEL_ENV).is_some(),
+            "vacuity guard: the recorded command inherits the environment"
+        );
+        for name in credentials {
+            assert_eq!(
+                agent.get_env(name),
+                None,
+                "the recorded agent inherits {name}"
+            );
+        }
+        for exporter in ["/opt/agent-harbor/bin/ah", "llm-api-proxy"] {
+            let built = PtyRecorder::build_pty_command(exporter, &[], &config);
+            for name in credentials {
+                assert!(
+                    built.get_env(name).is_some(),
+                    "{exporter} lost {name}, which it exports with"
+                );
+            }
+        }
     }
 
     /// An explicit caller-supplied `PWD` still wins.

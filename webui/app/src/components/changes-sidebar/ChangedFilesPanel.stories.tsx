@@ -65,7 +65,7 @@ export const RangeCommentOpen: Story = {
   render: () =>
     panel(640, {
       initialComment: {
-        quote: '+    const refreshed = await refreshToken(existing.refreshToken, config);',
+        quote: 'const refreshed = await refreshToken(existing.refreshToken, config);',
         where: { path: 'src/auth/oauth2.ts', lines: { from: 16, to: 18 } },
         comment: 'Rotate the refresh token here too, not only on the full auth path.',
       },

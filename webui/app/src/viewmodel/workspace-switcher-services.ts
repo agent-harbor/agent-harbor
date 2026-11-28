@@ -11,7 +11,7 @@
  * Types and pure helpers only (no SolidJS, no API client).
  */
 
-import type { Workspace } from '@agent-harbor/rest-client';
+import type { Workspace, WorkspaceIndexSummary } from '@agent-harbor/rest-client';
 
 import type { LoadTemplates, SubmitWorkspaceTemplate } from './workspace-template-picker-vm';
 
@@ -27,6 +27,11 @@ export interface WorkspaceSwitcherServices {
     loadTemplates: LoadTemplates;
     onSubmit: SubmitWorkspaceTemplate;
   };
+  /**
+   * A workspace's issue and AREQ counts for its row (specs/Workspace-Index.md,
+   * WSIX-AREQ1); absent: the rows show no counters.
+   */
+  loadIndexSummary?: (workspace: Workspace) => Promise<WorkspaceIndexSummary | null>;
 }
 
 /** The workspace shown when no workspace data is loaded (the old navbar's default). */

@@ -5,6 +5,7 @@
 //! Health check commands
 
 pub(crate) mod agents;
+mod automation_host_check;
 mod browser_profiles;
 mod caches;
 pub(crate) use agent_browser_profiles_utils::cookie_check;
@@ -30,6 +31,7 @@ mod screen_capture;
 #[cfg(debug_assertions)]
 pub(crate) mod scripted_grants;
 mod self_test;
+mod snapshot_daemon_check;
 pub mod starting_points;
 pub(crate) mod terminal;
 mod types;
@@ -168,14 +170,16 @@ pub struct HealthArgs {
 
     /// Run only the named registry checks and print their issues.
     ///
-    /// Each id is `desktop`, `daemon` or `proxy-trust`; `all` runs every check.
+    /// Each id is one of `checks::CHECK_IDS` (`desktop`, `daemon`,
+    /// `proxy-trust`, `inbox`, `automation-host`, `snapshot-daemon`); `all`
+    /// runs every check.
     /// With `--json` the output is `{schemaVersion, checks, issues}` and nothing
     /// else, so a caller that needs only the issues receives no account data.
     #[arg(
         long = "checks",
         value_name = "ID,...|all",
         value_parser = parse_checks_arg,
-        help = "Run only the named checks (desktop, daemon, proxy-trust, or all) and print their issues"
+        help = "Run only the named checks (desktop, daemon, proxy-trust, inbox, automation-host, snapshot-daemon, or all) and print their issues"
     )]
     pub(crate) checks: Option<String>,
 
@@ -200,7 +204,7 @@ pub enum HealthCommand {
     /// elsewhere.
     FixScreenRecording(grant_fix::FixGrantArgs),
     /// Restart the Agent Harbor daemon from this build, replacing a daemon of
-    /// another build or one that is not eligible for the desktop grants
+    /// another build (on macOS through launchd)
     /// (`specs/CLI/repo.md` § ah health fix-daemon, decision D4).
     FixDaemon(daemon_fix::FixDaemonArgs),
 }

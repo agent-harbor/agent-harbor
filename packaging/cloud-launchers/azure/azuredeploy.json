@@ -5,7 +5,7 @@
     "_generator": {
       "name": "bicep",
       "version": "0.36",
-      "templateHash": "17505191615858460473"
+      "templateHash": "3249753178154747610"
     },
     "description": "Agent Harbor OSS fleet hub on Azure: one VM from the Community Gallery image, a static public IP, a network security group (TCP 22 from sshCidr, TCP 80 and 443, UDP 9443) and a retained data disk mounted at /var/lib/ah."
   },
@@ -141,6 +141,17 @@
       "metadata": {
         "description": "Absolute path of the operator private key on the hub (custom mode)."
       }
+    },
+    "databaseBackend": {
+      "type": "string",
+      "defaultValue": "sqlite",
+      "allowedValues": [
+        "sqlite",
+        "postgresql"
+      ],
+      "metadata": {
+        "description": "AH_DATABASE_BACKEND: the hub's database, sqlite or postgresql. PostgreSQL needs an instance with at least 8 GiB of RAM (the default settings); on a smaller instance the boot-time selection refuses PostgreSQL and the hub does not start (the refusal is on the serial console)."
+      }
     }
   },
   "variables": {
@@ -182,12 +193,13 @@
     "safeKeyFile": "[if(equals(length(split(parameters('customKeyFile'), variables('unsafeCharsWithSpace'))), 1), parameters('customKeyFile'), string(int('launcher-input-rejected')))]",
     "tlsCoherent": "[and(or(or(or(empty(parameters('publicDomain')), not(empty(parameters('acmeEmail')))), equals(parameters('tlsMode'), 'custom')), equals(parameters('tlsMode'), 'internal-ca')), equals(empty(parameters('customCertificateFile')), empty(parameters('customKeyFile'))))]",
     "checkedTlsMode": "[if(variables('tlsCoherent'), parameters('tlsMode'), string(int('launcher-input-rejected')))]",
+    "checkedDatabaseBackend": "[if(or(equals(parameters('databaseBackend'), 'sqlite'), equals(parameters('databaseBackend'), 'postgresql')), parameters('databaseBackend'), string(int('launcher-input-rejected')))]",
     "publicIpName": "[format('{0}-ip', parameters('vmName'))]",
     "nsgName": "[format('{0}-nsg', parameters('vmName'))]",
     "vnetName": "[format('{0}-vnet', parameters('vmName'))]",
     "nicName": "[format('{0}-nic', parameters('vmName'))]",
     "dataDiskName": "[format('{0}-data', parameters('vmName'))]",
-    "cloudConfigTemplate": "#cloud-config\nwrite_files:\n  - path: /var/lib/ah/bootstrap.json\n    permissions: \"0600\"\n    owner: root:root\n    content: '{\"schema_version\":1,\"vm_id\":\"@@VM_ID@@\",\"tenant_id\":\"self-hosted\",\"project_id\":\"default\",\"creator\":{\"ssh_authorized_key\":\"@@SSH_KEY@@\",\"ssh_from_cidrs\":[\"@@SSH_CIDR@@\"],\"ssh_user\":\"admin\",\"purpose\":\"operator break-glass administration of a self-hosted hub\"},\"enrollment\":{\"server_url\":\"https://127.0.0.1\",\"fleet_url\":\"https://127.0.0.1:9443\",\"server_spiffe_id\":\"spiffe://agent-harbor.local/ah/serve\",\"server_tls_pin_sha256\":\"\",\"method\":\"iid_azure\"}}'\n  - path: /etc/ah/hub-tls.env\n    permissions: \"0600\"\n    owner: root:root\n    content: |\n      AH_TLS_SANS=@@TLS_SANS@@\n  - path: /etc/ah/hub-launcher.env\n    permissions: \"0644\"\n    owner: root:root\n    content: |\n      AH_TLS_MODE=@@TLS_MODE@@\n      AH_PUBLIC_DOMAIN=@@PUBLIC_DOMAIN@@\n      AH_ACME_EMAIL=@@ACME_EMAIL@@\n      AH_TLS_CUSTOM_CERT_FILE=@@CUSTOM_CERT_FILE@@\n      AH_TLS_CUSTOM_KEY_FILE=@@CUSTOM_KEY_FILE@@\nfs_setup:\n  - label: ah-data\n    filesystem: ext4\n    device: /dev/disk/azure/scsi1/lun0\n    partition: none\n"
+    "cloudConfigTemplate": "#cloud-config\nwrite_files:\n  - path: /var/lib/ah/bootstrap.json\n    permissions: \"0600\"\n    owner: root:root\n    content: '{\"schema_version\":1,\"vm_id\":\"@@VM_ID@@\",\"tenant_id\":\"self-hosted\",\"project_id\":\"default\",\"creator\":{\"ssh_authorized_key\":\"@@SSH_KEY@@\",\"ssh_from_cidrs\":[\"@@SSH_CIDR@@\"],\"ssh_user\":\"admin\",\"purpose\":\"operator break-glass administration of a self-hosted hub\"},\"enrollment\":{\"server_url\":\"https://127.0.0.1\",\"fleet_url\":\"https://127.0.0.1:9443\",\"server_spiffe_id\":\"spiffe://agent-harbor.local/ah/serve\",\"server_tls_pin_sha256\":\"\",\"method\":\"iid_azure\"}}'\n  - path: /etc/ah/hub-tls.env\n    permissions: \"0600\"\n    owner: root:root\n    content: |\n      AH_TLS_SANS=@@TLS_SANS@@\n  - path: /etc/ah/hub-launcher.env\n    permissions: \"0644\"\n    owner: root:root\n    content: |\n      AH_TLS_MODE=@@TLS_MODE@@\n      AH_PUBLIC_DOMAIN=@@PUBLIC_DOMAIN@@\n      AH_ACME_EMAIL=@@ACME_EMAIL@@\n      AH_TLS_CUSTOM_CERT_FILE=@@CUSTOM_CERT_FILE@@\n      AH_TLS_CUSTOM_KEY_FILE=@@CUSTOM_KEY_FILE@@\n      AH_DATABASE_BACKEND=@@DATABASE_BACKEND@@\nfs_setup:\n  - label: ah-data\n    filesystem: ext4\n    device: /dev/disk/azure/scsi1/lun0\n    partition: none\n"
   },
   "resources": [
     {
@@ -378,7 +390,7 @@
         "osProfile": {
           "computerName": "[take(parameters('vmName'), 15)]",
           "adminUsername": "[parameters('adminUser')]",
-          "customData": "[base64(replace(replace(replace(replace(replace(replace(replace(replace(replace(variables('cloudConfigTemplate'), '@@VM_ID@@', variables('safeVmName')), '@@SSH_KEY@@', variables('safeSshKey')), '@@SSH_CIDR@@', variables('safeSshCidr')), '@@TLS_SANS@@', if(empty(parameters('tlsExtraSans')), reference(resourceId('Microsoft.Network/publicIPAddresses', variables('publicIpName')), '2023-11-01').ipAddress, format('{0},{1}', reference(resourceId('Microsoft.Network/publicIPAddresses', variables('publicIpName')), '2023-11-01').ipAddress, variables('safeExtraSans')))), '@@TLS_MODE@@', variables('checkedTlsMode')), '@@PUBLIC_DOMAIN@@', variables('safePublicDomain')), '@@ACME_EMAIL@@', variables('safeAcmeEmail')), '@@CUSTOM_CERT_FILE@@', variables('safeCertFile')), '@@CUSTOM_KEY_FILE@@', variables('safeKeyFile')))]",
+          "customData": "[base64(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(variables('cloudConfigTemplate'), '@@VM_ID@@', variables('safeVmName')), '@@SSH_KEY@@', variables('safeSshKey')), '@@SSH_CIDR@@', variables('safeSshCidr')), '@@TLS_SANS@@', if(empty(parameters('tlsExtraSans')), reference(resourceId('Microsoft.Network/publicIPAddresses', variables('publicIpName')), '2023-11-01').ipAddress, format('{0},{1}', reference(resourceId('Microsoft.Network/publicIPAddresses', variables('publicIpName')), '2023-11-01').ipAddress, variables('safeExtraSans')))), '@@TLS_MODE@@', variables('checkedTlsMode')), '@@PUBLIC_DOMAIN@@', variables('safePublicDomain')), '@@ACME_EMAIL@@', variables('safeAcmeEmail')), '@@CUSTOM_CERT_FILE@@', variables('safeCertFile')), '@@CUSTOM_KEY_FILE@@', variables('safeKeyFile')), '@@DATABASE_BACKEND@@', variables('checkedDatabaseBackend')))]",
           "linuxConfiguration": {
             "disablePasswordAuthentication": true,
             "provisionVMAgent": true,

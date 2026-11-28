@@ -13,7 +13,7 @@ This test is the next Linux-verifiable M6 Incus package-manager workload
 proof. It is scoped to the core APK/apk upgrade path only.
 
 The proof uses real version N and N+1 `.apk` packages for
-`agent-harbor-fs` and `agent-harbor-cli` built from the production nFPM
+`agent-harbor-fs`, `agent-harbor-ai-tools` and `agent-harbor` built from the production nFPM
 manifests. The Incus guest installs and upgrades those packages with real
 `apk add --allow-untrusted`, runs the real daemon handoff path, and uses
 the existing `guest-apk-upgrade-driver.sh` assertions for packaged
@@ -141,3 +141,19 @@ macOS package workloads, Windows package workloads, Linux package release-gate
 integration, AppImage auto-update, non-Docker portable/AppImage platform
 coverage, broader package-manager/container/VM rollback coverage, or full
 M6/M7 completion.
+
+## The Package Set
+
+Since BPP-M2p (`specs/Packaging.md` § Package Hierarchy, PKG-AREQ10) the
+package that carries `ah` and its activation is `agent-harbor`, which depends
+on `agent-harbor-fs` and `agent-harbor-ai-tools` of its own version; the
+retired CLI-only package this proof installed before is no longer built. The
+runner expands each production nFPM config with `nfpm-package-set.py`. The
+`ah`, snapshot daemon, AgentHarborFS and proxy binaries are the real portable
+builds. Every other payload is a stand-in: Appium, `oq`, the AI tools (unless
+this proof stages its own versioned AI-tools payloads), and a stub Electron app
+that nothing in the guest starts. Every dependency on a distribution package
+except `tmux` and `fuse3` is left out, so the guest needs nothing the prepared
+base images do not carry. The Electron libraries and the desktop stack are
+checked by `tests/nfpm_package_relations_test.py` and the release's repository
+installs, not here.

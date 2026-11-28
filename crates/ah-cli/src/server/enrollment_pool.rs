@@ -244,6 +244,12 @@ pub trait Connector: Send + Sync + 'static {
     /// connection (after a successful `Hello`) or an error describing
     /// why the attempt failed. The pool turns errors into a backoff
     /// wait and retries.
+    ///
+    /// An implementation need not bound itself: the pool abandons a call that
+    /// overruns [`PoolConfig::connect_timeout`] and treats it as a failed
+    /// attempt. The call is therefore cancelled at an await point, so anything
+    /// an implementation persists before the dial (an SVID redeemed from a
+    /// bootstrap JWT, say) must be safe to find already there on the retry.
     async fn connect(&self, entry: &EnrollmentEntry) -> Result<quinn::Connection>;
 
     /// Returns `true` if the most recent connect failure was a
@@ -516,11 +522,38 @@ pub struct PoolConfig {
     /// 60 s, not every second. Production uses the schedule's cap
     /// ([`DEFAULT_STABLE_CONNECTION`]).
     pub stable_connection: Duration,
+    /// How long one [`Connector::connect`] may take before the supervisor
+    /// abandons it and backs off ([`DEFAULT_CONNECT_TIMEOUT`]).
+    ///
+    /// Without this the dial is only as bounded as the connector it was given,
+    /// and an unanswered QUIC handshake is not bounded at all: TLS 1.3 has no
+    /// deadline of its own, so a server that receives the client's packets and
+    /// never replies leaves the dial pending for as long as it is polled. The
+    /// §6.7.1 reconnect schedule lives *after* that await, so a dial that
+    /// never returns is not retried, is never reported as an error, and leaves
+    /// the enrollment `Connecting` for good — observed on the M13 two-machine
+    /// gate, where host B sat on `attempt=1` for 180 s. The supervisor owes its
+    /// own loop that liveness and does not delegate it to the connector.
+    pub connect_timeout: Duration,
 }
 
 /// A connection that lived this long is a healthy one: the §6.7.1 schedule
 /// starts over after it.
 pub const DEFAULT_STABLE_CONNECTION: Duration = Duration::from_secs(60);
+
+/// How long one dial may take (see [`PoolConfig::connect_timeout`]).
+///
+/// 30 s, which is what `ah enroll --connect-timeout` has always defaulted to
+/// for the same operation (`crate::agent::enroll`), so the two paths abandon
+/// an unanswered handshake at the same point. It is comfortably under the
+/// reconnect schedule's 60 s cap, so the retry cadence stays the schedule's
+/// and not the timeout's, and comfortably over a real dial: loading the
+/// identity, resolving the address and a WAN handshake take well under a
+/// second (the `Hello` round trip comes after the dial, outside this bound).
+/// The handshake itself is bounded separately, and the production pools
+/// widen this bound to cover a longer configured handshake bound
+/// (`production_connector::connect_timeout_covering`).
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl PoolConfig {
     pub fn new(connector: Arc<dyn Connector>) -> Self {
@@ -532,6 +565,7 @@ impl PoolConfig {
             remint_backoff: BackoffPolicy::production(),
             account_limits: None,
             stable_connection: DEFAULT_STABLE_CONNECTION,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
         }
     }
 
@@ -568,6 +602,13 @@ impl PoolConfig {
     /// Override the rate limit applied to [`PoolConfig::remint`].
     pub fn with_remint_backoff(mut self, remint_backoff: BackoffPolicy) -> Self {
         self.remint_backoff = remint_backoff;
+        self
+    }
+
+    /// Override how long one dial may take before it is abandoned (see
+    /// [`PoolConfig::connect_timeout`]).
+    pub fn with_connect_timeout(mut self, connect_timeout: Duration) -> Self {
+        self.connect_timeout = connect_timeout;
         self
     }
 }
@@ -1386,7 +1427,50 @@ async fn run_enrollment_task(
         }
         log_connect_attempt(&name, &entry, episode_attempt, !connect_reported);
         connect_reported = true;
-        match config.connector.connect(&entry).await {
+        // The dial is bounded here rather than inside any one connector: the
+        // supervisor's own liveness is its business, and the trait cannot
+        // promise that an injected connector returns. A dial that overruns is
+        // an ordinary failed attempt — `Lost`, a recorded error, a step along
+        // the §6.7.1 schedule — and not a terminal one: nothing about a silent
+        // peer says this identity is refused. It is deliberately not routed
+        // through the `Err` arm below, because that arm consults
+        // `last_error_is_revoked()`, which a timeout did not set and a
+        // previous attempt may have.
+        let dialed =
+            match tokio::time::timeout(config.connect_timeout, config.connector.connect(&entry))
+                .await
+            {
+                Ok(dialed) => dialed,
+                Err(_elapsed) => {
+                    let reason = format!(
+                        "QUIC connect to {} did not complete within {:?}",
+                        entry.remote_server, config.connect_timeout
+                    );
+                    warn!(
+                        component = "ah-enrollment-pool",
+                        enrollment = %name,
+                        remote_server = %entry.remote_server,
+                        timeout_secs = config.connect_timeout.as_secs_f64(),
+                        attempt = episode_attempt,
+                        "connect attempt timed out; will back off"
+                    );
+                    {
+                        let mut s = status.write().await;
+                        // A pause that landed during the dial is the operator's
+                        // decision and outranks this task's view of the
+                        // connection, as in the renewal-refused arm above.
+                        if !matches!(s.state, RuntimeState::Paused) {
+                            s.state = RuntimeState::Lost;
+                        }
+                        s.record_error(reason);
+                        s.reconnect_attempts = s.reconnect_attempts.saturating_add(1);
+                    }
+                    attempt = attempt.saturating_add(1);
+                    back_off_before_next_attempt(&config, attempt, &status, &notify_reload).await;
+                    continue;
+                }
+            };
+        match dialed {
             Ok(conn) => {
                 let stable_id = conn.stable_id();
                 {
@@ -3443,6 +3527,78 @@ pub mod production_connector {
     /// QUIC's idle timeout: an executor hung for six hours.
     pub const QUIC_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+    /// The setting that changes [`QUIC_HANDSHAKE_TIMEOUT`] machine-wide
+    /// (specs/Configuration.md, `network.quic-handshake-timeout`).
+    pub const QUIC_HANDSHAKE_TIMEOUT_POINTER: &str = "/network/quic-handshake-timeout";
+
+    /// The longest handshake bound the setting may give: an hour, well under
+    /// the executor control transport's six-hour QUIC idle timeout, which
+    /// would otherwise fail the dial first (and unlogged), and far from the
+    /// values a deadline cannot be computed for, which `tokio::time::timeout`
+    /// treats as no deadline at all.
+    pub const MAX_QUIC_HANDSHAKE_TIMEOUT: std::time::Duration =
+        std::time::Duration::from_secs(3600);
+
+    /// The handshake bound `config` sets, else [`QUIC_HANDSHAKE_TIMEOUT`].
+    ///
+    /// The value is a duration in the configuration syntax (`20s`, `1m`, a
+    /// bare number of seconds), and must be positive. One that is not is
+    /// logged as an error and the default kept, as the daemon treats its
+    /// other malformed host keys; one above [`MAX_QUIC_HANDSHAKE_TIMEOUT`] is
+    /// logged and capped. A typo never leaves a dial unbounded.
+    pub fn handshake_timeout_from(config: &serde_json::Value) -> std::time::Duration {
+        let Some(raw) = config.pointer(QUIC_HANDSHAKE_TIMEOUT_POINTER) else {
+            return QUIC_HANDSHAKE_TIMEOUT;
+        };
+        let parsed = match raw {
+            serde_json::Value::String(text) => {
+                ah_config_types::duration::parse_config_duration(text)
+                    .map_err(|error| error.to_string())
+            }
+            serde_json::Value::Number(number) => number
+                .as_u64()
+                .map(std::time::Duration::from_secs)
+                .ok_or_else(|| "not a whole number of seconds".to_string()),
+            _ => Err("not a duration".to_string()),
+        };
+        match parsed {
+            Ok(timeout) if timeout > MAX_QUIC_HANDSHAKE_TIMEOUT => {
+                tracing::error!(
+                    component = "ah-enrollment-pool",
+                    key = "network.quic-handshake-timeout",
+                    value = %raw,
+                    max_ms = u64::try_from(MAX_QUIC_HANDSHAKE_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
+                    "capping a QUIC handshake timeout longer than its maximum"
+                );
+                MAX_QUIC_HANDSHAKE_TIMEOUT
+            }
+            Ok(timeout) if !timeout.is_zero() => timeout,
+            outcome => {
+                let reason = outcome.err().unwrap_or_else(|| "must be positive".to_string());
+                tracing::error!(
+                    component = "ah-enrollment-pool",
+                    key = "network.quic-handshake-timeout",
+                    value = %raw,
+                    reason = %reason,
+                    default_ms = u64::try_from(QUIC_HANDSHAKE_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
+                    "ignoring an invalid QUIC handshake timeout; the default stands"
+                );
+                QUIC_HANDSHAKE_TIMEOUT
+            }
+        }
+    }
+
+    /// The whole-dial bound ([`PoolConfig::connect_timeout`]) a handshake
+    /// bound of `handshake` needs: at least [`DEFAULT_CONNECT_TIMEOUT`], and
+    /// 15 s longer than the handshake for the work a dial does before it
+    /// (loading the identity, redeeming a bootstrap token, resolving the
+    /// address), so an unanswered handshake usually fails at its own bound
+    /// and is the one logged (`executor_handshake_timed_out`). A dial whose
+    /// earlier steps are slow can still reach this bound first.
+    pub fn connect_timeout_covering(handshake: std::time::Duration) -> std::time::Duration {
+        DEFAULT_CONNECT_TIMEOUT.max(handshake.saturating_add(std::time::Duration::from_secs(15)))
+    }
+
     /// Await a QUIC handshake for at most `timeout`. A handshake that gets no
     /// answer in time fails, so the caller retries it, and is logged at WARN
     /// (`executor_handshake_timed_out`) with the address that was dialed.
@@ -3487,14 +3643,39 @@ pub mod production_connector {
         /// closed, leaked a UDP socket per reconnect until a host ran out of
         /// ephemeral ports (issues/2026-11-14-the-enrollment-pool-leaks-a-quic-udp-socket-per-reconnect.org).
         endpoint: std::sync::Mutex<Option<Endpoint>>,
+        /// How long one QUIC handshake may take ([`QUIC_HANDSHAKE_TIMEOUT`]
+        /// unless configured).
+        handshake_timeout: std::time::Duration,
     }
 
     impl ProductionConnector {
+        /// A connector with the default handshake bound.
         pub fn new() -> Self {
+            Self::with_handshake_timeout(QUIC_HANDSHAKE_TIMEOUT)
+        }
+
+        /// A connector whose handshakes give up after `handshake_timeout`.
+        pub fn with_handshake_timeout(handshake_timeout: std::time::Duration) -> Self {
             Self {
                 last_revoked: AtomicBool::new(false),
                 endpoint: std::sync::Mutex::new(None),
+                handshake_timeout,
             }
+        }
+
+        /// A connector with the handshake bound this host configures
+        /// (`network.quic-handshake-timeout`, from the host's own layers:
+        /// system, user, environment; never a workspace's). Read once, when
+        /// the daemon builds its pool, so a change takes a daemon restart.
+        pub fn from_host_configuration() -> Self {
+            Self::with_handshake_timeout(handshake_timeout_from(
+                &crate::server::executor_workspace::host_configuration(),
+            ))
+        }
+
+        /// The bound this connector puts on each handshake.
+        pub fn handshake_timeout(&self) -> std::time::Duration {
+            self.handshake_timeout
         }
 
         /// The shared client endpoint, bound on first use. A bind failure is
@@ -3554,7 +3735,7 @@ pub mod production_connector {
             };
             bounded_handshake(
                 connecting,
-                QUIC_HANDSHAKE_TIMEOUT,
+                self.handshake_timeout,
                 enrollment,
                 &addr.to_string(),
             )
@@ -4510,6 +4691,87 @@ pub mod production_connector {
             assert!(
                 format!("{error:#}").contains("timed out"),
                 "the error says the handshake timed out: {error:#}"
+            );
+            assert!(
+                elapsed >= bound && elapsed < Duration::from_secs(5),
+                "{elapsed:?}"
+            );
+            drop(silent);
+        }
+
+        /// `network.quic-handshake-timeout` changes the bound; an absent,
+        /// malformed or zero value keeps the 15 s default.
+        #[test]
+        fn the_handshake_bound_is_the_configured_one_or_15_seconds() {
+            use super::{QUIC_HANDSHAKE_TIMEOUT, handshake_timeout_from};
+            use serde_json::json;
+            let set = |value: serde_json::Value| {
+                handshake_timeout_from(&json!({"network": {"quic-handshake-timeout": value}}))
+            };
+            assert_eq!(QUIC_HANDSHAKE_TIMEOUT, Duration::from_secs(15));
+            assert_eq!(handshake_timeout_from(&json!({})), QUIC_HANDSHAKE_TIMEOUT);
+            assert_eq!(
+                handshake_timeout_from(&serde_json::Value::Null),
+                QUIC_HANDSHAKE_TIMEOUT
+            );
+            assert_eq!(set(json!("40s")), Duration::from_secs(40));
+            assert_eq!(set(json!("2m")), Duration::from_secs(120));
+            assert_eq!(set(json!(5)), Duration::from_secs(5));
+            for invalid in [json!("0s"), json!(0), json!("soon"), json!(-3), json!(true)] {
+                assert_eq!(set(invalid.clone()), QUIC_HANDSHAKE_TIMEOUT, "{invalid}");
+            }
+            // Too long to be meant, or to be computed as a deadline: capped.
+            for huge in [json!("2h"), json!(9_999_999_999_999u64)] {
+                assert_eq!(
+                    set(huge.clone()),
+                    super::MAX_QUIC_HANDSHAKE_TIMEOUT,
+                    "{huge}"
+                );
+            }
+            assert_eq!(set(json!("1h")), Duration::from_secs(3600));
+        }
+
+        /// The whole dial outlasts the handshake, so a long configured bound
+        /// is not cut short by the pool's own timeout.
+        #[test]
+        fn the_dial_bound_covers_a_long_handshake_bound() {
+            use super::connect_timeout_covering;
+            use crate::server::enrollment_pool::DEFAULT_CONNECT_TIMEOUT;
+            assert_eq!(
+                connect_timeout_covering(Duration::from_secs(15)),
+                DEFAULT_CONNECT_TIMEOUT
+            );
+            assert!(connect_timeout_covering(Duration::from_secs(60)) > Duration::from_secs(60));
+        }
+
+        /// The connector dials with the bound it was built with, so a
+        /// configured bound is the one an unanswered handshake fails at.
+        #[tokio::test]
+        async fn the_connector_fails_an_unanswered_handshake_at_its_configured_bound() {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            let silent = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind a silent socket");
+            let addr = silent.local_addr().unwrap();
+            let crypto = rustls::ClientConfig::builder()
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth();
+            let client = quinn::ClientConfig::new(Arc::new(
+                quinn::crypto::rustls::QuicClientConfig::try_from(crypto).expect("client config"),
+            ));
+            let bound = Duration::from_millis(400);
+            let connector = super::ProductionConnector::with_handshake_timeout(bound);
+            assert_eq!(connector.handshake_timeout(), bound);
+            let started = Instant::now();
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(10),
+                connector.dial(client, addr, "localhost", "test-enrollment"),
+            )
+            .await
+            .expect("the dial is bounded by the configured handshake bound");
+            let elapsed = started.elapsed();
+            let error = outcome.expect_err("an unanswered handshake fails");
+            assert!(
+                format!("{error:#}").contains("timed out after 400 ms"),
+                "{error:#}"
             );
             assert!(
                 elapsed >= bound && elapsed < Duration::from_secs(5),

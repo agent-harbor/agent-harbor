@@ -64,8 +64,8 @@ describe('getPortalNavSections', () => {
     expect(itemNames).toContain('Credentials');
     expect(itemNames).toContain('Documentation');
 
-    // Billing item in core section requires 'billing', so it should be filtered out
-    expect(itemNames).not.toContain('Billing');
+    // The Invoices page requires 'billing', so it is filtered out
+    expect(itemNames).not.toContain('Invoices');
 
     // Platform sections should not appear
     const sectionTitles = sections.map(s => s.title);
@@ -85,7 +85,7 @@ describe('getPortalNavSections', () => {
     const orgSection = sections.find(s => s.title === 'Organization');
     expect(orgSection).toBeDefined();
     const orgItemNames = orgSection!.items.map(i => i.name);
-    expect(orgItemNames).toContain('Team');
+    expect(orgItemNames).toContain('Members');
     expect(orgItemNames).toContain('Settings');
 
     // Billing is independent from the executor section.
@@ -93,7 +93,17 @@ describe('getPortalNavSections', () => {
     expect(billingSection).toBeDefined();
     const billingItemNames = billingSection!.items.map(i => i.name);
     expect(billingItemNames).toContain('Subscription');
+    expect(billingItemNames).toContain('Invoices');
     expect(billingItemNames).not.toContain('Executors');
+  });
+
+  it('repeats no label in the section row: no tab shares a name with another or with a group', () => {
+    const sections = getPortalNavSections({ ...ALL_TRUE, orgAccess: true });
+    const labels = [
+      ...sections.flatMap(section => (section.title ? [section.title] : [])),
+      ...sections.flatMap(section => section.items.map(item => item.name)),
+    ];
+    expect(new Set(labels).size).toBe(labels.length);
   });
 
   it('includes all items when all capabilities are true', () => {
@@ -103,8 +113,8 @@ describe('getPortalNavSections', () => {
     const allNames = allItems.map(i => i.name);
 
     expect(allNames).toContain('Dashboard');
-    expect(allNames).toContain('Billing');
-    expect(allNames).toContain('Team');
+    expect(allNames).toContain('Invoices');
+    expect(allNames).toContain('Members');
     expect(allNames).toContain('Settings');
     expect(allNames).toContain('Subscription');
     expect(allNames).toContain('Executors');
@@ -159,7 +169,8 @@ describe('getAdminNavSections', () => {
     expect(itemNames).toContain('Dashboard');
     expect(itemNames).toContain('Tenants');
     expect(itemNames).toContain('Audit Logs');
-    expect(itemNames).toContain('Settings');
+    // No admin Settings page: its form saved nothing (portal-and-admin PORT-5b).
+    expect(itemNames).not.toContain('Settings');
   });
 
   it('includes Platform section when billing is true', () => {
@@ -239,11 +250,11 @@ describe('home screen portal navigation (AL46, AL47)', () => {
       '/portal/usage',
       '/portal/docs',
       '/portal/support',
-      '/portal/billing',
       '/portal/team',
       '/portal/team-management',
       '/portal/settings',
       '/portal/executors',
+      '/portal/billing',
       '/portal/subscription',
       '/portal/marketplace',
     ]);

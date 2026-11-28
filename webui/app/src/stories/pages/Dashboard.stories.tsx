@@ -5,21 +5,22 @@
  * Dashboard page stories (specs/WebUI-Testing-Architecture.md, WTA-AREQ5 and
  * WTA-AREQ9). Every story renders the production `DashboardPageView` driven by
  * the production `createDashboardPageVM`, in the production `AppFrame`, over fake
- * services and fixture contexts (`dashboard-mock-services.ts`). A story declares
+ * services and fixture contexts (`stand-ins/dashboard.ts`). A story declares
  * no component and no layout: a variant is a fixture.
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 
-import { AppFrame } from '../../components/layout/AppFrame';
 import { createDashboardPageVM } from '../../pages/dashboard/dashboard-page-vm';
 import { DashboardPageView } from '../../pages/dashboard/DashboardPageView';
+import { AppPageFrame } from '../app-page-frame';
 import { StorybookProviders } from '../MockProviders';
 import {
   createMockDashboardServices,
   defaultDashboardFixture,
   type DashboardFixture,
-} from './dashboard-mock-services';
+} from '../../stand-ins/dashboard';
+import { standInServices } from '../../stand-ins';
 
 const meta = {
   title: 'Pages/Dashboard',
@@ -34,14 +35,23 @@ type Story = StoryObj<typeof meta>;
 function page(fixture: DashboardFixture) {
   return (
     <StorybookProviders sessions={fixture.sessions} drafts={fixture.drafts}>
-      <AppFrame>
-        <DashboardPageView vm={createDashboardPageVM(createMockDashboardServices(fixture))} />
-      </AppFrame>
+      {/* The dashboard routes render the app's Navbar above the page (DASH-1). */}
+      <AppPageFrame title="Dashboard">
+        <DashboardPageView
+          vm={createDashboardPageVM(standInServices(createMockDashboardServices(fixture)))}
+        />
+      </AppPageFrame>
     </StorybookProviders>
   );
 }
 
-/** The dashboard as the operator reviews it: a draft, and sessions in several states. */
+/**
+ * The dashboard as the operator reviews it: a draft, and sessions in several
+ * states. Its bottom row is the home and task pages' one-line status bar
+ * (TDP-AREQ21; operator, 2026-11-21): the inbox's bell and Next, New
+ * conversation and All shortcuts at the left, the focused element's hints at
+ * the right.
+ */
 export const Default: Story = { render: () => page(defaultDashboardFixture()) };
 
 /** Nothing yet: no draft and no session. */

@@ -30,8 +30,9 @@
 //!   person, a manager or anonymous input.
 //!
 //! Persisting the instruction before delivery, consuming it at most once and
-//! reconciling an ambiguous delivery are milestone M3's later deliverable;
-//! this module defines the record they persist.
+//! reconciling an ambiguous delivery (§5 SS-12) happen in the obligation
+//! store; this module defines the record it persists, and
+//! [`super::InstructionDeliveryState`] what became of it.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;

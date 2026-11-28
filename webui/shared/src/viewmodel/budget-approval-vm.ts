@@ -10,11 +10,16 @@
  * card say, the top-ups they offer, the custom top-up grammar, and what a
  * refused approval tells the operator.
  *
- * No dollar figure derived from API prices is formatted here
- * (specs/WebUI-PRD.md § WUI-AREQ1): a USD ceiling is shown as how much of it
- * is used, the breakdown in tokens and in shares of the window, and the
- * cache as time left. Dollars appear only as the top-up the operator
- * authorizes ("Approve +$10"), which is a budget amount, not a cost.
+ * Money follows specs/WebUI-PRD.md § WUI-AREQ1 (the operator's decision for
+ * this card, 2026-11-25: "Subscription-equiv. $"): the details give the
+ * window's spend as the real (subscription-equivalent) cost and, labelled, its
+ * API-equivalent cost, with the cost popup's labels and tooltips
+ * (`cost-figures`). The budget's spend is counted at API rates only, so the
+ * real figure says it is not known instead of guessing, and no saving is
+ * shown. The top-ups the operator authorizes ("Approve +$10") are budget
+ * amounts in the ceiling's unit. A USD ceiling is otherwise shown as how much
+ * of it is used, the breakdown in tokens and in shares of the window, and the
+ * cache as time left.
  *
  * Pure TypeScript with no framework imports, like the other view models.
  */
@@ -30,6 +35,13 @@ import type {
   SpendApprovalRefusal,
   SpendTopUpGap,
 } from '@agent-harbor/rest-client';
+
+import {
+  API_EQUIVALENT_LABEL,
+  API_EQUIVALENT_TOOLTIP,
+  REAL_COST_TOOLTIP,
+  formatMicroUsd,
+} from './cost-figures';
 
 const MICRODOLLARS_PER_DOLLAR = 1_000_000;
 
@@ -101,6 +113,54 @@ export function budgetHeadline(pause: BudgetPauseState): string {
     return `${what}: ${formatTokens(pause.spentValue)} of ${formatTokens(pause.limitValue)} tokens used`;
   }
   return `${what}: ${usedPercent(pause)}% used`;
+}
+
+/** A money row of the card's details: the figure's name, the figure and what it is. */
+export interface BudgetMoneyRow {
+  key: 'real' | 'api-equivalent';
+  /** `Real cost` or `API-equivalent cost`, as the cost popup names them. */
+  label: string;
+  value: string;
+  /** The name's tooltip, the cost popup's. */
+  title: string;
+}
+
+/**
+ * The tripped window's spend in money (WUI-AREQ1): the real cost, which the
+ * budget does not carry (its spend and ceilings are API-equivalent dollars,
+ * specs/Spend-Circuit-Breakers.md `subscription_accounting`), so it says so,
+ * then the API-equivalent cost, labelled: the ceiling's spent amount for a USD
+ * ceiling, else the priced turns' cost when the item carries the spend.
+ */
+export function budgetSpendRows(
+  pause: BudgetPauseState,
+  spend: InboxBudgetSpend | undefined,
+): BudgetMoneyRow[] {
+  let api: string;
+  if (pause.unit === 'usd') {
+    api = `${formatMicroUsd(pause.spentValue)} of the ${formatMicroUsd(pause.limitValue)} ceiling`;
+  } else if (spend) {
+    const unpriced = spend.unpricedTurns;
+    api = `${formatMicroUsd(spend.costMicrodollars)}${
+      unpriced > 0 ? ` (${unpriced} turn${unpriced === 1 ? '' : 's'} not priced)` : ''
+    }`;
+  } else {
+    return [];
+  }
+  return [
+    {
+      key: 'real',
+      label: 'Real cost',
+      value: 'not known: the budget counts its spend at API rates',
+      title: REAL_COST_TOOLTIP,
+    },
+    {
+      key: 'api-equivalent',
+      label: `${API_EQUIVALENT_LABEL} cost`,
+      value: api,
+      title: API_EQUIVALENT_TOOLTIP,
+    },
+  ];
 }
 
 /** One row of the card's token breakdown. */
@@ -523,17 +583,22 @@ export function refusalMessage(
       };
     case 'spend_top_up_invalid':
       // The server's detail quotes the window's spend in the ceiling's unit
-      // ("$10.04 spent leaves a ceiling of …"). For a USD ceiling that is a
-      // dollar figure derived from API prices, which the card never shows
-      // (specs/WebUI-PRD.md § WUI-AREQ1), so a USD refusal is explained
-      // without it. A token ceiling's detail is in tokens and is shown.
-      return request.unit === 'usd'
-        ? {
-            title:
-              'This top-up does not resume the session: the raised ceiling is still at or below what the window has used. Approve a larger top-up.',
-            refresh: false,
-          }
-        : { ...base, title: 'This top-up does not resume the session.', refresh: false };
+      // ("$10.04 spent leaves a ceiling of …"). For a USD ceiling those are
+      // API-equivalent dollars, which the card shows labelled as such
+      // (specs/WebUI-PRD.md § WUI-AREQ1). A token ceiling's detail is in tokens.
+      return {
+        ...(refusal.detail
+          ? {
+              detail:
+                request.unit === 'usd'
+                  ? `${API_EQUIVALENT_LABEL} dollars: ${refusal.detail}`
+                  : refusal.detail,
+            }
+          : {}),
+        title:
+          'This top-up does not resume the session: the raised ceiling is still at or below what the window has used. Approve a larger top-up.',
+        refresh: false,
+      };
     case 'spend_ancestor_top_up_required': {
       const ancestors = ancestorTopUpFields(refusal.topUpGaps ?? []);
       return {

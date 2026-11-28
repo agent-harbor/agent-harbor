@@ -726,6 +726,9 @@ impl AgentStatusArgs {
             }
             // A hop carrier, folded into its usage record before storage.
             SessionEvent::LlmUsageTiming(_) => {}
+            // The derived prevented-halts level (PHM-AREQ1): a display fact, not
+            // a timeline entry this listing prints.
+            SessionEvent::PreventedHalts(_) => {}
             SessionEvent::AgentSessionReport(e) => {
                 let timestamp = format_timestamp(e.timestamp / 1000);
                 println!(

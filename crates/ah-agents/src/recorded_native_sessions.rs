@@ -89,6 +89,8 @@ pub fn ledger_agent_name(agent: &AgentType) -> Option<&'static str> {
         AgentType::Windsurf => "windsurf",
         AgentType::Zed => "zed",
         AgentType::Muse => "muse",
+        AgentType::Zcode => "zcode",
+        AgentType::MinimaxCode => "minimax-code",
         AgentType::MockAgent | AgentType::Unknown(_) => return None,
     })
 }

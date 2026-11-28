@@ -1734,11 +1734,13 @@ impl CredentialsArgs {
                             login_username,
                             "AH_SERVICE_LOGIN_USERNAME",
                             "Service login username: ",
+                            LoginField::Username,
                         )?,
                         password: resolve_login_field(
                             login_password,
                             "AH_SERVICE_LOGIN_PASSWORD",
                             "Service login password: ",
+                            LoginField::Password,
                         )?,
                     };
                     return crate::credentials::refresh::run_service_refresh(
@@ -1767,7 +1769,7 @@ impl CredentialsArgs {
                                 "--remote requires --executor-url or AH_EXECUTOR_REFRESH_URL"
                             )
                         })?;
-                    let bearer = std::env::var("AH_PLATFORM_TOKEN").ok();
+                    let bearer = ah_proc_contain::server_secrets::var("AH_PLATFORM_TOKEN").ok();
                     let endpoint = crate::credentials::remote_refresh::HttpExecutorEndpoint::new(
                         executor_id.clone(),
                         base_url,
@@ -1978,14 +1980,10 @@ async fn run_twofa_command(
             let passphrase = resolve_vault_passphrase(vault_passphrase)?;
             let seed = match secret {
                 Some(s) => s,
-                None => match std::env::var("AH_TOTP_SECRET") {
+                None => match ah_proc_contain::server_secrets::var("AH_TOTP_SECRET") {
                     Ok(v) if !v.is_empty() => v,
                     _ => {
-                        eprint!("TOTP seed (Base32): ");
-                        std::io::stderr().flush()?;
-                        let mut buf = String::new();
-                        std::io::stdin().read_line(&mut buf)?;
-                        buf.trim().to_string()
+                        prompt_secret_text("TOTP seed (Base32): ", "TOTP seed")?.trim().to_string()
                     }
                 },
             };
@@ -2077,7 +2075,8 @@ async fn run_twofa_command(
             Ok(())
         }
         TwofaCommands::List { account } => {
-            let passphrase = std::env::var("AH_VAULT_PASSPHRASE").unwrap_or_default();
+            let passphrase =
+                ah_proc_contain::server_secrets::var("AH_VAULT_PASSPHRASE").unwrap_or_default();
             let store = VaultTwoFactorStore::new(config.clone(), passphrase);
             let factors =
                 store.list(&account).await.map_err(|e| anyhow::anyhow!("list factors: {e}"))?;
@@ -2114,7 +2113,8 @@ async fn run_twofa_command(
             Ok(())
         }
         TwofaCommands::Remove { account, label } => {
-            let passphrase = std::env::var("AH_VAULT_PASSPHRASE").unwrap_or_default();
+            let passphrase =
+                ah_proc_contain::server_secrets::var("AH_VAULT_PASSPHRASE").unwrap_or_default();
             let store = VaultTwoFactorStore::new(config.clone(), passphrase);
             let removed = store
                 .remove(&account, &label)
@@ -2739,16 +2739,16 @@ fn resolve_recovery_key(provided: Option<String>) -> Result<String> {
     if let Some(p) = provided {
         return Ok(p);
     }
-    if let Ok(v) = std::env::var("AH_VAULT_RECOVERY_KEY") {
+    if let Ok(v) = ah_proc_contain::server_secrets::var("AH_VAULT_RECOVERY_KEY") {
         if !v.is_empty() {
             return Ok(v);
         }
     }
-    eprint!("Recovery key (Emergency Kit): ");
-    std::io::stderr().flush()?;
-    let mut buf = String::new();
-    std::io::stdin().read_line(&mut buf)?;
-    Ok(buf.trim().to_string())
+    Ok(
+        prompt_secret_text("Recovery key (Emergency Kit): ", "recovery key")?
+            .trim()
+            .to_string(),
+    )
 }
 
 /// Parse a coarse duration like `15m`, `1h`, `30s`, or a bare number of seconds.
@@ -3001,22 +3001,31 @@ fn resolve_service_secret(secret: Option<String>, secret_file: Option<PathBuf>) 
             .map_err(|e| anyhow::anyhow!("read secret file {}: {e}", path.display()))?;
         return Ok(raw.trim_end_matches(['\n', '\r']).to_string());
     }
-    if let Ok(v) = std::env::var("AH_SERVICE_SECRET") {
+    if let Ok(v) = ah_proc_contain::server_secrets::var("AH_SERVICE_SECRET") {
         if !v.is_empty() {
             return Ok(v);
         }
     }
-    eprint!("Service secret: ");
-    std::io::stderr().flush()?;
-    let mut buf = String::new();
-    std::io::stdin().read_line(&mut buf)?;
-    Ok(buf.trim_end_matches(['\n', '\r']).to_string())
+    prompt_secret_text("Service secret: ", "service secret")
+}
+
+/// Whether a service-login field is a secret: the password is read through
+/// the no-echo prompt, the username with its echo (CRED-AREQ11).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoginField {
+    Username,
+    Password,
 }
 
 /// Resolve a service-login field (username/password submitted to the provider
 /// login page during `refresh --service`): explicit flag → env var → interactive
-/// prompt. Only a trailing newline is trimmed.
-fn resolve_login_field(provided: Option<String>, env_var: &str, prompt: &str) -> Result<String> {
+/// prompt. Only the line terminator is removed.
+fn resolve_login_field(
+    provided: Option<String>,
+    env_var: &str,
+    prompt: &str,
+    field: LoginField,
+) -> Result<String> {
     if let Some(v) = provided {
         return Ok(v);
     }
@@ -3025,6 +3034,9 @@ fn resolve_login_field(provided: Option<String>, env_var: &str, prompt: &str) ->
             return Ok(v);
         }
     }
+    if field == LoginField::Password {
+        return prompt_secret_text(prompt, "service login password");
+    }
     eprint!("{prompt}");
     std::io::stderr().flush()?;
     let mut buf = String::new();
@@ -3032,6 +3044,22 @@ fn resolve_login_field(provided: Option<String>, env_var: &str, prompt: &str) ->
     Ok(buf.trim_end_matches(['\n', '\r']).to_string())
 }
 
+/// Ask for the secret `what` with `prompt` through the shared secret prompt
+/// (CRED-AREQ11, [`ah_secret_prompt::prompt_secret`]): no echo on a terminal,
+/// one line with only its terminator removed from a piped stdin. An empty
+/// answer is an error naming `what`.
+fn prompt_secret_text(prompt: &str, what: &str) -> Result<String> {
+    let answer = ah_secret_prompt::prompt_secret(prompt)
+        .map_err(|error| anyhow::anyhow!("read the {what}: {error}"))?;
+    if answer.is_empty() {
+        anyhow::bail!("no {what} provided");
+    }
+    Ok(answer.as_str().to_owned())
+}
+
+/// The passphrase of a legacy encrypted account: the flag's when given, else
+/// the secret prompt's (no echo on a terminal; from a pipe, the line without
+/// its terminator and nothing else trimmed).
 fn maybe_prompt_passphrase(
     provided: Option<String>,
     needed: bool,
@@ -3045,12 +3073,7 @@ fn maybe_prompt_passphrase(
         return Ok(Some(pass));
     }
 
-    // Fallback to simple stdin prompt (echoed); avoids extra deps.
-    eprint!("{}", prompt);
-    std::io::stderr().flush()?;
-    let mut buf = String::new();
-    std::io::stdin().read_line(&mut buf)?;
-    Ok(Some(buf.trim_end().to_string()))
+    prompt_secret_text(prompt, "passphrase").map(Some)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5410,43 +5433,40 @@ async fn verify_usage(
     if health.limit_windows.is_empty() && !path.is_file() {
         return Ok(None);
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let database =
-        ah_local_db::Database::open_sqlite_path(&path, &ah_local_db::PoolConfig::default()).await?;
-    let store = ah_local_db::AccountLimitStore::for_database(&database);
-    let read = async {
-        if !health.limit_windows.is_empty() {
-            let device_id = crate::daemon::account_limits_import::daemon_device_id()?;
-            let now_ms = Utc::now().timestamp_millis();
-            for observation in ah_credentials::account_limits::probe_observations(
-                account,
-                &health.limit_windows,
-                &device_id,
-                now_ms,
-            ) {
-                store
-                    .record_observation(ah_local_db::DEFAULT_TENANT_ID, &observation, None, now_ms)
-                    .await?;
-            }
-        }
-        let id = ah_account_limits::account_id(account.agent, &account.name);
-        let limits = ah_credentials::StoreLimitSnapshots::load_account(
-            &store,
+    // RA-M1b S4c: the probe's windows are recorded through the daemon while
+    // one runs; the read-back below opens the file read-only.
+    if !health.limit_windows.is_empty() {
+        let device_id = crate::daemon::account_limits_import::daemon_device_id()?;
+        let now_ms = Utc::now().timestamp_millis();
+        let observations = ah_credentials::account_limits::probe_observations(
+            account,
+            &health.limit_windows,
+            &device_id,
+            now_ms,
+        );
+        crate::limit_write::record_observations(
+            &path,
             ah_local_db::DEFAULT_TENANT_ID,
-            &id,
+            &observations,
         )
         .await?;
-        Ok::<_, anyhow::Error>(
-            limits.account_limits(account).usage_window().cloned().or_else(|| {
-                limits.window(&id, ah_account_limits::WindowKind::PerMinute, "requests")
-            }),
-        )
     }
-    .await;
-    database.close().await;
-    read
+    let pool = ah_local_db::connection::open_sqlite_read_only(&path).await?;
+    let store = ah_local_db::AccountLimitStore::new(&pool);
+    let id = ah_account_limits::account_id(account.agent, &account.name);
+    let limits = ah_credentials::StoreLimitSnapshots::load_account(
+        &store,
+        ah_local_db::DEFAULT_TENANT_ID,
+        &id,
+    )
+    .await?;
+    let usage = limits
+        .account_limits(account)
+        .usage_window()
+        .cloned()
+        .or_else(|| limits.window(&id, ah_account_limits::WindowKind::PerMinute, "requests"));
+    pool.close().await;
+    Ok(usage)
 }
 
 /// The daemon database `verify` records the probe's windows in and reads the

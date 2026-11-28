@@ -83,7 +83,10 @@ impl LaunchSecrets {
     /// What this server holds of `needs`, read from its own environment the way a
     /// person's `ah` reads them: the passphrase from `AH_VAULT_PASSPHRASE`, its
     /// `_FILE`, or the systemd credential; the token from `AH_PLATFORM_TOKEN`.
+    /// Read through [`crate::server_secrets::var`]: a server took these out of
+    /// its environment at start-up and holds them there.
     pub fn from_server_environment(needs: LaunchSecretNeeds) -> Self {
+        use crate::server_secrets::{var, var_os};
         fn non_empty(value: Option<String>) -> Option<String> {
             value
                 .map(|value| value.trim_end_matches(['\n', '\r']).to_string())
@@ -94,15 +97,15 @@ impl LaunchSecrets {
             vault_passphrase: needs
                 .vault_passphrase
                 .then(|| {
-                    non_empty(std::env::var("AH_VAULT_PASSPHRASE").ok())
+                    non_empty(var("AH_VAULT_PASSPHRASE").ok())
                         .or_else(|| {
                             non_empty(
-                                std::env::var_os("AH_VAULT_PASSPHRASE_FILE")
+                                var_os("AH_VAULT_PASSPHRASE_FILE")
                                     .and_then(|path| file(path.into())),
                             )
                         })
                         .or_else(|| {
-                            non_empty(std::env::var_os("CREDENTIALS_DIRECTORY").and_then(|dir| {
+                            non_empty(var_os("CREDENTIALS_DIRECTORY").and_then(|dir| {
                                 file(std::path::Path::new(&dir).join(VAULT_CREDENTIAL_NAME))
                             }))
                         })
@@ -110,13 +113,13 @@ impl LaunchSecrets {
                 .flatten(),
             platform_token: needs
                 .platform_token
-                .then(|| non_empty(std::env::var("AH_PLATFORM_TOKEN").ok()))
+                .then(|| non_empty(var("AH_PLATFORM_TOKEN").ok()))
                 .flatten(),
             shield: if needs.shield {
                 SHIELD_ENV_VARS
                     .iter()
                     .filter_map(|name| {
-                        std::env::var(name)
+                        var(name)
                             .ok()
                             .filter(|value| !value.is_empty())
                             .map(|value| ((*name).to_string(), value))
@@ -180,8 +183,8 @@ pub fn held() -> Option<&'static LaunchSecrets> {
 pub fn take_at_process_start() {
     #[cfg(unix)]
     {
-        let fd = std::env::var(FD_ENV).ok();
-        let socket = std::env::var_os(SOCKET_ENV);
+        let fd = crate::server_secrets::var(FD_ENV).ok();
+        let socket = crate::server_secrets::var_os(SOCKET_ENV);
         if fd.is_none() && socket.is_none() {
             return;
         }

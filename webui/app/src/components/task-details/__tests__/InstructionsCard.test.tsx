@@ -16,8 +16,9 @@
 
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, cleanup, fireEvent } from '@solidjs/testing-library';
+import { createSignal } from 'solid-js';
 
-import { InstructionsCard } from '../InstructionsCard';
+import { InstructionsCard } from '@agent-harbor/webui-shared/components/task-details/InstructionsCard';
 
 describe('M0.6: InstructionsCard Component Tests', () => {
   afterEach(() => {
@@ -74,6 +75,38 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       expect(input.hasAttribute('disabled')).toBe(true);
     });
 
+    it('says why it is disabled, under the field', () => {
+      render(() => (
+        <InstructionsCard onSubmit={() => {}} disabled disabledReason="The session has ended." />
+      ));
+      const reason = screen.getByTestId('instructions-disabled-reason');
+      expect(reason.textContent).toBe('The session has ended.');
+      expect(screen.getByTestId('instructions-input').getAttribute('aria-describedby')).toBe(
+        reason.id,
+      );
+    });
+
+    it('attaches validation errors to the field', () => {
+      render(() => (
+        <InstructionsCard onSubmit={() => {}} validationErrors={['Select at least one model']} />
+      ));
+      const errors = screen.getByTestId('validation-errors');
+      expect(errors.textContent).toContain('Select at least one model');
+      const input = screen.getByTestId('instructions-input');
+      expect(input.getAttribute('aria-invalid')).toBe('true');
+      expect(input.getAttribute('aria-describedby')).toBe(errors.id);
+    });
+
+    it('shows the remove-draft button in the bottom row', () => {
+      let removed = 0;
+      render(() => <InstructionsCard onSubmit={() => {}} onRemove={() => removed++} />);
+      const row = screen.getByTestId('instructions-bottom-row');
+      const remove = screen.getByRole('button', { name: 'Remove draft' });
+      expect(row.contains(remove)).toBe(true);
+      fireEvent.click(remove);
+      expect(removed).toBe(1);
+    });
+
     it('disables input when submitting', () => {
       render(() => <InstructionsCard onSubmit={() => {}} submissionState="submitting" />);
 
@@ -117,25 +150,44 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       expect(submitButton.textContent).toContain('Go');
     });
 
-    it('shows STOP label when processing', () => {
+    it('shows Stop label in the danger style when processing', () => {
       render(() => <InstructionsCard onSubmit={() => {}} isProcessing={true} />);
 
       const submitButton = screen.getByTestId('submit-button');
-      expect(submitButton.textContent).toContain('STOP');
+      expect(submitButton.textContent).toContain('Stop');
+      expect(submitButton.classList.contains('btn-danger')).toBe(true);
     });
 
-    it('shows ... label when submitting', () => {
+    it('is the primary button, disabled without text', async () => {
+      render(() => <InstructionsCard onSubmit={() => {}} />);
+
+      const submitButton = screen.getByTestId('submit-button') as HTMLButtonElement;
+      expect(submitButton.classList.contains('btn-primary')).toBe(true);
+      expect(submitButton.disabled).toBe(true);
+      await fireEvent.input(screen.getByTestId('instructions-input'), {
+        target: { value: 'Some text' },
+      });
+      expect(submitButton.classList.contains('btn-primary')).toBe(true);
+    });
+
+    it('keeps the Go label with a spinner when submitting', () => {
       render(() => <InstructionsCard onSubmit={() => {}} submissionState="submitting" />);
 
       const submitButton = screen.getByTestId('submit-button');
-      expect(submitButton.textContent).toContain('...');
+      expect(submitButton.textContent).toContain('Go');
+      expect(submitButton.getAttribute('aria-busy')).toBe('true');
+      // The spinner is the shared busy primary's (.btn-primary[aria-busy]).
+      expect(submitButton.className).toContain('btn-primary');
     });
 
-    it('shows ... label when unconfirmed', () => {
+    it('keeps the Go label with a spinner when unconfirmed', () => {
       render(() => <InstructionsCard onSubmit={() => {}} submissionState="unconfirmed" />);
 
       const submitButton = screen.getByTestId('submit-button');
-      expect(submitButton.textContent).toContain('...');
+      expect(submitButton.textContent).toContain('Go');
+      expect(submitButton.getAttribute('aria-busy')).toBe('true');
+      // The spinner is the shared busy primary's (.btn-primary[aria-busy]).
+      expect(submitButton.className).toContain('btn-primary');
     });
 
     it('disables submit button when text is empty', () => {
@@ -171,7 +223,7 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       expect(onSubmit).toHaveBeenCalledWith('My instructions');
     });
 
-    it('calls onStop when STOP is clicked during processing', async () => {
+    it('calls onStop when Stop is clicked during processing', async () => {
       const onStop = vi.fn();
 
       render(() => <InstructionsCard onSubmit={() => {}} onStop={onStop} isProcessing={true} />);
@@ -216,22 +268,6 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       expect(card.getAttribute('data-submission-state')).toBe('submitting');
     });
 
-    it('shows pulsing dots when submitting', () => {
-      render(() => <InstructionsCard onSubmit={() => {}} submissionState="submitting" />);
-
-      const submitButton = screen.getByTestId('submit-button');
-      const pulsing = submitButton.querySelector('.animate-pulse');
-      expect(pulsing).toBeTruthy();
-    });
-
-    it('shows pulsing dots when unconfirmed', () => {
-      render(() => <InstructionsCard onSubmit={() => {}} submissionState="unconfirmed" />);
-
-      const submitButton = screen.getByTestId('submit-button');
-      const pulsing = submitButton.querySelector('.animate-pulse');
-      expect(pulsing).toBeTruthy();
-    });
-
     it('shows unconfirmed indicator when in unconfirmed state', () => {
       render(() => <InstructionsCard onSubmit={() => {}} submissionState="unconfirmed" />);
 
@@ -262,7 +298,7 @@ describe('M0.6: InstructionsCard Component Tests', () => {
 
       const indicator = screen.getByTestId('fork-indicator');
       expect(indicator).toBeTruthy();
-      expect(indicator.textContent).toContain('Fork Point');
+      expect(indicator.textContent).toContain('Fork Instructions');
     });
 
     it('does not show fork indicator when not in fork mode', () => {
@@ -272,11 +308,127 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       expect(indicator).toBeFalsy();
     });
 
-    it('applies yellow accent border in fork mode', () => {
+    it('keeps its normal edge in fork mode (the operator, 2026-11-25: no yellow borders)', () => {
       render(() => <InstructionsCard onSubmit={() => {}} isForkMode={true} />);
 
       const card = screen.getByTestId('instructions-card');
-      expect(card.classList.contains('border-yellow-500/50')).toBe(true);
+      expect(card.className).not.toMatch(/status-waiting/);
+      expect(card.classList.contains('border-bdr-interactive')).toBe(true);
+      expect(screen.getByTestId('fork-indicator').className).not.toMatch(/border/);
+    });
+
+    it("the label's × cancels the fork; without a handler there is no ×", () => {
+      const onCancelFork = vi.fn();
+      render(() => (
+        <InstructionsCard onSubmit={() => {}} isForkMode={true} onCancelFork={onCancelFork} />
+      ));
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel the fork' }));
+      expect(onCancelFork).toHaveBeenCalledTimes(1);
+      cleanup();
+      render(() => <InstructionsCard onSubmit={() => {}} isForkMode={true} />);
+      expect(screen.queryByRole('button', { name: 'Cancel the fork' })).toBeNull();
+    });
+
+    it('Esc in the field cancels the fork and is marked handled', () => {
+      const onCancelFork = vi.fn();
+      const onPromptKeyDown = vi.fn();
+      render(() => (
+        <InstructionsCard
+          onSubmit={() => {}}
+          isForkMode={true}
+          onCancelFork={onCancelFork}
+          onPromptKeyDown={onPromptKeyDown}
+        />
+      ));
+      const escape = new KeyboardEvent('keydown', {
+        key: 'Escape',
+        bubbles: true,
+        cancelable: true,
+      });
+      screen.getByTestId('instructions-input').dispatchEvent(escape);
+      expect(onCancelFork).toHaveBeenCalledTimes(1);
+      expect(escape.defaultPrevented).toBe(true);
+      expect(onPromptKeyDown).not.toHaveBeenCalled();
+    });
+
+    it('inline at its fork point the card has no label (its place says it), only the ×; both it and Esc cancel', () => {
+      const onCancelFork = vi.fn();
+      render(() => (
+        <InstructionsCard
+          onSubmit={() => {}}
+          isForkMode={true}
+          forkEdge="inline"
+          forkFrom="10:42"
+          onCancelFork={onCancelFork}
+        />
+      ));
+      expect(screen.queryByTestId('fork-indicator')).toBeNull();
+      expect(screen.getByTestId('fork-inline-header').textContent).toBe('');
+      const dismiss = screen.getByRole('button', { name: 'Cancel the fork' });
+      expect(dismiss.getAttribute('data-testid')).toBe('fork-inline-dismiss');
+      fireEvent.click(dismiss);
+      expect(onCancelFork).toHaveBeenCalledTimes(1);
+      fireEvent.keyDown(screen.getByTestId('instructions-input'), { key: 'Escape' });
+      expect(onCancelFork).toHaveBeenCalledTimes(2);
+    });
+
+    it('inline without a cancel handler there is no ×', () => {
+      render(() => <InstructionsCard onSubmit={() => {}} isForkMode={true} forkEdge="inline" />);
+      expect(screen.queryByTestId('fork-inline-header')).toBeNull();
+    });
+
+    it('stuck to an edge, the header strip names the fork point and points at it; a click reveals it', () => {
+      const [edge, setEdge] = createSignal<'inline' | 'top' | 'bottom'>('top');
+      const onRevealFork = vi.fn();
+      const onCancelFork = vi.fn();
+      render(() => (
+        <InstructionsCard
+          onSubmit={() => {}}
+          isForkMode={true}
+          forkEdge={edge()}
+          forkFrom="10:42"
+          onRevealFork={onRevealFork}
+          onCancelFork={onCancelFork}
+        />
+      ));
+      const strip = () => screen.getByTestId('fork-indicator');
+      expect(strip().textContent).toContain('Fork Instructions');
+      expect(strip().textContent).toContain('from 10:42');
+      expect(strip().getAttribute('data-edge')).toBe('top');
+      expect(screen.getByTestId('fork-direction').textContent).toBe('↑');
+      const reveal = screen.getByRole('button', { name: /scroll up to the fork point/ });
+      fireEvent.click(reveal);
+      expect(onRevealFork).toHaveBeenCalledTimes(1);
+
+      setEdge('bottom');
+      expect(screen.getByTestId('fork-direction').textContent).toBe('↓');
+      expect(screen.getByRole('button', { name: /scroll down to the fork point/ })).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel the fork' }));
+      expect(onCancelFork).toHaveBeenCalledTimes(1);
+
+      // Back at its point: the label goes.
+      setEdge('inline');
+      expect(screen.queryByTestId('fork-indicator')).toBeNull();
+    });
+
+    it('docked at the bottom (a fork point with no feed row) the label has no direction', () => {
+      render(() => <InstructionsCard onSubmit={() => {}} isForkMode={true} />);
+      expect(screen.getByTestId('fork-indicator').getAttribute('data-edge')).toBe('docked');
+      expect(screen.queryByTestId('fork-direction')).toBeNull();
+      expect(screen.queryByTestId('fork-reveal')).toBeNull();
+    });
+
+    it('Esc outside fork mode is left to the page', () => {
+      const onCancelFork = vi.fn();
+      render(() => <InstructionsCard onSubmit={() => {}} onCancelFork={onCancelFork} />);
+      const escape = new KeyboardEvent('keydown', {
+        key: 'Escape',
+        bubbles: true,
+        cancelable: true,
+      });
+      screen.getByTestId('instructions-input').dispatchEvent(escape);
+      expect(onCancelFork).not.toHaveBeenCalled();
+      expect(escape.defaultPrevented).toBe(false);
     });
   });
 
@@ -328,16 +480,18 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       expect(onSubmit).toHaveBeenCalledWith('Test text');
     });
 
-    it('does not submit on Enter without modifier', async () => {
+    it('submits on Enter and leaves Shift+Enter to the text area (CARD-31)', async () => {
       const onSubmit = vi.fn();
 
       render(() => <InstructionsCard onSubmit={onSubmit} />);
 
       const input = screen.getByTestId('instructions-input');
       await fireEvent.input(input, { target: { value: 'Test text' } });
+      await fireEvent.keyDown(input, { key: 'Enter', shiftKey: true });
+      expect(onSubmit).not.toHaveBeenCalled();
       await fireEvent.keyDown(input, { key: 'Enter' });
 
-      expect(onSubmit).not.toHaveBeenCalled();
+      expect(onSubmit).toHaveBeenCalledWith('Test text');
     });
   });
 

@@ -317,6 +317,16 @@ path = "tests/grok_integration.rs"
 harness = true
 
 [[test]]
+name = "minimax_code_integration"
+path = "tests/minimax_code_integration.rs"
+harness = true
+
+[[test]]
+name = "minimax_code_matrix"
+path = "tests/minimax_code_matrix.rs"
+harness = true
+
+[[test]]
 name = "grok_session_writer"
 path = "tests/grok_session_writer.rs"
 harness = true
@@ -362,6 +372,14 @@ harness = true
 ah-domain-types = { workspace = true }
 ah-recovery-capability = { workspace = true }
 
+# Real-terminal (`tmux`) screen-parity matrix: drives third-party coding
+# agents directly in a regular terminal and under `ah agent record`, asserting
+# live viewport parity and exact `.ahr` replay parity against real `tmux`.
+[[test]]
+name = "screen_parity_matrix"
+path = "tests/screen_parity_matrix.rs"
+harness = true
+
 [dependencies]
 # ACP protocol support
 agent-client-protocol = { workspace = true }
@@ -378,13 +396,23 @@ ah-analytics = { workspace = true }
 # AgentHarborFS transport library (for FSKit detection)
 agentharborfs = { workspace = true }
 
+# NSP5 (`nsp5_contraction_e2e`): ah-cache-algebra, ah-named-starting-points
+# and ah-session-subset, for named starting points prepared on the ZFS test
+# dataset, their cache backends, and the session views the executor prepares
+# from them.
+ah-cache-algebra = { workspace = true }
 # Agent Harbor core (for LocalTaskManager and RestTaskManager)
 ah-core = { workspace = true }
+# NSP5 (NSP-AREQ12): the server's credential registry the accounts of a
+# launch from a named starting point are derived from.
+ah-credentials = { workspace = true }
 # WA4: execution profile resolution, the materializer that records the
 # workspace source a preview plans from, and the multi-repository fixture.
 ah-execution-profiles = { workspace = true }
+ah-named-starting-points = { workspace = true }
 ah-project-materializer = { workspace = true }
 ah-repo = { workspace = true }
+ah-session-subset = { workspace = true }
 
 # Scenario format support
 ah-config-types = { workspace = true }
@@ -559,6 +587,7 @@ stuck-binaries = { workspace = true }
 manager-feed-poc = ["llm-api-proxy/manager-feed-poc"]
 
 [dev-dependencies]
+ah-account-limits = { workspace = true }
 # NI-M5 (`ni_m5_real_claude_lab`): the task ledger the recorder runs, replayed
 # over real Claude Code's transcript lines.
 ah-agent-activity = { workspace = true }
@@ -572,6 +601,8 @@ ah-notification-routing = { workspace = true }
 # the sandbox with the host's root and home read-only (layer 2), the recording
 # removal stubs (layer 4) and the refuse-root check (layer 5).
 ah-safety-harness = { workspace = true }
+ah-test-paths = { workspace = true }
+ah-test-private-daemon = { workspace = true }
 # `clickable_identifiers_matrix`: the recorded PTY bytes are handed to the
 # WebUI half of the test base64-encoded, as the broker's terminal stream
 # carries them.
@@ -636,6 +667,11 @@ harness = true
 [[test]]
 name = "wa5_admission_e2e"
 path = "tests/wa5_admission_e2e.rs"
+harness = true
+
+[[test]]
+name = "nsp5_contraction_e2e"
+path = "tests/nsp5_contraction_e2e.rs"
 harness = true
 
 [[test]]

@@ -40,6 +40,7 @@
 import { expect, test, type Page } from '@playwright/test';
 
 import { TestContext, getMockApiBaseUrl } from '../test-helpers/mock-server';
+import { moneyForms } from '../../app/src/test/money-forms';
 
 const MINUTE = 60_000;
 
@@ -197,7 +198,8 @@ test.describe('Status row chips on the task details page (WPAR-AREQ1, WPAR-AREQ2
    */
   const chipRow = (page: Page) => page.getByTestId('instructions-bottom-row');
 
-  const chip = (page: Page, id: 'cost' | 'context') => page.getByTestId(`status-chip-${id}`);
+  const chip = (page: Page, id: 'cost' | 'rate' | 'context') =>
+    page.getByTestId(`status-chip-${id}`);
 
   test("shows cost, spending rate and context in the instructions card's bottom row in the status row order, with the Rust fixture figures", async ({
     page,
@@ -410,7 +412,7 @@ test.describe('Status row chips on the task details page (WPAR-AREQ1, WPAR-AREQ2
     await expect(chip(page, 'cost')).toHaveText('$ —');
   });
 
-  test('opens one stream, makes no one-shot or polling request, and shows no dollar value outside the chips and popup', async ({
+  test('opens one stream, makes no one-shot or polling request, and shows money only in the allowed forms', async ({
     page,
   }) => {
     const usageRequests: string[] = [];
@@ -428,15 +430,28 @@ test.describe('Status row chips on the task details page (WPAR-AREQ1, WPAR-AREQ2
     // One detail watch stream, and no one-shot usage-summary read.
     expect(usageRequests).toEqual([`/api/v1/sessions/${sessionId}/watch?level=detail`]);
 
-    // WUI-AREQ1: the rest of the header and the page body hold no dollar figure.
-    const outside = await page.evaluate(() => {
-      // The page's text with the three chips taken out.
-      const copy = document.body.cloneNode(true) as HTMLElement;
-      copy.querySelectorAll('[data-testid^="status-chip-"]').forEach(element => element.remove());
-      copy.querySelectorAll('script, style').forEach(element => element.remove());
-      return copy.textContent ?? '';
-    });
-    expect(outside).not.toMatch(/\$\s?\d/);
+    // WUI-AREQ1: money only in the allowed forms. The cost and rate chips are the
+    // page's subscription-equivalent figures (every request of the fixture is on an
+    // API key, so the real figure is the API-rate one, $0.61); nothing else on the
+    // page is unlabelled money, and no API-rate figure is outside a details popup.
+    const money = await page.locator('body').evaluate(moneyForms);
+    expect(money.unlabelled).toEqual([]);
+    expect(money.apiRateOutsidePopup).toEqual([]);
+    expect(money.chips).toContain('$0.61');
+    for (const text of money.chips) expect(text).toMatch(/^~?\$\d+\.\d{2}(\/h)?$/);
+
+    // Inside the cost popup the API-rate equivalents are labelled as such.
+    await chip(page, 'cost').click();
+    const costPopup = page.getByTestId('cost-popup');
+    await expect(costPopup.getByTestId('cost-popup-figure-api-equivalent')).toContainText(
+      'API-equivalent cost',
+    );
+    await expect(costPopup.getByTestId('spend-by-model').getByRole('heading')).toHaveText(
+      /\(API-equivalent\)$/,
+    );
+    const withPopup = await page.locator('body').evaluate(moneyForms);
+    expect(withPopup.unlabelled).toEqual([]);
+    expect(withPopup.apiRateOutsidePopup).toEqual([]);
   });
 
   // At these widths the card is at least 540 px wide (side panels collapsed), so the centre group

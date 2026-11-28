@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :last_updated: 2026-11-21
+  :last_updated: 2026-11-23
   :current_milestone: IS-M3
   :executive_summary: install.agent-harbor.com serves a bash bundle of install/ that fails under `curl | sh` on Debian, Ubuntu and Alpine, installs nothing on Alpine, Arch, Fedora/RHEL or derivative distributions, and offers a Nix route that cannot install anything and never installed the system services Agent Harbor needs. A second installer, scripts/install.sh, is not served but is the only one CI's end-to-end test runs. IS-M1 makes install/ the one installer, with a POSIX sh entry and one dispatcher, and moves the tests onto it. IS-M2 retires the Nix route: NixOS hosts are pointed at the agent-harbor/nixpkgs fork's NixOS module, and every other Linux host gets the native packages. IS-M3 makes the native path work on every listed distribution, upgrade on re-run, verify each variant and print its commands with --dry-run.
   :status: active
@@ -108,7 +108,7 @@
       approval: pending
     - spec: specs/Repository-Layout.md
       sections: tree (install/)
-      summary: install/ holds install.sh, install-native.sh and lib/common.sh. Draft text: S13, not yet approved or landed.
+      summary: install/ holds install.sh, install-native.sh and lib/common.sh. Draft text: S13, not yet approved or landed. Superseded 2026-11-23 by IS-M11's RL1, which landed the same two lines (approved by Zahary Karadjov, 2026-11-23); S13 no longer needs an answer.
       commits: pending
       approval: pending
     - spec: specs/Computer-Use/Computer-Use.md
@@ -391,7 +391,7 @@
    :status: in_progress
    :complexity: medium
    :requires: linux, docker
-   :next_steps: Draft the spec text for the OpenRC-side hot upgrade (O1 (c)) against specs/Daemon-Hot-Upgrades.md § "Privileged Snapshot Daemon Replacement", for approval; then implement it test-first. Run the Alpine end-to-end case once the release .apk exists.
+   :next_steps: Write the Alpine .apk N to N+1 container test under load (just test-native-linux-apk-snapshot-daemon-hot-upgrade), and run the Alpine end-to-end cases once the release .apk exists. Idle re-exec (S1 to S3, 2026-11-23) and its deadline (Q3, approved 2026-11-25) are implemented.
    :END:
 
    Operator answer of 2026-11-20, item 7 (Q3/Q11). Closes
@@ -400,11 +400,13 @@
    it out on Alpine.
 
 *** Deliverables
-    - [X] The .apk ships an OpenRC service for ah-fs-snapshots-daemon: packaging/openrc/ah-fs-snapshots-daemon (openrc-run, supervise-daemon, `need localmount`; before start it creates /run/agentharborfsd 0750 root:agent-harbor, the socket unit's DirectoryMode and SocketGroup, and the daemon binds the socket 0660 with its directory's owner and group), installed as /etc/init.d/ah-fs-snapshots-daemon, mode 0755, by an nFPM `packager: apk` entry in agent-harbor.yaml and agent-harbor-cli.yaml only (not agent-harbor-fs). ${OPENRC_DIR} is expanded by scripts/build-lightweight-packages.sh and the 24 package-upgrade test scripts. Landed on agents, 2026-11-20.
+    - [X] The .apk ships an OpenRC service for ah-fs-snapshots-daemon: packaging/openrc/ah-fs-snapshots-daemon (openrc-run, supervise-daemon, `need localmount`; before start it creates /run/agentharborfsd 0750 root:agent-harbor, the socket unit's DirectoryMode and SocketGroup, and the daemon binds the socket 0660 with its directory's owner and group), installed as /etc/init.d/ah-fs-snapshots-daemon, mode 0755, by an nFPM `packager: apk` entry in agent-harbor.yaml and agent-harbor-cli.yaml only (not agent-harbor-fs). ${OPENRC_DIR} is expanded by scripts/build-lightweight-packages.sh and, since BPP-M2p replaced the 24 package-upgrade test scripts' sed copies with it (6ff98d45899, 2026-11-23), by tests/native-linux-package-upgrade/nfpm-package-set.py, which takes it from tests/lib/nfpm_packages.py's stage(). Landed on agents, 2026-11-20.
     - [X] The package's maintainer scripts: postinstall.sh prints the OpenRC steps when the init script is installed (the same addgroup, rc-update and rc-service lines as install.sh), and does not add the service to a runlevel or start it, as deb/rpm do not enable the systemd socket; preremove.sh stops the service and removes it from every runlevel on final removal only. Landed on agents, 2026-11-20.
     - [X] The completion message gives the step for the host's init system: install/install.sh prints `sudo addgroup "$USER" agent-harbor`, `sudo rc-update add ah-fs-snapshots-daemon default` and `sudo rc-service ah-fs-snapshots-daemon start` on Alpine, the systemd step elsewhere. Landed on agents, 2026-11-20.
     - [X] S4 step 7 (and step 5, and Linux Hot-Upgrade Requirements) say so: draft D1 to D3 (~/.local/state/voice-mgr/bpp-is-m6-spec-draft.md), Approved by Zahary Karadjov, 2026-11-21, applied to specs/Packaging.md 2026-11-21. D3's last sentence was amended for O1 (c): it says the OpenRC-side hot upgrade is planned under IS-M6 and not yet implemented, instead of stating the operator's restart as the lasting behaviour.
-    - [ ] Full OpenRC-side hot upgrade matching specs/Daemon-Hot-Upgrades.md as closely as OpenRC allows; spec text for approval. Operator answer O1 (c), Approved by Zahary Karadjov, 2026-11-21: beyond restart-on-upgrade, the privileged snapshot daemon on Alpine is replaced after a package upgrade without the operator's manual restart.
+    - [ ] Full OpenRC-side hot upgrade matching specs/Daemon-Hot-Upgrades.md as closely as OpenRC allows. Operator answer O1 (c), Approved by Zahary Karadjov, 2026-11-21: beyond restart-on-upgrade, the privileged snapshot daemon on Alpine is replaced after a package upgrade without the operator's manual restart. Design: idle re-exec (~/.local/state/voice-mgr/bpp-is-m6-openrc-hot-upgrade-design.md, option (a)); its spec text S1 to S3 and Q1 (SIGHUP, through rc-service ... upgrade), Q2 (a signal from the package hook, not a timer) and Q4 (the macOS LaunchDaemon and the development daemon out of scope) were Approved by Zahary Karadjov, 2026-11-23 (bpp-answers-2026-11-23.md Part 2) and landed in specs/Daemon-Hot-Upgrades.md § "Under OpenRC: idle re-exec" and specs/Packaging.md. Q3 was changed by the operator: the wait for idle has a deadline, at which the daemon keeps serving on the old binary and reports loudly rather than forcing; the proposed value (24 h, --replacement-deadline) and reporting are in ~/.local/state/voice-mgr/bpp-is-m6-q3-deadline-question.md, not landed.
+      Implemented 2026-11-23, test-first, for everything but Q3: crates/ah-fs-snapshots-daemon/src/replacement.rs (the ReplacementRequest SIGHUP sets, the --replace-via trust check, the next image's intake checks, close-on-exec preparation and restore, the re-exec environment, the 10 s --version probe, execve, SIGHUP ignored across the exec window); server.rs (ListenerOrigin in place of externally_managed_socket, with a Reexec origin that owns its socket path; run() waits for the idle predicate on a pending request, logs replacement_deferred once with the kinds of live work, and hands its listener back); main.rs (--replace-via, SIGHUP routed to the request, the systemd-then-re-exec intake, idle_reexec and start_daemon replaced_version log lines, a failed probe or exec logs idle_reexec_failed, clears the request and resumes on the same listener); packaging/openrc/ah-fs-snapshots-daemon (--replace-via ${command}, extra_started_commands="upgrade", upgrade() signals only a daemon whose command line carries --replace-via and otherwise names the restart); postinstall.sh (rc-service ... upgrade after activation, when the service is started, never failing the transaction). Left: the Alpine .apk N to N+1 container test under load (design §4.4, just test-native-linux-apk-snapshot-daemon-hot-upgrade), which needs two .apk builds with real portable payloads and is not written.
+      The deadline (Q3: D1, 24 h as --replacement-deadline; D2; the "Deadline" text as written), Approved by Zahary Karadjov, 2026-11-25 (bpp-answers-2026-11-25.md), implemented 2026-11-25, test-first: replacement.rs (DEFAULT_REPLACEMENT_DEADLINE, the ReplacementStatus file at replacement-status.json beside the socket, written atomically with mode 0640 and the socket directory's owner and group, and ReplacementReporter: replacement_deferred once, the pending state at once, replacement_overdue at error level with the running and activated versions, the time waited and the live work by kind and count, repeated every 24 h, the overdue state, and the failed state with its reason; the activated version is the launcher's --version); server.rs (live work by kind and count; run() reports through the reporter and never forces or clears the request); main.rs (--replacement-deadline, default 24h, --idle-exit-after's syntax; a starting image removes an earlier image's state file; a failed replacement keeps the failed state; the PID file is renamed into place, so each image gives it a new inode); packaging/openrc/ah-fs-snapshots-daemon (upgrade() waits up to 5 s and reports "replaced, now <version>" from the PID file's inode, or deferred, overdue or failed from the state file; exit 0 for replaced or deferred, 1 for overdue, failed or a daemon without --replace-via); postinstall.sh prints that outcome and still exits 0; install/install.sh (on Alpine the completion message warns that the daemon still runs its old version, with the live work or the failure and `sudo rc-service ah-fs-snapshots-daemon restart`); ah health's new snapshot-daemon check (pending: info, ok; overdue or failed: error, failed). The elevation decision tokens that never expire, which can hold the request forever, are recorded, not fixed: issues/2026-11-25-elevation-decision-tokens-never-expire-so-an-abandoned-one-holds-the-snapshot-daemon-on-its-old-binary.org.
 
 *** Spec Changes
     - spec: specs/Packaging.md
@@ -412,6 +414,26 @@
       summary: The .apk installs the OpenRC service instead of the systemd units; the completion step on Alpine is addgroup, rc-update add and rc-service start; the OpenRC service's rendezvous, and that until the OpenRC-side hot upgrade planned under IS-M6 is implemented the daemon on Alpine is not replaced without the operator's restart. Approved text: IS-M6 draft D1 to D3, D3's last sentence amended for O1 (c).
       commits: 1c0850f01b6
       approval: approved 2026-11-21 by Zahary Karadjov (relayed by voice-mgr)
+    - spec: specs/Daemon-Hot-Upgrades.md
+      sections: Privileged Snapshot Daemon Replacement (S1a: the idle-exit paragraph names idle re-exec; S1b: new subsection "Under OpenRC: idle re-exec")
+      summary: Under OpenRC the daemon is started with --replace-via the stable launcher; SIGHUP (rc-service ah-fs-snapshots-daemon upgrade, run by the package hook after activation) requests a replacement; at its first moment with no live work it stops accepting, re-checks, probes the launcher's --version and execve's it with its own arguments, keeping its PID and its listening socket (named to the next image in AH_FS_SNAPSHOTS_DAEMON_LISTEN_FD/_PID, adopted only after the PID, socket-kind, listening and bound-path checks); a failed probe or exec resumes the old image. Scope: OpenRC only (Q4). The deadline on the wait (Q3) is not specified: the landed text says it awaits approval. Amended with the implementation (2026-11-23, reported to the operator): the launcher may be owned by root or by the daemon's own user, not root only, since that user gains nothing from it and the process-level test then runs unprivileged without a test-only switch; under OpenRC the daemon is root, so only root's files pass.
+      commits: 1aebb37a40d
+      approval: Approved by Zahary Karadjov, 2026-11-23 (bpp-answers-2026-11-23.md Part 2: S1 to S3, Q1, Q2, Q4), except the Q3 part, which he changed; that part is the next entry; the amendment (the launcher may be owned by the daemon's own user), AM1, approved by Zahary Karadjov, 2026-11-25 (bpp-answers-2026-11-25.md)
+    - spec: specs/Daemon-Hot-Upgrades.md
+      sections: Privileged Snapshot Daemon Replacement, "Under OpenRC: idle re-exec" (the "Deadline" rule after "Idle predicate"; "Upgrade request"; Tests)
+      summary: The approved Q3 text replaces "await approval": a request live work holds for --replacement-deadline (24 h by default) is overdue; the daemon keeps serving on the old binary and keeps the request; it logs replacement_overdue at error level (versions, time waited, live work by kind and count), repeated every 24 h; keeps pending, overdue or failed in /run/agentharborfsd/replacement-status.json (0640 root:agent-harbor), removed once replaced; ah health shows pending as information and overdue or failed as a failing check; rc-service ... upgrade waits up to 5 s and exits 0 replaced or deferred, 1 overdue, failed or not replaceable, and the package hook never fails for it; the Alpine installer warns. Amended with the implementation (2026-11-25, reported to the operator): the state file sits in the socket's directory and takes its owner and group, its activated version is the launcher's --version, and a starting image removes an earlier image's state; every image renames its PID file into place, and upgrade reads the new inode as "replaced" (the "Upgrade request" rule); the Tests list gains the deadline cases.
+      commits: (this change)
+      approval: Approved by Zahary Karadjov, 2026-11-25 (bpp-answers-2026-11-25.md, IS-M6 Q3: "D1: approve, 24 h, as --replacement-deadline. D2: approve. Text: approve, as written."); the implementation amendments (QA1 the PID-file inode, QA2 the activated version, QA3 a starting image removes an earlier state file, QA4 the state file's owner, group and mode) Approved by Zahary Karadjov, 2026-11-25 (bpp-answers-2026-11-25.md Part 13, bpp-question-2026-11-25-is-m6-q3-amendments.md)
+    - spec: specs/CLI/repo.md
+      sections: Check registry and issues ("Snapshot daemon replacement (snapshot-daemon)")
+      summary: The registry's snapshot-daemon check reads the state file: pending is the info finding snapshot-daemon.replacement-pending (status ok); overdue and failed are the error findings snapshot-daemon.replacement-overdue and -failed (status failed), with the live work, the time waited and the restart that forces it; no fix action; no file ok, no /run/agentharborfsd not-applicable, unreadable unknown.
+      commits: (this change)
+      approval: Follows from the approved Q3 text ("ah health shows a pending replacement as information and an overdue or failed one as a failing check"); the check id and finding ids (QA5) Approved by Zahary Karadjov, 2026-11-25 (bpp-answers-2026-11-25.md Part 13)
+    - spec: specs/Packaging.md
+      sections: Linux Hot-Upgrade Requirements (the OpenRC paragraph, S2); Packaged Component Upgrade Stance, the ah-fs-snapshots-daemon row (S3)
+      summary: D3's last sentence, which kept the old binary until a manual restart, is replaced by --replace-via and rc-service ... upgrade from the package hook; the stance row names idle re-exec under OpenRC.
+      commits: 1aebb37a40d
+      approval: Approved by Zahary Karadjov, 2026-11-23 (bpp-answers-2026-11-23.md Part 2)
 
 *** Verification
     - test_name: just test-install-script-native-routes (completion step)
@@ -421,8 +443,8 @@
       allowed_mocks: As the posix-entry test (tests/lib/install-script-harness.sh).
     - test_name: just test-nfpm-openrc-service
       file: tests/nfpm_openrc_service_test.py
-      description: Real nfpm packages from the real configs. The agent-harbor and agent-harbor-cli .apk carry etc/init.d/ah-fs-snapshots-daemon, -rwxr-xr-x, starting with #!/sbin/openrc-run and equal to the repository file; their .deb, .rpm and Arch packages do not (and carry the systemd socket: vacuity guard); the agent-harbor-fs .apk does not. The script passes `sh -n` and matches the systemd units (socket path from ListenStream and ExecStart, checkpath mode and owner from DirectoryMode, SocketUser and SocketGroup, `need localmount`). postinstall.sh prints the OpenRC steps with the init script installed and only the systemd step with the systemd units; preremove.sh calls `rc-service ... stop` and `rc-update --all del` on final removal and nothing on upgrade. Every script that expands ${SYSTEMD_DIR} also expands ${OPENRC_DIR}.
-      status: passing (written first: 27 subtest failures and 2 errors on the tree before the init script, the config entries and the expanders; the postinstall and preremove cases each failed alone with HEAD's hook restored; all 7 cases pass in the working tree, with the container case below; tests/nfpm_oq_conflict_test.py also passes); CI's lint job runs it and just test-nfpm-oq-conflict, which tests/install-script-ci-contract-test requires
+      description: Real nfpm packages from the real configs. The agent-harbor and agent-harbor-cli .apk carry etc/init.d/ah-fs-snapshots-daemon, -rwxr-xr-x, starting with #!/sbin/openrc-run and equal to the repository file; their .deb, .rpm and Arch packages do not (and carry the systemd socket: vacuity guard); the agent-harbor-fs .apk does not. The script passes `sh -n` and matches the systemd units (socket path from ListenStream and ExecStart, checkpath mode and owner from DirectoryMode, SocketUser and SocketGroup, `need localmount`). postinstall.sh prints the OpenRC steps with the init script installed and only the systemd step with the systemd units; preremove.sh calls `rc-service ... stop` and `rc-update --all del` on final removal and nothing on upgrade. Every script that expands ${SYSTEMD_DIR} also expands ${OPENRC_DIR}, the release build's sed expander among them, and the harnesses' nfpm-package-set.py, run, leaves no placeholder in agent-harbor.yaml and installs the repository's init script.
+      status: passing (written first: 27 subtest failures and 2 errors on the tree before the init script, the config entries and the expanders; the postinstall and preremove cases each failed alone with HEAD's hook restored; all 7 cases pass in the working tree, with the container case below; tests/nfpm_oq_conflict_test.py also passes). From 6ff98d45899 (2026-11-23) the expander case failed its vacuity guard ("1 not greater than 1"): it still counted sed copies, and only the release build's remained. On 2026-11-25 it was changed to run nfpm-package-set.py as well, and passes; with OPENRC_DIR dropped from stage() it fails. CI's lint job runs it and just test-nfpm-oq-conflict, which tests/install-script-ci-contract-test requires
       falsifying_mutation: Dropping `packager: apk` from agent-harbor.yaml puts the script in its deb, rpm and Arch packages (3 subtest failures), and mode 0644 gives -rw-r--r-- (1 failure); both run 2026-11-20 and reverted. A missing expander line or a socket directory mode other than the socket unit's also fails it.
       allowed_mocks: Stand-in payload binaries (tests/nfpm_oq_conflict_test.py); the hooks run against test-only service-file paths and fake rc-service/rc-update that record their arguments, since the real ones would change the host's /etc and runlevels.
     - test_name: AH_OPENRC_CONTAINER_TEST=1 just test-nfpm-openrc-service (container case)
@@ -430,12 +452,52 @@
       description: In an alpine:3.19 container it creates and removes by ID, with openrc installed: `describe`, `rc-update add` and `rc-update -u` (dependencies resolve), `rc-service start` with a stand-in daemon creates /run/agentharborfsd as 750 root:agent-harbor and the stand-in's socket file, `stop` removes it, and `rc-update --all del` leaves no runlevel link.
       status: passing (2026-11-20, docker on the development host). Separately checked by hand the same day: without the agent-harbor group, `rc-service start` fails ("checkpath: owner `root:agent-harbor' not found") and creates no directory.
       allowed_mocks: The stand-in daemon is a shell loop; the real daemon needs root ZFS/Btrfs access, and the property is OpenRC's handling of the script.
+    - test_name: just test-rust-package ah-fs-snapshots-daemon (idle re-exec unit cases)
+      file: crates/ah-fs-snapshots-daemon/src/replacement.rs (tests), crates/ah-fs-snapshots-daemon/src/server.rs (idle_reexec_tests)
+      description: The --replace-via trust rules (relative, missing, directory, group- and world-writable, foreign owner refused); intake accepts only a listening AF_UNIX stream socket bound to --socket-path with the process's own PID, marks it close-on-exec, closes a refused descriptor of its own and leaves another PID's alone; garbage and half-set variables refused; every other descriptor (a non-CLOEXEC pipe) marked close-on-exec by close_range and by the /proc/self/fd fallback, the listener left inheritable and restored; stale re-exec variables replaced; the probe's success, failure and time bound; requests coalesce. Server: run() returns for a pending replacement only after an open client, a registered child or an unconsumed token ends, hands the listener back, never without a request; a connection queued on the handed-back listener is served by a from_reexec_listener server; a re-exec listener's server removes its socket on shutdown and may be replaced again; socket activation drops the request.
+      status: passing (2026-11-23; written with the new module, so failing-first was observed at the process and package levels below rather than for these)
+      allowed_mocks: None: real sockets, pipes, child registration and tokens.
+    - test_name: just test-rust-package ah-fs-snapshots-daemon (tests/idle_reexec.rs)
+      file: crates/ah-fs-snapshots-daemon/tests/idle_reexec.rs
+      description: The real daemon with --replace-via naming a test launcher that records each run and pauses 0.5 s before it executes the daemon. After SIGHUP: same PID and /proc start time, one probe and one launch, idle_reexec and replaced_version logged, no failure among four clients pinging back to back, at least one ping waiting across the exec window (the backlog survived), and a non-CLOEXEC descriptor the old image held absent from the new one; no replacement while a client connection or a FUSE mount host (stand-in) is live, replacement_deferred logged, and replacement once it ends; a launcher failing --version leaves the old image serving, idle_reexec_failed logged, and the next SIGHUP probes again and replaces; a replaced image is replaced again and stops on SIGTERM with exit 0, removing its socket; without the flag SIGHUP is ignored; re-exec variables naming another PID are refused (reexec_intake_refused) and the daemon binds its socket.
+      status: passing (7 of 7, 2026-11-23; written first: 6 of 7 failed against the daemon without --replace-via, the flag-less case passing as the regression guard)
+      falsifying_mutation: Leaving the listener close-on-exec in prepare_descriptors (run 2026-11-23, reverted): 5 of these 7 cases fail (no replacement image answers: the next image finds no listener) and prepare_marks_every_other_fd_cloexec fails.
+      allowed_mocks: The launcher script and the FUSE host stand-in, justified in the file's header.
+    - test_name: just test-nfpm-openrc-service (idle re-exec)
+      file: tests/nfpm_openrc_service_test.py
+      description: The init script passes --replace-via ${command} and no --idle-exit-after and defines extra_started_commands="upgrade" with supervise-daemon --signal HUP; upgrade() run against real processes signals only one whose command line carries --replace-via, names the restart otherwise, and sends nothing with no daemon running; the postinstall, with a fake ah and rc-service logging to one file, activates first and then runs rc-service ... upgrade when the service is started, only the status query when it is stopped or unknown, and no rc-service call on the systemd branch. Container case (AH_OPENRC_CONTAINER_TEST=1, alpine:3.19): the stand-in started by supervise-daemon carries --replace-via /usr/bin/ah-fs-snapshots-daemon, rc-service ... upgrade delivers exactly one SIGHUP to it, and with the PID file naming a process without the flag it sends none and names the restart.
+      status: passing (10 of 10 with the container case, 2026-11-23; written first: the three new non-container cases failed against the old script and hook)
+      allowed_mocks: As the cases above: fake ah, rc-service and openrc-run helpers record their calls; the container's stand-in daemon is a shell loop.
+    - test_name: just test-rust-package ah-fs-snapshots-daemon (replacement deadline)
+      file: crates/ah-fs-snapshots-daemon/src/replacement.rs (tests), src/server.rs (idle_reexec_tests), tests/idle_reexec.rs
+      description: Unit: the state file round-trips as compact JSON with mode 0640 and no temporary left, replaces a planted link without following it, and an unparsable file is an error; launcher_version reads the first line; the reporter keeps pending at once, overdue only past the deadline, repeats only after its period, keeps failed with the reason, never clears the request, and writes nothing without a path; at the server, a registered child holding a request past a 1 s deadline gives pending then overdue (deadline, time waited, the child by kind and count) and run() still returns for the replacement once the child is gone. Process level: with --replacement-deadline 2s and a held connection, pending, then replacement_overdue at ERROR naming the client connection, logged once, the state file overdue with its fields at mode 0640, the old image serving and not executed, then replaced once the connection closes and the state file gone; the start line carries replacement_deadline_secs 86400 by default, and a state file written before a replacement does not survive the next image's start; a failed probe keeps the failed state and the later replacement removes it; zero and malformed deadlines are refused, 90, 2s, 30min and 24h accepted.
+      status: passing (2026-11-25: all 307 tests of the package, three runs; written first: against the daemon without the change, 4 of the 10 tests in tests/idle_reexec.rs failed, the 6 earlier cases passing). Two earlier assertions were loosened: the launcher's --version may now run more than once per replacement, because a deferral reads the activated version for its report.
+      allowed_mocks: As tests/idle_reexec.rs above; the unit cases use real files and a real child registration.
+    - test_name: just test-nfpm-openrc-service (replacement deadline)
+      file: tests/nfpm_openrc_service_test.py
+      description: upgrade() run against a real process with a stand-in daemon reaction: a PID file renamed into place reports "replaced, now <version>" and exits 0 (even over a kept failed state); a pending state reports "deferred by live work (client connection (1))", "replaced when it ends" and "overdue after 24 h", exit 0; an overdue or failed state exits 1 and names rc-service ... restart; a daemon without --replace-via exits 1; no daemon exits 0; the wait defaults to 5 s. The postinstall prints the upgrade's outcome and exits 0 when it exits 1. The vacuity guard of the expander case was stale since 6ff98d45899 (the harnesses now expand through nfpm-package-set.py); agents corrected it in c16ecaec580, whose version is kept.
+      status: passing (14 tests, the container case skipped, 2026-11-25; written first: 6 failures against the previous script, of which the expander guard was already failing on agents at the time)
+      allowed_mocks: As above: openrc-run helpers, supervise-daemon and the daemon's reaction are shell stand-ins.
+    - test_name: just test-install-script-native-routes (replacement warning)
+      file: tests/install-script-native-routes-test
+      description: A faked Alpine install with a kept state file (pending, overdue, failed) prints "The snapshot daemon still runs its old version (0.7.0)", the live work (or "its last replacement failed") and sudo rc-service ah-fs-snapshots-daemon restart, and exits 0; without a state file, and on a faked Fedora install with one, no warning.
+      status: passing (297 checks, 2026-11-25; written first: 9 of 288 failed against the previous install.sh)
+      allowed_mocks: As the posix-entry test (tests/lib/install-script-harness.sh); AH_SNAPSHOT_DAEMON_STATUS_FILE points at a test copy of the state file.
+    - test_name: just test-rust-package ah-cli (snapshot-daemon check)
+      file: crates/ah-cli/src/health/snapshot_daemon_check.rs (tests), crates/ah-cli/tests/health_registry_json.rs
+      description: No socket directory is not-applicable, no state file ok, a pending state an info finding with status ok naming both versions, overdue and failed error findings with status failed, the live work, the waited time against the deadline or the reason, the restart and no fix action; an unparsable file unknown; the registry lists snapshot-daemon last.
+      status: passing (2026-11-25: the 5 check cases, the registry JSON binary and the checks module, 14 tests; written with the check, so failing-first is the registry case, which lists the old five ids)
+      allowed_mocks: None: real files written by the daemon's own writer.
+    - test_name: Alpine .apk N to N+1 under load (just test-native-linux-apk-snapshot-daemon-hot-upgrade)
+      description: Design §4.4: in an alpine:3.20 container, install N, start the service, hold one connection and stream pings, upgrade to N+1; the old binary serves while held, then the same PID runs the N+1 payload, supervise-daemon did not respawn, no request failed, and stop then stops the new image.
+      status: pending (not written)
     - test_name: Alpine end-to-end (ci.yml verify-install-script alpine:latest, or a real Alpine host)
       description: The real .apk installed on Alpine, the service started with the real daemon, and `ah` reaching it as a member of agent-harbor.
       status: pending (not run: needs the release packages and IS-M4's signed Alpine repository, or a local unsigned repository. Release dry run 44977765846 (agents @ d5682cdb09ca, containing 16098066f38) built the .apk and passed check-nfpm-packages, but none of its jobs installs an .apk on Alpine or starts an OpenRC service: "Verify Linux packages in containers" (job 137223116242) installs only agent-harbor-fs on Ubuntu and Fedora)
 
 *** Outstanding Tasks
     - [X] Operator approval of the spec draft D1 to D3 (S4 steps 5 and 7, Linux Hot-Upgrade Requirements): Approved by Zahary Karadjov, 2026-11-21.
+    - [X] Q3, the deadline on the wait for idle: D1 (24 h, --replacement-deadline), D2 and the text, Approved by Zahary Karadjov, 2026-11-25 (bpp-answers-2026-11-25.md); landed and implemented with this milestone's deadline deliverable above.
     - [X] D3 records that on Alpine the privileged daemon is replaced only by the operator's restart (no socket activation, so no --idle-exit-after); decide whether that is accepted or needs a deliverable against specs/Daemon-Hot-Upgrades.md. Decided O1 (c), Approved by Zahary Karadjov, 2026-11-21: a deliverable (the full OpenRC-side hot upgrade above).
 
 ** IS-M7: The macOS launcher matches the activation design
@@ -521,7 +583,7 @@
    :landed: agent-harbor agents: becde4386d2 (the fixes, reviewed 2026-11-21); 0c356f681a9 (the approved spec text)
    :complexity: medium
    :requires: linux, docker
-   :next_steps: Release dry run 44977765846 proved everything but the four repository installs of G5, which no dry run runs (build-and-upload-repos is skipped when dry_run is set); a release run or a republish_tag run that passes them completes IS-M9. The combined agent-harbor package that retires agent-harbor-cli (G1, operator direction of 2026-11-21) goes for approval as its own proposal.
+   :next_steps: Release dry run 44977765846 proved everything but the four repository installs of G5, which no dry run runs (build-and-upload-repos is skipped when dry_run is set). G5 closes, and with it IS-M9, when a release.yml run that is not a dry run (a tag release, or a workflow_dispatch with republish_tag) passes all four "Verify ... repository installation" steps (APT, YUM, Arch Linux, Alpine APK) of its build-and-upload-repos job: the close condition G5C, accepted by Zahary Karadjov on 2026-11-23. No run had met it by 2026-11-23 (issue 2026-11-19-the-release-never-checks-oq-..., section "2026-11-23"). The combined agent-harbor package that retires agent-harbor-cli was approved on 2026-11-21 and is BPP-M2p (Background-Process-Packaging plan); it deletes this milestone's variant switch.
    :END:
 
    Operator answer of 2026-11-20, item 8: file each gap and fix it in this plan,
@@ -648,7 +710,7 @@
    :complexity: large
    :requires: linux, windows
    :depends_on: the Windows signing secrets and one signed release (no certificate exists yet); a real arm64 build, for arm64 only
-   :next_steps: The operator obtains the signing certificate; the secrets are added per docs/contributors/how-to-add-windows-signing-secrets.md; a release dry run proves signing; the first signed release publishes the x64 MSI on channel 3 and gives the identity EKU, which is set in install/install.ps1; /windows then goes live by itself. Meanwhile: the Windows CI job against fixture MSIs (verify-install-script-windows), F1 to F3 on a Windows host, the channel-probe rows, publish-release.yml's Windows upload, and the remaining deliverables below.
+   :next_steps: The operator obtains the signing certificate; the secrets are added per docs/contributors/how-to-add-windows-signing-secrets.md; a release dry run proves signing; the first signed release publishes the x64 MSI on channel 3 and gives the identity EKU, which is set in install/install.ps1; /windows then goes live by itself. Meanwhile: the Windows CI job against fixture MSIs (verify-install-script-windows), F1 to F3 and F6 (the WQ8 user Path) on a Windows host, RL1 (Repository-Layout.md, awaiting the operator), the channel-probe rows, publish-release.yml's Windows upload, and the remaining deliverables below.
    :END:
 
    Operator, 2026-11-21, verbatim: "I'd like to have the windows installer
@@ -696,6 +758,20 @@
    checks no DMG checksum; nothing registers the per-user startup service on
    Windows.
 
+   Review decisions, Approved by Zahary Karadjov, 2026-11-23
+   (bpp-is-m11-review-question.md; bpp-answers-2026-11-23.md, Part 2): R1, a
+   release tag with only some of the six signing secrets fails at once; R2, a
+   tag with none builds unsigned, warns and publishes nothing on channel 3,
+   instead of W10's "fails when the endpoint is unset"; R4, the Hosting
+   paragraph (previews always carry /windows, production waits for
+   SHA256SUMS and the identity EKU); R5, the temp directory's ACL grants this
+   user, SYSTEM and Administrators (step 6). R3 (a): a WinFsp download that
+   fails, as when GitHub is unreachable, exits 1 before anything is
+   installed, rather than warn and continue. R1, R2, R4 and R5 were already
+   the landed text (11f97c48338, 36c9a6f80a6); the approvals are now recorded
+   beside it in specs/Packaging.md, and R3's text is added to step 5 and
+   Error Handling.
+
 *** Deliverables
     - [X] install/install.ps1 as specs/Packaging.md "Windows Install Script" specifies: Windows PowerShell 5.1 and PowerShell 7.2+ (TLS 1.2 added on 5.1 and restored), x64 and arm64 (arm64 stops with "no arm64 build is published yet" while SHA256SUMS names none), the SHA256SUMS release resolution, SHA-256 then Authenticode (O=, identity EKU, timestamp) before any msiexec, the per-user MSI with /qn /norestart /l*v, the WinFsp offer with its own pinned SHA-256 and publisher, the rerun prompt "Agent Harbor <version> is installed. Upgrade? [y/N]" and WQ10, -Version/-Yes/-DryRun/-Verbose/-Help and the AH_INSTALL_ variables with exit statuses 0, 1 and 2, the completion message (WQ8), logging, the proxy, and no exit or leftover definition under iex.
     - [X] release.yml: the signing gate (scripts/windows-signing-gate.sh) in build-windows-x64 and build-windows-arm64: a release tag with the six secrets signs and must verify every installer Valid and timestamped (scripts/verify-windows-installer-signatures.ps1), a tag with only some fails, none warns and leaves the installers off channel 3; dry runs as before. Switches on when the secrets exist.
@@ -708,24 +784,41 @@
     - [ ] ci.yml verify-install-script-windows: the script under powershell.exe 5.1 and pwsh 7 against fixture MSIs signed in the job, served from 127.0.0.1, on [self-hosted, windows, x64], path-filtered to the script's files. Not written: it needs a Windows host to develop (WiX fixtures, a job certificate, signtool) and one of the two Windows slots per run; later step.
     - [ ] scripts/check-public-channels.sh: the channel 3 Windows paths and the /windows content check (W2, W3). Left until the first signed release, or the probe would report LAGS on every release.
     - [ ] .github/workflows/publish-release.yml (manual promotion) uploads the Windows MSIs too, once it can tell they are signed.
-    - [ ] scripts/collect-windows-artifacts.ps1 collects only the top-level installers (issue 2026-11-12, collect-windows-artifacts).
-    - [ ] The POSIX bundle under MINGW/MSYS points at the PowerShell line.
+    - [X] R3 (a): a failed WinFsp download (no answer, or an HTTP error, after the retries) stops with exit status 1 before any msiexec, naming the URL, the reason (no longer "HTTP 0" for an unreachable host) and https://winfsp.dev/. 2026-11-23.
+    - [X] scripts/collect-windows-artifacts.ps1 collects only the top-level installers (*.msi, "* Setup *.exe"), refuses a dist/ holding anything else and a release directory with no installer; closes issues/2026-11-12-the-windows-release-uploads-every-exe-under-the-electron-release-directory-including-unpacked-app-internals.org. 2026-11-23.
+    - [X] The POSIX bundle under Git Bash, MSYS2 or Cygwin (uname -s MINGW*, MSYS*, CYGWIN*) stops with exit status 1 before any change, with or without bash, and prints "On Windows, run in PowerShell: irm https://install.agent-harbor.com/windows | iex" (install/posix-entry.sh). 2026-11-23.
     - [ ] Once live: the irm line returns to README.md and the docs site's pages, tests/public_pages_stale_routes_test.py drops its entry, install/README.md names install.ps1.
     - [ ] arm64 (gated on the release dependency above): the arm64 MSI built only by build-windows-arm64, a PE-machine check of every file in it, its SHA256SUMS line (--include-arm64).
-    - [ ] WQ8: the MSI adds its CLI directory to the user Path, in msiWinFsp.cjs's project hook, with its contract test.
-    - [ ] Spec text not covered by W1 to W11, for approval: specs/Repository-Layout.md's install/ tree gains install.ps1.
+    - [X] WQ8: the MSI adds its CLI directory to the user Path, in msiWinFsp.cjs's project hook (a component of ProductFeature in APPLICATIONFOLDER with an HKCU key path and a fixed GUID, whose <Environment> appends [APPLICATIONFOLDER]resources\cli to the per-user PATH and is removed on uninstall), with its contract test (windows_packaging_contract_tests.rs msi_hook_puts_the_cli_on_the_user_path) and tests/msi_user_path_hook_test.py. 2026-11-23. Not yet confirmed on Windows: that WiX compiles the fragment and that a new terminal finds `ah` (outstanding task F6).
+    - [X] Spec text not covered by W1 to W11: specs/Repository-Layout.md's install/ tree gains install.ps1 (and posix-entry.sh, dropping the deleted install-nix.sh), and "Native CLI/daemon installs" names the installers. RL1 (~/.local/state/voice-mgr/bpp-is-m11-repository-layout-question.md), Approved by Zahary Karadjov, 2026-11-23 (bpp-answers-2026-11-23.md Part 6); landed 2026-11-23 as written.
 
 *** Spec Changes
     - spec: specs/Packaging.md
       sections: Overview (platform table); Public Release Channels rows 3 and 9; Not a public channel (Windows); Install Script Specification (intro, Installation Method Selection, new Windows Install Script, Error Handling, Testing); Windows Packaging (Code Signing, Distribution Formats); Installation Methods Summary
+      commits: 11f97c48338, 36c9a6f80a6
       summary: The PowerShell installer at /windows installs the signed per-user MSI from channel 3 after SHA-256 and Authenticode checks; arm64 is supported and installs once an arm64 build is published, stopping with "no arm64 build is published yet" until then; a release tag with the signing secrets must sign, and no release is installable until the certificate exists; SHA256SUMS is published, latest last; /windows goes live with the first signed release.
-      approval: Approved by Zahary Karadjov, 2026-11-21 (bpp-is-m11-powershell-installer-spec-draft.md W1 to W11; WQ5 and the signing gap amended per bpp-answers-2026-11-21b.md)
+      approval: approved 2026-11-21 by Zahary Karadjov (relayed by voice-mgr; bpp-is-m11-powershell-installer-spec-draft.md W1 to W11, WQ5 and the signing gap amended per bpp-answers-2026-11-21b.md; review decisions R1, R2, R4 and R5, already this landed text, approved 2026-11-23 by Zahary Karadjov, bpp-is-m11-review-question.md)
+    - spec: specs/Packaging.md
+      sections: Windows Install Script step 5 and Error Handling (R3); Windows Packaging, Distribution Formats and Key Source Files (WQ8)
+      commits: 53e40a18cef
+      summary: A WinFsp download that cannot be fetched exits 1 before anything is installed (R3 (a)); the MSI appends resources\cli to the user Path and its uninstall removes it (WQ8, the decision approved 2026-11-21, written as spec text).
+      approval: approved 2026-11-23 by Zahary Karadjov (relayed by voice-mgr; R3 (a) of bpp-is-m11-review-question.md; WQ8 approved 2026-11-21); the wording of R3's message (AM3) and the text that writes WQ8 down (AM4) approved by Zahary Karadjov, 2026-11-25 (bpp-answers-2026-11-25.md)
+    - spec: specs/Packaging.md
+      sections: Installation Method Selection (the POSIX script on Git Bash, MSYS2 or Cygwin)
+      commits: 53e40a18cef
+      summary: The POSIX script on a Windows shell stops with exit status 1 before any change and prints the PowerShell line. The IS-M11 body's deliverable and the draft's Hosting item 6 (not part of W1 to W11), with Cygwin added. An amendment found during implementation, reported to the operator 2026-11-23 (AM2).
+      approval: approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr, bpp-answers-2026-11-25.md: AM2)
+
+    - spec: specs/Repository-Layout.md
+      sections: tree (install/); Native CLI/daemon installs
+      summary: install/ is described as posix-entry.sh, install.sh, install-native.sh and lib/ (Linux and macOS, served at /) and install.ps1 (Windows, served at /windows); the deleted install-nix.sh is no longer named. RL1 as written.
+      approval: Approved by Zahary Karadjov, 2026-11-23 (bpp-answers-2026-11-23.md Part 6)
 
 *** Verification
     - test_name: just test-install-script-windows-unit
       file: tests/install-script-windows/
       description: Pester 5 under pwsh on Linux, written first: arguments and exit statuses, the AH_INSTALL_ variables, the -Version check, host detection (PowerShell edition and version, language mode, SYSTEM, build, native architecture, arm64 with and without an arm64 line), TLS 1.2 on 5.1 restored, SHA256SUMS parsing, checksum, retries and signature decisions with real X509 certificates, the fail-closed empty EKU, the existing-installation decisions and the exact POSIX prompt, WQ10, WinFsp, msiexec exit codes, -DryRun's ordered command list, the completion message (WQ8), and iex leaving the caller's session alive and unchanged; plus scripts/verify-windows-installer-signatures.ps1.
-      status: passing (written first: 153 of 154 failed against a skeleton script; 158 of 158 pass)
+      status: passing (written first: 153 of 154 failed against a skeleton script; 158 of 158 pass). R3 (a), 2026-11-23: two cases (GitHub unreachable; HTTP 404) written first failed on the message only (the exit status was already 1, "HTTP 0", no winfsp.dev pointer); 160 of 160 pass. Falsifying mutation (run and reverted 2026-11-23): Install-AhWinFsp returning with WinFspMissing on a failed download, i.e. warn and continue, fails both.
       vacuity_guard: A fresh install runs the whole flow with every check passing and reaches the mocked msiexec; each refusal changes one thing in that set-up.
       falsifying_mutation: Removing the SHA-256 comparison (3 fail), accepting any publisher (3 fail), exiting under iex (2 fail), dropping the arm64 stop (1 fails).
       allowed_mocks: The registry, Get-AuthenticodeSignature, msiexec, the network, the console and ServicePointManager, each behind one function of the script; justified in the test file's header. Get-FileHash, the files and the certificates are real; the iex cases run the unmodified script in a child pwsh.
@@ -737,6 +830,21 @@
       file: tests/windows-release-publishing-test
       description: The signing gate's four cases, and the channel 3 upload's order (MSI, versioned SHA256SUMS, latest last), cache headers, SHA256SUMS from the uploaded file, arm64 left out without --include-arm64, and its refusals, with a fake rclone.
       status: passing (20 checks; 15 of 20 failed with the scripts absent)
+    - test_name: just test-collect-windows-artifacts
+      file: tests/collect-windows-artifacts-test
+      description: The real script under pwsh with only pwsh on PATH, on a fixture of the observed release tree (both unpacked apps with the seven loose files of v0.6.17, an installer-looking file inside win-unpacked/, the top-level x64 and arm64 MSIs and the NSIS installer, latest.yml and a blockmap): dist/ gets exactly the three installers; a dist/ holding ah.exe is refused, naming it; a release directory with no installer is refused; a package.json without a version is refused.
+      status: passing (written first 2026-11-23: against the recursive script it collected the eleven files the release published; passes with the change); ci.yml runs it
+      allowed_mocks: As before: the electron-app tree is a fixture, because the real one exists only after a multi-hour Windows build.
+    - test_name: just test-msi-user-path-hook
+      file: tests/msi_user_path_hook_test.py
+      description: The real msiWinFsp.cjs under node on a project.wxs written to app-builder-lib 26.18.1's MSI template, parsed as XML: one component in APPLICATIONFOLDER whose <Environment> sets PATH, per user, appended, not permanent, to [APPLICATIONFOLDER]resources\cli; an HKCU registry key path; a fixed GUID that is a constant of the hook; a ComponentRef in ProductFeature; the WinFsp check still injected; idempotent; a project without ProductFeature refused and left unchanged; electron-builder.yml installs ah.exe to cli/ and install.ps1 runs it from \resources\cli.
+      status: passing (written first 2026-11-23: 5 of 7 failed against the hook without the Path entry; 7 of 7 pass); ci.yml runs it. Rust contract test msi_hook_puts_the_cli_on_the_user_path: failed against the old hook, passes (just test-rust-package-focused ah-sandbox-windows-e2e-tests msi_, 3 of 3).
+      allowed_mocks: The project.wxs is a fixture, because the real one exists only inside an electron-builder MSI build on Windows; justified in the test's header. WiX compilation and the Path on a real Windows host are F6.
+    - test_name: just test-install-script-posix-entry (Windows shells)
+      file: tests/install-script-posix-entry-test
+      description: With uname -s answering MINGW64_NT, MINGW32_NT, MSYS_NT and CYGWIN_NT, the bundle under dash and bash, with --yes and --dry-run and without bash, exits 1, prints the PowerShell line, never "Unsupported operating system" or "needs bash", and changes nothing.
+      status: passing (written first 2026-11-23: 48 of 114 checks failed, --dry-run even exited 0; 114 of 114 pass)
+      allowed_mocks: As the posix-entry test (tests/lib/install-script-harness.sh): the fake uname.
     - test_name: tests/install-script-ci-contract-test
       description: ci.yml runs the three recipes above; the bundler and both deployments ship and check /windows; release.yml runs the gate and the upload.
       status: passing (76 checks)
@@ -752,3 +860,5 @@
     - [ ] The signing certificate (operator), then the secrets per docs/contributors/how-to-add-windows-signing-secrets.md, a dry run, the first signed release, and $AhPublisherIdentityEku from it (F5).
     - [ ] Confirm on a Windows host: F1 (the MSI is per user, under %LOCALAPPDATA%\Programs\Agent Harbor), F2 (a stable UpgradeCode and a MajorUpgrade), F3 (InstallLocation in the uninstall entry; the script falls back to %LOCALAPPDATA%\Programs\Agent Harbor). F4 was confirmed on Linux on 2026-11-21: winfsp-2.1.25156.msi has SHA-256 073a70e0...db9f7a and a DigiCert EV signature by O=NAVIMATICS LLC, timestamped (osslsigncode verify).
     - [ ] The arm64 release dependency above.
+    - [ ] F6, on a Windows host: an MSI built with the WQ8 hook compiles, a per-user install puts <install dir>\resources\cli on HKCU\Environment Path (a new terminal runs `ah --version`), an upgrade keeps one entry, and uninstall removes it.
+    - [ ] ci.yml verify-install-script-windows: not written on 2026-11-23 either. It needs a Windows host to develop and verify (WiX fixture MSIs, a job certificate and signtool, powershell.exe 5.1), which this Linux session could not provide; nothing short of a run on [self-hosted, windows, x64] would show it works.

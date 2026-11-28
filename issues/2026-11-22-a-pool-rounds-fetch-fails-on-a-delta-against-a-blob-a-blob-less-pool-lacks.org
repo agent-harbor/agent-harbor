@@ -1,0 +1,118 @@
+#+TITLE: A pool round's fetch fails when the upstream sends a delta against a blob a blob-less pool lacks
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :resolved: 2026-11-24
+  :recorded: 2026-11-22
+  :observed_in: agent-harbor badges-launchers (RSF-M1 stage 3 review); git 2.54.0
+  :area: =crates/ah-repository-fetcher/src/fetcher.rs= (=observe_pool=); =specs/Repository-State-Fetcher.md= § "Reprobuild clone-cache mode", rules 2, 5 and 7
+  :END:
+
+* Observed
+
+  A round in a Reprobuild pool fetches =origin= with no =--filter= and with
+  =GIT_NO_LAZY_FETCH=1= (rule 2, and rule 5 as amended in stage 3). When the
+  pool lacks blobs (a pool filled blob-less, which rule 7 provides for) and
+  the upstream changes an existing file, the server sends a thin pack whose
+  delta is based on the old blob. Git has to fetch that base lazily, and the
+  fetch fails:
+
+  #+begin_example
+  fatal: unresolved deltas left after unpacking
+  fatal: unpack-objects failed
+  #+end_example
+
+  The round is then recorded as a failure and backs off. This happens at
+  every round until the pool has the base blob. Reproduced by hand. The
+  setup was a bare upstream with a 20,000-line file, a pool cloned with
+  =--filter=blob:none= and its =remote.origin.partialclonefilter= removed
+  (§3.1), and one line of the file changed upstream. The fetcher's exact
+  fetch command failed with =GIT_NO_LAZY_FETCH=1=.
+
+  Without =GIT_NO_LAZY_FETCH=, the same fetch succeeds, but Git's lazy fetch
+  of the base records =remote.origin.partialclonefilter=blob:none= in the
+  pool's configuration. Rule 7 exists to prevent exactly that. So in this
+  case neither setting does what the spec asks: one fails the round, and
+  the other writes the pool's configuration.
+
+  The stage 3 tests miss it because every upstream commit in them adds a
+  new small file, so no delta has a missing base. A test is still to be
+  written that pins down the half that must hold, an unchanged pool
+  configuration, without asserting whether the round succeeds (milestone
+  Outstanding Tasks).
+
+* Expected
+
+  Rule 2 says the fetch "fetches what Reprobuild's own refresh of the same
+  branches would". Rules 5 and 7 say it records nothing in the pool's
+  configuration. A blob-less pool needs a way to meet both, and choosing
+  one is a spec decision for the operator. Some candidates:
+
+  - declare =-c remote.origin.partialclonefilter=blob:none= on the fetch
+    when the pool already holds promisor packs, as a lazy read does. The
+    fetch is then blob-less like the pool;
+  - let the fetch fetch lazily with the filter declared on its command
+    line, so that the lazy fetch records nothing;
+  - ask Reprobuild what its own refresh does in a blob-less pool, through
+    the interface issue already filed there (reprobuild-pm
+    =issues/2026-11-21-the-shared-clone-pool-lock-and-foreign-refs-in-a-pool-are-not-a-stated-interface.md=).
+
+  Correction (2026-11-24): the sentence that stood here, "pools that
+  Reprobuild clones in full (=clone --bare --no-local=) are not affected",
+  was wrong. Reprobuild creates every pool full, but any pool that has served
+  one lazy read is blob-less: Git's first lazy fetch in it (Reprobuild's
+  refill =fetch origin --filter=blob:none=, or a stock lazy fetch) records
+  =remote.origin.partialclonefilter=blob:none= in its configuration, and
+  every later refresh inherits it (reprobuild-pm
+  =issues/2026-11-12-refilled-pool-objects-go-into-promisor-packs-…=,
+  finding B, asks whether a pool should ever be =blob:none=). The fleet's
+  pools are observed that way: every pool carries
+  =extensions.partialclone=origin= and =remote.origin.promisor=true=, and
+  those with =remote.origin.partialclonefilter=blob:none= are the ones
+  missing blobs. Measured on git 2.54.0, a pool with the filter key does
+  not fail: Git applies the key to the round's unfiltered fetch, which is
+  then blob-less. The round fails in a pool whose promisor packs remain
+  after the key is gone (this issue's reproduction, and the stage 3 test
+  fixture's §3.1 configuration).
+
+* Related
+
+  - RSF-M1 stage 3, milestones/2026-11-19-Repository-State-Fetcher.milestones.org.
+
+* Resolution (2026-11-24, RSF-M1 amendment 35)
+
+  The operator directed on 2026-11-24 (relayed by fm-mgr) that Agent Harbor
+  adapts to a blob-less pool with a blob-less fetch, the filter on the
+  command line, and nothing written to the pool. Done on =rsf-d1-blobless=
+  over =agents= =e3de400751=:
+
+  - =pool_is_blob_less= (=crates/ah-repository-fetcher/src/reprobuild.rs=):
+    a pool is blob-less when its configuration file sets
+    =remote.origin.partialclonefilter= or =objects/pack= holds a
+    =*.promisor= file. It reads with =git config --file … --get= and a
+    directory listing, and writes nothing. =extensions.partialClone= and
+    =remote.origin.promisor= are no signal, because every pool has both.
+  - The round's fetch of a blob-less pool (=ReprobuildClones::fetch_args=)
+    carries =-c remote.origin.partialclonefilter=blob:none=
+    (=POOL_LAZY_FETCH_CONFIG=) before =fetch=, still with no =--filter= and
+    with =GIT_NO_LAZY_FETCH=1=. Measured on git 2.54.0: the fetch requests
+    =filter blob:none=, succeeds on the changed file, and leaves the
+    configuration byte-identical. =--filter=blob:none= beside it is not
+    needed, and on its own it writes the key. A full pool's fetch is
+    unchanged.
+  - Spec: =specs/Repository-State-Fetcher.md= § "Reprobuild clone-cache
+    mode", rules 2, 5 and 7. Milestone: RSF-M1 Spec Changes, amendment (35).
+  - Tests (=crates/ah-repository-fetcher/tests/reprobuild_clones.rs=):
+    =a_round_in_a_blob_less_pool_without_its_filter_key_fetches_a_changed_file_blob_less=
+    (red before the change, with this issue's error),
+    =a_round_in_a_blob_less_pool_with_its_filter_key_fetches_a_changed_file_blob_less=
+    and =a_round_in_a_full_pool_fetches_a_changed_file_with_its_blob=. Each
+    asserts that, from before the first of its two rounds, the pool's
+    configuration is byte-identical and nothing outside =objects/= and the
+    fetcher's refs changed.
+
+  A keep's copy from a checkout into a blob-less mirror fails the same way.
+  It is not a fetch of the promisor remote, so it cannot be fixed by a
+  filter, and it is recorded separately:
+  =issues/2026-11-24-a-keeps-copy-into-a-blob-less-mirror-fails-on-a-delta-against-a-blob-it-lacks.org=.

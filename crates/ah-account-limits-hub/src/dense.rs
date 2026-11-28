@@ -1023,6 +1023,7 @@ mod tests {
             created_at_ms: None,
             vault_credentials: Vec::new(),
             view: None,
+            latest_binding: None,
         }
     }
 

@@ -54,9 +54,8 @@
 //! encrypted at rest on their origin, or only by the daemon's background pass --
 //! with `ah claude --home-isolation host --account` and in an isolated HOME,
 //! through a real `ah server start` process as the relay. Its background pass
-//! is `sync::run_background_pass` called directly: the live daemon starts that
-//! pass only for a platform server with an `ah login` session, and a
-//! single-user `ah server` authenticates with an API key.
+//! is the second device's own `ah daemon serve`, authenticated to the relay by
+//! the catalog entry's API key alone.
 //!
 //! # Mocks and substitutions (justification)
 //!
@@ -213,6 +212,13 @@ impl Host {
             .env("XDG_DATA_HOME", self.home.join(".local/share"))
             .env("XDG_STATE_HOME", self.home.join(".local/state"))
             .env("XDG_CACHE_HOME", self.home.join(".cache"))
+            // The managed layer defaults to the machine's own
+            // `/etc/agent-harbor/users/<account>.toml`, which a NixOS host
+            // fills with its real `[servers.<name>]` entries: a second catalog
+            // entry makes the device's single server ambiguous, and its
+            // daemon would enroll with that real server. Point it at a file
+            // that does not exist, as `common/private_daemon.rs` does.
+            .env("AH_MANAGED_CONFIG", self.home.join("managed-config.toml"))
             .env(
                 "AGENT_BROWSER_PROFILES_DIR",
                 self.home.join("browser-profiles"),
@@ -2204,6 +2210,68 @@ impl Drop for DaemonStop {
     }
 }
 
+/// A device's `ah daemon serve`, started by the test and killed (and reaped)
+/// when dropped, however the test ends.
+struct SyncDaemon {
+    child: Child,
+    /// The daemon's log file (`AH_LOG_FILE`, at `info`).
+    log: PathBuf,
+}
+
+impl Drop for SyncDaemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Host {
+    /// Start this host's daemon in the foreground (the production
+    /// `ah daemon serve`, with the vault passphrase in its environment as a
+    /// headless device supplies it), with a one-second background-sync
+    /// interval (`AH_VAULT_SYNC_INTERVAL_SECS`) so the test does not wait the
+    /// default five minutes. Its PID file, control socket and log live in the
+    /// host's directory; the REST, ACP and recording listeners are off because
+    /// background sync needs none of them.
+    fn spawn_sync_daemon(&self, log: &TestLog) -> SyncDaemon {
+        let daemon_log = self.home.join("sync-daemon.log");
+        let sockets = self.home.join("sockets");
+        std::fs::create_dir_all(&sockets).expect("mkdir sockets");
+        let pid_file = self.home.join("sync-daemon.pid").to_string_lossy().into_owned();
+        let control = sockets.join("sync-daemon.sock").to_string_lossy().into_owned();
+        let mut cmd = self.ah_with(
+            &[
+                "daemon",
+                "serve",
+                "--no-rest",
+                "--no-acp",
+                "--no-recording",
+                "--pid-file",
+                &pid_file,
+                "--control-sock",
+                &control,
+            ],
+            true,
+        );
+        cmd.env("AH_VAULT_SYNC_INTERVAL_SECS", "1")
+            .env("AH_SOCKET_DIR", &sockets)
+            .env("AH_LOG_FILE", &daemon_log)
+            .env("AH_LOG_LEVEL", "info")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = cmd.spawn().expect("spawn ah daemon serve");
+        log.record(format!(
+            "== [{}] ah daemon serve: pid {}",
+            self.name,
+            child.id()
+        ));
+        SyncDaemon {
+            child,
+            log: daemon_log,
+        }
+    }
+}
+
 /// What the stand-in agent of one direct launch reported.
 struct DirectLaunch {
     output: Output,
@@ -2310,10 +2378,9 @@ impl Host {
 /// * an account encrypted at rest on its origin, with the vault unlocked
 ///   (`AH_VAULT_PASSPHRASE`), and refused with the unlock remedy named when
 ///   the vault is locked, before the agent starts;
-/// * an account known only through the daemon's background pass
-///   (`sync::run_background_pass`, called directly as the daemon calls it:
-///   the live daemon starts the pass only for a platform server with an
-///   `ah login` session, and this relay authenticates with an API key);
+/// * an account known only through the background pass of the second
+///   device's own `ah daemon serve`, which syncs with the relay by the catalog
+///   entry's API key (no `ah login` session) and is never asked to `pull`;
 ///
 /// and the host-home launches leave the host's own Claude configuration
 /// without the stored credential.
@@ -2321,8 +2388,6 @@ impl Host {
 #[serial_test::serial(env)]
 async fn e2e_pulled_account_launches_with_host_home() -> anyhow::Result<()> {
     let _env = env_snapshot::EnvSnapshot::take();
-    use ah_cli::credentials::sync::run_background_pass;
-    use ah_vault_sync_client::{VaultSyncClient, VaultSyncTransport};
     use anyhow::Context as _;
 
     let mut hub_log = HubLog::create(
@@ -2368,25 +2433,45 @@ async fn e2e_pulled_account_launches_with_host_home() -> anyhow::Result<()> {
         !b.registry_names().await.contains(SYNCED_ACCOUNT),
         "B has not received the new account yet"
     );
-    let client = VaultSyncClient::new(
-        VaultSyncTransport::from_url_api_key(&hub.rest_base(), &hub.api_key)
-            .context("relay transport")?,
+    // B's own daemon syncs: it is a vault device whose only credential for
+    // the relay is the catalog entry's API key (no `ah login` session), and
+    // its background pass materializes the account without any `pull`
+    // (Self-Hosted-Fleet.md § 3.6.2).
+    assert!(
+        !ah_cli::login::session::SessionStore::path_in(&b.credentials_dir()).exists(),
+        "B holds no login session: the API key is its only credential"
     );
     {
-        let mut vault = ah_vault::Vault::open(b.credentials_dir());
-        vault.unlock(PASS_B).context("B unlocks its vault")?;
-        let report =
-            run_background_pass(&client, &b.credentials_config(), &mut vault, Some(PASS_B))
-                .await
-                .context("the background pass")?;
-        vault.lock();
+        let daemon = b.spawn_sync_daemon(&log);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !b.registry_names().await.contains(SYNCED_ACCOUNT) {
+            if Instant::now() >= deadline {
+                // The daemon log lives in B's temporary home, which is gone
+                // by the time anyone reads the failure, so quote its end.
+                let text = std::fs::read_to_string(&daemon.log).unwrap_or_default();
+                let tail: Vec<&str> = text.lines().rev().take(40).collect();
+                let tail: Vec<&str> = tail.into_iter().rev().collect();
+                panic!(
+                    "B's daemon did not sync the account on its own within 30 s; daemon log {} ends:\n{}\n{}",
+                    daemon.log.display(),
+                    tail.join("\n"),
+                    log.context()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let daemon_log = std::fs::read_to_string(&daemon.log).unwrap_or_default();
         assert!(
-            report.bridge.materialized.contains(&format!("{SYNCED_ACCOUNT}/claude")),
-            "the pass wrote the account into B's registry: {:?}",
-            report.bridge.materialized
+            daemon_log.contains("starting daemon background credential sync")
+                && daemon_log.contains("api-key"),
+            "the daemon started sync with the API key: {}",
+            daemon.log.display()
+        );
+        assert!(
+            !daemon_log.contains(&hub.api_key),
+            "the daemon log never carries the API key"
         );
     }
-    assert!(b.registry_names().await.contains(SYNCED_ACCOUNT));
 
     let home_line = format!("home={}", b.home.display());
     for mode in ["host", "isolated"] {
@@ -3029,4 +3114,310 @@ async fn test_declared_vault_join_replaces_a_foreign_device_vault() {
         entries.retain(|name| name != ah_cli::fleet::vault_join::STATUS_FILE);
         assert_eq!(entries, vec!["umk.json".to_string()], "{}", log.context());
     }
+}
+
+/// `host`'s `vault/` as a copy of the vault directory under `from` (its
+/// `this-device.json`, `devices.json`, `objects/`, `sync-state.toml`) whose
+/// `umk.json` is a symlink into a "secrets mount" that no longer carries it:
+/// what a secrets manager leaves when it stops deploying a linked vault key.
+/// Returns the link's (missing) target.
+#[cfg(unix)]
+fn vault_with_a_dangling_key(from: &Path, host: &Host) -> PathBuf {
+    let vault_dir = host.credentials_dir().join("vault");
+    copy_dir(&from.join("vault"), &vault_dir);
+    std::fs::remove_file(vault_dir.join("umk.json")).expect("remove the copied umk.json");
+    let target = host.home.join("secrets-mount").join("vault").join("umk.json");
+    std::os::unix::fs::symlink(&target, vault_dir.join("umk.json")).expect("symlink");
+    target
+}
+
+/// Invite one throwaway device into the vault under `credentials` (unlocked
+/// with `passphrase`), so that its roster carries the vault identity's
+/// signature, as the roster of any vault with a second device does.
+#[cfg(unix)]
+fn invite_a_device(credentials: &Path, passphrase: &str) {
+    let mut vault = ah_vault::Vault::open(credentials);
+    if !vault.is_unlocked() {
+        vault.unlock(passphrase).expect("unlock the inviting vault");
+    }
+    let request = ah_vault::new_enrollment_request(&ah_vault::generate_device(), "device-x");
+    vault
+        .approve_enrollment(&request, &request.computed_fingerprint())
+        .expect("invite a device");
+    vault.lock();
+}
+
+/// The reported state of a host the operator declared once: its vault key was
+/// deployed as a symlink into a secrets mount, the deployment stopped deploying
+/// it, and the link dangles while `this-device.json`, `devices.json`,
+/// `objects/` and `sync-state.toml` stay. Before the fix every pass failed
+/// with "the vault key file ... cannot be read" and never posted a request.
+///
+/// Now the first pass posts a request pinned by the roster (the vault identity
+/// signed its invited devices), and `ah login status` shows the dangling link
+/// and the pin. After the approval on device A the next pass joins A's vault:
+/// the link (as the link) and the membership files are in
+/// `vault/displaced/<stamp>/`, the link's missing target was never created,
+/// the objects stay, and the account is pulled; the next passes do nothing. A
+/// host whose keyless roster is another vault's has A's grant refused with
+/// nothing moved; one whose roster pins nothing posts an unpinned request,
+/// says so, and says so again once joined.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(env)]
+async fn test_declared_vault_join_from_a_dangling_vault_key_link() {
+    use ah_cli::fleet::vault_join::{VaultJoinOutcome, VaultJoinState};
+    let _env = env_snapshot::EnvSnapshot::take();
+    let log = TestLog::new("declared-join-dangling-key");
+    let relay = Relay::start().await;
+    let a = device_a_with_account(&relay, &log).await;
+    invite_a_device(&a.credentials_dir(), PASS_A);
+    let vault_a = ah_vault::Vault::open(a.credentials_dir())
+        .vault_fingerprint()
+        .expect("A's vault fingerprint");
+
+    let b = Host::new("device-b", PASS_B);
+    let target = vault_with_a_dangling_key(&a.credentials_dir(), &b);
+    let vault_dir = b.credentials_dir().join("vault");
+    let link = vault_dir.join("umk.json");
+    let objects_before: BTreeSet<String> = std::fs::read_dir(vault_dir.join("objects"))
+        .expect("the copy has objects/")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(!objects_before.is_empty(), "the copy holds sealed objects");
+    let declared = declared_join(&b, &relay, serde_json::json!({}));
+
+    // First pass: a request, pinned by the roster; nothing of the host's vault moves.
+    let fingerprint = match join_pass(&declared, &b, &log).await {
+        VaultJoinOutcome::Pending {
+            fingerprint,
+            posted: true,
+            pinned: true,
+            held_key_missing: true,
+            ..
+        } => fingerprint,
+        other => panic!(
+            "a host whose vault key link dangles posts a pinned request: {other:?}; {}",
+            log.context()
+        ),
+    };
+    let saved = saved_pending(&b).expect("saved request");
+    assert_eq!(
+        saved["expect_vault_signed_devices"].as_array().map(Vec::len),
+        Some(1),
+        "pinned by the invited device of the roster: {saved}"
+    );
+    assert!(
+        std::fs::symlink_metadata(&link).expect("stat").file_type().is_symlink(),
+        "the link stays until the approval"
+    );
+    assert!(!vault_dir.join("displaced").exists(), "nothing moved yet");
+    let status = join_status(&b);
+    assert_eq!(status.state, VaultJoinState::Pending, "{status:?}");
+    assert_eq!(status.held_key_dangling.as_deref(), Some(link.as_path()));
+    assert_eq!(status.pinned_to_held_roster, Some(1));
+    assert!(!status.unpinned, "{status:?}");
+    let text = b.must(&["login", "status"], &log);
+    assert!(
+        text.contains(&fingerprint)
+            && text.contains("dangling symlink")
+            && text.contains("pinned to the vault that signed the 1 invited device(s)"),
+        "login status shows the dangling key and the pin: {text}"
+    );
+
+    a.must(
+        &[
+            "credentials",
+            "device",
+            "approve",
+            &fingerprint,
+            "--server",
+            RELAY_NAME,
+        ],
+        &log,
+    );
+    let moved = match join_pass(&declared, &b, &log).await {
+        VaultJoinOutcome::Joined {
+            moved_aside: Some(moved),
+            pull_error: None,
+            vault_fingerprint,
+            ..
+        } => {
+            assert_eq!(vault_fingerprint, vault_a.short);
+            moved
+        }
+        other => panic!(
+            "the approved host joins A's vault: {other:?}; {}",
+            log.context()
+        ),
+    };
+    assert!(
+        moved.starts_with(vault_dir.join("displaced")),
+        "{}",
+        log.context()
+    );
+    let moved_link = moved.join("umk.json");
+    assert!(
+        std::fs::symlink_metadata(&moved_link).expect("stat").file_type().is_symlink(),
+        "the link itself was moved aside; {}",
+        log.context()
+    );
+    assert_eq!(std::fs::read_link(&moved_link).expect("readlink"), target);
+    assert!(
+        std::fs::symlink_metadata(&target).is_err() && !b.home.join("secrets-mount").exists(),
+        "the link's target was never created; {}",
+        log.context()
+    );
+    for name in ["this-device.json", "devices.json"] {
+        assert!(
+            moved.join(name).is_file(),
+            "{name} was moved aside; {}",
+            log.context()
+        );
+    }
+    assert!(
+        std::fs::symlink_metadata(&link).expect("stat").file_type().is_file(),
+        "this device's own umk.json is a regular file"
+    );
+    let objects_after: BTreeSet<String> = std::fs::read_dir(vault_dir.join("objects"))
+        .expect("objects/ stays")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        objects_after.is_superset(&objects_before),
+        "the objects stay"
+    );
+    assert!(
+        ah_vault::Vault::open(b.credentials_dir())
+            .opens_as_this_device(PASS_B)
+            .expect("read the joined vault")
+    );
+    assert!(b.registry_names().await.contains(ACCOUNT));
+    let status = join_status(&b);
+    assert_eq!(status.state, VaultJoinState::Joined, "{status:?}");
+    assert!(
+        !status.unpinned && status.held_key_dangling.is_none(),
+        "{status:?}"
+    );
+
+    // Settled: nothing more, and nothing for a restarted daemon either.
+    assert_eq!(
+        join_pass(&declared, &b, &log).await,
+        VaultJoinOutcome::NotDue
+    );
+    let restarted = declared_join(&b, &relay, serde_json::json!({}));
+    assert_eq!(
+        join_pass(&restarted, &b, &log).await,
+        VaultJoinOutcome::AlreadyJoined
+    );
+    assert!(relay_pending(&a, &log).is_empty(), "no new request");
+    assert!(!target.exists(), "still no target");
+
+    // A keyless roster of another vault: A's grant is refused, nothing moves.
+    let stranger_dir = tempfile::tempdir().expect("stranger dir");
+    let stranger = stranger_dir.path().join("credentials");
+    ah_vault::Vault::open(&stranger)
+        .create_first_device("stranger-passphrase", "stranger")
+        .expect("another vault");
+    invite_a_device(&stranger, "stranger-passphrase");
+    let c = Host::new("device-c", PASS_B);
+    let c_target = vault_with_a_dangling_key(&stranger, &c);
+    let declared_c = declared_join(&c, &relay, serde_json::json!({}));
+    let fingerprint = match join_pass(&declared_c, &c, &log).await {
+        VaultJoinOutcome::Pending {
+            fingerprint,
+            pinned: true,
+            ..
+        } => fingerprint,
+        other => panic!("C posts a pinned request: {other:?}; {}", log.context()),
+    };
+    a.must(
+        &[
+            "credentials",
+            "device",
+            "approve",
+            &fingerprint,
+            "--server",
+            RELAY_NAME,
+        ],
+        &log,
+    );
+    match join_pass(&declared_c, &c, &log).await {
+        VaultJoinOutcome::Failed(message) => assert!(
+            message.contains("did not sign the devices of the vault this host held"),
+            "{message}"
+        ),
+        other => panic!(
+            "a grant of another vault than the roster's is refused: {other:?}; {}",
+            log.context()
+        ),
+    }
+    let c_vault = c.credentials_dir().join("vault");
+    assert_eq!(
+        std::fs::read_link(c_vault.join("umk.json")).expect("still a link"),
+        c_target
+    );
+    assert!(!c_vault.join("displaced").exists(), "nothing was moved");
+    assert!(
+        saved_pending(&c).is_none(),
+        "the refused request is dropped"
+    );
+    assert_eq!(join_status(&c).state, VaultJoinState::Error);
+
+    // A keyless roster with only a first device: joinable, but not pinned.
+    let lone_dir = tempfile::tempdir().expect("lone dir");
+    let lone = lone_dir.path().join("credentials");
+    ah_vault::Vault::open(&lone)
+        .create_first_device("lone-passphrase", "lone")
+        .expect("a vault with one device");
+    let d = Host::new("device-d", PASS_B);
+    vault_with_a_dangling_key(&lone, &d);
+    let declared_d = declared_join(&d, &relay, serde_json::json!({}));
+    let fingerprint = match join_pass(&declared_d, &d, &log).await {
+        VaultJoinOutcome::Pending {
+            fingerprint,
+            pinned: false,
+            held_key_missing: true,
+            ..
+        } => fingerprint,
+        other => panic!("D posts an unpinned request: {other:?}; {}", log.context()),
+    };
+    let status = join_status(&d);
+    assert!(
+        status.unpinned && status.pinned_to_held_roster.is_none(),
+        "{status:?}"
+    );
+    let text = d.must(&["login", "status"], &log);
+    assert!(
+        text.contains("NOT pinned to a vault") && text.contains("dangling symlink"),
+        "{text}"
+    );
+    a.must(
+        &[
+            "credentials",
+            "device",
+            "approve",
+            &fingerprint,
+            "--server",
+            RELAY_NAME,
+        ],
+        &log,
+    );
+    match join_pass(&declared_d, &d, &log).await {
+        VaultJoinOutcome::Joined {
+            moved_aside: Some(_),
+            ..
+        } => {}
+        other => panic!("D joins unpinned: {other:?}; {}", log.context()),
+    }
+    let line = join_status(&d).status_line();
+    assert!(
+        line.contains(&format!(
+            "joined without a vault pin: compare the vault fingerprint {}",
+            vault_a.short
+        )),
+        "{line}"
+    );
 }

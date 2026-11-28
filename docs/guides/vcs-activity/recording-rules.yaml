@@ -1,0 +1,25 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Prometheus recording rules for Agent Harbor's VCS activity metrics
+# (docs/guides/vcs-activity-metrics.md).
+#
+# Every machine whose daemon mirrors a repository exports that repository's
+# per-author gauges under its own `instance`. Two machines export the same
+# value, or one exports a lower bound (it mirrors fewer remotes, or is one
+# fetch behind), so `max without (instance, job)` is the deduplicated value.
+# A change is counted in exactly one series per window, so `sum` over any
+# label of a deduplicated series is a total.
+#
+# Load with `rule_files:` in prometheus.yml; checked by
+# `promtool test rules tests/vcs-activity/recording_rules_test.yaml`.
+groups:
+  - name: ah_vcs_activity
+    interval: 5m
+    rules:
+      - record: ah_vcs:author_commits:dedup
+        expr: max without (instance, job) (ah_vcs_author_commits)
+      - record: ah_vcs:author_lines:dedup
+        expr: max without (instance, job) (ah_vcs_author_lines)
+      - record: ah_vcs:author_lines_by_type:sum
+        expr: sum by (author, file_type, change, window) (ah_vcs:author_lines:dedup)

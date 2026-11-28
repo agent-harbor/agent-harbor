@@ -89,11 +89,11 @@ function StateRow(props: {
         'align-items': 'center',
         gap: '24px',
         padding: '12px 16px',
-        'border-bottom': '1px solid #e2e8f0',
+        'border-bottom': '1px solid var(--border-default)',
       }}
     >
       <div>
-        <div style={{ 'font-weight': 600, 'font-size': '13px', color: '#0f172a' }}>
+        <div style={{ 'font-weight': 600, 'font-size': '13px', color: 'var(--text-primary)' }}>
           {props.state}
         </div>
         <div style={{ display: 'flex', 'align-items': 'center', gap: '6px', 'margin-top': '4px' }}>
@@ -104,10 +104,10 @@ function StateRow(props: {
               height: '10px',
               'border-radius': '50%',
               background: ACTIVITY_COLORS[props.state],
-              border: '1px solid #94a3b8',
+              border: '1px solid var(--border-interactive)',
             }}
           />
-          <span style={{ 'font-size': '11px', color: '#475569' }}>
+          <span style={{ 'font-size': '11px', color: 'var(--text-secondary)' }}>
             {ACTIVITY_PERIOD_MS[props.state] === null
               ? 'static (calm)'
               : `${ACTIVITY_PERIOD_MS[props.state]}ms pulse`}
@@ -117,7 +117,7 @@ function StateRow(props: {
           style={{
             'margin-top': '6px',
             'font-size': '10px',
-            color: '#64748b',
+            color: 'var(--text-muted)',
             'max-width': '160px',
           }}
         >
@@ -476,9 +476,12 @@ export const StateTransitions: Story = {
                 style={{
                   padding: '6px 12px',
                   'border-radius': '4px',
-                  border: state() === s ? '2px solid #0f172a' : '1px solid #cbd5e1',
-                  background: state() === s ? ACTIVITY_COLORS[s] : '#ffffff',
-                  color: state() === s ? '#ffffff' : '#0f172a',
+                  border:
+                    state() === s
+                      ? '2px solid var(--text-primary)'
+                      : '1px solid var(--border-interactive)',
+                  background: state() === s ? ACTIVITY_COLORS[s] : 'var(--surface-card)',
+                  color: state() === s ? 'var(--overlay-heading)' : 'var(--text-primary)',
                   'font-size': '12px',
                   'font-weight': 600,
                   cursor: 'pointer',
@@ -489,7 +492,7 @@ export const StateTransitions: Story = {
             )}
           </For>
         </div>
-        <div style={{ 'margin-top': '12px', 'font-size': '12px', color: '#475569' }}>
+        <div style={{ 'margin-top': '12px', 'font-size': '12px', color: 'var(--text-secondary)' }}>
           <TrayIconStateLabel activity={activity()} nowMs={referenceNow} />
         </div>
       </div>
@@ -584,8 +587,8 @@ export const IdleDecayTimeline: Story = {
             style={{
               padding: '6px 12px',
               'border-radius': '4px',
-              border: '1px solid #cbd5e1',
-              background: '#ffffff',
+              border: '1px solid var(--border-interactive)',
+              background: 'var(--surface-card)',
               cursor: 'pointer',
               'font-weight': 600,
             }}
@@ -597,14 +600,14 @@ export const IdleDecayTimeline: Story = {
             style={{
               padding: '6px 12px',
               'border-radius': '4px',
-              border: '1px solid #cbd5e1',
-              background: '#ffffff',
+              border: '1px solid var(--border-interactive)',
+              background: 'var(--surface-card)',
               cursor: 'pointer',
             }}
           >
             Reset
           </button>
-          <span style={{ color: '#475569' }}>
+          <span style={{ color: 'var(--text-secondary)' }}>
             Simulated idle:{' '}
             <strong>
               {minutesIdle()}m {secondsIdle()}s
@@ -617,7 +620,7 @@ export const IdleDecayTimeline: Story = {
           <TrayIconStateLabel activity={activity()} nowMs={simulatedNow()} />
         </div>
 
-        <div style={{ 'margin-top': '12px', 'font-size': '11px', color: '#64748b' }}>
+        <div style={{ 'margin-top': '12px', 'font-size': '11px', color: 'var(--text-muted)' }}>
           Watch the icon transition <code>idleFresh → idleSettling → idleCalm</code> automatically.
           Thresholds: {IDLE_FRESH_MS / 60_000}min, {IDLE_CALM_MS / 60_000}min.
         </div>
@@ -699,8 +702,8 @@ export const SparklineStreaming: Story = {
             style={{
               padding: '6px 12px',
               'border-radius': '4px',
-              border: '1px solid #cbd5e1',
-              background: '#ffffff',
+              border: '1px solid var(--border-interactive)',
+              background: 'var(--surface-card)',
               cursor: 'pointer',
               'font-weight': 600,
             }}
@@ -712,20 +715,20 @@ export const SparklineStreaming: Story = {
             style={{
               padding: '6px 12px',
               'border-radius': '4px',
-              border: '1px solid #cbd5e1',
-              background: '#ffffff',
+              border: '1px solid var(--border-interactive)',
+              background: 'var(--surface-card)',
               cursor: 'pointer',
             }}
           >
             Reset
           </button>
-          <span style={{ 'font-size': '12px', color: '#475569' }}>
+          <span style={{ 'font-size': '12px', color: 'var(--text-secondary)' }}>
             Latest sample:{' '}
             <strong>{(history()[history().length - 1] ?? 0).toFixed(1)} tok/s</strong>
           </span>
         </div>
 
-        <div style={{ 'margin-top': '12px', 'font-size': '11px', color: '#64748b' }}>
+        <div style={{ 'margin-top': '12px', 'font-size': '11px', color: 'var(--text-muted)' }}>
           One new rate sample appended each second. The sparkline always shows the 16 most recent
           samples; older ones drop off the left.
         </div>
@@ -765,7 +768,7 @@ function makeFocusedStory(state: ActivityState, description: string): Story {
             <TrayIcon activity={STATE_FIXTURES[state]} nowMs={FIXED_NOW} size={128} animated />
           </div>
         </SplitBackground>
-        <div style={{ 'margin-top': '16px', 'font-size': '12px', color: '#475569' }}>
+        <div style={{ 'margin-top': '16px', 'font-size': '12px', color: 'var(--text-secondary)' }}>
           <TrayIconStateLabel activity={STATE_FIXTURES[state]} nowMs={FIXED_NOW} />
         </div>
       </div>

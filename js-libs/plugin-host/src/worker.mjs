@@ -38,6 +38,10 @@ const pendingCalls = new Map();
 const pendingQueries = new Map();
 /** Pending `subscribe` round-trips (consumer), keyed by reqId (F3). */
 const pendingSubscribes = new Map();
+/** Pending `sessions.read` round-trips (protocol 1.3), keyed by reqId. */
+const pendingSessions = new Map();
+// Protocol 1.5: pending `intents.run` requests, by reqId.
+const pendingIntents = new Map();
 /** Live consumer sinks, keyed by host-minted subId (F3). */
 const consumerSinks = new Map();
 /** Live provider unsubscribes, keyed by host-minted subId (F3). */
@@ -109,6 +113,8 @@ async function run() {
         visible: content.visible,
         forms: content.forms,
         ...(content.action !== undefined ? { action: content.action } : {}),
+        // Protocol 1.4: content addressed to one viewer.
+        ...(typeof content.viewer === 'string' ? { viewer: content.viewer } : {}),
       });
     },
     onEvent(handler) {
@@ -121,6 +127,41 @@ async function run() {
     secret(name) {
       return ownSecrets[name];
     },
+    // Protocol 1.3: read-only visibility of the tenant's sessions. The host
+    // checks the grant (and the tier) and asks the core; a refusal rejects
+    // with an Error carrying the `code`.
+    sessions: Object.freeze({
+      list(query) {
+        const reqId = `sess${pluginId}-${seq++}`;
+        const status = query && typeof query.status === 'string' ? query.status : undefined;
+        return new Promise((resolve, reject) => {
+          pendingSessions.set(reqId, { resolve, reject });
+          parentPort.postMessage({
+            type: 'sessionsQuery',
+            reqId,
+            query: status !== undefined ? { status } : {},
+          });
+        });
+      },
+    }),
+    // Protocol 1.5: the intents layer. The core decides with this plugin's
+    // Extension as the origin; a refusal rejects with an Error carrying the
+    // `code` (not-granted, invalid, unavailable, refused).
+    intents: Object.freeze({
+      run(url, options) {
+        const reqId = `intent${pluginId}-${seq++}`;
+        const viewer = options && typeof options.viewer === 'string' ? options.viewer : undefined;
+        return new Promise((resolve, reject) => {
+          pendingIntents.set(reqId, { resolve, reject });
+          parentPort.postMessage({
+            type: 'intentRun',
+            reqId,
+            url,
+            ...(viewer !== undefined ? { viewer } : {}),
+          });
+        });
+      },
+    }),
     upsertInbox(contributionId, item) {
       parentPort.postMessage({ type: 'inboxUpsert', contributionId, item });
     },
@@ -279,6 +320,36 @@ async function run() {
             });
           } else {
             pending.reject(new Error(msg.error ?? 'subscribe denied'));
+          }
+        }
+        break;
+      }
+      case 'intentResult': {
+        // Protocol 1.5: the host answered an `intents.run`.
+        const pending = pendingIntents.get(msg.reqId);
+        if (pending) {
+          pendingIntents.delete(msg.reqId);
+          if (msg.ok) {
+            pending.resolve(undefined);
+          } else {
+            const err = new Error(msg.error ?? 'the intent was refused');
+            err.code = msg.code ?? 'refused';
+            pending.reject(err);
+          }
+        }
+        break;
+      }
+      case 'sessionsResult': {
+        // Protocol 1.3: the host answered a `sessions.list`.
+        const pending = pendingSessions.get(msg.reqId);
+        if (pending) {
+          pendingSessions.delete(msg.reqId);
+          if (msg.ok) {
+            pending.resolve(Array.isArray(msg.sessions) ? msg.sessions : []);
+          } else {
+            const err = new Error(msg.error ?? 'sessions read refused');
+            err.code = msg.code ?? 'failed';
+            pending.reject(err);
           }
         }
         break;

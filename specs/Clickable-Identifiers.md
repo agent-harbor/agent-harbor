@@ -55,7 +55,7 @@ scanning or rendering code per kind):
   terminal makes and must keep making;
 - **glossary terms**: the terms (and their listed aliases) that the project glossary defines. They
   are marked like the other kinds and, in addition, explain themselves on hover
-  ([CLK-AREQ10](#clk-areq10-hovering-a-glossary-term-shows-its-definition-after-a-short-delay)).
+  ([CLK-AREQ10](#clk-areq10-a-glossary-term-shows-its-definition-on-hover-after-a-short-delay-and-at-once-on-a-click)).
 
 Only text that is a real, currently known identifier becomes a link; plausible-looking text that
 resolves to nothing stays inert. An identifier that resolves to several things (a bare `M6` in a
@@ -142,16 +142,16 @@ correct and fast, and parity between surfaces by construction. _Observed:_ a tes
 same content through each source and asserts all surfaces receive the same marks; a review check that
 no viewer contains its own identifier detection.
 
-### CLK-AREQ10: Hovering a glossary term shows its definition after a short delay
+### CLK-AREQ10: A glossary term shows its definition on hover after a short delay, and at once on a click
 
 A glossary term is highlighted wherever it appears, in the same marking mechanism as every other
 kind, and holding the pointer over it for a short, configurable delay shows a tooltip with the
 term's definition. Moving the pointer away dismisses the tooltip, and a pointer that passes over
-the term without resting shows none. The glossary is a data file with an enforced schema, so what
+the term without resting shows none. A click on the term shows the tooltip at once, with no delay. The glossary is a data file with an enforced schema, so what
 the registry loads from it, and what a tooltip shows, is checked by a tool rather than by reading.
 _Why:_ a reader meeting a project term in a session should not have to leave the session to learn
 what it means. _Observed:_ per surface, a scenario prints a term, a hover shorter than the delay
-shows nothing and a hover that rests for the delay shows the definition; a malformed glossary file
+shows nothing and a hover that rests for the delay shows the definition, and a click shows it immediately; a malformed glossary file
 fails the schema check.
 
 ## Key implementation files and integration tests
@@ -642,8 +642,10 @@ page of loud marks would hide the identifiers.
 map, `definition` being the entry's first paragraph cut at a sentence boundary to at most 400
 characters, so a client shows the tooltip without a request. A pointer resting on a term mark for
 the **tooltip delay** (500 ms by default, [Configuration](#configuration)) shows the tooltip next
-to the term; moving off the mark dismisses it; and a click still follows the kind's open command
-(default: the glossary file at the term's entry, in the default placement). The WebUI shows it as a
+to the term; moving off the mark dismisses it; and a **click shows the tooltip at once**, without waiting for the
+delay, and keeps it until the pointer moves off the mark or the next click elsewhere. A click does
+not open another file: the tooltip carries an "open in glossary" action that follows the kind's open
+command (default: the glossary file at the term's entry, in the default placement). The WebUI shows it as a
 tooltip element; the terminal viewer draws it as a small box over the screen, on the next frame
 after the delay elapses, and removes it on the next pointer movement off the mark. Like every
 mark, a tooltip's term is placed by the displayed text (CLK-AREQ6), so a scroll or redraw that
@@ -878,8 +880,8 @@ first, plus a higher-layer test at the user boundary):
 - **Style test**: both viewers read the same style table.
 - **Glossary tests** (CLK-AREQ10): the schema accepts a conforming `Glossary.org` and rejects each
   malformed entry (no definition, duplicate term, alias that is another entry's term); a term inside
-  a path or URL is not marked; a hover shorter than the delay shows no tooltip and one that rests for
-  it shows the definition, on every surface that has a pointer, with the tooltip dismissed by moving
+  a path or URL is not marked; a hover shorter than the delay shows no tooltip one that rests for
+  it shows the definition, a click shows it at once, on every surface that has a pointer, with the tooltip dismissed by moving
   off or by the term leaving the screen.
 - **Spec lint**: every design section names the requirements it serves, and every requirement is
   served (`crates/ah-cli/tests/spec_areq_coverage.rs`).

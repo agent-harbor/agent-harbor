@@ -1,0 +1,11 @@
+{
+  "method": "contribution/open",
+  "params": {
+    "contributionId": "ci-status:ci",
+    "surface": "tui",
+    "viewer": "v-3f9c2a7e51b04d6c8a1e0b7d2c4f6a90",
+    "box": { "w": 120, "h": 1 },
+    "session": "01JDX7Q3V8K2M4N6P8R0S2T4W6",
+    "view": "native-live"
+  }
+}

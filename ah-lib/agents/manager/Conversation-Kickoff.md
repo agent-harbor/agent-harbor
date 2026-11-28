@@ -16,7 +16,7 @@ Procedure:
 
 1. Read the conversation's identity, its summary (if any) and its last turns below. If you
    need more of its history, run `ah agent conversation history {{CONVERSATION_ID}}
---turns <N>`; for what an earlier turn's session did, `ah session transcript <SESSION>`.
+--turns <N>`; for what an earlier turn's session did, `ah session logs <SESSION>`.
 2. Answer the developer's new message (the last turn below). Act with your usual tools when
    the message asks for work; say what you did or will do.
 3. If the developer states a durable requirement, propose it with `ah agent areq propose ...

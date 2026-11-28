@@ -63,8 +63,28 @@ impl LayeredSetting {
         T: FromStr,
         T::Err: Display,
     {
-        let mut set = self.validated(provenance, self.env_key, true)?;
-        set.extend(self.validated(provenance, self.file_key, false)?);
+        self.effective_of(provenance, false)
+    }
+
+    /// [`Self::effective`] for a setting that is a count, which a file may
+    /// write as a TOML number (`max-tokens-in-fork = 60000`): a number is
+    /// read as its text, and the setting's own parser still decides whether
+    /// it is valid.
+    pub fn effective_count<T>(&self, provenance: &Provenance) -> Result<Option<(Scope, T)>>
+    where
+        T: FromStr,
+        T::Err: Display,
+    {
+        self.effective_of(provenance, true)
+    }
+
+    fn effective_of<T>(&self, provenance: &Provenance, numbers: bool) -> Result<Option<(Scope, T)>>
+    where
+        T: FromStr,
+        T::Err: Display,
+    {
+        let mut set = self.validated(provenance, self.env_key, true, numbers)?;
+        set.extend(self.validated(provenance, self.file_key, false, numbers)?);
         // A stable sort keeps each scope's own order (`changes` lists layers
         // lowest precedence first), so the last entry is the effective value.
         set.sort_by_key(|(scope, _)| *scope);
@@ -78,6 +98,7 @@ impl LayeredSetting {
         provenance: &Provenance,
         key: &str,
         env_only: bool,
+        numbers: bool,
     ) -> Result<Vec<(Scope, T)>>
     where
         T: FromStr,
@@ -96,7 +117,12 @@ impl LayeredSetting {
             if env_only && *scope != Scope::Env {
                 continue;
             }
-            match value.as_str().map(str::parse::<T>) {
+            let text = match value {
+                serde_json::Value::String(text) => Some(text.clone()),
+                serde_json::Value::Number(number) if numbers => Some(number.to_string()),
+                _ => None,
+            };
+            match text.as_deref().map(str::parse::<T>) {
                 Some(Ok(parsed)) => values.push((*scope, parsed)),
                 Some(Err(error)) => {
                     bail!("invalid {label} in {}: {error}", self.layer_label(*scope))

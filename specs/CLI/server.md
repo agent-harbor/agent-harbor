@@ -124,12 +124,28 @@ DESCRIPTION
 
 Activate a complete installed Agent Harbor version and make it current for new
 daemon/session processes. If the current daemon PID file names a live old
-daemon, the command starts the new version's daemon binary with the hot-upgrade
+daemon, on Linux and other platforms the command starts the new version's daemon binary with the hot-upgrade
 handoff flags and passes through the advertised sockets from the PID file. The
 current pointer is published after the successor daemon has taken over the PID
 file; if the successor fails before takeover, activation fails and the previous
 current pointer remains in place. If no daemon is running, activation succeeds
 after publishing the current version.
+
+On macOS (operator decision 2026-11-20) the command starts no daemon: the live
+daemon, launchd's job, drains and execs the new build in place under the same
+pid, keeping its listening sockets
+([Daemon-Hot-Upgrades.md § In-place hand-over (macOS)](../Daemon-Hot-Upgrades.md#in-place-hand-over-macos)).
+When the live daemon runs the signed app bundle's own daemon binary,
+`--daemon-bin` must be that binary, `<App>.app/Contents/Resources/cli/ah`,
+updated in place; a binary in the activation store or the Nix store is then
+refused with the operator action (install or update the signed app bundle, then
+rerun). A live daemon of another build (a Mac without the app bundle) is handed
+over in place to whatever `--daemon-bin` names (operator decision 2026-11-21,
+"never displace the bundle",
+[Computer-Use.md](../Computer-Use/Computer-Use.md)). The pointer is published before
+the exec and restored when the hand-over is refused or the new build cannot
+become ready (the daemon then runs the previous build again in place, and the
+command fails saying so).
 
 This command is intended for package activation hooks, Home Manager activation
 scripts, Homebrew post-install/upgrade hooks, app first-launch activation, and
@@ -195,6 +211,15 @@ ah server activate-installed-version \
   --storage-mode external-immutable \
   --runtime-channel portable-linux \
   --activation-store "$XDG_STATE_HOME/agent-harbor/activation-store"
+
+# macOS: the app bundle was updated in place; the daemon execs its new binary.
+ah server activate-installed-version \
+  --installed-version-dir "/Applications/Agent Harbor.app/Contents/Resources/cli" \
+  --daemon-bin "/Applications/Agent Harbor.app/Contents/Resources/cli/ah" \
+  --storage-mode external-immutable \
+  --runtime-channel macos-app \
+  --activation-store "$HOME/Library/Application Support/Agent Harbor/activation-store"
+
 ```
 
 Package integrations must not call this command before their installed-version
@@ -298,6 +323,26 @@ OPTIONS (fleet QUIC service)
                               so executors reconnect as soon as a
                               server is listening again
                               (Self-Hosted-Fleet.md §3.3).
+
+OPTIONS (metrics)
+  --metrics-listen <ADDR:PORT>
+                              Serve the hub's Prometheus metrics at
+                              `GET /metrics` (text format 0.0.4) on a
+                              listener of its own. Off by default. The
+                              listener has no authentication; the
+                              metrics carry no credential and no
+                              per-session or per-user label. Bind it to
+                              loopback or to an address only the
+                              metrics collector reaches (the NixOS
+                              module: the host's home address, port
+                              39031). A bind failure is logged and the
+                              server runs without it. The `ah_hub_*`
+                              metrics (requests per route template,
+                              database pools, runtime stalls, jobs) are
+                              defined in `crates/ah-hub-metrics`; their
+                              names are a contract with the fleet's
+                              scrape job and dashboards (infra
+                              `docs/Hub-Profiling-Agent-Harbor-Handoff.md`).
                               SIGHUP stops it as SIGTERM does. On any
                               stop it retires the process groups of
                               the ACP adapters its access point
@@ -534,6 +579,23 @@ BEHAVIOR:
   pre-SC2 clients that hard-coded the legacy path keep working.
 - All advertised UDS paths (ACP, control socket, task-manager) must be
   bound before the PID file is written.
+- **Where it logs.** The server writes its log to `acp-access-point.log` in
+  the platform log directory (`~/Library/Logs` on macOS,
+  `$XDG_DATA_HOME/agent-harbor` or `~/.local/share/agent-harbor` on Linux;
+  `AH_LOG_FILE` or `--log-file`/`--log-dir` override it). Once its REST
+  listener is up it logs "Server listening" with the port and the log
+  file's path, besides the machine-readable `[ah-rest-server] Server
+listening on port <PORT>` line on standard output.
+- **Timing lines on standard error.** The operational timing lines go to
+  standard error as well as to the log file, so a service manager's journal
+  (and the fleet's log shipping) carries them: one INFO line per request
+  slower than its route's target (HPA-AREQ2; 250 ms when the route has
+  none) with the route template, method, status, duration, pool-wait share
+  and request id (at most 20 a second; the next line counts those left
+  out); one INFO line per background job slower than 1 s; one WARN line
+  when an async worker is blocked for 100 ms or more, naming the request or
+  job that blocked it, or when the 100 ms runtime watchdog runs late. Their
+  log target is `ah_hub_perf`.
 - When another daemon holds the instance lock for the same PID file
   (Auto-Daemonization.md § _The instance lock: one daemon per PID file_),
   `ah server start` waits for it briefly, then reports "another daemon is
@@ -601,6 +663,15 @@ ENVIRONMENT (set on the client side):
 - `AH_FLEET_SERVER_EXTRA_SANS` — comma-separated list of extra IPs/DNS
   names to attach as Subject Alt Names on the fleet QUIC leaf cert.
 
+**Performance.** The hub's hot paths (ingest, load, follow, list, the inbox
+and daemon streams) are governed by HPA-AREQ1 to HPA-AREQ3 in
+[REST-Service/API.md § Hot-path performance architecture](../REST-Service/API.md#hot-path-performance-architecture):
+in-memory state for active sessions, the targets they are measured against,
+and the load harness. The server writes its tracing log to
+`acp-access-point.log` in its data directory (not to stdout). ☐ Planned
+(HHP-M1): every request slower than its target and every slow background job
+is logged there with its duration.
+
 ### ah server status
 
 ```text
@@ -628,6 +699,24 @@ OPTIONS
 user (...); run with sudo` and exits 1.
 - `--json`: Output status outcome in machine-readable JSON format:
   `{"status": "running"|"stopped"|"stale", "pid": <PID>, "rest_port": <PORT>}`.
+
+On the OSS Hub appliance (where `/run/ah-hub/selection/` or the record
+`<state dir>/config/hub-selection.toml` exists) `status` appends the selection
+block of
+[One-Click-Cloud-Launchers.md § Runtime Selection of TLS Mode and Database](../One-Click-Cloud-Launchers.md#3-observable-outcomes):
+the selected TLS mode with its certificate facts (`acme`: the domain, the
+certificate's expiry and the state of the last `ah-hub-acme.service` run;
+`custom`: subject and expiry; `internal-ca`: the root's fingerprint and expiry),
+the selected database and its connectivity (the selected one only), the
+recorded choice with its source, and any drift of the launcher file; a refused
+selection prints its message instead. With `--json` the same facts are the
+`selection` object of the output. Exit status `1` additionally when the
+selection was refused or the selected database does not answer. A workstation
+daemon has neither path and prints no block. Run `sudo ah server status` on the
+appliance: the record, the certificates and the database are the hub account's.
+The hidden `--probe-database <sqlite|postgresql> --probe-target <PATH|URL>`
+runs one probe in this process and prints `ok: <detail>` or `error: <detail>`;
+`status` starts it as the owning account when it runs as root.
 
 ### ah server footprint
 
@@ -867,6 +956,68 @@ OPTIONS
   no interface: pass it with `--tls-san`.
 - `--print-fingerprint`: Print only the fingerprint.
 
+### ah server hub-select (hidden)
+
+The `ExecStart` of the OSS Hub appliance's `ah-hub-selection.service`: it
+reads `/etc/ah/hub-launcher.env`, chooses the TLS mode and the database and
+records the choice, as
+[One-Click-Cloud-Launchers.md § Runtime Selection of TLS Mode and Database](../One-Click-Cloud-Launchers.md#runtime-selection-of-tls-mode-and-database-appliance-image)
+specifies. It is hidden from `--help`; an operator meets it through the unit's
+messages. A refusal exits non-zero with the message on stderr.
+
+- `--launcher-env`, `--tls-env`, `--state-dir`, `--runtime-dir`, `--mountinfo`,
+  `--owner`, `--postgres-url`: the paths and values the unit passes; each has
+  the appliance's path as its default so the command can be run against a
+  temporary directory.
+- `--reset`: change the recorded choice on purpose (the explicit operator
+  action of the spec's section 5). It removes
+  `<state-dir>/config/hub-selection.toml` and nothing else: the launcher file,
+  the volume's data and certificates and the tmpfs outputs of this boot stay.
+  The next boot, or `systemctl restart ah-hub-selection.service` and then the
+  hub, selects again under the selection rules, so data of another database than
+  the one requested refuses the new choice, and no database is migrated. It
+  **refuses while the hub runs**: the hub's PID file (`--pid-file`, default
+  `<state-dir>/server.pid`) names a live process, or exists and cannot be
+  read, which is treated as running. An absent file or one naming a dead
+  process counts as stopped. A record that cannot be parsed is removed too (it
+  is the remedy its refusal names). With no record the command prints that
+  there is nothing to remove and exits `0`. It requires the state directory to
+  be the mounted data volume, like the selection. It does not combine with
+  `--owner` or `--postgres-url`, and it never reads the launcher file.
+
+### ah server show-launcher
+
+```text
+ah server show-launcher
+
+DESCRIPTION
+  Shows the resident launcher: the window of the Background Process
+  (`ah-background`). It asks the running process over its own control
+  endpoint (`ah-background.sock`, beside the process's instance lock, or
+  `AH_BACKGROUND_LAUNCHER_SOCK`; a named pipe on Windows). It starts nothing:
+  with no Background Process running it exits non-zero and says so, naming the
+  endpoint it looked at.
+
+  This is the way in when no global shortcut is registered: with
+  `background.quick-launch-shortcuts = false`, and on GNOME under Wayland,
+  where the GlobalShortcuts portal is not shipped
+  (Auto-Daemonization.md, "Wayland global shortcuts on GNOME"). Bind it to a
+  custom GNOME keybinding:
+
+    path=/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/agent-harbor/
+    gsettings set org.gnome.settings-daemon.plugins.media-keys custom-keybindings \
+      "['$path']"
+    gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:$path \
+      name 'Agent Harbor launcher'
+    gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:$path \
+      command 'ah server show-launcher'
+    gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:$path \
+      binding '<Super><Shift>space'
+
+  (The first `set` replaces the list of custom keybindings; read it with
+  `gsettings get` and add the path to it if you already have others.)
+```
+
 ### ah server autostart / ah server remote-tasks
 
 ```text
@@ -892,23 +1043,26 @@ DESCRIPTION
 ah server autostart
   "Start Agent Harbor automatically when this computer starts."
 
-  The "run at startup" setting, `daemon.autostart`. The per-user startup
-  service is always registered (by the installer, or by the first `enable` or
-  `disable` where no installer did); the setting decides whether that service
-  starts the server, and the Tier-1 launcher and tray it hosts, at login, or
-  exits at once (product-owner decision of 2026-11-04). With it off, every
-  `ah` command still spawns the server on demand — that is the floor, not a
-  degraded mode. Signing in (`ah login`) does not change it.
+  The one "Start at startup" toggle (operator, 2026-11-18), `daemon.autostart`.
+  It covers two login registrations together: the per-user daemon's and the
+  Background Process's (`ah-background`, the tray and launcher). On writes
+  both, off removes both. With it off nothing starts at login, and every `ah`
+  command still spawns the daemon on demand — that is the floor, not a degraded
+  mode. Signing in (`ah login`) does not change it.
 
-  enable   Sets `daemon.autostart = true` in the user configuration.
-           Registers the startup service if there is no registration, or
-           rewrites in place one AH registered that has gone stale. Starts it
-           now only when no daemon is running; beside a running daemon it
-           leaves that daemon serving and the service starts at the next login.
-  disable  Sets `daemon.autostart = false`. Registers the service the same way
-           if there is no registration, and leaves it registered; it does not
-           stop a running daemon. At the next login the service exits with
-           status 0 without starting one.
+  enable   Sets `daemon.autostart = true` in the user configuration and writes
+           both registrations (a rewrite in place for one AH registered that
+           has gone stale). Starts the daemon's now only when no daemon is
+           running; beside a running daemon it leaves that daemon serving and
+           the service starts at the next login. The Background Process is
+           registered when `ah-background` is installed beside this `ah` (or
+           named by `AH_BACKGROUND_BIN`) and is not started by the command; a
+           login registration for it that already exists and names another
+           program (a packaged AppImage's image) is left as it is.
+  disable  Sets `daemon.autostart = false` and removes both registrations,
+           including the Background Process's earlier `ah-tier1` name. It does
+           not stop a running daemon or tray. Removing what is not there
+           succeeds.
   status   Reports the setting and the registration separately.
 
   A write the configuration pins forbid (a system-scope pin on
@@ -924,6 +1078,17 @@ ah server autostart
              the same name the NixOS module installs)
     Windows  HKCU\Software\Microsoft\Windows\CurrentVersion\Run, value
              "Agent Harbor"
+
+  The Background Process's registrations are `com.agent-harbor.background`
+  (LaunchAgent), `agent-harbor-background.service` (bound to
+  `graphical-session.target`) and the Run value "Agent Harbor Background
+  Process". After a crash it is relaunched, throttled as the daemon's is:
+  launchd `KeepAlive = { SuccessfulExit = false; }` with `ThrottleInterval`
+  300 s, and systemd `Restart=on-failure`, `RestartSec=5s`,
+  `StartLimitIntervalSec=300`, `StartLimitBurst=5`. The Windows Run key
+  starts a program once at logon and cannot restart it, for the daemon as
+  for the Background Process. A deliberate quit (the tray's Quit) exits 0 and
+  is not restarted.
 
   A registration whose environment carries `AH_STARTUP_SERVICE_MANAGER`
   (the Nix modules set `home-manager`, `nixos` or `nix-darwin`) belongs to
@@ -1148,7 +1313,7 @@ ah servers proxy [--server <NAME|URL>] devices revoke <DEVICE_ID> [--reason <TEX
 ah servers proxy [--server <NAME|URL>] devices allow <DEVICE_ID>
 ah servers proxy [--server <NAME|URL>] service-token mint --name <NAME> [--output <FILE>]
                                                           [--ttl <DURATION>]
-                                                          [--scope account-limits:write|llm-usage:write]...
+                                                          [--scope account-limits:write|account-limits:read|llm-usage:write]...
 
 DESCRIPTION
   The remote LLM proxy's authority on an Agent Harbor server
@@ -1204,12 +1369,17 @@ DESCRIPTION
                   registration. `account-limits:write`: the proxy reports the
                   limit windows of the responses it serves to the server
                   ([Account-Limits-Dashboard.md § Multi-device synchronization](../Account-Limits-Dashboard.md#multi-device-synchronization)).
+                  `account-limits:read`: the proxy reads the server's limit
+                  history of each account it serves
+                  (`GET /api/v1/account-limits/{account_id}/history` only),
+                  for its unspent-limits-loss counters
+                  ([Loss-Metrics.md § Design](../Loss-Metrics.md#loss-design)).
                   `llm-usage:write`: it posts the usage record of every
                   request it serves, which the server forwards on the
                   session's event stream
                   ([LLM-Request-Capture.md LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1)).
-                  Without a scope the server refuses those posts (403) and
-                  the proxy logs one warning. Any other value is refused.
+                  Without a scope the server refuses those requests (403) and
+                  the proxy logs a warning. Any other value is refused.
 
   A token value is in the server's issue response only (the server keeps its
   SHA-256). With --output it is written to a new file with mode 0600 and not
@@ -1232,6 +1402,11 @@ EXAMPLES
   # The same, for a proxy that reports account limits to the server.
   ah servers proxy --server home service-token mint --name proxy-1 \
     --scope account-limits:write --output proxy-1.token
+
+  # A proxy that also exports the unspent-limits-loss counters.
+  ah servers proxy --server home service-token mint --name proxy-1 \
+    --scope account-limits:write --scope account-limits:read \
+    --scope llm-usage:write --output proxy-1.token
 
   # On a device: issue its proxy token into the store launches read.
   ah servers proxy --server home register
@@ -2696,30 +2871,48 @@ What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
     session), and a stop the recorder's command supervisor sends to every
     process of the recorded tree. On Linux the supervisor marks those
     (`si_code` `SI_QUEUE` with `ah_proc_contain::walk::TREE_SIGNAL`). macOS
-    has no queued signals, so there the supervisor names itself to its
-    command in `AH_TREE_SIGNAL_SENDER`, and a `kill(2)` whose sender
-    (`si_pid`) is that supervisor is read as tree-wide. The launch reads the
-    variable when it installs its handling and removes it before the agent
-    starts: it never reaches the agent, the agent's tools, or a launch the
-    agent makes. Anything else is forwarded, including `kill <launch pid>`.
-    The rule is the one every forwarding launcher follows
-    (`ah_proc_contain::walk::command_received_forwarded_signal`). A
-    process-group kill sent with `kill(2)` from outside the group has the
-    same `siginfo_t` as a kill of the launch alone, so it is forwarded and the
-    agent receives it twice. On macOS, where the origin of a terminal's signal
-    is not reported, `SIGINT` follows the terminal rule and `SIGTERM` /
-    `SIGHUP` are forwarded. (Darwin 25 was measured delivering a `kill(2)`,
-    the terminal's Ctrl-C and its hangup alike with `si_code` 0, not
-    `SI_USER`, and `si_pid` set to the process that sent the signal, wrote the
-    `^C` or closed the terminal; so the sender is read whatever `si_code`
-    says, and only the supervisor's pid tells anything. That holds only for
-    a signal delivered at once. Darwin keeps one `si_pid` per process, which
-    every signal posted to it overwrites: a signal that waits while blocked
-    is reported with the sender of the last signal posted after it, such as
-    a child that exited (measured on Darwin 25.5, 2026-11-19). The launch
-    reads its signals with its handlers installed and unblocked, so the
-    window is short, but it is open:
-    `issues/2026-11-19-on-macos-a-forwarding-launch-can-misread-the-sender-of-a-signal.org`.)
+    has no queued signals, and does not report who sent a signal that was
+    pending (below), so there the supervisor writes each such stop down
+    before it sends it: it appends the recipient's pid and the signal to a
+    file in a private (0700) temporary directory, made with mode 0600 and
+    open close-on-exec in the supervisor only, and names the file to its
+    command in `AH_TREE_STOP_RECORD` (`ah_proc_contain::tree_stops`). A
+    launch that receives a stop counts the entries for its own pid and that
+    signal, and each entry it has not yet accounted for stands for one copy
+    that reached the agent directly: that delivery is not forwarded. Every
+    other delivery is, including `kill <launch pid>` and one that arrives
+    after the tree's stop. Counting keeps the number right whichever order
+    the copies arrive in: the agent receives as many as the launch
+    received. Two copies of one signal that are pending together are merged
+    by the kernel into one delivery, so a stop addressed to the launch that
+    arrives while the tree's is still pending is not forwarded; the agent
+    has the tree's. The launch reads the variable when it installs its
+    handling and removes it before the agent starts (it passes it to its
+    request-capture wrapper and to a re-run of itself, which are members of
+    the tree with entries of their own): it never reaches the agent, the
+    agent's tools, or a launch the agent makes. The rule is the one every
+    forwarding launcher follows
+    (`ah_proc_contain::walk::command_received_forwarded_signal`; on macOS
+    `darwin_command_received_forwarded_signal`). A process-group kill sent
+    with `kill(2)` from outside the group has the same `siginfo_t` as a kill
+    of the launch alone, so it is forwarded and the agent receives it twice.
+    On macOS, where the origin of a terminal's signal is not reported,
+    `SIGINT` follows the terminal rule and `SIGTERM` / `SIGHUP` not written
+    down are forwarded. (Darwin 25 was measured delivering a `kill(2)`, the
+    terminal's Ctrl-C and its hangup alike with `si_code` 0, not `SI_USER`.
+    `si_pid` names the process that sent the signal, wrote the `^C` or
+    closed the terminal only when the signal is delivered at once. A signal
+    that was pending — it arrived while blocked, while the receiver ran
+    another handler that blocks it, or while the receiver was stopped — is
+    delivered with `si_pid` 0. The one exception is a child's exit, stop or
+    continue posted to the receiver meanwhile: that sets the receiver's
+    `si_pid` to the child, and the next signal delivered reads it. Measured
+    on Darwin 25.5, 2026-11-26, with senders that are not children of the
+    receiver; an earlier measurement, with senders that were, read the
+    senders' exits as "the last signal posted". So `si_pid` cannot tell a
+    tree-wide stop: a launch stopped with its agent and continued by the
+    supervisor's retirement read the supervisor's `SIGTERM` with the agent's
+    pid or 0, and forwarded it.)
   - **A terminal hangup comes with `SIGCONT`.** When the launch leads its
     session and forwards the terminal's hangup, it also sends the agent the
     `SIGCONT` the kernel pairs a hangup with (Linux), so a stopped agent wakes
@@ -2779,17 +2972,31 @@ What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
     writes the request there (the signal number) before it signals the
     supervisor. The supervisor acts on what the channel says and treats a
     `SIGTERM`, `SIGHUP` or `SIGUSR1` only as a reason to read it, whoever
-    sent it; a terminal hangup (`SIGHUP` from the kernel) still retires the
-    tree. The supervisor removes the variable from its command's environment
-    and keeps the descriptor close-on-exec, so no process of the tree is
-    handed the channel, and once it has opened the FIFO it removes it and its
-    directory, so a recorder that dies leaves nothing in the temporary
-    directory. A supervisor started without a channel accepts a
+    sent it. A terminal hangup still retires the tree. On Linux the
+    supervisor reads it from the signal (`SIGHUP` with `si_code`
+    `SI_KERNEL`). On macOS the signal cannot tell it: a hangup reports the
+    pid of the process that closed the terminal (the recorder), and a stray
+    `SIGHUP` that was pending reports 0, as a kernel signal would. So there
+    a `SIGHUP`, whoever sent it, only makes the supervisor ask its
+    controlling terminal, the standard stream that is it: the tree is
+    retired once `poll(2)` reports `POLLHUP` there, which no signal can
+    fake. From the first `SIGHUP` on it asks at every wake. A supervisor
+    none of whose standard streams is its controlling terminal cannot
+    confirm a hangup on macOS, and retires on none. A `SIGHUP` it inherited
+    ignored (`nohup`) never asks. The supervisor removes the channel's
+    variable from its command's environment and keeps the descriptor
+    close-on-exec, so no process of the tree is handed the channel, and once
+    it has opened the FIFO it removes it and its directory, so a recorder
+    that dies leaves nothing in the temporary directory. A supervisor started without a channel accepts a
     `kill(2)` from its parent, read from `si_pid`. That was the only rule
-    until 2026-11-19, and on macOS it could drop the recorder's stop: the
-    supervisor keeps its signals blocked while it walks its tree, a stop
-    that arrives meanwhile waits, and Darwin then reports it with the sender
-    of whatever signal was posted after it (above). The stop must also be
+    until 2026-11-19, and on macOS it drops the recorder's stop that waited:
+    the supervisor keeps its signals blocked while it walks its tree, a stop
+    that arrives meanwhile is pending, and Darwin then reports `si_pid` 0 or
+    a child's pid (above). Until 2026-11-26 a macOS supervisor also took any
+    `SIGHUP` with `si_pid` 0 for the terminal's hangup, so a stray
+    `kill -HUP 0` that arrived while its signals were blocked, or while it
+    was stopped, retired the tree; and with a channel it missed a real
+    hangup delivered at once, which names the recorder. The stop must also be
     _read_ within the 5 s: on macOS the supervisor observes its tree between
     signals by descending it (`proc_listchildpids`), not by listing the
     host's process table, which on a loaded host was measured taking up to

@@ -93,6 +93,17 @@ pub struct OrgConfig {
     /// The `[org.spend]` block — per-role monthly spend envelopes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spend: Option<OrgSpend>,
+
+    /// The `[org.capability_policy]` block — the cap on the effects a
+    /// workspace's capability policy may set
+    /// (`specs/Interactive-Login-Requests.md` APR-AREQ9). Read only from the
+    /// trusted layers (tenant, team, user).
+    #[serde(
+        default,
+        rename = "capability_policy",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub capability_policy: Option<crate::capability_policy::OrgCapabilityPolicyConfig>,
 }
 
 /// A `[[org.roles]]` entry: a role and the request-category grants it confers,

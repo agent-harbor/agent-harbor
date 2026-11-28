@@ -31,7 +31,7 @@ import {
   formatSessionDate,
   getRepoName,
   shouldShowActivity,
-} from '../session-card-vm';
+} from '@agent-harbor/webui-shared/viewmodel/session-card-vm';
 import type { Session } from '~/lib/api';
 
 // =============================================================================
@@ -615,7 +615,7 @@ describe('SessionCard ViewModel Tests', () => {
     });
 
     // Note: Status display mapping (status → icons/colors) is now a View-layer
-    // responsibility. See SessionStatusDisplay.ts and SessionCardView.stories.tsx
+    // responsibility. See ProgressDot (progressDotTone) and SessionCard.stories.tsx
     // for visual testing of these mappings.
   });
 

@@ -2656,7 +2656,9 @@ fn wrap_in_relay(
     // Codex on a held login runs in the session-scoped directory, whose
     // linked `hooks.json` / `config.toml` are new paths to Codex's hook
     // trust: the user's trust is carried there (decision Q101). An ACP
-    // client's arguments are the client's own, never Codex's.
+    // client's arguments are the client's own, never Codex's: its bridged
+    // Codex gets the trust in the bridge's `CODEX_CONFIG` instead (decision
+    // Q127, below).
     // Codex on a held login with its WebSocket transport off: the HTTP-only
     // provider `prepare_launch` bound to the prepared directory's login (none,
     // or the device's own) is bound to the placeholder login instead, which
@@ -2690,6 +2692,10 @@ fn wrap_in_relay(
     if let Some(cwd) = std_prepared.get_current_dir() {
         relay_command.current_dir(cwd);
     }
+    // The relay exports, so it gets the telemetry vendors' credentials an agent
+    // launch withheld from its own environment, and removes them from the agent
+    // it starts (`llm_api_proxy::otel`).
+    relay_command.envs(crate::telemetry::withheld_vendor_credentials());
     for (key, value) in std_prepared.get_envs() {
         match value {
             Some(value) => relay_command.env(key, value),
@@ -2731,6 +2737,18 @@ fn wrap_in_relay(
     }
     for (var, value) in codex_provider_env {
         relay_command.env(var, value);
+    }
+    // An ACP client whose agent is Codex bridged through `codex-acp`
+    // (decision Q96): the bridge takes Codex's configuration from its
+    // `CODEX_CONFIG` object, which it sends with every thread, so the user's
+    // hook trust travels there (decision Q127). The relay starts the client
+    // with this environment, and the client starts the bridge with it.
+    if let Some(home) = placeholder_home.filter(|_| agent == AgentSoftware::Codex && bridged) {
+        if let Some(config) =
+            held_placeholder::codex_acp_config_with_carried_hook_trust(std_prepared, home)
+        {
+            relay_command.env(ah_agents::codex_hook_trust::CODEX_ACP_CONFIG_ENV, config);
+        }
     }
     for (var, value) in agent_env {
         relay_command.env(var, value);

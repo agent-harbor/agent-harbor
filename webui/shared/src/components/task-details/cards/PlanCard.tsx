@@ -13,12 +13,7 @@
  * **M0.6 Implementation**: Specialized card for plan/todo events.
  *
  * **Design Guidelines**:
- * - Brand Cyan: #00fff7 (primary accent, in_progress)
- * - Background Primary: #030712 (bg-surface-page)
- * - Background Tertiary: #111827 (bg-surface-overlay)
- * - Surface: #1f2937 (bg-gray-850)
- * - Success: #10b981 (green-500, completed)
- * - Muted: #6b7280 (gray-500, pending)
+ * - Colours: the semantic tokens of app.css (surfaces, text, borders, brand, status)
  * - Typography: Manrope for UI
  */
 
@@ -132,7 +127,7 @@ function getPriorityBackground(
   }
 
   const backgrounds: Record<PlanEntryPriority, string> = {
-    high: 'bg-yellow-950/30 border-yellow-700/30',
+    high: 'bg-status-waiting/10 border-status-waiting/30',
     medium: '',
     low: 'opacity-75',
   };
@@ -185,8 +180,8 @@ function PlanEntryItem(props: { entry: PlanEntry; index: number }): JSX.Element 
         px-3 py-2 rounded-md
         border border-bdr
         ${priorityBg()}
-        transition-all duration-300
-        ${props.entry.status === 'in_progress' ? 'bg-cyan-950/20 border-cyan-700/30' : 'bg-surface-page/30'}
+        transition-all duration-slow
+        ${props.entry.status === 'in_progress' ? 'bg-brand-primary/5 border-brand-primary/30' : 'bg-surface-page/30'}
       `}
       data-testid={`plan-entry-${props.index}`}
       data-status={props.entry.status}
@@ -215,7 +210,7 @@ function PlanEntryItem(props: { entry: PlanEntry; index: number }): JSX.Element 
         {/* Priority indicator for high priority */}
         <Show when={priorityIndicator() && props.entry.status !== 'completed'}>
           <span
-            class="ml-2 text-yellow-400 font-bold"
+            class="ml-2 text-status-waiting-text font-bold"
             title="High priority"
             data-testid={`plan-entry-priority-${props.index}`}
           >
@@ -231,7 +226,7 @@ function PlanEntryItem(props: { entry: PlanEntry; index: number }): JSX.Element 
             flex-shrink-0
             px-1.5 py-0.5 rounded
             text-xs font-medium
-            bg-cyan-500/20 text-cyan-400 border border-cyan-500/30
+            bg-brand-primary/20 text-brand border border-brand-primary/30
           `}
           data-testid={`plan-entry-active-badge-${props.index}`}
         >
@@ -261,8 +256,8 @@ function ProgressBar(props: { completed: number; total: number }): JSX.Element {
         <div
           class={`
             h-full rounded-full
-            transition-all duration-500 ease-out
-            ${percentage() === 100 ? 'bg-green-500' : 'bg-cyan-500'}
+            transition-all duration-slow ease-out
+            ${percentage() === 100 ? 'bg-status-success' : 'bg-brand-primary'}
           `}
           style={{ width: `${percentage()}%` }}
           role="progressbar"
@@ -327,8 +322,8 @@ export function PlanCard(props: PlanCardProps): JSX.Element {
             class={`
               mb-3 inline-flex items-center gap-1.5
               px-2 py-1 rounded-md
-              bg-yellow-950/30 border border-yellow-700/30
-              text-xs text-yellow-400
+              bg-status-waiting/10 border border-status-waiting/30
+              text-xs text-status-waiting-text
             `}
             data-testid="plan-update-badge"
           >

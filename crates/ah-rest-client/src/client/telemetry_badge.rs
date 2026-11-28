@@ -11,6 +11,9 @@
 //!   the WebUI settings page edit;
 //! - the request organization's badge opt-out (`GET` / `PUT
 //!   /api/v1/org/telemetry-badge-settings`, §3);
+//! - the session-less merge observations a daemon's periodic detector
+//!   delivers to the server holding the user's badge ledger (`POST
+//!   /api/v1/user/badge-observations`, §4);
 //! - the public JSON and SVG badges of a handle (§1 and §2), which need no
 //!   credential but are read through this client so that a caller reaches
 //!   them on the same server, address and transport as its settings.
@@ -22,7 +25,8 @@ use ah_domain_types::telemetry_badge::{
     BadgeTheme, BadgeWindow, TelemetryBadgeConfig, normalize_badge_handle,
 };
 use ah_rest_api_contract::telemetry_badge::{
-    OrgTelemetryBadgeSettings, TelemetryBadgeConfigResponse, TelemetryBadgeJson,
+    BadgeObservationsRequest, MAX_BADGE_OBSERVATIONS, OrgTelemetryBadgeSettings,
+    TelemetryBadgeConfigResponse, TelemetryBadgeJson,
 };
 use reqwest::StatusCode;
 use reqwest::header::CONTENT_TYPE;
@@ -35,6 +39,9 @@ pub const TELEMETRY_BADGE_CONFIG_PATH: &str = "/api/v1/user/telemetry-badge-conf
 
 /// `GET` / `PUT` path of the request organization's badge opt-out.
 pub const ORG_TELEMETRY_BADGE_SETTINGS_PATH: &str = "/api/v1/org/telemetry-badge-settings";
+
+/// `POST` path of the session-less merge observations.
+pub const BADGE_OBSERVATIONS_PATH: &str = "/api/v1/user/badge-observations";
 
 /// The media type the SVG badge is served as (§1, "Response Headers").
 const SVG_MEDIA_TYPE: &str = "image/svg+xml";
@@ -130,6 +137,26 @@ impl RestClient {
         settings: &OrgTelemetryBadgeSettings,
     ) -> RestClientResult<OrgTelemetryBadgeSettings> {
         self.put(ORG_TELEMETRY_BADGE_SETTINGS_PATH, settings).await
+    }
+
+    /// `POST /api/v1/user/badge-observations`: deliver session-less merge
+    /// observations to this server's badge ledger under the client's user
+    /// credential (§4). The server applies each to the caller's own rows
+    /// only and answers `204` whether or not one matched, so success says
+    /// nothing about the ledger. A request of more than
+    /// [`MAX_BADGE_OBSERVATIONS`] is refused here, before anything is sent;
+    /// a caller splits a longer list.
+    pub async fn post_badge_observations(
+        &self,
+        request: &BadgeObservationsRequest,
+    ) -> RestClientResult<()> {
+        if request.observations.len() > MAX_BADGE_OBSERVATIONS {
+            return Err(RestClientError::UnexpectedResponse(format!(
+                "at most {MAX_BADGE_OBSERVATIONS} badge observations are sent at once, not {}",
+                request.observations.len()
+            )));
+        }
+        self.post(BADGE_OBSERVATIONS_PATH, request).await
     }
 
     /// `GET /api/v1/users/<handle>/telemetry-badge.json`: the public badge

@@ -196,6 +196,70 @@ DESCRIPTION
   Unregister a communication channel.
 ```
 
+### ah manager tui
+
+```text
+ah manager tui --workspace <DIR> [--print-seed]
+
+DESCRIPTION
+  Launch the Manager as an interactive TUI in the current directory, seeded
+  from the workspace (Manager-Agent.md § The seed script, FM-AREQ4,
+  FM-AREQ36; approved by the operator 2026-11-24). The current directory
+  supplies the tools and the environment; the workspace supplies the
+  Manager's state, configured in <DIR>/.agents/config.toml
+  ([manager_agent.context], [manager_agent.seed]).
+
+OPTIONS
+  --workspace <DIR>  The workspace root repository.
+  --print-seed       Print the assembled seed as JSON (the script, the system
+                     prompt, the allowed tools, the watches and the names of
+                     the inherited variables, never their values) and launch
+                     nothing.
+```
+
+The launch: S, the baseline, runs `ah claude --non-interactive` in the current
+directory with the seed in its feed spec. When S's ledger records
+`manager_seed_handoff`, the operator's fork of S replaces the command, attached
+to the terminal. A failed seed ends the command with the proxy's reason. The
+state of each launch (feed state, the system prompt file, the captures with
+S's ledger) is under `<ah state>/manager-seed/<conversation>/`.
+Before attaching the terminal, the command registers S with the running local
+daemon (`POST /api/v1/manager/baseline`), whose
+Manager then forks S at events, in S's launch configuration, with
+`AH_MANAGER_FORK_ROLE=event`. The launch configuration chooses what the
+Manager's forks run, so the route admits only a human UI credential
+([Sensitive-Data-Sources.md](../Sensitive-Data-Sources.md) § Daemon authentication):
+the command calls it with a GUI token bound to its control-socket connection,
+which the daemon mints only for a peer that attests unsandboxed, and an
+agent's session token is refused. The caller must also be an owner or admin.
+On Windows the control pipe cannot attest its peer yet
+(`issues/2026-10-13-windows-cannot-attest-a-recorder-control-peer.org`), so
+there the pipe's owner-only access is the boundary. The server
+refuses when it runs no Manager (`AH_MANAGER_WORKSPACE_ROOT` unset), runs one
+for another workspace, or is handed a configuration that pins an executor; the
+command then says that events will not fork this Manager, and the operator's
+conversation opens all the same. A later registration replaces the adopted
+baseline. Once S's state directory is gone, or a fork of it fails to launch,
+the server lets S go and events run on its own baseline again. ☐ Journal
+entries written after the seed are not fed to an adopted S:
+an event's fork sees the standing state and the uncommitted entries, and a
+relaunch re-seeds. ☐ The route is not yet in the published OpenAPI document.
+
+### ah manager journal
+
+```text
+ah manager journal --workspace <DIR> [--window-tokens <N>]
+
+DESCRIPTION
+  Print the Manager Journal's current window: one line stating the cut (how
+  many of the entries, and where the older ones are), then each entry under
+  its path, oldest first. Committed entries come in the order the workspace
+  root repository's history added them, then uncommitted new entries
+  (marked so). The window is manager-journal-window-tokens unless
+  --window-tokens is given, estimated as bytes / 4, and always holds the
+  newest entry. The seeded start's journal step runs it.
+```
+
 ## The Manager's conversation and AREQ tools (`ah agent conversation`, `ah agent areq`)
 
 Decided (operator, 2026-11-18: "When I say that the manager is given tools to

@@ -303,6 +303,111 @@ async fn otlp_http_metrics_export_cumulative_points_and_survive_a_failed_export(
     );
 }
 
+const PRODUCER_GAUGE: Instrument = Instrument {
+    name: "test.producer.gauge",
+    description: "a producer's gauge",
+    unit: "{item}",
+    kind: InstrumentKind::Gauge,
+    value_type: ValueType::Int,
+};
+
+/// VAM-M2 (`specs/VCS-Activity-Metrics.md` § "Cardinality" and § "Grafana
+/// recipes"): the daemon's resource names its stable instance, a producer's
+/// series budget is its own (the shared `max_queue_size` neither caps it nor
+/// is taken by it), and a retired series is sent once more, then no longer.
+#[tokio::test]
+async fn otlp_instance_id_series_budgets_and_retirement() {
+    let mut log = TestLog::new("otlp-instance-budget-retire");
+    let receiver = OtlpHttpReceiver::start().await;
+    let mut settings =
+        ExporterSettings::from_config(&config(receiver.endpoint(), "otlp-http"), env).unwrap();
+    settings.max_queue_size = 2;
+    let pipeline =
+        ExportPipeline::start_with_instance_id(settings, Some("daemon-0123".into())).unwrap();
+    assert_eq!(pipeline.service_instance_id(), Some("daemon-0123"));
+    let shared = TelemetryEmitter::new(
+        Arc::clone(&pipeline),
+        TelemetryShield::without_session_secrets(),
+        ContentPolicy::default(),
+    );
+    let producer = shared.clone().with_series_budget("test-producer", 5);
+    let at = |v: &str| vec![ah_otel::Attribute::new("s", v)];
+    for v in ["a", "b", "c"] {
+        shared.record_metric(&UTILIZATION, 0.5, at(v));
+    }
+    for v in ["1", "2", "3", "4", "5", "6"] {
+        producer.record_metric(&PRODUCER_GAUGE, 7.0, at(v));
+    }
+    assert!(pipeline.flush(Duration::from_secs(10)).await);
+    let stats = pipeline.stats();
+    log.record("stats", &stats);
+    // Two of the shared metric's three series (its limit), five of the
+    // producer's six (its own), and each drop counted.
+    assert_eq!(receiver.latest_points("test.utilization").len(), 2);
+    assert_eq!(receiver.latest_points("test.producer.gauge").len(), 5);
+    assert_eq!(stats.budget_series.get("test-producer"), Some(&5));
+    assert_eq!(
+        stats.dropped.get(&(Signal::Metrics, DropReason::QueueFull)),
+        Some(&2)
+    );
+    let resource_ids: Vec<Option<String>> = receiver
+        .metrics_requests()
+        .iter()
+        .flat_map(|request| &request.resource_metrics)
+        .map(|resource| {
+            resource.resource.as_ref().and_then(|resource| {
+                resource.attributes.iter().find(|kv| kv.key == "service.instance.id").and_then(
+                    |kv| match kv.value.as_ref().and_then(|v| v.value.as_ref()) {
+                        Some(any_value::Value::StringValue(id)) => Some(id.clone()),
+                        _ => None,
+                    },
+                )
+            })
+        })
+        .collect();
+    assert!(!resource_ids.is_empty());
+    assert!(resource_ids.iter().all(|id| id.as_deref() == Some("daemon-0123")));
+
+    // Retire one: recorded at 0, sent once more, then gone; its place is
+    // free for another series.
+    producer.record_metric(&PRODUCER_GAUGE, 0.0, at("1"));
+    assert!(producer.retire_metric(&PRODUCER_GAUGE, at("1")));
+    producer.record_metric(&PRODUCER_GAUGE, 9.0, at("6"));
+    assert!(pipeline.flush(Duration::from_secs(10)).await);
+    let mark = receiver.metrics_requests().len();
+    let points = receiver.latest_points("test.producer.gauge");
+    let one = points.iter().find(|p| p.attributes["s"] == "1").expect("sent once more");
+    assert_eq!(one.value, 0.0);
+    assert_eq!(
+        pipeline.stats().budget_series.get("test-producer"),
+        Some(&5)
+    );
+    // Recording every live series again sends no retired one.
+    for v in ["2", "3", "4", "5", "6"] {
+        producer.record_metric(&PRODUCER_GAUGE, 7.0, at(v));
+    }
+    assert!(pipeline.flush(Duration::from_secs(10)).await);
+    let later: Vec<String> = receiver.metrics_requests()[mark..]
+        .iter()
+        .flat_map(|request| &request.resource_metrics)
+        .flat_map(|r| &r.scope_metrics)
+        .flat_map(|s| &s.metrics)
+        .filter(|m| m.name == "test.producer.gauge")
+        .flat_map(|m| match &m.data {
+            Some(metric::Data::Gauge(gauge)) => gauge.data_points.clone(),
+            _ => Vec::new(),
+        })
+        .flat_map(|p| p.attributes)
+        .filter_map(|kv| match kv.value.and_then(|v| v.value) {
+            Some(any_value::Value::StringValue(v)) => Some(v),
+            _ => None,
+        })
+        .collect();
+    log.record("after retirement", &later);
+    assert_eq!(later.len(), 5, "{later:?}");
+    assert!(!later.contains(&"1".to_string()), "{later:?}");
+}
+
 #[tokio::test]
 async fn otlp_grpc_export_round_trip() {
     let mut log = TestLog::new("otlp-grpc-export");

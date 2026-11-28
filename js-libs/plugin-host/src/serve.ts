@@ -31,7 +31,20 @@
  *     PF-AREQ3): the last box per tenant and contribution is kept and delivered
  *     to the plugin's worker as a `resize` contribution event, and a worker that
  *     activates after its box arrived (the server replays the kept boxes right
- *     after `hello`) is told it once it has activated.
+ *     after `hello`) is told it once it has activated, and inbound
+ *     `contribution/open` / `contribution/close` of a status row widget
+ *     (protocol 1.4, specs/Plugin-Framework.md § Per-viewer slot content): each
+ *     viewer that shows the widget, with its session and view, is kept per
+ *     tenant and told to the plugin's tenant-tier worker as an `open` or `close`
+ *     contribution event (replayed after `activate` like a box), and a
+ *     `slot/upsert` addressed to a viewer is relayed only while it is open, and
+ *   - asks the core for a tenant's sessions on behalf of a plugin granted the
+ *     `sessions.read` capability (protocol 1.3): a `sessions/query` line on
+ *     stdout, tagged with the worker's tenant, answered by one inbound
+ *     `sessions/result` line (applied as it arrives, so a plugin may read
+ *     during its activation); no answer within the timeout
+ *     (`AH_PLUGIN_HOST_SESSIONS_TIMEOUT_MS`, default 15 s; a core of an older
+ *     minor drops the query) answers the plugin `unavailable`.
  *
  * **Plugin options (protocol 1.2).** The enablement file carries, beside
  * `tenants`, an optional `options: { <tenant>: { <plugin>: { <key>: <value> } } }`
@@ -64,8 +77,17 @@ import { join } from 'node:path';
 import { CapabilityBroker } from './capabilities.js';
 import { deploymentAdmitsPlugin } from './extension-points.js';
 import type { PluginManifest } from './host.js';
-import { LiveServiceHost, type CollectedFrame, type FrameOrigin } from './live-services.js';
-import type { ContributionEvent } from './plugin-api.js';
+import { CoreRoundTrip, type RoundTripSpec } from './core-round-trip.js';
+import {
+  LiveServiceHost,
+  type CollectedFrame,
+  type FrameOrigin,
+  type IntentAnswer,
+  type IntentRequest,
+  type SessionsAnswer,
+  type SessionsRequest,
+} from './live-services.js';
+import type { ContributionEvent, PluginSession } from './plugin-api.js';
 import { formatOptionDiagnostic } from './plugin-options.js';
 import {
   BoxMemory,
@@ -75,11 +97,113 @@ import {
   resizeEvent,
 } from './box-memory.js';
 import { scopedUnits } from './scope.js';
+import {
+  ViewerOpens,
+  closeEvent,
+  isViewerId,
+  openEvent,
+  parseViewerClose,
+  parseViewerOpen,
+  type ViewerOpen,
+} from './viewer-opens.js';
 import { PROTOCOL_MAJOR, PROTOCOL_MINOR } from './protocol.js';
 import { parseConsumes, parseProvides } from './services.js';
 
 /** The default tenant a single-tenant (pre-X9b) deployment runs under. */
 const DEFAULT_TENANT = 't1';
+
+/** How long a `sessions/query` waits for the core's `sessions/result` by default. */
+const DEFAULT_SESSIONS_TIMEOUT_MS = 15_000;
+
+/** The `sessions/query` timeout: `AH_PLUGIN_HOST_SESSIONS_TIMEOUT_MS`, else 15 s. */
+function sessionsTimeoutMs(): number {
+  const raw = Number(process.env['AH_PLUGIN_HOST_SESSIONS_TIMEOUT_MS']);
+  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_SESSIONS_TIMEOUT_MS;
+}
+
+/**
+ * One session of a `sessions/result`, keeping only the fields the capability
+ * defines with their types (anything else the core sent is dropped), or
+ * `undefined` when it is not a session.
+ */
+function pluginSessionOf(value: unknown): PluginSession | undefined {
+  const v = asObject(value);
+  if (!v) return undefined;
+  const { id, status, awaitingInput, updatedAt, description, host } = v;
+  if (typeof id !== 'string' || typeof status !== 'string' || typeof updatedAt !== 'string') {
+    return undefined;
+  }
+  return {
+    id,
+    status,
+    awaitingInput: awaitingInput === true,
+    updatedAt,
+    ...(typeof description === 'string' ? { description } : {}),
+    ...(typeof host === 'string' ? { host } : {}),
+  };
+}
+
+/**
+ * The `sessions/query` → `sessions/result` round-trip (protocol 1.3): each
+ * query gets a request id the core echoes, and an answer is accepted only for
+ * a pending query of the same tenant and plugin.
+ */
+const SESSIONS_ROUND_TRIP: RoundTripSpec<SessionsRequest, SessionsAnswer> = {
+  requestMethod: 'sessions/query',
+  resultMethod: 'sessions/result',
+  params: request => (request.query.status !== undefined ? { status: request.query.status } : {}),
+  answerOf: p => {
+    const error = asObject(p['error']);
+    if (error) {
+      return {
+        ok: false,
+        code: typeof error['code'] === 'string' ? error['code'] : 'failed',
+        error: typeof error['message'] === 'string' ? error['message'] : 'sessions read refused',
+      };
+    }
+    const sessions = Array.isArray(p['sessions']) ? p['sessions'] : [];
+    return {
+      ok: true,
+      sessions: sessions.map(pluginSessionOf).filter((s): s is PluginSession => s !== undefined),
+    };
+  },
+  timeoutAnswer: ms => ({
+    ok: false,
+    code: 'unavailable',
+    error: `the server did not answer the sessions query within ${ms} ms`,
+  }),
+};
+
+/**
+ * The `intent/run` → `intent/result` round-trip (protocol 1.5,
+ * specs/Intents.md § Capabilities, "Using"): a plugin's `ctx.intents.run`,
+ * which the core decides with the plugin's Extension as the origin. A core
+ * of an older minor drops `intent/run`, and the request then answers
+ * `unavailable` at the timeout.
+ */
+const INTENT_ROUND_TRIP: RoundTripSpec<IntentRequest, IntentAnswer> = {
+  requestMethod: 'intent/run',
+  resultMethod: 'intent/result',
+  params: request => ({
+    url: request.url,
+    ...(request.viewer !== undefined ? { viewer: request.viewer } : {}),
+  }),
+  answerOf: p => {
+    if (p['ok'] === true) return { ok: true };
+    const error = asObject(p['error']);
+    return {
+      ok: false,
+      code: error && typeof error['code'] === 'string' ? error['code'] : 'refused',
+      error:
+        error && typeof error['message'] === 'string' ? error['message'] : 'the intent was refused',
+    };
+  },
+  timeoutAnswer: ms => ({
+    ok: false,
+    code: 'unavailable',
+    error: `the server did not answer the intent within ${ms} ms`,
+  }),
+};
 
 /** One NDJSON line the parent writes to this host's stdin. */
 interface InboundMessage {
@@ -253,9 +377,38 @@ async function main(): Promise<void> {
     );
   };
 
+  /**
+   * The ids of a plugin's status row widgets: its manifest `slots[]` of
+   * location `session-viewer.status-bar`, the only slots a viewer opens
+   * (protocol 1.4).
+   */
+  const statusBarSlotIds = (pluginId: string): Set<string> => {
+    const manifest = admitted.find(d => d.id === pluginId)?.manifest;
+    const contributes = manifest?.['contributes'] as { slots?: unknown } | undefined;
+    const slots = Array.isArray(contributes?.slots) ? contributes.slots : [];
+    return new Set(
+      slots
+        .map(slot => slot as { id?: unknown; location?: unknown })
+        .filter(slot => slot.location === 'session-viewer.status-bar')
+        .map(slot => slot.id)
+        .filter((id): id is string => typeof id === 'string'),
+    );
+  };
+
+  // The viewers that show each status row widget (protocol 1.4,
+  // specs/Plugin-Framework.md § Per-viewer slot content).
+  const opens = new ViewerOpens();
+
   const caps = new CapabilityBroker();
+  const roundTripIo = { emit, logErr };
+  const sessions = new CoreRoundTrip(SESSIONS_ROUND_TRIP, roundTripIo, sessionsTimeoutMs());
+  const intents = new CoreRoundTrip(INTENT_ROUND_TRIP, roundTripIo, sessionsTimeoutMs());
   const host = new LiveServiceHost({
     caps,
+    // Protocol 1.3: a granted plugin's `ctx.sessions.list`, asked of the core.
+    sessionsSource: request => sessions.ask(request),
+    // Protocol 1.5: a plugin's `ctx.intents.run`, decided by the core.
+    intentsSource: request => intents.ask(request),
     onConsumerFrame: (pluginId, frame: CollectedFrame, origin) => {
       emit(
         'panel/web/frame',
@@ -310,10 +463,28 @@ async function main(): Promise<void> {
         logErr(`dropping slot/upsert for undeclared slot ${up.contributionId} of ${pluginId}`);
         return;
       }
+      // Protocol 1.4: content addressed to one viewer is relayed only while
+      // that viewer of this worker's tenant has the widget open, so a plugin
+      // can address no viewer it was not told of (and no shared-tier worker,
+      // which is told of none, addresses anyone).
+      if (up.viewer !== undefined) {
+        const tenant = origin.scope === 'tenant' ? origin.tenant : undefined;
+        if (
+          !isViewerId(up.viewer) ||
+          tenant === undefined ||
+          !opens.isOpen(tenant, up.contributionId, up.viewer)
+        ) {
+          logErr(
+            `dropping slot/upsert of ${up.contributionId} for a viewer that has not opened it`,
+          );
+          return;
+        }
+      }
       emit(
         'slot/upsert',
         {
           contributionId: up.contributionId,
+          ...(up.viewer !== undefined ? { viewer: up.viewer } : {}),
           visible: up.visible,
           forms: up.forms,
           ...(up.action !== undefined ? { action: up.action } : {}),
@@ -402,10 +573,76 @@ async function main(): Promise<void> {
       logErr(`box delivery to ${pluginId} failed: ${String(err)}`);
     }
   };
-  /** A consumer worker activated: tell it the boxes kept for it. */
+  /** Tell a tenant's worker of a plugin one viewer's open or close of its widget. */
+  const deliverViewerEvent = (event: ContributionEvent, tenant: string): void => {
+    const pluginId = pluginOfContribution(event.contributionId);
+    try {
+      host.sendConsumerEvent(pluginId, event, tenant);
+    } catch (err) {
+      logErr(`viewer ${event.type} delivery to ${pluginId} failed: ${String(err)}`);
+    }
+  };
+  /** A consumer worker activated: tell it the boxes and the viewers kept for it. */
   const onConsumerActivated = (pluginId: string, tenant: string | undefined): void => {
     activated.add(workerKey(pluginId, tenant));
     for (const kept of boxes.forWorker(pluginId, tenant)) deliverBox(kept, tenant);
+    // Only a tenant-tier worker is told its viewers: a session id is tenant
+    // data, and the shared tier is tenant-blind.
+    if (tenant !== undefined) {
+      for (const open of opens.forWorker(pluginId, tenant)) {
+        deliverViewerEvent(openEvent(open), tenant);
+      }
+    }
+  };
+
+  /**
+   * The tenant of a viewer's open or close, when the widget it names is a
+   * status row widget of a consumer the tenant has enabled and runs in the
+   * tenant tier; otherwise `undefined` and the line is dropped.
+   */
+  const viewerTenant = (msg: InboundMessage, contributionId: string): string | undefined => {
+    const tenant = typeof msg.tenant === 'string' && msg.tenant ? msg.tenant : DEFAULT_TENANT;
+    const pluginId = pluginOfContribution(contributionId);
+    const slotId = contributionId.slice(pluginId.length + 1);
+    const plugin = admitted.find(d => d.id === pluginId);
+    if (
+      !plugin ||
+      !plugin.hasTenant ||
+      !consumerPlugins.has(pluginId) ||
+      !enablement.get(tenant)?.has(pluginId) ||
+      !statusBarSlotIds(pluginId).has(slotId)
+    ) {
+      return undefined;
+    }
+    return tenant;
+  };
+
+  /** Keep a viewer's open of a widget and tell the plugin, once its worker has activated. */
+  const applyViewerOpen = (msg: InboundMessage): void => {
+    const contributionId = msg.params?.['contributionId'];
+    const tenant =
+      typeof contributionId === 'string' ? viewerTenant(msg, contributionId) : undefined;
+    const open: ViewerOpen | undefined =
+      tenant !== undefined ? parseViewerOpen(tenant, msg.params) : undefined;
+    if (!open) {
+      logErr(`contribution/open of ${String(contributionId)}: not a viewer's open; dropped`);
+      return;
+    }
+    const pluginId = pluginOfContribution(open.contributionId);
+    if (opens.open(open) && hasActivated(pluginId, open.tenant)) {
+      deliverViewerEvent(openEvent(open), open.tenant);
+    }
+  };
+
+  /** Forget a viewer's open of a widget and tell the plugin, when it was open. */
+  const applyViewerClose = (msg: InboundMessage): void => {
+    const close = parseViewerClose(msg.params);
+    const tenant = close ? viewerTenant(msg, close.contributionId) : undefined;
+    if (!close || tenant === undefined) return;
+    const pluginId = pluginOfContribution(close.contributionId);
+    if (opens.close(tenant, close.contributionId, close.viewer) && hasActivated(pluginId, tenant)) {
+      deliverViewerEvent(closeEvent(close.contributionId, close.viewer), tenant);
+    }
   };
 
   /** Keep a reported box and deliver it to its worker if that has activated. */
@@ -445,6 +682,18 @@ async function main(): Promise<void> {
     }
     if (msg.method === 'contribution/resize') {
       applyResize(msg);
+    } else if (msg.method === 'contribution/open') {
+      // Protocol 1.4: kept as it arrives and told the worker once it has
+      // activated, like a box.
+      applyViewerOpen(msg);
+    } else if (msg.method === 'contribution/close') {
+      applyViewerClose(msg);
+    } else if (msg.method === 'sessions/result') {
+      // Applied as it arrives: a plugin may read sessions during activation.
+      sessions.answer(msg);
+    } else if (msg.method === 'intent/result') {
+      // Applied as it arrives, like a sessions result.
+      intents.answer(msg);
     } else if (ready) {
       applyMessage(msg);
     } else {

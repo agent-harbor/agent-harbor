@@ -492,6 +492,7 @@ fn task_request(workspace: &Path, origin: Option<ChannelOrigin>) -> CreateTaskRe
         requires: Vec::new(),
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     }
 }

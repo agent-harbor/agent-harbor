@@ -26,7 +26,16 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { CapabilityBroker, type CallContext, type TenancyScope } from './capabilities.js';
-import type { ContributionEvent, HostToWorker, WorkerToHost } from './plugin-api.js';
+import type {
+  ContributionEvent,
+  HostToWorker,
+  IntentsErrorCode,
+  PluginSession,
+  SessionsErrorCode,
+  SessionsQuery,
+  WorkerToHost,
+} from './plugin-api.js';
+import { isViewerId } from './viewer-opens.js';
 import { type PanelSpan, PanelSpans } from './panel-span.js';
 import {
   type PluginOptionDecl,
@@ -79,6 +88,8 @@ export interface CollectedSlotUpsert {
   visible: boolean;
   forms: { text: string; style?: string }[];
   action?: Record<string, unknown>;
+  /** Protocol 1.4: the viewer the content is addressed to. */
+  viewer?: string;
 }
 
 /** A collected inbox upsert from a consumer worker. */
@@ -216,6 +227,74 @@ export interface LiveServiceHostOptions {
    * value.
    */
   onOptionDiagnostic?: (diagnostic: PluginOptionDiagnostic) => void;
+  /**
+   * Where a granted plugin's `ctx.sessions.list` is answered (protocol 1.3,
+   * `sessions.read`): the live host (`serve.ts`) asks the core over its
+   * `sessions/query` → `sessions/result` round-trip. Called only after the
+   * broker authorized the capability for the worker's tenant; never for a
+   * shared-tier worker. Without it every read is refused as `unavailable`.
+   */
+  sessionsSource?: (request: SessionsRequest) => Promise<SessionsAnswer>;
+  /**
+   * Where a plugin's `ctx.intents.run` is decided (protocol 1.5,
+   * specs/Intents.md § Capabilities, "Using"): the live host (`serve.ts`)
+   * asks the core over its `intent/run` → `intent/result` round-trip, and the
+   * core checks the Extension's grant. Never called for a shared-tier worker.
+   * Without it every intent is refused as `unavailable`.
+   */
+  intentsSource?: (request: IntentRequest) => Promise<IntentAnswer>;
+}
+
+/**
+ * One intent the host forwards to the core (protocol 1.5): the plugin, the
+ * tenant its worker runs for, the URL and, when the plugin acts for one, the
+ * viewer it was told of. The core, not the host, checks the grant.
+ */
+export interface IntentRequest {
+  pluginId: string;
+  tenant: string;
+  url: string;
+  viewer?: string;
+}
+
+/** The core's answer to an {@link IntentRequest}. */
+export type IntentAnswer = { ok: true } | { ok: false; code: IntentsErrorCode; error: string };
+
+/** The longest intent URL a plugin may send, in bytes (the protocol's limit). */
+export const INTENT_URL_MAX_BYTES = 2048;
+
+/**
+ * Whether `url` can be an intent URL: a string of at most
+ * {@link INTENT_URL_MAX_BYTES} bytes naming the `agent-harbor` scheme. The
+ * core parses it; this only keeps an oversized or foreign value off the wire.
+ */
+export function isIntentUrl(url: unknown): url is string {
+  return (
+    typeof url === 'string' &&
+    Buffer.byteLength(url, 'utf8') <= INTENT_URL_MAX_BYTES &&
+    /^agent-harbor:\/\//i.test(url)
+  );
+}
+
+/**
+ * One `sessions.read` request the host forwards to the core (protocol 1.3): a
+ * plugin the broker granted the capability asks for the sessions of the tenant
+ * its worker runs for. The host has already checked the grant and the tier.
+ */
+export interface SessionsRequest {
+  pluginId: string;
+  tenant: string;
+  query: SessionsQuery;
+}
+
+/** The core's answer to a {@link SessionsRequest}, or why it refused. */
+export type SessionsAnswer =
+  | { ok: true; sessions: PluginSession[] }
+  | { ok: false; code: SessionsErrorCode; error: string };
+
+/** Whether `status` can be a session status word (the core's `is_status_word`). */
+export function isStatusWord(status: string): boolean {
+  return /^[a-z0-9_-]{1,32}$/.test(status);
 }
 
 /** The {@link FrameOrigin} of a worker record (its tenancy tier + bound tenant). */
@@ -258,6 +337,10 @@ export class LiveServiceHost {
     | ((pluginId: string, item: CollectedActivity, origin: FrameOrigin) => void)
     | undefined;
   private readonly onOptionDiagnostic: ((d: PluginOptionDiagnostic) => void) | undefined;
+  private readonly sessionsSource:
+    | ((request: SessionsRequest) => Promise<SessionsAnswer>)
+    | undefined;
+  private readonly intentsSource: ((request: IntentRequest) => Promise<IntentAnswer>) | undefined;
   /**
    * The configured option values per `(tenant, plugin)`: the tenant's
    * `extensions.<name>.options` object, unresolved (protocol 1.2).
@@ -293,6 +376,8 @@ export class LiveServiceHost {
     this.onConsumerInboxRetract = opts.onConsumerInboxRetract;
     this.onConsumerActivity = opts.onConsumerActivity;
     this.onOptionDiagnostic = opts.onOptionDiagnostic;
+    this.sessionsSource = opts.sessionsSource;
+    this.intentsSource = opts.intentsSource;
   }
 
   /**
@@ -653,6 +738,7 @@ export class LiveServiceHost {
           visible: m.visible,
           forms: m.forms,
           ...(m.action !== undefined ? { action: m.action as Record<string, unknown> } : {}),
+          ...(typeof m.viewer === 'string' ? { viewer: m.viewer } : {}),
         };
         if (rec.role === 'consumer') {
           this.onConsumerSlotUpsert?.(rec.pluginId, upsert, originOf(rec));
@@ -701,6 +787,14 @@ export class LiveServiceHost {
         }
         break;
       }
+      // --- Protocol 1.3: sessions.read ---
+      case 'sessionsQuery':
+        void this.answerSessions(rec, m.reqId, m.query);
+        break;
+      // --- Protocol 1.5: the intents layer ---
+      case 'intentRun':
+        void this.answerIntent(rec, m.reqId, m.url, m.viewer);
+        break;
       // --- F3: live event subscriptions ---
       case 'subscribe':
         this.openSubscription(rec, m.reqId, m.interface, m.provider, m.repo);
@@ -777,6 +871,108 @@ export class LiveServiceHost {
     this.subscriptions.set(subId, { consumer, provider, tenant });
     this.post(provider, { type: 'providerSubscribe', subId, repo });
     this.post(consumer, { type: 'subscribeResponse', reqId, subId, ok: true });
+  }
+
+  /**
+   * Answer a worker's `ctx.sessions.list` (protocol 1.3): the broker authorizes
+   * `sessions.read` for the worker's context first (a shared-tier worker is
+   * refused before any grant is read, a plugin without the declaration is not
+   * granted), then the {@link sessionsSource} is asked for the worker's own
+   * tenant only. Every outcome answers the worker exactly once.
+   */
+  private async answerSessions(
+    rec: WorkerRec,
+    reqId: string,
+    query: SessionsQuery | undefined,
+  ): Promise<void> {
+    const refuse = (code: SessionsErrorCode, error: string) =>
+      this.post(rec, { type: 'sessionsResult', reqId, ok: false, code, error });
+    const auth = this.caps.authorize(rec.ctx, { kind: 'sessions.read' });
+    if (!auth.ok) {
+      return refuse(
+        auth.reason === 'shared-denied-tenant-resource' ? 'shared-tier' : 'not-granted',
+        auth.reason === 'not-granted'
+          ? `${auth.detail} (its manifest must declare "capabilities": { "sessions": ["read"] })`
+          : auth.detail,
+      );
+    }
+    const tenant = rec.ctx.tenant;
+    if (tenant === undefined) {
+      // `authorize` already refuses a shared context; kept so the tenant below is typed.
+      return refuse('shared-tier', `shared-tier plugin ${rec.pluginId} has no tenant`);
+    }
+    const status = query?.status;
+    if (status !== undefined && (typeof status !== 'string' || !isStatusWord(status))) {
+      return refuse(
+        'invalid',
+        `plugin ${rec.pluginId} asked for a status that is not a status word`,
+      );
+    }
+    if (!this.sessionsSource) {
+      return refuse('unavailable', 'this plugin host has no session source');
+    }
+    let answer: SessionsAnswer;
+    try {
+      answer = await this.sessionsSource({
+        pluginId: rec.pluginId,
+        tenant,
+        query: status !== undefined ? { status } : {},
+      });
+    } catch (err) {
+      return refuse('failed', `reading the sessions failed: ${String(err)}`);
+    }
+    if (!answer.ok) return refuse(answer.code, answer.error);
+    this.post(rec, { type: 'sessionsResult', reqId, ok: true, sessions: answer.sessions });
+  }
+
+  /**
+   * Answer a worker's `ctx.intents.run` (protocol 1.5, specs/Intents.md §
+   * Capabilities, "Using"): a shared-tier worker is refused before anything
+   * is asked (an intent names tenant data), a URL or viewer of the wrong
+   * shape is `invalid`, and otherwise the {@link intentsSource} asks the core,
+   * which checks the Extension's grant. Every outcome answers the worker
+   * exactly once.
+   */
+  private async answerIntent(
+    rec: WorkerRec,
+    reqId: string,
+    url: unknown,
+    viewer: unknown,
+  ): Promise<void> {
+    const refuse = (code: IntentsErrorCode, error: string) =>
+      this.post(rec, { type: 'intentResult', reqId, ok: false, code, error });
+    const tenant = rec.ctx.tenant;
+    if (rec.scope === 'shared' || tenant === undefined) {
+      return refuse(
+        'not-granted',
+        `plugin ${rec.pluginId} sent an intent from its shared-tier execution, which holds no tenant's grants`,
+      );
+    }
+    if (!isIntentUrl(url)) {
+      return refuse(
+        'invalid',
+        `plugin ${rec.pluginId} sent an intent that is not an agent-harbor:// URL of at most ${INTENT_URL_MAX_BYTES} bytes`,
+      );
+    }
+    if (viewer !== undefined && !isViewerId(viewer)) {
+      return refuse('invalid', `plugin ${rec.pluginId} named a viewer that is not a viewer id`);
+    }
+    if (!this.intentsSource) {
+      return refuse('unavailable', 'this plugin host has no intents layer to ask');
+    }
+    let answer: IntentAnswer;
+    try {
+      answer = await this.intentsSource({
+        pluginId: rec.pluginId,
+        tenant,
+        url,
+        ...(viewer !== undefined ? { viewer } : {}),
+      });
+    } catch (err) {
+      return refuse('unavailable', `asking the intents layer failed: ${String(err)}`);
+    }
+    if (!answer.ok) return refuse(answer.code, answer.error);
+    this.post(rec, { type: 'intentResult', reqId, ok: true });
   }
 
   /** The providers of `iface` a consumer is bound to, negotiated + repo-filtered. */

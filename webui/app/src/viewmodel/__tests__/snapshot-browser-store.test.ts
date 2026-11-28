@@ -22,7 +22,7 @@ import {
   snapshotFreeableBytes,
   deriveStorageBar,
   type ReclaimFn,
-} from '../snapshot-browser-store';
+} from '@agent-harbor/webui-shared/viewmodel/snapshot-browser-store';
 
 const MB = 1024 * 1024;
 

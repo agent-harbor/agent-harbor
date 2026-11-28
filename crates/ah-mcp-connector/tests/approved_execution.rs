@@ -14,23 +14,28 @@
 //! 2026-11-21; § Finance connector handlers, "QuickBooks: every call is an
 //! approved call"): the session holds no QuickBooks credential, so a read
 //! runs only as the executor's approved call, with the executor's credential.
+//! So is `cms-social`'s WordPress.com read, the posts and the scheduled queue
+//! (operator option 2, 2026-11-23; § Marketing and CRM connector handlers,
+//! "WordPress.com: every call is an approved call"), while its Webflow, X and
+//! LinkedIn reads keep running unattended.
 //!
 //! The session side is the process a session's launch starts: the same
 //! binary and mode with no such variable (`connector_broker_launch.rs` in
 //! ah-cli shows a brokered session's connector never has it). A process there
 //! that sends the executor's `_meta` key itself still runs nothing.
 //!
-//! What is a stand-in, and why: as in `finance_connectors.rs`, **the Stripe
-//! and QuickBooks Online APIs are fixture replays inside an `InterceptingProxy`** standing in for the
-//! egress broker (hand-authored answers, `tests/fixtures/finance/`, each
-//! citing its page): what must be shown is which request reaches the provider
+//! What is a stand-in, and why: as in `finance_connectors.rs` and
+//! `marketing_connectors.rs`, **the Stripe, QuickBooks Online, WordPress.com
+//! and X APIs are fixture replays inside an `InterceptingProxy`** standing in for the
+//! egress broker (hand-authored answers, `tests/fixtures/finance/` and
+//! `tests/fixtures/marketing/`, each citing its page): what must be shown is which request reaches the provider
 //! and with which idempotency key, which only a recorder at the receiving end
 //! can show. The binary, its pipes and its HTTP client are the production
 //! ones.
 
 mod common;
 
-use common::{Session, finance_fixtures};
+use common::{Session, finance_fixtures, marketing_fixtures};
 use serde_json::{Value, json};
 
 const SUITE: &str = "approved_execution";
@@ -204,6 +209,104 @@ async fn the_executors_keyed_quickbooks_read_runs_once() {
             "/v3/company/{REALM}/query?query=select%20%2A%20from%20Account%20STARTPOSITION%201%20MAXRESULTS%202&minorversion=75"
         )]
     );
+}
+
+const WORDPRESS_EXECUTOR_TOKEN: &str = "ah_broker_ref:wordpress-com:wordpress-com-write-oauth";
+const X_SESSION_TOKEN: &str = "ah_broker_ref:x:x-oauth";
+const CMS_ARGS: &[&str] = &["cms-social", "--mode", "write-gated"];
+const WORDPRESS_QUEUE_PATH: &str =
+    "/wp/v2/sites/example.wordpress.com/posts?per_page=2&page=1&status=future";
+
+/// The scheduled queue: `wordpress.posts.list` with `status: future`.
+fn scheduled_queue() -> Value {
+    json!({"site": "example.wordpress.com", "status": "future", "per_page": 2})
+}
+
+/// Option 2: the process a session's launch starts runs no WordPress.com
+/// read (the queue or the posts), whether or not the call carries the
+/// executor's `_meta` key, and even with a token in the variable (a process
+/// that obtained one some other way): each is the not-executed tool error and
+/// nothing reaches WordPress.com. The X read beside it runs unattended with
+/// the session's own X credential.
+#[tokio::test]
+async fn a_session_side_wordpress_read_is_not_executed() {
+    let mut session = Session::start(
+        SUITE,
+        "wordpress-session",
+        CMS_ARGS,
+        marketing_fixtures("cms-social-reads.json"),
+        &[
+            ("WORDPRESS_COM_ACCESS_TOKEN", WORDPRESS_EXECUTOR_TOKEN),
+            ("X_ACCESS_TOKEN", X_SESSION_TOKEN),
+        ],
+    )
+    .await;
+    let forged = session.call_keyed("wordpress.posts.list", scheduled_queue(), KEY).await;
+    assert_not_executed(&forged);
+    assert_not_executed(&session.call("wordpress.posts.list", scheduled_queue()).await);
+    assert_not_executed(
+        &session
+            .call(
+                "wordpress.posts.list",
+                json!({"site": "example.wordpress.com"}),
+            )
+            .await,
+    );
+    let x = session
+        .call(
+            "x.posts.list",
+            json!({"user_id": "2244994945", "max_results": 5}),
+        )
+        .await;
+    assert_eq!(x["result"]["isError"], false, "{x}");
+    let requests = session.finish().await;
+    assert_eq!(
+        requests.len(),
+        1,
+        "only the X read was sent, nothing reached WordPress.com: {requests:#?}"
+    );
+    assert_eq!(
+        common::assert_reads(&requests, "api.x.com", X_SESSION_TOKEN),
+        ["/2/users/2244994945/tweets?max_results=5&tweet.fields=created_at%2Cpublic_metrics"]
+    );
+}
+
+/// Option 2: in the process the executor started for `KEY`, the
+/// scheduled-queue read carrying `KEY` runs once, as one GET of the site's
+/// posts with `status=future` and the executor's token, and returns the
+/// normalised posts; a second read carrying `KEY` is refused. A read sends
+/// no idempotency key.
+#[tokio::test]
+async fn the_executors_keyed_wordpress_read_runs_once() {
+    let mut session = Session::start(
+        SUITE,
+        "wordpress-executor",
+        CMS_ARGS,
+        marketing_fixtures("cms-social-reads.json"),
+        &[
+            ("WORDPRESS_COM_ACCESS_TOKEN", WORDPRESS_EXECUTOR_TOKEN),
+            (ah_mcp_connector::APPROVED_CALL_ENV, KEY),
+        ],
+    )
+    .await;
+    assert_not_executed(&session.call("wordpress.posts.list", scheduled_queue()).await);
+    let executed = session.call_keyed("wordpress.posts.list", scheduled_queue(), KEY).await;
+    assert_eq!(executed["result"]["isError"], false, "{executed}");
+    let output = &executed["result"]["structuredContent"];
+    assert_eq!(output["records"][0]["source_id"], 4127);
+    assert_eq!(output["records"][0]["status"], "future");
+    assert_not_executed(&session.call_keyed("wordpress.posts.list", scheduled_queue(), KEY).await);
+
+    let requests = session.finish().await;
+    assert_eq!(
+        common::assert_reads(
+            &requests,
+            "public-api.wordpress.com",
+            WORDPRESS_EXECUTOR_TOKEN
+        ),
+        [WORDPRESS_QUEUE_PATH]
+    );
+    assert_eq!(requests[0].header("idempotency-key"), None);
 }
 
 /// A malformed approved call refuses to start: nothing is served.

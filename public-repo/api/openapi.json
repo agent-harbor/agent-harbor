@@ -53,6 +53,35 @@
           }
         }
       },
+      "AccountBindingUpload": {
+        "type": "object",
+        "description": "One element of [`AccountLimitObservationsBatch::bindings`] (milestone\nEWS10; `specs/Account-Limits-Dashboard.md` § \"Push: every collection point\nto the hub\", \"Bindings (EWS10 …)\"): an account id and the three members of\nits latest binding, on the wire as\n`{account_id, reason, reset_ordering_decided, at_ms}`. The account id is\nthe one the hub already holds; no account name or credential is sent.",
+        "required": [
+          "account_id",
+          "reason",
+          "reset_ordering_decided",
+          "at_ms"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string",
+            "description": "`<agent>:<name>`."
+          },
+          "at_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "[`AccountLatestBinding::at_ms`], on the proxy host's clock."
+          },
+          "reason": {
+            "type": "string",
+            "description": "[`AccountLatestBinding::reason`]."
+          },
+          "reset_ordering_decided": {
+            "type": "boolean",
+            "description": "[`AccountLatestBinding::reset_ordering_decided`]."
+          }
+        }
+      },
       "AccountCredentialFactor": {
         "type": "object",
         "description": "One enrolled factor: never a seed, code or secret.",
@@ -542,6 +571,30 @@
           }
         }
       },
+      "AccountLatestBinding": {
+        "type": "object",
+        "description": "An account's latest binding as the account-limits answer serves it\n([`AccountLimits::latest_binding`]; milestone EWS10,\n`specs/Account-Limits-Dashboard.md` § REST API, \"`latest_binding`\n(EWS10 …)\"): the decision reason and whether the weekly reset ordering\ndecided it (`specs/Credentials-Management.md` § Expiry-weighted ordering,\nMAS-AREQ7).\n\nThe wire twin of `ah_account_limits::LatestBinding`, which the proxy host\nrecords in its own store (`ah_credentials::account_bindings`). The contract\ncrate depends on no model crate, so it defines its own type with the same\nthree members; a crate that depends on both copies them field by field (the\norphan rule allows no `From` between them outside their own crates).",
+        "required": [
+          "reason",
+          "reset_ordering_decided",
+          "at_ms"
+        ],
+        "properties": {
+          "at_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the binding was made, on the proxy host's clock (Unix\nmilliseconds)."
+          },
+          "reason": {
+            "type": "string",
+            "description": "The decision reason (`policy`, `load_fallback`, `only_account`, …), as\nthe proxy host's selection named it."
+          },
+          "reset_ordering_decided": {
+            "type": "boolean",
+            "description": "Whether the weekly reset ordering decided the binding (MAS-AREQ7): the\naccount was bound because its weekly window resets soonest."
+          }
+        }
+      },
       "AccountLimitCollector": {
         "type": "object",
         "description": "One collector's bookkeeping for an account (spec\n§ `account_limit_collector_state`).",
@@ -1026,7 +1079,7 @@
             "items": {
               "type": "string"
             },
-            "description": "The optional members of the batch the hub stored ([`batch_member`]:\n`facts`, `roster`, `device_status`; milestone AL39). A hub older than\nAL39 ignores the members and names none, which a device reports as\n`sync_status.reason` `hub_partial`. Empty, and left out, for a batch\nthat carried none."
+            "description": "The optional members of the batch the hub stored ([`batch_member`]:\n`facts`, `roster`, `device_status`, milestone AL39; `bindings`,\nmilestone EWS10). A hub older than AL39 ignores the members and names\nnone, which a device reports as `sync_status.reason` `hub_partial`; a\nhub older than EWS10 does not name `bindings`, so a proxy host keeps\nthem and sends them again. Empty, and left out, for a batch that\ncarried none."
           },
           "acked_through_seq": {
             "type": "integer",
@@ -1042,12 +1095,19 @@
       },
       "AccountLimitObservationsBatch": {
         "type": "object",
-        "description": "`POST /account-limits/observations:batch`: window observations from a\ndevice or a proxy, in its `local_seq` order (milestone AL15), and from a\ndevice daemon or an executor its credential facts, and from a device\ndaemon its roster and device status (milestone AL39).\n\nThe device that observed them is taken from the request's credential,\nnever from the payload, so an element has no `device_id`.",
+        "description": "`POST /account-limits/observations:batch`: window observations from a\ndevice or a proxy, in its `local_seq` order (milestone AL15), and from a\ndevice daemon or an executor its credential facts, and from a device\ndaemon its roster and device status (milestone AL39), and from a proxy its\nlatest binding decisions (milestone EWS10).\n\nThe device that observed them is taken from the request's credential,\nnever from the payload, so an element has no `device_id`.",
         "required": [
           "sent_at_ms",
           "observations"
         ],
         "properties": {
+          "bindings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountBindingUpload"
+            },
+            "description": "The latest binding decision per account that the sending proxy host\nrecorded since the hub last acknowledged its bindings (milestone EWS10;\n`specs/Account-Limits-Dashboard.md` § \"Push: every collection point to\nthe hub\", \"Bindings (EWS10 …)\"; `specs/REST-Service/API.md` § Account\nLimits). Accepted **only** from a proxy credential: a batch from a\ndevice, an executor or any other sender that carries one is refused,\nthe mirror image of `facts`. At most one element per account\n([`Self::repeated_binding_account`]); the hub keeps one row per account\nand the newest `at_ms` wins against the stored row. At most\n[`ACCOUNT_LIMIT_BINDINGS_MAX_BATCH`]. A batch may carry bindings and\nno observations. Empty, and left out, otherwise, so a\nbatch without bindings keeps the shape an older hub reads; an older hub\nignores the member (the batch has no `deny_unknown_fields`)."
+          },
           "device_status": {
             "oneOf": [
               {
@@ -1512,6 +1572,17 @@
               {
                 "$ref": "#/components/schemas/AccountLastRefresh",
                 "description": "The account's last refresh that called a path (milestone AL26;\n`specs/Account-Limits-Dashboard.md` § \"The fallback chain of an\nactive refresh\"): which path served it, and what the paths before it\nanswered. Omitted until a refresh ran in this daemon, and always by\na server with no refresh scheduler."
+              }
+            ]
+          },
+          "latest_binding": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountLatestBinding",
+                "description": "The latest decision by which a new session was bound to the account,\nas a proxy host reported it in a batch's\n[`AccountLimitObservationsBatch::bindings`] (milestone EWS10;\n`specs/Account-Limits-Dashboard.md` § REST API, \"`latest_binding`\n(EWS10 …)\", and `specs/REST-Service/API.md` § Account Limits). The\nWebUI shows \"ordering decided this binding\" and the reason beside the\nweekly reset and the unspent share. Omitted for an account never bound\nthrough a proxy and by a hub that predates it, which a client reads as\n\"nothing to show\"; never serialized as `null`."
               }
             ]
           },
@@ -4325,6 +4396,8 @@
           "Grok",
           "Amp",
           "Muse",
+          "Zcode",
+          "MinimaxCode",
           "AntiGravity",
           "Antigravity",
           "Acp",
@@ -4828,6 +4901,17 @@
               "null"
             ],
             "description": "The grant that authorized the actor (`publication.approve`), when one\ndid."
+          },
+          "policyChange": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PolicyChangeRecord",
+                "description": "For `policy_changed`: what changed (APR-AREQ10)."
+              }
+            ]
           }
         }
       },
@@ -4847,7 +4931,10 @@
           "revoked",
           "announced",
           "cancelled",
-          "policy_changed"
+          "policy_changed",
+          "policy_settled",
+          "limit_exceeded",
+          "returned_to_person"
         ]
       },
       "ApprovalCompletion": {
@@ -4918,9 +5005,31 @@
             "type": "boolean",
             "description": "Whether the person changed the text."
           },
+          "kind": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DecisionKind",
+                "description": "Who settled it (APR-AREQ9): a person, a grant or the policy. Absent on\na record written before the policy layer; [`Self::settled_by`] reads it."
+              }
+            ]
+          },
           "outcome": {
             "$ref": "#/components/schemas/ApprovalOutcome",
             "description": "Approved or rejected."
+          },
+          "policy": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PolicySettlement",
+                "description": "For a policy settlement, the entry that decided. Boxed: a decision is\nheld across awaits inside every request document."
+              }
+            ]
           },
           "reason": {
             "type": [
@@ -4928,6 +5037,13 @@
               "null"
             ],
             "description": "A rejection's reason."
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For a policy settlement, `policy:<policy id>@<revision>`."
           }
         }
       },
@@ -5053,6 +5169,17 @@
               {
                 "$ref": "#/components/schemas/PendingGrant",
                 "description": "A granted step waiting out its cancel window."
+              }
+            ]
+          },
+          "pendingPolicy": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PendingPolicy",
+                "description": "A step the workspace policy settled, waiting out its cancel window."
               }
             ]
           },
@@ -5241,6 +5368,26 @@
               }
             ]
           },
+          "pendingPolicy": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PendingPolicy",
+                "description": "A step the workspace policy settled, waiting out its cancel window; a\nperson can cancel it until `runsAt` (APR-AREQ9)."
+              }
+            ]
+          },
+          "policyRevision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The current revision of the capability policy the step's workspace\nreads, on the answers the server gives an agent or its gateway\n(APR-AREQ11), so a change is noticed at the next exchange.",
+            "minimum": 0
+          },
           "requestedBy": {
             "type": [
               "string",
@@ -5254,6 +5401,13 @@
               "null"
             ],
             "description": "The session that raised it, and that waits on it."
+          },
+          "settledBy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Who settled it, once someone did: `person`, `grant:<id>` or\n`policy:<id>@<revision>` (APR-AREQ9, APR-AREQ11)."
           },
           "status": {
             "$ref": "#/components/schemas/LoginStatus",
@@ -5688,6 +5842,22 @@
           }
         }
       },
+      "AutocompleteGhost": {
+        "type": "object",
+        "description": "The two parts of a completion's ghost text.",
+        "required": [
+          "shared",
+          "shortest"
+        ],
+        "properties": {
+          "shared": {
+            "type": "string"
+          },
+          "shortest": {
+            "type": "string"
+          }
+        }
+      },
       "AutocompletePath": {
         "type": "object",
         "description": "Absolute path match for filesystem completion (immediate children only).",
@@ -5825,6 +5995,17 @@
               "$ref": "#/components/schemas/AutocompleteWorkspaceTerm"
             },
             "description": "Matching workspace terms (present when `\"workspace-terms\"` type requested)"
+          },
+          "workspaceTermsGhost": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AutocompleteGhost",
+                "description": "The workspace terms' ghost text: what every term shares after the\nquery, then the rest of the shortest (present with `workspace-terms`)."
+              }
+            ]
           }
         }
       },
@@ -5912,6 +6093,66 @@
           "patch_ids",
           "combined_patch_id"
         ]
+      },
+      "BadgeMergeObservation": {
+        "type": "object",
+        "description": "A merge the periodic detector observed in Git, recorded in no session\n(`specs/Public-Telemetry-Badges.md` §2 item 2, \"Session-less merge\nobservations\"): the fields of `SessionPullRequestMergeObserved` without\n`session_id`. Blinded fields only: no URL, repository, branch or remote\nname and no patch id. Unknown fields are refused.",
+        "required": [
+          "repo_fingerprint",
+          "forge_kind",
+          "pr_number",
+          "head_sha",
+          "evidence",
+          "timestamp"
+        ],
+        "properties": {
+          "evidence": {
+            "$ref": "#/components/schemas/BadgeMergeEvidence",
+            "description": "Which check showed the merge."
+          },
+          "forge_kind": {
+            "$ref": "#/components/schemas/BadgeForgeKind",
+            "description": "The request's forge."
+          },
+          "head_sha": {
+            "type": "string",
+            "description": "The head commit checked: 40 or 64 lowercase hex characters."
+          },
+          "pr_number": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The request's number (never 0).",
+            "minimum": 0
+          },
+          "repo_fingerprint": {
+            "type": "string",
+            "description": "The request's repository fingerprint: 64 lowercase hex characters."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the fetch round that showed the merge confirmed it, Unix\nseconds.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "BadgeObservationsRequest": {
+        "type": "object",
+        "description": "The body of `POST /api/v1/user/badge-observations`: at most\n[`MAX_BADGE_OBSERVATIONS`] observations in at most\n[`MAX_BADGE_OBSERVATIONS_BODY_BYTES`]. The answer is `204 No Content`\nwhether or not any of the caller's rows changed.",
+        "required": [
+          "observations"
+        ],
+        "properties": {
+          "observations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BadgeMergeObservation"
+            },
+            "description": "The observations."
+          }
+        },
+        "additionalProperties": false
       },
       "BadgePullRequestState": {
         "type": "string",
@@ -6611,6 +6852,40 @@
           "unknown"
         ]
       },
+      "CapEntry": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/EffectSetting",
+            "description": "The loosest effect a workspace may set."
+          },
+          {
+            "type": "object",
+            "properties": {
+              "limits": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/CapabilityLimits",
+                    "description": "The bounds an entry's limits must stay within."
+                  }
+                ]
+              },
+              "minCancelWindowSeconds": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "description": "A step's cancel window is raised to at least this.",
+                "minimum": 0
+              }
+            }
+          }
+        ],
+        "description": "One entry of an organization cap (APR-AREQ9): per key the loosest effect a\nworkspace may set, and optionally bounds on an entry's limits and a minimum\ncancel window."
+      },
       "Capability": {
         "type": "string",
         "description": "A kind of step a session can be granted the right to take alone.",
@@ -6622,6 +6897,19 @@
           "accept_transfer_token",
           "pay",
           "sign"
+        ]
+      },
+      "CapabilityClass": {
+        "type": "string",
+        "description": "How consequential a capability's step is (APR-AREQ7), least to most.",
+        "enum": [
+          "read",
+          "local",
+          "draft",
+          "record",
+          "outward",
+          "spend",
+          "binding"
         ]
       },
       "CapabilityGrant": {
@@ -6854,6 +7142,33 @@
           }
         }
       },
+      "CapabilityListQuery": {
+        "type": "object",
+        "description": "Query of `GET /api/v1/capabilities`.",
+        "properties": {
+          "class": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Only this class."
+          },
+          "family": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Only this family."
+          },
+          "workspace": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Resolve the effects under this workspace's policy (`ws_<ULID>`, or\n`default` for the tenant default)."
+          }
+        }
+      },
       "CapabilityName": {
         "type": "string",
         "description": "Registry version 1 capability names. Read and write are unrelated authorities.",
@@ -6874,7 +7189,11 @@
           "catalog.read",
           "secret.plaintext.read",
           "process.ambient",
-          "plugin.resources"
+          "plugin.resources",
+          "intent.open-page",
+          "intent.session.open-popup",
+          "intent.account.switch",
+          "intent.input-command.prepare"
         ]
       },
       "CapabilityPolicy": {
@@ -6896,9 +7215,26 @@
                 },
                 "description": "Its audit trail: changes and refused grants."
               },
+              "inherited": {
+                "type": "boolean",
+                "description": "Whether the workspace asked for has no policy of its own and this is\nthe tenant default it uses."
+              },
+              "revision": {
+                "type": "integer",
+                "format": "int64",
+                "description": "The revision, raised by one on each change (APR-AREQ10); a write may\nname it in `If-Match`.",
+                "minimum": 0
+              },
               "scope": {
                 "$ref": "#/components/schemas/PolicyScope",
                 "description": "Org or workspace."
+              },
+              "workspace": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The workspace whose policy this is; absent for the organization's and\nfor the tenant default."
               }
             }
           }
@@ -6907,8 +7243,18 @@
       },
       "CapabilityPolicyBody": {
         "type": "object",
-        "description": "A capability policy: the document a policy record keeps, and the body of\n`PUT /api/v1/capability-policy/{scope}`.",
+        "description": "A capability policy: what a policy record keeps and the REST API serves\n(APR-AREQ4, APR-AREQ7 to APR-AREQ11).",
         "properties": {
+          "cap": {
+            "type": "object",
+            "description": "The organization's cap on the effects a workspace may set\n(APR-AREQ9). Organization scope only.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/CapEntry"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "ceiling": {
             "type": "array",
             "items": {
@@ -6922,6 +7268,20 @@
               "$ref": "#/components/schemas/GrantSpec"
             },
             "description": "What every session of the workspace holds unless narrowed; each is\nclamped to the ceiling. Workspace scope only."
+          },
+          "effects": {
+            "type": "object",
+            "description": "The admin's entries, by key (APR-AREQ7). Workspace scope only.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/PolicyEntry"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "preset": {
+            "$ref": "#/components/schemas/Preset",
+            "description": "The preset the entries are added to (APR-AREQ8). Workspace scope only."
           },
           "profiles": {
             "type": "object",
@@ -6967,14 +7327,145 @@
                 },
                 "description": "The audit trail."
               },
+              "revision": {
+                "type": "integer",
+                "format": "int64",
+                "description": "The revision.",
+                "minimum": 0
+              },
               "scope": {
                 "$ref": "#/components/schemas/PolicyScope",
                 "description": "Org or workspace."
+              },
+              "uses": {
+                "type": "object",
+                "description": "The uses of each entry, by key.",
+                "additionalProperties": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PolicyUse"
+                  }
+                },
+                "propertyNames": {
+                  "type": "string"
+                }
+              },
+              "workspace": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The workspace (`ws_<ULID>`) this policy is kept for; absent for the\norganization's and for the tenant default (every record written before\nAPR-AREQ11 is that default)."
               }
             }
           }
         ],
         "description": "The document a policy record keeps."
+      },
+      "CapabilityPolicyQuery": {
+        "type": "object",
+        "description": "Query of the policy routes: which workspace's policy.",
+        "properties": {
+          "workspace": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The workspace (`ws_<ULID>`). Absent: the tenant's default policy,\nwhich every workspace without one of its own uses."
+          }
+        }
+      },
+      "CapabilityPolicyUpdate": {
+        "type": "object",
+        "description": "Body of `PUT /api/v1/capability-policy/{scope}`: a field the body leaves\nout keeps its value; a field it sends replaces the stored one, so an empty\nlist clears it (APR-AREQ11).",
+        "properties": {
+          "cap": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The organization cap.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/CapEntry"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "ceiling": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/CeilingEntry"
+            },
+            "description": "The ceiling."
+          },
+          "defaults": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/GrantSpec"
+            },
+            "description": "The workspace defaults."
+          },
+          "effects": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The entries, replaced as a whole (`PATCH` changes one at a time).",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/PolicyEntry"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "preset": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Preset",
+                "description": "The preset."
+              }
+            ]
+          },
+          "profiles": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The profiles.",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/GrantSpec"
+              }
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "templates": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The approved templates.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/MessageTemplate"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
       },
       "CapabilityRequest": {
         "type": "object",
@@ -7275,6 +7766,26 @@
           },
           {
             "type": "object",
+            "description": "The sessions an intent capability reaches.",
+            "required": [
+              "sessions",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "intent-sessions"
+                ]
+              },
+              "sessions": {
+                "$ref": "#/components/schemas/IntentSessionReach",
+                "description": "`viewed` or `any`."
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "Requested resource/concurrency maximum, not an effective runtime limit.",
             "required": [
               "limits",
@@ -7300,6 +7811,27 @@
           }
         ],
         "description": "One structured scope atom, never a glob, shell command, or arbitrary JSON.\n\nProject paths use portable, case-sensitive `/` components. Absolute paths,\ndot components, backslashes, device names, and platform-ambiguous characters\nare rejected instead of being rewritten into a potentially broader grant."
+      },
+      "CapabilitySummary": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/RegistryEntry",
+            "description": "The registry entry."
+          },
+          {
+            "type": "object",
+            "properties": {
+              "effects": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/OperationEffect"
+                },
+                "description": "Its effects under the named workspace's policy, one per operation."
+              }
+            }
+          }
+        ],
+        "description": "One capability as `GET /api/v1/capabilities` lists it: its registry entry,\nand with `?workspace=` its effective effects per tier and context."
       },
       "CeilingEntry": {
         "type": "object",
@@ -7553,6 +8085,235 @@
             "description": "The requested revision."
           }
         }
+      },
+      "ComposerAutocompleteItem": {
+        "type": "object",
+        "description": "One completion.",
+        "required": [
+          "label",
+          "replacement",
+          "kind",
+          "score",
+          "keepOpen"
+        ],
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "keepOpen": {
+            "type": "boolean",
+            "description": "Accepting it keeps the menu open (a directory, a command with subcommands)."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ComposerAutocompleteItemKind"
+          },
+          "label": {
+            "type": "string"
+          },
+          "replacement": {
+            "type": "string",
+            "description": "The whole token's replacement, the trigger included."
+          },
+          "score": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      },
+      "ComposerAutocompleteItemKind": {
+        "type": "string",
+        "description": "What an item completes to.",
+        "enum": [
+          "workspace-file",
+          "file",
+          "directory",
+          "workflow",
+          "agent-command",
+          "command",
+          "term"
+        ]
+      },
+      "ComposerAutocompleteQuery": {
+        "type": "object",
+        "description": "`GET /api/v1/autocomplete` query.",
+        "properties": {
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cursor": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "UTF-16 code units into `line`; default its end.",
+            "minimum": 0
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "line": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mode": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ComposerMode"
+              }
+            ]
+          },
+          "needle": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repository_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "session_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "trigger": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ComposerAutocompleteTrigger"
+              }
+            ]
+          },
+          "workspace_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "ComposerAutocompleteResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/autocomplete` response.",
+        "required": [
+          "needle",
+          "mode",
+          "items",
+          "indexing"
+        ],
+        "properties": {
+          "ghost": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ComposerGhostText"
+              }
+            ]
+          },
+          "indexing": {
+            "type": "boolean",
+            "description": "The context's file or term index is still being built."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ComposerAutocompleteItem"
+            }
+          },
+          "mode": {
+            "$ref": "#/components/schemas/ComposerMode"
+          },
+          "needle": {
+            "type": "string"
+          },
+          "tokenEnd": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "tokenStart": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The span a replacement takes in `line` (UTF-16 code units); `None` in\nthe `trigger`/`needle` form.",
+            "minimum": 0
+          },
+          "trigger": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ComposerAutocompleteTrigger",
+                "description": "`None` when the cursor is on no token."
+              }
+            ]
+          }
+        }
+      },
+      "ComposerAutocompleteTrigger": {
+        "type": "string",
+        "description": "What a token completes.",
+        "enum": [
+          "at",
+          "slash",
+          "backtick",
+          "term"
+        ]
+      },
+      "ComposerGhostText": {
+        "type": "object",
+        "description": "The ghost text: what every item shares after the token, then the rest of\nthe shortest item.",
+        "required": [
+          "shared",
+          "shortest"
+        ],
+        "properties": {
+          "shared": {
+            "type": "string"
+          },
+          "shortest": {
+            "type": "string"
+          }
+        }
+      },
+      "ComposerMode": {
+        "type": "string",
+        "description": "Where the composer sends.",
+        "enum": [
+          "new-task",
+          "session"
+        ]
       },
       "ComputeOrder": {
         "type": "object",
@@ -8672,6 +9433,24 @@
         },
         "additionalProperties": false
       },
+      "ContextEffect": {
+        "type": "object",
+        "description": "The effect of one operation in one context, as the effective policy and\n`GET /api/v1/capabilities?workspace=` serve it.",
+        "required": [
+          "effect",
+          "source"
+        ],
+        "properties": {
+          "effect": {
+            "$ref": "#/components/schemas/Effect",
+            "description": "The effect."
+          },
+          "source": {
+            "$ref": "#/components/schemas/EffectSource",
+            "description": "Where it came from."
+          }
+        }
+      },
       "ContextFile": {
         "type": "object",
         "description": "A single task-associated context file.\n\nTask-associated context files are files in (or near) a task's workspace\nthat the user is encouraged to inspect or edit while the task is running\n— for example a curated backlog, a dispatcher prompt template, a learned\ncontext cache, an audit checklist, or a user-instruction inbox. The\ndaemon exposes them via:\n\n- `GET    /api/v1/tasks/{taskId}/context-files`\n- `GET    /api/v1/tasks/{taskId}/context-files/{name}`\n- `PUT    /api/v1/tasks/{taskId}/context-files/{name}`\n- `POST   /api/v1/tasks/{taskId}/context-files/{name}/append`\n\nThe list returned by the listing endpoint includes both files explicitly\nregistered in `CreateTaskRequest.taskContextFiles` and files discovered\nby scanning the workspace's `.ah/` directory at request time. The API is\nintentionally agnostic about *what* the files mean — interpretation is\nthe responsibility of the manager agent (and the user).",
@@ -8829,6 +9608,16 @@
               "type": "string"
             },
             "description": "The repositories the session keeps, sorted."
+          },
+          "removalReasons": {
+            "type": "object",
+            "description": "NSP5: why admission removed each repository (removed repository id →\nthe policy that excluded it), when admission offered the contraction\n(`specs/Named-Starting-Points.md` § \"Eligibility at admission\n(NSP5)\"). Empty for a contraction the caller chose, and for the full\nselection; when present its keys are exactly `removedRepositories`.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           },
           "removedArtifacts": {
             "type": "array",
@@ -9019,6 +9808,14 @@
             "description": "Why it is in the closure."
           }
         }
+      },
+      "ContractionChoice": {
+        "type": "string",
+        "description": "What the caller does with the contraction admission offers for a launch\nfrom a named starting point (NSP5).",
+        "enum": [
+          "accept",
+          "decline"
+        ]
       },
       "ConversationDispatch": {
         "type": "object",
@@ -9793,6 +10590,15 @@
             "type": "string",
             "description": "The artifact's workspace-relative path."
           },
+          "policy_revision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The current revision of the capability policy the session's workspace\nreads (`specs/Interactive-Login-Requests.md` APR-AREQ11): a gateway\nnotices a change at its next exchange with the server.",
+            "minimum": 0
+          },
           "proposal": {
             "$ref": "#/components/schemas/Proposal",
             "description": "The proposal as recorded."
@@ -9888,12 +10694,31 @@
               "type": "string"
             }
           },
+          "manager": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ManagerRequest",
+                "description": "The Manager's consent for this session: which waiting items it may\nanswer and when it evaluates them. The same block as\n[`CreateTaskRequest::manager`], stored with the session and enforced\nthe same way (`specs/Manager-Agent.md` FM-AREQ8). An interactive\nsession that carries it lets the Manager answer its questions and\npermission requests mid-session. Omitted, the Manager drafts only."
+              }
+            ]
+          },
           "name": {
             "type": [
               "string",
               "null"
             ],
             "description": "The session's name (`--name`, `specs/Session-Handles.md` SH-AREQ2):\na slug unique among the live sessions of its scope. Without one the\nsession is given a generated name (SH-AREQ3). A name a live session\nholds is refused with `409` naming that session, unless `replace`."
+          },
+          "originFrontEnd": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The front-end that creates the session (`cli`, `webui`, `tui`,\n`manager`, an extension's front-end id), recorded as its origin\n(`specs/Session-Lifecycle.md` FES-AREQ10). Absent: the origin of the\nsession `parentSessionId` names, else `unknown`.",
+            "example": "webui"
           },
           "output": {
             "oneOf": [
@@ -10205,6 +11030,14 @@
               }
             ]
           },
+          "originFrontEnd": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The front-end that creates the task (`cli`, `webui`, `tui`,\n`manager`, an extension's front-end id), which each of its sessions\nrecords as its origin (`specs/Session-Lifecycle.md` § Every Session on\nthe Lifecycle Feed, FES-AREQ10). Absent: a session started by another\n(`parentSessionId`) records its parent's origin, any other `unknown`.\nA malformed value is rejected when the body is parsed.",
+            "example": "webui"
+          },
           "output": {
             "$ref": "#/components/schemas/OutputConfig",
             "description": "Output configuration for the task execution (required)\n\nControls TUI style (animated/basic), output format (text/json/stream-json),\nand output flavor (native/ah)."
@@ -10496,6 +11329,23 @@
           }
         }
       },
+      "DecisionKind": {
+        "type": "string",
+        "description": "Who settled a request (APR-AREQ9).",
+        "enum": [
+          "person",
+          "grant",
+          "policy"
+        ]
+      },
+      "DeclaredCredentialRole": {
+        "type": "string",
+        "description": "Who uses a declared credential (`specs/REST-Service/API.md`\n§\"Extensions\", the credential status's `role`).\n\nAdded within `/api/v1` as an additive field: a server always sends it,\nand an entry without it, from a server that predates it, is a session\ncredential ([`Default`]), so a client of this crate reads such an answer\nunchanged.",
+        "enum": [
+          "session",
+          "executor"
+        ]
+      },
       "DeclaredCredentialState": {
         "type": "string",
         "description": "Where a declared credential stands in the vault.",
@@ -10508,9 +11358,10 @@
       },
       "DeclaredCredentialStatus": {
         "type": "object",
-        "description": "One `[[credentials]]` entry of the manifest and its state in the vault.\nCarries no secret and nothing derived from one.",
+        "description": "One `[[credentials]]` or `[[executor_credentials]]` entry of the manifest\nand its state in the vault. Carries no secret and nothing derived from\none.",
         "required": [
           "name",
+          "role",
           "kind",
           "state"
         ],
@@ -10543,6 +11394,10 @@
                 "description": "Present when the matched entry is an OAuth bundle."
               }
             ]
+          },
+          "role": {
+            "$ref": "#/components/schemas/DeclaredCredentialRole",
+            "description": "Which table declares it. Always sent; absent from an older server's\nanswer, which then reads as [`DeclaredCredentialRole::Session`]."
           },
           "service": {
             "type": [
@@ -10845,7 +11700,15 @@
           "grant-revoked",
           "not-authorized",
           "disjoint-repository-llm-policy",
-          "binding-budget-exhausted"
+          "binding-budget-exhausted",
+          "contraction-declined",
+          "contraction-cuts-dependency",
+          "unknown-starting-point",
+          "session-accounts-undetermined",
+          "reported-accounts-not-held",
+          "named-starting-point-conflicts-with-starting-point",
+          "session-history-undetermined",
+          "named-starting-point-sub-sessions-unsupported"
         ]
       },
       "DiagnosticSeverity": {
@@ -11377,6 +12240,224 @@
             }
           }
         }
+      },
+      "Effect": {
+        "type": "string",
+        "description": "What the policy does with an operation (APR-AREQ7). Ordered from the\nloosest to the strictest, so `max` is the stricter of two.",
+        "enum": [
+          "unattended",
+          "approval",
+          "denied"
+        ]
+      },
+      "EffectChange": {
+        "type": "object",
+        "description": "A capability whose effective effect a policy change changes, in one\ncontext (APR-AREQ10).",
+        "required": [
+          "capability",
+          "context",
+          "before",
+          "after"
+        ],
+        "properties": {
+          "after": {
+            "$ref": "#/components/schemas/Effect",
+            "description": "The effect after."
+          },
+          "before": {
+            "$ref": "#/components/schemas/Effect",
+            "description": "The effect before."
+          },
+          "capability": {
+            "type": "string",
+            "description": "The capability."
+          },
+          "context": {
+            "$ref": "#/components/schemas/PolicyContext",
+            "description": "The context."
+          },
+          "tier": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The tier, for a connector tool's operation."
+          }
+        }
+      },
+      "EffectSetting": {
+        "type": "object",
+        "description": "The effect of an entry, for both contexts or for each (APR-AREQ7).",
+        "properties": {
+          "effect": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Effect",
+                "description": "The effect in both contexts, unless `session` or `trigger` names one."
+              }
+            ]
+          },
+          "session": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Effect",
+                "description": "The effect in the `session` context."
+              }
+            ]
+          },
+          "trigger": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Effect",
+                "description": "The effect in the `trigger` context."
+              }
+            ]
+          }
+        }
+      },
+      "EffectSource": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "An entry of the workspace policy.",
+            "required": [
+              "key",
+              "kind"
+            ],
+            "properties": {
+              "key": {
+                "type": "string",
+                "description": "Its key as written."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "entry"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "An entry of the preset.",
+            "required": [
+              "preset",
+              "key",
+              "kind"
+            ],
+            "properties": {
+              "key": {
+                "type": "string",
+                "description": "The preset's key."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "preset"
+                ]
+              },
+              "preset": {
+                "$ref": "#/components/schemas/Preset",
+                "description": "The preset."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "No entry matched: the final rule, `approval`.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "default"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The effect of the capability it refines, which was stricter.",
+            "required": [
+              "capability",
+              "from",
+              "kind"
+            ],
+            "properties": {
+              "capability": {
+                "type": "string",
+                "description": "The refined capability."
+              },
+              "from": {
+                "type": "object",
+                "description": "Where that capability's effect came from (another source; an\nobject in the schema, which cannot describe the recursion)."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "refines"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A `deny` spec of the session narrowed an `unattended` capability to\n`approval` for that session (APR-AREQ9 rule 4).",
+            "required": [
+              "by",
+              "kind"
+            ],
+            "properties": {
+              "by": {
+                "type": "string",
+                "description": "What narrowed it (`grant 12`, `workspace default`)."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "sessionDeny"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "An organization cap, which was stricter.",
+            "required": [
+              "layer",
+              "key",
+              "kind"
+            ],
+            "properties": {
+              "key": {
+                "type": "string",
+                "description": "The cap's key."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "cap"
+                ]
+              },
+              "layer": {
+                "type": "string",
+                "description": "Which cap (`org` for the organization record, `org-config` for\nthe org configuration's `[org.capability_policy.cap]`, `workspace-file`\nfor a tightening in a workspace or repository file)."
+              }
+            }
+          }
+        ],
+        "description": "Where an effect came from."
       },
       "EmailFollowUp": {
         "type": "object",
@@ -12722,7 +13803,7 @@
             "items": {
               "$ref": "#/components/schemas/DeclaredCredentialStatus"
             },
-            "description": "Each declared credential, in manifest order."
+            "description": "Each declared credential: the session credentials, then the\nexecutor credentials, each in manifest order."
           },
           "name": {
             "type": "string",
@@ -14202,6 +15283,13 @@
         "type": "object",
         "description": "Filtering query parameters",
         "properties": {
+          "after": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A keyset page: the sessions after the one this cursor names, in\nplace of `page` and `offset`. The cursor is opaque; a list's\n`nextPage` carries it. A page costs the same wherever it is in the\nlist."
+          },
           "agent": {
             "type": [
               "string",
@@ -15299,6 +16387,24 @@
           "kind": {
             "$ref": "#/components/schemas/InboxItemKind"
           },
+          "manager": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ManagerRequest",
+                "description": "The session's `manager` block (`--auto-answer`,\n`--auto-answer-timing`), when it has one."
+              }
+            ]
+          },
+          "managerRole": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The `ah.manager.role` label of a Manager's own session."
+          },
           "position": {
             "type": "integer",
             "format": "int32",
@@ -15315,6 +16421,13 @@
               "null"
             ],
             "description": "The question's text, for a blocked question."
+          },
+          "requestId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The request the agent parked under, when it named one: the feedback\nrequest an answer to the item resolves (not an LLM request id). A\nManager's scheduler on another server reads it, and so this and the\ntwo fields below (`specs/Inbox-Prioritization.md` § \"A fleet's inbox\nthrough the local daemon\")."
           },
           "server": {
             "type": [
@@ -15444,6 +16557,14 @@
           }
         }
       },
+      "IntentSessionReach": {
+        "type": "string",
+        "description": "Which sessions an intent capability reaches (`specs/Intents.md` § The\nfirst intent forms). `any` covers `viewed`.",
+        "enum": [
+          "viewed",
+          "any"
+        ]
+      },
       "IssueDeviceTokenRequest": {
         "type": "object",
         "description": "`POST /api/v1/llm-proxy/device-tokens`.",
@@ -15499,7 +16620,7 @@
             "items": {
               "type": "string"
             },
-            "description": "What the proxy may do beyond introspection and registration. The one\nscope is `account-limits:write` (post limit observations to\n`POST /api/v1/account-limits/observations:batch`,\n`specs/Account-Limits-Dashboard.md` § REST API). None when omitted."
+            "description": "What the proxy may do beyond introspection and registration:\n`account-limits:write` (post limit observations to\n`POST /api/v1/account-limits/observations:batch`,\n`specs/Account-Limits-Dashboard.md` § REST API), `account-limits:read`\n(read `GET /api/v1/account-limits/{account_id}/history` only,\n`specs/Loss-Metrics.md` § Design) and `llm-usage:write` (post usage\nrecords, `specs/LLM-Request-Capture.md` LRC-AREQ1). None when omitted."
           }
         },
         "additionalProperties": false
@@ -15662,6 +16783,17 @@
         "type": "object",
         "description": "The execution profile a launch runs under (`CreateTaskRequest.executionProfile`).\n\nResolved with the launch's inline fields exactly as a preview resolves\nthem: the profile's layers (or the pinned `revision`), then `overrides`,\nthen the inline fields.",
         "properties": {
+          "namedStartingPoint": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LaunchNamedStartingPoint",
+                "description": "NSP5: start the session from a named starting point of the launch's\nworkspace; admission decides its contraction\n(`specs/Named-Starting-Points.md` § \"Eligibility at admission\n(NSP5)\"). Boxed: launch requests travel on task-creation paths that\nrun close to the test stack size."
+              }
+            ]
+          },
           "overrides": {
             "type": [
               "object",
@@ -15682,6 +16814,41 @@
               "null"
             ],
             "description": "A published revision to launch instead of the live configuration."
+          }
+        },
+        "additionalProperties": false
+      },
+      "LaunchNamedStartingPoint": {
+        "type": "object",
+        "description": "A launch from a named starting point (`specs/Named-Starting-Points.md` §\n\"Eligibility at admission (NSP5)\"): the session starts from the current\npublication of the starting point `name` of the launch's workspace, and\nadmission decides its contraction.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "configuredAccounts": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/PreviewConfiguredAccount"
+            },
+            "description": "The launching client's configured LLM credential accounts, as labels\nonly. They can only narrow (NSP-AREQ12): admission decides the\ncontraction from the accounts the server holds for the launch's agent\n(its credential registry), restricted to those named here (matched by\nagent and name; a reported provider is not trusted). Absent: all of the\nserver's accounts of the agent. None of them held by the server:\nrefused (`reported-accounts-not-held`)."
+          },
+          "contraction": {
+            "$ref": "#/components/schemas/ContractionChoice",
+            "description": "Whether the caller accepts the offered contraction."
+          },
+          "inheritsFromSession": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session whose transcript this launch inherits (a fork or a seeded\ncontinuation). Its admitted contract's governed repositories are added to\nthe launch's history-exposed repositories, so the repository LLM policy\n(RAR3) governs them as well, whatever the contraction removes. It can only\nadd history: the lineage the server records for the launch (its\n`parentSessionId`) is inherited whether or not it is named here\n(NSP-AREQ12)."
+          },
+          "name": {
+            "type": "string",
+            "description": "The starting point's name in the launch's workspace."
           }
         },
         "additionalProperties": false
@@ -15709,6 +16876,16 @@
             ]
           }
         }
+      },
+      "LimitField": {
+        "type": "string",
+        "description": "A kind of limit a capability's step can be held to (APR-AREQ9).",
+        "enum": [
+          "amount",
+          "counterparties",
+          "sites",
+          "templates"
+        ]
       },
       "LinkResolution": {
         "type": "string",
@@ -16821,7 +17998,7 @@
             "items": {
               "type": "string"
             },
-            "description": "A service token's scopes (`account-limits:write`); empty for device\ntokens."
+            "description": "A service token's scopes (`account-limits:write`,\n`account-limits:read`, `llm-usage:write`); empty for device tokens."
           },
           "token_id": {
             "type": "string",
@@ -17921,6 +19098,47 @@
           "windows"
         ]
       },
+      "OperationEffect": {
+        "type": "object",
+        "description": "The effective effects of one operation: a capability, and its tier when it\nis a connector tool's.",
+        "required": [
+          "capability",
+          "class",
+          "session"
+        ],
+        "properties": {
+          "capability": {
+            "type": "string",
+            "description": "The capability."
+          },
+          "class": {
+            "$ref": "#/components/schemas/CapabilityClass",
+            "description": "Its class."
+          },
+          "session": {
+            "$ref": "#/components/schemas/ContextEffect",
+            "description": "The effect in the `session` context."
+          },
+          "tier": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The tier, for a connector tool's operation."
+          },
+          "trigger": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ContextEffect",
+                "description": "The effect in the `trigger` context, when the capability has a trigger\noperation."
+              }
+            ]
+          }
+        }
+      },
       "OracleHeartbeatNode": {
         "type": "object",
         "description": "A persistent agent the workspace declares: an oracle or the Manager Agent.",
@@ -18599,6 +19817,112 @@
           }
         }
       },
+      "PendingPolicy": {
+        "type": "object",
+        "description": "A step the workspace policy settled, waiting out its cancel window\n(APR-AREQ9). When the window ends the effect is resolved again before the\nstep runs (APR-AREQ10).",
+        "required": [
+          "policyId",
+          "settlement",
+          "capabilities",
+          "runsAt"
+        ],
+        "properties": {
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The capabilities the step is taken under."
+          },
+          "policyId": {
+            "type": "string",
+            "description": "The policy record whose entry settled it."
+          },
+          "runsAt": {
+            "type": "string",
+            "description": "When it runs unless cancelled (ISO 8601)."
+          },
+          "settlement": {
+            "$ref": "#/components/schemas/PolicySettlement",
+            "description": "The entry that settled it."
+          },
+          "uses": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The entries a use was recorded on, given back if the step does not\nrun."
+          }
+        }
+      },
+      "PendingSettlement": {
+        "type": "object",
+        "description": "One pending request a loosening would let the policy settle (APR-AREQ10).",
+        "required": [
+          "requestId",
+          "summary",
+          "capabilities",
+          "approvable"
+        ],
+        "properties": {
+          "approvable": {
+            "type": "boolean",
+            "description": "Whether the person asking may approve it: holds every category it\nneeds, and a spend envelope that covers it."
+          },
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The capabilities it is taken under."
+          },
+          "requestId": {
+            "type": "string",
+            "description": "The approval request."
+          },
+          "summary": {
+            "type": "string",
+            "description": "What it does."
+          },
+          "whyNot": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why not, when not."
+          }
+        }
+      },
+      "PendingSettlements": {
+        "type": "object",
+        "description": "`GET|POST /api/v1/capability-policy/workspace/pending-settlements`: the\npending requests the policy in force would settle, and, after a `POST`,\nthose settled as the admin's own approvals.",
+        "required": [
+          "revision",
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PendingSettlement"
+            },
+            "description": "The requests."
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The policy revision they were judged under.",
+            "minimum": 0
+          },
+          "settled": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "After a `POST`: the requests approved, each recorded as the admin's own\napproval (`decision.kind = person`)."
+          }
+        }
+      },
       "PeriodCap": {
         "type": "object",
         "description": "A spending cap over a trailing period.",
@@ -18895,6 +20219,164 @@
           "macos-aarch64"
         ]
       },
+      "PolicyChangeRecord": {
+        "type": "object",
+        "description": "What a `policy_changed` audit entry records (APR-AREQ10).",
+        "required": [
+          "credential",
+          "revisionBefore",
+          "revisionAfter"
+        ],
+        "properties": {
+          "credential": {
+            "type": "string",
+            "description": "The person credential presented (`ui-token`, `ui-token+os-confirmation`,\n`passkey`, `jwt`)."
+          },
+          "effective": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EffectChange"
+            },
+            "description": "Every capability whose effective effect changed, per context."
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PolicyEntryChange"
+            },
+            "description": "Every entry changed, with its old and new values."
+          },
+          "fields": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The other fields the change replaced (`ceiling`, `defaults`, …)."
+          },
+          "presetAfter": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Preset",
+                "description": "The preset after, when the change set it."
+              }
+            ]
+          },
+          "presetBefore": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Preset",
+                "description": "The preset before, when the change set it."
+              }
+            ]
+          },
+          "revisionAfter": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The revision after it.",
+            "minimum": 0
+          },
+          "revisionBefore": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The revision before the change.",
+            "minimum": 0
+          }
+        }
+      },
+      "PolicyContext": {
+        "type": "string",
+        "description": "Who asks for a step (APR-AREQ7).",
+        "enum": [
+          "session",
+          "trigger"
+        ]
+      },
+      "PolicyEntry": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/EffectSetting",
+            "description": "Its effect."
+          },
+          {
+            "type": "object",
+            "properties": {
+              "cancelWindowSeconds": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "description": "Seconds a step the policy settles waits, announced, before it runs.",
+                "minimum": 0
+              },
+              "limits": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/CapabilityLimits",
+                    "description": "The limits an `unattended` step must stay within (amounts in minor\nunits of the named currency)."
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "description": "One entry of a workspace policy (APR-AREQ7): its effect, and for an\n`unattended` effect the limits within which it covers a step and the\ncancel window a settled step waits."
+      },
+      "PolicyEntryChange": {
+        "type": "object",
+        "description": "One entry of a policy (an effect entry, or a cap entry) a change touched.",
+        "required": [
+          "key"
+        ],
+        "properties": {
+          "after": {
+            "description": "Its value after; absent when it was removed."
+          },
+          "before": {
+            "description": "Its value before; absent when it was added."
+          },
+          "key": {
+            "type": "string",
+            "description": "Its key."
+          }
+        }
+      },
+      "PolicyPreview": {
+        "type": "object",
+        "description": "`POST /api/v1/capability-policy/{scope}/preview`: what a change would do,\nfor the WebUI's review step (APR-AREQ11).",
+        "required": [
+          "change"
+        ],
+        "properties": {
+          "change": {
+            "$ref": "#/components/schemas/PolicyChangeRecord",
+            "description": "The change as it would be audited, with every effective change."
+          },
+          "confirmation": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How saving it confirms the person (APR-AREQ6): `os` (the server asks\nthe operating system) or `passkey` (a hosted deployment); absent when\nit needs no confirmation."
+          },
+          "uncapped": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The unattended entries with no limits: uncapped, which the WebUI says\nbefore it saves (APR-AREQ9)."
+          }
+        }
+      },
       "PolicyScope": {
         "type": "string",
         "description": "Where a policy applies.",
@@ -18902,6 +20384,84 @@
           "org",
           "workspace"
         ]
+      },
+      "PolicySettlement": {
+        "type": "object",
+        "description": "The entry of the workspace policy that settled a step (APR-AREQ9).",
+        "required": [
+          "scope",
+          "revision",
+          "key",
+          "context",
+          "effect"
+        ],
+        "properties": {
+          "context": {
+            "$ref": "#/components/schemas/PolicyContext",
+            "description": "The context."
+          },
+          "effect": {
+            "$ref": "#/components/schemas/Effect",
+            "description": "The effect (`unattended`)."
+          },
+          "key": {
+            "type": "string",
+            "description": "The entry's key."
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The policy's revision.",
+            "minimum": 0
+          },
+          "scope": {
+            "$ref": "#/components/schemas/PolicyScope",
+            "description": "`workspace`."
+          },
+          "workspace": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The workspace whose policy it was; absent for the tenant default."
+          }
+        }
+      },
+      "PolicyUse": {
+        "type": "object",
+        "description": "One use of a policy entry: a step it settled (APR-AREQ9). A period cap\ncounts the uses not cancelled, across all the workspace's sessions.",
+        "required": [
+          "at",
+          "requestId",
+          "capability"
+        ],
+        "properties": {
+          "amountMinor": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The minor units it committed.",
+            "minimum": 0
+          },
+          "at": {
+            "type": "string",
+            "description": "When."
+          },
+          "cancelled": {
+            "type": "boolean",
+            "description": "Whether the step was cancelled; a cancelled use no longer counts."
+          },
+          "capability": {
+            "type": "string",
+            "description": "The capability it was taken under."
+          },
+          "requestId": {
+            "type": "string",
+            "description": "The approval request that carried the step."
+          }
+        }
       },
       "PreparedOrder": {
         "type": "object",
@@ -18979,6 +20539,47 @@
           "verification": {
             "$ref": "#/components/schemas/OrderVerification",
             "description": "Whether the machines it buys have enrolled."
+          }
+        }
+      },
+      "Preset": {
+        "type": "string",
+        "description": "The presets Agent Harbor owns (APR-AREQ8), each leaving unattended\neverything the one before it does.",
+        "enum": [
+          "approve-all",
+          "standard",
+          "unattended-reads",
+          "unattended-drafts",
+          "unattended-internal",
+          "unattended-all"
+        ]
+      },
+      "PresetDescription": {
+        "type": "object",
+        "description": "A preset as `GET /api/v1/capability-policy/presets` lists it.",
+        "required": [
+          "name",
+          "description",
+          "effects"
+        ],
+        "properties": {
+          "description": {
+            "type": "string",
+            "description": "What it does."
+          },
+          "effects": {
+            "type": "object",
+            "description": "Its entries.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/PolicyEntry"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "$ref": "#/components/schemas/Preset",
+            "description": "Its name."
           }
         }
       },
@@ -19239,6 +20840,86 @@
           }
         }
       },
+      "PromptHistoryItem": {
+        "type": "object",
+        "description": "One earlier prompt.",
+        "required": [
+          "text",
+          "at"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "sessionId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "type": "string"
+          }
+        }
+      },
+      "PromptHistoryQuery": {
+        "type": "object",
+        "description": "`GET /api/v1/prompt-history` query.",
+        "properties": {
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "mode": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ComposerMode"
+              }
+            ]
+          },
+          "repository_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "session_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workspace_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "PromptHistoryResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/prompt-history` response, newest first.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PromptHistoryItem"
+            }
+          }
+        }
+      },
       "Proposal": {
         "type": "object",
         "description": "A held write-gated tool call.",
@@ -19313,6 +20994,15 @@
           "id": {
             "type": "string",
             "description": "`prop_<ULID>`."
+          },
+          "policy_revision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The current revision of the capability policy the session's workspace\nreads, on an answer about one proposal (APR-AREQ11).",
+            "minimum": 0
           },
           "routing": {
             "$ref": "#/components/schemas/ProposalRouting",
@@ -20277,6 +21967,67 @@
               "null"
             ],
             "description": "A name for the passkey in the person's list (at most 64 characters)."
+          }
+        }
+      },
+      "RegistryEntry": {
+        "type": "object",
+        "description": "One capability of the closed registry Agent Harbor owns (APR-AREQ7).",
+        "required": [
+          "name",
+          "family",
+          "class",
+          "bundle",
+          "defaultCancelWindowSeconds",
+          "limitFields"
+        ],
+        "properties": {
+          "bundle": {
+            "type": "string",
+            "description": "Its built-in bundle: the category a person needs to approve its step\n(`publication.approve`, `spend.approve` or `legal.approve`)."
+          },
+          "class": {
+            "$ref": "#/components/schemas/CapabilityClass",
+            "description": "Its class."
+          },
+          "defaultCancelWindowSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The cancel window of a step the policy settles when its entry names\nnone.",
+            "minimum": 0
+          },
+          "family": {
+            "type": "string",
+            "description": "The first segment of a dotted name; `step` for a step capability."
+          },
+          "hasTriggerOperation": {
+            "type": "boolean",
+            "description": "Whether it has a trigger operation; a `trigger` value has no effect on\none that has none."
+          },
+          "limitFields": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LimitField"
+            },
+            "description": "The limit fields that can apply to its step."
+          },
+          "name": {
+            "type": "string",
+            "description": "Its name: a step capability's (`pay`) or a dotted connector\ncapability's (`cms.draft.create`)."
+          },
+          "refines": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The capability it refines, whose effect it can never be looser than."
+          },
+          "tiers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The tiers its operations run in: empty for a step capability, which has\nno attributes."
           }
         }
       },
@@ -21751,11 +23502,27 @@
                   }
                 ]
               },
+              "manager": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/ManagerRequest",
+                    "description": "The session's `manager` block (its consent to the Manager and its\ntiming mode), as its own server stores it: present on a single\nsession (`GET /api/v1/sessions/{id}`) whose task stored one, absent\non a list item and on every other answer. Another server's evaluation\nscheduler reads it from here when it evaluates the session's item\n(`specs/Manager-Agent.md` § The evaluation scheduler, \"Sessions on\nother servers\")."
+                  }
+                ]
+              },
               "org_id": {
                 "type": [
                   "string",
                   "null"
                 ]
+              },
+              "originFrontEnd": {
+                "type": "string",
+                "description": "The front-end the session was started from (`cli`, `ah-lite`,\n`webui`, `tui`, `manager`, an extension's front-end id), set when the\nsession is created and never changed (`specs/Session-Lifecycle.md`\n§ Every Session on the Lifecycle Feed, FES-AREQ10). Always serialized;\na session recorded before the field, and a payload from an older\nserver that omits it, read `unknown`.",
+                "example": "cli"
               },
               "parentSessionIds": {
                 "type": "array",
@@ -22054,6 +23821,13 @@
               "type": "string"
             },
             "description": "The classes the agent's signals cannot observe."
+          },
+          "unregistered_with": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The session is `running`, and these servers (catalog names, sorted)\nhave not yet accepted its registration from this host's daemon: a\nreference to the session there answers `404` until they do. The\ndaemon keeps registering it. Clients show it as\n`unregistered (<servers>)`. Set only by the daemon of the session's\nown host; empty otherwise and from servers that predate it."
           }
         }
       },
@@ -23613,6 +25387,57 @@
           }
         }
       },
+      "SessionEffectivePolicy": {
+        "type": "object",
+        "description": "`GET /api/v1/sessions/{id}/capability-policy`: what a session's own agent\ncredential, and the Connector Tool Gateway acting for it, may read of the\npolicy (APR-AREQ11). No remaining budget, no grant of another session, no\naudit entry.",
+        "required": [
+          "sessionId",
+          "revision",
+          "preset",
+          "operations"
+        ],
+        "properties": {
+          "inherited": {
+            "type": "boolean",
+            "description": "Whether its workspace has no policy of its own and uses the tenant\ndefault."
+          },
+          "operations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionOperationEffect"
+            },
+            "description": "Each step capability's effect, and each connector capability's per\ntier."
+          },
+          "preset": {
+            "$ref": "#/components/schemas/Preset",
+            "description": "The preset of that policy."
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The revision of the policy in force.",
+            "minimum": 0
+          },
+          "sessionId": {
+            "type": "string",
+            "description": "The session."
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Entries of the session's workspace files that were ignored: looser\nthan the policy, or unreadable (APR-AREQ10)."
+          },
+          "workspace": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The workspace it runs for; absent when it runs for none."
+          }
+        }
+      },
       "SessionEndOutcome": {
         "type": "string",
         "description": "Why a session terminated, carried by [`SessionEvent::SessionEnded`].",
@@ -25060,6 +26885,29 @@
               }
             ],
             "description": "Badge attribution: the base (target) branch the forge CLI command that\nproduced the preceding `SessionPullRequestAttributed` named\n(`specs/Public-Telemetry-Badges.md` § \"Merges observed in Git\").\nAppended last so every earlier SSZ union index is unchanged; a reader\nthat does not know it drops it and decides the request's merge by the\ndefault branch."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionPreventedHaltsEvent",
+                "description": "The session host's **publication** of the session's prevented-halts\ncount (`specs/Prevented-Halts-Metric.md` PHM-AREQ1): derived state the\ndisplay layers hold and render, never a source event and never stored.\nAppended last so every earlier SSZ union index is unchanged; a reader\nthat does not know it drops it and shows no count."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "prevented_halts"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "The session host's **publication** of the session's prevented-halts\ncount (`specs/Prevented-Halts-Metric.md` PHM-AREQ1): derived state the\ndisplay layers hold and render, never a source event and never stored.\nAppended last so every earlier SSZ union index is unchanged; a reader\nthat does not know it drops it and shows no count."
           },
           {
             "allOf": [
@@ -26917,6 +28765,41 @@
           }
         }
       },
+      "SessionOperationEffect": {
+        "type": "object",
+        "description": "One operation of a session's effective policy (APR-AREQ11): its effect in\nthe `session` context and where it came from.",
+        "required": [
+          "capability",
+          "class",
+          "effect",
+          "source"
+        ],
+        "properties": {
+          "capability": {
+            "type": "string",
+            "description": "The capability."
+          },
+          "class": {
+            "$ref": "#/components/schemas/CapabilityClass",
+            "description": "Its class."
+          },
+          "effect": {
+            "$ref": "#/components/schemas/Effect",
+            "description": "The effect for this session."
+          },
+          "source": {
+            "$ref": "#/components/schemas/EffectSource",
+            "description": "Where it came from."
+          },
+          "tier": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The tier, for a connector tool's operation."
+          }
+        }
+      },
       "SessionOrchestrationEvent": {
         "type": "object",
         "description": "Manager orchestration event",
@@ -27191,6 +29074,28 @@
             "type": "integer",
             "format": "int64",
             "description": "Unix timestamp",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionPreventedHaltsEvent": {
+        "type": "object",
+        "description": "**Publication** of the session's prevented-halts count\n(`specs/Prevented-Halts-Metric.md` PHM-AREQ1): the number\n`ah_analytics::SessionPreventedHalts` has folded out of the session's\nqualifying objective events so far, as the daemon (or the process hosting\nthe session) computed it.\n\nThis is **not** a source event and not a counted one. The counted events\nare the five objective records of the Counted-Events table\n(`ProxyCredentialRotated`, `ProxyRateLimitAbsorbed`, `DispatcherRestarted`,\n`AntiHaltingResumeConfirmed`, `SessionResumed{deliverer=Manager}`); this\ncarries the *derived level* over them, so a display layer can show the\nnumber without owning a second copy of the selection and dedup rule.\n\nIt is a `SessionEvent` variant rather than a separate SSE event type (the\n[`SessionCacheWarmthEvent`] shape) because it must reach **both** surfaces\nlive, and the TUI's session channel is typed as this enum\n(`ah_core::RestApiClient::stream_session_events`): a separate frame type\nwould be invisible to it. Like the warmth estimate it is derived server\nstate: it is published into a session's stream, never appended to the\ndurable timeline and never recorded, so it carries no SSE id and a reader\nthat does not know the variant drops it.\n\nBeing a level and not an increment, it is idempotent: a stream that\nrepublishes it (a reconnect, a second subscriber) is consistent, and the\ndisplay layer simply holds the last one it was given.",
+        "required": [
+          "count",
+          "timestamp"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Deduplicated prevented-halt episodes attributed to the session so far.",
+            "minimum": 0
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp of the event whose fold produced this count.",
             "minimum": 0
           }
         }
@@ -29540,6 +31445,22 @@
           }
         }
       },
+      "SettlePendingRequests": {
+        "type": "object",
+        "description": "Body of `POST /api/v1/capability-policy/{scope}/pending-settlements`: the\npending requests the caller selected to approve; nothing else is settled.",
+        "required": [
+          "requestIds"
+        ],
+        "properties": {
+          "requestIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The approval request ids, each one the policy in force would settle."
+          }
+        }
+      },
       "ShareGrant": {
         "type": "object",
         "description": "The `share_grant` record (`Session-Sharing.md` §\"Token record\"). This is the\nREST/contract projection; the persisted row lives in `ah-local-db`.\n\nThe capability **token** is opaque and revocable: it is a random handle to\nthis record, not a secret embedded in the session. Revoking a grant sets\n`revoked_at`, invalidating its token without touching the session or any\nother grant.",
@@ -29679,6 +31600,13 @@
           "redacted"
         ],
         "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session's description (the first line of its task prompt, at most\n120 characters), so a joiner can name the session it is about to\nsteer before it joins. Absent for a redacted (external) grant and from\nolder servers."
+          },
           "live": {
             "type": "boolean",
             "description": "`true` while the session is running (live view), `false` once it ended\n(recording replay). The same stable link resolves both."
@@ -30268,7 +32196,14 @@
               "string",
               "null"
             ],
-            "description": "`--account` for the sub-session in this slot."
+            "description": "`--account` for the sub-session in this slot: the operator's named\naccount, which the sub-session's launcher binds without its\nconcurrency bound or admission gate."
+          },
+          "accountHint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`--account-hint` for the sub-session in this slot: an account the\ncommand chose for it (the `ah review codebase` fan-out), which the\nsub-session's launcher takes only if, when it binds, the account is\nbelow its concurrency bound and not refused by the admission gate, and\notherwise selects another (`specs/Credentials-Management.md`\n§ Five-hour admission, \"Every binding path\"). Ignored when an\n`account` applies."
           },
           "collectOutputFiles": {
             "type": "array",

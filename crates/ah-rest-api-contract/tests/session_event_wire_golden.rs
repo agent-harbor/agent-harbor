@@ -747,6 +747,13 @@ fn samples() -> Vec<(&'static str, SessionEvent)> {
             }),
         ),
         (
+            "PreventedHalts",
+            SessionEvent::PreventedHalts(SessionPreventedHaltsEvent {
+                count: 1022,
+                timestamp: 1023,
+            }),
+        ),
+        (
             "IdentifierSpans",
             SessionEvent::IdentifierSpans(crate::link_map::SessionIdentifierSpansEvent {
                 source: 166,

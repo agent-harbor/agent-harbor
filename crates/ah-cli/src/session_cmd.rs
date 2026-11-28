@@ -201,6 +201,12 @@ pub enum SessionCommands {
     /// node here — a count that is right about the ledger can be lower than the
     /// number of agents running. See `specs/CLI/session.md`.
     Children(SessionChildrenArgs),
+    /// The execution contract a session launched under, from the REST
+    /// server; for a session started from a named starting point, its
+    /// contraction record: each removed repository and why, and what it
+    /// keeps (`specs/Named-Starting-Points.md` § "Eligibility at admission
+    /// (NSP5)"). `--json` prints the whole contract record.
+    Contract(SessionContractArgs),
     /// Walk the SESSION DAG downward from one session, children of children
     /// included.
     ///
@@ -361,6 +367,35 @@ pub struct SessionShowArgs {
     /// With `--around`: turns shown on each side of a match (default 2).
     #[arg(long, value_name = "N", requires = "around")]
     pub context: Option<usize>,
+}
+
+/// Args for `ah session contract` (NSP5).
+#[derive(Args, Clone)]
+pub struct SessionContractArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+    /// The session.
+    pub session_id: String,
+}
+
+/// The lines `ah session contract` prints for `record`: the contract's
+/// identity, then its contraction record as every surface shows it
+/// (`ContractContraction::display_lines`), or that the session did not
+/// start from a named starting point.
+pub fn session_contract_lines(
+    record: &ah_rest_api_contract::ExecutionContractRecord,
+) -> Vec<String> {
+    let mut lines = vec![format!("contract {} ({})", record.id, record.digest)];
+    match &record.contract.contraction {
+        Some(contraction) => {
+            lines.push("contraction:".to_string());
+            lines.extend(contraction.display_lines().into_iter().map(|line| format!("  {line}")));
+        }
+        None => {
+            lines.push("contraction: none (not started from a named starting point)".to_string())
+        }
+    }
+    lines
 }
 
 /// Args for `ah session children` and `ah session tree` (milestone M2).
@@ -650,6 +685,21 @@ pub struct SessionJoinArgs {
     /// else a generated id).
     #[arg(long = "as", value_name = "USER")]
     pub as_user: Option<String>,
+    /// Where the link being joined came from (`os` or `surface`), as the
+    /// process that started the joiner states it: the dashboard's joiner
+    /// window and `ah open` pass `os`. A `drive` join from `os` asks in this
+    /// terminal before it steers (`specs/Intents.md` § Joining a shared
+    /// session to drive it). Without the flag the join is the user's own
+    /// command and does not ask. Not for people to type, so hidden.
+    #[arg(long = "intent-origin", value_name = "ORIGIN", hide = true, value_parser = parse_intent_origin)]
+    pub intent_origin: Option<ah_intents::OriginKind>,
+}
+
+/// Read `--intent-origin`: `os` or `surface`. `extension` is not accepted, as
+/// only the core states an Extension's origin.
+fn parse_intent_origin(value: &str) -> std::result::Result<ah_intents::OriginKind, String> {
+    ah_intents::OriginKind::from_arg(value)
+        .ok_or_else(|| format!("{value:?} is not an intent origin (os or surface)"))
 }
 
 /// `ah session viewer-exited` — the tmux `pane-died` hook a viewer arms its
@@ -1868,6 +1918,19 @@ pub async fn handle_session_command(
         // `Children --recursive` with the flag implied, one implementation.
         SessionCommands::Children(args) => handle_session_children(config, json, args, false).await,
         SessionCommands::Tree(args) => handle_session_children(config, json, args, true).await,
+        SessionCommands::Contract(args) => {
+            let target = args.rest.client_or_observe_local_daemon(config).await?;
+            let record =
+                target.rest_client().get_session_execution_contract(&args.session_id).await?;
+            if json {
+                write_stdout_line(serde_json::to_string_pretty(&record)?)?;
+            } else {
+                for line in session_contract_lines(&record) {
+                    write_stdout_line(line)?;
+                }
+            }
+            Ok(())
+        }
         SessionCommands::Summarize(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;
             let response = target
@@ -2156,6 +2219,7 @@ fn session_id_slots(
         SessionCommands::Children(a) | SessionCommands::Tree(a) => {
             slots.push(same(&a.rest, &mut a.session_id));
         }
+        SessionCommands::Contract(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::Summarize(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::Recording(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::Plan(a) | SessionCommands::Loop(a) => {
@@ -2636,6 +2700,8 @@ async fn handle_session_attach(config: &Config, mut args: SessionAttachArgs) -> 
                 None,
                 args.read_only,
                 None,
+                // `ah session attach <link>` is the user's own command.
+                ah_intents::OriginKind::Surface,
             )
             .await;
         }
@@ -3028,6 +3094,7 @@ async fn handle_session_join(config: &Config, args: SessionJoinArgs) -> Result<(
                 mode_hint,
                 args.read_only,
                 args.as_user.clone(),
+                args.intent_origin.unwrap_or(ah_intents::OriginKind::Surface),
             )
             .await
         }
@@ -3064,6 +3131,9 @@ pub async fn join_from_open_url(config: &Config, url: String) -> Result<()> {
         predict: crate::show_execution::PredictionMode::Auto,
         predict_threshold_ms: 15,
         as_user: None,
+        // `ah open` delivers with origin `os` (`specs/Intents.md` § Origins, D1):
+        // an agent or a script can run it as easily as the user can.
+        intent_origin: Some(ah_intents::OriginKind::Os),
     };
     handle_session_join(config, args).await
 }
@@ -3100,6 +3170,7 @@ async fn join_remote_share(
     mode_hint: Option<ah_rest_api_contract::sharing::ShareMode>,
     read_only: bool,
     as_user: Option<String>,
+    intent_origin: ah_intents::OriginKind,
 ) -> Result<()> {
     use ah_rest_api_contract::sharing::{GranteeIdentity, ShareMode};
     use futures_util::StreamExt;
@@ -3146,6 +3217,48 @@ async fn join_remote_share(
     let mut effective = descriptor.clone();
     if read_only {
         effective.mode = ShareMode::View;
+    }
+
+    // A `drive` join from a link asks first (`specs/Intents.md` § Joining a
+    // shared session to drive it, D4): before the roster registration and
+    // before the composer is enabled. The resolved grant decides, never the
+    // link's `scope=` hint or `--mode`.
+    let resolved_grant = match effective.mode {
+        ShareMode::View => ah_intents::JoinGrant::View,
+        ShareMode::Suggest => ah_intents::JoinGrant::Suggest,
+        ShareMode::Drive => ah_intents::JoinGrant::Drive,
+    };
+    if ah_intents::drive_join_asks(intent_origin, resolved_grant) {
+        let prompt = crate::drive_join_confirm::DriveJoinPrompt {
+            session_id: session_id.clone(),
+            description: descriptor.description.clone(),
+            server: base_url.clone(),
+        };
+        let choice = crate::drive_join_confirm::ask_on_terminal(&prompt)
+            .context("asking before joining the shared session to drive it")?;
+        tracing::info!(
+            session_id = %session_id,
+            origin = %intent_origin,
+            choice = ?choice,
+            "intent form=open-page target=shared: drive join confirmation answered"
+        );
+        use crate::drive_join_confirm::DriveJoinChoice;
+        match choice {
+            DriveJoinChoice::Drive => {}
+            DriveJoinChoice::ReadOnly => effective.mode = ShareMode::View,
+            DriveJoinChoice::Cancelled => {
+                bail!("not joined: you cancelled joining session {session_id} to drive it")
+            }
+            DriveJoinChoice::TimedOut => bail!(
+                "not joined: the confirmation to drive session {session_id} was not answered \
+                 within 60 seconds"
+            ),
+            DriveJoinChoice::NoTerminal => bail!(
+                "not joined: session {session_id} is shared with steering rights, and a link \
+                 must be confirmed in a terminal first; open it in a terminal, or join with \
+                 --read-only"
+            ),
+        }
     }
     let interactive = effective.mode >= ShareMode::Suggest;
     tracing::info!(
@@ -6184,7 +6297,7 @@ fn fold_session_list(sessions: &[Session]) -> Vec<(usize, &Session)> {
 /// the rows shown. `--json` carries the full id.
 fn format_session_list_row(session: &Session, listed: &[&str], form: HandleForm) -> String {
     format!(
-        "{}\t{}{}{}{}{}{}",
+        "{}\t{}{}{}{}{}{}{}",
         listed_session_id(&session.id, listed),
         session.status,
         // Beside the status, never in place of it (`specs/Live-Upgrades.md`
@@ -6206,8 +6319,25 @@ fn format_session_list_row(session: &Session, listed: &[&str], form: HandleForm)
         format_upgrade_column(session)
             .map(|phrase| format!("\t{phrase}"))
             .unwrap_or_default(),
+        format_unregistered(session)
+            .map(|phrase| format!("\t{phrase}"))
+            .unwrap_or_default(),
         format_session_identity_columns(session, form),
     )
+}
+
+/// `unregistered (<servers>)` for a running session whose host's daemon has
+/// not had its registration accepted by those servers yet
+/// (`SessionActivity::unregistered_with`, `specs/Auto-Daemonization.md`
+/// AD-AREQ2): the session runs, but those servers answer `404` for it, so it
+/// has no WebUI page and no notice reaches it through them. `None` otherwise.
+fn format_unregistered(session: &Session) -> Option<String> {
+    let servers = &session.activity.unregistered_with;
+    (!servers.is_empty()).then(|| {
+        let names: Vec<String> =
+            servers.iter().map(|server| crate::session_report::inert_text(server)).collect();
+        format!("unregistered ({})", names.join(", "))
+    })
 }
 
 /// The `UPGRADE` column of `ah session list` (`specs/Live-Upgrades.md`
@@ -6452,6 +6582,12 @@ fn format_session_detail(session: &Session) -> String {
         ));
     }
     out.push_str(&format!("Status:    {}\n", session.status));
+    if let Some(phrase) = format_unregistered(session) {
+        out.push_str(&format!(
+            "Upstream:  {phrase}: the daemon keeps registering it; until then those servers \
+             do not know the session\n"
+        ));
+    }
     // The daemon restarted and the session's recorder has not reconnected yet
     // (`specs/Live-Upgrades.md` § Display, OD-5).
     if session.activity.reconnecting {
@@ -7364,12 +7500,14 @@ pub(crate) mod tests {
             description: None,
             handle: None,
             withheld: Vec::new(),
+            manager: None,
             links: SessionLinks {
                 self_link: "/api/v1/sessions/demo-repo/feature".to_string(),
                 events: "/api/v1/sessions/demo-repo/feature/events".to_string(),
                 logs: "/api/v1/sessions/demo-repo/feature/logs".to_string(),
             },
             priority: Default::default(),
+            origin_front_end: Default::default(),
             allowed_tools: None,
         }
     }
@@ -7928,6 +8066,32 @@ pub(crate) mod tests {
         keep_listed_sessions(&mut response, &args);
         let ids: Vec<&str> = response.items.iter().map(|session| session.id.as_str()).collect();
         assert_eq!(ids, ["pending"]);
+    }
+
+    /// A running session that a server has not accepted yet reads
+    /// `unregistered (<servers>)` after the status columns, and `ah session
+    /// show` says so on its own line; a registered one says nothing.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_session_a_server_does_not_know_yet_is_listed_and_shown_as_unregistered() {
+        let mut pending = sample_session();
+        pending.status = SessionStatus::Running;
+        pending.activity.unregistered_with =
+            vec!["macbook-2012".to_string(), "staging".to_string()];
+        let row = format_session_list_row(&pending, &[], HandleForm::Short);
+        let columns: Vec<&str> = row.split('\t').collect();
+        assert_eq!(columns[1], "running", "{row}");
+        assert_eq!(columns[2], "unregistered (macbook-2012, staging)", "{row}");
+        let shown = format_session_detail(&pending);
+        assert!(
+            shown.contains("Upstream:  unregistered (macbook-2012, staging)"),
+            "{shown}"
+        );
+
+        let mut known = pending.clone();
+        known.activity.unregistered_with.clear();
+        assert!(!format_session_list_row(&known, &[], HandleForm::Short).contains("unregistered"));
+        assert!(!format_session_detail(&known).contains("Upstream:"));
     }
 
     /// A running session whose runner is on an older build reads `runner
@@ -9184,6 +9348,7 @@ mod approve_budget_tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            origin_front_end: None,
             allowed_tools: None,
         }
     }
@@ -9628,6 +9793,7 @@ mod attach_version_sources_tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            origin_front_end: None,
             allowed_tools: None,
         }
     }

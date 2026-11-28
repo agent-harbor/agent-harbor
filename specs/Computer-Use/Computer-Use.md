@@ -523,7 +523,13 @@ and returns scripted results. The wire is new `ControlRequest::Desktop(..)` and
 the existing verb arguments (`sessionId`, element path, coordinates, text, key),
 answered by `DesktopResult`/`DesktopError` with stable codes
 (`grant-missing{grant}`, `not-authorized`,
-`rate-limited`, `kill-switch`, `backend-unavailable`).
+`rate-limited`, `kill-switch`, `backend-unavailable`, and on macOS
+`handing-over`, the retry hint of the hand-over of decision D6 below that the
+client consumes and never shows, `hand-over-failed`, a hand-over launchd
+refused, and `app-bundle-required`, a daemon that does not run the app bundle's
+daemon binary and so cannot hold the grants, whose message names the operator
+action: install the Agent Harbor app bundle; see the decision of 2026-11-21
+below).
 
 **Which process holds the grant (decision D6, operator 2026-11-12).** The
 process that calls AX, `CGEvent` and the capture APIs must be one with a stable
@@ -542,6 +548,78 @@ serve it. Why: the operator asked that this state be avoided, not reported
 if launchd does not make the daemon its own responsible process, the fallback is
 a separate launchd-registered desktop helper process of the same bundle that the
 daemon talks to.
+
+**Activation on macOS hands over in place (decision, operator 2026-11-20;
+authoritative, beside D6).** An activation (`ah server activate-installed-version`,
+`ah upgrade apply`) never starts a successor daemon on macOS: launchd runs one
+instance per label, and a forked successor would be neither launchd's job nor the
+identity the grants follow. The launchd-started daemon drains its in-flight
+requests and execs the new build under its own pid, passing its listening sockets
+across the exec, so it stays launchd's job with the same identity and no client is
+refused meanwhile. The exec target must be the signed bundle's own daemon binary
+(`<App>.app/Contents/Resources/cli/ah`, the program the LaunchAgent registration
+names), updated in place, whenever the running daemon runs that binary (the
+decision of 2026-11-21 below). A new build that cannot become ready is replaced
+in place by the previous one, once. Mechanism and failure handling:
+[Daemon-Hot-Upgrades.md § In-place hand-over (macOS)](../Daemon-Hot-Upgrades.md#in-place-hand-over-macos).
+
+**Never displace the bundle (decision, operator 2026-11-21; authoritative,
+beside D6).** On macOS the grants follow the code identity of the signed app
+bundle, so whenever the Agent Harbor app bundle is installed, nothing replaces
+its daemon with a build that is not the bundle's daemon binary
+(`<App>.app/Contents/Resources/cli/ah`), such as a Nix-store or
+activation-store build:
+
+- An activation refuses a non-bundle build only when it would hand over a
+  daemon that runs the bundle's daemon binary, naming the operator action
+  (install or update the signed app bundle in place, then rerun the activation
+  naming its daemon binary). Otherwise the activation proceeds (a daemon of
+  another build is handed over in place to what it names, and with no daemon
+  running only the pointer is published), so nix-darwin and Home Manager
+  switches keep working.
+- A client never replaces a live daemon that runs the bundle's daemon binary
+  (or the retained previous build standing in for it after a failed in-place
+  hand-over) with a non-bundle build; it keeps that daemon.
+- With the bundle installed, the LaunchAgent registration is never written or
+  rewritten to name another program: a registration that already names an
+  existing bundle daemon binary keeps it, and one written while the bundle is
+  installed (in `/Applications` or `~/Applications`) names the bundle's daemon
+  binary. An installer's registration is the installer's and is left as it
+  is, but it cannot displace the bundle either: nix-darwin's LaunchAgent
+  `com.agent-harbor.daemon` starts `ah server start --no-access-point-loop
+--at-startup` from the Nix profile. So the daemon checks this itself, as the
+  first step of a fresh start (before configuration, logging or binding): a
+  daemon that is not the bundle's daemon binary, on a Mac where the app bundle
+  is installed, execs the bundle's daemon binary in place with the same
+  arguments, under the same pid, so it stays launchd's job. A bundle binary
+  never execs away (no loop), nor does the retained previous build standing in
+  for one, and an installed bundle binary that is the known-bad build of a
+  failed in-place hand-over is not exec'd.
+- With no bundle installed there is nothing to displace: the registration may
+  name the Nix-store or activation-store build, and the daemon is still started
+  through launchd (D6). Such a daemon cannot hold the grants, so a desktop
+  request or a grant prompt request is refused with `app-bundle-required`, whose
+  message names the operator action (install the Agent Harbor app bundle), and
+  `ah health` reports one finding, `desktop.app-bundle-required`, instead of
+  two grants the user could never give. This is an explicit, actionable refusal
+  and not a silent "not eligible" state.
+
+The unconditional refusal of an activation-store or Nix store binary written
+earlier was an over-specification of the 2026-11-20 decision; this rule
+replaces it.
+
+**The bundle wins on fleet Macs too (decision, operator 2026-11-23;
+authoritative, beside D6).** The rules above stand as built, fleet Macs
+included: on macOS the daemon always starts through launchd, and where the
+signed app bundle is installed, the bundle's daemon binary is the one that
+runs, not the Nix-pinned `ah`. The fleet's pinned build reaches a fleet Mac as
+that bundle: its deploy installs the CI-signed full end-user app and activates
+it
+([Packaging.md § PKG-AREQ8](../Packaging.md#pkg-areq8-a-fleet-macs-deploy-installs-the-full-end-user-app-activates-every-part-of-it-and-checks-it-statusapproved),
+operator decision of 2026-11-21, planned as BPP-M4). This settles the
+conflict with the live-upgrade route described for fleet Macs (a daemon
+started by `ah`, handed over to an overlapping successor), whose description
+its owner is to align.
 
 **Authorization of a desktop request** (the daemon holds a standing OS grant, so
 this is the security boundary):
@@ -588,16 +666,15 @@ once it is signed: by the operator's decision of 2026-11-21
 ([Packaging.md PKG-AREQ7](../Packaging.md#pkg-areq7-the-fleets-pinned-macos-app-is-developer-id-signed-and-notarized-in-ci-then-moves-to-electron-44-statusapproved)),
 CI signs and notarizes it with the Developer ID after its Nix build (in the
 dispatched workflow of the operator's decision of 2026-11-22,
-[PKG-AREQ9](../Packaging.md#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-r2-statusapproved)), and
+[PKG-AREQ9](../Packaging.md#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-the-fleet-store-statusapproved)), and
 fleet Macs install that signed copy at `/Applications/Agent Harbor.app`, so
 it has the stable identity above and its grants survive a pin bump. ☐ Not
 implemented: until then the fleet's app is ad-hoc signed and stays
 development-only. The ad-hoc Nix store output that `nix build` gives a
-developer stays development-only. The hot-upgrade hand-over
-([Daemon-Hot-Upgrades.md](../Daemon-Hot-Upgrades.md)) starts the successor from
-the same bundle path, so TCC sees the same identity; the old daemon drains
-desktop requests (finishing in-flight events, refusing new ones with a retry
-hint) before exit. A revoked grant while running is noticed on the next request
+developer stays development-only. An upgrade hands the daemon over in place (the decision of
+2026-11-20 above): it drains in-flight requests, desktop ones included, and
+execs the in-place-updated bundle binary under the same pid, so launchd's job
+and TCC's identity stay the same. A revoked grant while running is noticed on the next request
 (`grant-missing`), not cached; the daemon re-reads the state each time and
 emits an event that `ah health` and the Health page show.
 
@@ -650,10 +727,14 @@ identity, and is kept only as the fallback of M7.
   capability refused; unattested peer refused; per-session consent required and
   remembered per session only; rate limit and burst; kill switch refuses and
   `stop-all` revokes; audit lines hold lengths and no typed text.
-- _Upgrade identity, as far as testable:_ the hand-over starts the successor from
-  the recorded bundle path (path equality and signer-id comparison with a fake
-  signature reader, not a real signature); a store-path or ad-hoc identity is
-  classified `identity-unstable` and surfaced as a health finding.
+- _Upgrade identity, as far as testable:_ the activation execs the bundle's own
+  daemon binary in place, keeping the pid and its listening sockets (no client
+  refused across the exec), refuses an activation-store or Nix store binary with
+  the operator action when the running daemon runs the bundle's daemon binary
+  and hands a daemon of another build over to it, and replaces a new build that cannot become ready with the
+  previous one once (`crates/ah-server/tests/exec_handover.rs`,
+  `crates/ah-cli/tests/daemon_exec_in_place.rs`); a store-path or ad-hoc identity
+  is classified `identity-unstable` and surfaced as a health finding.
 - _Health:_ `ah health` against a fake daemon reporting each grant snapshot
   (`granted`, `denied`, `not-determined`), an unreachable daemon and a
   wrong-build daemon; a desktop request to a daemon running as a CLI child is

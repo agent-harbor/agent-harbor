@@ -1,0 +1,39 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# ZCode campaign M6 — the scenario LLM mock serves the real ZCode CLI through
+# `ah zcode`.
+#
+# One user turn, two model steps: the mock answers the first `/v1/messages`
+# request with a call to ZCode's native `Read` tool (scenario `readFile`,
+# mapped by the ZCode tool profile, which shares Claude Code's shapes), ZCode
+# runs the tool for real against the invented `notes.txt` the test writes, and
+# the second request is answered with the scripted reply. All content is
+# invented. Only the LLM is mocked: the ZCode binary is real
+# (tests/e2e-tests/launcher-commands/tests/launcher_recording.rs,
+# `launcher_zcode_basic_scenario`).
+
+name: zcode_simple_message
+description: 'Real ZCode reads an invented file through a scripted Read call, then replies with scripted text'
+tags: [e2e, zcode, tool_call, file_read]
+
+server:
+  mode: mock
+
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Read notes.txt and tell me the code word it contains'
+
+  - agentToolUse:
+      toolName: readFile
+      toolCallId: zcode-read-notes-1
+      args:
+        path: 'notes.txt'
+      result: 'The code word is marigold.'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'The code word in notes.txt is marigold.'

@@ -117,9 +117,23 @@ describe('StatusRowChips', () => {
     expect(cost.getAttribute('aria-controls')).toBe(popup.id);
     expect(screen.getByTestId('cost-popup-figure-real').textContent).toContain('~$0.41');
     expect(screen.getByTestId('cost-popup-figure-api-equivalent').textContent).toContain('$0.61');
+    // WUI-AREQ1: the real figure is the subscription-equivalent one, the other is
+    // labelled as an API-rate equivalent, each name with its tooltip.
+    const name = (figure: string) =>
+      screen.getByTestId(`cost-popup-figure-${figure}`).querySelector('span[title]');
+    expect(name('real')?.textContent).toBe('Real cost');
+    expect(name('real')?.getAttribute('title')).toMatch(/^Subscription-equivalent: /);
+    expect(name('api-equivalent')?.textContent).toBe('API-equivalent cost');
+    expect(name('api-equivalent')?.getAttribute('title')).toMatch(/^API-rate equivalent: /);
+    expect(screen.getByTestId('cost-popup-figure-real').textContent).toContain(
+      'subscription: share of the plan price (2 requests)',
+    );
+    // The savings, labelled as savings.
+    expect(screen.getByTestId('cost-popup-savings').textContent).toBe('Saved vs API rates~$0.20');
     expect(screen.getByTestId('cost-popup-rate').textContent).toContain('~$1.80/h');
     expect(screen.getByTestId('cost-popup-sparkline').getAttribute('role')).toBe('img');
-    expect(document.activeElement).toBe(screen.getByTestId('show-real-cost-checkbox'));
+    // The popup itself takes the focus: no ring on its first setting.
+    expect(document.activeElement).toBe(popup);
   });
 
   it('the rate chip opens the same cost popup; the context chip opens the usage rows', async () => {
@@ -183,7 +197,8 @@ describe('StatusRowChips', () => {
     await fireEvent.click(screen.getByTestId('status-chip-cost'));
     await tick();
     const checkbox = screen.getByTestId('show-real-cost-checkbox');
-    expect(document.activeElement).toBe(checkbox);
+    expect(document.activeElement).toBe(screen.getByTestId('cost-popup'));
+    checkbox.focus();
     // The checkbox is the popup's only control: Tab and Shift+Tab stay on it.
     const tab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
     checkbox.dispatchEvent(tab);
@@ -211,8 +226,12 @@ describe('StatusRowChips', () => {
     await fireEvent.click(checkbox);
     await tick();
     expect(writes).toEqual([false]);
-    expect(screen.getByTestId('status-chip-cost').textContent).toBe('$0.61');
-    expect(screen.getByTestId('status-chip-rate').textContent).toBe('$2.49/h');
+    // The API-rate figure is labelled wherever it is shown (WUI-AREQ1).
+    expect(screen.getByTestId('status-chip-cost').textContent).toBe('$0.61 API');
+    expect(screen.getByTestId('status-chip-rate').textContent).toBe('$2.49/h API');
+    expect(screen.getByTestId('status-chip-cost').getAttribute('title')).toMatch(
+      /^API-rate equivalent/,
+    );
     expect((screen.getByTestId('show-real-cost-checkbox') as HTMLInputElement).checked).toBe(false);
   });
 

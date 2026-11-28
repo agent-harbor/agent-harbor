@@ -36,7 +36,8 @@ use std::time::Duration;
 
 use ah_credentials::CredentialsConfig;
 use ah_vault::{
-    EnrollmentGrant, EnrollmentRequest, Fingerprint, Vault, generate_device, new_enrollment_request,
+    EnrollmentGrant, EnrollmentRequest, Fingerprint, InvitedDeviceKeys, Vault, generate_device,
+    identity_signed_all, new_enrollment_request,
 };
 use ah_vault_sync_client::VaultSyncTransport;
 use ah_vault_sync_client::wire::EnrollmentEntry;
@@ -98,6 +99,12 @@ pub struct JoinReport {
     /// Where the vault this host held before joining was moved aside
     /// (`vault/displaced/<stamp>/`), when it held one.
     pub moved_aside: Option<std::path::PathBuf>,
+    /// Whether the grant was checked against a vault pin (a declared or
+    /// saved fingerprint, the vault this host held, or the roster of a held
+    /// vault whose key was gone). When false, the host accepted whichever
+    /// vault the relay answered with, and the operator must compare
+    /// [`Self::vault_fingerprint`] with a trusted device's.
+    pub pinned: bool,
 }
 
 /// A request waiting for approval, as an approver shows it.
@@ -264,25 +271,48 @@ pub enum HostVault {
     /// device's. The fingerprint is that vault's: the only one this host may
     /// join, and the one moved aside once its grant arrives.
     Held(Fingerprint),
+    /// A vault whose key is gone: `vault/umk.json` is a dangling symlink
+    /// ([`Vault::umk_is_dangling_symlink`]), typically a secrets manager's
+    /// link whose deployment stopped deploying the file, while the rest of
+    /// the vault (`this-device.json`, `devices.json`, `objects/`) stays. No
+    /// vault opens from it, so the host may join (with either option), and
+    /// its membership files, the link included, are moved aside once the
+    /// grant verifies. Its fingerprint cannot be read; `signed_devices` is
+    /// what pins the join instead: the invited devices of its roster
+    /// ([`Vault::held_vault_signed_devices`]), every one of which the grant's
+    /// vault identity must have signed. Empty when the roster records none:
+    /// the join is then not pinned to a vault.
+    HeldKeyMissing {
+        /// The invited devices of the held roster.
+        signed_devices: Vec<InvitedDeviceKeys>,
+    },
 }
 
 /// Classify the vault on this host for a join with `options`.
 ///
-/// A `umk.json` entry that exists but cannot be read (a dangling symlink into
-/// a secrets mount that is not mounted yet, an unreadable or malformed file)
-/// is an error that changes nothing, never "no vault": joining another vault
-/// over it, or moving it aside, could not be pinned to the vault it holds.
+/// A `umk.json` that is a dangling symlink (the entry is a link and its
+/// target does not exist) is a held vault whose key is gone
+/// ([`HostVault::HeldKeyMissing`]), pinned by its roster when that records an
+/// invited device. Any other `umk.json` entry that exists but cannot be read
+/// (an unreadable or malformed file, a link whose target cannot be read, a
+/// link loop) is an error that changes nothing, never "no vault": joining
+/// another vault over it, or moving it aside, could not be pinned to the
+/// vault it holds. So is a roster beside a dangling key that cannot be read.
 pub fn classify_host_vault(vault: &Vault, options: &JoinOptions) -> Result<HostVault> {
     let umk = vault.paths().umk_file();
     if std::fs::symlink_metadata(&umk).is_err() {
         return Ok(HostVault::Empty);
     }
-    let held = vault.vault_fingerprint().map_err(|e| {
-        anyhow!(
-            "the vault key file {} on this host cannot be read ({e}); nothing was changed",
-            umk.display()
-        )
-    })?;
+    let held = if vault.umk_is_dangling_symlink() {
+        None
+    } else {
+        Some(vault.vault_fingerprint().map_err(|e| {
+            anyhow!(
+                "the vault key file {} on this host cannot be read ({e}); nothing was changed",
+                umk.display()
+            )
+        })?)
+    };
     // A join moves the held vault's files aside and writes this device's in
     // their place; through a symlinked `vault/` both would land in the link's
     // target (a shared mount). Refused before anything is posted.
@@ -294,6 +324,21 @@ pub fn classify_host_vault(vault: &Vault, options: &JoinOptions) -> Result<HostV
             vault.paths().vault_dir().display()
         );
     }
+    let Some(held) = held else {
+        // Nothing opens without the key, so there is no device vault here to
+        // protect from a mistyped passphrase: both the daemon and `device
+        // enroll` may join, moving the link and the files beside it aside.
+        let signed_devices = vault.held_vault_signed_devices().map_err(|e| {
+            anyhow!(
+                "the vault key file {} on this host is a dangling symlink, and the device roster \
+                 {} beside it, which would pin the join to that vault, cannot be read ({e}); \
+                 nothing was changed. Repair or remove the roster to join without that pin",
+                umk.display(),
+                vault.paths().devices_file().display()
+            )
+        })?;
+        return Ok(HostVault::HeldKeyMissing { signed_devices });
+    };
     if !vault.is_device() {
         return Ok(HostVault::Held(held));
     }
@@ -328,6 +373,30 @@ pub struct PreparedJoin {
     pub posted_at_ms: i64,
     /// The vault this host holds and may join only, if any.
     pub held: Option<Fingerprint>,
+    /// The invited devices the grant's vault identity must have signed (a
+    /// held vault whose key was gone; saved with the request).
+    saved_signed_devices: Vec<InvitedDeviceKeys>,
+    /// Whether the vault this host holds has lost its key (`umk.json` is a
+    /// dangling symlink, [`HostVault::HeldKeyMissing`]).
+    pub held_key_missing: bool,
+}
+
+impl PreparedJoin {
+    /// Whether a grant for this request is checked against any vault pin:
+    /// the one `options` declares, the one saved with the request, the vault
+    /// this host holds, or the roster of a held vault whose key is gone.
+    pub fn is_pinned(&self, options: &JoinOptions) -> bool {
+        options.expect_vault_fingerprint.is_some()
+            || self.saved_pin.is_some()
+            || self.held.is_some()
+            || !self.saved_signed_devices.is_empty()
+    }
+
+    /// How many invited devices of a keyless held vault's roster pin the
+    /// request (0 when it is not pinned that way).
+    pub fn pinned_signed_devices(&self) -> usize {
+        self.saved_signed_devices.len()
+    }
 }
 
 impl std::fmt::Debug for PreparedJoin {
@@ -337,6 +406,8 @@ impl std::fmt::Debug for PreparedJoin {
             .field("request", &self.request.id)
             .field("origin", &self.origin)
             .field("held", &self.held)
+            .field("held_key_missing", &self.held_key_missing)
+            .field("pinned_signed_devices", &self.saved_signed_devices.len())
             .finish_non_exhaustive()
     }
 }
@@ -351,8 +422,9 @@ impl std::fmt::Debug for PreparedJoin {
 /// that is not a fingerprint, and a pin that names another vault than the one
 /// the host holds. On a host that holds a vault the request is saved pinned
 /// to it, so that the pin survives the vault being moved aside; an earlier
-/// saved request without that pin is given it. Nothing of the host's vault
-/// is changed here.
+/// saved request without that pin is given it. A held vault whose key is
+/// gone ([`HostVault::HeldKeyMissing`]) pins it the same way by the invited
+/// devices of its roster. Nothing of the host's vault is changed here.
 pub async fn begin_join(
     vault: &mut Vault,
     transport: &VaultSyncTransport,
@@ -366,13 +438,17 @@ pub async fn begin_join(
     if let Some(pin) = &options.expect_vault_fingerprint {
         check_vault_pin(pin)?;
     }
-    let held = match classify_host_vault(vault, options)? {
-        HostVault::Empty => None,
+    let (held, key_missing) = match classify_host_vault(vault, options)? {
+        HostVault::Empty => (None, None),
         HostVault::OwnDevice => {
             bail!("this host is already a device of its vault; there is nothing to join")
         }
-        HostVault::Held(fingerprint) => Some(fingerprint),
+        HostVault::Held(fingerprint) => (Some(fingerprint), None),
+        HostVault::HeldKeyMissing { signed_devices } => (None, Some(signed_devices)),
     };
+    let held_key_missing = key_missing.is_some();
+    // The roster pin of a held vault whose key is gone (empty: none).
+    let held_signed_devices = key_missing.unwrap_or_default();
     if let (Some(pin), Some(held)) = (&options.expect_vault_fingerprint, &held) {
         if !pin_matches(pin, held) {
             bail!(
@@ -387,7 +463,7 @@ pub async fn begin_join(
     // A held vault with a `this-device.json` is one `classify_host_vault`
     // found is not this device's own (only the daemon's declared join allows
     // that): the request is saved beside it, which the plain save refuses.
-    let beside_foreign_device = held.is_some() && vault.is_device();
+    let beside_foreign_device = (held.is_some() || held_key_missing) && vault.is_device();
     let save = |vault: &Vault, pending: &ah_vault::PendingDeviceEnrollment| {
         if beside_foreign_device {
             vault.save_pending_enrollment_beside_foreign_vault(pending)
@@ -424,8 +500,16 @@ pub async fn begin_join(
                     saved_path.display()
                 )
             })?;
+            let mut repinned = false;
             if saved.expect_vault_fingerprint.is_none() && held_pin.is_some() {
                 saved.expect_vault_fingerprint = held_pin;
+                repinned = true;
+            }
+            if saved.expect_vault_signed_devices.is_empty() && !held_signed_devices.is_empty() {
+                saved.expect_vault_signed_devices = held_signed_devices;
+                repinned = true;
+            }
+            if repinned {
                 save(&*vault, &saved).map_err(|e| {
                     anyhow!(
                         "could not pin the pending enrollment at {} to the vault this host \
@@ -441,6 +525,8 @@ pub async fn begin_join(
                 origin: RequestOrigin::Resumed,
                 posted_at_ms: saved.posted_at_ms,
                 held,
+                saved_signed_devices: saved.expect_vault_signed_devices,
+                held_key_missing,
             })
         }
         None => {
@@ -465,7 +551,10 @@ pub async fn begin_join(
                 posted_at_ms,
                 &options.passphrase,
             )
-            .and_then(|saved| save(&*vault, &saved));
+            .and_then(|mut saved| {
+                saved.expect_vault_signed_devices = held_signed_devices.clone();
+                save(&*vault, &saved)
+            });
             if let Err(error) = saved {
                 let _ = transport.delete_enrollment(&request.id).await;
                 bail!(
@@ -481,6 +570,8 @@ pub async fn begin_join(
                 origin: RequestOrigin::Posted,
                 posted_at_ms,
                 held,
+                saved_signed_devices: held_signed_devices,
+                held_key_missing,
             })
         }
     }
@@ -533,7 +624,8 @@ pub fn drop_gone_request(vault: &Vault, request: &EnrollmentRequest) -> anyhow::
 
 /// Join the vault with `grant`, the second half of [`join_vault`]: check the
 /// grant against every pin (the one given now, the one saved with the
-/// request, and the vault this host holds), then join, moving the vault this
+/// request, the vault this host holds, and the roster of a held vault whose
+/// key was gone), then join, moving the vault this
 /// host held aside ([`Vault::join_with_grant_moving_aside`]) and leaving the
 /// joined vault unlocked under `options.passphrase`. A grant from another
 /// vault removes the request from the relay and from the host and writes
@@ -545,11 +637,13 @@ pub async fn finish_join(
     grant: EnrollmentGrant,
     options: &JoinOptions,
 ) -> Result<JoinReport> {
+    let pinned = prepared.is_pinned(options);
     let PreparedJoin {
         generated,
         request,
         saved_pin,
         held,
+        saved_signed_devices,
         ..
     } = prepared;
     let saved_path = vault.pending_enrollment_path();
@@ -597,6 +691,21 @@ pub async fn finish_join(
             );
         }
     }
+    // A held vault whose key was gone: its fingerprint could not be read, so
+    // the grant's identity must have signed the devices its roster listed.
+    if !saved_signed_devices.is_empty()
+        && !identity_signed_all(&grant.upload.identity_ed25519_public, &saved_signed_devices)
+    {
+        let _ = transport.delete_enrollment(&request.id).await;
+        let _ = vault.clear_pending_enrollment();
+        bail!(
+            "the enrollment was granted by the vault with fingerprint {}, which did not sign the \
+             devices of the vault this host held (its key file was a dangling symlink, so its \
+             device roster pins the join); nothing was joined. Approve the request on a device \
+             of the vault this host held.",
+            vault_fingerprint.short,
+        );
+    }
     let moved_aside = vault
         .join_with_grant_moving_aside(generated, &grant, &options.passphrase)
         .map_err(|e| {
@@ -619,6 +728,7 @@ pub async fn finish_join(
         vault_fingerprint,
         device_count: grant.roster.devices.len(),
         moved_aside,
+        pinned,
     })
 }
 
@@ -764,6 +874,33 @@ pub async fn run_enroll(
             credentials_dir.display()
         );
     }
+    // A held vault whose key file is a dangling symlink opens nothing: the
+    // host enrolls like a new one, and the link and the files beside it are
+    // moved aside once the grant verifies (Self-Hosted-Fleet.md §3.2.2).
+    if vault.umk_is_dangling_symlink() {
+        let signed = vault.held_vault_signed_devices().map(|d| d.len()).unwrap_or(0);
+        let pin = if args.vault_fingerprint.is_some() {
+            "the join is pinned to the --vault-fingerprint given".to_string()
+        } else if signed > 0 {
+            format!(
+                "the join is pinned to the vault that signed the {signed} invited device(s) its \
+                 roster lists (a grant from any other vault is refused)"
+            )
+        } else {
+            "its roster records no device the vault signed, so the join is NOT pinned to a \
+             vault: compare the vault fingerprint it prints with `ah credentials device list` \
+             on a trusted device, or pass --vault-fingerprint"
+                .to_string()
+        };
+        eprintln!(
+            "The vault key file {} on this host is a dangling symlink (its target is missing), \
+             so the vault there cannot be opened. Enrolling makes this host a device of a vault; \
+             once approved, the link (never followed) and the vault's membership files are moved \
+             aside (kept under {}); {pin}.",
+            vault.paths().umk_file().display(),
+            vault.paths().displaced_dir().display()
+        );
+    }
     // A copied `umk.json` makes this host a holder of the vault key but not a
     // device of the vault (decision Q49): it enrolls into that vault like a
     // new host, approved by an enrolled device, and the copy is replaced.
@@ -824,8 +961,9 @@ pub async fn run_enroll(
             moved.display()
         );
     }
-    // A copied vault pins the vault itself, so there is nothing to compare.
-    if args.vault_fingerprint.is_none() && !copied_vault {
+    // A pinned join (a copied vault pins the vault itself) leaves nothing to
+    // compare.
+    if !report.pinned {
         // Without a pin this device accepted whichever vault the server's relay
         // answered with. Say which one, so the operator can compare it with
         // `ah credentials device list` on a device they trust (stderr, so a
@@ -1006,6 +1144,162 @@ mod tests {
                 "{pin:?}: {error}"
             );
         }
+    }
+
+    /// A per-test log (AGENTS.md), kept only when the test fails.
+    struct TestLog(std::path::PathBuf);
+
+    impl TestLog {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "ah-cli-device-enrollment-{name}-{}.log",
+                std::process::id()
+            ));
+            let _ = std::fs::write(&path, format!("{name}\n"));
+            Self(path)
+        }
+
+        fn record(&self, line: impl AsRef<str>) {
+            use std::io::Write as _;
+            if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(&self.0) {
+                let _ = writeln!(file, "{}", line.as_ref());
+            }
+        }
+
+        fn context(&self) -> String {
+            let size = std::fs::metadata(&self.0).map(|m| m.len()).unwrap_or(0);
+            format!("log: {} ({size} bytes)", self.0.display())
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+    }
+
+    fn options(replace_unopenable_device_vault: bool) -> JoinOptions {
+        JoinOptions {
+            server: "http://127.0.0.1:9".to_string(),
+            device_name: "d".to_string(),
+            passphrase: "joiner-passphrase".to_string(),
+            expect_vault_fingerprint: None,
+            wait: Duration::from_millis(10),
+            poll_interval: Duration::from_millis(10),
+            replace_unopenable_device_vault,
+        }
+    }
+
+    /// A vault of device A that invited one more device, and a host holding
+    /// A's `this-device.json` and `devices.json` with no `umk.json` yet.
+    fn vault_a_and_host() -> (tempfile::TempDir, Vault, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = Vault::open(dir.path().join("a"));
+        a.create_first_device("a-passphrase", "device-a").unwrap();
+        let request = new_enrollment_request(&generate_device(), "device-c");
+        a.approve_enrollment(&request, &request.computed_fingerprint()).unwrap();
+        let host = dir.path().join("host");
+        let vault_dir = host.join("vault");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        for name in ["this-device.json", "devices.json"] {
+            std::fs::copy(a.paths().vault_dir().join(name), vault_dir.join(name)).unwrap();
+        }
+        (dir, a, host)
+    }
+
+    /// Only a `umk.json` symlink whose target is missing is a held vault whose
+    /// key is gone; it is joinable by the daemon and by `device enroll` alike,
+    /// pinned by the invited device of its roster. A link whose target exists
+    /// is the vault it names; a regular file that does not parse, and a roster
+    /// beside a dangling key that does not parse, are errors.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn only_a_dangling_key_link_is_a_held_vault_without_its_key() {
+        let log = TestLog::new("classify-dangling");
+        let (dir, a, host) = vault_a_and_host();
+        let umk = host.join("vault").join("umk.json");
+        let target = dir.path().join("secrets").join("umk.json");
+        std::os::unix::fs::symlink(&target, &umk).unwrap();
+        let vault = Vault::open(&host);
+        for replace in [true, false] {
+            let classified = classify_host_vault(&vault, &options(replace));
+            log.record(format!("dangling, replace={replace}: {classified:?}"));
+            match classified {
+                Ok(HostVault::HeldKeyMissing { signed_devices }) => {
+                    assert_eq!(signed_devices.len(), 1, "{}", log.context());
+                }
+                other => panic!("{other:?}; {}", log.context()),
+            }
+        }
+
+        // The roster beside a dangling key does not parse: an error.
+        let devices = host.join("vault").join("devices.json");
+        let roster = std::fs::read(&devices).unwrap();
+        std::fs::write(&devices, b"{ not a roster").unwrap();
+        let error = classify_host_vault(&vault, &options(true)).unwrap_err().to_string();
+        log.record(format!("malformed roster: {error}"));
+        assert!(
+            error.contains("dangling symlink") && error.contains("nothing was changed"),
+            "{error}; {}",
+            log.context()
+        );
+        // One readable sentence: no source indentation leaked into it.
+        assert!(!error.contains("  "), "{error}; {}", log.context());
+        std::fs::write(&devices, roster).unwrap();
+
+        // The link's target appears: the vault it names, read through it.
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::copy(a.paths().umk_file(), &target).unwrap();
+        let classified = classify_host_vault(&vault, &options(true)).unwrap();
+        log.record(format!("readable link: {classified:?}"));
+        assert_eq!(
+            classified,
+            HostVault::Held(a.vault_fingerprint().unwrap()),
+            "{}",
+            log.context()
+        );
+
+        // A regular file that cannot be parsed: an error, never "no key".
+        std::fs::remove_file(&umk).unwrap();
+        std::fs::write(&umk, b"not a vault key").unwrap();
+        let error = classify_host_vault(&vault, &options(true)).unwrap_err().to_string();
+        log.record(format!("malformed file: {error}"));
+        assert!(
+            error.contains("cannot be read") && error.contains("nothing was changed"),
+            "{error}; {}",
+            log.context()
+        );
+        assert!(!error.contains("dangling"), "{error}");
+    }
+
+    /// A dangling key whose roster lists only the self-enrolled first device
+    /// is still joinable, but pins nothing.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_dangling_key_with_a_first_device_roster_pins_nothing() {
+        let log = TestLog::new("classify-unpinned");
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = Vault::open(dir.path().join("a"));
+        a.create_first_device("a-passphrase", "device-a").unwrap();
+        let vault_dir = dir.path().join("host").join("vault");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        std::fs::copy(a.paths().devices_file(), vault_dir.join("devices.json")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("missing"), vault_dir.join("umk.json")).unwrap();
+        let classified =
+            classify_host_vault(&Vault::open(dir.path().join("host")), &options(false));
+        log.record(format!("{classified:?}"));
+        assert_eq!(
+            classified.unwrap(),
+            HostVault::HeldKeyMissing {
+                signed_devices: Vec::new()
+            },
+            "{}",
+            log.context()
+        );
     }
 
     #[test]

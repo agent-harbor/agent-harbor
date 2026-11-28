@@ -1,6 +1,6 @@
 # Latency bench for the talker + brain conductor
 
-<!-- cspell:ignore afconvert bargein deepdml nosmart utilisation memorystatus noloop minicpm mdworker utts minimised swapfile -->
+<!-- cspell:ignore afconvert bargein deepdml nosmart utilisation memorystatus noloop minicpm mdworker utts minimised swapfile cpushares -->
 
 `bench.py` runs the conductor (`../conductor`) in file mode over a matrix of
 named presets, `--repeat N` times each, keeps every run's JSON latency report
@@ -26,7 +26,12 @@ python3 check_results.py results/<stem>.json      # check an export: every case 
 python3 check_results.py results/<stem>.json --local --host-mode m1-mini --repeat 3   # a `local` preset export
 ./run.sh brain --repeat 3 --stamp <stamp> --export results/<date>-<host>-brain   # brain first useful event
 python3 check_brain_results.py results/<date>-<host>-brain.json                  # check that export
+python3 talker_cpushares_ab.py --export results/<date>-gpu2-talker-cpushares-ab --prereg-commit <sha>  # talker CPU-weight A/B (needs websockets)
+python3 check_talker_ab_results.py results/<date>-gpu2-talker-cpushares-ab.json   # check that export
 ```
+
+The talker CPU-weight A/B of 2026-11-26 is in
+[results/2026-11-26-gpu2-talker-cpushares-ab.md](results/2026-11-26-gpu2-talker-cpushares-ab.md).
 
 Exit status: 0 when every case has an accepted run, 2 when another bench
 holds this host's lock, 3 when the hosts stayed busy past `--idle-wait`
@@ -1703,6 +1708,101 @@ The local path stays unmeasured: m1-mini's swap was already near full
 56 % to 23 %. The operator accepted "not measured" rather than setting other
 terms (another host, or m1-mini with swap headroom), so VMP-M11's findings
 table gives the local row as not measured, with this reason.
+
+## VUC-T1: the surface prompts (2026-11-22)
+
+VUC-T1 of `milestones/2026-11-21-Voice-Use-Cases.milestones.org` measures
+each surface's context prompt (Voice-Transcription.md § Stage 1) on one
+frozen corpus: `vuc_t1_corpus.py` defines 40 identifier-heavy utterances in
+each of three contexts (call brief, review page, dictation), each with its
+expected identifiers and its context's prompt material (the brief's lines,
+the screen's OCR lines, the workspace vocabulary). The review page is
+`stt_prompt_bench.SCREENS` and `utterances()` themselves, imported, so its
+own-prompt condition can reproduce the STT prompt bench above (F8: exact
+WER 0.49, identifier recall 0.27). Every WAV's sha256, text, context and
+expected identifiers are in
+[corpora/vuc-t1-manifest.json](corpora/vuc-t1-manifest.json), committed
+before any run; the WAVs are in `~/vuc-work.noindex/t1/wavs`
+(`VUC_T1_WAVS`; `python3 vuc_t1_corpus.py --restore` re-makes them and
+checks their hashes).
+
+`vuc_t1_bench.py` runs each context under three conditions (no prompt, its
+own prompt, the next context's prompt) with stt_prompt_bench's scoring;
+`--dry-run` checks the corpus against the manifest and opens no connection,
+and a run refuses (exit 3) while voice-stt does not answer; it starts no
+service. Pre-registered threshold (approved 2026-11-22 by Zahary
+Karadjov): 40 utterances per context × 3, and the review page's own prompt
+within ±0.05 of F8's WER and recall. `check_vuc_t1_results.py` checks an
+export (exit 0: valid and F8 reproduced; 2: valid, F8 not reproduced).
+
+```sh
+./run.sh vuc-t1 --dry-run
+./run.sh vuc-t1 --repeat 3 --export results/<date>-m4-vuc-t1
+python3 check_vuc_t1_results.py results/<date>-m4-vuc-t1.json
+```
+
+Run on 2026-11-22 from m1-mini under its everyday load, after the operator
+restored voice-stt on gpu-server-002 (his Q1 answer of 2026-11-22): the
+review page's own prompt gives exact WER 0.486 and identifier recall 0.268,
+reproducing F8 (**PASS**); the call brief's own prompt cuts exact WER from
+0.555 to 0.344 and the dictation vocabulary from 0.451 to 0.216. Results:
+[results/2026-11-22-m1-mini-vuc-t1.md](results/2026-11-22-m1-mini-vuc-t1.md)
+(`check_vuc_t1_results.py results/2026-11-22-m1-mini-vuc-t1.json --host-mode m1-mini`).
+
+## End of input for a read-back (VUC-R2): everyday-use figures (2026-11-22)
+
+<!-- cspell:ignore endsil prereg -->
+
+Everyday-use figures: measured on m1-mini, the operator's desktop, under its
+everyday load (decided 2026-11-04 by Zahary Karadjov). Results:
+[results/2026-11-22-m1-mini-end-silence.md](results/2026-11-22-m1-mini-end-silence.md)
+(`check_end_silence_results.py`).
+
+A read-back comes at the end of the user's input: the surface's explicit
+end, or a silence of `end_silence_ms`, whichever comes first
+(`specs/Voice-Read-Back.md`, "When the Read-Back Comes").
+`end_silence_bench.py` measures the silence half with the conductor's own
+VAD: one `TurnDetector` in mode `off` per value (Silero, `stop_secs =
+end_silence_ms / 1000`), all fed the same 20 ms frames in real time. Two
+corpora: the 44-pause turn corpus above (regenerated: all 50 WAVs have the
+2026-11-05 export's sha256) and a 40-utterance dictation corpus of review
+feedback and task specifications with 80 thinking pauses of 1-3 s. Both, the
+metrics and the pick rule were pre-registered in `end_silence_prereg.json`
+before the run. Four runs (each corpus twice, every value at once), m1-mini's
+1-minute load 4.4-9.7, memory pressure warning, 41-46 % free, no guard pause.
+
+```bash
+python3 end_silence_bench.py make-corpus --freeze   # once, then commit end_silence_prereg.json
+python3 end_silence_bench.py run --stamp 20261122-m1-endsil --repeat 2
+python3 end_silence_bench.py export --stamp 20261122-m1-endsil --export results/2026-11-22-m1-mini-end-silence
+python3 check_end_silence_results.py results/2026-11-22-m1-mini-end-silence.json
+```
+
+(Run with the conductor venv's python; `LATENCY_CACHE` under a `.noindex`
+folder on m1-mini.)
+
+| end_silence_ms | turn: early read-backs (of 44) | dictation: early read-backs (of 80) | extra wait median [p10, p90] (s) |
+| -------------- | ------------------------------ | ----------------------------------- | -------------------------------- |
+| 1000           | 11                             | 80                                  | 1.01 [0.99, 1.06]                |
+| 1250           | 11                             | 65                                  | 1.27 [1.26, 1.32]                |
+| 1500           | 0                              | 64                                  | 1.53 [1.51, 1.58]                |
+| 1750           | 0                              | 52                                  | 1.79 [1.77, 1.83]                |
+| 2000           | 0                              | 48                                  | 2.02 [2.00, 2.07]                |
+| 2500           | 0                              | 32                                  | 2.53 [2.50, 2.57]                |
+| 3000           | 0                              | 16                                  | 3.04 [3.02, 3.09]                |
+
+- **Picked: `end_silence_ms = 1500`**, the smallest value with at most 1
+  early read-back over the 44 pauses (the pre-registered threshold, approved
+  2026-11-22 by Zahary Karadjov). The extra wait's median is the value
+  plus 0.01-0.04 s, its p90 the value plus 0.06-0.09 s.
+- The VAD hears more silence than was inserted: every 1200 ms pause still
+  ends the input at 1250 ms, and one 1000 ms dictation pause does too.
+- The dictation corpus disagrees at every value: at 1500 ms 64 of its 80
+  pauses end the input (every pause of 1.5 s or more), and even at 3000 ms
+  the 16 pauses of 3 s do. The silence rule alone does not serve dictation
+  with thinking pauses; the pick does not change.
+- Every count was identical in both runs of each corpus. The waits are the
+  turn corpus's; the dictation corpus's agree within 0.01 s (the export).
 
 ## Next
 

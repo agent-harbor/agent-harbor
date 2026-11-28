@@ -41,7 +41,7 @@ describe('TaskListItem handle line', () => {
 });
 
 /**
- * M12a (WebUI-PRD.md § Where the figures come from; WUI-AREQ1 exception): the session
+ * M12a (WebUI-PRD.md § Where the figures come from; WUI-AREQ1, a cost in subscription-equivalent dollars): the session
  * row shows the compact cost chip alone, the figure the Show real cost choice selects,
  * with no rate and no popup; a row without a chip shows no figure.
  */
@@ -92,7 +92,7 @@ describe('TaskListItem progress', () => {
   it('keeps a plain dot without progress', () => {
     render(() => <TaskListItem sessionId="s4" prompt="Plain" status="paused" />);
     const dot = screen.getByTestId('task-list-item-status-s4');
-    expect(dot.getAttribute('data-tone')).toBe('waiting');
+    expect(dot.getAttribute('data-tone')).toBe('paused');
     expect(dot.getAttribute('aria-label')).toBe('Paused');
     expect(dot.hasAttribute('data-fraction')).toBe(false);
     expect(dot.querySelector('[data-testid="progress-dot-wedge"]')).toBeNull();

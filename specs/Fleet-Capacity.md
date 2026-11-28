@@ -46,6 +46,10 @@ to be known before work is steered to it.
   backlog, and the economics of buying, renting and retiring capacity are the
   [Fleet Balance](Fleet-Balance/Fleet-Balance.md) suite (FBAL-AREQ1 to
   FBAL-AREQ6, operator, 2026-11-09).
+- Measuring the operator. The fourth capacity the balance compares, operator
+  capacity (proposed 2026-11-24), has its signals and verdict in
+  [Operator-Capacity.md](Fleet-Balance/Operator-Capacity.md), not here: this
+  spec's signals describe machines, quota and work.
 - Showing money. Quota is shown as fractions of windows and reset times, as in the
   [Account Limits Dashboard](Account-Limits-Dashboard.md), never as cost, on
   every surface of these signals. What the fleet costs, from the prices the
@@ -170,7 +174,8 @@ the running work) for `backlog-window` (default 2 hours). It names the bottlenec
 This signal covers only too much ready work. The opposite case, quota and
 executors idle for lack of ready work, is a backlog deficit in the
 [balance model](Fleet-Balance/Balance-Model.md#deficits), which compares the
-three resources in one unit for each capacity pool.
+three resources, and (proposed 2026-11-24) operator capacity, in one unit for
+each capacity pool.
 
 ## Delivery
 

@@ -264,6 +264,9 @@ fn build_viewer_session(
         has_native_view,
     );
     session.set_follower_split_mode(follower_split_mode);
+    // A contributed status row widget's plugin is told the session this
+    // viewer shows (`specs/Plugin-Framework.md` § Per-viewer slot content).
+    session.set_viewed_session(session_id.clone());
     // Session-Sharing M12: when attached to a live in-process follower, wire the
     // keystroke sink so keys typed on the native PTY-passthrough view are encoded
     // and forwarded to the remote agent's PTY (interactive shared session).

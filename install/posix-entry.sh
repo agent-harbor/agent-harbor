@@ -93,7 +93,23 @@ ah_entry_install_bash() {
   fi
 }
 
+# ah_entry_refuse_windows: on Windows, under Git Bash (MINGW*), MSYS2 (MSYS*)
+# or Cygwin (CYGWIN*), stop before any change and name the PowerShell installer
+# (specs/Packaging.md, Windows Install Script), whatever the arguments. These
+# shells have bash, curl and sh, so without this the installer would go on to
+# probe for a Linux distribution that is not there.
+ah_entry_refuse_windows() {
+  case "$(uname -s 2>/dev/null)" in
+  MINGW* | MSYS* | CYGWIN*) ;;
+  *) return 0 ;;
+  esac
+  ah_entry_say "This installer is for Linux and macOS. Nothing was changed."
+  ah_entry_say "On Windows, run in PowerShell: irm https://install.agent-harbor.com/windows | iex"
+  exit 1
+}
+
 ah_entry_main() {
+  ah_entry_refuse_windows
   ah_yes="false"
   ah_dry="false"
   if [ "${NO_CONFIRM:-}" = "true" ]; then ah_yes="true"; fi

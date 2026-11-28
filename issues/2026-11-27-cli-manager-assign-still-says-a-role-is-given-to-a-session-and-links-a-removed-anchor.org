@@ -1,0 +1,33 @@
+#+TITLE: CLI/manager.md still says a manager role is given to a session, and links an anchor that no longer exists
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: agent-harbor =agents= 800af2ad17, =specs/CLI/manager.md= § ah manager assign / list / retire
+  :area: specs/CLI/manager.md; specs/Manager-Agent.md § Manager Roles
+  :END:
+
+* Observed
+
+  =specs/CLI/manager.md= says "A manager role is given to an ordinary
+  session" and links
+  =../Manager-Agent.md#a-role-is-something-a-session-is-given=. The
+  synopsis is =ah manager assign <SESSION_ID>=, and its description
+  records the assignment "on the session". Manager-Agent.md has no such
+  anchor. Its § Manager Roles records the operator's decision of
+  2026-11-17: "a manager role belongs to the workspace's configured
+  Manager, its configuration entry and its journal, not to a session", and
+  "=ah manager assign= and =ah manager retire= edit the configuration".
+
+* Expected
+
+  The CLI reference matches the 2026-11-17 decision: assign and retire
+  name a configured Manager and edit its configuration, and the link
+  points at § A role belongs to the configured Manager.
+
+* Evidence
+
+  - =grep -n 'a-role-is-something' specs/Manager-Agent.md= finds nothing.
+  - =specs/Manager-Agent.md= § Manager Roles, first paragraph, and
+    § A role belongs to the configured Manager.

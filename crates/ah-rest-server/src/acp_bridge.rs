@@ -45,7 +45,10 @@ use crate::acp_client::{RestAcpClient, RestAcpClientConfig, SessionNotificationH
 use crate::models::SessionStore;
 use agent_client_protocol as acp;
 use ah_domain_types::AcpLaunchCommand;
-use ah_domain_types::session_supervision::{ProcessTermination, TerminalObservation};
+use ah_domain_types::session_supervision::{
+    ProcessTermination, TerminalObservation, ZERO_EXIT_WITHOUT_PROOF_REASON,
+    ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST,
+};
 use ah_recovery_capability::{SupervisedExecutionEnd, judge_execution_end};
 use ah_rest_api_contract::{
     AwaitingInputKind, SessionEvent, SessionFileEditEvent, SessionLogLevel, SessionStatus,
@@ -115,10 +118,21 @@ pub struct AcpSupervision {
 /// Session-Activity-States.md § States, kind (b)): the bridge parks the
 /// session with the awaiting-input pair when the turn ends and keeps the
 /// agent running, and the turn end has no part in `wire_status`.
+///
+/// A supervised session's exit 0 is a wait for the manager too (SS-15,
+/// operator decision 2026-11-23): `waits_for_manager` is set, and the bridge
+/// parks the session awaiting input with the reason
+/// [`ZERO_EXIT_WITHOUT_PROOF_REASON`] and publishes it `interrupted`, never
+/// `completed`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcpExecutionEnd {
     /// The status published for the session.
     pub wire_status: SessionStatus,
+    /// Whether the end is a supervised session's exit 0 without a completion
+    /// proof, which waits for the manager or the operator (SS-15): the
+    /// bridge publishes the awaiting-input pair under
+    /// [`ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST`] before `wire_status`.
+    pub waits_for_manager: bool,
     /// The exit code reported through [`AcpAgentHandle::wait_for_exit`]
     /// (`-1` when none was observed).
     pub exit_code: i32,
@@ -154,8 +168,15 @@ impl AcpExecutionEnd {
 /// - a requested stop publishes `stopped`: someone decided the session stops
 ///   (Session-Activity-States.md § A stop or a lost execution does not end a
 ///   session). It is dormant, so a turn end's wait outlives it;
-/// - otherwise exit code 0 publishes `completed`, the bridge's long-standing
-///   rule for an exit that is not otherwise classified;
+/// - otherwise exit code 0 of a supervised session is a wait for the
+///   manager (SS-15, operator decision 2026-11-23): no ACP session completes
+///   by itself (SS-16), so it publishes `interrupted`, the dormant status
+///   nobody decided, under which the awaiting-input pair the bridge
+///   publishes before it stays open (as SS-11 publishes a turn end's later
+///   exit); `waits_for_manager` is set;
+/// - exit code 0 of an unsupervised session publishes `completed`, the
+///   bridge's long-standing rule for an exit that is not otherwise
+///   classified;
 /// - a non-zero exit or a death by a signal the bridge reaped (`termination`
 ///   is set) publishes `interrupted`: a lost execution that nobody decided,
 ///   which is dormant, so a turn end's wait outlives it, whether or not a
@@ -177,8 +198,13 @@ pub fn classify_acp_execution_end(
     stop_requested: bool,
     supervision: Option<&AcpSupervision>,
 ) -> AcpExecutionEnd {
+    let waits_for_manager = !stop_requested && exit_code == 0 && supervision.is_some();
     let wire_status = if stop_requested {
         SessionStatus::Stopped
+    } else if waits_for_manager {
+        // SS-15: never `completed`; dormant, so the wait for the manager the
+        // bridge parks the session in outlives the execution's end.
+        SessionStatus::Interrupted
     } else if exit_code == 0 {
         SessionStatus::Completed
     } else if termination.is_some() {
@@ -216,6 +242,7 @@ pub fn classify_acp_execution_end(
         .unwrap_or_default();
     AcpExecutionEnd {
         wire_status,
+        waits_for_manager,
         exit_code,
         observations,
         supervised,
@@ -968,11 +995,12 @@ impl AcpBridge {
             client.unregister_session(&session_id).await;
 
             // Emit the session's status (`classify_acp_execution_end`): a
-            // requested stop is `stopped`, an exit 0 `completed`, a reaped
-            // non-zero exit or signal death `interrupted`, an end with no
-            // observed status `failed`; a turn end plays no part (SS-11). A supervised
-            // session's obligation is judged apart from it and stays open on
-            // every one of them (§8).
+            // requested stop is `stopped`, an exit 0 `completed` (a
+            // supervised session's: a wait for the manager, `interrupted`,
+            // SS-15), a reaped non-zero exit or signal death `interrupted`,
+            // an end with no observed status `failed`; a turn end plays no
+            // part (SS-11). A supervised session's obligation is judged apart
+            // from it and stays open on every one of them (§8).
             let end = classify_acp_execution_end(
                 stop_reason.as_deref(),
                 termination,
@@ -991,6 +1019,30 @@ impl AcpBridge {
                 );
             }
 
+            if end.waits_for_manager {
+                // SS-15: the session waits for the manager or the operator,
+                // with an inbox item that says why. The reason is also the
+                // `interrupted` session's failure reason.
+                let now = chrono::Utc::now().timestamp_millis() as u64;
+                let mut events = vec![SessionEvent::error(
+                    ZERO_EXIT_WITHOUT_PROOF_REASON.to_string(),
+                    now,
+                )];
+                events.extend(SessionEvent::awaiting_input_pair(
+                    ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST,
+                    AwaitingInputKind::TurnEnded,
+                    now,
+                ));
+                for event in events {
+                    if let Err(e) = session_store.add_session_event(&session_id, event).await {
+                        warn!(
+                            session_id = %session_id,
+                            error = %e,
+                            "Failed to record the wait of an exit 0 without a completion proof"
+                        );
+                    }
+                }
+            }
             let _ = session_store
                 .add_session_event(
                     &session_id,
@@ -1823,6 +1875,7 @@ mod tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            origin_front_end: None,
             allowed_tools: None,
         };
 
@@ -2148,6 +2201,65 @@ mod tests {
                 signal: "acp:session/prompt stopReason=end_turn".to_string(),
             }]
         );
+    }
+
+    /// SS-15 (operator decision 2026-11-23): a supervised session's exit 0
+    /// without a completion proof is a wait for the manager. It is published
+    /// `interrupted` with `waits_for_manager`, never `completed`, and its
+    /// judged evidence keeps the obligation open as a wait for the operator.
+    /// An unsupervised session keeps the bridge's `completed`, and a stop,
+    /// a non-zero exit and an unobserved end are classified as before.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_supervised_exit_0_waits_for_the_manager() {
+        let revision = ah_recovery_capability::registry()
+            .classification(
+                ah_domain_types::AgentSoftware::Claude,
+                ah_recovery_capability::Backend::AcpAdapter,
+            )
+            .expect("the registry classifies the Claude ACP adapter")
+            .revision_id();
+        let supervision = AcpSupervision {
+            capability_revision: revision,
+        };
+        let exit_0 = Some(ProcessTermination::Exited { code: 0 });
+        for stop_reason in [None, Some("end_turn")] {
+            let end = classify_acp_execution_end(stop_reason, exit_0, 0, false, Some(&supervision));
+            assert_eq!(end.wire_status, SessionStatus::Interrupted);
+            assert!(end.waits_for_manager, "{stop_reason:?}");
+            assert!(!end.obligation_may_close());
+            let exit = end.supervised.last().expect("the exit is judged");
+            let class = exit.evidence.as_ref().map(|evidence| evidence.class());
+            assert_eq!(
+                class,
+                Some(ah_domain_types::RecoveryEvidenceClass::ZeroExitWithoutProof)
+            );
+            assert!(class.is_some_and(|class| class.waits_for_operator()));
+
+            let unsupervised = classify_acp_execution_end(stop_reason, exit_0, 0, false, None);
+            assert_eq!(unsupervised.wire_status, SessionStatus::Completed);
+            assert!(!unsupervised.waits_for_manager);
+
+            let stopped =
+                classify_acp_execution_end(stop_reason, exit_0, 0, true, Some(&supervision));
+            assert_eq!(stopped.wire_status, SessionStatus::Stopped);
+            assert!(!stopped.waits_for_manager);
+
+            let crashed = classify_acp_execution_end(
+                stop_reason,
+                Some(ProcessTermination::Exited { code: 3 }),
+                3,
+                false,
+                Some(&supervision),
+            );
+            assert_eq!(crashed.wire_status, SessionStatus::Interrupted);
+            assert!(!crashed.waits_for_manager);
+
+            let unobserved =
+                classify_acp_execution_end(stop_reason, None, -1, false, Some(&supervision));
+            assert_eq!(unobserved.wire_status, SessionStatus::Failed);
+            assert!(!unobserved.waits_for_manager);
+        }
     }
 
     #[tokio::test]

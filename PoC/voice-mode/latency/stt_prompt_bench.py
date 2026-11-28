@@ -349,8 +349,9 @@ def wilcoxon_p(diffs: list[float]) -> float:
     return min(1.0, extreme / 2 ** n)
 
 
-def bootstrap_ci(n: int, stat, draws: int = BOOTSTRAP, seed: int = SEED) -> list[float]:
+def bootstrap_ci(n: int, stat, draws: int | None = None, seed: int = SEED) -> list[float]:
     """95 % percentile interval of stat(indices) over `draws` resamples of range(n)."""
+    draws = BOOTSTRAP if draws is None else draws
     rng = random.Random(seed)
     vals = sorted(stat([rng.randrange(n) for _ in range(n)]) for _ in range(draws))
     return [round(vals[int(0.025 * draws)], 4), round(vals[int(0.975 * draws) - 1], 4)]
@@ -363,33 +364,38 @@ def corpus(scores: list[dict], edits_key: str, ref_key: str, idx=None) -> float:
     return e / r if r else 0.0
 
 
-def summarize(records: list[dict]) -> dict:
-    """WER per condition and paired against `none`, from each record's round-1 transcript."""
-    utts = utterances()
+def summarize(records: list[dict], utts: list[dict] | None = None, conditions: tuple = CONDITIONS,
+              draws: int | None = None) -> dict:
+    """WER per condition and paired against the first condition (`none`), from
+    each record's round-1 transcript. `utts`, `conditions` and `draws` default
+    to this bench's own (utterances(), CONDITIONS, BOOTSTRAP); vuc_t1_bench.py
+    passes its contexts' utterances and conditions."""
+    utts = utterances() if utts is None else utts
     by = {(r["id"], r["condition"]): r for r in records}
-    scores = {c: [by[(u["id"], c)]["score"] for u in utts] for c in CONDITIONS}
+    scores = {c: [by[(u["id"], c)]["score"] for u in utts] for c in conditions}
     n = len(utts)
     out: dict = {"utterances": n, "conditions": {}, "paired": {}}
-    for c in CONDITIONS:
+    for c in conditions:
         s = scores[c]
         ids = sum(x["ids"] for x in s)
         out["conditions"][c] = {
             "wer_exact": round(corpus(s, "edits_exact", "ref_exact"), 4),
-            "wer_exact_ci95": bootstrap_ci(n, lambda idx, s=s: corpus(s, "edits_exact", "ref_exact", idx)),
+            "wer_exact_ci95": bootstrap_ci(n, lambda idx, s=s: corpus(s, "edits_exact", "ref_exact", idx), draws),
             "wer_words": round(corpus(s, "edits_words", "ref_words"), 4),
-            "wer_words_ci95": bootstrap_ci(n, lambda idx, s=s: corpus(s, "edits_words", "ref_words", idx)),
+            "wer_words_ci95": bootstrap_ci(n, lambda idx, s=s: corpus(s, "edits_words", "ref_words", idx), draws),
             "identifier_recall": round(sum(x["ids_hit"] for x in s) / ids, 4) if ids else None,
             "identifiers": ids,
             "perfect_utterances": sum(1 for x in s if x["edits_exact"] == 0),
         }
-    base = scores["none"]
-    for c in CONDITIONS[1:]:
+    base = scores[conditions[0]]
+    for c in conditions[1:]:
         s = scores[c]
         for metric, ek, rk in (("exact", "edits_exact", "ref_exact"), ("words", "edits_words", "ref_words")):
             diffs = [s[i][ek] - base[i][ek] for i in range(n)]
-            out["paired"][f"{c}-none {metric}"] = {
+            out["paired"][f"{c}-{conditions[0]} {metric}"] = {
                 "wer_difference": round(corpus(s, ek, rk) - corpus(base, ek, rk), 4),
-                "ci95": bootstrap_ci(n, lambda idx, s=s, ek=ek, rk=rk: corpus(s, ek, rk, idx) - corpus(base, ek, rk, idx)),
+                "ci95": bootstrap_ci(n, lambda idx, s=s, ek=ek, rk=rk: corpus(s, ek, rk, idx) - corpus(base, ek, rk, idx),
+                                     draws),
                 "better": sum(1 for d in diffs if d < 0), "worse": sum(1 for d in diffs if d > 0),
                 "same": sum(1 for d in diffs if d == 0),
                 "wilcoxon_p": round(wilcoxon_p(diffs), 6),
@@ -397,23 +403,23 @@ def summarize(records: list[dict]) -> dict:
     return out
 
 
-def alternating_plan(utts: list[dict], rng: random.Random) -> list[tuple[str, str]]:
+def alternating_plan(utts: list[dict], rng: random.Random, conditions: tuple = CONDITIONS) -> list[tuple[str, str]]:
     """m1-mini mode's request order for one round: the utterances in a
     shuffled order, each with its three conditions back to back, the first
     condition rotating from one utterance to the next."""
     ids = [u["id"] for u in utts]
     rng.shuffle(ids)
-    n = len(CONDITIONS)
-    return [(uid, CONDITIONS[(i + j) % n]) for i, uid in enumerate(ids) for j in range(n)]
+    n = len(conditions)
+    return [(uid, conditions[(i + j) % n]) for i, uid in enumerate(ids) for j in range(n)]
 
 
-def alternation_problems(records: list[dict], rounds: int) -> list[str]:
+def alternation_problems(records: list[dict], rounds: int, conditions: tuple = CONDITIONS) -> list[str]:
     """Why the requests of each round were not made in alternating_plan's shape
     (from each request's `seq`): every run of len(CONDITIONS) consecutive
     requests is one utterance under every condition, and each condition comes
     first in a share of those runs."""
     problems = []
-    n = len(CONDITIONS)
+    n = len(conditions)
     for rnd in range(1, rounds + 1):
         reqs = sorted(((q.get("seq"), rec["id"], rec["condition"]) for rec in records
                        for q in rec.get("requests") or [] if q.get("round") == rnd),
@@ -421,10 +427,10 @@ def alternation_problems(records: list[dict], rounds: int) -> list[str]:
         if any(q[0] is None for q in reqs) or [q[0] for q in reqs] != list(range(len(reqs))):
             problems.append(f"round {rnd}: requests without a complete seq 0..{len(reqs) - 1}")
             continue
-        firsts = {c: 0 for c in CONDITIONS}
+        firsts = {c: 0 for c in conditions}
         for i in range(0, len(reqs), n):
             group = reqs[i:i + n]
-            if len({g[1] for g in group}) != 1 or sorted(g[2] for g in group) != sorted(CONDITIONS):
+            if len({g[1] for g in group}) != 1 or sorted(g[2] for g in group) != sorted(conditions):
                 problems.append(f"round {rnd}: requests {i}-{i + n - 1} are not one utterance under every condition")
                 break
             firsts[group[0][2]] += 1

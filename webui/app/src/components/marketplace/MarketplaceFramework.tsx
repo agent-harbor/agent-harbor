@@ -41,10 +41,19 @@ function pieceSummary(extra: MarketplaceExtraSummary): {
   return { agent, ui };
 }
 
-export function MarketplaceFramework() {
-  const [catalog, { mutate: mutateCatalog }] = createResource(() => apiClient.browseMarketplace());
+/** The Extras calls the framework makes. */
+export type MarketplaceApi = Pick<
+  typeof apiClient,
+  'browseMarketplace' | 'listExtras' | 'addExtra' | 'setExtraDefaults' | 'reloadConfig'
+>;
+
+export function MarketplaceFramework(props: { api?: MarketplaceApi } = {}) {
+  const api: MarketplaceApi = props.api ?? apiClient;
+  const [catalog, { mutate: mutateCatalog, refetch: refetchCatalog }] = createResource(() =>
+    api.browseMarketplace(),
+  );
   const [effective, { refetch: refetchEffective }] = createResource<ExtrasListResponse>(() =>
-    apiClient.listExtras(),
+    api.listExtras(),
   );
   const [scope, setScope] = createSignal<ExtraOptionsScope>('org');
   const [busy, setBusy] = createSignal<string | null>(null);
@@ -63,9 +72,9 @@ export function MarketplaceFramework() {
     setError(null);
     try {
       // One install path — POST /api/v1/extras lands agent pieces + [[ui_plugins]].
-      await apiClient.addExtra({ name: extra.name });
+      await api.addExtra({ name: extra.name });
       // Enablement is recorded by adding the Extra to the scope's enabled set.
-      await apiClient.setExtraDefaults({
+      await api.setExtraDefaults({
         scope: scope(),
         add: [{ name: extra.name }],
       });
@@ -85,7 +94,7 @@ export function MarketplaceFramework() {
     setReloading(true);
     setError(null);
     try {
-      const result = await apiClient.reloadConfig({ subsystems: ['marketplace'] });
+      const result = await api.reloadConfig({ subsystems: ['marketplace'] });
       const market = result.subsystems.marketplace;
       if (market) {
         // Reflect the reloaded offered catalog in browse (EX15 → the browse
@@ -119,7 +128,7 @@ export function MarketplaceFramework() {
     <div class="mx-auto max-w-5xl space-y-6 px-4 py-6" data-testid="marketplace-framework">
       <div class="flex items-center justify-between">
         <div>
-          <h1 class="text-2xl font-bold text-heading">Marketplace</h1>
+          <h1 class="text-xl font-semibold text-heading">Marketplace</h1>
           <p class="mt-1 text-sm text-secondary">
             Browse the offered catalog and install an Extra in-product. Installing lands the Extra's
             agent pieces and its workspace UI surfaces under the one install path.
@@ -163,83 +172,106 @@ export function MarketplaceFramework() {
         fallback={<p class="text-sm text-secondary">Loading catalog…</p>}
       >
         <Show
-          when={(catalog()?.extras?.length ?? 0) > 0}
-          fallback={<p class="text-sm text-secondary">No Extras offered.</p>}
+          when={!catalog.error}
+          fallback={
+            <div
+              role="alert"
+              class="flex items-center gap-3 text-sm text-status-error-text"
+              data-testid="marketplace-catalog-error"
+            >
+              <span>
+                The catalog could not be read:{' '}
+                {catalog.error instanceof Error ? catalog.error.message : String(catalog.error)}
+              </span>
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                onClick={() => void refetchCatalog()}
+              >
+                Retry
+              </button>
+            </div>
+          }
         >
-          <div class="space-y-3" data-testid="marketplace-catalog">
-            <For each={catalog()?.extras ?? []}>
-              {extra => {
-                const pieces = pieceSummary(extra);
-                return (
-                  <div class="rounded-xl border border-default bg-surface-overlay p-4">
-                    <div class="flex items-start justify-between gap-4">
-                      <div>
-                        <div class="flex items-center gap-2">
-                          <p class="text-sm font-medium text-heading">
-                            {extra.title ?? extra.name}
-                          </p>
-                          <span class="rounded-full bg-surface-hover px-2 py-0.5 text-xs text-secondary">
-                            v{extra.latestVersion}
-                          </span>
-                          <Show when={extra.privileged}>
-                            <span class="rounded-full bg-warning/20 px-2 py-0.5 text-xs text-warning">
-                              privileged
+          <Show
+            when={(catalog()?.extras?.length ?? 0) > 0}
+            fallback={<p class="text-sm text-secondary">No Extras offered.</p>}
+          >
+            <div class="space-y-3" data-testid="marketplace-catalog">
+              <For each={catalog()?.extras ?? []}>
+                {extra => {
+                  const pieces = pieceSummary(extra);
+                  return (
+                    <div class="rounded-xl border border-default bg-surface-overlay p-4">
+                      <div class="flex items-start justify-between gap-4">
+                        <div>
+                          <div class="flex items-center gap-2">
+                            <p class="text-sm font-medium text-heading">
+                              {extra.title ?? extra.name}
+                            </p>
+                            <span class="rounded-full bg-surface-hover px-2 py-0.5 text-xs text-secondary">
+                              v{extra.latestVersion}
                             </span>
+                            <Show when={extra.privileged}>
+                              <span class="rounded-full bg-warning/20 px-2 py-0.5 text-xs text-warning">
+                                privileged
+                              </span>
+                            </Show>
+                          </div>
+                          <p class="mt-1 text-xs text-secondary">{extra.description}</p>
+                          <div
+                            class="mt-2 flex flex-wrap gap-1.5"
+                            data-testid={`pieces-${extra.name}`}
+                          >
+                            <For each={pieces.agent}>
+                              {p => (
+                                <span class="rounded bg-brand/15 px-1.5 py-0.5 text-[11px] text-brand">
+                                  {p}
+                                </span>
+                              )}
+                            </For>
+                            <For each={pieces.ui}>
+                              {p => (
+                                <span
+                                  class="rounded bg-accent/15 px-1.5 py-0.5 text-[11px] text-accent"
+                                  data-testid={`ui-plugin-${extra.name}`}
+                                >
+                                  ui: {p}
+                                </span>
+                              )}
+                            </For>
+                          </div>
+                        </div>
+                        <div class="shrink-0">
+                          <Show
+                            when={!isInEffective(extra.name)}
+                            fallback={
+                              <span
+                                class="rounded-full bg-brand/20 px-3 py-1 text-xs text-brand"
+                                data-testid={`installed-${extra.name}`}
+                              >
+                                installed
+                              </span>
+                            }
+                          >
+                            <button
+                              type="button"
+                              disabled={busy() === extra.name}
+                              onClick={() => void handleInstall(extra)}
+                              aria-label={`Install ${extra.name}`}
+                              class="rounded-lg border border-brand/50 bg-brand/20 px-4 py-1.5 text-sm font-medium text-brand transition-colors hover:bg-brand/30 disabled:opacity-50"
+                            >
+                              {busy() === extra.name ? 'Installing…' : 'Install'}
+                            </button>
                           </Show>
                         </div>
-                        <p class="mt-1 text-xs text-secondary">{extra.description}</p>
-                        <div
-                          class="mt-2 flex flex-wrap gap-1.5"
-                          data-testid={`pieces-${extra.name}`}
-                        >
-                          <For each={pieces.agent}>
-                            {p => (
-                              <span class="rounded bg-brand/15 px-1.5 py-0.5 text-[11px] text-brand">
-                                {p}
-                              </span>
-                            )}
-                          </For>
-                          <For each={pieces.ui}>
-                            {p => (
-                              <span
-                                class="rounded bg-accent/15 px-1.5 py-0.5 text-[11px] text-accent"
-                                data-testid={`ui-plugin-${extra.name}`}
-                              >
-                                ui: {p}
-                              </span>
-                            )}
-                          </For>
-                        </div>
-                      </div>
-                      <div class="shrink-0">
-                        <Show
-                          when={!isInEffective(extra.name)}
-                          fallback={
-                            <span
-                              class="rounded-full bg-brand/20 px-3 py-1 text-xs text-brand"
-                              data-testid={`installed-${extra.name}`}
-                            >
-                              installed
-                            </span>
-                          }
-                        >
-                          <button
-                            type="button"
-                            disabled={busy() === extra.name}
-                            onClick={() => void handleInstall(extra)}
-                            aria-label={`Install ${extra.name}`}
-                            class="rounded-lg border border-brand/50 bg-brand/20 px-4 py-1.5 text-sm font-medium text-brand transition-colors hover:bg-brand/30 disabled:opacity-50"
-                          >
-                            {busy() === extra.name ? 'Installing…' : 'Install'}
-                          </button>
-                        </Show>
                       </div>
                     </div>
-                  </div>
-                );
-              }}
-            </For>
-          </div>
+                  );
+                }}
+              </For>
+            </div>
+          </Show>
         </Show>
       </Show>
 

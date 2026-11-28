@@ -534,6 +534,7 @@ fn feed_spec(role: ManagerFeedRole, state_dir: &Path) -> ManagerFeedSpec {
         state_dir: state_dir.to_path_buf(),
         fork_margin_blocks: ah_domain_types::manager_feed::DEFAULT_FORK_MARGIN_BLOCKS,
         never_warm: false,
+        seed: None,
     }
 }
 

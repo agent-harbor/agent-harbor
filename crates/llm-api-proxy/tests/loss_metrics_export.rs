@@ -258,6 +258,7 @@ fn exposition(loss: LossStatus, accounts: Vec<AccountStatus>, now_ms: i64) -> St
         // LSM4's cold-cache counters: not under test here, and empty counters
         // render nothing, so the ULL families are read unchanged.
         cold_cache_loss: Default::default(),
+        usage: Default::default(),
         loss,
         // EWS11's selection counters: not under test here.
         selection: Default::default(),
@@ -1130,4 +1131,297 @@ async fn test_a_growing_fleet_keeps_its_series_and_the_bound() {
             == 12),
         "the accounts of the first scrape lost or gained series"
     );
+}
+
+// ---------------------------------------------------------------------------
+// LSM2b: the proxy's history read against the real hub
+// ---------------------------------------------------------------------------
+
+/// The real Agent Harbor server, in process, configured as the fleet's hub
+/// is: single-user, with REST authentication (an owner API key and a session
+/// secret). Service tokens are minted over its real HTTP route.
+struct Hub {
+    harness: ah_rest_server::test_harness::rest_harness::RestHarness,
+    owner_key: String,
+}
+
+impl Hub {
+    async fn start() -> Self {
+        let owner_key = format!("owner-key-{}", uuid::Uuid::new_v4().simple());
+        let config = ah_rest_server::ServerConfig {
+            bind_addr: "127.0.0.1:0".parse().expect("bind addr"),
+            api_key: Some(owner_key.clone()),
+            api_keys: Some(std::collections::HashMap::new()),
+            jwt_secret: Some(format!("session-secret-{}", uuid::Uuid::new_v4().simple())),
+            deployment_mode: ah_rest_server::config::DeploymentMode::SingleUser,
+            acp: ah_rest_server::config::AcpConfig {
+                enabled: false,
+                bind_addr: "127.0.0.1:0".parse().expect("acp addr"),
+                ..ah_rest_server::config::AcpConfig::default()
+            },
+            ..ah_rest_server::ServerConfig::default()
+        };
+        let harness = ah_rest_server::test_harness::rest_harness::RestHarness::start_with_config(
+            Arc::new(ah_rest_server::test_harness::test_controller::TestTaskController::new()),
+            config,
+        )
+        .await;
+        Self { harness, owner_key }
+    }
+
+    fn url(&self) -> String {
+        self.harness.rest_url.clone()
+    }
+
+    /// `ah servers proxy service-token mint --scope …` over HTTP: the status
+    /// and the token (empty when refused).
+    async fn mint(&self, scopes: &[&str]) -> (u16, String) {
+        let response = reqwest::Client::new()
+            .post(format!("{}/api/v1/llm-proxy/service-tokens", self.url()))
+            .header("authorization", format!("ApiKey {}", self.owner_key))
+            .json(&serde_json::json!({ "name": "lsm2b-proxy", "scopes": scopes }))
+            .send()
+            .await
+            .expect("mint request");
+        let status = response.status().as_u16();
+        let body: serde_json::Value = response.json().await.unwrap_or_default();
+        (
+            status,
+            body["token"].as_str().unwrap_or_default().to_string(),
+        )
+    }
+
+    /// A GET of `path` with the service token: the status.
+    async fn get_status(&self, path: &str, token: &str) -> u16 {
+        reqwest::Client::new()
+            .get(format!("{}{path}", self.url()))
+            .header("authorization", format!("Bearer {token}"))
+            .send()
+            .await
+            .expect("get")
+            .status()
+            .as_u16()
+    }
+}
+
+/// The proxy's own client for `token`, as `serve-remote` builds it.
+fn proxy_client(hub: &Hub, token: &str) -> Arc<llm_api_proxy::remote::ServerClient> {
+    Arc::new(
+        llm_api_proxy::remote::ServerClient::without_connection_reuse(
+            &hub.url(),
+            llm_api_proxy::remote::ServiceToken::new(token).expect("service token"),
+            None,
+            std::time::Duration::from_secs(5),
+        )
+        .expect("server client"),
+    )
+}
+
+const HUB_ACCOUNT: &str = "claude:account-A";
+
+/// One weekly reading of [`HUB_ACCOUNT`] as the proxy reports it.
+fn weekly_reading(
+    local_seq: i64,
+    observed_at_ms: i64,
+    used_percent: f64,
+    reset_at_ms: i64,
+) -> ah_rest_api_contract::AccountLimitObservationUpload {
+    ah_rest_api_contract::AccountLimitObservationUpload {
+        observation_id: ah_account_limits::ObservationId::generate(observed_at_ms)
+            .as_str()
+            .to_string(),
+        local_seq,
+        account_id: HUB_ACCOUNT.to_string(),
+        agent: "claude".to_string(),
+        limit_provider: "anthropic".to_string(),
+        window_kind: "weekly".to_string(),
+        scope: String::new(),
+        label: None,
+        used_percent: Some(used_percent),
+        used: None,
+        limit_value: None,
+        unit: None,
+        status: "ok".to_string(),
+        reset_at_ms: Some(reset_at_ms),
+        window_seconds: Some(WEEK_MS / 1000),
+        observed_at_raw_ms: observed_at_ms,
+        reset_basis: "absolute".to_string(),
+        source: "proxy_header".to_string(),
+        source_detail: Some("anthropic-ratelimit-unified".to_string()),
+    }
+}
+
+/// Report, through the proxy's real ingest poster, a weekly window that
+/// ended an hour ago at 40% used, and the first reading of the next one.
+async fn report_a_rollover(client: &llm_api_proxy::remote::ServerClient, now_ms: i64) {
+    use llm_api_proxy::account_limits::{IngestAnswer, IngestPoster as _};
+    let ended_at = now_ms - HOUR_MS;
+    let batch = ah_rest_api_contract::AccountLimitObservationsBatch {
+        sent_at_ms: now_ms,
+        observations: vec![
+            weekly_reading(1, now_ms - 2 * HOUR_MS, 40.0, ended_at),
+            weekly_reading(2, now_ms - HOUR_MS / 2, 5.0, ended_at + WEEK_MS),
+        ],
+        refreshed: Vec::new(),
+        facts: Vec::new(),
+        roster: None,
+        device_status: None,
+        bindings: Vec::new(),
+    };
+    let answer = client.post(&batch).await.expect("post the readings");
+    assert!(
+        matches!(answer, IngestAnswer::Acked(_)),
+        "the hub did not store the readings: {answer:?}"
+    );
+}
+
+/// The account the proxy knows, with the weekly window it observed.
+fn hub_account(now_ms: i64) -> AccountStatus {
+    let mut account = weekly_account("account-A", now_ms);
+    account.agent = "claude".to_string();
+    account
+}
+
+/// LSM2b, the reproduction: a proxy service token without the read scope
+/// (`account-limits:write` only, all the CLI could mint before LSM2b) is
+/// refused the history read by the real hub, so the exporter skips every
+/// window and serves the two families with no series. The write itself is
+/// accepted, which shows the token is otherwise valid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_a_write_only_proxy_token_is_refused_the_history_read() {
+    let hub = Hub::start().await;
+    let (status, token) = hub.mint(&["account-limits:write"]).await;
+    assert_eq!(status, 201, "mint a write-only service token");
+    let client = proxy_client(&hub, &token);
+    let now_ms = Utc::now().timestamp_millis();
+    report_a_rollover(&client, now_ms).await;
+
+    let refused = client
+        .history(HUB_ACCOUNT, "weekly")
+        .await
+        .expect_err("a write-only token must not read the history");
+    let message = format!("{refused:#}");
+    assert!(
+        message.contains("HTTP 401") || message.contains("HTTP 403"),
+        "refused for the wrong reason: {message}"
+    );
+
+    let feed = LossFeed::default();
+    assert!(feed.set_history_source(client.clone()));
+    let accounts = vec![hub_account(now_ms)];
+    let loss = feed
+        .collect(&LossInputs {
+            accounts: &accounts,
+            health: &[],
+            now_ms,
+        })
+        .await;
+    let found = samples(&exposition(loss, accounts, now_ms));
+    assert!(found.is_empty(), "series from a refused read: {found:?}");
+}
+
+/// LSM2b: a proxy service token minted with `account-limits:read` reads the
+/// hub's history through the proxy's real `ServerClient`, and the exporter
+/// fills both families from it: the weekly window that ended at 40% used is
+/// one loss of 0.60.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_a_read_scoped_proxy_token_fills_the_loss_counters_from_the_hub() {
+    let hub = Hub::start().await;
+    let (status, token) = hub.mint(&["account-limits:write", "account-limits:read"]).await;
+    assert_eq!(status, 201, "mint a service token with the read scope");
+    let client = proxy_client(&hub, &token);
+    let now_ms = Utc::now().timestamp_millis();
+    report_a_rollover(&client, now_ms).await;
+
+    let history = client.history(HUB_ACCOUNT, "weekly").await.expect("read the history");
+    // Vacuity guard: the hub answers the two readings just reported, so the
+    // counters below come from the hub and not from an empty read.
+    assert_eq!(history.rows.len(), 2, "{history:?}");
+
+    let feed = LossFeed::default();
+    assert!(feed.set_history_source(client.clone()));
+    let accounts = vec![hub_account(now_ms)];
+    let loss = feed
+        .collect(&LossInputs {
+            accounts: &accounts,
+            health: &[],
+            now_ms,
+        })
+        .await;
+    let found = samples(&exposition(loss, accounts, now_ms));
+    let value = |family: &str, label: &str, wanted: &str| {
+        found
+            .iter()
+            .filter(|(name, labels, _)| {
+                name == family
+                    && labels.get("account").map(String::as_str) == Some("account-A")
+                    && labels.get("window").map(String::as_str) == Some("weekly")
+                    && labels.get(label).map(String::as_str) == Some(wanted)
+            })
+            .map(|(_, _, value)| *value)
+            .sum::<f64>()
+    };
+    assert_eq!(value(ULL_FAMILIES[1], "outcome", "loss"), 1.0, "{found:?}");
+    let ratio = value(ULL_FAMILIES[0], "cause", "expired");
+    assert!(
+        (ratio - 0.60).abs() < 1e-9,
+        "unspent share {ratio}: {found:?}"
+    );
+}
+
+/// LSM2b: the read scope opens the history route and nothing else. The same
+/// token is refused the other account-limits reads (the list, one account),
+/// the credential registry's reads, and the ingest (it lacks the write
+/// scope); a token the hub never issued is refused the history read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_the_read_scope_opens_only_the_history_route() {
+    let hub = Hub::start().await;
+    let (status, writer) = hub.mint(&["account-limits:write"]).await;
+    assert_eq!(status, 201);
+    let now_ms = Utc::now().timestamp_millis();
+    report_a_rollover(&proxy_client(&hub, &writer), now_ms).await;
+    let (status, reader) = hub.mint(&["account-limits:read"]).await;
+    assert_eq!(status, 201, "mint a read-only service token");
+
+    // Vacuity guard: the read-only token reads the history.
+    let history = proxy_client(&hub, &reader)
+        .history(HUB_ACCOUNT, "weekly")
+        .await
+        .expect("the read scope reads the history");
+    assert_eq!(history.rows.len(), 2);
+
+    for path in [
+        "/api/v1/account-limits".to_string(),
+        "/api/v1/account-limits/claude%3Aaccount-A".to_string(),
+        "/api/v1/credentials".to_string(),
+    ] {
+        let status = hub.get_status(&path, &reader).await;
+        assert!(
+            status == 401 || status == 403,
+            "the read scope opened {path}: HTTP {status}"
+        );
+    }
+
+    use llm_api_proxy::account_limits::{IngestAnswer, IngestPoster as _};
+    let batch = ah_rest_api_contract::AccountLimitObservationsBatch {
+        sent_at_ms: now_ms,
+        observations: vec![weekly_reading(1, now_ms, 6.0, now_ms + WEEK_MS)],
+        refreshed: Vec::new(),
+        facts: Vec::new(),
+        roster: None,
+        device_status: None,
+        bindings: Vec::new(),
+    };
+    let answer = proxy_client(&hub, &reader).post(&batch).await.expect("post");
+    assert!(
+        matches!(answer, IngestAnswer::Status(401 | 403)),
+        "a read-only token wrote observations: {answer:?}"
+    );
+
+    let unknown = format!("ahps_lsm2b-never-issued-{}", uuid::Uuid::new_v4().simple());
+    let refused = proxy_client(&hub, &unknown)
+        .history(HUB_ACCOUNT, "weekly")
+        .await
+        .expect_err("a token the hub never issued must not read the history");
+    assert!(format!("{refused:#}").contains("HTTP 401"), "{refused:#}");
 }

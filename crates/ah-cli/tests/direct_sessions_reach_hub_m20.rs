@@ -1671,6 +1671,123 @@ async fn sessions_reach_every_hub_across_outages_and_restarts() -> Result<()> {
     Ok(())
 }
 
+/// When each of `session_ids` was last registered with `hub`
+/// (`direct_sessions.updated_at`, which every accepted registration sets), in
+/// the order given. `None` for one the hub holds no row of.
+async fn registered_at(hub: &Hub, session_ids: &[&str]) -> Result<Vec<Option<String>>> {
+    use sqlx::Row as _;
+    let pool = oss_hub_harness::server_db(&hub.db_path).await?;
+    let mut times = Vec::new();
+    for id in session_ids {
+        let row = sqlx::query("SELECT updated_at FROM direct_sessions WHERE session_id = ?")
+            .bind(*id)
+            .fetch_optional(&pool)
+            .await
+            .with_context(|| format!("read the hub's registration of {id}"))?;
+        times.push(row.map(|row| row.try_get::<String, _>("updated_at")).transpose()?);
+    }
+    pool.close().await;
+    Ok(times)
+}
+
+/// A hub restart while direct sessions run stops none of them: the starting
+/// hub leaves their rows `running` (it never marks them stale), each origin
+/// registers its sessions again on its new connection, and the sessions go on
+/// working through the hub until they end (operator decision of 2026-11-26,
+/// specs/Auto-Daemonization.md § Foreground reconnection, "Adoption", step 1;
+/// issue
+/// `2026-11-27-a-hub-restart-interrupts-every-live-direct-session-until-its-origin-registers-it-again`).
+///
+/// Fails if the hub's start interrupts a direct session's row: the start then
+/// logs `daemon_startup_session_marked_stale` for it, however soon its origin
+/// registers it `running` again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hub_restart_stops_no_live_direct_session_and_each_is_registered_again() -> Result<()> {
+    let mut log = TestLog::create(SUITE, "hub_restart_keeps_direct_sessions")?;
+    let tmp = tempfile::Builder::new().prefix("ah-m20-").tempdir_in("/tmp")?;
+    let hub = Hub::new(tmp.path().join("hub"), "m20r")?;
+    let mut hub_process = hub.start(&[], &mut log, "hub first").await?;
+    let host = Machine::new(tmp.path(), "host", &mut log)?;
+    host.add_server("hub", &hub, &mut log)?;
+
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let (id, _) = host.launch_detached(&mut log)?;
+        wait_for_hub(
+            &hub,
+            &format!("/api/v1/sessions/{id}"),
+            "the hub has the live session",
+            DEADLINE,
+            &mut log,
+            |body| body["status"].as_str() == Some("running"),
+        )
+        .await?;
+        ids.push(id);
+    }
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let before = registered_at(&hub, &ids).await?;
+    log.record(format!("registered before the restart: {before:?}"));
+
+    hub_process.stop();
+    let mut hub_process = hub.start(&[], &mut log, "hub restarted").await?;
+    // The restarted hub's own log (`Hub::start_with_env` names it after the
+    // phase's first two words).
+    let stem = log
+        .path()
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let restart_log = log.path().with_file_name(format!("{stem}-server-hub-restarted.log"));
+    let started = std::fs::read_to_string(&restart_log)
+        .with_context(|| format!("read {}", restart_log.display()))?;
+    for id in &ids {
+        let marked: Vec<&str> = started
+            .lines()
+            .filter(|line| {
+                line.contains("daemon_startup_session_marked_stale") && line.contains(id)
+            })
+            .collect();
+        ensure!(
+            marked.is_empty(),
+            "the hub's start interrupted the live direct session {id}: {marked:?}; {}",
+            log.context()
+        );
+    }
+
+    // Each origin registers its sessions again on the new connection.
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        let now = registered_at(&hub, &ids).await?;
+        if now.iter().zip(&before).all(|(now, before)| now.is_some() && now != before) {
+            log.record(format!("registered again after the restart: {now:?}"));
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "not every live session was registered again after the hub restart: before {before:?}, now {now:?}; {}",
+            log.context()
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    for id in &ids {
+        let body = hub_get(&hub, &format!("/api/v1/sessions/{id}"))
+            .await
+            .with_context(|| format!("the restarted hub knows {id}; {}", log.context()))?;
+        ensure!(
+            body["status"].as_str() == Some("running")
+                && body["ended_at"].is_null()
+                && body["endedAt"].is_null(),
+            "{id} reads running with no end on the restarted hub: {body}; {}",
+            log.context()
+        );
+    }
+
+    // They go on working, and the hub learns how they end.
+    end_sessions(&host, &hub, &ids, &mut log).await?;
+    hub_process.stop();
+    Ok(())
+}
+
 /// A session that ran and ended while the hub was down, on a daemon that
 /// then stopped, reaches the hub through the next daemon: what was owed is on
 /// disk (AD-AREQ2, AD-AREQ3 across a daemon restart).
@@ -2318,4 +2435,96 @@ async fn a_resumed_transcript_the_recorder_does_not_follow_reports_its_classes_u
         None => Err(anyhow::anyhow!("the hub has no session {}", launch.id)),
     };
     launch.end(vec![reported]).await
+}
+
+/// The Manager block stored in the `runtime_config` of session `id` in the
+/// SQLite database at `db_path` (`manager_request`, the key a task's is stored
+/// under); `None` when the row has none, `Err` when there is no row.
+async fn stored_manager_block(db_path: &Path, id: &str) -> Result<Option<serde_json::Value>> {
+    use sqlx::Row;
+    let pool = oss_hub_harness::server_db(db_path).await?;
+    let row = sqlx::query("SELECT runtime_config FROM sessions WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&pool)
+        .await?
+        .with_context(|| format!("no session row {id} in {}", db_path.display()))?;
+    let config: Option<String> = row.try_get("runtime_config")?;
+    let config: serde_json::Value = match config {
+        Some(text) => serde_json::from_str(&text)?,
+        None => serde_json::Value::Null,
+    };
+    Ok(config.get("manager_request").filter(|block| !block.is_null()).cloned())
+}
+
+/// BRM6 (operator decision 2026-11-24, `specs/Manager-Agent.md` FM-AREQ8): a
+/// direct launch that consents to the Manager (`--auto-answer`,
+/// `--auto-answer-timing`) carries the same block a task does, on its row on
+/// the machine that runs it and on the hub its daemon registers it with,
+/// where the evaluation scheduler enforces it. A launch that consents to
+/// nothing carries no block in either place, so the Manager there may only
+/// draft.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_launch_carries_its_manager_consent_to_the_hub() -> Result<()> {
+    let mut log = TestLog::create(SUITE, "manager_consent")?;
+    let tmp = tempfile::Builder::new().prefix("ah-m20-").tempdir_in("/tmp")?;
+    let hub = Hub::new(tmp.path().join("hub"), "m20c")?;
+    let mut hub_process = hub.start(&[], &mut log, "hub").await?;
+    let host = Machine::new(tmp.path(), "host", &mut log)?;
+    host.add_server("hub", &hub, &mut log)?;
+
+    let (consenting, _) = host.launch_detached_with(
+        &[
+            "--auto-answer",
+            "questions",
+            "--auto-answer-timing",
+            "earliest",
+        ],
+        &mut log,
+    )?;
+    let (silent, _) = host.launch_detached(&mut log)?;
+    for id in [&consenting, &silent] {
+        wait_for_hub(
+            &hub,
+            &format!("/api/v1/sessions/{id}"),
+            "the hub records the launch",
+            DEADLINE,
+            &mut log,
+            |body| body["agent"]["agent"]["version"].as_str() == Some(AGENT_VERSION),
+        )
+        .await?;
+    }
+
+    let expected = serde_json::json!({
+        "autoAnswer": ["questions"],
+        "autoAnswerTiming": "earliest",
+    });
+    let host_db = host.ah_home.join("daemon.sqlite");
+    for (place, db) in [
+        ("the host", host_db.as_path()),
+        ("the hub", hub.db_path.as_path()),
+    ] {
+        let block = stored_manager_block(db, &consenting).await?;
+        log.record(format!("{place}: consenting launch's block {block:?}"));
+        ensure!(
+            block.as_ref() == Some(&expected),
+            "{place} must store the consenting launch's Manager block {expected}, not {block:?}; {}",
+            log.context()
+        );
+        let block = stored_manager_block(db, &silent).await?;
+        ensure!(
+            block.is_none(),
+            "{place} must store no Manager block for a launch without consent, not {block:?}; {}",
+            log.context()
+        );
+    }
+
+    end_sessions(
+        &host,
+        &hub,
+        &[consenting.as_str(), silent.as_str()],
+        &mut log,
+    )
+    .await?;
+    hub_process.stop();
+    Ok(())
 }

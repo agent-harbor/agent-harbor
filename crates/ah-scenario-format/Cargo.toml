@@ -11,6 +11,8 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+# Fleet scenarios name each session's front-end (`OriginFrontEnd`).
+ah-domain-types = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 serde_yaml = "0.9"

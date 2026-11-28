@@ -7,7 +7,7 @@
  * Design matches the NewTaskForm demo from agent-harbor.com:
  * - Floating label title (positioned on border like a fieldset legend)
  * - Cyan/brand colored border
- * - Monospace font with small text
+ * - The composer's prose face (the instructions card's prompt), not mono
  * - Badge-style selectors with icons
  * - Styled "Go" button
  */
@@ -15,19 +15,40 @@
 import { Show, For, createSignal } from 'solid-js';
 
 import type { DraftCardViewProps } from '../../../viewmodel/draft-card-vm.js';
+import type { AutocompleteVM } from '../../../viewmodel/autocomplete-vm.js';
+import { COMPOSER_PROSE, ComposerField } from '../../task-details/ComposerField.js';
 import { SaveStatus } from './SaveStatus.js';
-import { ModelMultiSelect } from './ModelMultiSelect.js';
+import { ModelsDropdown } from '../../common/ModelsDropdown.js';
 import { TomSelectComponent } from '../../common/TomSelect.js';
 import { Icon } from '../../common/Icon/index.js';
 import type { DraftRepository } from './draftCardUtils.js';
+import { sessionCardSurface } from '../session/SessionCardView.js';
 import { LaunchOptionsModal } from './LaunchOptionsModal.js';
 import { SpecSuggestionsPanel } from './SpecSuggestionsPanel.js';
+
+/**
+ * A toolbar selector (repository, branch) inside the launcher: a 28 px ghost
+ * select — no edge of its own (the launcher is the input and carries the one
+ * control edge), the shared chevron in --text-secondary (app.css), the hover
+ * fill on hover and focus, and a focus ring — an icon segment, then the
+ * control (Design-System.md "Borders": no strong frame inside a strong frame).
+ */
+const DRAFT_SELECT =
+  'flex h-7 items-center rounded-md hover:bg-surface-hover focus-within:bg-surface-hover focus-within:ring-1 focus-within:ring-brand';
+/** A toolbar button inside the launcher (Arena at rest, Options): a ghost button. */
+const DRAFT_GHOST_BUTTON =
+  'border-transparent text-secondary hover:text-primary hover:bg-surface-hover';
 
 /**
  * Pure presentational view for a draft task card.
  * Matches the visual style of the NewTaskForm demo on agent-harbor.com.
  */
-export const DraftTaskCardView = (props: DraftCardViewProps) => {
+export const DraftTaskCardView = (
+  props: DraftCardViewProps & {
+    /** The prompt's autocomplete (WAC-AREQ1, a new task's); absent: none. */
+    autocomplete?: AutocompleteVM;
+  },
+) => {
   const [arenaMode, setArenaMode] = createSignal(false);
   const [showOptions, setShowOptions] = createSignal(false);
 
@@ -37,18 +58,19 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
       data-testid="draft-task-card"
       aria-selected={props.isSelected}
       aria-label="New task"
+      // The launcher is the page's main input, as the task composer: the input
+      // fill and the >= 3:1 control edge, a brand edge when selected or being
+      // typed in, no glow. The selects and buttons inside it are ghosts, so it
+      // draws the one strong frame (DASH-81, Design-System.md "Borders").
       class={`
-        relative rounded-lg border
-        bg-surface-overlay font-mono text-[10px] leading-relaxed
-        transition-all duration-200
-        group
+        group relative rounded-lg border text-xs leading-relaxed
+        transition-colors duration-base
+        ${
+          props.isSelected
+            ? sessionCardSurface({ selected: true })
+            : 'border-bdr-interactive bg-surface-input focus-within:border-brand'
+        }
       `}
-      classList={{
-        'border-brand/50 ring-1 ring-cyan-400/30 shadow-[0_0_20px_rgba(0,255,247,0.12)]':
-          props.isSelected,
-        'border-white/[0.08] hover:border-white/[0.12] focus-within:border-cyan-500/30':
-          !props.isSelected,
-      }}
     >
       {/* The reviewed design's compact box (the story's InstructionsCard): the
           prompt on top, a divided toolbar below. The "New Task" legend that sat on
@@ -63,9 +85,8 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
         class={`
           absolute top-1 right-1 flex h-7 w-7 cursor-pointer items-center
           justify-center rounded text-muted text-[11px] transition-colors
-          hover:bg-red-900/50 hover:text-red-400
-          focus-visible:ring-2 focus-visible:ring-cyan-400
-          focus-visible:ring-offset-1 focus-visible:ring-offset-surface-card
+          hover:bg-status-error/15 hover:text-status-error-text
+          focus-visible:ring-2 focus-visible:ring-brand
         `}
         aria-label="Remove draft"
         title="Remove draft task"
@@ -75,24 +96,28 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
 
       {/* Prompt area - matches website's text input style */}
       <div class="relative px-3 pt-2 pb-3">
-        <textarea
+        {/* The composer's one field (ComposerField): the autocomplete of a
+            new task and the send keys, Enter launching (PRD "Task Launch
+            Keyboard Shortcuts"). */}
+        <ComposerField
           ref={props.registerPromptTextarea}
-          data-testid="draft-task-textarea"
+          testId="draft-task-textarea"
           value={props.prompt}
-          onInput={event => {
-            props.onPromptInput(event.currentTarget.value);
-          }}
+          onValue={value => props.onPromptInput(value)}
+          onSend={() => props.onSubmit()}
+          autocomplete={props.autocomplete}
           onKeyDown={props.onPromptKeyDown}
           onFocus={props.onPromptFocus}
           placeholder={props.promptPlaceholder}
           class={`
             w-full resize-none rounded-md border-0 bg-transparent p-0 pr-16
-            text-[11px] text-primary font-mono
+            ${COMPOSER_PROSE} text-primary
             placeholder:text-muted
             focus:ring-0 focus:outline-none
           `}
-          rows="3"
-          aria-label="Task description"
+          ghostClass={`${COMPOSER_PROSE} pr-16`}
+          rows={3}
+          ariaLabel="Task description"
         />
 
         <div class="absolute right-3 bottom-2">
@@ -107,10 +132,10 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
 
       {/* Validation errors */}
       <Show when={props.validationErrors && props.validationErrors.length > 0}>
-        <div class="mx-3 mb-2 flex flex-wrap gap-1.5 text-[10px]" data-testid="validation-errors">
+        <div class="mx-3 mb-2 flex flex-wrap gap-1.5 text-[11px]" data-testid="validation-errors">
           <For each={props.validationErrors}>
             {error => (
-              <span class="rounded border border-red-900/50 bg-red-900/10 px-1.5 py-0.5 text-red-400">
+              <span class="rounded border border-status-error/50 bg-status-error/10 px-1.5 py-0.5 text-status-error-text">
                 {error}
               </span>
             )}
@@ -119,20 +144,21 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
       </Show>
 
       {/* Execution controls - badge-style layout */}
-      <div class="flex flex-wrap items-center gap-1.5 border-t border-white/[0.04] px-3 py-1.5 text-[10px] overflow-visible">
+      {/* The controls are UI, not code: the UI face at 12 px, the filter row's
+          select size. */}
+      <div class="flex flex-wrap items-center gap-1.5 overflow-visible border-t border-bdr-subtle px-3 py-1.5 font-[family-name:var(--font-manrope)] text-xs">
         {/* Arena mode toggle */}
         <button
           class={`
             self-center flex items-center gap-1
             rounded-md border px-1.5 py-1 h-7
-            text-[9px] font-bold
-            transition-colors duration-150 cursor-pointer
-            focus-visible:ring-2 focus-visible:ring-cyan-400
-            focus-visible:ring-offset-1 focus-visible:ring-offset-surface-card
+            text-xs font-bold
+            transition-colors duration-fast cursor-pointer
+            focus-visible:ring-2 focus-visible:ring-brand
           `}
           classList={{
-            'text-brand border-brand/50 bg-brand/10': arenaMode(),
-            'text-muted border-bdr hover:text-secondary hover:border-bdr': !arenaMode(),
+            'text-brand border-brand bg-brand/10': arenaMode(),
+            [DRAFT_GHOST_BUTTON]: !arenaMode(),
           }}
           aria-label="Toggle arena mode"
           title="Arena mode: run two agents side-by-side"
@@ -143,8 +169,8 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
 
         {/* Repository badge-style selector */}
         <div class="flex items-center">
-          <div class="bg-surface-hover/80 rounded-md border border-bdr flex items-center h-7">
-            <span class="px-1.5 py-1 flex items-center gap-1 text-muted border-r border-bdr">
+          <div class={DRAFT_SELECT}>
+            <span class="flex items-center gap-1 py-1 pr-0.5 pl-1.5 text-secondary">
               <Icon variant="folder" size="xs" />
             </span>
             <TomSelectComponent<DraftRepository>
@@ -159,7 +185,7 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
                 return [base, ...(repository.keywords ?? [])];
               }}
               placeholder="Repository"
-              class="w-36 border-0 bg-transparent text-[10px] truncate"
+              class="draft-compact-select max-w-36 border-0 bg-transparent text-xs truncate"
               testId="repo-selector"
             />
           </div>
@@ -168,8 +194,8 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
         {/* Repository-free tasks have no branch to select. */}
         <Show when={props.selectedRepository?.mode !== 'none'}>
           <div class="flex items-center">
-            <div class="bg-surface-hover/80 rounded-md border border-bdr flex items-center h-7">
-              <span class="px-1.5 py-1 flex items-center gap-1 text-brand border-r border-bdr">
+            <div class={DRAFT_SELECT}>
+              <span class="flex items-center gap-1 py-1 pr-0.5 pl-1.5 text-brand">
                 <Icon variant="book" size="xs" />
               </span>
               <TomSelectComponent
@@ -181,47 +207,40 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
                 getKey={(branch: string) => branch}
                 getSearchTokens={(branch: string) => [branch.replace(/[^a-z0-9]/gi, '')]}
                 placeholder="Branch"
-                class="w-24 border-0 bg-transparent text-[10px]"
+                class="draft-compact-select max-w-36 border-0 bg-transparent text-xs"
                 testId="branch-selector"
               />
             </div>
           </div>
         </Show>
 
-        {/* Model badge-style selector */}
-        <div class="flex items-center">
-          <div class="bg-surface-hover/80 rounded-md border border-bdr flex items-center h-7">
-            <span
-              class="px-1.5 py-1 flex items-center gap-1 border-r border-bdr"
-              classList={{
-                'text-brand': arenaMode(),
-                'text-purple-400': !arenaMode(),
-              }}
-            >
-              <Show when={arenaMode()} fallback={<Icon variant="cpu" size="xs" />}>
-                <span class="text-[9px] font-bold">1ST</span>
-              </Show>
-            </span>
-            <ModelMultiSelect
-              availableModels={props.availableModels}
-              selectedModels={props.agentSelections}
-              onSelectionChange={props.onAgentSelectionsChange}
-              placeholder="Models"
-              testId="model-selector"
-              class="min-w-[200px] border-0 bg-transparent text-[10px]"
-            />
-          </div>
-        </div>
+        {/* The agents: the instructions card's picker (one component, its
+            28 px toolbar size), the chips by display name with 24 px −, +, ×. */}
+        <ModelsDropdown
+          compact
+          testId="model-selector"
+          availableModels={props.availableModels}
+          selectedModels={props.agentSelections.map(selection => ({
+            model: selection.model,
+            count: selection.instances,
+          }))}
+          onSelectionChange={entries =>
+            props.onAgentSelectionsChange(
+              entries.map(entry => ({ model: entry.model, instances: entry.count })),
+            )
+          }
+          placeholder="Models"
+        />
 
         {/* Arena mode: VS separator and opponent placeholder */}
         <Show when={arenaMode()}>
-          <span class="text-muted text-[9px] font-bold self-center">VS</span>
+          <span class="self-center text-xs font-bold text-secondary">VS</span>
           <div class="flex items-center">
-            <div class="bg-surface-hover/80 rounded-md border border-red-900/30 flex items-center h-7">
-              <span class="px-1.5 py-1 flex items-center gap-1 text-red-400 border-r border-red-900/30 text-[9px] font-bold">
+            <div class="flex h-7 items-center rounded-md border border-status-error/50 bg-surface-input">
+              <span class="flex items-center gap-1 py-1 pr-0.5 pl-1.5 text-xs font-bold text-status-error-text">
                 🆚
               </span>
-              <span class="px-2 py-1 text-[10px] text-secondary">Select opponent...</span>
+              <span class="px-2 py-1 text-xs text-secondary">Select opponent...</span>
             </div>
           </div>
         </Show>
@@ -231,14 +250,11 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
           {/* Options button */}
           <button
             class={`
-              text-[11px] flex items-center justify-center
+              text-xs flex items-center justify-center
               h-7 w-7
-              border rounded-md
-              text-muted border-bdr
-              hover:text-primary hover:border-bdr
-              transition-colors duration-150 cursor-pointer
-              focus-visible:ring-2 focus-visible:ring-cyan-400
-              focus-visible:ring-offset-1 focus-visible:ring-offset-surface-card
+              border rounded-md ${DRAFT_GHOST_BUTTON}
+              transition-colors duration-fast cursor-pointer
+              focus-visible:ring-2 focus-visible:ring-brand
             `}
             aria-label="Launch options"
             title="Advanced launch options"
@@ -247,31 +263,21 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
             ≡
           </button>
 
-          {/* Go button - styled like website */}
+          {/* Go: the one primary (the shared .btn-primary, 28 px), as on the
+              task page and in the instructions card; disabled, the neutral
+              disabled primary; while submitting, the brand fill faded. */}
           <button
+            type="button"
             onClick={() => {
               props.onSubmit();
             }}
             disabled={Boolean(!props.canSubmit || props.isSubmitting)}
-            class={`
-              text-[10px] flex items-center gap-1
-              border rounded px-2.5 h-7
-              transition-colors duration-150 cursor-pointer
-              focus-visible:ring-2 focus-visible:ring-cyan-400
-              focus-visible:ring-offset-1 focus-visible:ring-offset-surface-card
-            `}
-            classList={{
-              'text-green-400 border-green-900/50 bg-green-900/10 hover:bg-green-900/20': Boolean(
-                props.canSubmit && !props.isSubmitting,
-              ),
-              'text-muted border-bdr bg-transparent cursor-not-allowed': Boolean(
-                !props.canSubmit || props.isSubmitting,
-              ),
-            }}
+            aria-busy={props.isSubmitting ? 'true' : undefined}
+            class="btn btn-primary btn-sm h-7 px-3"
             aria-label="Create task"
           >
-            <Show when={props.isSubmitting} fallback={<>⏎ Go</>}>
-              <span class="animate-pulse">...</span>
+            <Show when={props.isSubmitting} fallback="Go">
+              <span class="animate-pulse motion-reduce:animate-none">...</span>
             </Show>
           </button>
         </div>
@@ -282,6 +288,12 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
         extras={props.launchExtras}
         {...(props.launchFleet !== undefined ? { fleet: props.launchFleet } : {})}
         {...(props.launchAccounts !== undefined ? { accounts: props.launchAccounts } : {})}
+        {...(props.launchScheduling !== undefined
+          ? {
+              schedulingVM: props.launchScheduling.vm,
+              onSchedule: props.launchScheduling.onSchedule,
+            }
+          : {})}
         onApply={options => props.onApplyLaunchOptions(options)}
       />
     </article>

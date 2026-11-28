@@ -76,7 +76,7 @@ pub fn kept_on(config: &crate::config::ServerConfig) -> bool {
 /// The version of the fold's rules and of what a row holds. Raise it when
 /// [`WaitFold::apply`], [`WaitFold::project`] or the row's columns change:
 /// the backfill then refolds every row of an older version.
-pub const WAIT_FOLD_VERSION: i64 = 1;
+pub const WAIT_FOLD_VERSION: i64 = 2;
 
 /// The event stream an event came from; each has its own high-water mark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,6 +169,7 @@ impl WaitStateRow {
                 .map(|waiting| waiting.since.to_rfc3339_opts(SecondsFormat::Millis, true)),
             question: waiting.and_then(|waiting| waiting.question.clone()),
             request_id: waiting.and_then(|waiting| waiting.request_id.clone()),
+            wait_source: self.activity.awaiting_input_source.clone(),
             budget: waiting.and_then(|waiting| waiting.budget.as_ref()).map(json).transpose()?,
             counts: self.activity.state_counts.as_ref().map(json).transpose()?,
             unobservable: self.activity.state_unobservable.as_ref().map(json).transpose()?,
@@ -468,8 +469,9 @@ pub struct RecordingBlocks {
     /// the recording afterwards, possibly much later (a recovery after a
     /// restart), so their place in the file is not their place in the
     /// session's order (review of milestone M16, finding 1). They are not
-    /// applied here: the row is marked `partial`, and the backfill rebuilds
-    /// it from the session's merged history ([`rebuild_row`]).
+    /// applied here: the row is marked `partial`, and the maintainer
+    /// rebuilds it from the session's merged history ([`rebuild_row`]) once
+    /// the fold is written, leaving it to the backfill if that fails.
     pub untrusted: bool,
 }
 
@@ -722,25 +724,142 @@ pub async fn catch_up_statuses(
     session_ids: Option<&[String]>,
 ) -> anyhow::Result<usize> {
     let drift = SessionWaitStateStore::status_drift(pool, session_ids).await?;
-    catch_up_drift(pool, &drift).await
+    let ids = drift.into_iter().map(|drift| drift.session_id).collect::<Vec<_>>();
+    catch_up_drift(pool, &ids).await
 }
 
-/// [`catch_up_statuses`] for the rows `drift` found. Each is re-projected
+/// The waits of the rows whose status the `sessions` table has since
+/// changed, re-projected in memory with the status that table holds now,
+/// for the inbox to read in place of the stored ones: `None` for a drifted
+/// row that waits on nothing under its new status. The caller catches the
+/// rows themselves up once it has answered ([`catch_up_in_background`]), so
+/// the writes do not compete with the read.
+///
+/// The inbox answers without waiting for a write (third review of
+/// milestone M16, gap 3): a restart that interrupted thousands of sessions
+/// outside the store drifts thousands of rows, and catching them up first
+/// took seconds. The answer is the one the write will store, since the
+/// projection is the write's ([`set_status`]); a status written after the
+/// drift query is the next read's. The session list and the detail still
+/// catch up the rows they read first.
+pub async fn drifted_waits(
+    pool: &sqlx::AnyPool,
+) -> anyhow::Result<std::collections::HashMap<String, Option<Waiting>>> {
+    drifted_waits_of(pool, None).await
+}
+
+/// [`drifted_waits`] for the rows of `session_ids` only (every row with
+/// `None`): the inbox over the roster of active sessions reads the drift of
+/// the waiting rows whose sessions the roster does not hold, by id, instead
+/// of joining every row with its session (HHP-M3, L6).
+pub async fn drifted_waits_of(
+    pool: &sqlx::AnyPool,
+    session_ids: Option<&[String]>,
+) -> anyhow::Result<std::collections::HashMap<String, Option<Waiting>>> {
+    let drift = SessionWaitStateStore::status_drift(pool, session_ids).await?;
+    if drift.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let statuses = drift
+        .iter()
+        .map(|drift| (drift.session_id.as_str(), drift.session_status.as_str()))
+        .collect::<std::collections::HashMap<_, _>>();
+    let ids = drift.iter().map(|drift| drift.session_id.clone()).collect::<Vec<_>>();
+    let mut waits = std::collections::HashMap::with_capacity(ids.len());
+    for record in SessionWaitStateStore::get_many(pool, &ids).await? {
+        let status = statuses
+            .get(record.session_id.as_str())
+            .and_then(|status| SessionStatus::from_wire_str(status));
+        let waiting = match (WaitStateRow::from_record(&record), status) {
+            (Ok(row), Some(status)) => match set_status(row, status) {
+                Some(row) => row.waiting,
+                None => waiting_of(&record),
+            },
+            // A fold this build cannot read, or a status it does not know:
+            // the row as it is stored, until a write decides.
+            _ => waiting_of(&record),
+        };
+        waits.insert(record.session_id, waiting);
+    }
+    Ok(waits)
+}
+
+/// Catch the rows of `session_ids` up with their sessions' statuses
+/// ([`catch_up_statuses`]) in a background task: the writes
+/// [`drifted_waits`] leaves for after the inbox's answer.
+pub fn catch_up_in_background(pool: &sqlx::AnyPool, session_ids: Vec<String>) {
+    if session_ids.is_empty() {
+        return;
+    }
+    // One background catch-up at a time: a read while one runs projects the
+    // rows it has not reached yet again. The flag is cleared however the task
+    // ends (a panic, or a runtime that drops it).
+    static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    struct Running;
+    impl Drop for Running {
+        fn drop(&mut self) {
+            RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    if !RUNNING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        let running = Running;
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            let _running = running;
+            if let Err(error) = catch_up_statuses(&pool, Some(&session_ids)).await {
+                tracing::warn!(
+                    "catching the wait states up with the session statuses failed: {error:#}"
+                );
+            }
+        });
+    }
+}
+
+/// How many drifted rows [`catch_up_drift`] re-projects in one transaction:
+/// a restart that drifted thousands of sessions (the daemon's start-up
+/// interruption) is caught up in a few commits instead of one each, so the
+/// first read after it stays within the inbox's bound (third review of
+/// milestone M16, gap 3), while one transaction still holds the write lock
+/// for a bounded time.
+const CATCH_UP_BATCH: usize = 256;
+
+/// [`catch_up_statuses`] for the drifted rows of `session_ids`. Each is re-projected
 /// with the status its session has when the row is written, read in the
 /// writing transaction, not the one the drift query saw: a status written
 /// between the two is never overwritten with the older one (review of
-/// milestone M16, finding 3).
-async fn catch_up_drift(
-    pool: &sqlx::AnyPool,
-    drift: &[ah_local_db::StatusDrift],
-) -> anyhow::Result<usize> {
+/// milestone M16, finding 3). The rows are written [`CATCH_UP_BATCH`] to a
+/// transaction, in session id order, so two batches take PostgreSQL's
+/// per-session locks in the same order.
+async fn catch_up_drift(pool: &sqlx::AnyPool, session_ids: &[String]) -> anyhow::Result<usize> {
+    let mut ids: Vec<&str> = session_ids.iter().map(String::as_str).collect();
+    ids.sort_unstable();
+    ids.dedup();
     let mut changed = 0;
-    for drift in drift {
-        if catch_up_status(pool, &drift.session_id).await? {
-            changed += 1;
+    let mut failed = None;
+    for batch in ids.chunks(CATCH_UP_BATCH) {
+        // A batch that fails is rolled back alone (its transaction is
+        // dropped), and the later batches are still caught up.
+        let written = async {
+            let mut tx = SessionWaitStateStore::begin_write(pool).await?;
+            let mut written = 0;
+            for session_id in batch {
+                if catch_up_status_in_tx(&mut tx, session_id).await? {
+                    written += 1;
+                }
+            }
+            tx.commit().await?;
+            anyhow::Ok(written)
+        }
+        .await;
+        match written {
+            Ok(written) => changed += written,
+            Err(error) => failed = Some(error),
         }
     }
-    Ok(changed)
+    match failed {
+        Some(error) => Err(error),
+        None => Ok(changed),
+    }
 }
 
 /// Re-project `session_id`'s row, if it has one, with the status its
@@ -749,17 +868,28 @@ async fn catch_up_drift(
 /// PostgreSQL). Returns whether the row changed.
 pub async fn catch_up_status(pool: &sqlx::AnyPool, session_id: &str) -> anyhow::Result<bool> {
     let mut tx = SessionWaitStateStore::begin_write(pool).await?;
-    let Some(row) = read_row(&mut tx, session_id).await? else {
+    let changed = catch_up_status_in_tx(&mut tx, session_id).await?;
+    if changed {
+        tx.commit().await?;
+    } else {
         tx.rollback().await?;
+    }
+    Ok(changed)
+}
+
+/// [`catch_up_status`] inside the caller's write transaction.
+async fn catch_up_status_in_tx(
+    conn: &mut sqlx::AnyConnection,
+    session_id: &str,
+) -> anyhow::Result<bool> {
+    let Some(row) = read_row(conn, session_id).await? else {
         return Ok(false);
     };
-    let status = session_meta(&mut tx, session_id).await?.and_then(|meta| meta.status);
+    let status = session_meta(conn, session_id).await?.and_then(|meta| meta.status);
     let Some(row) = status.and_then(|status| set_status(row, status)) else {
-        tx.rollback().await?;
         return Ok(false);
     };
-    SessionWaitStateStore::upsert_in_tx(&mut tx, &row.to_record()?).await?;
-    tx.commit().await?;
+    SessionWaitStateStore::upsert_in_tx(conn, &row.to_record()?).await?;
     Ok(true)
 }
 
@@ -874,11 +1004,11 @@ pub fn copy_into(activity: &mut SessionActivity, record: Option<&SessionWaitStat
     };
     activity.awaiting_input = record.needs_input;
     if record.needs_input {
-        // What opened the wait: the session view's own reading of the park
-        // when it has one, else the request the row's wait parked under.
-        if activity.awaiting_input_source.is_none() {
-            activity.awaiting_input_source = record.request_id.clone();
-        }
+        // What opened the wait, from the row alone, so the list and the
+        // detail agree on it. A row written before `wait_source` existed
+        // names only the request its wait parked under.
+        activity.awaiting_input_source =
+            record.wait_source.clone().or_else(|| record.request_id.clone());
     } else {
         activity.awaiting_input_source = None;
     }
@@ -904,11 +1034,20 @@ pub async fn copy_rows_into<'a>(
     state: &crate::state::AppState,
     sessions: impl IntoIterator<Item = &'a mut ah_rest_api_contract::Session>,
 ) {
+    copy_rows_from_pool_into(state.db.pool(), sessions).await;
+}
+
+/// [`copy_rows_into`] for a reader that holds the database's pool rather than
+/// the server state (the plugin `sessions.read` source,
+/// [`crate::plugin_sessions`]).
+pub async fn copy_rows_from_pool_into<'a>(
+    pool: &sqlx::AnyPool,
+    sessions: impl IntoIterator<Item = &'a mut ah_rest_api_contract::Session>,
+) {
     let mut sessions = sessions.into_iter().collect::<Vec<_>>();
     if sessions.is_empty() {
         return;
     }
-    let pool = state.db.pool();
     let ids = sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
     if let Err(error) = catch_up_statuses(pool, Some(&ids)).await {
         tracing::warn!("catching the wait states up with the session statuses failed: {error:#}");
@@ -929,6 +1068,31 @@ pub async fn copy_rows_into<'a>(
             &mut session.activity,
             by_id.get(session.id.as_str()).copied(),
         );
+    }
+}
+
+/// The wait `record` says once re-projected with `status`, its session's
+/// status in the `sessions` table now (`None`: the session has no row, or
+/// it is not known): what [`catch_up_status`] would write, read without
+/// writing it (Hub Hot-Path Performance HHP-M3; the drift repair itself
+/// runs off the request path, [`crate::inbox_upkeep`]).
+pub fn waiting_at_status(
+    record: &SessionWaitStateRecord,
+    status: Option<&SessionStatus>,
+) -> Option<Waiting> {
+    let Some(status) = status else {
+        return waiting_of(record);
+    };
+    let row = match WaitStateRow::from_record(record) {
+        Ok(row) => row,
+        Err(error) => {
+            tracing::warn!(session_id = %record.session_id, "an unreadable wait-state row: {error:#}");
+            return None;
+        }
+    };
+    match set_status(row, status.clone()) {
+        None => waiting_of(record),
+        Some(row) => waiting_of(&row.to_record().ok()?),
     }
 }
 
@@ -1076,7 +1240,7 @@ async fn history_of(
     source: &HistorySource,
     session_id: &str,
 ) -> anyhow::Result<Option<History>> {
-    crate::handlers::sessions::count_history_load();
+    crate::handlers::sessions::count_history_load("wait_state", session_id);
     match source {
         HistorySource::Store => {
             let events = store_events(pool, session_id).await?;
@@ -1363,6 +1527,66 @@ mod tests {
     /// The seq guard (M16): a replayed recording upload, an out-of-order
     /// recording frame and a re-delivered store event are all ignored, so
     /// none moves the row backwards; and each stream has its own mark.
+    /// The wait's source comes from the fold, so the detail of a server
+    /// without rows and the row agree on it: the latest park's request while
+    /// a wait holds, none after a resume.
+    #[test]
+    fn test_the_fold_keeps_the_waits_source() {
+        let source = |events: &[SessionEvent]| {
+            let mut fold = WaitFold::default();
+            let mut activity = SessionActivity::default();
+            for event in events {
+                fold.apply(event);
+            }
+            fold.project(&mut activity, Some(&SessionStatus::Running));
+            activity.awaiting_input_source
+        };
+        let login = SessionEvent::login_required("login-req-1", "anthropic", "cli", at(1));
+        assert_eq!(
+            source(std::slice::from_ref(&login)).as_deref(),
+            Some("login-req-1")
+        );
+        let resumed = SessionEvent::session_resumed(SessionDeliverer::Human, at(2));
+        assert_eq!(
+            source(&[login.clone(), resumed.clone()]),
+            None,
+            "no wait, no source"
+        );
+        assert_eq!(
+            source(&[login, resumed, question(3)]).as_deref(),
+            Some("q-1"),
+            "the next wait's own"
+        );
+    }
+
+    /// A row written before `wait_source` existed shows the request its wait
+    /// parked under.
+    #[test]
+    fn test_a_row_without_a_wait_source_shows_its_request() {
+        let row = advance(
+            Some(WaitStateRow::empty(
+                "s",
+                None,
+                None,
+                Some(SessionStatus::Running),
+                WaitStateOrigin::Live,
+            )),
+            "s",
+            Stream::Store,
+            1,
+            &question(1),
+            None,
+        )
+        .expect("the question parks");
+        let mut record = row.to_record().expect("record");
+        assert_eq!(record.wait_source.as_deref(), Some("q-1"));
+        record.wait_source = None;
+        let mut activity = SessionActivity::default();
+        copy_into(&mut activity, Some(&record));
+        assert!(activity.awaiting_input);
+        assert_eq!(activity.awaiting_input_source.as_deref(), Some("q-1"));
+    }
+
     #[test]
     fn test_wait_state_seq_guard_ignores_replayed_and_out_of_order_events() {
         let unchanged = |row: &WaitStateRow, stream, pos, event: &SessionEvent| {
@@ -1591,7 +1815,8 @@ mod tests {
             .execute(pool)
             .await
             .unwrap();
-        assert_eq!(catch_up_drift(pool, &drift).await.unwrap(), 1);
+        let ids = drift.into_iter().map(|drift| drift.session_id).collect::<Vec<_>>();
+        assert_eq!(catch_up_drift(pool, &ids).await.unwrap(), 1);
         let row = SessionWaitStateStore::get(pool, "s").await.unwrap().expect("row");
         assert_eq!(
             row.status.as_deref(),
