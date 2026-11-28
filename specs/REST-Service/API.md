@@ -207,6 +207,27 @@ against. Each names the rule a hot-path change is reviewed against.
   recording. The handover from history to live has no gap and no duplicate: the
   subscriber is registered on the channel before the history read starts, and
   events are de-duplicated by sequence number.
+
+  _Amendment (proposed by the FES-M2 driver 2026-11-28, awaiting the
+  operator's approval):_ on `GET /api/v1/sessions/{id}/events`:
+  - **Every timeline frame carries an id.** Live or replayed, each event
+    of the session's timeline carries its sequence number as its SSE `id`,
+    the first included.
+  - **Live and replay agree.** An event has the same number in both, so a
+    reader that followed a session live and one that replays it after its
+    end hold the same events, numbered the same way.
+  - **Event order.** The replay is in event order, the order the session's
+    store recorded them, not sorted by `timestamp`, so an event with a
+    coarser timestamp (whole seconds) is not moved ahead of events
+    recorded before it.
+  - **Derived state is unnumbered.** Frames such as the prevented-halts
+    publication and `cache_warmth` carry no `id` and take no number, as
+    their own specs say.
+  - **Resume.** `Last-Event-ID` (or `?after=`) naming `n` delivers `n+1`
+    onward, with nothing at or before `n` sent again.
+  - **Unchanged.** The task stream (`/tasks/{id}/events`) still merges its
+    sessions' events by timestamp.
+
 - **Write batching and group commit.** Appends are acknowledged after they are
   in the session's writer and the write-ahead order is fixed. Durable writes
   (file `fsync`, database commits of derived state such as summaries and the

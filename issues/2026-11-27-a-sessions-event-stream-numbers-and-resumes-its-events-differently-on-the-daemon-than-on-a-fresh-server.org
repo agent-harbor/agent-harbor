@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open -- observed; root cause not determined
+  :status: in_progress -- fixed on the legacy stream; the topic stream was already right
   :recorded: 2026-11-27
   :observed_in: home-pc, the per-user daemon (ah 0.6.17-dev, release channel), against a fresh server of the same build; measured by ctf-live via the ctf-proto manager (Note 455)
   :area: crates/ah-rest-server/src/handlers/sessions.rs (=/sessions/{id}/events=, =/events/history=), the session event hub and its ring buffer
@@ -85,3 +85,35 @@
      event), which the stream sends without an id while history counts it.
   2. The resume path treats =Last-Event-ID= as inclusive, re-sending the
      cursor's event, and drops the id it re-sends.
+
+* Fix (FES-M2 driver, 2026-11-28; manager Notes 538 and 539)
+
+  - *The topic stream is already right.* On current =agents=, a server's
+    =DatabaseSessionStore= serves a session's stream from its topic (HHP-M4,
+    be2c267589, 2026-11-26). Every frame carries its =session_events.seq=,
+    the replay keeps event order, and a resume is exact. The release 0.6.17
+    builds measured above predate that commit.
+    =crates/ah-rest-server/tests/session_event_ids.rs=
+    (=live_and_replayed_frames_carry_the_same_ids_in_event_order=) now
+    checks it.
+  - *The legacy stream is fixed.* It serves the stores without topics: the
+    in-memory store and the mock server's stores, which front-ends' tests
+    read.
+    - Its live timeline frames continue the replay's numbering, so every one
+      carries the id the replay gives it.
+    - A single store's history keeps its own order, so the replay is in
+      event order (=merge_session_event_sources=).
+    - =the_legacy_stream_numbers_live_frames_as_its_replay_does= failed
+      before the change ("live frame "first" carries no id") and passes
+      after it.
+  - *Derived publications stay unnumbered.* The prevented-halts publication
+    and =cache_warmth= carry no id and take no number, as
+    =specs/Prevented-Halts-Metric.md= requires.
+  - *Not changed.* A history merged from two stores (SQL rows and a
+    recording) still interleaves them by time keys, which can reorder a
+    store's own events whose timestamps go backwards.
+  - *Not changed: the source of the coarse timestamps.* The badge
+    attribution events (=session_repo_inventory_sample=, commit
+    attribution) take their time from =ah_badge_attribution::unix_now=, which
+    is whole seconds. Their consumers in =ah-analytics= read that unit, so
+    moving them to milliseconds is a follow-up of its own.

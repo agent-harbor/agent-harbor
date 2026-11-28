@@ -253,6 +253,11 @@
     - spec: specs/REST-Service/API.md
       sections: Session Lifecycle Feed
       summary: Lifecycle frames carry title (the prompt's first line, at most 160 characters, absent when withheld), description, handle, branch and withheld. The daemon keeps them in its fleet index and lists fleet sessions with them, not as a host and an id (Note 437).
+      commits: c52caf2ac5
+      approval: pending
+    - spec: specs/REST-Service/API.md
+      sections: Event hub, "Late joiners"
+      summary: On a session's event stream every timeline frame carries its sequence number as its id, the same live and in replay. The replay is in event order (store order), not sorted by timestamp. Derived publications stay unnumbered, and a resume after n starts at n+1 (manager Notes 538 and 539).
       commits: this commit
       approval: pending
 
@@ -287,6 +292,12 @@
       description: A fleet session's title, description, branch and withheld list come from its frames, and survive a later frame and a resync entry that leave them out. The daemon lists a fleet session with them (checked in test_daemon_lifecycle_feed_carries_its_federated_fleet).
       status: passing 2026-11-28 (high-mem-server, targeted nextest -p ah-server --lib session_index)
       negative_control: A frame naming a new title replaces the old one.
+    - test_name: the_legacy_stream_numbers_live_frames_as_its_replay_does
+      file: crates/ah-rest-server/tests/session_event_ids.rs
+      description: On the mock server's legacy stream, every live timeline frame carries an id, counting up by one; the replay gives the same events the same ids in event order, though one has a whole-second timestamp earlier than the two before it; a resume after an id is exact. The same checks on the real store's topic stream are live_and_replayed_frames_carry_the_same_ids_in_event_order.
+      status: passing 2026-11-28 (high-mem-server, targeted nextest -p ah-rest-server --test session_event_ids)
+      falsifying_mutation: Without this commit's sessions.rs change it fails with "live frame "first" carries no id".
+      negative_control: A resume after the last id sends none of the four events again.
     - test_name: test_origin_front_end_descriptor_mapping
       file: crates/ah-domain-types/src/session_origin.rs
       description: webui and tui map to ah-webui and ah-tui, and those ids read back as webui and tui. An extension's origin is its descriptor id. cli, ah-lite, manager and unknown name no descriptor.

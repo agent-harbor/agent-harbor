@@ -4010,11 +4010,17 @@ pub(crate) fn merge_session_event_sources(
     sql_events: Vec<SessionEvent>,
     ahr_events: Vec<SessionEvent>,
 ) -> Vec<SessionEvent> {
+    // One store's events are already in event order (its rows, its
+    // recording's records): kept as they are, so an event with a coarser
+    // timestamp than its neighbours (whole seconds) is not moved ahead of
+    // events written before it, and a stream numbers the same events the same
+    // way live and in replay. Readers that need time order (the task stream,
+    // the paginated history) key the history themselves.
     if sql_events.is_empty() {
-        return chronologically_sorted_session_events(ahr_events);
+        return ahr_events;
     }
     if ahr_events.is_empty() {
-        return chronologically_sorted_session_events(sql_events);
+        return sql_events;
     }
 
     let mut sql_status_counts = status_counts(&sql_events);
@@ -4072,6 +4078,7 @@ fn with_live_native_log(history: Vec<SessionEvent>, live: Vec<SessionEvent>) -> 
     interleaved_by_store_keys([history, live])
 }
 
+#[cfg(test)]
 fn chronologically_sorted_session_events(mut events: Vec<SessionEvent>) -> Vec<SessionEvent> {
     sort_session_events_chronologically(&mut events);
     events
@@ -4098,6 +4105,11 @@ const SECONDS_TIMESTAMP_BOUND: u64 = 10_000_000_000;
 /// and an AHR recording, or a merged history and the live native log) are
 /// not concatenated and sorted here: [`interleaved_by_store_keys`] keys each
 /// in its own store order first.
+///
+/// Only the tests sort one store this way now: a history keeps each store's
+/// own order ([`merge_session_event_sources`]), and its readers that need
+/// time order key it with [`chronological_keys`].
+#[cfg(test)]
 pub(crate) fn sort_session_events_chronologically(events: &mut Vec<SessionEvent>) {
     let keys = chronological_keys(events);
     let keyed: Vec<(u64, SessionEvent)> = keys.into_iter().zip(events.drain(..)).collect();
@@ -14418,6 +14430,12 @@ pub(crate) async fn build_session_event_sse(
     // `Last-Event-ID` keeps naming the timeline cursor.
     let mut prevented_halts = ah_analytics::SessionPreventedHalts::new(session_id.clone());
     let prevented_halts_initial = prevented_halts.publish_history(&history);
+    // Live timeline events continue the history's numbering, so every one
+    // carries its ordinal as its id, the same the replay of the session gives
+    // it (`specs/REST-Service/API.md`, "Late joiners"). An event suppressed
+    // as already replayed takes no number; one the subscription does not
+    // select still takes its number, as replay counts it.
+    let mut next_cursor = history.len();
 
     let history_stream = stream::iter(history.into_iter().enumerate().filter_map(
         move |(idx, event)| {
@@ -14455,9 +14473,12 @@ pub(crate) async fn build_session_event_sse(
                             "SSE: suppressing live replay already sent in history: {:?}",
                             event
                         );
-                    } else if keep_live.keeps(&event) {
-                        tracing::debug!("SSE: broadcasting live event: {:?}", event);
-                        frames.push(session_event_to_sse(event, redact));
+                    } else {
+                        next_cursor += 1;
+                        if next_cursor > after && keep_live.keeps(&event) {
+                            tracing::debug!("SSE: broadcasting live event: {:?}", event);
+                            frames.push(session_event_to_sse_with_id(next_cursor, event, redact));
+                        }
                     }
                     // The publication is not gated by `keep_live`: it is derived state of
                     // the session, not one of the timeline events the subscription selects,
