@@ -1501,6 +1501,7 @@ pub(crate) fn multiplexer_branch_create(
     let non_empty = |value: &str| (!value.is_empty()).then(|| value.to_string());
     crate::branch_ops::BranchCreate {
         branch_id: None,
+        name: None,
         working_copy: Some(working_copy.to_string()),
         fs_snapshots: params
             .fs_snapshots()
@@ -9152,6 +9153,7 @@ mod wa3b_branch_create_tests {
             create,
             crate::branch_ops::BranchCreate {
                 branch_id: None,
+                name: None,
                 working_copy: Some("cow-overlay".into()),
                 fs_snapshots: None,
                 cwd: Some("/src".into()),
