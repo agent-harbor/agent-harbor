@@ -177,10 +177,10 @@ impl WorkspaceBreaker {
     ///
     /// A tripped breaker refuses everything, a zero reservation included. An
     /// armed one asks [`CircuitBreakerPolicy::admit_spend_proposal`] whether
-    /// committed spend plus the reservations stays within every ceiling, and
-    /// refuses an unpriced reservation, whose amount it cannot weigh
-    /// (`unpriced_model_policy = "refuse"`). An unlimited breaker admits
-    /// everything.
+    /// committed spend plus the reservations stays within every ceiling,
+    /// counting an unpriced reservation (`None`, an ask or a model the price
+    /// table does not price) as zero (the operator's decision of 2026-11-24,
+    /// M6-4 (b)). An unlimited breaker admits everything.
     pub(crate) fn admit(
         &self,
         reserved_microdollars: u64,
@@ -201,22 +201,11 @@ impl WorkspaceBreaker {
             }
             CircuitBreakerState::Armed => {}
         }
-        let Some(required) = required_microdollars else {
-            // An armed window refuses the work whose cost it cannot weigh; name
-            // the window with the least room.
-            let configured: Vec<BreakerWindow> = WINDOWS
-                .iter()
-                .map(|(window, _)| *window)
-                .filter(|window| self.reading(*window).ceiling_usd.is_some())
-                .collect();
-            return Err(self.refusal(
-                self.most_used(&configured),
-                reserved_microdollars,
-                0,
-                "is capped in USD and this work runs on a model the price table does not \
-                 price, so its cost cannot be weighed against the breaker's ceiling",
-            ));
-        };
+        // Armed, work the price table cannot price counts as zero: it is
+        // weighed with what is already committed and in flight, and admitted
+        // when that fits. (The hierarchical `[spend]` caps still refuse it
+        // under a USD cap, `unpriced_model_policy = "refuse"`.)
+        let required = required_microdollars.unwrap_or(0);
         let proposed = usd_of_microdollars(reserved_microdollars.saturating_add(required));
         match self.policy.admit_spend_proposal(self.spent, proposed) {
             SpendProposalDecision::Admitted => Ok(()),
@@ -551,6 +540,11 @@ mod tests {
         let tripped = breaker(&policy, 0, 100_000_000, 0);
         assert_eq!(tripped.status.state, CircuitBreakerState::Tripped);
         let refusal = tripped.admit(0, Some(0)).expect_err("a zero reservation is refused too");
+        // M6-4 (b): tripped, unpriced work is refused like any other.
+        assert!(
+            tripped.admit(0, None).is_err(),
+            "a tripped breaker refuses unpriced work"
+        );
         assert_eq!(refusal.error, "budget_exhausted");
         assert_eq!(refusal.scope.as_deref(), Some("org"));
         assert_eq!(refusal.window.as_deref(), Some("monthly"));
@@ -577,7 +571,10 @@ mod tests {
 
     /// While armed, a dispatch is weighed with the organization's in-flight
     /// reservations: one that would cross the ceiling is refused naming the
-    /// window, one that fits is admitted, and an unpriced one is refused.
+    /// window, one that fits is admitted. Unpriced work counts as zero
+    /// (M6-4 (b), the operator's answer of 2026-11-24): it is admitted while
+    /// the in-flight reservations fit, and refused when they alone cross a
+    /// ceiling. (Round M6 refused every unpriced dispatch while armed.)
     #[test]
     fn an_armed_breaker_refuses_work_that_would_cross_its_ceiling() {
         let policy = CircuitBreakerPolicy {
@@ -594,12 +591,15 @@ mod tests {
         assert_eq!(refusal.window.as_deref(), Some("daily"));
         assert_eq!(refusal.reserved, 1.0);
         assert_eq!(refusal.required, 1.000001);
-        let unpriced = armed.admit(0, None).expect_err("an unpriced reservation is refused");
-        assert_eq!(
-            unpriced.window.as_deref(),
-            Some("daily"),
-            "the most used window is named"
+        assert!(
+            armed.admit(1_000_000, None).is_ok(),
+            "unpriced work counts as zero"
         );
+        let unpriced = armed
+            .admit(2_000_001, None)
+            .expect_err("8 + 2.000001 + 0 crosses the daily ceiling");
+        assert_eq!(unpriced.window.as_deref(), Some("daily"));
+        assert_eq!(unpriced.required, 0.0);
     }
 
     /// Negative control: a workspace with no ceiling is unlimited and admits

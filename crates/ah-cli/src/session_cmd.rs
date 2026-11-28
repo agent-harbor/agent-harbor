@@ -439,9 +439,11 @@ pub struct SessionResumeArgs {
     /// --approve-budget grammar (`campaign=+$50`, `org=+2M-tokens`, or a new
     /// USD ceiling, `org=$150`). When raising the tripped ceiling alone would
     /// leave another ceiling tripping again (an ancestor's, a narrower
-    /// level's, or another window of the tripped level), the approval is
-    /// refused and names each level's minimum; one amount raises every such
-    /// ceiling of its level, and nothing is ever topped up automatically.
+    /// level's, another window of the tripped level, or a resumed sibling
+    /// session's own), the approval is refused and names each level's
+    /// minimum; an addition raises every such ceiling of its level by the
+    /// same amount, an absolute value becomes each one's new ceiling, and
+    /// nothing is ever topped up automatically.
     #[arg(
         long = "top-up",
         value_name = "LEVEL=DELTA",
@@ -9497,6 +9499,183 @@ mod approve_budget_tests {
             admitted(&next),
             "after the approval the next turn runs: {next:?}"
         );
+
+        serving.abort();
+        let _ = serving.await;
+        Ok(())
+    }
+
+    /// Round G1 (the operator's answer M5-1 (b) of 2026-11-24):
+    /// `--top-up org=$20` is the new ceiling of each of the organization's
+    /// windows that would trip again. The day ($10.00) tripped at $10.04 and
+    /// the week ($9.00) and the month ($8.00) would trip again. Vacuity guard:
+    /// the approval without `--top-up` is refused naming the `org` gap.
+    /// Negative control: `org=$9.50` is above the month's ceiling but not the
+    /// week's spend, and is refused naming the week; nothing is written. Then
+    /// `org=$20` writes +$11.00 on the week and +$12.00 on the month and
+    /// resumes the session. Same harness and seams as the test above, in a
+    /// solo workspace (no `[org]`) whose operator presents the server's API
+    /// key.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_ah_session_resume_absolute_top_up_sets_each_window() -> anyhow::Result<()> {
+        crate::on_ah_main_stack(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .thread_stack_size(ah_core::async_entrypoint::ENTRYPOINT_STACK_BYTES)
+                .enable_all()
+                .build()?
+                .block_on(Box::pin(absolute_top_up_sets_each_window()))
+        })
+    }
+
+    async fn absolute_top_up_sets_each_window() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db_path = temp.path().join("rest.sqlite");
+        let config = ah_rest_server::ServerConfig {
+            bind_addr: "127.0.0.1:0".parse()?,
+            database_path: db_path.to_string_lossy().to_string(),
+            recordings_dir: Some(temp.path().join("recordings")),
+            api_key: Some(OWNER_KEY.to_string()),
+            ..ah_rest_server::ServerConfig::default()
+        };
+        let deps =
+            ah_rest_server::dependencies::DefaultServerDependencies::new_read_only(config.clone())
+                .await?;
+        let (state, _abort_handles) = deps.into_state_with_abort_handles();
+        let store = Arc::clone(&state.session_store);
+        let server = ah_rest_server::Server::with_state(config, state).await?;
+        let bound = server.bind().await?;
+        let base_url = format!("http://{}", bound.local_addr());
+        let serving = tokio::spawn(async move {
+            let _ = bound.serve().await;
+        });
+
+        let db =
+            ah_local_db::Database::open_sqlite_path(&db_path, &ah_local_db::PoolConfig::default())
+                .await?;
+        let org_id = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+        ah_local_db::ConfigFragmentsStore::for_database(&db)
+            .upsert_fragment(
+                &org_id,
+                &ah_local_db::NewConfigFragment {
+                    scope: ah_local_db::FragmentScope::Org,
+                    scope_key: String::new(),
+                    fragment_name: "g1-org-windows".to_string(),
+                    document: serde_json::json!({ "spend": {
+                        "daily_usd": 10, "weekly_usd": 9, "monthly_usd": 8
+                    } }),
+                    enforced: Vec::new(),
+                    updated_by: None,
+                },
+            )
+            .await?;
+
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace)?;
+        let owner = ah_rest_client::RestClient::from_url(
+            &base_url,
+            ah_rest_client::AuthConfig::with_api_key(OWNER_KEY),
+        )?;
+        let created: CreateTaskResponse = owner.create_task(&task_request(&workspace)).await?;
+        let session_id = created
+            .session_ids
+            .first()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("the task has a session: {created:?}"))?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        ah_local_db::SpendLedgerStore::new(db.pool())
+            .record_turn(&ah_local_db::SpendTurn {
+                scopes: ah_local_db::SpendTurnScopes {
+                    org_id: org_id.clone(),
+                    team_id: None,
+                    campaign_id: Some(created.task_id.clone()),
+                    session_id: session_id.clone(),
+                    role: "implementation".to_string(),
+                },
+                request_id: "turn-1".to_string(),
+                provider: "anthropic".to_string(),
+                model: "claude-sonnet-4-5".to_string(),
+                credential_account: None,
+                usage: ah_domain_types::spend::SpendTurnUsage {
+                    uncached_input: 1_000,
+                    output: 1_000,
+                    ..Default::default()
+                },
+                cost_microdollars: Some(SPENT),
+                recorded_at_ms: now_ms,
+            })
+            .await?;
+        store
+            .add_session_event(
+                &session_id,
+                SessionEvent::BudgetCircuitBreakerTripped(
+                    SessionBudgetCircuitBreakerTrippedEvent::new(
+                        "org",
+                        "daily",
+                        "usd",
+                        CAP,
+                        SPENT,
+                        100,
+                        u64::try_from(now_ms)?,
+                    ),
+                ),
+            )
+            .await?;
+        wait_for(&store, &session_id, SessionStatus::PausedByBudget).await;
+
+        let resume = |top_up: Option<&'static str>| {
+            let mut argv = vec![
+                session_id.clone(),
+                "--approve-budget".to_string(),
+                "+$5".to_string(),
+                "--api-key".to_string(),
+                OWNER_KEY.to_string(),
+            ];
+            if let Some(top_up) = top_up {
+                argv.extend(["--top-up".to_string(), top_up.to_string()]);
+            }
+            let base_url = base_url.clone();
+            async move {
+                let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+                ah_session_resume(&base_url, &argv).await
+            }
+        };
+        let refused = format!(
+            "{:#}",
+            resume(None).await.expect_err("the week and the month trip again")
+        );
+        assert!(refused.contains("--top-up org=+$2.05"), "{refused}");
+        let refused = format!(
+            "{:#}",
+            resume(Some("org=$9.50")).await.expect_err("not above the week's spend")
+        );
+        for says in ["422", "spend_top_up_invalid", "org weekly", "already spent"] {
+            assert!(refused.contains(says), "{says:?} in {refused}");
+        }
+        assert!(audit_rows(&db).await.is_empty(), "a refusal writes nothing");
+        assert_eq!(
+            status(&store, &session_id).await,
+            SessionStatus::PausedByBudget
+        );
+
+        resume(Some("org=$20")).await?;
+        let mut rows: Vec<(String, Option<i64>)> = audit_rows(&db)
+            .await
+            .into_iter()
+            .map(|(_, _, delta, _, _, window, _, _)| (window, delta))
+            .collect();
+        rows.sort();
+        assert_eq!(
+            rows,
+            vec![
+                ("daily".to_string(), Some(5_000_000)),
+                ("monthly".to_string(), Some(12_000_000)),
+                ("weekly".to_string(), Some(11_000_000)),
+            ],
+            "each window's new ceiling is $20.00, recorded as its own difference"
+        );
+        wait_for(&store, &session_id, SessionStatus::Running).await;
 
         serving.abort();
         let _ = serving.await;

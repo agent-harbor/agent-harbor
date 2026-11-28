@@ -43,3 +43,14 @@ pub async fn measure_workspace_breaker_at(
     .await?;
     Ok(breaker.readings(org_id, now_ms))
 }
+
+/// One pass of the paused-process retirement at `now_ms`: the sessions whose
+/// agent process it retired (`crate::budget_pause::retire_paused_processes`).
+/// The server's worker runs it at the wall clock; a test reaches the end of
+/// the grace period without waiting for it.
+pub async fn retire_paused_processes_at(
+    state: &crate::state::AppState,
+    now_ms: i64,
+) -> anyhow::Result<Vec<String>> {
+    Box::pin(crate::budget_pause::retire_paused_processes(state, now_ms)).await
+}

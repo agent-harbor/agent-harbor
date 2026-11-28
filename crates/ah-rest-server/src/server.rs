@@ -112,8 +112,31 @@ mod task_names {
     pub(super) const INBOX_CACHE_EXPIRY_NOTIFIER: &str = "inbox cache-expiry notifier";
     pub(super) const AREQ_LEDGER_REFRESHER: &str = "AREQ ledger refresher";
     pub(super) const BUDGET_PAUSE_COORDINATOR: &str = "budget-pause coordinator";
+    pub(super) const PAUSED_PROCESS_RETIRER: &str = "paused-process retirer";
     pub(super) const MANAGER_EVALUATION_SCHEDULER: &str = "manager evaluation scheduler";
     pub(super) const USAGE_BINDING_WRITER: &str = "remote-proxy usage binding writer";
+}
+
+/// Start the budget-pause workers (`crate::budget_pause`, Spend
+/// Circuit-Breakers M5): the coordinator, which moves a session whose recorder
+/// reports a tripped budget to `paused_by_budget` and pages its approver, and
+/// the paused-process retirer (round G1), which retires the idle agent process
+/// of such a session once its grace period runs out.
+///
+/// A separate, never-inlined function: `Server::with_state` is a very large
+/// async fn whose poll frame is laid out on the caller's stack, which in a
+/// debug build is a test thread's 2 MiB stack; each statement added to its
+/// body grows that frame (round G1 tipped `evaluation_scheduler_rest` tests
+/// over the limit with two).
+#[inline(never)]
+fn start_budget_pause_workers(state: &AppState, dependency_tasks: &mut DependencyTaskGuard) {
+    let coordinator = crate::budget_pause::start_budget_pause_coordinator(state);
+    dependency_tasks.push(
+        task_names::BUDGET_PAUSE_COORDINATOR,
+        coordinator.abort_handle(),
+    );
+    let retirer = crate::budget_pause::start_paused_process_retirer(state);
+    dependency_tasks.push(task_names::PAUSED_PROCESS_RETIRER, retirer.abort_handle());
 }
 
 /// Prefix used when announcing the server's listening port.
@@ -513,14 +536,9 @@ impl Server {
         let refresher = state.config.areq_ledger.start_refresher();
         dependency_tasks.push(task_names::AREQ_LEDGER_REFRESHER, refresher.abort_handle());
 
-        // Spend Circuit-Breakers M5: a session whose recorder reports a
-        // tripped budget is moved to `paused_by_budget` and its approver is
-        // paged (`crate::budget_pause`).
-        let coordinator = crate::budget_pause::start_budget_pause_coordinator(&state);
-        dependency_tasks.push(
-            task_names::BUDGET_PAUSE_COORDINATOR,
-            coordinator.abort_handle(),
-        );
+        // Spend Circuit-Breakers M5: the budget-pause workers
+        // (`start_budget_pause_workers`).
+        start_budget_pause_workers(&state, &mut dependency_tasks);
 
         // Inbox Prioritization M6: the Manager's evaluation scheduler
         // (`specs/Manager-Agent.md` § The evaluation scheduler). Started only
@@ -5837,6 +5855,7 @@ mod tests {
                 task_names::HISTORY_RETENTION,
                 task_names::PRACTICE_RESOURCES_RECONCILER,
                 task_names::BUDGET_PAUSE_COORDINATOR,
+                task_names::PAUSED_PROCESS_RETIRER,
                 task_names::AREQ_LEDGER_REFRESHER,
                 task_names::USAGE_BINDING_WRITER,
             ]),
@@ -6000,6 +6019,7 @@ mod tests {
                 task_names::PRACTICE_RESOURCES_RECONCILER,
                 task_names::BRANCH_MAINTENANCE,
                 task_names::BUDGET_PAUSE_COORDINATOR,
+                task_names::PAUSED_PROCESS_RETIRER,
                 task_names::AREQ_LEDGER_REFRESHER,
                 task_names::USAGE_BINDING_WRITER,
             ]),
