@@ -43,13 +43,18 @@ class RoundError(Exception):
     """Refusal to run (missing approval, weaker modality, bad input)."""
 
 
-def build_argv(ah: str, profile: str, prompt: Path, bundle: Path, *, timeout: int,
+def build_argv(ah: str, profile: str, prompt: Path, bundles: Path | list[Path], *, timeout: int,
                incognito: bool, service: str = "chatgpt") -> list[str]:
-    """The exact `ah ask` command for one review. The bundle goes first, the prompt last, so the
-    adapter's split of instruction from payload (text after the last `---`) sees the prompt."""
+    """The exact `ah ask` command for one review. The pack files go first (one `-f` each, in
+    the order given; a cluster that spans repositories has one pack per checkout) and the prompt
+    last, so the adapter's split of instruction from payload (text after the last `---`) sees
+    the prompt."""
+    files = [bundles] if isinstance(bundles, Path) else list(bundles)
     argv = [ah, "ask", "--service", service, "--deep-think", "--browser-profile", profile,
             f"--incognito={'true' if incognito else 'false'}", "--timeout", str(timeout),
-            "--non-interactive", "-v", "--prompt-file", str(prompt), "-f", str(bundle)]
+            "--non-interactive", "-v", "--prompt-file", str(prompt)]
+    for f in files:
+        argv += ["-f", str(f)]
     assert_modality(argv)
     return argv
 
@@ -130,12 +135,21 @@ class Round:
             with log.open("a", encoding="utf-8") as fh:
                 fh.write("\t".join(f.replace("\t", " ").replace("\n", " ") for f in fields) + "\n")
 
+    def pack_files(self, cluster: str) -> list[Path]:
+        """Every pack file of the cluster, sorted: one per checkout the cluster draws from."""
+        d = self.root / "bundles" / cluster / "packed"
+        return sorted(d.glob("*.md")) if d.is_dir() else []
+
     def run_one(self, cluster: str, profile: str, attempt: int) -> str:
         c = self.root
-        argv = build_argv(self.ah, profile, c / "prompts" / cluster / "P.txt",
-                          c / "bundles" / cluster / "packed" / f"{cluster}.md",
-                          timeout=self.timeout, incognito=self.incognito)
         (c / "answers" / "raw").mkdir(parents=True, exist_ok=True)
+        packs = self.pack_files(cluster)
+        if not packs:  # nothing to review: say so, spend no submission, do not start ah
+            self.log_line([time.strftime("%Y-%m-%dT%H:%M:%S"), cluster, profile, str(attempt),
+                           "deep-think", "-", "0", "failed:no-pack", "0", "(not run)"])
+            return "failed:no-pack"
+        argv = build_argv(self.ah, profile, c / "prompts" / cluster / "P.txt", packs,
+                          timeout=self.timeout, incognito=self.incognito)
         t0 = time.time()
         # `ah ask --timeout` does not bound a review that is blocked outside the page, such as a
         # macOS Keychain prompt (observed 2026-11-28: three reviews ran past their limit), so
@@ -205,13 +219,17 @@ class Round:
                 with cond:
                     running -= 1
                     result[cl] = verdict
-                    if verdict != "ok" and attempt < self.max_attempts:
+                    if (verdict not in ("ok", "failed:no-pack")  # no-pack: no retry can fix it
+                            and attempt < self.max_attempts):
                         items.append((cl, attempt + 1, banned | {profile}))
                     cond.notify_all()
                 log(f"{cl} [{profile}] attempt {attempt}: {verdict}")
                 # A timeout means the profile is stuck (prompt, login, hang), not that the
                 # review was hard: pause it at once instead of letting it hang a second time.
-                streak = 0 if verdict == "ok" else (2 if verdict == "failed:timeout" else streak + 1)
+                if verdict in ("ok", "failed:no-pack"):  # a missing pack says nothing of the profile
+                    streak = 0
+                else:
+                    streak = 2 if verdict == "failed:timeout" else streak + 1
             log(f"profile {profile} paused after {streak} failures in a row")
             with cond:
                 cond.notify_all()
@@ -243,7 +261,7 @@ def main(argv: list[str] | None = None) -> int:
             todo = [c for c in clusters if not r.done(c)]
             for c in todo[:3]:
                 print(" ".join(build_argv(a.ah, a.profile[0], a.root / "prompts" / c / "P.txt",
-                                          a.root / "bundles" / c / "packed" / f"{c}.md",
+                                          r.pack_files(c) or [Path("<no pack>")],
                                           timeout=a.timeout, incognito=not a.no_incognito)))
             print(f"{len(todo)} of {len(clusters)} clusters to run, {len(a.profile)} workers")
             return 0

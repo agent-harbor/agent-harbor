@@ -23,12 +23,14 @@ import run_round as rr  # noqa: E402
 GOOD = "finding " * 80  # 640 characters, above the 400-character floor
 
 
-def make_root(tmp: Path, clusters, ah_body: str):
+def make_root(tmp: Path, clusters, ah_body: str, packs=None):
+    """packs: cluster -> list of pack file names (default: one file named after the cluster)."""
     for c in clusters:
         (tmp / "prompts" / c).mkdir(parents=True)
         (tmp / "prompts" / c / "P.txt").write_text("review this")
         (tmp / "bundles" / c / "packed").mkdir(parents=True)
-        (tmp / "bundles" / c / "packed" / f"{c}.md").write_text("spec")
+        for name in (packs or {}).get(c, [f"{c}.md"]):
+            (tmp / "bundles" / c / "packed" / name).write_text("spec")
     ah = tmp / "fake-ah"
     ah.write_text("#!/bin/sh\n" + ah_body)
     ah.chmod(ah.stat().st_mode | stat.S_IEXEC)
@@ -119,6 +121,37 @@ class RunRound(unittest.TestCase):
             log = (tmp / "submission-log.tsv").read_text()
             self.assertIn("failed:timeout", log)
             self.assertEqual(log.count("\thung\t"), 1)          # paused after the first timeout
+
+    def test_a_cluster_packed_per_repository_passes_every_file(self):
+        # 24 of the 74 clusters span repositories, so their pack is one file per checkout
+        # (<cluster>--<repo>.md). ah ask takes -f repeatedly; the driver must pass them all.
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            body = f'echo "$@" > "$0.args"; echo \'{GOOD}\'\n'
+            ah, ok = make_root(tmp, ["m"], body, {"m": ["m--platform.md", "m--agent-harbor.md"]})
+            res = rr.Round(tmp, str(ah), ["p"], ["m"], ok).run(log=lambda *_: None)
+            self.assertEqual(res, {"m": "ok"})
+            args = (tmp / "fake-ah.args").read_text()
+            self.assertEqual(args.count(" -f "), 2)
+            self.assertLess(args.index("m--agent-harbor.md"), args.index("m--platform.md"))  # sorted
+
+    def test_missing_packs_neither_retry_nor_pause_the_profile(self):
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            ah, ok = make_root(tmp, ["m1", "m2", "m3", "n"], f"echo '{GOOD}'\n",
+                               {"m1": [], "m2": [], "m3": []})
+            res = rr.Round(tmp, str(ah), ["p"], ["m1", "m2", "m3", "n"], ok).run(log=lambda *_: None)
+            self.assertEqual(res["n"], "ok")  # reached although three clusters failed before it
+            self.assertEqual(sum(v == "failed:no-pack" for v in res.values()), 3)
+            self.assertEqual((tmp / "submission-log.tsv").read_text().count("failed:no-pack"), 3)
+
+    def test_a_cluster_with_no_pack_file_fails_without_running_ah(self):
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            ah, ok = make_root(tmp, ["m"], "echo ran > \"$0.ran\"\n", {"m": []})
+            res = rr.Round(tmp, str(ah), ["p"], ["m"], ok).run(log=lambda *_: None)
+            self.assertEqual(res, {"m": "failed:no-pack"})
+            self.assertFalse((tmp / "fake-ah.ran").exists())
 
     def test_budget_caps_submissions_and_missing_approval_refuses(self):
         with tempfile.TemporaryDirectory() as t:
