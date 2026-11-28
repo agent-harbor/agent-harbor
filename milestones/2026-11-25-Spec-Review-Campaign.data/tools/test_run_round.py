@@ -153,6 +153,67 @@ class RunRound(unittest.TestCase):
             self.assertEqual(res, {"m": "failed:no-pack"})
             self.assertFalse((tmp / "fake-ah.ran").exists())
 
+    def test_several_workers_per_profile_run_at_the_same_time(self):
+        # The operator confirmed (2026-11-28) that concurrent sessions on one browser profile are
+        # fine. The stand-in records the peak number of overlapping runs.
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            body = ('d="$0.live"; mkdir -p "$d"; touch "$d/$$"; n=$(ls "$d" | wc -l); '
+                    'echo $n >> "$0.peaks"; sleep 1; rm "$d/$$"; '
+                    f"echo '{GOOD}'\n")
+            cl = ["a", "b", "c", "d"]
+            ah, ok = make_root(tmp, cl, body)
+            r = rr.Round(tmp, str(ah), ["only"], cl, ok, workers_per_profile=3)
+            res = r.run(log=lambda *_: None)
+            self.assertEqual(res, {c: "ok" for c in cl})
+            peak = max(int(x) for x in (tmp / "fake-ah.peaks").read_text().split())
+            self.assertGreaterEqual(peak, 2)
+            self.assertLessEqual(peak, 3)
+
+    def test_a_stuck_profile_pauses_all_its_workers(self):
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            body = f'case "$*" in *hung*) sleep 30;; *) echo \'{GOOD}\';; esac\n'
+            cl = ["a", "b", "c", "d", "e"]
+            ah, ok = make_root(tmp, cl, body)
+            r = rr.Round(tmp, str(ah), ["hung", "good"], cl, ok, timeout=0, grace=1,
+                         workers_per_profile=2)
+            res = r.run(log=lambda *_: None)
+            self.assertEqual(res, {c: "ok" for c in cl})
+            # at most the attempts already running when the first timeout hit
+            self.assertLessEqual((tmp / "submission-log.tsv").read_text().count("\thung\t"), 2)
+
+    def test_two_rounds_on_one_root_never_run_the_same_cluster_twice(self):
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            body = f'echo "$@" >> "$0.calls"; sleep 1; echo \'{GOOD}\'\n'
+            cl = ["a", "b", "c", "d", "e", "f"]
+            ah, ok = make_root(tmp, cl, body)
+            r1 = rr.Round(tmp, str(ah), ["p1"], cl, ok, workers_per_profile=2)
+            r2 = rr.Round(tmp, str(ah), ["p2"], list(reversed(cl)), ok, workers_per_profile=2)
+            import threading
+            ts = [threading.Thread(target=r.run, kwargs={"log": lambda *_: None}) for r in (r1, r2)]
+            [x.start() for x in ts]
+            [x.join() for x in ts]
+            calls = (tmp / "fake-ah.calls").read_text().splitlines()
+            self.assertEqual(len(calls), 6)  # one run per cluster, none repeated
+            self.assertTrue(all(r1.done(c) for c in cl))
+
+    def test_a_stale_claim_is_taken_over_and_a_fresh_one_is_respected(self):
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            ah, ok = make_root(tmp, ["a", "b"], f"echo '{GOOD}'\n")
+            claims = tmp / "answers" / ".claims"
+            claims.mkdir(parents=True)
+            (claims / "a").write_text("other driver")           # fresh: respected
+            (claims / "b").write_text("dead driver")            # stale: taken over
+            import os
+            old = __import__("time").time() - 10_000
+            os.utime(claims / "b", (old, old))
+            res = rr.Round(tmp, str(ah), ["p"], ["a", "b"], ok).run(log=lambda *_: None)
+            self.assertEqual(res, {"b": "ok"})
+            self.assertFalse(rr.Round(tmp, str(ah), ["p"], ["a"], ok).done("a"))
+
     def test_budget_caps_submissions_and_missing_approval_refuses(self):
         with tempfile.TemporaryDirectory() as t:
             tmp = Path(t)

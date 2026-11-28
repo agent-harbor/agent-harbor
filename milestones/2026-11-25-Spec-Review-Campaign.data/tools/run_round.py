@@ -22,6 +22,7 @@ module has no global state and raises instead of exiting.
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 import threading
@@ -112,6 +113,7 @@ class Round:
     incognito: bool = True
     max_attempts: int = 2
     grace: int = 300                # wall-clock seconds beyond --timeout before ah is killed
+    workers_per_profile: int = 1    # concurrent reviews per browser profile (operator: fine)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def answer_path(self, cluster: str) -> Path:
@@ -134,6 +136,33 @@ class Round:
                 log.write_text(LOG_HEADER, encoding="utf-8")
             with log.open("a", encoding="utf-8") as fh:
                 fh.write("\t".join(f.replace("\t", " ").replace("\n", " ") for f in fields) + "\n")
+
+    def claim_path(self, cluster: str) -> Path:
+        return self.root / "answers" / ".claims" / cluster
+
+    def claim(self, cluster: str) -> bool:
+        """Take the cluster for this run. A claim file is created exclusively, so several drivers
+        (or workers) on one root never start the same review. A claim older than one review's
+        wall clock belongs to a dead driver and is taken over."""
+        path = self.claim_path(cluster)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        ttl = self.timeout + self.grace + 60
+        for _ in range(2):
+            try:
+                with path.open("x", encoding="utf-8") as fh:
+                    fh.write(f"{os.getpid()} {time.strftime('%Y-%m-%dT%H:%M:%S')}\n")
+                return True
+            except FileExistsError:
+                try:
+                    if time.time() - path.stat().st_mtime <= ttl:
+                        return False
+                    path.unlink()  # stale: its driver is gone
+                except FileNotFoundError:
+                    pass  # released between the two calls: try again
+        return False
+
+    def release(self, cluster: str) -> None:
+        self.claim_path(cluster).unlink(missing_ok=True)
 
     def pack_files(self, cluster: str) -> list[Path]:
         """Every pack file of the cluster, sorted: one per checkout the cluster draws from."""
@@ -177,15 +206,21 @@ class Round:
         return verdict
 
     def run(self, log=print) -> dict[str, str]:
-        """Run every unfinished cluster. A failed attempt is retried (up to ``max_attempts``)
-        on a DIFFERENT profile, so one bad account cannot spend a cluster's retries. A worker
-        waits while work is outstanding that only another profile may take, and leaves when
-        nothing it may take remains or it has failed twice in a row (paused)."""
+        """Run every unfinished cluster with ``workers_per_profile`` workers per profile.
+
+        A failed attempt is retried (up to ``max_attempts``) on a DIFFERENT profile, so one bad
+        account cannot spend a cluster's retries. A profile is paused, for all of its workers,
+        after two failures in a row or at once after a timeout (it is stuck, not slow). A worker
+        waits while any attempt is running, because that attempt may requeue work for it, and
+        leaves when nothing it may take remains or its profile is paused. Clusters another driver
+        has claimed are skipped."""
         budget = approval_budget(self.approved)
         cond = threading.Condition()
         items = [(cl, 1, frozenset()) for cl in self.clusters if not self.done(cl)]
         running = 0
         result: dict[str, str] = {}
+        streaks: dict[str, int] = {p: 0 for p in self.profiles}
+        paused: set[str] = set()
 
         def take(profile: str):
             for i, (cl, attempt, banned) in enumerate(items):
@@ -195,21 +230,26 @@ class Round:
 
         def worker(profile: str) -> None:
             nonlocal running
-            streak = 0
-            while streak < 2:
+            while True:
                 with cond:
+                    if profile in paused:
+                        return
                     job = take(profile)
                     while job is None and running > 0:
-                        cond.wait(timeout=1.0)  # a running attempt may still requeue work for us
+                        cond.wait(timeout=1.0)  # a running attempt may still requeue work
+                        if profile in paused:
+                            return
                         job = take(profile)
                     if job is None:
                         return
+                    cl, attempt, banned = job
+                    if self.done(cl) or not self.claim(cl):
+                        continue  # finished or being run by another driver
                     if self.spent() >= budget:
                         log(f"budget {budget} reached; stopping {profile}")
-                        items.append(job)
+                        self.release(cl)
                         return
                     running += 1
-                cl, attempt, banned = job
                 try:
                     verdict = self.run_one(cl, profile, attempt)
                 except RoundError:
@@ -219,22 +259,23 @@ class Round:
                 with cond:
                     running -= 1
                     result[cl] = verdict
+                    if verdict != "ok":
+                        self.release(cl)
+                    if verdict in ("ok", "failed:no-pack"):  # a missing pack says nothing of the profile
+                        streaks[profile] = 0
+                    else:
+                        streaks[profile] = 2 if verdict == "failed:timeout" else streaks[profile] + 1
+                        if streaks[profile] >= 2 and profile not in paused:
+                            paused.add(profile)
+                            log(f"profile {profile} paused after {streaks[profile]} failures")
                     if (verdict not in ("ok", "failed:no-pack")  # no-pack: no retry can fix it
                             and attempt < self.max_attempts):
                         items.append((cl, attempt + 1, banned | {profile}))
                     cond.notify_all()
                 log(f"{cl} [{profile}] attempt {attempt}: {verdict}")
-                # A timeout means the profile is stuck (prompt, login, hang), not that the
-                # review was hard: pause it at once instead of letting it hang a second time.
-                if verdict in ("ok", "failed:no-pack"):  # a missing pack says nothing of the profile
-                    streak = 0
-                else:
-                    streak = 2 if verdict == "failed:timeout" else streak + 1
-            log(f"profile {profile} paused after {streak} failures in a row")
-            with cond:
-                cond.notify_all()
 
-        threads = [threading.Thread(target=worker, args=(p,), daemon=True) for p in self.profiles]
+        threads = [threading.Thread(target=worker, args=(p,), daemon=True)
+                   for p in self.profiles for _ in range(max(1, self.workers_per_profile))]
         for t in threads:
             t.start()
         for t in threads:
@@ -250,11 +291,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--approved", type=Path, required=True)
     ap.add_argument("--cluster", action="append", help="default: every cluster in bundles/")
     ap.add_argument("--timeout", type=int, default=5400)
+    ap.add_argument("--workers-per-profile", type=int, default=1,
+                    help="concurrent reviews per browser profile (default 1)")
     ap.add_argument("--no-incognito", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args(argv)
     clusters = a.cluster or sorted(p.name for p in (a.root / "bundles").iterdir() if p.is_dir())
-    r = Round(a.root, a.ah, a.profile, clusters, a.approved, a.timeout, not a.no_incognito)
+    r = Round(a.root, a.ah, a.profile, clusters, a.approved, a.timeout, not a.no_incognito,
+              workers_per_profile=a.workers_per_profile)
     try:
         if a.dry_run:
             approval_budget(a.approved)
