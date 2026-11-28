@@ -1397,13 +1397,13 @@ field yet.
 > launch. See
 > [Delivered by M2, and what is not](#delivered-by-m2-and-what-is-not).
 > ☐ (M8, agent-proposed, revised 2026-11-28 to the operator's answers,
-> `approval: pending`; not in effect) a shared out-of-uid connector broker
+> approved 2026-11-29 by operator (relayed by fm-mgr); not built) a shared out-of-uid connector broker
 > service serving connector hosts with a tenant-vault handoff to a standing
 > broker identity, which under a third-party grant serves only a session's
 > approved calls, never the session's own connector servers, which then launch
-> without credentials on every launch path; that would lift the
+> without credentials on every launch path; once built, that lifts the
 > `third_party_no_store` refusal below; see
-> [The out-of-uid broker for connector hosts (proposed, M8)](#the-out-of-uid-broker-for-connector-hosts-proposed-m8).
+> [The out-of-uid broker for connector hosts (M8)](#the-out-of-uid-broker-for-connector-hosts-m8).
 
 ### Vault Sealing & OAuth2 Flows (`ah credentials`)
 
@@ -1495,10 +1495,10 @@ two CLI flows and the WebUI **Credentials → Service Connectors** panel:
    function `gateway_launch::refuse_credentialed_connectors_in_third_party_session`
    with the launching process's grant marker. A connector without credentials,
    and every connector in a trusted-local session, launches as before.
-   _(Proposed, M8, agent-proposed, revised 2026-11-28, `approval: pending`;
-   not in effect: this refusal is lifted for a launch, on every launch path,
+   _(M8, agent-proposed, revised 2026-11-28, approved 2026-11-29 by operator
+   (relayed by fm-mgr); not yet built: this refusal is lifted for a launch, on every launch path,
    only under the conditions of
-   [The out-of-uid broker for connector hosts](#the-out-of-uid-broker-for-connector-hosts-proposed-m8)
+   [The out-of-uid broker for connector hosts](#the-out-of-uid-broker-for-connector-hosts-m8)
    item 8, and stands everywhere else. A lifted launch binds no connector
    credential for the session: its connector servers start without one, and
    connector requests go only through the session's approved calls (items 6
@@ -1772,18 +1772,18 @@ and M7f); what each has delivered so far is stated in the item:
 
 These are recorded in the milestone file.
 
-#### The out-of-uid broker for connector hosts (proposed, M8)
+#### The out-of-uid broker for connector hosts (M8)
 
-> **Status:** ☐ Proposed, agent-proposed 2026-11-27 and revised 2026-11-28 to
+> **Status:** ☐ Approved 2026-11-29 by operator (relayed by fm-mgr); not
+> built. Agent-proposed 2026-11-27 and revised 2026-11-28 to
 > the operator's answers to its nine open questions (operator, 2026-11-27
 > (relayed by fm-mgr)), to the operator's rulings on the four points that
 > revision left open, and to the ruling on the one point the next revision
 > left open (operator, 2026-11-28 (relayed by fm-mgr)); no question is open,
-> and one derived consequence needs the operator's confirmation (item 3);
-> `approval: pending` (M8 Spec Changes). Nothing here is
-> in effect or built. The governing text is the platform's
-> [Third-Party-Web-Integration.md → Department SaaS connector hosts through the out-of-uid broker](../platform/specs/Third-Party-Web-Integration.md#department-saas-connector-hosts-through-the-out-of-uid-broker-proposed),
-> which only a human can approve and which lands through the platform
+> and the one derived consequence (item 3) was confirmed with the approval
+> (M8 Spec Changes). Nothing here is built. The governing text is the platform's
+> [Third-Party-Web-Integration.md → Department SaaS connector hosts through the out-of-uid broker](../platform/specs/Third-Party-Web-Integration.md#department-saas-connector-hosts-through-the-out-of-uid-broker),
+> approved with this subsection, which lands through the platform
 > repository's own process. This subsection states what it means for this
 > document's connectors and adds no rule of its own.
 
@@ -1798,10 +1798,10 @@ session treats as untrusted, not after the user.
 
 The launcher broker (item 2) runs under the launcher's uid. Under a
 third-party grant that is the session's uid, which the platform's credential
-isolation profile forbids for a broker that holds a credential. So until this
-proposal is approved and built, a `third_party_no_store` session refuses every
+isolation profile forbids for a broker that holds a credential. So until M8
+builds this, a `third_party_no_store` session refuses every
 credentialed connector (decision F3), and a launch path without a broker keeps
-decision C. Once approved, the proposal makes these changes. Under a
+decision C. The approved text makes these changes. Under a
 third-party grant the session's own `[[credentials]]` are bound nowhere: the
 session's connector servers run without credentials, its sandbox reaches no
 connector listener, and a connector host is reached only by an approved call
@@ -1852,12 +1852,13 @@ that a first-party user approved (operator, 2026-11-28 (relayed by fm-mgr)).
    frozen at launch. Under a third-party grant the launcher hands it to no
    broker: it is kept with the session's record on the REST server that runs
    the session's approved calls, and each approved call binds only specs of
-   its connector that are in it. _(Derived consequence, for the operator to
-   confirm: no ruling names where the list is kept. The drafter derived it
+   its connector that are in it. _(Derived consequence, confirmed by the
+   operator with the approval of 2026-11-29 (relayed by fm-mgr): no ruling
+   named where the list is kept. The drafter derived it
    from the launcher's list everywhere with no platform-signed record, and
    from the session binding nothing, which leaves that REST server's approved
-   calls as the list's only consumer; platform "Derived, for the operator to
-   confirm".)_ An approved call's specs reach the service
+   calls as the list's only consumer; platform "Derived, confirmed by the
+   operator".)_ An approved call's specs reach the service
    through the TPWI handshake directory, only once the call holds the
    service's isolation witness (`resolve_credential_broker`), and the call's
    table is frozen until the call ends. A session not under a third-party
@@ -1889,7 +1890,7 @@ that a first-party user approved (operator, 2026-11-28 (relayed by fm-mgr)).
    approved call that needs `_v2` on a host without a passing `_v2` artifact
    is refused before anything is sent, never run under `_v1`
    ([Sandbox-Profiles.md → Named, versioned confinement profiles](Sandbox-Profiles.md#named-versioned-confinement-profiles),
-   pending with this proposal). In that confinement the connector's server
+   approved with this subsection). In that confinement the connector's server
    receives `HTTPS_PROXY` and the table's CA as with the launcher broker.
 6. **Approved calls.** For a session under a third-party grant, the
    approved-call executor binds through the service, and its approved calls
@@ -2001,8 +2002,9 @@ approved calls, which alone use `_v2`'s second port (items 1, 3, 5, 6 and 8),
 and the forward check protects against the agent and prompt injection and is
 advisory against a determined first-party user (item 7). No question is
 open. One consequence the drafter derived from these rulings, where the frozen
-binding list is kept under a third-party grant (item 3), is not itself a
-ruling and needs the operator's confirmation when approving.
+binding list is kept under a third-party grant (item 3), was not itself a
+ruling; the operator confirmed it by approving the proposal as a whole
+(approved 2026-11-29 by operator (relayed by fm-mgr)).
 
 ### Outbound Secret Shielding for Department Data
 
@@ -3926,11 +3928,11 @@ the built-ins) and the same expansion
    (operator decision F3; see
    [Vault Sealing & OAuth2 Flows](#vault-sealing--oauth2-flows-ah-credentials)
    item 3).
-   _(Proposed, M8, agent-proposed, revised 2026-11-28, `approval: pending`;
-   not in effect: once the out-of-uid connector broker service serves
+   _(M8, agent-proposed, revised 2026-11-28, approved 2026-11-29 by operator
+   (relayed by fm-mgr); not yet built: once the out-of-uid connector broker service serves
    connector hosts from the tenant vault, a `third_party_no_store` launch
    whose conditions in
-   [The out-of-uid broker for connector hosts](#the-out-of-uid-broker-for-connector-hosts-proposed-m8)
+   [The out-of-uid broker for connector hosts](#the-out-of-uid-broker-for-connector-hosts-m8)
    item 8 hold materializes its connectors on every launch path **without
    any credential**: no declared target receives a placeholder, no broker
    binds anything for the session, and the connectors' tools are marked

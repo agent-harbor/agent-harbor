@@ -168,8 +168,12 @@ whose sets also differ per command.
 
 ## Named, versioned confinement profiles
 
-- `third_party_native_minimal_v1`: the **only** profile a third-party BYOS grant may use
-  for local/native execution. The generic `local`, `devcontainer`, and `disabled` profiles
+- `third_party_native_minimal_v1`: with `third_party_native_minimal_v2`, one of the
+  **only** two profiles a third-party BYOS grant may use for local/native execution:
+  `_v1` for every session under the grant, and `_v2` only for the confinement of an
+  approved department SaaS connector call under the router's rule in the note below
+  (Department SaaS Connectors M8, approved 2026-11-29 by operator (relayed by
+  fm-mgr)). The generic `local`, `devcontainer`, and `disabled` profiles
   are **explicitly rejected** for third-party grants (they permit host-home mounts, ambient
   network, or ptrace and are therefore not a sufficient boundary for untrusted-site-driven
   prompts). This is a **named, versioned** profile with **exact per-OS implementations** and
@@ -191,8 +195,8 @@ whose sets also differ per command.
     in [Extensions milestones](../milestones/2026-09-25-Extensions.milestones.org). The full brokered-egress tier
     remains the transparent **SNI-inspecting proxy** in the netns, which closes the residual
     (DNS-based filtering does not verify the TLS SNI actually sent).
-    _(Proposed, Department SaaS Connectors M8, agent-proposed 2026-11-28,
-    `approval: pending`; not in effect. Operator decisions of 2026-11-27 (relayed by
+    _(Department SaaS Connectors M8, agent-proposed 2026-11-28, approved 2026-11-29
+    by operator (relayed by fm-mgr); not yet built. Operator decisions of 2026-11-27 (relayed by
     fm-mgr): "a second outbound port in the third-party profile for the connector
     listener"; and of 2026-11-28 (relayed by fm-mgr): the widened profile is a new
     version with its own conformance artifact, and `_v1` stays as it is; and, also of
@@ -202,7 +206,7 @@ whose sets also differ per command.
     realization grants a confined process exactly one outbound TCP connect port today,
     the provider credential broker's (`ProfileRequest::broker_tcp_port` in
     `sandbox-third-party-profile`; `None` grants none). That stays
-    `third_party_native_minimal_v1`, unchanged. The proposal adds a second named,
+    `third_party_native_minimal_v1`, unchanged. This amendment adds a second named,
     versioned profile, **`third_party_native_minimal_v2`**: every requirement of this
     list, plus exactly one more outbound TCP connect port, the listener of the
     connector broker service. Both ports are listeners of the broker service account;
@@ -227,11 +231,11 @@ whose sets also differ per command.
 
     The connector listener's own rules (frozen bindings, the destination lock, one
     approved call's placeholders only) are in
-    [Third-Party-Web-Integration.md → Department SaaS connector hosts through the out-of-uid broker](../platform/specs/Third-Party-Web-Integration.md#department-saas-connector-hosts-through-the-out-of-uid-broker-proposed),
-    rules 5 and 7, which are the governing text and are pending with this note. Once
-    approved, this list's opening sentence (the **only** profile a third-party BYOS grant
-    may use) names both profiles, `_v2` only for approved connector calls under the
-    router's rule above, and the gate's sentence on generic aliases keeps naming `_v1`.
+    [Third-Party-Web-Integration.md → Department SaaS connector hosts through the out-of-uid broker](../platform/specs/Third-Party-Web-Integration.md#department-saas-connector-hosts-through-the-out-of-uid-broker),
+    rules 5 and 7, which are the governing text and are approved with this note. This
+    list's opening sentence names both profiles, `_v2` only for approved connector calls
+    under the router's rule above, and the gate's sentence on generic aliases keeps naming
+    `_v1`.
 
   - **No inherited credentials or ambient authority**; **no cross-process reach** — no
     `ptrace`, no shared PID/IPC/mount namespace with host or broker, no host clipboard,
