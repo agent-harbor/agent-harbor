@@ -6,7 +6,7 @@
  *
  * Every story renders the production `TaskDetailsPageView` driven by the
  * production `createTaskDetailsPageVM`, in the production `AppFrame`, over fake
- * services (`task-details-mock-services.ts`). A story declares no component and
+ * services (`stand-ins/task-details.ts`). A story declares no component and
  * no layout: a variant is a fixture (what the services answer) or an initial
  * ViewModel state. "StoryBook is supposed to mock only services used by the
  * ViewModels" (operator, 2026-11-05).
@@ -19,13 +19,31 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { expect, userEvent, within } from 'storybook/test';
+import { expect, screen, userEvent, waitFor, within } from 'storybook/test';
 
 import { richFeedbackRequests } from '../fixtures/feedback';
 import { TaskDetailsPageView } from '../../pages/task-details/TaskDetailsPageView';
-import { defaultTaskDetailsFixture, type TaskDetailsFixture } from './task-details-mock-services';
+import { planSessionSummary } from '@agent-harbor/webui-shared/viewmodel/__fixtures__/usage-summary';
+import {
+  agentsTaskDetailsFixture,
+  defaultTaskDetailsFixture,
+  type TaskDetailsFixture,
+} from '../../stand-ins/task-details';
+import {
+  createFakeWorkspaceSwitcher,
+  EMPTY_INDEX_SUMMARY,
+  LONG_NAME_WORKSPACE,
+  pendingIndexSummary,
+  STORY_WORKSPACES,
+} from '../../stand-ins/workspaces';
+import { standInIndexSummary } from '../../stand-ins/workspace-index';
+import {
+  defaultStandInAccount,
+  withStandInAccount,
+  type StandInAccountFixture,
+} from '../../stand-ins/task-details-account';
 import { page } from './task-details-page';
-import { recordedTaskDetailsFixture } from './recorded-task-details';
+import { recordedTaskDetailsFixture } from '../../stand-ins/recorded-task-details';
 import { RecordedScenario, scenarioPicker, type ScenarioArgs } from './scenario-picker';
 import {
   CLAUDE_CODE_ALL_EVENTS,
@@ -46,39 +64,8 @@ type Story = StoryObj<typeof meta>;
 /** A story over a recording, with the scenario picker. */
 type RecordedStory = StoryObj<ScenarioArgs>;
 
-/**
- * A task with `count` live agents (the live-agents pill): the implementation
- * agent, then a Manager, then reviewers, a researcher and a planner.
- */
-function agentsFixture(count: number): TaskDetailsFixture {
-  const base = defaultTaskDetailsFixture();
-  const session = (id: string, role: string, status: string) => ({
-    id,
-    role,
-    status,
-    started_at: '2026-01-26T10:22:00Z',
-    prompt: base.session.prompt,
-  });
-  const all = [
-    session(base.session.id, 'implementation', 'running'),
-    session('mgr-1', 'manager', 'running'),
-    session('rev-sec', 'reviewer', 'running'),
-    session('rev-perf', 'reviewer', 'paused'),
-    session('research-1', 'research', 'running'),
-    session('plan-1', 'planning', 'running'),
-  ].slice(0, count);
-  return {
-    ...base,
-    sessions: {
-      task_id: base.taskId,
-      total: all.length,
-      sessions: all,
-    } as TaskDetailsFixture['sessions'],
-  };
-}
-
 /** A Manager, an implementation agent and two reviewers running. */
-const manyAgentsFixture = () => agentsFixture(4);
+const manyAgentsFixture = () => agentsTaskDetailsFixture(4);
 
 /**
  * The task details page as the operator reviews it: header, left sidebar,
@@ -94,6 +81,43 @@ export const Default: RecordedStory = {
   ),
 };
 
+/** Types into the task page's composer and waits for its completion menu. */
+const typeInTaskComposer =
+  (text: string) =>
+  async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    const input = await canvas.findByTestId('instructions-input', {}, { timeout: 10_000 });
+    await userEvent.click(input);
+    await userEvent.type(input, text);
+    await expect(await canvas.findByTestId('autocomplete-list')).toBeVisible();
+  };
+
+/**
+ * The task page's composer completing in the running session
+ * (WAC-AREQ2): `@` lists the session workspace's files, the agent's
+ * additions marked "added in this session".
+ */
+export const ComposerAutocompleteFiles: RecordedStory = {
+  ...scenarioPicker(DEFAULT_RECORDING),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={DEFAULT_RECORDING}>
+      {recording => page(defaultTaskDetailsFixture({}, recording))}
+    </RecordedScenario>
+  ),
+  play: typeInTaskComposer('Check @compl'),
+};
+
+/** `/` in the running session: the agent's commands, then the workflows. */
+export const ComposerAutocompleteCommands: RecordedStory = {
+  ...scenarioPicker(DEFAULT_RECORDING),
+  render: (args: ScenarioArgs) => (
+    <RecordedScenario scenario={args.scenario} initial={DEFAULT_RECORDING}>
+      {recording => page(defaultTaskDetailsFixture({}, recording))}
+    </RecordedScenario>
+  ),
+  play: typeInTaskComposer('/'),
+};
+
 /**
  * The top bar pie's popup open under the pie: the [Milestones | Sessions]
  * switch and the branch with its copy button (the stand-in clipboard records
@@ -101,6 +125,14 @@ export const Default: RecordedStory = {
  */
 export const PiePopup: Story = {
   render: () => page(defaultTaskDetailsFixture(), { progressOpen: true }),
+};
+
+/** The pie's popup switched to its Sessions view (TOP-15): the session tree. */
+export const PiePopupSessions: Story = {
+  render: () => page(defaultTaskDetailsFixture(), { progressOpen: true }),
+  play: async () => {
+    await userEvent.click(await screen.findByRole('button', { name: 'Sessions' }));
+  },
 };
 
 /**
@@ -111,18 +143,24 @@ export const ModelDialog: Story = {
   render: () => page(defaultTaskDetailsFixture(), { modelDialog: { initialStep: 'choose' } }),
 };
 
-/** Another agent software chosen: the confirmation that the session stops and resumes. */
+/**
+ * Another agent software chosen (the recorded session runs Codex; Claude Code
+ * is chosen): the confirmation that the session stops and resumes.
+ */
 export const ModelDialogAgentSwitch: Story = {
   render: () =>
     page(defaultTaskDetailsFixture(), {
       modelDialog: {
         initialStep: 'confirm',
-        initialChoice: { agentId: 'codex', modelId: 'gpt-5.2-codex' },
+        initialChoice: { agentId: 'claude-code', modelId: 'claude-sonnet-4-6' },
       },
     }),
 };
 
-/** The switch fails at the server: the dialog stays open and says why (press Switch model). */
+/**
+ * A model switch within the session's agent software (Codex) fails at the
+ * server: the dialog stays open on the model list and says why.
+ */
 export const ModelSwitchFails: Story = {
   render: () =>
     page(
@@ -130,10 +168,19 @@ export const ModelSwitchFails: Story = {
       {
         modelDialog: {
           initialStep: 'choose',
-          initialChoice: { agentId: 'claude-code', modelId: 'claude-sonnet-4-6' },
+          initialChoice: { agentId: 'codex', modelId: 'gpt-5.2' },
         },
       },
-    ),
+    ), // Presses Switch model (and confirms an agent change) to reach the failure.
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const screen = within(canvasElement.ownerDocument.body);
+    await userEvent.click(await screen.findByTestId('model-switch-apply'));
+    const dialog = await screen.findByTestId('model-switch-dialog');
+    if (dialog.getAttribute('data-step') === 'confirm') {
+      await userEvent.click(await screen.findByTestId('model-switch-apply'));
+    }
+    await expect(await screen.findByTestId('model-switch-error')).toBeVisible();
+  },
 };
 
 /**
@@ -173,11 +220,44 @@ export const ForkedSession: Story = {
   },
 };
 
+/**
+ * The usage summary's spend split over the session's own model and `others`
+ * (70/20/10 % of the total; all of it for the session's alone): the cost
+ * popup's "By model".
+ */
+function withSpendByModel(fixture: TaskDetailsFixture, others: string[]): TaskDetailsFixture {
+  const summary = planSessionSummary();
+  const own = fixture.session.agent?.settings?.['model'];
+  const models = [typeof own === 'string' && own ? own : 'gpt-5.1-codex', ...others];
+  const shares = models.length === 1 ? [1] : [0.7, 0.2, 0.1].slice(0, models.length);
+  const total = summary.cost.apiEquivalentMicroUsd;
+  return {
+    ...fixture,
+    usageSummaries: [
+      {
+        ...summary,
+        cost: {
+          ...summary.cost,
+          byModel: models.map((key, i) => ({
+            key,
+            apiEquivalentMicroUsd: Math.round(total * shares[i]!),
+            realMicroUsd: Math.round(total * shares[i]!),
+            requests: Math.max(1, Math.round(summary.requests * shares[i]!)),
+          })),
+        },
+      },
+    ],
+  };
+}
+
 /** The spend popup with several models: the main session's and the sub-agents'. */
 export const MultiModelSpend: Story = {
   render: () =>
     page(
-      { ...defaultTaskDetailsFixture(), models: { multiModelSpend: true } },
+      withSpendByModel({ ...defaultTaskDetailsFixture(), models: { multiModelSpend: true } }, [
+        'claude-haiku-4-5',
+        'claude-sonnet-4-6',
+      ]),
       { usagePopup: 'cost' },
     ),
 };
@@ -227,29 +307,176 @@ export const FeedbackScreenshots: Story = {
 export const FeedbackAnswerFails: Story = {
   render: () =>
     page(richFeedbackFixture('the hub is unreachable'), { openFeedbackId: 'fb-rotation-window' }),
+  // Answer the open question; the hub refuses it, so the row says "Not sent"
+  // with Retry beside it and the form keeps the answer (FB-6, FB-15).
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.type(
+      await canvas.findByTestId('feedback-response-textarea'),
+      '30 seconds, then revoke the family',
+    );
+    await userEvent.click(canvas.getByTestId('feedback-response-submit'));
+    await canvas.findByTestId('feedback-request-row-error-fb-rotation-window');
+    await canvas.findByTestId('feedback-request-retry-fb-rotation-window');
+  },
 };
 
 /** The pie's popup when the clipboard refuses: the copy button says "Copy failed". */
 export const PiePopupClipboardRefuses: Story = {
   render: () =>
     page({ ...defaultTaskDetailsFixture(), clipboardRefuses: true }, { progressOpen: true }),
+  // The branch's Copy, refused: the button says so.
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const body = within(canvasElement.ownerDocument.body);
+    const copy = await body.findByTestId('task-progress-branch-copy');
+    await userEvent.click(copy);
+    await waitFor(() => expect(copy.getAttribute('data-state')).toBe('failed'));
+  },
 };
 
 /**
  * The agent keeps working: the stand-in streams a thinking event every 0.8 s.
  * The feed follows while it is at the bottom; scroll up (wheel, keys, touch,
  * the scrollbar) and it stays where you are; scroll back to the very bottom
- * and it follows again.
+ * and it follows again. The play scrolls up and waits for new events: Jump to
+ * latest, the small round button in the feed's bottom-right corner, with the
+ * count of events since (FEED-51); a click on it follows again.
  */
 export const StreamingFeed: Story = {
   render: () => page({ ...defaultTaskDetailsFixture(), streamMs: 800 }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    const scroller = await canvas.findByTestId('activity-timeline-scroll-container');
+    await waitFor(() => expect(scroller.scrollHeight).toBeGreaterThan(0));
+    scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -400, bubbles: true }));
+    scroller.scrollBy({ top: -400 });
+    const jump = await canvas.findByTestId('jump-to-latest-button');
+    await canvas.findByTestId('unseen-event-count', undefined, { timeout: 5000 });
+    await expect(jump.getAttribute('aria-label')).toMatch(/^Jump to latest \(\d+ new\)$/);
+  },
 };
 
 /**
- * The Terminal view: the instructions card collapses to its bottom row (the
- * view switch with Watch only, the spend and the context indicators) and the
- * focus goes to the terminal, whose own input box takes the typing (the
- * operator, 2026-11-19).
+ * Hovers a feed's branch insertion point (`at`: its index, negative from the
+ * end) and clicks its Fork here: the Instructions Card moves to the point.
+ */
+const forkAt = async (canvasElement: HTMLElement, at: number) => {
+  const canvas = within(canvasElement);
+  const points = await waitFor(
+    () => {
+      const found = canvasElement.querySelectorAll<HTMLElement>(
+        '[data-testid="branch-insertion-point"]',
+      );
+      expect(found.length).toBeGreaterThan(4);
+      return [...found];
+    },
+    { timeout: 10_000 },
+  );
+  const point = points.at(at)!;
+  point.scrollIntoView({ block: 'center' });
+  await userEvent.hover(point);
+  await userEvent.click(await within(point).findByTestId('branch-insertion-button'));
+  const slot = await canvas.findByTestId('fork-composer-slot');
+  await waitFor(() =>
+    expect(slot.querySelector('[data-testid="instructions-card"]')).not.toBeNull(),
+  );
+  return { canvas, slot };
+};
+
+/**
+ * Scrolls the feed away from the fork point (to its far end) until the card
+ * sticks to `edge`: the top edge when the point is above (scrolled to the
+ * bottom), the bottom edge when it is below (scrolled to the top).
+ */
+const stickTo = async (canvasElement: HTMLElement, edge: 'top' | 'bottom') => {
+  const scroller = within(canvasElement).getByTestId('activity-timeline-scroll-container');
+  scroller.dispatchEvent(
+    new WheelEvent('wheel', { deltaY: edge === 'bottom' ? -400 : 400, bubbles: true }),
+  );
+  scroller.scrollTop = edge === 'bottom' ? 0 : scroller.scrollHeight;
+  await waitFor(() =>
+    expect(within(canvasElement).getByTestId('fork-composer-slot').getAttribute('data-edge')).toBe(
+      edge,
+    ),
+  );
+};
+
+/**
+ * A pending fork, inline (TDP-AREQ7; the operator, 2026-11-25: "clicking fork
+ * here was supposed to move the insturction card to the position where the
+ * fork starts"): after Fork here the Instructions Card itself stands in the
+ * feed at the fork point, the rows past it dimmed, the bottom slot empty.
+ * Inline the place says it: no label, only the × at the card's top right.
+ * Sending starts the fork; the × or Esc cancels.
+ */
+export const CardForkMode: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const { canvas, slot } = await forkAt(canvasElement, -4);
+    slot.scrollIntoView({ block: 'center' });
+    await waitFor(() => expect(slot.getAttribute('data-edge')).toBe('inline'));
+    await expect(canvas.queryByTestId('fork-indicator')).toBeNull();
+    await expect(canvas.getByTestId('fork-inline-dismiss')).toHaveAccessibleName('Cancel the fork');
+  },
+};
+
+/**
+ * The same fork scrolled past (the fork point above the viewport): the card
+ * sticks to the feed's top edge, and its header strip reads "Fork
+ * Instructions · from HH:MM ↑" (a click scrolls back to the point) with its ×.
+ */
+export const CardForkStuckTop: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const { canvas } = await forkAt(canvasElement, 1);
+    await stickTo(canvasElement, 'top');
+    await expect(canvas.getByTestId('fork-direction')).toHaveTextContent('↑');
+  },
+};
+
+/**
+ * The fork point below the viewport: the card sticks to the feed's bottom
+ * edge, its strip pointing down ("↓").
+ */
+export const CardForkStuckBottom: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const { canvas } = await forkAt(canvasElement, -2);
+    await stickTo(canvasElement, 'bottom');
+    await expect(canvas.getByTestId('fork-direction')).toHaveTextContent('↓');
+  },
+};
+
+/**
+ * The stuck fork cancelled with its strip's ×: the card is back at the
+ * bottom with its normal placeholder and send, nothing dimmed.
+ */
+export const CardForkDismissed: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const { canvas } = await forkAt(canvasElement, 1);
+    await stickTo(canvasElement, 'top');
+    await userEvent.click(
+      within(canvas.getByTestId('fork-indicator')).getByRole('button', {
+        name: 'Cancel the fork',
+      }),
+    );
+    await waitFor(() => expect(canvas.queryByTestId('fork-composer-slot')).toBeNull());
+    await expect(canvasElement.querySelectorAll('[data-dimmed]')).toHaveLength(0);
+    await expect(
+      canvas
+        .getByTestId('instructions-card-host')
+        .querySelector('[data-testid="instructions-card"]'),
+    ).not.toBeNull();
+  },
+};
+
+/**
+ * The Terminal view of a live session, watched only: the instructions card
+ * collapses to its bottom row (the view switch, the Watch only switch, the
+ * spend and the context indicators; the operator, 2026-11-19). With Watch only
+ * on, the strip above the terminal says that typing is not sent and the
+ * cursor is hidden (VIEW-6, VIEW-8); turn the switch off to type.
  */
 export const TerminalView: RecordedStory = {
   ...scenarioPicker(DEFAULT_RECORDING),
@@ -258,6 +485,12 @@ export const TerminalView: RecordedStory = {
       {recording => page(defaultTaskDetailsFixture({ centerView: 'terminal' }, recording))}
     </RecordedScenario>
   ),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    const watchOnly = await canvas.findByTestId('terminal-watch-only-toggle');
+    if (watchOnly.getAttribute('aria-checked') !== 'true') await userEvent.click(watchOnly);
+    await expect(await canvas.findByTestId('terminal-readonly-reason')).toBeVisible();
+  },
 };
 
 /** The left sidebar collapsed (the left sidebar toggle). */
@@ -288,22 +521,159 @@ export const CenterOnly: Story = {
 export const ManyAgents: Story = { render: () => page(manyAgentsFixture()) };
 
 /** One live agent: the pill's single avatar. */
-export const OneAgent: Story = { render: () => page(agentsFixture(1)) };
+export const OneAgent: Story = { render: () => page(agentsTaskDetailsFixture(1)) };
 
 /** Two live agents: the implementation agent and the Manager with its chevron. */
-export const TwoAgents: Story = { render: () => page(agentsFixture(2)) };
+export const TwoAgents: Story = { render: () => page(agentsTaskDetailsFixture(2)) };
 
 /** Three live agents: the avatars overlap slightly. */
-export const ThreeAgents: Story = { render: () => page(agentsFixture(3)) };
+export const ThreeAgents: Story = { render: () => page(agentsTaskDetailsFixture(3)) };
 
 /** Six live agents: three leaf avatars, then "+2" (a click shows the rest), and the Manager. */
-export const SixAgents: Story = { render: () => page(agentsFixture(6)) };
+export const SixAgents: Story = { render: () => page(agentsTaskDetailsFixture(6)) };
 
 /** The same page at phone width: the header's two rows and the single-column layout. */
 export const Narrow: Story = {
   render: () => page(manyAgentsFixture()),
   parameters: { viewport: { defaultViewport: 'mobile1' } },
   globals: { viewport: { value: 'mobile1' } },
+};
+
+/** A custom Storybook viewport `w<width>` (the canvas's size in the manager). */
+const viewportAt = (width: number) => ({
+  parameters: {
+    viewport: {
+      options: {
+        [`w${width}`]: { name: `${width} px`, styles: { width: `${width}px`, height: '900px' } },
+      },
+    },
+  },
+  globals: { viewport: { value: `w${width}` } },
+});
+
+/**
+ * A play function that shows a sidebar with its top-bar toggle, unless it is
+ * already shown (a capture at a desktop width keeps the page as it is).
+ */
+const showSidebar =
+  (side: 'left' | 'right') =>
+  async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    const toggle = await canvas.findByTestId(`task-details-${side}-sidebar-toggle`);
+    if (toggle.getAttribute('aria-pressed') !== 'true') await userEvent.click(toggle);
+    const panel = side === 'left' ? 'task-details-task-list-panel' : 'task-details-files-panel';
+    await waitFor(() => expect(canvas.getByTestId(panel)).toBeVisible());
+  };
+
+/**
+ * 700 px (WUI-SH-12: below 808 px one sidebar at a time): the page opens
+ * alone, and the right toggle shows the changes beside the centre; opening the
+ * left sidebar then would hide them.
+ */
+export const MediumOneSidebar: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  ...viewportAt(700),
+  play: showSidebar('right'),
+};
+
+/**
+ * 480 px (WUI-SH-12: below 584 px no sidebar fits beside the centre): the
+ * right toggle opens the changes as a full-screen overlay with its own close
+ * button; Escape closes it.
+ */
+export const NarrowChangesOverlay: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  ...viewportAt(480),
+  play: showSidebar('right'),
+};
+
+// -----------------------------------------------------------------------------
+// The breadcrumb's workspace item: its issue and AREQ counters (TOP-60..TOP-63)
+// -----------------------------------------------------------------------------
+
+/** The counts on their way: two skeletons of the counters' size (WSIX-AREQ2). */
+export const WorkspaceCountersLoading: Story = {
+  render: () =>
+    page(
+      defaultTaskDetailsFixture({
+        workspaceSwitcher: createFakeWorkspaceSwitcher({ loadIndexSummary: pendingIndexSummary }),
+      }),
+    ),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const crumb = await within(canvasElement).findByTestId('workspace-crumb-counters');
+    expect(within(crumb).getByTestId('workspace-counters-loading')).toBeVisible();
+  },
+};
+
+/** A workspace with nothing live and nothing outstanding: `0` and `0`, shown. */
+export const WorkspaceCountersZero: Story = {
+  render: () =>
+    page(
+      defaultTaskDetailsFixture({
+        workspaceSwitcher: createFakeWorkspaceSwitcher({
+          loadIndexSummary: async () => EMPTY_INDEX_SUMMARY,
+        }),
+      }),
+    ),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const crumb = await within(canvasElement).findByTestId('workspace-crumb-counters');
+    await waitFor(() =>
+      expect(within(crumb).getByTestId('workspace-counter-issues')).toHaveTextContent('0'),
+    );
+    expect(within(crumb).getByTestId('workspace-counter-areqs')).toHaveTextContent('0');
+  },
+};
+
+/** The server does not host the checkout (409): no counters, the name and its ▾ only. */
+export const WorkspaceCountersUnavailable: Story = {
+  render: () =>
+    page(
+      defaultTaskDetailsFixture({
+        workspaceSwitcher: createFakeWorkspaceSwitcher({
+          loadIndexSummary: () => Promise.reject(new Error('409: not hosted')),
+        }),
+      }),
+    ),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const crumb = await within(canvasElement).findByTestId('workspace-crumb-counters');
+    await waitFor(() => expect(crumb.getAttribute('data-state')).toBe('unavailable'));
+    expect(within(crumb).queryByRole('link')).toBeNull();
+  },
+};
+
+const LONG_TITLE =
+  'Migrate the OAuth2 token store from the legacy session table to the encrypted ' +
+  'key-value backend, keeping refresh tokens valid across the rollout and documenting the fallback';
+
+/** A long task title and a long workspace name: the name and then the title truncate. */
+function longNamesFixture(): TaskDetailsFixture {
+  const base = defaultTaskDetailsFixture();
+  return {
+    ...base,
+    session: { ...base.session, prompt: LONG_TITLE },
+    workspaceSwitcher: createFakeWorkspaceSwitcher({
+      workspaces: [...STORY_WORKSPACES, LONG_NAME_WORKSPACE],
+      current: LONG_NAME_WORKSPACE,
+      // The long-named workspace shows this repository's counts.
+      loadIndexSummary: () => standInIndexSummary('ws-agent-harbor'),
+    }),
+  };
+}
+
+export const LongNames: Story = { render: () => page(longNamesFixture()) };
+
+/**
+ * The same at 900 px: only the workspace's initials beside its counters, so
+ * the title keeps its 120 px (TOP-37, TOP-61).
+ */
+export const LongNames900: Story = {
+  render: () => page(longNamesFixture()),
+  parameters: {
+    viewport: {
+      options: { w900: { name: '900 px', styles: { width: '900px', height: '1000px' } } },
+    },
+  },
+  globals: { viewport: { value: 'w900' } },
 };
 
 /**
@@ -332,7 +702,54 @@ export const CodeWideDiffOnly: Story = {
  */
 export const ReviewAreqs: Story = {
   render: () => page(defaultTaskDetailsFixture(), { reviewTab: 'areqs' }),
+  // `yarn test:storybook --includeTags header-alignment` runs this check alone.
+  tags: ['header-alignment'],
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    await expectFilterBoxesAligned(canvasElement);
+  },
 };
+
+/** The widths the header alignment is checked at: both sidebars beside the centre at each. */
+const HEADER_ALIGNMENT_WIDTHS = [1600, 1280, 1000, 900];
+
+/**
+ * The header invariant (RSB-1, LSB-52, LSB-53): the left sidebar's filter box
+ * and the right sidebar's start at the same y, within 0.5 px, at every width
+ * where both sidebars sit beside the centre. The page is narrowed by its
+ * root's width (the shell follows it), so one run checks every width; the
+ * Storybook test runner runs it (`yarn test:storybook`; alone with
+ * `--includeTags header-alignment`).
+ */
+async function expectFilterBoxesAligned(canvasElement: HTMLElement): Promise<void> {
+  const leftFilter = () =>
+    canvasElement.querySelector<HTMLElement>(
+      '[data-testid="left-sidebar"] [data-testid="history-search"]',
+    );
+  const rightFilter = () =>
+    canvasElement.querySelector<HTMLElement>('[data-testid="changes-filter"]');
+  await waitFor(() => {
+    expect(leftFilter()).not.toBeNull();
+    expect(rightFilter()).not.toBeNull();
+  });
+  const frame = () => new Promise(resolve => requestAnimationFrame(() => resolve(undefined)));
+  const width = canvasElement.style.width;
+  try {
+    for (const w of HEADER_ALIGNMENT_WIDTHS) {
+      canvasElement.style.width = `${w}px`;
+      // The shell's resize observer re-fits the columns before the next paint.
+      await frame();
+      await frame();
+      const left = leftFilter()!.getBoundingClientRect().top;
+      const right = rightFilter()!.getBoundingClientRect().top;
+      expect(
+        Math.abs(left - right),
+        `filter boxes at ${w} px: left ${left}, right ${right}`,
+      ).toBeLessThanOrEqual(0.5);
+    }
+  } finally {
+    canvasElement.style.width = width;
+  }
+}
 
 /** Spec Changes: each spec file's summary and AREQs, the wide-blast-radius file, the diffs. */
 export const ReviewSpecChanges: Story = {
@@ -405,7 +822,7 @@ export const PriorityMenuOpen: Story = {
 export const WorkspaceSwitcherOpen: Story = {
   render: () => page(defaultTaskDetailsFixture()),
   play: openPopup('workspace-switcher-trigger', s =>
-    s.findByRole('listbox', { name: 'Select workspace' }),
+    s.findByRole('dialog', { name: 'Select workspace' }),
   ),
 };
 
@@ -436,9 +853,9 @@ export const ContextPopup: Story = {
   render: () => page(defaultTaskDetailsFixture(), { usagePopup: 'context' }),
 };
 
-/** The spend chip's popup with one model (MultiModelSpend shows several). */
+/** The spend chip's popup with one model, the session's (MultiModelSpend shows several). */
 export const CostPopupOpen: Story = {
-  render: () => page(defaultTaskDetailsFixture(), { usagePopup: 'cost' }),
+  render: () => page(withSpendByModel(defaultTaskDetailsFixture(), []), { usagePopup: 'cost' }),
 };
 
 /** The changes filter's `?` completion: the filter language's keys. */
@@ -468,7 +885,27 @@ export const HistorySearchOptionsOpen: Story = {
 /** The feed row's ⋯ menu. */
 export const RowMenuOpen: Story = {
   render: () => page(defaultTaskDetailsFixture()),
-  play: openPopup('activity-row-menu-button', s => s.findByTestId('activity-row-menu')),
+  // The feed's row menu opens from a row's context menu (the menu key or a
+  // right click); raised from the keyboard it opens at the row's top right.
+  // The last row on screen that has actions takes it (the feed sits at its
+  // bottom: the first rows are scrolled out, and a menu at their top right
+  // would open above the viewport).
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const doc = canvasElement.ownerDocument;
+    const view = doc.defaultView!;
+    await waitFor(() => expect(canvasElement.querySelector('[data-feed-row]')).not.toBeNull());
+    await waitFor(() => {
+      const onScreen = [...canvasElement.querySelectorAll('[data-feed-row]')].filter(row => {
+        const rect = row.getBoundingClientRect();
+        return rect.height > 0 && rect.top >= 0 && rect.top + 24 < view.innerHeight - 160;
+      });
+      for (const row of onScreen.reverse()) {
+        if (doc.querySelector('[data-af-menu]')) break;
+        row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      }
+      expect(doc.querySelector('[data-af-menu]')).not.toBeNull();
+    });
+  },
 };
 
 /** The Advanced Launch dialog, from the composer's ≡ button. */
@@ -614,4 +1051,122 @@ export const RecordedFeedRunsRawLlm: RecordedStory = {
       {recording => page(recordedTaskDetailsFixture(recording, 'raw-llm'))}
     </RecordedScenario>
   ),
+};
+
+/**
+ * How long the account stories wait for a popup or control to appear. The popup's limits are
+ * read over the stand-in services, and the default 1s of `findBy*` is too short under test load.
+ */
+const SLOW = { timeout: 10_000 };
+
+/**
+ * A task whose session has an account (its `llm_usage` record names it): the account
+ * services answer the runway chip, the popup and Switch Account (WPAR-AREQ3, WPAR-AREQ4).
+ * Both sidebars are collapsed (as CenterOnly does): the instructions card is then wide enough
+ * for its centre group, which the card shows only at 540px and wider (`@min-[540px]:flex`).
+ */
+const accountPage = (account: StandInAccountFixture = defaultStandInAccount()) =>
+  page(withStandInAccount(defaultTaskDetailsFixture(), account), {
+    taskListVisible: false,
+    filesVisible: false,
+  });
+
+/** Waits for the runway chip, then opens the account popup from it. */
+async function openAccountPopup() {
+  // The runway chip joins the row when the account's limits arrive, and the row then re-renders:
+  // a click on the chip as it was may land on a detached button. So click until the popup shows,
+  // clicking only while it is closed (a second click would close it again).
+  await waitFor(async () => {
+    if (!screen.queryByTestId('account-popup')) {
+      await userEvent.click(await screen.findByTestId('status-chip-runway', {}, SLOW));
+    }
+    if (!screen.queryByTestId('account-popup')) throw new Error('the account popup is not open');
+  }, SLOW);
+  await expect(await screen.findByTestId('account-popup', {}, SLOW)).toBeVisible();
+}
+
+/** Opens the account popup's picker and chooses the option `id` (`account:<name>` or `strategy:<name>`). */
+async function openPickerAndChoose(id: string) {
+  await openAccountPopup();
+  await userEvent.click(await screen.findByTestId('account-switch-button', {}, SLOW));
+  const option = await waitFor(() => {
+    const found = document.querySelector(
+      `[data-testid="account-picker-option"][data-option-id="${id}"]`,
+    );
+    if (!found) throw new Error(`no picker option ${id}`);
+    return found as HTMLElement;
+  }, SLOW);
+  await userEvent.click(option);
+}
+
+/**
+ * The runway chip in the centre group of the instructions card, naming the time until the
+ * session's account rotates (SVSB-AREQ7). The chip is drawn from the account limits the
+ * stand-in serves, and nothing else.
+ */
+export const RunwayChip: Story = {
+  tags: ['account'],
+  render: () => accountPage(),
+  play: async () => {
+    await expect(await screen.findByTestId('status-chip-runway', {}, SLOW)).toBeVisible();
+  },
+};
+
+/** The account popup open from the runway chip: the account's windows, runway and alternates. */
+export const AccountPopup: Story = {
+  tags: ['account'],
+  render: () => accountPage(),
+  play: openAccountPopup,
+};
+
+/**
+ * Switch Account chosen in the popup, then an alternate account picked: the confirmation
+ * names the target and the cost of the switch, and nothing is sent until Confirm.
+ */
+export const AccountSwitchConfirm: Story = {
+  tags: ['account'],
+  render: () => accountPage(),
+  play: async () => {
+    await openPickerAndChoose('account:backup');
+    await expect(await screen.findByTestId('account-picker-confirm', {}, SLOW)).toBeVisible();
+    await expect(
+      await screen.findByTestId('account-picker-confirm-item', {}, SLOW),
+    ).toHaveTextContent('backup');
+  },
+};
+
+/**
+ * A session launched with a named account: Switch Account is disabled and says why
+ * (`pinned`); the popup lists no alternate.
+ */
+export const AccountPinned: Story = {
+  tags: ['account'],
+  render: () =>
+    accountPage(
+      defaultStandInAccount({ picker: { ...defaultStandInAccount().picker, pinned: true } }),
+    ),
+  play: async () => {
+    await openAccountPopup();
+    const button = await screen.findByTestId('account-switch-button', {}, SLOW);
+    await expect(button).toHaveAttribute('aria-disabled', 'true');
+    await expect(await screen.findByTestId('account-switch-reason', {}, SLOW)).toHaveTextContent(
+      'pinned',
+    );
+  },
+};
+
+/**
+ * A switch the hub refuses (`no_alternate`): the popup says so in words and the session
+ * stays on its account.
+ */
+export const AccountSwitchRefused: Story = {
+  tags: ['account'],
+  render: () => accountPage(defaultStandInAccount({ refuse: 'no_alternate' })),
+  play: async () => {
+    await openPickerAndChoose('account:backup');
+    await userEvent.click(await screen.findByTestId('account-picker-confirm-accept', {}, SLOW));
+    await expect(await screen.findByTestId('account-switch-notes', {}, SLOW)).toHaveTextContent(
+      'Not switched',
+    );
+  },
 };

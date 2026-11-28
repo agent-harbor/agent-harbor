@@ -10,16 +10,16 @@ Prefix `AUTH`. Review groups: `secondary-pages`, `states-auth`, `themes`,
 
 Surfaces (code checked 2026-11-21):
 
-| Surface                                | Route / component                                                               | Storybook title                                |
-| -------------------------------------- | ------------------------------------------------------------------------------- | ---------------------------------------------- |
-| Password sign-in                       | `/auth/password`, `PasswordSignInView` (`webui/shared/src/components/sign-in/`) | `Sign In/Password`                             |
-| Passkey sign-in                        | `/auth/passkey`, `PasskeySignInView`                                            | `Sign In/Password` (`passkey-page*` stories)   |
-| Device verification                    | `/auth/device`, `routes/auth/device.tsx` (own markup)                           | `Pages/Auth/DeviceVerification`                |
-| Invitation accept                      | `/auth/invite/:token`, `InviteAcceptPage` (`platform/src/auth/`)                | `Pages/Auth/InviteAccept`                      |
-| Email verification                     | `/auth/verify-email`, `VerifyEmailPage` (`platform/src/auth/`)                  | `Pages/Auth/VerifyEmail`                       |
-| Platform gate                          | `PlatformOnly` → `UpgradeCTA`                                                   | `Platform/PlatformOnly`, `Platform/UpgradeCTA` |
-| Not available / forbidden              | `HostedOnlyRoute` → `HostedRouteUnavailable` ("Not available on this server")   | none                                           |
-| Hosted platform auth (consistency set) | `platform/src/auth/*`                                                           | `Platform/Auth/*`                              |
+| Surface                                | Route / component                                                                                                                | Storybook title                                                                        |
+| -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| Password sign-in                       | `/auth/password`, `PasswordSignInPageView` (`pages/sign-in/`) over `PasswordSignInView` (`webui/shared/src/components/sign-in/`) | `Pages/Sign In` (`password*`); the view's states: `Sign In/Password`                   |
+| Passkey sign-in                        | `/auth/passkey`, `PasskeySignInPageView` (`pages/sign-in/`) over `PasskeySignInView`                                             | `Pages/Sign In` (`passkey*`); the view's states: `Sign In/Password` (`passkey-page*`)  |
+| Device verification                    | `/auth/device`, `DeviceVerificationPageView` (`pages/auth/`)                                                                     | `Pages/Auth/DeviceVerification`                                                        |
+| Invitation accept                      | `/auth/invite/:token`, `InviteAcceptPageView` (`pages/auth/`)                                                                    | `Pages/Auth/InviteAccept`                                                              |
+| Email verification                     | `/auth/verify-email`, `VerifyEmailPageView` (`pages/auth/`)                                                                      | `Pages/Auth/VerifyEmail`                                                               |
+| Platform gate                          | `PlatformOnly` → `UpgradeCTA`                                                                                                    | `Platform/PlatformOnly`, `Platform/UpgradeCTA`                                         |
+| Not available / forbidden              | `HostedOnlyRoute` → `HostedRouteUnavailable` ("Not available on this server")                                                    | none                                                                                   |
+| Hosted platform auth (consistency set) | `/auth/login`, `/auth/signup`, `/auth/reset-password`: `AuthFormPageView` (`pages/auth/`) over `platform/src/auth/*`             | `Pages/Auth/Login`, `Pages/Auth/Signup`, `Pages/Auth/ResetPassword`; `Platform/Auth/*` |
 
 There is **no Forbidden page**: a `403` on `/admin/*` or `/portal/*` in a
 non-hosted deployment renders `HostedRouteUnavailable`; a hosted `403` has no
@@ -259,9 +259,13 @@ them go to the platform owner.
   move to `--text-inverse` with a light brand fill that passes.
 - **AUTH-102** Message tones from `--status-*` tokens, never dark-only
   Tailwind shades; colour always paired with an icon and words.
-- **AUTH-103** In light, the card has a visible boundary (`border-bdr-interactive`
-  plus `shadow-md`, as `SignInShell` does); in dark, the card is a quiet step
-  above the page (`#0a101f` on `#05070d`) plus a border.
+- **AUTH-103** The card is the shared card surface (`SESSION_CARD_SURFACE`:
+  the structural hairline `border-bdr` on `bg-surface-elevated`) plus
+  `shadow-md` in light, as `SignInShell` does; the fields inside it carry the
+  only strong (≥ 3:1) edges (the device code is an editable field, so it
+  keeps its edge). An info box on the card (the requesting device and its
+  key fingerprint) is a tonal inset without an edge (Design-System.md,
+  "Borders").
 
 ## 6. Interaction states
 
@@ -309,56 +313,55 @@ the `phone-width` story); themes dark and light.
 
 ### `states-auth`
 
-| Story id                                        | Sizes           | Notes                   |
-| ----------------------------------------------- | --------------- | ----------------------- |
-| `sign-in-password--default`                     | 900, 1280, 1920 |                         |
-| `sign-in-password--busy`                        | 1280            |                         |
-| `sign-in-password--wrong-password`              | 1280            |                         |
-| `sign-in-password--throttled`                   | 1280            |                         |
-| `sign-in-password--throttled-long`              | 1280            |                         |
-| `sign-in-password--no-password-set`             | 1280            | longest state (AUTH-82) |
-| `sign-in-password--unreachable`                 | 1280            |                         |
-| `sign-in-password--plain-http-warning`          | 1280            |                         |
-| `sign-in-password--passkey-only-notice`         | 1280            |                         |
-| `sign-in-password--both-factors-passkey-prompt` | 1280            |                         |
-| `sign-in-password--phone-width`                 | as authored     |                         |
-| `sign-in-password--passkey-page`                | 1280            |                         |
-| `sign-in-password--passkey-page-both-factors`   | 1280            |                         |
-| `sign-in-password--passkey-insecure-origin`     | 1280            |                         |
-| `pages-auth-deviceverification--default`        | 900, 1280       |                         |
-| `pages-auth-deviceverification--approved`       | 1280            | needs play (below)      |
-| `pages-auth-deviceverification--expired`        | 1280            | needs play (below)      |
-| `pages-auth-inviteaccept--valid-invitation`     | 1280            |                         |
-| `pages-auth-inviteaccept--loading`              | 1280            |                         |
-| `pages-auth-inviteaccept--expired-invitation`   | 1280            | needs play (below)      |
-| `pages-auth-inviteaccept--invalid-link`         | 1280            |                         |
-| `pages-auth-verifyemail--loading`               | 1280            |                         |
-| `pages-auth-verifyemail--success`               | 1280            |                         |
-| `pages-auth-verifyemail--error`                 | 1280            |                         |
-| `pages-auth-verifyemail--missing-token`         | 1280            |                         |
-| `platform-upgradecta--default`                  | 1280, 1920      |                         |
-| `platform-upgradecta--auth`                     | 1280            |                         |
-| `platform-platformonly--local-fallback`         | 1280            |                         |
-| `platform-platformonly--platform-enabled`       | 1280            |                         |
+| Story id                                      | Sizes           | Notes                   |
+| --------------------------------------------- | --------------- | ----------------------- |
+| `pages-sign-in--password`                     | 900, 1280, 1920 |                         |
+| `pages-sign-in--password-busy`                | 1280            |                         |
+| `pages-sign-in--password-wrong`               | 1280            |                         |
+| `pages-sign-in--password-throttled`           | 1280            |                         |
+| `pages-sign-in--password-throttled-long`      | 1280            |                         |
+| `pages-sign-in--password-not-set`             | 1280            | longest state (AUTH-82) |
+| `pages-sign-in--password-unreachable`         | 1280            |                         |
+| `pages-sign-in--password-insecure-origin`     | 1280            |                         |
+| `pages-sign-in--passkey-only-notice`          | 1280            |                         |
+| `pages-sign-in--password-then-passkey-prompt` | 1280            |                         |
+| `pages-sign-in--password-phone-width`         | as authored     |                         |
+| `pages-sign-in--passkey`                      | 1280            |                         |
+| `pages-sign-in--passkey-both-factors`         | 1280            |                         |
+| `pages-sign-in--passkey-insecure-origin`      | 1280            |                         |
+| `pages-auth-deviceverification--default`      | 900, 1280       |                         |
+| `pages-auth-deviceverification--approved`     | 1280            | needs play (below)      |
+| `pages-auth-deviceverification--expired`      | 1280            | needs play (below)      |
+| `pages-auth-inviteaccept--valid-invitation`   | 1280            |                         |
+| `pages-auth-inviteaccept--loading`            | 1280            |                         |
+| `pages-auth-inviteaccept--expired-invitation` | 1280            | needs play (below)      |
+| `pages-auth-inviteaccept--invalid-link`       | 1280            |                         |
+| `pages-auth-verifyemail--loading`             | 1280            |                         |
+| `pages-auth-verifyemail--success`             | 1280            |                         |
+| `pages-auth-verifyemail--error`               | 1280            |                         |
+| `pages-auth-verifyemail--missing-token`       | 1280            |                         |
+| `platform-upgradecta--default`                | 1280, 1920      |                         |
+| `platform-upgradecta--auth`                   | 1280            |                         |
+| `platform-platformonly--local-fallback`       | 1280            |                         |
+| `platform-platformonly--platform-enabled`     | 1280            |                         |
 
 Story defects to fix before the baseline (the capture-tooling agent):
 
-- `pages-auth-deviceverification--approved` and `--expired` mock the
-  decision response but have no play function, so they render the idle
-  Default state. Add a play that clicks Approve. Add `--denied`
+- (Done 2026-11-24: the three pages are Views over page ViewModels whose
+  stories run on the stand-in auth services, `stand-ins/auth.ts`, on a
+  hosted deployment; `--approved`, `--expired`, `--loading` and
+  `--expired-invitation` press Approve or Accept in their play functions.)
+- `pages-auth-deviceverification--*`: add `--denied`
   (play clicks Deny), `--submitting` (a never-resolving response),
   `--error-retryable` (500) and `--no-device-details` (no `device_name`).
-- `pages-auth-inviteaccept--expired-invitation` mocks a 410 for the accept
-  POST but nothing clicks Accept, and `--valid-invitation`'s details are never
-  fetched by the page: today Valid, Loading and Expired render the same idle
-  card. Add plays (click Accept) and `--accepting`, `--needs-account`,
-  `--success`.
+- `pages-auth-inviteaccept--*`: `--valid-invitation`'s details are never
+  fetched by the page; add `--needs-account` and `--success`.
 - Missing: `pages-auth-hostedunavailable--default` (HostedRouteUnavailable)
   and `pages-auth-forbidden--default` (needs a page first, AUTH-64).
 
 ### `secondary-pages`
 
-`sign-in-password--default`, `pages-auth-deviceverification--default`,
+`pages-sign-in--password`, `pages-auth-deviceverification--default`,
 `pages-auth-inviteaccept--valid-invitation`, `pages-auth-verifyemail--success`,
 `platform-upgradecta--default` at 1280 and 1600, both themes, beside the
 other secondary briefs' representatives.

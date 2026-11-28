@@ -28,7 +28,7 @@ import {
   isValidRepositoryUrl,
   extractRepositoryName,
   addToRecentRepositories,
-} from '../repository-selector-vm';
+} from '@agent-harbor/webui-shared/viewmodel/repository-selector-vm';
 
 // =============================================================================
 // Test Fixtures

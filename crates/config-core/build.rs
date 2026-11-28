@@ -575,6 +575,17 @@ mod schema {
         File,
     }
 
+    /// An indexing feature of the history store
+    /// (mirrors `ah_config_types::history::HistoryIndexFeature`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum HistoryIndexFeature {
+        Words,
+        IdentifierParts,
+        VocabularyTrigrams,
+        FullTrigrams,
+    }
+
     /// Minimal import section for schema generation
     /// (mirrors `ah_config_types::import::ImportConfig`).
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
@@ -607,6 +618,12 @@ mod schema {
         /// the OS credential store, a 0600 key file only on Linux without a
         /// Secret Service) or "file" (a 0600 key file; Linux only).
         pub key_storage: Option<HistoryKeyStorage>,
+        /// The indexing and search features the history store builds:
+        /// "words" (always on), "identifier-parts", "vocabulary-trigrams",
+        /// "full-trigrams". Absent, the store keeps what it has (a new store
+        /// builds words and full trigrams); a change rebuilds the affected
+        /// index tables.
+        pub index_features: Option<Vec<HistoryIndexFeature>>,
     }
 
     /// What a human UI needs to read a source's content
@@ -926,6 +943,226 @@ mod schema {
         pub subsystems: Option<Vec<String>>,
     }
 
+    /// `repository-fetcher.filter` values (mirrors
+    /// `ah_config_types::repository_fetcher::FetcherFilter`).
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+    pub enum FetcherFilter {
+        /// Commits and trees only; blobs fetched on demand
+        /// (<https://git-scm.com/docs/partial-clone>).
+        #[serde(rename = "blob:none")]
+        BlobNone,
+        /// Every object (full mirrors).
+        #[serde(rename = "none")]
+        None,
+    }
+
+    /// `repository-fetcher.mirror-location` values (mirrors
+    /// `ah_config_types::repository_fetcher::FetcherMirrorLocation`).
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum FetcherMirrorLocation {
+        /// Daemon-owned bare mirrors.
+        Daemon,
+        /// The user's existing Reprobuild clone caches, with daemon-owned mirrors
+        /// for the remotes that have none. Refused on a multi-tenant server.
+        ReprobuildClones,
+    }
+
+    /// Minimal repository fetcher section for schema generation (mirrors
+    /// `ah_config_types::repository_fetcher::RepositoryFetcherConfig`, field
+    /// for field and with the same descriptions). Every key is
+    /// security-critical (`TrustedScopesOnly`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct RepositoryFetcher {
+        /// Background fetching (default on). Off: no rounds; the model keeps its
+        /// last state, shown as not being refreshed.
+        pub enabled: Option<bool>,
+        /// Round interval of an active remote, a positive duration (default 5m on
+        /// the daemon, 1m on a server).
+        pub interval: Option<String>,
+        /// Round interval of a dormant remote, a positive duration (default 1h).
+        pub dormant_interval: Option<String>,
+        /// How recently a checkout must have been used for its remotes to be
+        /// active, a positive duration (default 7d).
+        pub active_window: Option<String>,
+        /// Rounds at once, at least 1 (default 4).
+        #[schemars(range(min = 1))]
+        pub max_concurrent: Option<u32>,
+        /// Rounds at once against one host, at least 1 (default 2).
+        #[schemars(range(min = 1))]
+        pub max_per_host: Option<u32>,
+        /// Kill a probe after this; also the longest wait for a Reprobuild pool's
+        /// lock. A positive duration (default 60s).
+        pub probe_timeout: Option<String>,
+        /// Kill a fetch after this, a positive duration (default 10m).
+        pub fetch_timeout: Option<String>,
+        /// Longest wait after failures, a positive duration (default 1h).
+        pub max_backoff: Option<String>,
+        /// Partial-clone filter of daemon-owned mirrors (default blob:none on the
+        /// daemon, none on a server).
+        pub filter: Option<FetcherFilter>,
+        /// Remotes (canonical form, e.g. github.com/org/*) or local paths never
+        /// fetched (default none).
+        pub exclude: Option<Vec<String>>,
+        /// Delete a daemon-owned mirror (or, in a Reprobuild pool, the fetcher's
+        /// own refs) whose remote has been out of the set this long. A positive
+        /// duration (default 30d).
+        pub mirror_retention: Option<String>,
+        /// Where remotes are fetched: daemon-owned bare mirrors, or the user's
+        /// existing Reprobuild clone caches (default daemon).
+        pub mirror_location: Option<FetcherMirrorLocation>,
+        /// The absolute path of the .../reprobuild/clones directory for
+        /// reprobuild-clones (default: Reprobuild's cache-root resolution).
+        pub reprobuild_clones_root: Option<String>,
+    }
+
+    /// Minimal badges section for schema generation (mirrors
+    /// `ah_config_types::badges::BadgesConfig`, field for field and with the
+    /// same descriptions). Both keys are security-critical
+    /// (`TrustedScopesOnly`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct Badges {
+        /// How often the periodic merge detector folds its candidates again,
+        /// runs a full pass and retries undelivered observations; at least 10s
+        /// (default 1m). A fetch that moves a watched remote is judged at once.
+        pub merge_detector_interval: Option<String>,
+        /// The oldest request the periodic merge detector watches, by when a
+        /// session first opened it; positive and at most 90d (default 90d).
+        pub merge_detector_lookback: Option<String>,
+    }
+
+    /// Whether a session popup link from `os` asks first (mirrors
+    /// `ah_config_types::intents::SessionPopupFromLinks`).
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum SessionPopupFromLinks {
+        /// The popup opens with no confirmation (the operator's default, D3).
+        #[default]
+        Open,
+        /// Agent Harbor asks before it opens the popup.
+        Ask,
+    }
+
+    /// `[intents.from-links]`: how links from the operating system's URL handler
+    /// and `ah open` are decided.
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct IntentsFromLinks {
+        /// Whether a session popup link asks before it opens the popup
+        /// (default `open`; `ask` turns a confirmation on).
+        pub session_popup: Option<SessionPopupFromLinks>,
+    }
+
+    /// Minimal intents section for schema generation (mirrors
+    /// `ah_config_types::intents::IntentsConfig`, field for field and with the
+    /// same descriptions). Its one key is security-critical (`Ladder`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct Intents {
+        /// `[intents.from-links]`.
+        pub from_links: Option<IntentsFromLinks>,
+    }
+
+    /// Minimal VCS activity metrics section for schema generation (mirrors
+    /// `ah_config_types::vcs_activity_metrics::VcsActivityMetricsConfig`,
+    /// field for field and with the same descriptions). Every key is
+    /// security-critical (`TrustedScopesOnly`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct VcsActivityMetrics {
+        /// Count every author's commits and lines from the repository state
+        /// fetcher's mirrors at all, the local `ah vcs-activity` report included
+        /// (default false).
+        pub enabled: Option<bool>,
+        /// Repositories counted, as globs over their canonical form
+        /// (github.com/org/*; `*` stays within one path component, `**` crosses
+        /// them); default ["**"].
+        pub include_repos: Option<Vec<String>>,
+        /// Repositories never counted, as globs over their canonical form
+        /// (default none).
+        pub exclude_repos: Option<Vec<String>>,
+        /// The most commits a pass reads (diffs), 1 to 100000 (default 2000); the
+        /// rest wait for the next pass and are reported as backlog.
+        #[schemars(range(min = 1, max = 100000))]
+        pub max_commits_per_pass: Option<u32>,
+        /// The least time between two passes, at least 10s (default 5m).
+        pub min_pass_interval: Option<String>,
+        /// The surfaces the series are exported to: "otlp", the daemon's OTLP
+        /// exporter of [telemetry.otel] ("prometheus" is accepted once the
+        /// daemon's Prometheus surface exists); default none, so nothing leaves
+        /// the machine.
+        pub export: Option<Vec<VcsActivityExportSurface>>,
+        /// How often every exported series is recorded again, unchanged, so a
+        /// Prometheus backend keeps it fresh: at least 5s and below 5m (default
+        /// 60s).
+        pub refresh_interval: Option<String>,
+        /// The most per-author series exported (default 20000); past it whole
+        /// (repository, author) pairs are dropped, least active first, and
+        /// counted in ah_vcs_activity_series_dropped.
+        #[schemars(range(min = 1))]
+        pub max_series: Option<u32>,
+        /// The author label of an author no registry entry names: "email" (the
+        /// normalized email, the default), "other" (the one label _unresolved)
+        /// or "drop" (not exported).
+        pub unresolved_authors: Option<VcsActivityUnresolvedAuthors>,
+        /// Author labels exported, as globs (`*` matches any characters);
+        /// default ["*"].
+        pub include_authors: Option<Vec<String>>,
+        /// Author labels never exported, as globs (default none); their changes
+        /// are still deduplicated against.
+        pub exclude_authors: Option<Vec<String>>,
+        /// The authors of the registry's configuration source, by author key
+        /// (`[vcs-activity-metrics.authors.<key>]`): each with its display name,
+        /// emails, OpenPGP and SSH signing keys and forge accounts. Configuration
+        /// wins every conflict with the other sources.
+        pub authors: Option<std::collections::BTreeMap<String, VcsActivityAuthorConfig>>,
+    }
+
+    /// Mirrors `ah_config_types::vcs_activity_metrics::VcsActivityAuthorConfig`.
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct VcsActivityAuthorConfig {
+        /// The author's name for display (`ah vcs-activity authors list`); never
+        /// exported.
+        pub display_name: Option<String>,
+        /// The author's commit email addresses (matched trimmed and without
+        /// regard to case, after the repository's .mailmap).
+        pub emails: Option<Vec<String>>,
+        /// The author's OpenPGP signing keys: a fingerprint (40 or 64 hex) or a
+        /// 16-hex key id, with or without 0x and spaces.
+        pub openpgp_keys: Option<Vec<String>>,
+        /// The author's SSH signing keys, as SHA256: fingerprints (what
+        /// `ssh-keygen -l` prints).
+        pub ssh_keys: Option<Vec<String>>,
+        /// The author's forge accounts: "github:<numeric id>", "gitlab:<numeric
+        /// id>" (gitlab.com) or "gitlab:<host>:<numeric id>".
+        pub forge_accounts: Option<Vec<String>>,
+    }
+
+    /// Mirrors `ah_config_types::vcs_activity_metrics::ExportSurface`.
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "lowercase")]
+    pub enum VcsActivityExportSurface {
+        /// The daemon's OTLP exporter (`[telemetry.otel]`).
+        Otlp,
+        /// The daemon's Prometheus surface; refused until it exists (VAM-M5).
+        Prometheus,
+    }
+
+    /// Mirrors `ah_config_types::vcs_activity_metrics::UnresolvedAuthors`.
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "lowercase")]
+    pub enum VcsActivityUnresolvedAuthors {
+        /// The normalized email (`_invalid` for one outside RFC 5322 `atext`).
+        Email,
+        /// The one label `_unresolved`.
+        Other,
+        /// Not exported (still deduplicated against).
+        Drop,
+    }
+
     /// The root configuration schema
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
     #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -981,6 +1218,12 @@ mod schema {
         pub llm_proxy: Option<LlmProxy>,
         #[serde(rename = "breakage-reports")]
         pub breakage_reports: Option<BreakageReports>,
+        #[serde(rename = "repository-fetcher")]
+        pub repository_fetcher: Option<RepositoryFetcher>,
+        pub badges: Option<Badges>,
+        #[serde(rename = "vcs-activity-metrics")]
+        pub vcs_activity_metrics: Option<VcsActivityMetrics>,
+        pub intents: Option<Intents>,
         // Mirrors `SchemaRoot::plugin_host` exactly (attributes included).
         // `ah-plugin-host`'s `tests/layered_config.rs`
         // (`the_schema_and_the_specs_cover_exactly_the_knobs`) compares the

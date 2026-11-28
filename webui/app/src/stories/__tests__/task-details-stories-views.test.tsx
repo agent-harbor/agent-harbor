@@ -63,13 +63,13 @@ describe('wta_areq13 every task page story serves a recording in GUI, TUI and LL
   for (const [name, story] of pageStories) {
     it(`${name}: the feed, the terminal and the LLM traffic show content`, async () => {
       renderStory(story);
-      // GUI: the recorded run's cards.
+      // GUI: the recorded run's rows.
       fireEvent.click(await screen.findByTestId('center-view-tab-activity', {}, TIMEOUT));
       await waitFor(
         () =>
-          expect(document.querySelectorAll('[data-testid="activity-card"]').length).toBeGreaterThan(
-            0,
-          ),
+          expect(
+            document.querySelectorAll('[data-activity-feed] [data-feed-row]').length,
+          ).toBeGreaterThan(0),
         TIMEOUT,
       );
       // TUI: the recorded terminal's text.

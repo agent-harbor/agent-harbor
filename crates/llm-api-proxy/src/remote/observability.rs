@@ -260,6 +260,10 @@ pub struct RemoteStatus {
     /// of the status document, only of the metrics exposition.
     #[serde(skip)]
     pub loss: super::loss_metrics::LossStatus,
+    /// The usage metrics (EWS12, `super::usage_metrics`); not part of the
+    /// status document, only of the metrics exposition.
+    #[serde(skip)]
+    pub usage: super::usage_metrics::UsageSnapshot,
     /// The selection and admission counters (OBS-AREQ17, milestone EWS11);
     /// only of the metrics exposition, never of the status document.
     #[serde(skip)]
@@ -664,6 +668,9 @@ impl RemoteStatus {
                     statuses.iter().map(|status| (status.agent.clone(), status.account.clone())),
                 ),
         );
+        // RUM-AREQ5: the rare usage series of every account served exist at 0
+        // before their first event.
+        accounts.usage_metrics.seed_accounts(served.iter().cloned());
         // The cap in force of every account served: the bound the admission
         // stage applied at its latest selection, else the configured cap.
         let settings = accounts.source.settings();
@@ -715,6 +722,7 @@ impl RemoteStatus {
             verifier: sources.verifier.clone(),
             cold_cache_loss: accounts.cold_cache.snapshot(),
             loss,
+            usage: accounts.usage_metrics.snapshot(),
             selection: SelectionSnapshot {
                 caps,
                 ..accounts.selection_counters.snapshot()
@@ -738,10 +746,9 @@ impl RemoteStatus {
 /// Labels are `agent`, `account` and `cause` only; the model enters through
 /// the price-ratio table in [`crate::cold_cache_loss`], never as a label.
 ///
-/// Writes nothing while no cold turn has been counted: a process that has no
-/// account cache ledger (today `serve-remote`) must keep its exposition
-/// byte-identical, and `tests/admin_surface.rs` pins the exact set of families
-/// it describes.
+/// Writes nothing while no cold turn has been counted (LOSS-AREQ3: the three
+/// families are absent until the first cold turn). Why no turn was cold is
+/// what [`render_cold_cache_classes`] shows from the first scrape.
 pub fn render_cold_cache_loss(text: &mut PrometheusText, snapshot: &ColdCacheLossSnapshot) {
     if snapshot.is_empty() {
         return;
@@ -778,6 +785,25 @@ pub fn render_cold_cache_loss(text: &mut PrometheusText, snapshot: &ColdCacheLos
             .series
             .iter()
             .map(|series| (labels(series), series.loss_input_token_equivalents)),
+    );
+}
+
+/// `ah_llm_proxy_cold_cache_classified_turns_total{class}`
+/// (`specs/Loss-Metrics.md` LOSS-AREQ4, milestone LSM8): every completed turn
+/// the cold-cache classifier saw, by the class it fell in. All seven classes
+/// are written from the first scrape, at 0, so a fleet with no cold turn shows
+/// which rule excluded its turns. No agent, account or session label: the
+/// class set is closed and the family has exactly seven series.
+pub fn render_cold_cache_classes(text: &mut PrometheusText, snapshot: &ColdCacheLossSnapshot) {
+    text.family(
+        "cold_cache_classified_turns_total",
+        MetricKind::Counter,
+        "Completed turns the cold-cache classifier saw, by class (cold, not_served, first_turn, \
+         new_prefix, nothing_was_warm, cache_read, no_cache_write).",
+        crate::cold_cache_loss::TURN_CLASSES
+            .iter()
+            .zip(snapshot.classified)
+            .map(|(class, count)| (vec![("class", (*class).to_string())], count as f64)),
     );
 }
 
@@ -1323,6 +1349,8 @@ pub fn render_metrics(status: &RemoteStatus) -> String {
     let mut text = PrometheusText::new();
     render_traffic(&mut text, &status.traffic);
     render_cold_cache_loss(&mut text, &status.cold_cache_loss);
+    render_cold_cache_classes(&mut text, &status.cold_cache_loss);
+    super::usage_metrics::render_usage(&mut text, &status.usage);
     render_selection_counters(&mut text, &status.selection);
 
     let account_labels = |account: &AccountStatus| {
@@ -1642,6 +1670,7 @@ mod tests {
             },
             generated_at_ms: 1,
             cold_cache_loss: ColdCacheLossSnapshot::default(),
+            usage: Default::default(),
             ca: CaStatus {
                 sha256: "ab".repeat(32),
                 not_after,
@@ -2062,6 +2091,7 @@ mod tests {
                 ..Default::default()
             },
             usage_headers: Default::default(),
+            local_answer: false,
         };
         counters.record_exchange(&capture(200, 10));
         counters.record_exchange(&capture(429, 30));

@@ -31,7 +31,9 @@ use std::sync::{Arc, RwLock};
 use ah_domain_types::SessionPriority;
 use ah_rest_api_contract::{
     CreateTaskRequest, CreateTaskResponse, ExecutorInventory, ExecutorSummaryResponse, FleetServer,
-    InboxResponse, ProblemDetails, Session, SessionStatus,
+    InboxClaimOutcome, InboxResponse, ManagerDecisionAnswer, ManagerDecisionDelivery,
+    ProblemDetails, Session, SessionEvent, SessionPromptRequest, SessionPromptResponse,
+    SessionStatus,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -102,6 +104,12 @@ pub struct FleetSession {
     pub created_at: Option<DateTime<Utc>>,
     pub updated_at: Option<DateTime<Utc>>,
     pub ended_at: Option<DateTime<Utc>>,
+    /// The front-end the session was started from (FES-AREQ10), as its
+    /// server reported it; `unknown` from a server that predates it.
+    pub origin_front_end: ah_domain_types::OriginFrontEnd,
+    /// The machine it runs on (its `workspace.host`), when its server knows
+    /// it; `server` names only the server that lists it.
+    pub host: Option<String>,
 }
 
 /// A change of the daemon's index of fleet sessions.
@@ -230,6 +238,80 @@ pub trait FleetUpstream: Send + Sync {
         priority: SessionPriority,
     ) -> Result<Session, FleetUpstreamError> {
         let _ = (session_id, priority);
+        Err(FleetUpstreamError::UnknownServer(server.to_string()))
+    }
+
+    /// `server`'s history of `session_id` (its
+    /// `GET /api/v1/sessions/{id}/events/history`, the latest page), oldest
+    /// first: what a Manager on this server is shown of another server's
+    /// session (`specs/Manager-Agent.md` § The evaluation scheduler,
+    /// "Sessions on other servers", "What the owner supplies").
+    async fn session_history(
+        &self,
+        server: &str,
+        session_id: &str,
+    ) -> Result<Vec<SessionEvent>, FleetUpstreamError> {
+        let _ = session_id;
+        Err(FleetUpstreamError::UnknownServer(server.to_string()))
+    }
+
+    /// Claim `server`'s inbox item `item_id` for `claimant` (its
+    /// `POST /api/v1/inbox/items/{itemId}/claim`): a scheduler claims another
+    /// server's item on that server ("The claim is taken on the owning
+    /// server"). Another Manager's live claim is an answer
+    /// ([`InboxClaimOutcome::Held`]), not an error.
+    async fn claim_item(
+        &self,
+        server: &str,
+        item_id: &str,
+        claimant: &str,
+    ) -> Result<InboxClaimOutcome, FleetUpstreamError> {
+        let _ = (item_id, claimant);
+        Err(FleetUpstreamError::UnknownServer(server.to_string()))
+    }
+
+    /// Release `claimant`'s claim on `server`'s inbox item `item_id` (its
+    /// `DELETE /api/v1/inbox/items/{itemId}/claim`); another claimant's claim
+    /// is left alone there.
+    async fn release_item_claim(
+        &self,
+        server: &str,
+        item_id: &str,
+        claimant: &str,
+    ) -> Result<(), FleetUpstreamError> {
+        let _ = (item_id, claimant);
+        Err(FleetUpstreamError::UnknownServer(server.to_string()))
+    }
+
+    /// Send `server` a Manager's decision about its session `session_id`
+    /// (its `POST /api/v1/sessions/{id}/manager-decision`): only the decision
+    /// crosses servers, and the owner checks the claim, the wait and the
+    /// session's own consent before it delivers (`specs/Manager-Agent.md`
+    /// § The evaluation scheduler, "Sessions on other servers", "Only the
+    /// decision crosses the substrate"). The owner's verdict and its `409`
+    /// refusals are answers ([`ManagerDecisionAnswer`]), not errors.
+    async fn deliver_manager_decision(
+        &self,
+        server: &str,
+        session_id: &str,
+        delivery: &ManagerDecisionDelivery,
+    ) -> Result<ManagerDecisionAnswer, FleetUpstreamError> {
+        let _ = (session_id, delivery);
+        Err(FleetUpstreamError::UnknownServer(server.to_string()))
+    }
+
+    /// Send `server` a message for its session `session_id` (its
+    /// `POST /api/v1/sessions/{id}/prompt`), as the daemon's own prompt route
+    /// does for a fleet session (`specs/REST-Service/API.md` § Send Prompt to
+    /// Existing Session, "a fleet session on a daemon"). A refusal is the
+    /// server's, relayed.
+    async fn prompt_session(
+        &self,
+        server: &str,
+        session_id: &str,
+        request: &SessionPromptRequest,
+    ) -> Result<SessionPromptResponse, FleetUpstreamError> {
+        let _ = (session_id, request);
         Err(FleetUpstreamError::UnknownServer(server.to_string()))
     }
 

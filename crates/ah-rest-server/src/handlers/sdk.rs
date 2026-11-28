@@ -1120,6 +1120,31 @@ async fn admit_sub_session(
     // it to launch anything, and the SDK's session views withhold it
     // (`crate::placement::redact_tier_backed_agent`).
     let envelope_template = task_sessions(&state, &tenant_ctx, &task_id).await?;
+
+    // NSP5 (`specs/Named-Starting-Points.md` § "Eligibility at admission
+    // (NSP5)", manager decision 2026-11-21): no SDK sub-session, task-graph
+    // node or operation session is started under a session prepared from a
+    // named starting point, whose contracted view is an access boundary this
+    // child would be placed outside of (the task's request directory, or a
+    // starting point of its own). Its ancestry is read from the server's
+    // records: the task, its first session's recorded lineage, and the
+    // sessions the spawn names. Checked before the spend admission, so a
+    // refused child reserves, records and places nothing.
+    let lineage: Vec<String> = envelope_template
+        .first()
+        .map(|session| session.id.clone())
+        .into_iter()
+        .chain(request.parent_session_ids.iter().cloned())
+        .chain(request.continues_from.iter().cloned())
+        .collect();
+    Box::pin(crate::admission::refuse_named_starting_point_descendant(
+        &state.db,
+        tenant_ctx.org_id().as_ref(),
+        &task_id,
+        &lineage,
+    ))
+    .await?;
+
     let AgentResolution { agent, tier } = match request.execution_role {
         Some(role) => {
             let mut agent = envelope_template
@@ -1626,12 +1651,14 @@ async fn admit_sub_session(
         description: None,
         handle: None,
         withheld: Vec::new(),
+        manager: None,
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{session_id}"),
             events: format!("/api/v1/sessions/{session_id}/events"),
             logs: format!("/api/v1/sessions/{session_id}/logs"),
         },
         priority,
+        origin_front_end: Default::default(),
         // A sub-session runs under its task's tool allow-list, as it runs under its
         // sandbox: a bounded task must not be able to spawn an unbounded agent. An
         // agent whose launcher cannot enforce the list refuses to start with it.
@@ -1757,6 +1784,10 @@ async fn admit_sub_session(
                 // binding, whose ledger must still admit it.
                 binding: parent.stored.binding.clone(),
                 configured_accounts: None,
+                // A child names no starting point: these two are read only by
+                // the contraction of a launch from one.
+                recorded_parent_session: None,
+                brings_llm_credential: false,
             };
             match crate::admission::admit(&state, &scope, spec).await? {
                 crate::admission::Admission::Prepared(prepared) => {
@@ -3752,6 +3783,7 @@ async fn record_ask_session(
         description: None,
         handle: None,
         withheld: Vec::new(),
+        manager: None,
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{session_id}"),
             events: format!("/api/v1/sessions/{session_id}/events"),
@@ -3759,6 +3791,7 @@ async fn record_ask_session(
         },
         // An ask is work done for the task: it sorts with the task's sessions.
         priority: template.map(|session| session.priority).unwrap_or_default(),
+        origin_front_end: Default::default(),
         allowed_tools: None,
     };
 

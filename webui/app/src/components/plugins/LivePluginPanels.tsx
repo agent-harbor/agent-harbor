@@ -56,6 +56,62 @@ export interface LivePluginPanelsProps {
    * server binds this stream to the viewer's tenant; when absent the default
    * single-tenant path is used unchanged. */
   tenant?: string | undefined;
+  /** Where the frames come from and the events go; absent: the live SSE stream
+   * and event endpoint above. A story or a test supplies a stand-in. */
+  transport?: PluginPanelTransport;
+}
+
+/** The two directions of the panel container's link to the plugin host. */
+export interface PluginPanelTransport {
+  /** Starts delivering frames; returns the disconnect. */
+  connect: (handlers: {
+    onOpen: () => void;
+    onFrame: (frame: WebFramePayload) => void;
+  }) => () => void;
+  /** Forwards a `contribution/event` to the host. */
+  send: (event: RuntimeEvent) => void;
+}
+
+/** The live transport: the `panel/web/frame` SSE stream and the event endpoint. */
+export function createLivePluginPanelTransport(props: {
+  framesUrl: string;
+  eventsUrl: string;
+  tenant?: string | undefined;
+}): PluginPanelTransport {
+  return {
+    send: event => {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (props.tenant) headers[TENANT_HEADER] = props.tenant;
+      void fetch(props.eventsUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(event),
+        // Include the same-origin session cookie only when a tenant is known, so
+        // the server can authorize it; otherwise never send credentials (the host
+        // may live on a different origin, e.g. an e2e harness).
+        credentials: props.tenant ? 'include' : 'omit',
+      }).catch(() => {
+        /* a transient event-post failure must never crash the WebUI */
+      });
+    },
+    connect: handlers => {
+      // Client-only: never runs during SSR.
+      if (typeof window === 'undefined' || typeof EventSource === 'undefined') return () => {};
+      const source = new EventSource(
+        withTenantParam(props.framesUrl, props.tenant),
+        tenantEventSourceInit(props.tenant),
+      );
+      source.addEventListener('open', () => handlers.onOpen());
+      source.addEventListener(WEB_FRAME_EVENT, (ev: MessageEvent) => {
+        try {
+          handlers.onFrame(JSON.parse(ev.data) as WebFramePayload);
+        } catch {
+          /* a malformed frame is dropped; the box keeps its last good state */
+        }
+      });
+      return () => source.close();
+    },
+  };
 }
 
 const DEFAULT_TIME_RANGES = ['24h', '7d', '30d'];
@@ -87,24 +143,10 @@ export default function LivePluginPanels(props: LivePluginPanelsProps) {
 
   let container!: HTMLDivElement;
   let runtime: ClientRuntime | undefined;
-  let source: EventSource | undefined;
 
-  /** Forward a `contribution/event` back to the host over the wire. */
-  const send = (event: RuntimeEvent): void => {
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (props.tenant) headers[TENANT_HEADER] = props.tenant;
-    void fetch(props.eventsUrl, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(event),
-      // Include the same-origin session cookie only when a tenant is known, so
-      // the server can authorize it; otherwise never send credentials (the host
-      // may live on a different origin, e.g. an e2e harness).
-      credentials: props.tenant ? 'include' : 'omit',
-    }).catch(() => {
-      /* a transient event-post failure must never crash the WebUI */
-    });
-  };
+  const transport = props.transport ?? createLivePluginPanelTransport(props);
+  /** Forward a `contribution/event` back to the host. */
+  const send = (event: RuntimeEvent): void => transport.send(event);
 
   /** Broadcast a container-owned scope / timeRange change to every panel box so
    * the plugin can re-scope. Modeled as an `input` event per contribution. */
@@ -134,30 +176,21 @@ export default function LivePluginPanels(props: LivePluginPanelsProps) {
     forwardScope();
   };
 
+  let disconnect: (() => void) | undefined;
+
   onMount(() => {
     // Client-only: the runtime binds to the live DOM. Never runs during SSR.
-    if (typeof window === 'undefined' || typeof EventSource === 'undefined') return;
-
+    if (typeof window === 'undefined') return;
     runtime = createRuntime({ document, root: container, send });
-
-    source = new EventSource(
-      withTenantParam(props.framesUrl, props.tenant),
-      tenantEventSourceInit(props.tenant),
-    );
-    source.addEventListener('open', () => setConnected(true));
-    source.addEventListener(WEB_FRAME_EVENT, (ev: MessageEvent) => {
-      try {
-        const payload = JSON.parse(ev.data) as WebFramePayload;
-        runtime?.applyWebFrame(payload);
-      } catch {
-        /* a malformed frame is dropped; the box keeps its last good state */
-      }
+    disconnect = transport.connect({
+      onOpen: () => setConnected(true),
+      onFrame: frame => runtime?.applyWebFrame(frame),
     });
   });
 
   onCleanup(() => {
-    source?.close();
-    source = undefined;
+    disconnect?.();
+    disconnect = undefined;
     runtime = undefined;
   });
 

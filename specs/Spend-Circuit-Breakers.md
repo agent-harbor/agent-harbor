@@ -1050,32 +1050,40 @@ resumed before expiry`). - One-click action buttons: **Approve +$10**, **Approve
    A sibling session's task-details page finds the campaign's item through
    `pausedSessions`.
 
-   **Money on the card** (operator decision of 2026-11-24, M5-5, relayed by
-   fm-mgr). The card shows money, in the account's currency: the spent
-   amount against the ceiling ("$25.00 / $25.00 cap"), the cost of each
-   breakdown category and of each top session and model, and the cache line's
-   saving ("$0.42 saved if resumed before expiry"), as the card contents
-   above list. Today
-   [WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui)
-   forbids any dollar value derived from API prices on an inbox item.
-   WUI-AREQ1 is the operator's decision of 2026-10-13, recorded in
-   WebUI-PRD by `da22673643f`, and the UX campaigns own WebUI-PRD. The money
-   card is therefore built only once WUI-AREQ1 is amended to allow it; that
-   amendment is the UX campaigns' work, and M5 records it as a blocker owned
-   by another campaign. The figures come from `InboxBudgetApproval.spend`
-   (its priced cost and the top sessions' and models' costs, in
-   microdollars) and the pause (`limitValue`, `spent`). The ledger and every
-   USD ceiling are in US dollars, so an account whose currency is not the
-   US dollar needs a conversion this spec does not define (an open question
-   for the operator, M5 Outstanding Tasks).
+   **Money on the card (operator decision, 2026-11-25).** Asked which money
+   the card shows under the amended
+   [WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1), the operator chose,
+   verbatim: "Subscription-equiv. $". The spend so far and the requested
+   top-up are to be shown in subscription-equivalent dollars, with the
+   labelled API-rate equivalent and the savings in the card's details.
 
-   Until WUI-AREQ1 is amended, the card built in round C stays, and it
-   follows WUI-AREQ1: no dollar value derived from API prices. A USD
-   ceiling is shown as the percentage used, and a token ceiling as its token
-   figures. The breakdown is in tokens, and the top sessions and models are
-   shares of the window in the tripped unit. The cache line is time left
-   ("Cache warm for 3m 40s"), with no "$ saved". Dollars appear only as the
-   top-up the operator authorizes. A USD ceiling offers **Approve +$10 &
+   This later decision governs the card. The operator's answer M5-5 of
+   2026-11-24 (relayed by fm-mgr) said the card shows money "in the
+   account's currency" once WUI-AREQ1 allows it; WUI-AREQ1 is now amended,
+   and the money form is the one above.
+
+   As implemented (2026-11-25): the full card's details list the window's
+   spend as **Real cost** and **API-equivalent cost**, with the cost popup's
+   names and tooltips. The budget's spend and ceilings are API-equivalent
+   dollars (`subscription_accounting`, and `InboxBudgetApproval.spend`
+   carries no real figure), so the real cost reads "not known: the budget
+   counts its spend at API rates" and no saving is shown. The API-equivalent
+   cost is the ceiling's spent amount against the ceiling for a USD ceiling
+   (`$5.02 of the $5.00 ceiling`), and otherwise the priced turns' cost when
+   the item carries the spend, with the unpriced turns counted. The
+   subscription-equivalent spend, the top-up in subscription-equivalent
+   dollars and the saving wait for the server to price the window's turns
+   at plan cost ([Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost))
+   and to convert a top-up into the ceiling's unit. ☐ **Pending (server,
+   owner: the Rust/gaps agent):** price the budget window at plan cost (the
+   spend so far in subscription-equivalent dollars and the saving against API
+   rates) and convert a top-up between the two units; budgets stay measured
+   in API-equivalent dollars internally unless a spec says otherwise. The headline stays a
+   share of the ceiling, and a token ceiling shows its token figures. The
+   breakdown is in tokens, and the top sessions and models are shares of the
+   window in the tripped unit. The cache line is time left ("Cache warm for
+   3m 40s"). The top-ups the operator authorizes are budget amounts in the
+   ceiling's unit. A USD ceiling offers **Approve +$10 &
    Resume** and **Approve +$50 & Resume**. A dollar top-up cannot raise a
    token ceiling, so a token ceiling offers its suggested top-up instead
    (for example **Approve +600k tokens & Resume**). A subscription-window
@@ -1091,9 +1099,10 @@ resumed before expiry`). - One-click action buttons: **Approve +$10**, **Approve
    next approver (a solo workspace) shows the
    `ah session resume <id> --approve-budget <delta>` command for the
    operator's terminal. A refusal that names a next approver names its role
-   and people. A `spend_top_up_invalid` refusal of a USD top-up is explained
-   without the server's `detail`, which quotes the window's spend in dollars;
-   a token ceiling's detail is in tokens and is shown. `spend_pause_already_approved` and `not_paused_by_budget`
+   and people. A `spend_top_up_invalid` refusal shows the server's `detail`:
+   for a USD top-up it quotes the window's spend at API rates, so it is shown
+   labelled ("API-equivalent dollars: $10.04 spent leaves …"); a token
+   ceiling's detail is in tokens. `spend_pause_already_approved` and `not_paused_by_budget`
    re-read the inbox.
 
    **M5 status (round D).** An approval from the card carries per-level
@@ -1115,7 +1124,7 @@ resumed before expiry`). - One-click action buttons: **Approve +$10**, **Approve
    addition, held to the level's minimum on the card, or a new USD ceiling
    (`$30`), sent as `{ "mode": "set" }` and checked by the server, because
    the card shows no ceiling in force or spend to check it against
-   (WUI-AREQ1). The fields include `This session` (the `branch` level) and
+   (above). The fields include `This session` (the `branch` level) and
    the tripped level when its other windows would re-trip, and the refusal's
    line says other budgets of the session are at their limit, not higher
    ones. The command shown to a solo operator writes a new ceiling without

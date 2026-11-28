@@ -64,8 +64,9 @@ pub mod warmth;
 
 pub use classify::{CacheClassifier, CacheOutcome, MissReason, PrefixState, RequestCacheClass};
 pub use observation::{
-    AccountCacheAttribution, AccountCacheKey, AccountCacheTracker, AccountCacheTurn,
-    CacheObservation, ObservationDecoder, ObservationEncoder, account_switch_cost_delta,
+    AccountCacheAttribution, AccountCacheKey, AccountCacheTracker, AccountCacheTrackerState,
+    AccountCacheTurn, CacheObservation, ObservationDecoder, ObservationEncoder,
+    account_switch_cost_delta,
 };
 pub use prices::{CostBreakdown, PriceTable, PricingModifiers, ResolvedRates, reported_cost_usd};
 pub use prompt::{CacheDirectives, CachePoint};
@@ -81,8 +82,8 @@ pub use surfaces::{
     SurfaceRow, TimerClass,
 };
 pub use usage::{
-    UsageBreakdown, UsageDialect, normalize_usage, normalize_usage_as_reported, response_usage,
-    usage_object,
+    CarriedCategories, UsageBreakdown, UsageDialect, normalize_usage, normalize_usage_as_reported,
+    response_usage, usage_object,
 };
 pub use warmth::{
     ActivityAnchor, AgentCacheReport, CacheWarmth, GapSample, ObservedRequest, ReachMargin,

@@ -342,6 +342,7 @@ print_completion_message() {
       "     sudo rc-update add ah-fs-snapshots-daemon default" \
       "     sudo rc-service ah-fs-snapshots-daemon start" \
       ""
+    print_snapshot_daemon_replacement_warning
   else
     # shellcheck disable=SC2016 # $USER is for the user's shell to expand
     printf '%s\n' \
@@ -359,6 +360,56 @@ print_completion_message() {
     "     ah tui" \
     "" \
     "For help: ah --help"
+}
+
+# print_snapshot_daemon_replacement_warning: on Alpine, warn when the snapshot
+# daemon still runs the old version after this install. The package's upgrade
+# hook asked a running daemon to replace itself (rc-service
+# ah-fs-snapshots-daemon upgrade), and a daemon whose live work holds the
+# replacement, or whose replacement failed, keeps that state in
+# /run/agentharborfsd/replacement-status.json, one line of compact JSON
+# (specs/Daemon-Hot-Upgrades.md, "Under OpenRC: idle re-exec", "Deadline").
+# The install itself succeeded, so the exit status stays 0. The file is mode
+# 0640 root:agent-harbor; one this user cannot read (not yet in the group) is
+# read through non-interactive sudo, and skipped when that needs a password.
+# AH_SNAPSHOT_DAEMON_STATUS_FILE is a test seam
+# (tests/install-script-native-routes-test).
+print_snapshot_daemon_replacement_warning() {
+  local file="${AH_SNAPSHOT_DAEMON_STATUS_FILE:-/run/agentharborfsd/replacement-status.json}"
+  local status="" state version live_work
+  [[ -e "$file" ]] || return 0
+  if [[ -r "$file" ]]; then
+    status="$(head -n 1 "$file" 2>/dev/null || true)"
+  else
+    status="$(sudo -n head -n 1 "$file" 2>/dev/null || true)"
+  fi
+  state="$(json_string_field state "$status")"
+  version="$(json_string_field version "$status")"
+  live_work="$(json_string_field live_work_text "$status")"
+  case "$state" in
+  pending | overdue)
+    printf '%s\n' \
+      "  ⚠ The snapshot daemon still runs its old version (${version:-unknown}):" \
+      "     live work (${live_work:-not recorded}) holds its replacement, and it" \
+      "     replaces itself with this version when that work ends." \
+      "     To replace it now, which stops that work:" \
+      "     sudo rc-service ah-fs-snapshots-daemon restart" \
+      ""
+    ;;
+  failed)
+    printf '%s\n' \
+      "  ⚠ The snapshot daemon still runs its old version (${version:-unknown}):" \
+      "     its last replacement failed (its log says why: idle_reexec_failed)." \
+      "     To replace it now: sudo rc-service ah-fs-snapshots-daemon restart" \
+      ""
+    ;;
+  esac
+}
+
+# json_string_field NAME TEXT: the value of the string field NAME in TEXT, one
+# line of compact JSON whose values hold no escaped quotes; empty when absent.
+json_string_field() {
+  sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p" <<<"$2" | head -n 1
 }
 
 # Execute main with all arguments

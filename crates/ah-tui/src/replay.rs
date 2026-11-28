@@ -282,7 +282,10 @@ pub fn replay_view_model(
 /// - the version popup's sources (§ Version popup, "In a replay"): the local
 ///   version `ah_version` (`ah --version`'s line after `ah `), this machine's
 ///   daemon for the hubs, and the agent the recording's `session_metadata`
-///   event names ([`recorded_agent`]).
+///   event names ([`recorded_agent`]);
+/// - the recorded session's id ([`recorded_session_id`]), which each
+///   contributed status row widget's plugin is told with the view
+///   (`specs/Plugin-Framework.md` § Per-viewer slot content).
 pub async fn configure_replay_viewer(
     viewer: &mut crate::viewer::ReplayViewer,
     events: &[ah_recorder::AhrEvent],
@@ -291,6 +294,15 @@ pub async fn configure_replay_viewer(
 ) {
     let usage = recording_usage_with_lineage(events).await;
     viewer.set_session_usage_with_settings(usage, settings);
+    viewer.set_viewed_session(recorded_session_id(events));
+    // The replay host's prevented-halts publication for this recording
+    // (`specs/Prevented-Halts-Metric.md` PHM-AREQ1). A replay has no daemon
+    // and no recorder behind it: this process hosts the session, so it folds
+    // the count here — with the one shared component, never a rule of its own
+    // — and hands the view model the number to display.
+    if let ah_core::SessionEvent::PreventedHalts { count, .. } = recording_prevented_halts(events) {
+        viewer.view_model_mut().set_halts_prevented(count as usize);
+    }
     let agent = recorded_agent(events);
     viewer.set_version_sources(crate::view_model::version_popup::VersionSources {
         local: ah_version.map(crate::view_model::version_popup::LocalVersion::from_version_line),
@@ -300,6 +312,33 @@ pub async fn configure_replay_viewer(
         agent_pending: false,
         replay: true,
     });
+}
+
+/// The session id a recording's last `session_metadata` event names (its
+/// `targetSessionId`, which the recorder writes from the launch's session),
+/// or `None` when it names none or the recording has no such event.
+pub fn recorded_session_id(events: &[ah_recorder::AhrEvent]) -> Option<String> {
+    use ah_rest_api_contract::SessionEvent;
+    events
+        .iter()
+        .rev()
+        .filter_map(|event| match event {
+            ah_recorder::AhrEvent::AgentEvent { payload, .. } => {
+                serde_json::from_slice::<SessionEvent>(payload).ok()
+            }
+            _ => None,
+        })
+        .find_map(|event| match event {
+            SessionEvent::Orchestration(orchestration)
+                if orchestration.kind.as_slice() == b"session_metadata" =>
+            {
+                Some(orchestration.target_session_id)
+            }
+            _ => None,
+        })
+        .flatten()
+        .and_then(|id| String::from_utf8(id).ok())
+        .filter(|id| !id.is_empty())
 }
 
 /// The agent a recording's `session_metadata` event names: the software of
@@ -413,6 +452,43 @@ pub async fn recording_usage_with_lineage(
         usage.ingest_event(&lineage);
     }
     usage
+}
+
+/// Every contract session event a recording's `AgentEvent` records carry, in
+/// recorded order. A payload that is not a contract event is skipped (an older
+/// recording, or a record of another shape).
+fn recorded_contract_events(
+    events: &[ah_recorder::AhrEvent],
+) -> Vec<ah_rest_api_contract::SessionEvent> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            ah_recorder::AhrEvent::AgentEvent { payload, .. } => {
+                serde_json::from_slice::<ah_rest_api_contract::SessionEvent>(payload).ok()
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The replay host's **publication** of the recording's prevented-halts count
+/// (`specs/Prevented-Halts-Metric.md` PHM-AREQ1), as the
+/// `ah_core::SessionEvent::PreventedHalts` a live session's host would send.
+///
+/// A replayed recording has neither a daemon nor a live recorder behind it, so
+/// the replaying process is the one that hosts the session: it folds the
+/// recording's own objective events through
+/// [`ah_analytics::SessionPreventedHalts`] — the single implementation of the
+/// selection and the per-episode dedup — and publishes the level. The viewer
+/// only displays it; nothing in the view models counts anything.
+///
+/// A recording with no qualifying events publishes zero, which is the truth
+/// about it rather than a missing value.
+pub fn recording_prevented_halts(events: &[ah_recorder::AhrEvent]) -> ah_core::SessionEvent {
+    let mut halts =
+        ah_analytics::SessionPreventedHalts::new(recorded_session_id(events).unwrap_or_default());
+    let publication = halts.publish_history(&recorded_contract_events(events));
+    ah_core::rest_task_manager::session_event_from_contract(publication)
 }
 
 /// The `N% ctx` of a recording ([`recording_usage`]); `None` when it holds no

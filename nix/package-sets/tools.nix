@@ -544,6 +544,27 @@
         assert builtins.elem agentVersions.qwen-default agentVersions.qwen;
         qwen-versions.${agentVersions.qwen-default};
 
+      # MiniMax Code's rolling window (MiniMax Code campaign M21), one package
+      # per version from nix/package-sets/rust-toolchain.nix's
+      # `minimax-code-version`. The dev shell's `mcode` is `pkgs.minimax-code`,
+      # the window's default.
+      minimax-code-versions = builtins.listToAttrs (
+        map (version: {
+          name = version;
+          value = pkgs.minimax-code-version (
+            agentVersions.minimax-code-npm.${version}
+            // {
+              inherit version;
+              lockFile = ../npm/minimax-code + "/${version}/package-lock.json";
+            }
+          );
+        }) agentVersions.minimax-code
+      );
+      minimax-code-default-package =
+        assert builtins.elem agentVersions.minimax-code-default agentVersions.minimax-code;
+        assert pkgs.minimax-code.version == agentVersions.minimax-code-default;
+        pkgs.minimax-code;
+
       # github-release prebuilt binary for one (agent, version). Picks the
       # current host platform's asset from `<slug>-sources`.
       githubAgentPlatformKey =
@@ -1156,6 +1177,7 @@
               cursorVersions = cursor-versions;
               grokVersions = grok-versions;
               agyVersions = agy-versions;
+              minimaxCodeVersions = minimax-code-versions;
             };
           }
           ''
@@ -1171,6 +1193,7 @@
             ${mkAgentVersionSymlinkBlock "cursor-agent" cursor-versions}
             ${mkAgentVersionSymlinkBlock "grok" grok-versions}
             ${mkAgentVersionSymlinkBlock "agy" agy-versions}
+            ${mkAgentVersionSymlinkBlock "mcode" minimax-code-versions}
           '';
 
       # Build-time regression check for the exact failure mode that otherwise
@@ -1220,6 +1243,17 @@
           esac
           printf '%s\n' "$agy_actual" > "$out/agy-${version}-version"
         '') agentVersions.agy}
+        ${lib.concatMapStringsSep "\n" (version: ''
+          mcode_actual="$(${minimax-code-versions.${version}}/bin/mcode --version)"
+          case "$mcode_actual" in
+            *"${version}"*) ;;
+            *)
+              echo "expected MiniMax Code ${version}, got: $mcode_actual" >&2
+              exit 1
+              ;;
+          esac
+          printf '%s\n' "$mcode_actual" > "$out/mcode-${version}-version"
+        '') agentVersions.minimax-code}
       '';
 
     in
@@ -1255,6 +1289,8 @@
           grok-versions
           agy-versions
           agy-default-package
+          minimax-code-versions
+          minimax-code-default-package
           agentVersionSymlinks
           agentVersionMatrix
           ;
@@ -1297,6 +1333,8 @@
         # cache instead of compiling pinned upstream agent flakes locally.
         aiCodingAgents =
           reviewCodingAgents
+          # MiniMax Code (`mcode`): nix/package-sets/rust-toolchain.nix builds it.
+          ++ [ minimax-code-default-package ]
           ++ pkgs.lib.optional (!isDarwin) pkgs.crush
           ++ pkgs.lib.optionals (system != "aarch64-linux") [
             pkgs.windsurf
@@ -1465,7 +1503,6 @@
           pkgs.shfmt # Shell script formatting
           pkgs.taplo # TOML formatting
           pkgs.addlicense # SPDX license header insertion
-          pkgs.commitlint # Commit message linting
           pkgs.cargo-sort # Cargo.toml dependency sorting
           pkgs.ripgrep # Used by check-merge-conflict hook
         ];
@@ -1539,6 +1576,16 @@
         # JSON, YAML, and other structured data manipulation utilities
         dataProcessingTools = [
           pkgs.jq
+        ];
+
+        # Metrics exposition validators: `promtool check metrics` reads the
+        # proxy's Prometheus exposition the way the fleet's scraper does
+        # (`specs/Remote-LLM-Proxy-Usage-Metrics.md` RUM-T-7,
+        # crates/llm-api-proxy/tests/remote_usage_metrics.rs).
+        # https://prometheus.io/docs/prometheus/latest/command-line/promtool/
+        metricsValidators = [
+          # promtool is in the `cli` output, not the server's `out`.
+          pkgs.prometheus.cli
         ];
 
         # Native build tooling for Rust crates needing system libs

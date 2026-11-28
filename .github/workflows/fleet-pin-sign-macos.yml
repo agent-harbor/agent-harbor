@@ -7,7 +7,18 @@
 # item 10). Built in BPP-M4 (a) of
 # milestones/2026-11-02-Background-Process-Packaging.milestones.org.
 #
-# For `revision` (a full commit SHA of this repository) the job:
+# Two triggers, one set of revision rules (item 2; the tag is the operator's
+# decision D1 (b) of 2026-11-24):
+#   - a push of the tag fleet-sign/<sha>, where <sha> is the full 40-hex SHA
+#     of the tagged commit. GitHub reads a tag-triggered workflow from the
+#     tagged commit, so this needs nothing on the default branch, and the
+#     revision signed is the tag's commit;
+#   - workflow_dispatch with input `revision`, which GitHub accepts only while
+#     this file is on the default branch (`stable`).
+# Either way the revision must be a commit of `agents`' history; anything
+# else is refused before the fleet store is read or a credential prepared.
+#
+# For that revision (a full commit SHA of this repository) the job:
 #   1. lists macos/<revision>/ in the fleet store; when its two zips and
 #      SHA256SUMS are all there it signs nothing, re-verifies them and prints
 #      their hashes (item 7);
@@ -25,7 +36,8 @@
 #
 # Everything that goes into the bundle comes from `revision` (the Nix build,
 # the entitlements files, the extension); the workflow and its scripts come
-# from the ref the run is dispatched on (item 2). The signing credentials are
+# from the ref the run is dispatched on, which for a tag is the revision
+# itself (item 2). The signing credentials are
 # release.yml's build-macos secrets under the same names, prepared by the
 # composite action that job uses, under RUNNER_TEMP, and removed at the end
 # even on failure (item 3, PKG-AREQ7 item 2).
@@ -34,9 +46,12 @@
 # and FLEET_S3_SECRET_ACCESS_KEY do not exist: the run then signs, and its
 # upload step fails with an error naming them. `upload-actions-artifact`
 # keeps that run's zips and SHA256SUMS as an Actions artifact; it is off by
-# default because the fleet store is the only store the specification names.
+# default because the fleet store is the only store the specification names,
+# a tag run never keeps one, and the input is removed once that key exists
+# (operator decision D2 (b), 2026-11-24; BPP-M4 Outstanding Tasks).
 #
-# Dispatch (never on push; a macOS runner slot is scarce):
+# Start a run (never on a branch push; a macOS runner slot is scarce):
+#   git push origin <40-hex sha>:refs/tags/fleet-sign/<the same sha>
 #   gh workflow run fleet-pin-sign-macos.yml --ref agents -f revision=<40-hex sha>
 #
 # The step logic is scripts/fleet_sign_macos.py and scripts/fleet-store.sh;
@@ -45,12 +60,19 @@
 name: Fleet pin signing (macOS)
 
 on:
+  # D1 (b): the tag's commit is the revision; the first step refuses a tag
+  # whose name is not that commit's full SHA.
+  push:
+    tags:
+      - 'fleet-sign/*'
   workflow_dispatch:
     inputs:
       revision:
         description: 'Full 40-hex commit SHA of agent-harbor/agent-harbor to sign (the fleet pin revision)'
         required: true
         type: string
+      # D2 (b): kept, off by default, until the fleet store's write key
+      # exists (BPP-M4 (h)); then removed. A tag run has no inputs: off.
       upload-actions-artifact:
         description: 'Also keep the signed zips and SHA256SUMS as an Actions artifact (7 days)'
         required: false
@@ -61,9 +83,12 @@ permissions:
   contents: read
 
 # One run per revision at a time (item 2): two runs for one revision would
-# race on the store's macos/<revision>/ objects.
+# race on the store's macos/<revision>/ objects. A dispatch and a tag of one
+# revision share the group: both key it as fleet-sign/<revision>. (A push
+# has no inputs, so inputs.revision is empty there and the tag's name is
+# used.)
 concurrency:
-  group: fleet-pin-sign-macos-${{ inputs.revision }}
+  group: fleet-pin-sign-macos-${{ inputs.revision && format('fleet-sign/{0}', inputs.revision) || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -74,19 +99,46 @@ jobs:
     # its 480): a cold Nix build of the app, the CLI and the agents, plus two
     # notarizations of up to 20 minutes each.
     timeout-minutes: 480
+    # REVISION is not set here: the first step derives it from the dispatch
+    # input or the tag and exports it only once it has passed its checks.
     env:
-      REVISION: ${{ inputs.revision }}
       AH_BUILD_CHANNEL: release
     steps:
       # Item 2: before anything else, so a branch, tag or short SHA never
-      # reaches a checkout. The helper repeats the check after checkout.
+      # reaches a checkout. A tag fleet-sign/<sha> must name its own commit
+      # (GITHUB_SHA, the commit a tag push runs at). REVISION reaches
+      # GITHUB_ENV only after the 40-hex check, so no input can add lines
+      # to it. The helper repeats the check after checkout.
       - name: Refuse a revision that is not a full commit SHA
         shell: bash
+        env:
+          INPUT_REVISION: ${{ inputs.revision }}
         run: |
-          if [[ ! "$REVISION" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::revision must be the full 40-hex commit SHA to sign, got '$REVISION'; a branch, tag or abbreviated SHA is refused (specs/Packaging.md PKG-AREQ9 item 2)"
+          fail() {
+            echo "::error::$1 (specs/Packaging.md PKG-AREQ9 item 2)"
             exit 1
+          }
+          case "$GITHUB_EVENT_NAME" in
+            workflow_dispatch)
+              revision="$INPUT_REVISION"
+              ;;
+            push)
+              if [[ "$GITHUB_REF" != refs/tags/fleet-sign/* ]]; then
+                fail "a push runs this workflow only for a tag fleet-sign/<sha>, not $GITHUB_REF"
+              fi
+              revision="${GITHUB_REF#refs/tags/fleet-sign/}"
+              ;;
+            *)
+              fail "this workflow runs on a dispatch or a fleet-sign/<sha> tag, not on $GITHUB_EVENT_NAME"
+              ;;
+          esac
+          if [[ ! "$revision" =~ ^[0-9a-f]{40}$ ]]; then
+            fail "revision must be the full 40-hex commit SHA to sign, got '$revision'; a branch, tag or abbreviated SHA is refused"
           fi
+          if [[ "$GITHUB_EVENT_NAME" == push && "$revision" != "$GITHUB_SHA" ]]; then
+            fail "tag fleet-sign/$revision points at $GITHUB_SHA; a fleet-sign tag must name the full SHA of the commit it tags"
+          fi
+          echo "REVISION=$revision" >> "$GITHUB_ENV"
 
       # As in build-macos: a previous job's read-only Nix outputs in the
       # persistent workspace would stop checkout's clean.
@@ -113,7 +165,8 @@ jobs:
             platform
           permission-contents: read
 
-      # The dispatched ref: this workflow's scripts and composite actions.
+      # The dispatched ref, or the tag: this workflow's scripts and
+      # composite actions.
       - name: Check out the workflow's ref
         uses: actions/checkout@v5
         with:
@@ -125,7 +178,7 @@ jobs:
       - name: Check out the revision to sign
         uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.revision }}
+          ref: ${{ env.REVISION }}
           path: fleet-pinned
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
@@ -139,6 +192,12 @@ jobs:
           head="$(git -C fleet-pinned rev-parse HEAD)"
           if [[ "$head" != "$REVISION" ]]; then
             echo "::error::the checkout of $REVISION is at $head"
+            exit 1
+          fi
+          # A tag run's workflow and scripts are the tagged commit, which
+          # must be the revision signed (item 2), annotated tag or not.
+          if [[ "$GITHUB_EVENT_NAME" == push && "$(git rev-parse HEAD)" != "$REVISION" ]]; then
+            echo "::error::the tag's checkout is at $(git rev-parse HEAD), not the revision $REVISION it names"
             exit 1
           fi
           work="$RUNNER_TEMP/fleet-sign-$GITHUB_RUN_ID"
@@ -158,6 +217,19 @@ jobs:
           # The flake's `platform` input is private; see build-macos.
           nix-github-token: ${{ steps.submodule-token.outputs.token }}
           devshell: default
+
+      # Item 2 (D1 (b), 2026-11-24): only a commit of agents' history is
+      # signed, dispatched or tagged. The check fetches agents' commits
+      # (no trees or blobs) with the read-only token and fails before the
+      # store is read or any credential prepared, whatever the store holds.
+      - name: Refuse a revision that is not on agents
+        shell: bash
+        env:
+          FLEET_GIT_TOKEN: ${{ steps.submodule-token.outputs.token }}
+        run: |
+          nix develop --accept-flake-config -c python3 scripts/fleet_sign_macos.py check-on-branch \
+              --revision "$REVISION" --branch agents \
+              --repository "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
 
       # Item 7: all three objects present -> verify only; else sign.
       - name: Read the fleet store
@@ -362,13 +434,14 @@ jobs:
           nix develop --accept-flake-config -c python3 scripts/fleet_sign_macos.py summary \
               --revision "$REVISION" --dir "$FLEET_WORK/publish" --signed true --store "$STORE"
 
-      # Off by default: the fleet store is the specified store. For a run
-      # before BPP-M4 (h) has created it, this keeps the signed set.
+      # Off by default: the fleet store is the specified store. For a
+      # dispatched run before BPP-M4 (h) has created it, this keeps the
+      # signed set; a tag run never does (D2 (b), 2026-11-24).
       - name: Upload the signed set as an Actions artifact
-        if: ${{ steps.plan.outputs.action == 'sign' && inputs.upload-actions-artifact }}
+        if: ${{ steps.plan.outputs.action == 'sign' && github.event_name == 'workflow_dispatch' && inputs.upload-actions-artifact }}
         uses: actions/upload-artifact@v4
         with:
-          name: fleet-macos-${{ inputs.revision }}
+          name: fleet-macos-${{ env.REVISION }}
           path: ${{ env.FLEET_WORK }}/publish/
           if-no-files-found: error
           retention-days: 7

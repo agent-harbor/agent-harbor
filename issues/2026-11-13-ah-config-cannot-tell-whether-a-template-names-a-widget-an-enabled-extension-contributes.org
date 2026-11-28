@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-13
   :observed_in: agent-harbor @ 4bf2c0635
   :area: =crates/ah-config-types/src/status_bar_template.rs=, =crates/config-core/src/loader.rs=
@@ -41,3 +41,18 @@
 * Related
 
   Milestone M9 of =milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org=.
+
+* Resolution (2026-11-24, M9b part 2)
+
+  The operator decided on 2026-11-23 that =ah config= reads the enabled
+  Extensions' plugin manifests and reports a contributed widget no enabled
+  Extension declares as a WARNING naming the file, the key and the widget,
+  and that the configuration still loads (shared configurations may name
+  Extensions not installed on every machine); the viewer keeps its own
+  rejection. =specs/Session-Viewer-Status-Bar.md= § Configuration now says
+  so. Built in =crates/ah-extensions/src/status_bar_widgets.rs=
+  (=contributed_status_bar_widgets=, =undeclared_status_bar_widgets=) and
+  called from =ah config= / =ah config show=
+  (=crates/ah-cli/src/config_commands.rs=). Regression test:
+  =crates/ah-extensions/tests/status_bar_widgets.rs= (the same widget,
+  enabled and then disabled).

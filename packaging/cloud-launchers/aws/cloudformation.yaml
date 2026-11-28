@@ -20,6 +20,8 @@ Metadata:
           { default: TLS (mode is chosen from these; see the spec's Automatic TLS Provisioning) }
         Parameters:
           [TlsMode, PublicDomain, AcmeEmail, TlsExtraSans, CustomCertificateFile, CustomKeyFile]
+      - Label: { default: Database }
+        Parameters: [DatabaseBackend]
 
 Parameters:
   ImageId:
@@ -75,6 +77,11 @@ Parameters:
     Type: String
     Default: ''
     AllowedPattern: '^(/[A-Za-z0-9._/-]+)?$'
+  DatabaseBackend:
+    Type: String
+    Default: sqlite
+    AllowedValues: [sqlite, postgresql]
+    Description: "AH_DATABASE_BACKEND: the hub's database, sqlite or postgresql. PostgreSQL needs an instance with at least 8 GiB of RAM (the default settings); on a smaller instance the boot-time selection refuses PostgreSQL and the hub does not start (the refusal is on the serial console)."
 
 Rules:
   AcmeNeedsEmail:
@@ -217,6 +224,7 @@ Resources:
                     AH_ACME_EMAIL=${AcmeEmail}
                     AH_TLS_CUSTOM_CERT_FILE=${CustomCertificateFile}
                     AH_TLS_CUSTOM_KEY_FILE=${CustomKeyFile}
+                    AH_DATABASE_BACKEND=${DatabaseBackend}
               fs_setup:
                 - label: ah-data
                   filesystem: ext4

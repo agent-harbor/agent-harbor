@@ -722,8 +722,12 @@ fn bootstrap_scrubs_matching_handoff_after_authoritative_state_rewrite() {
     );
 }
 
+/// A different launch's payload on a retained volume (Runtime Selection § 5,
+/// decision L, approved 2026-11-26 by operator, relayed by fm-mgr): the volume
+/// keeps its staged state and registry, and the new launcher document's creator
+/// key is still installed, so the operator is never locked out.
 #[test]
-fn bootstrap_rejects_conflicting_transient_and_staged_credentials() {
+fn bootstrap_keeps_staged_state_and_installs_the_new_launchs_creator_key() {
     let dir = tempdir().unwrap();
     let state = dir.path().join("state");
     std::fs::create_dir_all(&state).unwrap();
@@ -734,14 +738,16 @@ fn bootstrap_rejects_conflicting_transient_and_staged_credentials() {
     std::fs::create_dir_all(&home).unwrap();
 
     let staged_payload = sample_payload("https://staged.example.com:4433");
-    let transient_payload = sample_payload("https://new-launch.example.com:4433");
+    let mut transient_payload = sample_payload("https://new-launch.example.com:4433");
+    transient_payload.creator.ssh_authorized_key =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAInewlaunchkey".to_string();
+    let staged_bytes = staged_payload.to_json_bytes().expect("serialize staged payload");
+    std::fs::write(&staged_bootstrap, &staged_bytes).expect("write staged payload");
     std::fs::write(
-        &staged_bootstrap,
-        staged_payload.to_json_bytes().expect("serialize staged payload"),
+        &transient_bootstrap,
+        transient_payload.to_json_bytes().expect("serialize transient payload"),
     )
-    .expect("write staged payload");
-    let transient_bytes = transient_payload.to_json_bytes().expect("serialize transient payload");
-    std::fs::write(&transient_bootstrap, &transient_bytes).expect("write transient payload");
+    .expect("write transient payload");
 
     let out = run_bootstrap(
         &staged_bootstrap,
@@ -752,17 +758,115 @@ fn bootstrap_rejects_conflicting_transient_and_staged_credentials() {
             transient_bootstrap.as_path(),
         )],
     );
-    let log_path = write_output_log("bootstrap-rejects-conflicting-transient", &out);
+    let log_path = write_output_log("bootstrap-different-payload-on-retained-volume", &out);
     assert!(
-        !out.status.success(),
-        "conflicting credentials must fail closed; full output: {}",
+        out.status.success(),
+        "a different payload on a retained volume must not fail the unit; full output: {}",
         log_path.display()
     );
     assert_eq!(
-        std::fs::read(&transient_bootstrap).expect("conflicting transient remains"),
-        transient_bytes,
-        "a new-launch credential must never be silently discarded"
+        std::fs::read(&staged_bootstrap).expect("staged payload remains"),
+        staged_bytes,
+        "the volume keeps its staged payload"
     );
+    assert_one_enrollment_entry(&enrollments_toml, "https://staged.example.com:4433");
+    let keys = std::fs::read_to_string(home.join(".ssh/authorized_keys"))
+        .expect("the new launch's creator key is installed");
+    assert!(
+        keys.contains("AAAAC3NzaC1lZDI1NTE5AAAAInewlaunchkey"),
+        "keys: {keys}"
+    );
+    assert!(
+        !keys.contains("example-bi2-test"),
+        "the staged payload's key is never installed from service-owned state: {keys}"
+    );
+    assert!(
+        !transient_bootstrap.exists(),
+        "the root-owned handoff is scrubbed so that it is not retried on every boot"
+    );
+}
+
+/// `--creator-key-only` is the selection-independent step of the appliance
+/// (decision G, approved 2026-11-26 by operator, relayed by fm-mgr): it installs
+/// the creator key and does nothing else, so a boot whose selection was refused
+/// still lets the operator log in.
+#[test]
+fn creator_key_only_installs_the_key_and_leaves_the_rest_to_the_enrolling_step() {
+    let dir = tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let staged_bootstrap = state.join("bootstrap.json");
+    let transient_bootstrap = dir.path().join("transient-bootstrap.json");
+    let enrollments_toml = state.join("enrollments.toml");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let payload = sample_payload("https://first-launch.example.com:4433");
+    let bytes = payload.to_json_bytes().expect("serialize payload");
+    std::fs::write(&transient_bootstrap, &bytes).expect("write transient payload");
+    let envs = [(
+        "AH_BOOTSTRAP_TRANSIENT_JSON_PATH",
+        transient_bootstrap.as_path(),
+    )];
+
+    for round in 0..2 {
+        let out = run_bootstrap_with_extra_args(
+            &staged_bootstrap,
+            &enrollments_toml,
+            &home,
+            &envs,
+            &["--creator-key-only"],
+        );
+        let log_path = write_output_log(&format!("creator-key-only-{round}"), &out);
+        assert!(
+            out.status.success(),
+            "round {round}; full output: {}",
+            log_path.display()
+        );
+    }
+    let keys = std::fs::read_to_string(home.join(".ssh/authorized_keys")).expect("key installed");
+    assert_eq!(
+        keys.lines().filter(|l| l.contains("example-bi2-test")).count(),
+        1,
+        "installing twice must not duplicate the key: {keys}"
+    );
+    assert_eq!(
+        std::fs::read(&transient_bootstrap).expect("handoff remains for the enrolling step"),
+        bytes,
+        "the key step must not consume the credential the enrolling step needs"
+    );
+    assert!(!staged_bootstrap.exists(), "the key step stages nothing");
+    assert!(!enrollments_toml.exists(), "the key step enrolls nothing");
+}
+
+#[test]
+fn creator_key_only_without_a_carrier_is_a_no_op() {
+    let dir = tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let staged_bootstrap = state.join("bootstrap.json");
+    let enrollments_toml = state.join("enrollments.toml");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    // Service-owned staged state alone never authorizes a key (see
+    // `bootstrap_recovery_does_not_trust_service_owned_creator_key`).
+    std::fs::write(
+        &staged_bootstrap,
+        sample_payload("https://staged.example.com:4433").to_json_bytes().unwrap(),
+    )
+    .unwrap();
+    let empty_root = dir.path().join("no-instances");
+    std::fs::create_dir_all(&empty_root).unwrap();
+
+    let out = run_bootstrap_with_extra_args(
+        &staged_bootstrap,
+        &enrollments_toml,
+        &home,
+        &[("AH_BOOTSTRAP_CLOUD_INIT_ROOT", empty_root.as_path())],
+        &["--creator-key-only"],
+    );
+    let log_path = write_output_log("creator-key-only-no-carrier", &out);
+    assert!(out.status.success(), "full output: {}", log_path.display());
+    assert!(!home.join(".ssh/authorized_keys").exists());
 }
 
 #[test]

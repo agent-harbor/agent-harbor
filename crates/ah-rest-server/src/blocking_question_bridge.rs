@@ -232,34 +232,68 @@ pub fn answer_selection(parked: &ParkedQuestion, answer: &str) -> Option<Blockin
     if wanted.is_empty() {
         return None;
     }
-    if let Some(id) = options
-        .iter()
-        .find(|option| {
-            option.id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(wanted))
-                || option.label.trim().eq_ignore_ascii_case(wanted)
-        })
-        .and_then(option_id)
-    {
+    if let Some(id) = named_option(options, wanted).and_then(option_id) {
         return Some(BlockingAnswer::SelectOption(id));
     }
     if !SessionAgentQuestionOption::is_permission_gate(options) {
         return parked.allow_option_id.clone().map(BlockingAnswer::SelectOption);
     }
-    let with_kind = |kind: PermissionOptionKind| {
-        options
-            .iter()
-            .find(|option| option.permission == Some(kind))
-            .and_then(option_id)
-    };
     match first_word_verdict(wanted)? {
         false => Some(
-            with_kind(PermissionOptionKind::RejectOnce)
-                .or_else(|| with_kind(PermissionOptionKind::RejectAlways))
+            verdict_option(options, false)
+                .and_then(option_id)
                 .map_or(BlockingAnswer::Cancel, BlockingAnswer::SelectOption),
         ),
-        // `allow_always` grants more than this gate, so only naming it
-        // (rule 1) selects it.
-        true => with_kind(PermissionOptionKind::AllowOnce).map(BlockingAnswer::SelectOption),
+        true => verdict_option(options, true)
+            .and_then(option_id)
+            .map(BlockingAnswer::SelectOption),
+    }
+}
+
+/// The option of a permission gate `options` that `answer` chooses, by the
+/// rules of [`answer_selection`], for a gate whose options have no ids: a
+/// native TUI tool-approval dialog the recorder recognized, answered by
+/// driving its label. `None` when the answer chooses no option (rule 4), and
+/// when it refuses a gate that offers no reject option: a dialog cannot be
+/// cancelled the way an RPC can, so the operator decides it.
+pub fn gate_option_for<'a>(
+    options: &'a [SessionAgentQuestionOption],
+    answer: &str,
+) -> Option<&'a SessionAgentQuestionOption> {
+    let wanted = answer.trim();
+    if wanted.is_empty() {
+        return None;
+    }
+    named_option(options, wanted).or_else(|| verdict_option(options, first_word_verdict(wanted)?))
+}
+
+/// Rule 1: the option `wanted` names by id or label, ignoring case and
+/// surrounding whitespace.
+fn named_option<'a>(
+    options: &'a [SessionAgentQuestionOption],
+    wanted: &str,
+) -> Option<&'a SessionAgentQuestionOption> {
+    options.iter().find(|option| {
+        option.id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(wanted))
+            || option.label.trim().eq_ignore_ascii_case(wanted)
+    })
+}
+
+/// Rules 2 and 3: the option a refusal (`approves == false`) or an approval
+/// selects. A refusal takes `reject_once`, else `reject_always`; an approval
+/// takes only `allow_once`, since `allow_always` grants more than this gate
+/// and only naming it (rule 1) selects it.
+fn verdict_option(
+    options: &[SessionAgentQuestionOption],
+    approves: bool,
+) -> Option<&SessionAgentQuestionOption> {
+    let with_kind =
+        |kind: PermissionOptionKind| options.iter().find(|option| option.permission == Some(kind));
+    if approves {
+        with_kind(PermissionOptionKind::AllowOnce)
+    } else {
+        with_kind(PermissionOptionKind::RejectOnce)
+            .or_else(|| with_kind(PermissionOptionKind::RejectAlways))
     }
 }
 

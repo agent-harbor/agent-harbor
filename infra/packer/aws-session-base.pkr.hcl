@@ -10,6 +10,8 @@
 #     user data,
 #   - the enrollment agent (ah-server-enrollment-agent.service), which enrolls
 #     the instance with the server and runs its sessions,
+#   - the agent CLIs a session runs, pinned by version and SHA-256
+#     (scripts/install-agents.sh; today OpenCode, as /usr/local/bin/opencode),
 #   - SSH hardened, cloud-init state, host keys and logs removed.
 # The provisioning steps are the scripts that provision every Ubuntu session
 # guest (the Family B OCI image, and the local VM the NSP10 test builds), so
@@ -26,6 +28,9 @@
 #   packer init     aws-session-base.pkr.hcl
 #   packer validate -var ah_version=2026.11.15 aws-session-base.pkr.hcl
 #   packer build    -var ah_version=2026.11.15 -var arch=x86_64 aws-session-base.pkr.hcl
+#
+#   # With a tag on everything the build creates, for a teardown to select by:
+#   packer build -var ah_version=2026.11.15 -var 'extra_tags={"ah:run"="nsp11-2026-11-24"}' aws-session-base.pkr.hcl
 #
 #   # From a specific build of `ah` (a static Linux binary on the build host):
 #   packer build -var ah_version=2026.11.15 -var ah_binary=/path/to/ah aws-session-base.pkr.hcl
@@ -113,10 +118,70 @@ variable "subnet_id" {
   description = "Subnet the build instance runs in. Empty: the default VPC's."
 }
 
+variable "extra_tags" {
+  type        = map(string)
+  default     = {}
+  description = "Further tags for everything the build creates: the builder instance, its volume, temporary key pair and security group, the AMI and its snapshots (e.g. a run tag a teardown selects by). They cannot replace Name or an ah-* tag."
+
+  validation {
+    condition     = alltrue([for k in keys(var.extra_tags) : !can(regex("^(ah-|Name$)", k))])
+    error_message = "The extra_tags variable cannot set Name or a tag starting with ah-."
+  }
+}
+
 variable "ami_regions" {
   type        = list(string)
   default     = []
   description = "Regions to copy the finished AMI to."
+}
+
+# --- Agent CLI pins (specs/Cloud-VM-Base-Images.md §3.0, "Agent CLIs") ---
+#
+# Each agent the image carries is pinned by version and by the SHA-256 of its
+# release archive for each architecture; scripts/install-agents.sh refuses
+# to install anything else. The pins are Packer variables, beside the
+# template's other build inputs, so a one-off build can override them
+# (-var opencode_version=... with both checksums) without editing the file.
+#
+# They must equal an entry of the repository's agent pins
+# (nix/agent-versions.nix, `opencode-sources`), the archives the dev shell and
+# its tests use: tests/packer-session-image/test_packer_template_validates_offline.py
+# fails otherwise. To move a pin: refresh nix/agent-versions.nix
+# (scripts/update-agent-versions.py) if the version is not there yet, copy
+# its version and its linux-x64 and linux-arm64 sha256 here, and run
+# `just test-packer-session-image` and `just test-packer-install-agents`.
+
+variable "opencode_version" {
+  type        = string
+  default     = "1.18.31"
+  description = "OpenCode release baked into the image (/usr/local/bin/opencode)."
+
+  validation {
+    condition     = can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+$", var.opencode_version))
+    error_message = "The opencode_version variable must be a release version X.Y.Z."
+  }
+}
+
+variable "opencode_sha256_x86_64" {
+  type        = string
+  default     = "b283e8dbe9e6fc224bb4b79992ce3bd2174b8b7b0c3e7d1b4e6024a1d11edc84"
+  description = "SHA-256 of opencode-linux-x64-baseline.tar.gz of opencode_version."
+
+  validation {
+    condition     = can(regex("^[0-9a-f]{64}$", var.opencode_sha256_x86_64))
+    error_message = "The opencode_sha256_x86_64 variable must be a SHA-256 (64 lowercase hex digits)."
+  }
+}
+
+variable "opencode_sha256_aarch64" {
+  type        = string
+  default     = "d4e332f46b227448582c0d9fc75f6f826dfe95c9f751bc2011fc4d937a042be6"
+  description = "SHA-256 of opencode-linux-arm64.tar.gz of opencode_version."
+
+  validation {
+    condition     = can(regex("^[0-9a-f]{64}$", var.opencode_sha256_aarch64))
+    error_message = "The opencode_sha256_aarch64 variable must be a SHA-256 (64 lowercase hex digits)."
+  }
 }
 
 # ---------------------------------------------------------------------------
@@ -134,13 +199,20 @@ locals {
   # The tags the AWS launcher selects the image by. Kept in one map, applied
   # to the AMI and its snapshots alike, so the image cannot be published with
   # one of them missing (tests/packer-session-image/run.sh asserts each).
-  ah_image_tags = {
+  ah_image_tags = merge(var.extra_tags, {
     "Name"       = local.image_name
     "ah-name"    = local.family_name
     "ah-arch"    = var.arch
     "ah-channel" = var.channel
     "ah-version" = var.ah_version
-  }
+  })
+
+  # The builder's own resources: the instance, its temporary key pair and
+  # security group (run_tags), and its volumes (run_volume_tags).
+  build_tags = merge(var.extra_tags, {
+    "Name"           = "packer-${local.image_name}"
+    "ah-image-build" = local.image_name
+  })
 
   instance_type = var.instance_type != "" ? var.instance_type : (var.arch == "aarch64" ? "t4g.small" : "t3.small")
 
@@ -192,10 +264,9 @@ source "amazon-ebs" "session-base" {
 
   tags          = local.ah_image_tags
   snapshot_tags = local.ah_image_tags
-  run_tags = {
-    "Name"           = "packer-${local.image_name}"
-    "ah-image-build" = local.image_name
-  }
+
+  run_tags        = local.build_tags
+  run_volume_tags = local.build_tags
 }
 
 # ---------------------------------------------------------------------------
@@ -205,6 +276,13 @@ source "amazon-ebs" "session-base" {
 build {
   name    = "agent-harbor-session-base"
   sources = ["source.amazon-ebs.session-base"]
+
+  # Every script provisioner runs as root through `sudo -E`, and its
+  # execute_command starts with {{ .Vars }}: Packer passes a provisioner's
+  # environment_vars to the script only through that placeholder (the shell
+  # provisioner's default command is `chmod +x {{.Path}}; {{.Vars}} {{.Path}}`,
+  # https://developer.hashicorp.com/packer/docs/provisioners/shell#execute_command),
+  # so a command without it runs the script with none of them set.
 
   # cloud-init must finish before packages are touched.
   provisioner "shell" {
@@ -241,7 +319,7 @@ build {
       "AH_INSTALL_FLAGS=--native --yes",
       "AH_BINARY=${var.ah_binary != "" ? "/tmp/ah-session-services/ah" : ""}",
     ]
-    execute_command = "sudo -E bash '{{ .Path }}'"
+    execute_command = "{{ .Vars }} sudo -E bash '{{ .Path }}'"
   }
 
   # --- Session services: accounts, sudoers bridge, bootstrap unit, enrollment agent ---
@@ -252,10 +330,21 @@ build {
     ]
   }
 
+  # --- Agent CLIs: the pinned, checksummed agents, in /usr/local/bin ---
+  provisioner "shell" {
+    script = "${path.root}/scripts/install-agents.sh"
+    environment_vars = [
+      "AH_OPENCODE_VERSION=${var.opencode_version}",
+      "AH_OPENCODE_SHA256_X86_64=${var.opencode_sha256_x86_64}",
+      "AH_OPENCODE_SHA256_AARCH64=${var.opencode_sha256_aarch64}",
+    ]
+    execute_command = "{{ .Vars }} sudo -E bash '{{ .Path }}'"
+  }
+
   # --- Harden SSH ---
   provisioner "shell" {
     script          = "${path.root}/scripts/harden-ssh.sh"
-    execute_command = "sudo -E bash '{{ .Path }}'"
+    execute_command = "{{ .Vars }} sudo -E bash '{{ .Path }}'"
   }
 
   # --- Cleanup (EBS snapshots are sparse, so free space is not zeroed; the
@@ -263,7 +352,7 @@ build {
   provisioner "shell" {
     script           = "${path.root}/scripts/cleanup.sh"
     environment_vars = ["AH_SKIP_ZERO_FREE=1", "AH_BUILD_SSH_USER=ubuntu"]
-    execute_command  = "sudo -E bash '{{ .Path }}'"
+    execute_command  = "{{ .Vars }} sudo -E bash '{{ .Path }}'"
   }
 
   post-processor "manifest" {
@@ -274,6 +363,7 @@ build {
       ah_arch    = var.arch
       ah_channel = var.channel
       ah_version = var.ah_version
+      opencode   = var.opencode_version
     }
   }
 }

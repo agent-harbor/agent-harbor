@@ -26,13 +26,11 @@
 #![cfg(unix)]
 #![allow(dead_code)]
 
-use ah_process_output::ReliableOutput;
 pub mod stuck_commands;
 
 use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use ah_notification_routing::{
@@ -281,7 +279,7 @@ pub enum HarnessShape {
     /// opencode 1.19.0's shell tool: `$SHELL -c <cmd>` spawned `detached`,
     /// stdin ignored, two pipes; the call completes on **`close`** (exit and
     /// both pipes closed, no cap), and a **non-zero exit sends one `SIGTERM`
-    /// to the process group** — which exit 130 is. The model is shown the
+    /// to the process group** — which the detach's exit 119 is. The model is shown the
     /// output text and no exit code at all.
     /// (the 1.19.0 bundle's `ChildProcess.make`/`CrossSpawnSpawner`, extracted
     /// as `oc-bash-region.js` / `opencode-strings.txt:114448,114453`.)
@@ -477,14 +475,13 @@ pub fn write_takeover_config(dir: &Path, evidence: &Path) -> PathBuf {
     path
 }
 
-/// Whether `pid` is gone (or an unreaped zombie).
+/// Whether `pid` has terminated (gone, or an unreaped zombie).
+///
+/// Read from the process table directly, never through a `ps` subprocess: a
+/// `ps` that cannot be run is no evidence of death, and on NixOS there is no
+/// `/bin/ps` to run (`ah_test_process_tree::state`).
 pub fn process_gone(pid: u32) -> bool {
-    let state = Command::new("/bin/ps")
-        .args(["-o", "stat=", "-p", &pid.to_string()])
-        .reliable_output()
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        .unwrap_or_default();
-    state.is_empty() || state.starts_with('Z')
+    ah_test_process_tree::pid_terminated(pid)
 }
 
 pub fn poll_for(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {

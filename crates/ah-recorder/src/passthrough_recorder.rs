@@ -83,7 +83,10 @@ use crate::{AhrWriter, PtyEvent, RecordingSession, WriterConfig};
 #[cfg(not(windows))]
 use crate::{PtyRecorder, PtyRecorderConfig};
 use ah_core::session_identity::{SpawnIdentity, guard_agent_spawn};
-use ah_core::task_manager_wire::TaskManagerMessage;
+use ah_core::task_manager_wire::{
+    SESSION_CONTROL_APPLIED, SESSION_CONTROL_NOT_APPLIED, SessionControlAckPayload,
+    TaskManagerMessage,
+};
 use ah_domain_types::redact_cli_args_for_diagnostics;
 use ah_ipc::IpcListener;
 use ah_passthrough_protocol::{FollowerToServer, ServerToFollower};
@@ -1243,6 +1246,10 @@ where
     .await
 }
 
+/// Why a session-socket frame was not applied when the recording no longer
+/// takes input (it is ending).
+const SESSION_LOOP_GONE: &str = "the recording session is no longer taking input";
+
 /// Write one frame to a follower and flush it. `false` when the follower is
 /// gone, or did not take the frame within `send_timeout` when one is given.
 async fn write_follower_frame<W>(
@@ -1334,6 +1341,13 @@ async fn serve_follower_inner<S>(
                 pending = Some(swap);
                 break;
             }
+            // A command-only client waits for its acknowledgement, not for
+            // the backlog: it goes out between whole frames, at once.
+            while let Ok(direct) = direct_rx.try_recv() {
+                if writer.write_all(&direct).await.is_err() {
+                    return;
+                }
+            }
             if writer.write_all(&frame).await.is_err() {
                 warn!("Failed to send backlog frame to follower, disconnecting");
                 return;
@@ -1412,6 +1426,9 @@ async fn serve_follower_inner<S>(
     // Using the typed [`FollowerToServer`] reader keeps framing identical
     // to the pre-refactor `TaskManagerMessage::read_from` path.
     let reader_future = async move {
+        // Why a frame since the last acknowledgement request was not applied,
+        // if one was not (`ah_core::session_control`).
+        let mut not_applied: Option<String> = None;
         loop {
             match FollowerToServer::read_from(&mut reader).await {
                 Ok(FollowerToServer::Keystrokes(bytes)) => {
@@ -1419,11 +1436,16 @@ async fn serve_follower_inner<S>(
                         "Received {} bytes of injected input from follower",
                         bytes.len()
                     );
-                    let _ = inject_tx.send(bytes);
+                    if inject_tx.send(bytes).is_err() {
+                        not_applied.get_or_insert_with(|| SESSION_LOOP_GONE.to_string());
+                    }
                 }
                 Ok(FollowerToServer::Resize { cols, rows }) => {
                     if let Err(error) = crate::validate_terminal_dimensions(cols, rows) {
                         warn!(%error, "Ignoring invalid resize from follower");
+                        not_applied.get_or_insert_with(|| {
+                            format!("invalid PTY resize {cols}x{rows}: {error}")
+                        });
                         continue;
                     }
                     debug!("Received resize from follower: {}x{}", cols, rows);
@@ -1435,7 +1457,9 @@ async fn serve_follower_inner<S>(
                         &tx,
                         &TaskManagerMessage::PtyResize((cols, rows)),
                     );
-                    let _ = resize_tx.send((cols, rows));
+                    if resize_tx.send((cols, rows)).is_err() {
+                        not_applied.get_or_insert_with(|| SESSION_LOOP_GONE.to_string());
+                    }
                 }
                 Ok(FollowerToServer::Ping(id)) => {
                     debug!(id, "Received passthrough latency ping from follower");
@@ -1454,11 +1478,41 @@ async fn serve_follower_inner<S>(
                         break;
                     }
                 }
-                Ok(FollowerToServer::Other(_)) => {
+                Ok(FollowerToServer::Other(message)) => match *message {
+                    TaskManagerMessage::SessionControlAckRequest(id) => {
+                        // This socket attests no peer, so a connection is
+                        // never refused here; the frames before the request
+                        // were handled in order above.
+                        let answer = match not_applied.take() {
+                            Some(reason) => SessionControlAckPayload::new(
+                                id,
+                                SESSION_CONTROL_NOT_APPLIED,
+                                &reason,
+                            ),
+                            None => SessionControlAckPayload::new(id, SESSION_CONTROL_APPLIED, ""),
+                        };
+                        let frame = TaskManagerMessage::SessionControlAck(answer)
+                            .to_length_prefixed_bytes();
+                        let _ = direct_tx.send(frame);
+                    }
+                    TaskManagerMessage::Signal(_) => {
+                        not_applied.get_or_insert_with(|| {
+                            "a passthrough recording takes no signals over its session socket"
+                                .to_string()
+                        });
+                    }
+                    TaskManagerMessage::DeliverQuestionAnswer(_)
+                    | TaskManagerMessage::DeliverManagerQuestionAnswer(_) => {
+                        not_applied.get_or_insert_with(|| {
+                            "a passthrough recording takes no question answers over its session socket"
+                                .to_string()
+                        });
+                    }
                     // Ignore other message types from follower (matches
                     // pre-refactor behavior — frames the recorder isn't expecting
                     // are discarded but the framing stays aligned).
-                }
+                    _ => {}
+                },
                 Err(_) => {
                     debug!("Follower input closed; owned output future remains active");
                     // Don't abort the writer! The follower might just be read-only.
@@ -1777,6 +1831,8 @@ pub struct PassthroughRecorder {
     /// When installed, the spawned recorder sets it as soon as the child exits
     /// and waits for the producer to close the feed before finalizing the AHR.
     session_event_source_stop: Option<Arc<AtomicBool>>,
+    /// Notified when `session_event_source_stop` is set.
+    session_event_source_stop_notice: Option<Arc<tokio::sync::Notify>>,
     /// Session-Sharing M16: externally-injected terminal snapshot-moments
     /// (in-VM AgentHarborFS-snapshot correlation). `None` until a caller installs a
     /// receiver via [`PassthroughRecorder::set_snapshot_receiver`] before
@@ -1965,6 +2021,7 @@ impl PassthroughRecorder {
             snapshot_rx: None,
             session_event_rx: None,
             session_event_source_stop: None,
+            session_event_source_stop_notice: None,
             running,
             shutdown_notify,
             child_pid,
@@ -2009,10 +2066,17 @@ impl PassthroughRecorder {
     /// exits, then waits for the producer to finish its bounded catch-up and
     /// close the feed. This ordering prevents late native events from arriving
     /// after the AHR writer has already been finalized.
+    ///
+    /// `stop_notice`, when given, is notified (`Notify::notify_waiters`) when
+    /// `source_stop` is set, so a producer waiting for changes learns it at
+    /// once instead of polling the flag (`specs/AHR-Event-Fusion.md`
+    /// § "Tail wakeups").
     pub fn session_event_feed_sender_with_source_stop(
         &mut self,
         source_stop: Arc<AtomicBool>,
+        stop_notice: Option<Arc<tokio::sync::Notify>>,
     ) -> mpsc::Sender<SessionEventFeed> {
+        self.session_event_source_stop_notice = stop_notice;
         self.install_session_event_feed(Some(source_stop))
     }
 
@@ -2204,9 +2268,13 @@ impl PassthroughRecorder {
         crate::pty::withhold_vault_secret_env(&mut cmd, &env);
         // And the variables this recording's caller withholds, as the PTY
         // backend does.
-        for key in &config.env_remove {
-            if !env.iter().any(|(name, _)| name.eq_ignore_ascii_case(key)) {
-                cmd.env_remove(key);
+        // And the telemetry vendors' credentials, unless the recorded command
+        // exports itself, as the PTY backend does.
+        for key in config.env_remove.iter().cloned().chain(
+            crate::pty::telemetry_credentials_withheld_from(&config.command),
+        ) {
+            if !env.iter().any(|(name, _)| name.eq_ignore_ascii_case(&key)) {
+                cmd.env_remove(&key);
             }
         }
         if let Some(cwd) = &config.cwd {
@@ -2440,6 +2508,7 @@ impl PassthroughRecorder {
             snapshot_rx: None,
             session_event_rx: None,
             session_event_source_stop: None,
+            session_event_source_stop_notice: None,
             running,
             shutdown_notify,
             child_pid: None,
@@ -2658,6 +2727,7 @@ impl PassthroughRecorder {
             snapshot_rx: None,
             session_event_rx: None,
             session_event_source_stop: None,
+            session_event_source_stop_notice: None,
             running,
             shutdown_notify,
             child_pid: None,
@@ -2774,6 +2844,7 @@ impl PassthroughRecorder {
         // pre-FM1 passthrough behavior — nothing to drain, no regression).
         let mut session_event_rx = self.session_event_rx.take();
         let session_event_source_stop = self.session_event_source_stop.take();
+        let session_event_source_stop_notice = self.session_event_source_stop_notice.take();
         let session_feed_active = session_event_rx.is_some();
         // Periodically flush fusion items whose correlated snapshot never
         // arrived (e.g. a read-only ToolUse with no shim snapshot), mirroring
@@ -3028,6 +3099,9 @@ impl PassthroughRecorder {
         // only reliable proof that no valid late event can still arrive.
         if let Some(stop) = session_event_source_stop.as_ref() {
             stop.store(true, Ordering::SeqCst);
+            if let Some(notice) = &session_event_source_stop_notice {
+                notice.notify_waiters();
+            }
         }
         if let Some(rx) = session_event_rx.as_mut() {
             let coordinated = session_event_source_stop.is_some();
@@ -4844,7 +4918,8 @@ mod tests {
         let mut recorder =
             PassthroughRecorder::start(config).await.expect("start passthrough recorder");
         let source_stop = Arc::new(AtomicBool::new(false));
-        let feed_tx = recorder.session_event_feed_sender_with_source_stop(Arc::clone(&source_stop));
+        let feed_tx =
+            recorder.session_event_feed_sender_with_source_stop(Arc::clone(&source_stop), None);
         assert_eq!(
             feed_tx.max_capacity(),
             SESSION_EVENT_FEED_CAPACITY,
@@ -5677,6 +5752,7 @@ mod tests {
             snapshot_rx: None,
             session_event_rx: None,
             session_event_source_stop: None,
+            session_event_source_stop_notice: None,
             running,
             shutdown_notify: Arc::new(Notify::new()),
             child_pid: None,

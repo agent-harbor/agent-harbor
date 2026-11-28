@@ -17,12 +17,19 @@ Surfaces (code checked 2026-11-21):
 | Arena-mode picker and badge          | `ArenaModePicker`, `ArenaModeBadge` (`webui/shared/src/components/task-feed/draft/`) | `Components/ArenaModePicker`                            |
 | Arena options in the models dropdown | `ModelsDropdown`                                                                     | `Common/ModelsDropdown` (`arena-mode`, `compact-arena`) |
 
-Both pages render under the global `Navbar` (SET-1). **Both page story files
-render a hand-written copy of the page** (`ArenaStoryView`,
-`LeaderboardStoryView`, fixed 700/600 px tall, no shell), not the route
-component: a review of these stories judges the copy. The real pages need a
-view component with props (phase, responses, ratings) that both the route and
-the stories render (§9).
+Both pages render under the global `Navbar` (SET-1). Each page is a View
+driven by a page ViewModel over its services (WTA-AREQ3):
+`pages/arena/ArenaPageView.tsx` with `createArenaPageVM`, and
+`pages/leaderboard/LeaderboardPageView.tsx` with `createLeaderboardPageVM`.
+The routes supply the live services (`pages/*/services-context.tsx`; the
+REST server serves no arena routes yet, so the live arena keeps a started
+battle waiting and the live leaderboard is empty), and the stories the
+stand-ins of `stand-ins/arena.ts` (the ratings per category, a battle whose
+answers arrive at once) in the story app frame. A story is an initial state
+of the ViewModel, and the stories stay interactive (start a battle, vote,
+change the category). A parity test
+(`pages/__tests__/arena-leaderboard-parity.test.tsx`) checks that the route
+and the story render the same page.
 
 Specs: [ArenaMode.md](../../ArenaMode.md),
 [WebUI-PRD → Arena & Leaderboard System](../../WebUI-PRD.md#arena--leaderboard-system),
@@ -94,8 +101,9 @@ Users: power users comparing models blind, and anyone reading the rankings.
   (a model mark + friendly name, the same avatar-like mark the feed uses), the
   provider, and the ELO delta with sign and arrow (▲ +12 green, ▼ −12 red, –
   0 neutral; SET-32 contrast in both themes); the result line ("Result: B is
-  better") and a secondary "New battle" button. The winner's pane gets a 2 px
-  brand or success outline so the outcome is visible at a glance.
+  better") and a secondary "New battle" button. The winner's pane's edge is
+  the success colour (one edge, no second outline around it) so the outcome
+  is visible at a glance; the revealed model's name is a tonal tag.
 - **ARENA-9 Battle history** (spec: collapsible list below; not built: audit
   only, no requirement on the capture).
 - **ARENA-10 Empty state.** Before the first battle, the area under the
@@ -114,7 +122,10 @@ Users: power users comparing models blind, and anyone reading the rankings.
   Trend; headers per SET-30 and sortable (spec: "clickable column headers",
   `aria-sort`, ELO descending by default; not sortable today); rows per
   SET-31 at 40–44 px with 12–16 px cell padding; numbers right-aligned,
-  tabular.
+  tabular. No rule between the filter row and the table (the space
+  separates them); the footer's rule is as wide as the table, so the rules'
+  ends line up. The podium ranks (1–3) are a brand-tinted circle without a
+  ring.
 - **ARENA-23 Rank.** Top three marked by a shape and a word, not emoji only:
   a 20 px medal glyph (SVG, gold / silver / bronze tones with ≥ 3:1) plus the
   digit, `aria-label="Rank 1"`. Today the ranks are Unicode emoji medals
@@ -264,18 +275,17 @@ Sizes 900, 1280, 1600, 1920 (height 1000); themes dark and light.
 
 Story work needed (capture-tooling agent):
 
-- Extract `ArenaView` and `LeaderboardView` (props in, no fetching) from the
-  routes; render them in both the routes and the stories, inside the real
-  `Navbar` shell at full viewport height. Until then, mark these captures
-  "copy of the page" in the review note.
-- Add `pages-arena--streaming-partial` (one pane done, the other writing),
-  `pages-arena--long-answers` (both answers > 1 viewport, code blocks),
-  `pages-leaderboard--sorted-by-win-rate`, `pages-leaderboard--loading`,
-  `pages-leaderboard--error`, `pages-leaderboard--research-leaderboard`.
-- `common-modelsdropdown--arena-mode` must render the dropdown open; if it
-  renders only the trigger, "needs a popup-open story"
-  (`common-modelsdropdown--arena-mode-open`, play clicks the trigger), also
-  in the `popups` group.
+- (Done 2026-11-24: the routes and the stories render `ArenaPageView` and
+  `LeaderboardPageView` over their page ViewModels, in the app frame.)
+- (Done 2026-11-26: `pages-arena--streaming-partial` and
+  `pages-arena--long-answers`, battle states of the page ViewModel;
+  `common-modelsdropdown--arena-mode` opens the list in its play, in the
+  `popups` group.)
+- `pages-leaderboard--loading` and `--error`: the leaderboard page has no
+  loading or error state yet (its ViewModel shows the last data, or none),
+  so a stand-in option has nothing to show; they wait on those states.
+- `pages-leaderboard--sorted-by-win-rate` and `--research-leaderboard`: the
+  table has no sort control and the categories no Research tab yet.
 
 ### `secondary-pages`
 

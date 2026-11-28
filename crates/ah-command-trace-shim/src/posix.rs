@@ -1798,6 +1798,29 @@ stackable_hooks::hook! {
     }
 }
 
+// Host rules of the connect redirection (`net_redirect`, module docs): the
+// addresses a routed host resolves to in this process are recorded before
+// the caller sees them, so its later connect to any of them is redirected.
+// The hook only reads the answer of the process's own lookup; it never
+// resolves anything itself. Node resolves on libuv's thread pool through
+// this same call (`dns.lookup`, which `net`, `http(s)` and `fetch` use).
+stackable_hooks::hook! {
+    unsafe fn getaddrinfo(
+        node: *const libc::c_char,
+        service: *const libc::c_char,
+        hints: *const libc::addrinfo,
+        res: *mut *mut libc::addrinfo
+    ) -> libc::c_int => my_getaddrinfo {
+        let result = stackable_hooks::call_next!(node, service, hints, res);
+        if result == 0 && !res.is_null() {
+            // SAFETY: the call succeeded, so `*res` heads the list it built
+            // for `node`, which the caller has not freed yet.
+            unsafe { crate::net_redirect::record_resolved(node, *res) };
+        }
+        result
+    }
+}
+
 #[cfg(target_os = "macos")]
 stackable_hooks::hook! {
     unsafe fn connectx(

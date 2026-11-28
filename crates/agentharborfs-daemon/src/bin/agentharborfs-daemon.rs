@@ -354,6 +354,17 @@ fn main() {
         }
     };
 
+    // Scoped endpoints (`branch.endpoint`) live beside the daemon's socket,
+    // in a directory only the daemon's user can enter, and go with it.
+    #[cfg(unix)]
+    {
+        let dir = agentharborfs_daemon::daemon::scoped_endpoint_dir_for(std::path::Path::new(
+            &socket_path,
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        daemon.lock().unwrap().set_scoped_endpoint_dir(dir);
+    }
+
     // Before the listener exists, so no client can name the workspace
     // before these are there.
     if let Err(e) = daemon.lock().unwrap().create_branch_directories(&cli.branch_dirs) {

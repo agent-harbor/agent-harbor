@@ -1,4 +1,4 @@
-<!-- cspell:words AREQ AREQs areqs judgeable nonconforming taskdetails workspaceswitcher hiddenInset -->
+<!-- cspell:words AREQ AREQs areqs judgeable nonconforming taskdetails workspaceswitcher hiddenInset visibile breadcrumps -->
 <!-- cspell:ignoreRegExp /[a-z0-9]+(-[a-z0-9]+)*--[a-z0-9-]+/g -->
 
 # Workspace index (issues and AREQs) — design brief
@@ -15,18 +15,18 @@ human-factors rules, evaluation criteria, report format),
 [left-sidebar.md](left-sidebar.md) (LSB), the filter box's look and its `?`
 menu by [right-sidebar.md](right-sidebar.md) (RSB-6..RSB-11), the switcher
 popup's frame by [modals-and-popups.md](modals-and-popups.md) (POP). This
-brief owns the centre column (toolbar, cards, grid, accordion), the contents
+brief owns the centre column (toolbar, cards, grid), the contents
 in the right sidebar, the page-level states, and the switcher's counters.
 
 **Implements:**
 [Workspace-Index.md](../../Workspace-Index.md):
-[WSIX-AREQ1](../../Workspace-Index.md#wsix-areq1-each-workspace-in-the-selector-popup-shows-its-issue-count-and-its-outstanding-areq-count-statusproposed)
+[WSIX-AREQ1](../../Workspace-Index.md#wsix-areq1-each-workspace-in-the-selector-popup-shows-its-issue-count-and-its-outstanding-areq-count-statusapproved)
 (the counters),
-[WSIX-AREQ2](../../Workspace-Index.md#wsix-areq2-a-count-that-is-not-known-is-not-shown-statusproposed)
+[WSIX-AREQ2](../../Workspace-Index.md#wsix-areq2-a-count-that-is-not-known-is-not-shown-statusapproved)
 (unknown counts),
-[WSIX-AREQ3](../../Workspace-Index.md#wsix-areq3-clicking-a-counter-opens-the-browse-page-on-the-matching-tab-and-closes-the-popup-statusproposed)
+[WSIX-AREQ3](../../Workspace-Index.md#wsix-areq3-clicking-a-counter-opens-the-browse-page-on-the-matching-tab-and-closes-the-popup-statusapproved)
 (counter links),
-[WSIX-AREQ4](../../Workspace-Index.md#wsix-areq4-the-browse-page-lists-filters-sorts-and-shows-one-item-in-detail-statusproposed)
+[WSIX-AREQ4](../../Workspace-Index.md#wsix-areq4-the-browse-page-lists-filters-sorts-and-shows-one-item-in-detail-statusapproved)
 (the page),
 [WSIX-AREQ5](../../Workspace-Index.md#wsix-areq5-the-issue-status-rule-statusproposed)
 and
@@ -65,6 +65,8 @@ central column will host the issues/areq and the changes sidebar will host
 the loaded contents. Hiding the sidebars will allow the central column to
 display larger cards in multiple columns. When the sidebar is not shown, the
 issues and areq can expand below their row/card as an accordion menu."
+Reversed on 2026-11-24 (verbatim): "I've changed my mind regarding the behavior of clicking an issue or AREQ while the sidebar is collapsed. This should just open the sidebar". The accordion is gone; the
+grid with the sidebars hidden stays (§ 2.8).
 
 **Code today:** `webui/app/src/pages/workspace-index/WorkspaceIndexPageView.tsx`
 and `workspace-index-page-vm.ts`, `webui/app/src/viewmodel/workspace-index-vm.ts`
@@ -140,14 +142,18 @@ Top workflows:
   (`TopBarSearch`, ⌘K / Ctrl+K, completion dropdown, TDP-AREQ20; operator
   decision). It never filters the listing; the filter box does. Same width,
   height, placeholder style and position as on the task page at every size.
-- **WSI-5** **Electron window controls.** On macOS the Electron app uses
-  `titleBarStyle: 'hiddenInset'`, so the traffic lights overlay the top
-  bar's top-left. The page uses the shared top bar, which reserves the
-  window-controls safe area (WebUI-Design-Brief.md, top-bar.md): with the
-  Storybook global `windowControls: macos` on, the left toggle, hamburger
-  and workspace crumb start right of the safe area, nothing is drawn under
-  the traffic lights, and the bar's height and axis are unchanged. Every
-  review capture of this brief is taken with that global on.
+- **WSI-5** **Electron window controls.** On every OS the Electron app draws
+  the whole window and the OS window controls are drawn over the top bar
+  (macOS's traffic lights at the top-left, Windows' and Linux's buttons at
+  the top-right; Agent-Harbor-GUI.md § Window Management). The page uses the
+  shared top bar, which reserves the window-controls safe area
+  (WebUI-Design-Brief.md WUI-SH-9, top-bar.md TOP-57): with the Storybook
+  global `windowControls` on (`macos`, `windows`, `linux-right`,
+  `linux-left`), the left toggle, hamburger and workspace crumb start right
+  of a leading inset, the trailing controls end left of a trailing one,
+  nothing is drawn under the controls, and the bar's height and axis are
+  unchanged. Every review capture of this brief is taken with that global
+  on (`macos`, and `windows` for the trailing side).
 - **WSI-6** **Document title** `Issues — Agent Harbor` / `AREQs — Agent
 Harbor`; the `<h1>` is the tab's title in the bar, not repeated in the
   centre.
@@ -160,9 +166,11 @@ Harbor`; the `<h1>` is the tab's title in the bar, not repeated in the
   row and row two's top edge equals the left filter box's top edge (±0 px at
   1280 and 1920, ±1 px at 900 and 1600; the `sidebars` rule LSB-53 applied
   to the centre); the toolbar's bottom rule continues the left header's
-  rule on one y. Today the toolbar is one row that wraps to two at 1280 and
-  three at 900, its rule at 107/139/177 px against the left rule at 149 px,
-  and its filter box sits at New Conversation's y. Fails.
+  rule on one y. The toolbar and the card grid under it share one inset,
+  `inset-panel` (8 px, the sidebars'; Design-System.md, "Insets and
+  gutters"): the filter box's left and right edges and the grid's outer card
+  edges are on the same x (the border rule, point 5 — they were 4 px apart
+  on both sides with a 12 px grid padding under an 8 px toolbar).
 - **WSI-8** **Tabs** `Issues` · `AREQs`: a `tablist` of two tabs, ≥ 28 px
   tall (today 24 px), the selected one marked by a fill step **and** a
   ≥ 3:1 cue (brand underline or border), the rest label at ≥ 4.5:1. `[` and
@@ -181,8 +189,9 @@ help` / `Filter AREQs… Type ? for help`, untruncated at ≥ 280 px.
 - **WSI-11** **The default query is visible and editable:** the issues tab
   opens on `!filed,provisional,open,in_progress`, the AREQs tab on
   `!proposed,approved,planned`, rendered as the filter language's token
-  chip(s), never clipped mid-token (today the chip is cut at 900 px), with
-  a clear (×) control ≥ 24 × 24 px.
+  chip(s): a neutral tonal fill (the `.chip-neutral` tint) with no edge of
+  its own inside the bordered box, never clipped mid-token, with a clear
+  (×) control ≥ 24 × 24 px.
 - **WSI-12** **The count** reads `45 of 60 issues` / `63 of 80 AREQs` (shown
   of listed, with the noun), tabular mono 11–12 px at ≥ 4.5:1 (today
   `text-muted`, 2.6:1 in dark). While the listing loads, or when it failed,
@@ -213,11 +222,13 @@ help` / `Filter AREQs… Type ? for help`, untruncated at ≥ 280 px.
   pill (e.g. `fixed in 4989e26d95`), muted at ≥ 4.5:1, one line — the reason
   it is listed (WSIX-AREQ5: listed "with its full `:status:` text"). A card
   with no `:status:` property says `no :status:`.
-- **WSI-18** **Card box:** 6–8 px radius, 12 px horizontal / 8–10 px
-  vertical padding, `--surface-card` with a `--border-subtle` boundary
-  that is visible in light (≥ 1.3:1 decorative is acceptable only because the
-  card is also separated by the 8 px gap), 8 px gap between cards. Row
-  rhythm inside: pill row 20 px, title 18 px lines, meta 16 px.
+- **WSI-18** **Card box:** the one card surface (`SESSION_CARD_SURFACE`:
+  `--surface-elevated` with the structural hairline `--border-default`,
+  never the control edge), 6 px radius, `inset-card` padding (10 px), and
+  the `gutter-grid` gap (8 px) between cards, rows and columns alike; the
+  loading skeletons use the same box. The selected card's edge is the brand
+  colour (a state, not a frame). Row rhythm inside: pill row 20 px, title
+  18 px lines, meta 16 px.
 - **WSI-19** **Density:** at 1600 × 1000 with both sidebars shown, the
   issues tab shows ≥ 8 whole cards without scrolling (today 9; keep it).
 
@@ -229,7 +240,9 @@ help` / `Filter AREQs… Type ? for help`, untruncated at ≥ 280 px.
   (`specs/Workspace-Index.md:54`, mono, the file part truncating from the
   left so the name and line stay visible), and one chip per citing milestone
   (`M5 · partially completed`). Nothing else.
-- **WSI-21** **Milestone chips** use words, not identifiers
+- **WSI-21** **Milestone chips** are `.chip-neutral`: a tonal fill with no
+  edge (the border rule: chips are fills; a card with four outlined chips
+  drew forty rings on a screen). They use words, not identifiers
   (`partially_completed` → `partially completed`), 10–11 px at ≥ 4.5:1,
   ≥ 20 px tall, the milestone's title and file in the tooltip; more than
   three chips collapse to `+N`.
@@ -266,7 +279,7 @@ help` / `Filter AREQs… Type ? for help`, untruncated at ≥ 280 px.
   1280–1600, two at 1920, and with both sidebars hidden 2 at 900, 3 at
   1280, 4 at 1600, 5 at 1920; 8 px gaps, 12 px padding.
 - **WSI-28** **Selected card:** a ≥ 3:1 cue against the centre (brand
-  border 1.5–2 px or a left bar) plus a fill step, distinct from hover; the
+  border 1.5–2 px all round, never a left bar (Design-System.md, "Borders", rule 7)) plus a fill step, distinct from hover; the
   selected item is in the URL (`?item=`), and a deep link scrolls it fully
   into view on load (today `pages-workspace-index--areqs` opens with
   `WSIX-AREQ1` selected but off-screen below the `WHOME-*` cards). Fails.
@@ -276,8 +289,9 @@ help` / `Filter AREQs… Type ? for help`, untruncated at ≥ 280 px.
   The listbox has a visible focus-visible ring (today `focus:outline-none`
   with no replacement: keyboard focus is invisible). Fails.
 - **WSI-30** **Hover** is a visible fill or border step in both themes that
-  never moves the card; the whole card is the click target; a second click
-  on the selected card closes the accordion (accordion layout only).
+  never moves the card; the whole card is the click target; a click opens
+  the item in the right sidebar (and opens the sidebar when it is hidden,
+  § 2.8); a second click on the selected card keeps it selected.
 
 ### 2.7 Contents (the right sidebar)
 
@@ -297,9 +311,11 @@ help` / `Filter AREQs… Type ? for help`, untruncated at ≥ 280 px.
   `[status:…]` tag as written (mono, muted), the title, `Spec
 specs/<file>.md:<line>`, the card text rendered as Markdown, **Milestones**
   (id, title, status in words; one line each, status next to the title, not
-  pushed to the far edge of a 1900 px accordion), then the spec section.
+  pushed to the far edge of a wide sidebar), then the spec section.
 - **WSI-34** **The spec section** is a disclosure (`Spec section: <heading>
-(line N)`) that is **collapsed by default**, so the card's own text is not
+(line N)`) without a frame of its own inside the sidebar (no nested frame:
+  one hairline rule above it, as above an issue's text, and its body under
+  the summary) that is **collapsed by default**, so the card's own text is not
   read twice above the fold (today it is open and repeats the card verbatim
   under its own heading). Its `truncated` notice ("The section continues in
   the spec file.") is ≥ 12 px at ≥ 4.5:1.
@@ -312,26 +328,28 @@ specs/<file>.md:<line>`, the card text rendered as Markdown, **Milestones**
   than the server sends; open it in the checkout.") sits after the text, in
   the notice style, with the file path.
 - **WSI-37** **Prose:** 13–14 px, line height 1.5–1.6, measure ≤ 75 ch in
-  the sidebar and in the accordion (WSI-40). The sidebar is ≈ 800 px wide at
+  the sidebar. The sidebar is ≈ 800 px wide at
   1920 today, so its prose runs ≈ 110 ch: cap the prose column there too.
 
-### 2.8 The accordion (right sidebar hidden)
+### 2.8 The right sidebar hidden: a click opens it
 
-- **WSI-38** With the right sidebar hidden, the selected card's contents
-  (2.7, the same View) open in a full-width panel **directly under the
-  selected card's row**, never at the end of the list; cards after that row
-  continue below it (WSIX-AREQ4, operator decision).
-- **WSI-39** The panel is visibly attached to its card: the same border
-  tone as the selected card, 8 px gap, the card's row scrolled to the top of
-  the column with the toolbar's padding kept (today the selected card sits
-  flush against the toolbar rule).
-- **WSI-40** **Measure in the accordion:** the prose column is capped at
-  72–75 ch (≈ 720–760 px) and starts at the panel's left padding; the
-  drawer table and Milestones may span the panel. Today the prose runs the
-  full 1880 px at 1920 (≈ 250 ch per line). Fails.
-- **WSI-41** Opening and closing the panel is instant or ≤ 150 ms
-  height/opacity ease-out, none under reduced motion; the cards above it
-  never move.
+Amended (operator, 2026-11-24, verbatim): "I've changed my mind regarding the behavior of clicking an issue or AREQ while the sidebar is collapsed. This should just open the sidebar". WSI-38 to WSI-41
+(the accordion: the contents in a panel under the selected card's row, its
+attachment, its measure, its motion) are withdrawn with the accordion's code
+and stories; the ids now name the new behaviour.
+
+- **WSI-38** With the right sidebar hidden, a click on a card selects it and
+  opens the right sidebar with its contents (2.7), exactly as a click with
+  the sidebar open; nothing opens inside the list. A maximized left sidebar
+  is restored so the contents show.
+- **WSI-39** **Enter** on the selected card (the listbox focused, after
+  `j`/`k` or a deep link) does the same; Enter elsewhere is the focused
+  control's own (a button, a menu item) and is not taken.
+- **WSI-40** With both sidebars hidden the grid keeps its columns (WSI-56);
+  opening a card narrows the centre to the sidebar layout, and the selected
+  card stays in view.
+- **WSI-41** The sidebar opens with the shell's toggle motion (WUI-SH-6),
+  none under reduced motion; the right toggle shows it pressed.
 
 ### 2.9 Page-level states
 
@@ -396,19 +414,32 @@ not listed`); when `uncarded > 0` the AREQs tab carries one
   the light capture shows the popup hanging over Storybook's dark canvas
   below a 300 px white frame).
 
+- **WSI-73** **In the breadcrumb.** The selected workspace's two counters
+  also show in its breadcrumb item ([top-bar.md](top-bar.md) TOP-60..TOP-63;
+  [WSIX-AREQ8](../../Workspace-Index.md#wsix-areq8-the-breadcrumbs-workspace-item-shows-the-selected-workspaces-counters-statusapproved)),
+  the same component as WSI-48..WSI-53, asked for when the page shows the
+  item. The operator, 2026-11-24 (verbatim): "I'd like to see a version where
+  the issue counts and the areqs count are visibile right in the breadcrumps
+  for the selected workspace. We can also move the title before the progress
+  bar circle and the priority setter."; then: "You really need to reduce the
+  proliferation of duplicated code and alternative implementations. Let's try
+  to drop the black background on the issues and areqs counters in the top
+  bar." The counters, in the bar and in the popup rows alike, are glyph and
+  digits without a chip fill or border, with a hover fill and the focus ring
+  (WSI-51's targets unchanged).
+
 ## 3. Layout and density
 
 - **WSI-56** **Per size** (page stories, sidebars at their default widths):
   - **900:** both sidebars shown leave the centre ≥ 360 px (WUI-SH-5): one
     column of cards, the toolbar in its two rows (WSI-7), the right sidebar's
     contents readable without horizontal clipping (WSI-32). With both
-    sidebars hidden, two columns and the accordion.
+    sidebars hidden, two columns; a click opens the contents sidebar.
   - **1280:** one column with both sidebars; three columns with both hidden;
     the toolbar never wraps beyond its two rows.
   - **1600:** one column with both sidebars (the centre ≈ 640 px); four
     columns with both hidden.
-  - **1920:** two columns with both sidebars; five with both hidden; the
-    accordion's prose capped (WSI-40).
+  - **1920:** two columns with both sidebars; five with both hidden.
 - **WSI-57** **Vertical budget:** top bar 54 px, toolbar = the left header
   block (WSI-7), an issue card ≤ 96 px with a one-line title (≤ 114 px with
   two), an AREQ card ≤ 170 px with four text lines and one chip row.
@@ -477,10 +508,10 @@ not listed`); when `uncarded > 0` the AREQs tab carries one
   left sidebar → tabs → filter → sort → list → contents; in the switcher
   popup, Tab reaches each row then its two counters; Escape closes the
   popup and returns focus to the crumb.
-- **WSI-68** **Motion:** the accordion ≤ 150 ms (WSI-41), sidebar toggles
-  and maximize per WUI-SH-6, skeleton pulse; all none under
-  `prefers-reduced-motion: reduce`. The selection scroll is instant under
-  reduced motion.
+- **WSI-68** **Motion:** the contents sidebar opening (WSI-41), sidebar toggles
+  and maximize per WUI-SH-6, skeleton pulse; none with
+  motion off (Design-System.md § Motion). The selection scroll is instant with
+  motion off.
 - **WSI-69** **Stability:** the listing never reorders while the pointer is
   over it; a refreshed listing (new `revision`) keeps the selection and the
   scroll position when the selected item still exists.
@@ -496,7 +527,7 @@ not listed`); when `uncarded > 0` the AREQs tab carries one
   card's brand border ≥ 3:1 on white; pill texts at the darkened tone
   variants; the drawer table's rules visible but quiet.
 - **WSI-72** Every capture in § 9 passes in both themes, with
-  `windowControls: macos` on (WSI-5).
+  `windowControls: macos` and `windowControls: windows` on (WSI-5).
 
 ## 8. Anti-patterns that fail the review
 
@@ -512,8 +543,8 @@ not listed`); when `uncarded > 0` the AREQs tab carries one
   row whose counts are unknown.
 - A count that contradicts the switcher's for the same revision, or a
   truncated listing presented as complete.
-- The accordion opening at the end of the list, or its prose running
-  200+ characters per line.
+- A click on a card with the right sidebar hidden that opens anything but
+  the sidebar (an inline panel, a modal), or does nothing visible.
 - The AREQ's text read twice (card text, then the open spec section
   repeating it).
 - The centre toolbar wrapping to three rows, or its filter box at a
@@ -531,17 +562,18 @@ the task and home pages: the same top bar, sidebars, status bar), `popups`
 (the switcher with counters), `cross-screen` (one index page), `themes` (one
 index page). Sizes `900`/`1280`/`1600`/`1920` (height 1000), themes
 `dark`/`light`, every capture with the Storybook global
-`windowControls: macos` on (WSI-5).
+`windowControls: macos`, and again with `windowControls: windows` (WSI-5).
 
 | Story id                                               | Sizes      | Themes | Group                                 |
 | ------------------------------------------------------ | ---------- | ------ | ------------------------------------- |
 | `pages-workspace-index--issues`                        | all four   | both   | states-workspace-index, shell, themes |
-| `pages-workspace-index--areqs-grid-accordion`          | all four   | both   | states-workspace-index, cross-screen  |
+| `pages-workspace-index--areqs-grid`                    | all four   | both   | states-workspace-index, cross-screen  |
 | `pages-workspace-index--issues-nothing-selected`       | 1280, 1600 | both   | states-workspace-index                |
 | `pages-workspace-index--areqs`                         | 1280, 1600 | both   | states-workspace-index                |
 | `pages-workspace-index--areq-planned`                  | 1280, 1600 | both   | states-workspace-index                |
-| `pages-workspace-index--issues-grid-accordion`         | 1280, 1600 | both   | states-workspace-index                |
-| `pages-workspace-index--areqs-accordion-with-sessions` | 1280, 1600 | both   | states-workspace-index                |
+| `pages-workspace-index--issues-grid`                   | 1280, 1600 | both   | states-workspace-index                |
+| `pages-workspace-index--grid-click-opens-sidebar`      | 1280, 1600 | both   | states-workspace-index (play)         |
+| `pages-workspace-index--areqs-enter-opens-sidebar`     | 1280, 1600 | both   | states-workspace-index (play)         |
 | `pages-workspace-index--loading`                       | 1280, 1600 | both   | states-workspace-index                |
 | `pages-workspace-index--not-hosted`                    | 1280, 1600 | both   | states-workspace-index                |
 | `components-workspaceswitcher--with-index-counters`    | 1280       | both   | states-workspace-index, popups        |
@@ -555,23 +587,15 @@ switcher services load the generated counts, so the counters show there.
 
 ### Missing stories (needed for this brief)
 
-- `pages-workspace-index--workspace-switcher-open` — the popup opened on the
-  index page itself, with counters (WSI-48, WSI-52).
-- `pages-workspace-index--filter-key-menu-open` — `?` typed in the filter
-  box: the served keys only (WSI-10).
-- `pages-workspace-index--no-match` — a filter matching nothing, with Reset
-  (WSI-43); `--empty-workspace` — no issue files (WSI-44).
-- `pages-workspace-index--nonconforming` — the issues tab filtered to
-  `!nonconforming`, cards with their `:status:` text (WSI-17).
-- `pages-workspace-index--truncated` — a `truncated` listing with its
-  notice, and a fixture whose summary agrees with the listing (WSI-13).
-- `pages-workspace-index--legacy-and-uncarded` — the WSI-46 lines.
-- `pages-workspace-index--detail-error` — an item that could not be read
-  (WSI-35).
-- `pages-workspace-index--keyboard-focus` — play function: `/`, `j`, `j`,
-  `↓`, Escape, showing the focus ring and the moved selection (WSI-29).
-- `pages-workspace-index--narrow-phone` — 390 px, both sidebars hidden by
-  default, the accordion.
+- (Done 2026-11-26, over the stand-in index API with per-story overrides:
+  `pages-workspace-index--workspace-switcher-open`,
+  `--filter-key-menu-open`, `--no-match`, `--nonconforming` (the filter
+  replaced by `!nonconforming`), `--empty-workspace`, `--truncated`,
+  `--detail-error`, `--keyboard-focus` (play: `/`, Escape, `j`, `j`, ↓)
+  and `--narrow-phone` (the phone viewport).)
+- `pages-workspace-index--legacy-and-uncarded` — the WSI-46 lines: the
+  generated index has no legacy or uncarded file to show, so it waits on a
+  fixture that carries one.
 
 ### Target and stop criteria
 
@@ -585,7 +609,7 @@ switcher services load the generated counts, so the counters show there.
   § 2.9 intentional, and no element the endpoints do not serve.
 - **Escalate** after 4 rounds, or when a fix would change an operator
   decision (the global search, the shell with the left sidebar, the
-  contents in the right sidebar, the accordion), the served fields, or the
+  contents in the right sidebar, a click opening it), the served fields, or the
   status rules of WSIX-AREQ5/WSIX-AREQ6.
 - Fix at the shared level where the defect is shared (`HistorySearch`,
   the status pill, `org-to-markdown`, the empty-state and notice styles,

@@ -25,24 +25,41 @@ import type {
 } from '@agent-harbor/rest-client';
 import {
   deriveTaskHealthChips,
-  countPreventedHaltEvents,
-  type PreventedHaltSourceEvent,
-} from '../../viewmodel/task-health-chips-vm';
-import { SnapshotBrowserStore, type ReclaimFn } from '../../viewmodel/snapshot-browser-store';
+  readPreventedHaltsPublication,
+} from '@agent-harbor/webui-shared/viewmodel/task-health-chips-vm';
+import {
+  SnapshotBrowserStore,
+  type ReclaimFn,
+} from '@agent-harbor/webui-shared/viewmodel/snapshot-browser-store';
 
 const MB = 1024 * 1024;
 
 const SESSION_ID = 'scenario-session-1';
 
-// The session event stream carrying prevented-halt source events (mirrors the
-// analytics metric's counted events).
-const SESSION_EVENTS: PreventedHaltSourceEvent[] = [
+// The session event stream as the host serves it: the objective source events
+// interleaved with the host's prevented-halts PUBLICATIONS, which are the only
+// thing this page reads for the chip (PHM-AREQ1). The retried rate-limit
+// record publishes nothing, because the dedup lives in the host.
+const SESSION_EVENTS: Record<string, unknown>[] = [
   { type: 'session_resumed', deliverer: 'manager', timestamp: 1000 },
-  { type: 'proxy_rate_limit_absorbed', upstreamRequestId: 'req-1', attempts: 2 },
-  { type: 'proxy_rate_limit_absorbed', upstreamRequestId: 'req-1', attempts: 3 }, // dedups
-  { type: 'anti_halting_resume_confirmed', interventionId: 'inc-9' },
+  { type: 'prevented_halts', count: 1, timestamp: 1000 },
+  { type: 'proxy_rate_limit_absorbed', upstreamRequestId: 'req-1', attempts: 2, timestamp: 1100 },
+  { type: 'prevented_halts', count: 2, timestamp: 1100 },
+  { type: 'proxy_rate_limit_absorbed', upstreamRequestId: 'req-1', attempts: 3, timestamp: 1150 },
+  { type: 'anti_halting_resume_confirmed', interventionId: 'inc-9', timestamp: 1200 },
+  { type: 'prevented_halts', count: 3, timestamp: 1200 },
   { type: 'thought' }, // ignored
 ];
+
+/** The page's holding rule: the last publication on the stream wins. */
+function heldPreventedHalts(events: ReadonlyArray<Record<string, unknown>>): number {
+  let held: number | undefined;
+  for (const event of events) {
+    const published = readPreventedHaltsPublication(event);
+    if (published !== undefined) held = published;
+  }
+  return held ?? 0;
+}
 
 const RECORDED_CHANGES: SessionFsSnapshot[] = [
   {
@@ -101,7 +118,7 @@ describe('scenario_webui_task_details_chips_and_reclaim', () => {
 
   it('renders chips, opens the browser, reclaims, and updates the changes chip live', async () => {
     // ---- Step 1: header health chips render from session data ----
-    const preventedHalts = countPreventedHaltEvents(SESSION_EVENTS);
+    const preventedHalts = heldPreventedHalts(SESSION_EVENTS);
     expect(preventedHalts).toBe(3);
 
     let footprint = INITIAL_FOOTPRINT;

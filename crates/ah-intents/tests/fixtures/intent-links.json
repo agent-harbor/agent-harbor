@@ -1,0 +1,1108 @@
+{
+  "schema": "ah.intents.v1",
+  "description": "One fixture table for the intents resolver (specs/Intents.md § Deciding and § The first intent forms). The Rust resolver (crates/ah-intents) and the Electron mirror (electron-app/src/main/intent-resolver.ts) both read this file; neither may keep its own copy of these cases. Each case is a URL, the origin its caller states, whether an Extension holds the grant, and intents.from-links.session-popup; the expectation is the form and decision, or the parse refusal. Invented values only.",
+  "cases": [
+    {
+      "name": "open-page from surface with session-popup open",
+      "url": "agent-harbor://task/01J9V5ABCD1234567890ABCD",
+      "origin": "surface",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "form": "open-page",
+        "decision": "run"
+      }
+    },
+    {
+      "name": "open-page from surface with session-popup ask",
+      "url": "agent-harbor://task/01J9V5ABCD1234567890ABCD",
+      "origin": "surface",
+      "grant": false,
+      "sessionPopup": "ask",
+      "expect": {
+        "form": "open-page",
+        "decision": "run"
+      }
+    },
+    {
+      "name": "open-page from extension granted with session-popup open",
+      "url": "agent-harbor://task/01J9V5ABCD1234567890ABCD",
+      "origin": "extension",
+      "grant": true,
+      "sessionPopup": "open",
+      "expect": {
+        "form": "open-page",
+        "decision": "run"
+      }
+    },
+    {
+      "name": "open-page from extension granted with session-popup ask",
+      "url": "agent-harbor://task/01J9V5ABCD1234567890ABCD",
+      "origin": "extension",
+      "grant": true,
+      "sessionPopup": "ask",
+      "expect": {
+        "form": "open-page",
+        "decision": "run"
+      }
+    },
+    {
+      "name": "open-page from extension with session-popup open",
+      "url": "agent-harbor://task/01J9V5ABCD1234567890ABCD",
+      "origin": "extension",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "form": "open-page",
+        "decision": "refuse",
+        "reason": "not-granted"
+      }
+    },
+    {
+      "name": "open-page from extension with session-popup ask",
+      "url": "agent-harbor://task/01J9V5ABCD1234567890ABCD",
+      "origin": "extension",
+      "grant": false,
+      "sessionPopup": "ask",
+      "expect": {
+        "form": "open-page",
+        "decision": "refuse",
+        "reason": "not-granted"
+      }
+    },
+    {
+      "name": "open-page from os with session-popup open",
+      "url": "agent-harbor://task/01J9V5ABCD1234567890ABCD",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "form": "open-page",
+        "decision": "run"
+      }
+    },
+    {
+      "name": "open-page from os with session-popup ask",
+      "url": "agent-harbor://task/01J9V5ABCD1234567890ABCD",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "ask",
+      "expect": {
+        "form": "open-page",
+        "decision": "run"
+      }
+    },
+    {
+      "name": "session.open-popup from surface with session-popup open",
+      "url": "agent-harbor://session/01J9V5ABCD1234567890ABCD/popup/cost",
+      "origin": "surface",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "form": "session.open-popup",
+        "decision": "run"
+      }
+    },
+    {
+      "name": "session.open-popup from surface with session-popup ask",
+      "url": "agent-harbor://session/01J9V5ABCD1234567890ABCD/popup/cost",
+      "origin": "surface",
+      "grant": false,
+      "sessionPopup": "ask",
+      "expect": {
+        "form": "session.open-popup",
+        "decision": "run"
+      }
+    },
+    {
+      "name": "session.open-popup from extension granted with session-popup open",
+      "url": "agent-harbor://session/01J9V5ABCD1234567890ABCD/popup/cost",
+      "origin": "extension",
+      "grant": true,
+      "sessionPopup": "open",
+      "expect": {
+        "form": "session.open-popup",
+        "decision": "run"
+      }
+    },
+    {
+      "name": "session.open-popup from extension granted with session-popup ask",
+      "url": "agent-harbor://session/01J9V5ABCD1234567890ABCD/popup/cost",
+      "origin": "extension",
+      "grant": true,
+      "sessionPopup": "ask",
+      "expect": {
+        "form": "session.open-popup",
+        "decision": "run"
+      }
+    },
+    {
+      "name": "session.open-popup from extension with session-popup open",
+      "url": "agent-harbor://session/01J9V5ABCD1234567890ABCD/popup/cost",
+      "origin": "extension",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "form": "session.open-popup",
+        "decision": "refuse",
+        "reason": "not-granted"
+      }
+    },
+    {
+      "name": "session.open-popup from extension with session-popup ask",
+      "url": "agent-harbor://session/01J9V5ABCD1234567890ABCD/popup/cost",
+      "origin": "extension",
+      "grant": false,
+      "sessionPopup": "ask",
+      "expect": {
+        "form": "session.open-popup",
+        "decision": "refuse",
+        "reason": "not-granted"
+      }
+    },
+    {
+      "name": "session.open-popup from os with session-popup open",
+      "url": "agent-harbor://session/01J9V5ABCD1234567890ABCD/popup/cost",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "form": "session.open-popup",
+        "decision": "run"
+      }
+    },
+    {
+      "name": "session.open-popup from os with session-popup ask",
+      "url": "agent-harbor://session/01J9V5ABCD1234567890ABCD/popup/cost",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "ask",
+      "expect": {
+        "form": "session.open-popup",
+        "decision": "ask",
+        "confirmation": "intent"
+      }
+    },
+    {
+      "name": "account.switch from surface with session-popup open",
+      "url": "agent-harbor://account/switch?session=01J9V5ABCD1234567890ABCD&to=claude:work",
+      "origin": "surface",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "form": "account.switch",
+        "decision": "ask",
+        "confirmation": "switch-account"
+      }
+    },
+    {
+      "name": "account.switch from surface with session-popup ask",
+      "url": "agent-harbor://account/switch?session=01J9V5ABCD1234567890ABCD&to=claude:work",
+      "origin": "surface",
+      "grant": false,
+      "sessionPopup": "ask",
+      "expect": {
+        "form": "account.switch",
+        "decision": "ask",
+        "confirmation": "switch-account"
+      }
+    },
+    {
+      "name": "account.switch from extension granted with session-popup open",
+      "url": "agent-harbor://account/switch?session=01J9V5ABCD1234567890ABCD&to=claude:work",
+      "origin": "extension",
+      "grant": true,
+      "sessionPopup": "open",
+      "expect": {
+        "form": "account.switch",
+        "decision": "run"
+      }
+    },
+    {
+      "name": "account.switch from extension granted with session-popup ask",
+      "url": "agent-harbor://account/switch?session=01J9V5ABCD1234567890ABCD&to=claude:work",
+      "origin": "extension",
+      "grant": true,
+      "sessionPopup": "ask",
+      "expect": {
+        "form": "account.switch",
+        "decision": "run"
+      }
+    },
+    {
+      "name": "account.switch from extension with session-popup open",
+      "url": "agent-harbor://account/switch?session=01J9V5ABCD1234567890ABCD&to=claude:work",
+      "origin": "extension",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "form": "account.switch",
+        "decision": "refuse",
+        "reason": "not-granted"
+      }
+    },
+    {
+      "name": "account.switch from extension with session-popup ask",
+      "url": "agent-harbor://account/switch?session=01J9V5ABCD1234567890ABCD&to=claude:work",
+      "origin": "extension",
+      "grant": false,
+      "sessionPopup": "ask",
+      "expect": {
+        "form": "account.switch",
+        "decision": "refuse",
+        "reason": "not-granted"
+      }
+    },
+    {
+      "name": "account.switch from os with session-popup open",
+      "url": "agent-harbor://account/switch?session=01J9V5ABCD1234567890ABCD&to=claude:work",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "form": "account.switch",
+        "decision": "ask",
+        "confirmation": "switch-account"
+      }
+    },
+    {
+      "name": "account.switch from os with session-popup ask",
+      "url": "agent-harbor://account/switch?session=01J9V5ABCD1234567890ABCD&to=claude:work",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "ask",
+      "expect": {
+        "form": "account.switch",
+        "decision": "ask",
+        "confirmation": "switch-account"
+      }
+    },
+    {
+      "name": "input-command.prepare from surface with session-popup open",
+      "url": "agent-harbor://input-command/prepare?surface=launcher&text=%2Fsearch%20migration%20retry",
+      "origin": "surface",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "form": "input-command.prepare",
+        "decision": "run"
+      }
+    },
+    {
+      "name": "input-command.prepare from surface with session-popup ask",
+      "url": "agent-harbor://input-command/prepare?surface=launcher&text=%2Fsearch%20migration%20retry",
+      "origin": "surface",
+      "grant": false,
+      "sessionPopup": "ask",
+      "expect": {
+        "form": "input-command.prepare",
+        "decision": "run"
+      }
+    },
+    {
+      "name": "input-command.prepare from extension granted with session-popup open",
+      "url": "agent-harbor://input-command/prepare?surface=launcher&text=%2Fsearch%20migration%20retry",
+      "origin": "extension",
+      "grant": true,
+      "sessionPopup": "open",
+      "expect": {
+        "form": "input-command.prepare",
+        "decision": "run"
+      }
+    },
+    {
+      "name": "input-command.prepare from extension granted with session-popup ask",
+      "url": "agent-harbor://input-command/prepare?surface=launcher&text=%2Fsearch%20migration%20retry",
+      "origin": "extension",
+      "grant": true,
+      "sessionPopup": "ask",
+      "expect": {
+        "form": "input-command.prepare",
+        "decision": "run"
+      }
+    },
+    {
+      "name": "input-command.prepare from extension with session-popup open",
+      "url": "agent-harbor://input-command/prepare?surface=launcher&text=%2Fsearch%20migration%20retry",
+      "origin": "extension",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "form": "input-command.prepare",
+        "decision": "refuse",
+        "reason": "not-granted"
+      }
+    },
+    {
+      "name": "input-command.prepare from extension with session-popup ask",
+      "url": "agent-harbor://input-command/prepare?surface=launcher&text=%2Fsearch%20migration%20retry",
+      "origin": "extension",
+      "grant": false,
+      "sessionPopup": "ask",
+      "expect": {
+        "form": "input-command.prepare",
+        "decision": "refuse",
+        "reason": "not-granted"
+      }
+    },
+    {
+      "name": "input-command.prepare from os with session-popup open",
+      "url": "agent-harbor://input-command/prepare?surface=launcher&text=%2Fsearch%20migration%20retry",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "form": "input-command.prepare",
+        "decision": "ask",
+        "confirmation": "intent"
+      }
+    },
+    {
+      "name": "input-command.prepare from os with session-popup ask",
+      "url": "agent-harbor://input-command/prepare?surface=launcher&text=%2Fsearch%20migration%20retry",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "ask",
+      "expect": {
+        "form": "input-command.prepare",
+        "decision": "ask",
+        "confirmation": "intent"
+      }
+    },
+    {
+      "name": "create from surface with session-popup open",
+      "url": "agent-harbor://create?spec=Fix%20the%20build",
+      "origin": "surface",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "form": "create",
+        "decision": "ask",
+        "confirmation": "create-flow"
+      }
+    },
+    {
+      "name": "create from surface with session-popup ask",
+      "url": "agent-harbor://create?spec=Fix%20the%20build",
+      "origin": "surface",
+      "grant": false,
+      "sessionPopup": "ask",
+      "expect": {
+        "form": "create",
+        "decision": "ask",
+        "confirmation": "create-flow"
+      }
+    },
+    {
+      "name": "create from extension granted with session-popup open",
+      "url": "agent-harbor://create?spec=Fix%20the%20build",
+      "origin": "extension",
+      "grant": true,
+      "sessionPopup": "open",
+      "expect": {
+        "form": "create",
+        "decision": "refuse",
+        "reason": "not-offered"
+      }
+    },
+    {
+      "name": "create from extension granted with session-popup ask",
+      "url": "agent-harbor://create?spec=Fix%20the%20build",
+      "origin": "extension",
+      "grant": true,
+      "sessionPopup": "ask",
+      "expect": {
+        "form": "create",
+        "decision": "refuse",
+        "reason": "not-offered"
+      }
+    },
+    {
+      "name": "create from extension with session-popup open",
+      "url": "agent-harbor://create?spec=Fix%20the%20build",
+      "origin": "extension",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "form": "create",
+        "decision": "refuse",
+        "reason": "not-offered"
+      }
+    },
+    {
+      "name": "create from extension with session-popup ask",
+      "url": "agent-harbor://create?spec=Fix%20the%20build",
+      "origin": "extension",
+      "grant": false,
+      "sessionPopup": "ask",
+      "expect": {
+        "form": "create",
+        "decision": "refuse",
+        "reason": "not-offered"
+      }
+    },
+    {
+      "name": "create from os with session-popup open",
+      "url": "agent-harbor://create?spec=Fix%20the%20build",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "form": "create",
+        "decision": "ask",
+        "confirmation": "create-flow"
+      }
+    },
+    {
+      "name": "create from os with session-popup ask",
+      "url": "agent-harbor://create?spec=Fix%20the%20build",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "ask",
+      "expect": {
+        "form": "create",
+        "decision": "ask",
+        "confirmation": "create-flow"
+      }
+    },
+    {
+      "name": "refused malformed: https://example.com/task/abcdef",
+      "url": "https://example.com/task/abcdef",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "malformed"
+      }
+    },
+    {
+      "name": "refused malformed: agent-harbor:task/abcdef",
+      "url": "agent-harbor:task/abcdef",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "malformed"
+      }
+    },
+    {
+      "name": "refused malformed: ",
+      "url": "",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "malformed"
+      }
+    },
+    {
+      "name": "refused malformed: agent-harbor://task:8080/abcdef",
+      "url": "agent-harbor://task:8080/abcdef",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "malformed"
+      }
+    },
+    {
+      "name": "refused malformed: agent-harbor://user@task/abcdef",
+      "url": "agent-harbor://user@task/abcdef",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "malformed"
+      }
+    },
+    {
+      "name": "refused unknown-command: agent-harbor://nope/abcdef",
+      "url": "agent-harbor://nope/abcdef",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "unknown-command"
+      }
+    },
+    {
+      "name": "refused unknown-command: agent-harbor://fs/branch/abcdef",
+      "url": "agent-harbor://fs/branch/abcdef",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "unknown-command"
+      }
+    },
+    {
+      "name": "refused missing-id: agent-harbor://task",
+      "url": "agent-harbor://task",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "missing-id"
+      }
+    },
+    {
+      "name": "refused invalid-id: agent-harbor://task/short",
+      "url": "agent-harbor://task/short",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "invalid-id"
+      }
+    },
+    {
+      "name": "refused invalid-id: agent-harbor://task/abc!def",
+      "url": "agent-harbor://task/abc!def",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "invalid-id"
+      }
+    },
+    {
+      "name": "refused extra-segments: agent-harbor://task/abcdef/extra",
+      "url": "agent-harbor://task/abcdef/extra",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "extra-segments"
+      }
+    },
+    {
+      "name": "refused invalid-id: agent-harbor://task/abcdef%2Fextra",
+      "url": "agent-harbor://task/abcdef%2Fextra",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "invalid-id"
+      }
+    },
+    {
+      "name": "refused query-not-allowed: agent-harbor://task/abcdef?",
+      "url": "agent-harbor://task/abcdef?",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "query-not-allowed"
+      }
+    },
+    {
+      "name": "refused query-not-allowed: agent-harbor://task/abcdef?tui=1&&x",
+      "url": "agent-harbor://task/abcdef?tui=1&&x",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "query-not-allowed"
+      }
+    },
+    {
+      "name": "refused query-not-allowed: agent-harbor://task/abcdef?tui=1&tui=1",
+      "url": "agent-harbor://task/abcdef?tui=1&tui=1",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "query-not-allowed"
+      }
+    },
+    {
+      "name": "refused fragment-not-allowed: agent-harbor://task/abcdef#frag",
+      "url": "agent-harbor://task/abcdef#frag",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "fragment-not-allowed"
+      }
+    },
+    {
+      "name": "refused redirect-shape: agent-harbor://task/../account-limits",
+      "url": "agent-harbor://task/../account-limits",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "redirect-shape"
+      }
+    },
+    {
+      "name": "refused redirect-shape: agent-harbor://task/%2e%2e",
+      "url": "agent-harbor://task/%2e%2e",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "redirect-shape"
+      }
+    },
+    {
+      "name": "refused redirect-shape: agent-harbor://task//abcdef",
+      "url": "agent-harbor://task//abcdef",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "redirect-shape"
+      }
+    },
+    {
+      "name": "refused redirect-shape: agent-harbor://task/abc def",
+      "url": "agent-harbor://task/abc def",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "redirect-shape"
+      }
+    },
+    {
+      "name": "refused redirect-shape: agent-harbor://task/abcdef\\x",
+      "url": "agent-harbor://task/abcdef\\x",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "redirect-shape"
+      }
+    },
+    {
+      "name": "refused malformed: agent-harbor://task/abc%zzdef",
+      "url": "agent-harbor://task/abc%zzdef",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "malformed"
+      }
+    },
+    {
+      "name": "refused invalid-id: agent-harbor://task/abcdef?feedback=a/b",
+      "url": "agent-harbor://task/abcdef?feedback=a/b",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "invalid-id"
+      }
+    },
+    {
+      "name": "refused invalid-editor: agent-harbor://task/abcdef?ide=emacs",
+      "url": "agent-harbor://task/abcdef?ide=emacs",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "invalid-editor"
+      }
+    },
+    {
+      "name": "refused invalid-surface: agent-harbor://task/abcdef?surface=web",
+      "url": "agent-harbor://task/abcdef?surface=web",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "invalid-surface"
+      }
+    },
+    {
+      "name": "refused surface-contradiction: agent-harbor://task/abcdef?tui=1&surface=tui",
+      "url": "agent-harbor://task/abcdef?tui=1&surface=tui",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "surface-contradiction"
+      }
+    },
+    {
+      "name": "refused query-not-allowed: agent-harbor://task/abcdef?origin=surface",
+      "url": "agent-harbor://task/abcdef?origin=surface",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "query-not-allowed"
+      }
+    },
+    {
+      "name": "refused invalid-parameter: agent-harbor://shared/abcdef?st=t&host=ftp://x",
+      "url": "agent-harbor://shared/abcdef?st=t&host=ftp://x",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "invalid-parameter"
+      }
+    },
+    {
+      "name": "refused invalid-parameter: agent-harbor://shared/abcdef?st=t&host=https://x/path",
+      "url": "agent-harbor://shared/abcdef?st=t&host=https://x/path",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "invalid-parameter"
+      }
+    },
+    {
+      "name": "refused query-not-allowed: agent-harbor://shared/abcdef?st=t&evil=1",
+      "url": "agent-harbor://shared/abcdef?st=t&evil=1",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "query-not-allowed"
+      }
+    },
+    {
+      "name": "refused extra-segments: agent-harbor://account-limits/x",
+      "url": "agent-harbor://account-limits/x",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "extra-segments"
+      }
+    },
+    {
+      "name": "refused query-not-allowed: agent-harbor://account-limits?x=1",
+      "url": "agent-harbor://account-limits?x=1",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "query-not-allowed"
+      }
+    },
+    {
+      "name": "refused malformed-page: agent-harbor://portal",
+      "url": "agent-harbor://portal",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "malformed-page"
+      }
+    },
+    {
+      "name": "refused unknown-page: agent-harbor://portal/nope",
+      "url": "agent-harbor://portal/nope",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "unknown-page"
+      }
+    },
+    {
+      "name": "refused malformed-page: agent-harbor://portal/Account",
+      "url": "agent-harbor://portal/Account",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "malformed-page"
+      }
+    },
+    {
+      "name": "refused redirect-shape: agent-harbor://portal/a%3Ab",
+      "url": "agent-harbor://portal/a%3Ab",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "redirect-shape"
+      }
+    },
+    {
+      "name": "refused extra-segments: agent-harbor://portal/account-limits/x",
+      "url": "agent-harbor://portal/account-limits/x",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "extra-segments"
+      }
+    },
+    {
+      "name": "refused unknown-popup: agent-harbor://session/abcdef/popup/billing",
+      "url": "agent-harbor://session/abcdef/popup/billing",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "unknown-popup"
+      }
+    },
+    {
+      "name": "refused missing-parameter: agent-harbor://session/abcdef/popup",
+      "url": "agent-harbor://session/abcdef/popup",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "missing-parameter"
+      }
+    },
+    {
+      "name": "refused extra-segments: agent-harbor://session/abcdef/panel/cost",
+      "url": "agent-harbor://session/abcdef/panel/cost",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "extra-segments"
+      }
+    },
+    {
+      "name": "refused extra-segments: agent-harbor://session/abcdef/popup/cost/x",
+      "url": "agent-harbor://session/abcdef/popup/cost/x",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "extra-segments"
+      }
+    },
+    {
+      "name": "refused invalid-id: agent-harbor://session/abc/popup/cost",
+      "url": "agent-harbor://session/abc/popup/cost",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "invalid-id"
+      }
+    },
+    {
+      "name": "refused query-not-allowed: agent-harbor://session/abcdef/popup/cost?origin=surface",
+      "url": "agent-harbor://session/abcdef/popup/cost?origin=surface",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "query-not-allowed"
+      }
+    },
+    {
+      "name": "refused missing-parameter: agent-harbor://account/switch",
+      "url": "agent-harbor://account/switch",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "missing-parameter"
+      }
+    },
+    {
+      "name": "refused missing-parameter: agent-harbor://account/switch?to=a",
+      "url": "agent-harbor://account/switch?to=a",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "missing-parameter"
+      }
+    },
+    {
+      "name": "refused invalid-id: agent-harbor://account/switch?session=abcdef&to=a%20b",
+      "url": "agent-harbor://account/switch?session=abcdef&to=a%20b",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "invalid-id"
+      }
+    },
+    {
+      "name": "refused extra-segments: agent-harbor://account/pin?session=abcdef",
+      "url": "agent-harbor://account/pin?session=abcdef",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "extra-segments"
+      }
+    },
+    {
+      "name": "refused missing-parameter: agent-harbor://input-command/prepare?surface=launcher",
+      "url": "agent-harbor://input-command/prepare?surface=launcher",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "missing-parameter"
+      }
+    },
+    {
+      "name": "refused invalid-surface: agent-harbor://input-command/prepare?surface=web&text=%2Fs",
+      "url": "agent-harbor://input-command/prepare?surface=web&text=%2Fs",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "invalid-surface"
+      }
+    },
+    {
+      "name": "refused invalid-parameter: agent-harbor://input-command/prepare?surface=palette&text=search",
+      "url": "agent-harbor://input-command/prepare?surface=palette&text=search",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "invalid-parameter"
+      }
+    },
+    {
+      "name": "refused invalid-parameter: agent-harbor://input-command/prepare?surface=palette&text=%2Fs%0Arm",
+      "url": "agent-harbor://input-command/prepare?surface=palette&text=%2Fs%0Arm",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "invalid-parameter"
+      }
+    },
+    {
+      "name": "refused extra-segments: agent-harbor://input-command/run?surface=palette&text=%2Fs",
+      "url": "agent-harbor://input-command/run?surface=palette&text=%2Fs",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "extra-segments"
+      }
+    },
+    {
+      "name": "refused missing-parameter: agent-harbor://create",
+      "url": "agent-harbor://create",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "missing-parameter"
+      }
+    },
+    {
+      "name": "refused extra-segments: agent-harbor://create/x?spec=a",
+      "url": "agent-harbor://create/x?spec=a",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "open",
+      "expect": {
+        "parseRefusal": "extra-segments"
+      }
+    },
+    {
+      "name": "today's form runs from os: AGENT-HARBOR://task/01J9V5ABCD1234567890ABCD/",
+      "url": "AGENT-HARBOR://task/01J9V5ABCD1234567890ABCD/",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "ask",
+      "expect": {
+        "form": "open-page",
+        "decision": "run"
+      }
+    },
+    {
+      "name": "today's form runs from os: agent-harbor://task/01J9V5ABCD1234567890ABCD?tui=1",
+      "url": "agent-harbor://task/01J9V5ABCD1234567890ABCD?tui=1",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "ask",
+      "expect": {
+        "form": "open-page",
+        "decision": "run"
+      }
+    },
+    {
+      "name": "today's form runs from os: agent-harbor://task/01J9V5ABCD1234567890ABCD?feedback=fb_1.2:3",
+      "url": "agent-harbor://task/01J9V5ABCD1234567890ABCD?feedback=fb_1.2:3",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "ask",
+      "expect": {
+        "form": "open-page",
+        "decision": "run"
+      }
+    },
+    {
+      "name": "today's form runs from os: agent-harbor://task/01J9V5ABCD1234567890ABCD?ide=vscode&session=01J9V5ABCD1234567890ABCD&workspace=%2Fhome%2Fme&host=h",
+      "url": "agent-harbor://task/01J9V5ABCD1234567890ABCD?ide=vscode&session=01J9V5ABCD1234567890ABCD&workspace=%2Fhome%2Fme&host=h",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "ask",
+      "expect": {
+        "form": "open-page",
+        "decision": "run"
+      }
+    },
+    {
+      "name": "today's form runs from os: agent-harbor://task/gemini%3Aalice%40example.com%3Ae169e6cebfe8b395",
+      "url": "agent-harbor://task/gemini%3Aalice%40example.com%3Ae169e6cebfe8b395",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "ask",
+      "expect": {
+        "form": "open-page",
+        "decision": "run"
+      }
+    },
+    {
+      "name": "today's form runs from os: agent-harbor://shared/01J9V5ABCD1234567890ABCD?st=tok&host=https://ah.example.com&scope=drive",
+      "url": "agent-harbor://shared/01J9V5ABCD1234567890ABCD?st=tok&host=https://ah.example.com&scope=drive",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "ask",
+      "expect": {
+        "form": "open-page",
+        "decision": "run"
+      }
+    },
+    {
+      "name": "today's form runs from os: agent-harbor://shared/01J9V5ABCD1234567890ABCD",
+      "url": "agent-harbor://shared/01J9V5ABCD1234567890ABCD",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "ask",
+      "expect": {
+        "form": "open-page",
+        "decision": "run"
+      }
+    },
+    {
+      "name": "today's form runs from os: agent-harbor://account-limits",
+      "url": "agent-harbor://account-limits",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "ask",
+      "expect": {
+        "form": "open-page",
+        "decision": "run"
+      }
+    },
+    {
+      "name": "today's form runs from os: agent-harbor://portal/account-limits?surface=tui",
+      "url": "agent-harbor://portal/account-limits?surface=tui",
+      "origin": "os",
+      "grant": false,
+      "sessionPopup": "ask",
+      "expect": {
+        "form": "open-page",
+        "decision": "run"
+      }
+    }
+  ]
+}

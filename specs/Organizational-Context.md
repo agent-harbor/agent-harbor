@@ -247,8 +247,10 @@ it carries no spend-envelope gate.
 
 > **Status:** ☐ Proposed, approval pending (2026-11-16, at the operator's
 > direction of 2026-11-15 for Department SaaS Connectors decisions P and O,
-> relayed by fm-mgr). The model, the capability registry and the
-> rules for connector calls are specified in
+> relayed by fm-mgr; revised 2026-11-24 to APR-AREQ7 to APR-AREQ11 of
+> Interactive-Login-Requests.md, which own the policy layer). The model, the
+> capability registry's connector entries and the rules for connector calls
+> are specified in
 > [Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls).
 > This section states what it adds to the `org` configuration. Nothing here is
 > implemented.

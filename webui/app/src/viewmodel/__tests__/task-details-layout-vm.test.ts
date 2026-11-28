@@ -4,7 +4,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { TaskDetailsLayoutVM } from '../task-details-layout-vm';
+import { TaskDetailsLayoutVM } from '@agent-harbor/webui-shared/viewmodel/task-details-layout-vm';
 
 describe('TaskDetailsLayoutVM', () => {
   it('defaults both sidebars to visible', () => {

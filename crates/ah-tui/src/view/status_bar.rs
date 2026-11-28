@@ -294,6 +294,14 @@ impl StatusView {
             Self::Activity => "template-activity",
         }
     }
+
+    /// The view's name on the wire, as a status row widget's plugin is told
+    /// it (`contribution/open`'s `view`, protocol 1.4,
+    /// `specs/Plugin-Framework.md` § Per-viewer slot content): the template
+    /// key's suffix.
+    pub fn wire_name(self) -> &'static str {
+        self.template_key().trim_start_matches("template-")
+    }
 }
 
 pub use ah_config_types::status_bar_template::{TemplateEntry, TemplateError};
@@ -391,6 +399,10 @@ pub struct StatusTemplateState {
     /// The rejection last announced and when it was first shown: the same
     /// rejection is announced once, a different one again.
     announced: std::cell::RefCell<Option<(String, std::time::Instant)>>,
+    /// A contributed widget's notice (an intent its Extension may not send,
+    /// INT-AREQ7) and when it was announced: shown in the relay notice's
+    /// place for [`TEMPLATE_NOTICE_DURATION`].
+    widget_notice: std::cell::RefCell<Option<(String, std::time::Instant)>>,
 }
 
 impl Clone for StatusTemplateState {
@@ -398,6 +410,7 @@ impl Clone for StatusTemplateState {
         Self {
             layout: self.layout.clone(),
             announced: std::cell::RefCell::new(self.announced.borrow().clone()),
+            widget_notice: std::cell::RefCell::new(self.widget_notice.borrow().clone()),
         }
     }
 }
@@ -408,6 +421,7 @@ impl StatusTemplateState {
         Self {
             layout,
             announced: Default::default(),
+            widget_notice: Default::default(),
         }
     }
 
@@ -425,8 +439,37 @@ impl StatusTemplateState {
     /// whose plugin host has not said what it runs yet is not a rejection.
     /// A rejected template gives the view's default, and the notice naming
     /// the key and the reason for [`TEMPLATE_NOTICE_DURATION`] from the
-    /// first time this rejection is resolved.
+    /// first time this rejection is resolved. A contributed widget's notice
+    /// ([`Self::announce_widget`]) is shown with it, for as long.
     pub fn resolve(
+        &self,
+        view: StatusView,
+        contributed: &crate::view_model::contributed_widgets::ContributedWidgets,
+        now: std::time::Instant,
+    ) -> (StatusTemplate, Option<String>) {
+        let (template, rejection) = self.resolve_template(view, contributed, now);
+        let widget = self
+            .widget_notice
+            .borrow()
+            .as_ref()
+            .filter(|(_, at)| now.saturating_duration_since(*at) < TEMPLATE_NOTICE_DURATION)
+            .map(|(text, _)| text.clone());
+        let notice = match (rejection, widget) {
+            (Some(rejection), Some(widget)) => Some(format!("{rejection} \u{b7} {widget}")),
+            (rejection, widget) => rejection.or(widget),
+        };
+        (template, notice)
+    }
+
+    /// Show `notice` from a contributed widget (an intent its Extension may
+    /// not send, INT-AREQ7) in the relay notice's place for
+    /// [`TEMPLATE_NOTICE_DURATION`] from `now`; a later notice replaces it.
+    pub fn announce_widget(&self, notice: String, now: std::time::Instant) {
+        *self.widget_notice.borrow_mut() = Some((notice, now));
+    }
+
+    /// [`Self::resolve`] without the widget notice.
+    fn resolve_template(
         &self,
         view: StatusView,
         contributed: &crate::view_model::contributed_widgets::ContributedWidgets,

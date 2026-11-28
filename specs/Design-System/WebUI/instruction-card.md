@@ -1,4 +1,4 @@
-<!-- cspell:words AREQ AREQs Codex composer's ux-home attachmentmanager contextwindowindicator drafttaskcard drafttaskcardview filecontextselectorpanel instructionscard launchoptionsmodal modelsdropdown recognisable savestatus taskdetails taskfeed voicepanel -->
+<!-- cspell:words AREQ AREQs Codex composer's ux-home attachmentmanager contextwindowindicator drafttaskcard drafttaskcardview filecontextselectorpanel instructionscard launchoptionsmodal modelsdropdown recognisable savestatus taskdetails taskfeed voicepanel insturction -->
 
 # The instruction card — design brief
 
@@ -51,8 +51,8 @@ Go/Stop, save status, fork-point label),
 `instructions-card-host`), `webui/shared/src/components/task-details/StatusRowChips.tsx`
 (the chip group, the cost, context and account popups),
 `TaskHealthChips.tsx` (halts prevented, changes recorded),
-`ModelSwitchDialog.tsx`, `ContextWindowIndicator.tsx`,
-`AttachmentManager.tsx`, `FileContextSelector*.tsx`, `VoicePanel.tsx`,
+`ModelSwitchDialog.tsx`, `AttachmentManager.tsx`,
+`FileContextSelectorPanel.tsx`, `VoicePanel.tsx`,
 `webui/shared/src/components/task-feed/draft/` (`DraftTaskCard*`,
 `SaveStatus`, `LaunchOptionsModal`), `components/common/ModelsDropdown`.
 
@@ -84,8 +84,9 @@ its vital signs at a glance. Top workflows:
    occupancy, halts prevented, changes recorded, and open their popups to
    dig in.
 4. **Change the model** (or the agent software, with a confirmation).
-5. **Branch** from a point in the feed: the card becomes the fork-point
-   composer.
+5. **Fork** from a point in the feed: the card moves to that point and
+   becomes the Fork Instructions composer (sticking to the feed's edge when
+   scrolled away) until the fork is sent or cancelled.
 6. **Draft a new task** (dashboard, new-task page): pick agents and models,
    options, see the draft saved, Go.
 
@@ -94,11 +95,21 @@ its vital signs at a glance. Top workflows:
 ### 2.1 Frame
 
 - **CARD-1** On the task page the card is flush with the centre column
-  (`flush`: no border or rounding of its own, the one background,
-  TDP-AREQ23) and separated from the feed by one subtle 1 px border. In the
+  (`flush`: no rounding of its own, the one background, TDP-AREQ23); its
+  text area's control edge is the one boundary between it and the feed (no
+  rule over it: a rule 9 px above the field doubled that edge;
+  Design-System.md, "Borders"). Collapsed to its bottom row (CARD-4), where
+  there is no field, one subtle 1 px rule separates it from the view above. In the
   standalone contexts (dashboard draft, new-task page, the fork point in
-  the feed) it is a bordered card with the shared radius. The two looks are
-  intentional and documented, not accidents of two code paths.
+  the feed) the card itself is the input: one frame with the shared radius,
+  the input fill and the ≥ 3:1 control edge (brand with the focus ring while
+  typing, the error edge with a validation error), and nothing inside it
+  draws a second edge — the text area has no frame of its own and the agent
+  picker (`ModelsDropdown` `compact`) and the toolbar selects and buttons
+  are ghosts with a hover fill (Design-System.md, "Borders": three strong
+  frames 8–13 px apart before). In both looks exactly one control edge
+  surrounds the text. The two looks are intentional and documented, not
+  accidents of two code paths.
 - **CARD-2** The text area is visibly an input in both themes: either a
   field boundary of ≥ 3:1 against its surroundings, or a clear focus state
   (CARD-40) plus a placeholder that reads as an instruction ("Message the
@@ -116,9 +127,16 @@ its vital signs at a glance. Top workflows:
 
 - **CARD-5** A segmented control of exactly three options, labelled
   **GUI**, **TUI**, **LLM** (TDP-AREQ24), in that order, as one
-  recognisable control: a container with a ≥ 3:1 boundary or fill, the
-  selected segment filled with a distinct background and a text colour
-  change (not colour alone: weight or fill too), each segment ≥ 28 px high.
+  recognisable control (the shared `.segmented`): an edgeless track fill
+  (≥ 1.2:1 against the surface under it), the selected segment filled with a
+  distinct brand-tinted background, edged by a 1 px brand hairline (≥ 3:1
+  against the track) and a text colour and weight change (not colour
+  alone), each segment ≥ 28 px high. The track has no edge of its own: a
+  track edge around the edged segment drew two edges 3 px apart. The GUI
+  segment reads `[[E] GUI]`: the GUI style box (its own target, opening the
+  GUI style menu from the box; activity-feed-gui.md FST-B-25, FST-B-43)
+  sits in front of the label (operator, 2026-11-24: "In the [GUI [C/E/etc]] button, let's move the [C/E/etc] part in front of the label"), and the segment's width does not
+  change between styles, so TUI and LLM never move.
 - **CARD-6** It is a real tablist: ←/→ move, the selected one has
   `aria-selected`, each has a tooltip naming the view ("GUI: the
   conversation and the agent's activity", "TUI: the agent's own terminal",
@@ -259,7 +277,10 @@ recorded (TDP-AREQ24, SVSB segments): `[ <model> | <spend> <rate> ◔ ]`
 
 - **CARD-30 Empty / idle:** placeholder, Go disabled (CARD-24).
 - **CARD-31 With text:** Go enabled; Shift+Enter inserts a newline, Enter
-  sends (hint in the status bar, TDP-AREQ21).
+  sends (hint in the status bar, TDP-AREQ21); Ctrl+Enter / ⌘+Enter sends and
+  stays on the new-conversation page (WHOME-AREQ10) and sends elsewhere. Go's
+  tooltip names the keys ("Send (Enter)", or "Send and open (Enter) · Send
+  and stay here (Ctrl+Enter / ⌘+Enter)").
 - **CARD-32 Submitting / unconfirmed / confirmed**
   (`task-details-instructionscard--submitting`, `--unconfirmed`,
   `--confirmed`): the text clears only when the server accepts it; the
@@ -278,10 +299,54 @@ recorded (TDP-AREQ24, SVSB segments): `[ <model> | <spend> <rate> ◔ ]`
 - **CARD-35 Blocked** (the agent waits on a question or approval): the card
   says that the agent waits on a question and links to it (the question row
   at the top of the column, TDP-AREQ22); sending a message stays possible.
-- **CARD-36 Fork mode** (`--fork-mode`): the card at the fork point shows
-  "Fork point" as a label tab, a warning-hue boundary (≥ 3:1), and a
-  placeholder that says it continues from the selected moment; Escape
-  cancels the fork and returns the card to the bottom.
+- **CARD-36 Fork mode** (`--fork-mode`, TDP-AREQ7): while a fork is
+  pending the card stands in the feed at the fork point: Fork here moves
+  this card (the same instance, moved and not remounted, so the draft, the
+  attachments and the caret come along, and focus stays in it) into the
+  feed's sticky slot (FST-B-57), and the bottom slot is left empty (the card
+  is always on screen, so a "composing above" bar would only repeat it).
+  The operator, 2026-11-25: "clicking fork here was supposed to move the
+  insturction card to the position where the fork starts [...] If the user
+  scrolls the timeline in such a way that the fork instructions composer
+  would fall off the screen, it sticks to either the top or the bottom of
+  the screen depending in which direction the fork point is [...] I guess
+  we need to display the fork instructions label only in this "sticked to
+  the edge" state since the fork point is no longer visible on screen. We
+  can integrated the label in a better way with the instructions card to
+  make sure it looks good when sticked to both edges".
+  - **The label is the card's header strip, shown only while stuck**
+    (`forkEdge` `top` or `bottom`): a strip across the card's top in the
+    elevated fill (`bg-surface-elevated`, the slot's radius), in flow
+    above the field, reading **Fork Instructions** (12 px, weight 500,
+    primary) **· from 10:42** (secondary; the time of the event the fork
+    follows) and **↑** when stuck to the top (the point is above) or **↓**
+    at the bottom, after the fork icon tinted `--status-waiting-text`. The
+    label is one button: a click scrolls back to the fork point (the
+    motion helper's `scrollIntoView`), named "Fork Instructions, from
+    10:42: scroll up (down) to the fork point". At the strip's right end a
+    24 px × named "Cancel the fork". The same strip reads well at both
+    edges: it is the card's top in both, and only the arrow turns. Inline
+    (`forkEdge` `inline`) there is no strip: the place says where the fork
+    starts. Only the same × stays, alone at the card's top right in a row
+    of its own above the field (so it never covers the field), with the
+    same name and the same behaviour, because the operator asked that
+    "Both indicators should have a button that can be used to dismiss the
+    potential fork" (2026-11-25). Docked at the bottom (a fork point chosen on the activity
+    strip, with no feed row, or a view other than the GUI) the strip shows
+    without an arrow or a click.
+  - The placeholder says it continues from the selected moment, and
+    sending starts the fork. The card keeps its normal edge: no
+    warning-hue border, ring or left bar (the operator, 2026-11-25: "I
+    don't quite appreciate the design with the yellow borders for the fork
+    instructions"; Design-System.md "Borders" rules 4 and 7); in the feed
+    its slot is a hairline panel, with the popup shadow while stuck.
+  - The × or Esc in the field (after a completion popup has taken its own
+    Esc; the handled Esc does not also leave the page; outside fork mode
+    Esc is the page's, as before) cancels the fork: the card returns to the
+    bottom with its normal placeholder and send target, and the feed's
+    rows are no longer dimmed ([activity-feed-gui.md](activity-feed-gui.md)
+    FST-B-57). A polite live region says each move ("Composing a fork from
+    10:42"; "Fork cancelled: the composer is back at the bottom").
 - **CARD-37 Validation errors** (`--with-validation-errors`): each error as
   text ≥ 12 px in `--status-error` with an icon, next to the field it
   concerns, not only a red chip.
@@ -299,6 +364,40 @@ recorded (TDP-AREQ24, SVSB segments): `[ <model> | <spend> <rate> ◔ ]`
   (`common-modelsdropdown--{default,multiple-models,arena-mode,compact,compact-arena,empty,single-model}`),
   type-to-filter and arrow keys; the remove-draft `×` is ≥ 24 px and asks
   nothing (undo toast) or confirms when the draft has text.
+
+### 2.7 Autocomplete (WAC-AREQ1..WAC-AREQ8)
+
+The operator, 2026-11-24: "Are all the auto-complete features of the
+instructions composer in the old dashboard page migrated to the instructions
+composer in the task details and new conversation pages? They should be."
+Every composer (this card on the task page, the Manager popup and the home
+page, and the dashboard's draft card) has the one field (`ComposerField`) and
+the one menu (`AutocompleteMenu`).
+
+- **CARD-56 The menu** opens upward over the field, as wide as the field up
+  to 560 px, on the shared popup surface (overlay fill, the ≥ 3:1
+  interactive border, 8 px radius, the popups' shadow). Its header names the
+  source ("Files", "Workflows", "Agent commands and workflows", "Shell
+  commands") and where it completes ("for the new task", "in this
+  session"), and, when the menu is at least 520 px wide, the keys (↑↓ choose, Tab complete, Enter
+  insert, Esc close) as key caps. At most 256 px of rows, then it scrolls,
+  keeping the highlighted row in view.
+- **CARD-57 A row** (24 px): the kind's 14 px stroke icon, the label in the
+  mono face with the typed characters in semibold heading colour, a muted
+  detail (a workflow's or command's description, "added in this session"),
+  and the kind as a word at the right end ("file", "folder", "workflow",
+  "agent", "shell", "term"). The highlighted row has the brand tint (15 %)
+  and the heading text; hover highlights. Stories:
+  `task-details-instructionscard--autocomplete-{files,workflows,shell-commands}`
+  (new task) and `--autocomplete-session-{files,commands}` (running session).
+- **CARD-58 States** in words, never silence: "Searching…" with a spinner
+  (no animation under reduced motion), "Nothing matches “…”.", and
+  "Completion is unavailable." with the reason and a warning glyph
+  (`--autocomplete-loading`, `--autocomplete-empty`, `--autocomplete-unavailable`).
+- **CARD-59 Ghost text** at a line's end: the shared continuation at 60 %
+  of the muted text, the shortest completion's rest at 80 % of the secondary
+  text, in the field's own face so it lines up with the caret; never over
+  typed text (`--autocomplete-ghost`).
 
 ## 3. Layout and density
 
@@ -322,7 +421,7 @@ slot]`. Measured at 900, 1280, 1600, 1920 with both sidebars open, and
   at 14 px (today 11 px mono): what the user types looks like what the feed
   will show. A user may type code; fenced code in the composer may render
   in mono.
-  _Done (2026-11-23, feed-styles.md FST-B-45/46):_ Manrope at
+  _Done (2026-11-23, activity-feed-gui.md FST-B-45/46):_ Manrope at
   `--content-prose-size` / `--content-prose-line`, the feed's own prose
   tokens.
 - **CARD-47** View switch labels 12–13 px (UI sans or mono, one choice
@@ -351,8 +450,10 @@ slot]`. Measured at 900, 1280, 1600, 1920 with both sidebars open, and
   shows a pressed or selected state while open).
 - **CARD-52** Keyboard: Tab order is view switch → verbosity → chips (model,
   spend, context, halts, changes) → attach → record → options → Go; the
-  status bar lists Enter / Shift+Enter / Esc (TDP-AREQ21); `⌥V` cycles
-  verbosity.
+  status bar lists Enter / Shift+Enter / Esc (TDP-AREQ21), and Ctrl+Enter
+  "Send and stay" on the new-conversation page (WHOME-AREQ10); `⌥V` cycles
+  verbosity. With the completion menu open, ↑/↓, Tab, Enter and Escape act
+  on the menu first (WAC-AREQ4).
 - **CARD-53** Motion: popups appear in ≤ 150 ms (fade/scale ≤ 4 %), none
   under reduced motion; no infinite animation in the card while the TUI is
   shown (TDP-AREQ15): the pulsing save status and recording indicator stop.
@@ -406,11 +507,11 @@ light:
 
 Component stories at 1280 × dark, light:
 
+- `task-details-instructionscard--{autocomplete-files,autocomplete-workflows,autocomplete-shell-commands,autocomplete-session-files,autocomplete-session-commands,autocomplete-loading,autocomplete-empty,autocomplete-unavailable,autocomplete-ghost,send-and-stay}`
 - `task-details-instructionscard--{session-idle,session-with-text,session-processing,submitting,unconfirmed,confirmed,disabled,fork-mode,long-text,with-validation-errors,save-unsaved,save-saving,save-saved,save-error,context-low,context-medium,context-high,full-featured-session,new-task-page,task-feed-empty,task-feed-ready,task-feed-multi-model,task-feed-arena-mode,full-featured-task-feed,with-remove-button}`
 - `components-drafttaskcard--{empty-draft,draft-focused,draft-with-prompt-and-agents,draft-with-multiple-agents,draft-with-long-prompt,draft-saving,draft-saved,draft-with-validation-errors,draft-in-edit-mode}`
 - `components-drafttaskcardview--{empty-draft,with-prompt,fully-configured,multiple-models,arena-mode,with-options-open,submitting,save-status-unsaved,save-status-saving,save-status-saved,save-status-error}`
 - `components-taskfeed-draft-savestatus--{unsaved,saving,saved,save-error}`
-- `components-taskdetails-contextwindowindicator--{zero-usage,low-usage,medium-usage,high-usage,full-usage,expanded-tooltip}`
 - `components-taskdetails-attachmentmanager--{empty,collapsed,with-token-budget,with-type-restriction,small-limits}`
 - `components-taskdetails-filecontextselectorpanel--{default,closed,large-file-list,limited-budget,no-budget}`
 - `task-details-voicepanel--{idle,listening,thinking,with-transcript}`
@@ -446,8 +547,12 @@ toggles); the icon buttons with the top bar's.
   `--composer-submitting` in the page, CARD-31, CARD-32.
 - `pages-taskdetails--card-session-ended` (disabled with a reason) and
   `--card-blocked-on-question`, CARD-34, CARD-35.
-- `pages-taskdetails--card-fork-mode` (the card moved to a fork point in
-  the feed), CARD-36.
+- `pages-taskdetails--card-fork-mode` (a pending fork: the card inline at
+  its fork point, no label, only its ×), `--card-fork-stuck-top` and
+  `--card-fork-stuck-bottom` (scrolled away: stuck to each edge with the
+  "Fork Instructions · from HH:MM ↑/↓" strip) and
+  `pages-taskdetails--card-fork-dismissed` (cancelled with the strip's ×:
+  back at the bottom, normal), CARD-36.
 - `pages-taskdetails--verbosity-menu-open` (once the control is not
   native), CARD-8.
 - The standalone `task-details-instructionscard--*` stories render the

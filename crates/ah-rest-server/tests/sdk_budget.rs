@@ -694,6 +694,7 @@ fn task_request(workspace: &Path, ceiling: Option<f64>) -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     }
 }

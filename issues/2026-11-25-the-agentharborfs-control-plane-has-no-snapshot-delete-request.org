@@ -1,0 +1,64 @@
+#+TITLE: The AgentHarborFS control plane has no snapshot.delete request
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor =wa3b-impl-4= (WA3b slice 5), implementing the local =ah snapshot= (G1-4)
+  :area: =crates/agentharborfs-proto= (=Request=/=Response=), =crates/agentharborfs-daemon/src/daemon.rs= and =crates/agentharborfs-fuse-host/src/adapter.rs= (the request dispatch), =crates/ah-fs-snapshots/src/agentharborfs.rs= (=delete_snapshot=)
+  :owner: =milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org= WA3b (deliverable "=ah snapshot= has a local form (G1-4, A4)")
+  :severity: medium (a local AgentHarborFS snapshot cannot be released; its record stays, retryable)
+  :END:
+
+* Observed
+
+  =ah snapshot delete <id>= of a local snapshot taken on AgentHarborFS
+  (=ah snapshot create --branch <B>= of a FUSE branch) fails: the
+  AgentHarborFS provider has no =delete_snapshot= ("AgentHarborFs provider
+  does not support individual snapshot deletion"), because no control
+  request deletes a snapshot. The core has one
+  (=agentharborfs-core/src/vfs.rs=, =snapshot_delete=, =EBUSY= while a live
+  branch was made from the snapshot), reached today only by the core tests.
+  The starting-point record stays, so the delete is retryable.
+
+* Expected
+
+  =specs/CLI/snapshot.md= § =ah snapshot= (G1-4): locally, =delete= releases
+  the snapshot =create= recorded. =specs/AgentHarborFS/AgentHarborFS-Control-Messages.md=
+  § Bound control channels already lists =snapshot.delete= among the
+  operations a bound channel may make ("the snapshot is in =S= (still =EBUSY=
+  while a live branch was made from it)"), but § Operations does not list
+  the request and the wire has none.
+
+* Fix plan (test first)
+
+  Add =snapshot.delete { snapshot_id }= to § Operations and to the wire (a
+  request variant appended to the union, per § Versioning), served by the
+  interpose daemon (scoped as the bound-channel table states) and the FUSE,
+  FSKit and WinFsp hosts through the core's =snapshot_delete=; implement the
+  AgentHarborFS provider's =delete_snapshot= over it. The red test is
+  =wa3b_snapshot_create_without_rest_target_captures_locally_agentharborfs_fuse=
+  (=crates/ah-cli/tests/branch_tree.rs=), whose last step deletes the
+  snapshot.
+
+* Resolution (2026-11-26, WA3b slice 6)
+
+  =snapshot.delete { snapshot } -> { snapshot, bytes_reclaimed }= is in
+  § Operations of =specs/AgentHarborFS/AgentHarborFS-Control-Messages.md= and
+  in the request schema. On the wire it is a request variant appended after
+  =BranchEndpoint= and a reply variant appended after
+  =SnapshotListWithGenesis= (§ Versioning; =snapshot_delete_is_appended_to_both_unions=,
+  =crates/agentharborfs-proto/tests/wire_compat.rs=). It is served by the
+  interpose daemon (scoped on a bound channel: only a snapshot in the
+  caller's scope), the FUSE host, the FFI control entry the FSKit extension
+  uses, the FSKit XPC service and the WinFsp host, all through the core's
+  =snapshot_delete_reclaiming= (=EBUSY= while a live branch was made from
+  the snapshot, named "in use"). The AgentHarborFS provider's
+  =delete_snapshot= deletes through the snapshot's recorded socket or the
+  mount's control file. Tests: the FUSE cells
+  =wa3b_snapshot_create_without_rest_target_captures_locally_agentharborfs_fuse=
+  and =tree_deleting_a_parent_keeps_its_children_agentharborfs_fuse= (the
+  =EBUSY= of =ah snapshot delete= while a branch made from the snapshot
+  lives, before and after its source branch is deleted, then its delete),
+  and the interpose cell
+  =tree_deleting_a_parent_keeps_its_children_agentharborfs_interpose=.

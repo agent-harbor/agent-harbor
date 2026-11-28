@@ -94,8 +94,9 @@ use ah_rest_api_contract::types::{
 use ah_scenario_format::QuestionSpec;
 use ah_scenario_format::agent_question::QuestionAgent;
 use ah_scenario_format::agent_question::tui::{
-    QuestionDriver, RecognizedKind, RecognizedQuestion, RecognizedSafetyPrompt, SafetyPromptAnswer,
-    drive, keystrokes_to_bytes, recognize_claude_safety_prompt, safety_prompt_keystrokes,
+    Keystroke, QuestionDriver, RecognizedKind, RecognizedQuestion, RecognizedSafetyPrompt,
+    SafetyPromptAnswer, drive, keystrokes_to_bytes, recognize_claude_safety_prompt,
+    review_step_visible, safety_prompt_keystrokes,
 };
 use tracing::{debug, warn};
 
@@ -870,13 +871,40 @@ impl RecorderQuestionPipe {
     /// re-read screen; emit `SessionResumed` and un-park on confirmation.
     fn settle_confirming(
         &mut self,
-        recognized: RecognizedQuestion,
+        mut recognized: RecognizedQuestion,
         spec: Box<QuestionSpec>,
         deliverer: SessionDeliverer,
         deadline: Instant,
         now: u64,
     ) -> Vec<SessionEvent> {
-        if self.confirm_landed(&recognized, &spec) {
+        // An answer that opens a review step (ZCode's `Review answers`) is
+        // submitted by one more Enter, sent only once the panel is on screen:
+        // written together with the answer it would arrive before the panel
+        // and be lost. The answer is confirmed only once the panel is gone.
+        let review_visible = {
+            let parser = screen_from_bytes(&self.buffer, self.size);
+            review_step_visible(self.agent, parser.screen())
+        };
+        if recognized.review_step && review_visible {
+            match self.write_pty(&keystrokes_to_bytes(&[Keystroke::Enter])) {
+                Ok(()) => {
+                    debug!("native-TUI review step on screen; submitted it");
+                    recognized.review_step = false;
+                }
+                Err(e) => warn!(error = %e, "failed to submit the review step"),
+            }
+        }
+        let awaiting_review = recognized.review_step || review_visible;
+        if awaiting_review && Instant::now() < deadline {
+            self.state = PipeState::Confirming {
+                recognized,
+                spec,
+                deliverer,
+                deadline,
+            };
+            return Vec::new();
+        }
+        if !awaiting_review && self.confirm_landed(&recognized, &spec) {
             debug!("native-TUI answer confirmed on re-read screen; resuming");
             // Clear the rolling window so the just-answered screen is not
             // re-detected as a new question.
@@ -912,6 +940,18 @@ impl RecorderQuestionPipe {
     /// Returns `true` when a question was parked and the keystrokes were
     /// injected; `false` when nothing was parked.
     pub fn deliver_answer(&mut self, answer: &str) -> bool {
+        self.deliver_answer_as(answer, SessionDeliverer::Human)
+    }
+
+    /// Deliver `deliverer`'s answer to the currently-parked question: a
+    /// human's, or the Manager's that the server sends for a held question it
+    /// decided (`specs/Agent-Question-Automation.md` § Delivering to a held
+    /// question). The same recognize → drive → confirm cycle either way; the
+    /// confirmed resume names `deliverer`.
+    ///
+    /// Returns `true` when a question was parked and the keystrokes were
+    /// injected; `false` when nothing was parked.
+    pub fn deliver_answer_as(&mut self, answer: &str, deliverer: SessionDeliverer) -> bool {
         let state = std::mem::replace(&mut self.state, PipeState::Idle);
         let PipeState::Parked { recognized, .. } = state else {
             self.state = state;
@@ -922,13 +962,13 @@ impl RecorderQuestionPipe {
                 self.state = PipeState::Confirming {
                     recognized,
                     spec: Box::new(spec),
-                    deliverer: SessionDeliverer::Human,
+                    deliverer,
                     deadline: Instant::now() + CONFIRM_TIMEOUT,
                 };
                 true
             }
             Err(e) => {
-                warn!(error = %e, "failed to inject human answer keystrokes");
+                warn!(error = %e, ?deliverer, "failed to inject the answer's keystrokes");
                 // Re-park so the answer can be retried.
                 self.state = PipeState::Parked {
                     request: format!("{}:native-question:{}", self.session_id, self.request_seq),
@@ -1806,6 +1846,66 @@ mod tests {
         );
     }
 
+    /// A golden ZCode screen (real 0.18.0 capture, 80x24) as terminal bytes:
+    /// a full redraw, with the golden's LF line ends as CRLF.
+    fn zcode_frame(golden: &str) -> Vec<u8> {
+        let mut bytes = b"\x1b[2J\x1b[H".to_vec();
+        bytes.extend(golden.replace('\n', "\r\n").into_bytes());
+        bytes
+    }
+
+    /// ZCode's last answer opens `Review answers`, which one more Enter
+    /// submits. The pipe sends it only once the panel is on screen (written
+    /// together with the answer, ZCode loses it), and resumes only after.
+    #[test]
+    fn zcode_review_step_is_submitted_once_it_is_on_screen() {
+        let (writer, sink) = shared_writer();
+        let mut pipe = RecorderQuestionPipe::new(
+            QuestionAgent::Zcode,
+            writer,
+            true,
+            "sess-zcode".to_string(),
+            ScreenSize::default(),
+        );
+        pipe.observe(&zcode_frame(include_str!(
+            "../../ah-scenario-format/tests/golden-screens/zcode_single_choice.screen"
+        )));
+        let events = pipe.on_settled_at(1000);
+        assert_eq!(events.len(), 3, "the picker is parked");
+        assert_eq!(
+            sink.lock().unwrap().as_slice(),
+            b"\r",
+            "the focused option is answered"
+        );
+
+        // The review panel replaces the picker: the pipe submits it, and the
+        // answer is not yet confirmed.
+        pipe.observe(&zcode_frame(include_str!(
+            "../../ah-scenario-format/tests/golden-screens/zcode_negative_review_answers.screen"
+        )));
+        let events = pipe.on_settled_at(2000);
+        assert!(
+            events.is_empty(),
+            "no resume while the review step is open: {events:?}"
+        );
+        assert_eq!(
+            sink.lock().unwrap().as_slice(),
+            b"\r\r",
+            "the review step is submitted"
+        );
+        assert!(pipe.is_parked());
+
+        // ZCode runs the answered tool: the answer is confirmed, and no
+        // further Enter is sent.
+        pipe.observe(b"\x1b[2J\x1b[H   Tool AskUserQuestion completed\r\n");
+        let events = pipe.on_settled_at(3000);
+        assert!(
+            matches!(events.as_slice(), [SessionEvent::SessionResumed(_)]),
+            "{events:?}"
+        );
+        assert_eq!(sink.lock().unwrap().as_slice(), b"\r\r");
+    }
+
     #[test]
     fn auto_answer_parks_injects_and_resumes() {
         let (writer, sink) = shared_writer();
@@ -1886,6 +1986,35 @@ mod tests {
                 assert_eq!(r.deliverer, SessionDeliverer::Human);
             }
             other => panic!("expected a single SessionResumed(Human), got {other:?}"),
+        }
+    }
+
+    /// The Manager's answer to a question the interactive pipe parked (the
+    /// server's answer to a held question): the same drive and confirm as a
+    /// human's, and the resume names the Manager.
+    #[test]
+    fn a_parked_question_takes_the_managers_answer_and_resumes_as_the_manager() {
+        let (writer, sink) = shared_writer();
+        let mut pipe = RecorderQuestionPipe::new(
+            QuestionAgent::Codex,
+            writer,
+            false, // interactive: parks, then the server answers
+            "sess-manager".to_string(),
+            ScreenSize::default(),
+        );
+        pipe.observe(CODEX_FRAME);
+        pipe.on_settled_at(10);
+        assert!(pipe.is_parked());
+
+        assert!(pipe.deliver_answer_as("JWT (Recommended)", SessionDeliverer::Manager));
+        assert_eq!(sink.lock().unwrap().clone(), b"\x1b[A\r");
+
+        pipe.observe(CODEX_ANSWERED);
+        match pipe.on_settled_at(20).as_slice() {
+            [SessionEvent::SessionResumed(r)] => {
+                assert_eq!(r.deliverer, SessionDeliverer::Manager);
+            }
+            other => panic!("expected a single SessionResumed(Manager), got {other:?}"),
         }
     }
 

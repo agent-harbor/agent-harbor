@@ -54,17 +54,6 @@ use crate::credentials::vault_bridge;
 /// expiry is embedded in the token; this metadata just drives refresh urgency).
 const CLAUDE_SETUP_TOKEN_APPROX_DAYS: i64 = 365;
 
-/// Write `prompt` (no trailing newline) to `out`, flush it so the user sees it
-/// before we block, then read one line from `input`. The line is returned raw
-/// (including its terminator, if any); callers apply their own trimming.
-fn prompt_line(prompt: &str, input: &mut impl BufRead, out: &mut impl Write) -> Result<String> {
-    write!(out, "{prompt}")?;
-    out.flush()?;
-    let mut buf = String::new();
-    input.read_line(&mut buf)?;
-    Ok(buf)
-}
-
 /// Copy `reader` line-by-line to `out` (so the user sees the provider CLI's
 /// consent URL / instructions as they arrive, with any token replaced by
 /// [`TOKEN_PLACEHOLDER`]) while also returning everything
@@ -586,9 +575,12 @@ pub(crate) async fn mint_claude_setup_token(args: &MintArgs) -> Result<Value> {
             std::io::stderr(),
             "Reading a pre-minted setup token from stdin…"
         )?;
-        let mut buf = String::new();
-        std::io::stdin().read_line(&mut buf)?;
-        buf.trim().to_string()
+        // The shared secret prompt (CRED-AREQ11): a token typed or pasted on
+        // a terminal is not echoed; a piped one is read as one line.
+        ah_secret_prompt::read_secret("Setup token: ", ah_secret_prompt::PipedPrompt::Hide)
+            .context("read the setup token from stdin")?
+            .trim()
+            .to_string()
     } else if let Some(path) = &args.from_file {
         std::fs::read_to_string(path)
             .with_context(|| format!("read setup token from {}", path.display()))?
@@ -609,12 +601,14 @@ pub(crate) async fn mint_claude_setup_token(args: &MintArgs) -> Result<Value> {
             None => {
                 // The CLI's output format changed or the token wasn't on stdout;
                 // fall back to an explicit paste so we never silently fail.
-                let line = prompt_line(
-                    "Could not auto-detect the token in the output. Paste it here: ",
-                    &mut std::io::stdin().lock(),
-                    &mut std::io::stderr(),
-                )?;
-                line.trim().to_string()
+                // The shared secret prompt (CRED-AREQ11): the pasted token
+                // is not echoed.
+                ah_secret_prompt::prompt_secret(
+                    "Could not auto-detect the token in the output. Paste it here (not shown): ",
+                )
+                .context("read the pasted setup token")?
+                .trim()
+                .to_string()
             }
         }
     };
@@ -648,8 +642,18 @@ async fn mint_via_provider_login(
     args: &MintArgs,
 ) -> Result<Value> {
     let raw = if args.from_stdin {
-        let mut buf = String::new();
-        std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
+        // The credential JSON holds the login's tokens. The shared secret
+        // prompt (CRED-AREQ11): pasted on a terminal it is read without echo
+        // up to end-of-input; a piped one is read whole.
+        let buf = ah_secret_prompt::read_secret_to_end(
+            &format!(
+                "Paste the {} credential JSON, then press {} (not shown): ",
+                provider.display_name(),
+                ah_secret_prompt::END_OF_INPUT_KEY
+            ),
+            ah_secret_prompt::PipedPrompt::Hide,
+        )
+        .context("read the credential JSON from stdin")?;
         Some(
             serde_json::from_str::<Value>(buf.trim())
                 .context("stdin must hold the provider's credential JSON")?,
@@ -910,34 +914,6 @@ mod tests {
         assert!(extract_anthropic_token("see the sk-ant- prefix docs").is_none());
     }
 
-    /// The prompt is written verbatim (no newline) and flushed before the read,
-    /// and the line read back is returned untrimmed.
-    #[test]
-    #[serial_test::parallel(env)]
-    fn prompt_line_writes_prompt_then_reads_one_line() {
-        let mut input = std::io::Cursor::new(b"hunter2\r\nsecond line\n".to_vec());
-        let mut out = FlushTracker::default();
-        let line = prompt_line("Vault passphrase: ", &mut input, &mut out).expect("prompt");
-        assert_eq!(line, "hunter2\r\n");
-        assert_eq!(
-            String::from_utf8(out.flushed).expect("utf8"),
-            "Vault passphrase: "
-        );
-        assert!(
-            out.pending.is_empty(),
-            "prompt must be flushed before reading"
-        );
-    }
-
-    #[test]
-    #[serial_test::parallel(env)]
-    fn prompt_line_returns_empty_on_eof() {
-        let mut input = std::io::Cursor::new(Vec::new());
-        let mut out = Vec::new();
-        let line = prompt_line("Paste it here: ", &mut input, &mut out).expect("prompt");
-        assert!(line.is_empty());
-    }
-
     /// The tee shows every line to the user, with the token replaced, and
     /// captures the unredacted text for token extraction; CRLF from the child
     /// is normalised by `lines()`.
@@ -1070,25 +1046,5 @@ mod tests {
             write_mint_summary(&mut Broken, MintProvider::Claude, "work", Path::new("p")).is_err()
         );
         assert!(tee_lines(std::io::Cursor::new(b"x\n".to_vec()), &mut Broken).is_err());
-        assert!(prompt_line("p: ", &mut std::io::Cursor::new(Vec::new()), &mut Broken).is_err());
-    }
-
-    /// A writer that buffers until `flush`, so a test can tell whether the
-    /// prompt was actually flushed (a buffered stderr would otherwise hide it).
-    #[derive(Default)]
-    struct FlushTracker {
-        pending: Vec<u8>,
-        flushed: Vec<u8>,
-    }
-
-    impl Write for FlushTracker {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.pending.extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            self.flushed.append(&mut self.pending);
-            Ok(())
-        }
     }
 }

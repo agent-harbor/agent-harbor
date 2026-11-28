@@ -70,6 +70,7 @@ pub mod token_answers;
 pub mod traffic_report;
 pub mod transient;
 pub mod usage_feed;
+pub mod usage_metrics;
 
 pub use auth::{
     AuthenticatedDevice, DeviceIdentity, DeviceToken, DeviceTokenVerifier, StaticTokenVerifier,
@@ -97,4 +98,7 @@ pub use state::{
     CaCustody, CaMetadata, CaStateDir, CredentialEvidence, KeyLocation, KeySource, KeySourceRecord,
     ProxyCa,
 };
-pub use usage_feed::{RetryPolicy, UsageForwarder, UsagePoster, UsageSink};
+pub use usage_feed::{
+    BacklogBounds, FeedClock, RetryPolicy, TokioClock, UsageFeedConfig, UsageForwarder,
+    UsagePoster, UsageSink,
+};

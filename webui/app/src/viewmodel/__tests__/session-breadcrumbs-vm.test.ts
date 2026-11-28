@@ -38,7 +38,7 @@ import {
   collapseCompactionChains,
   buildSessionGraph,
   MAX_SESSION_NAME_LENGTH,
-} from '../session-breadcrumbs-vm';
+} from '@agent-harbor/webui-shared/viewmodel/session-breadcrumbs-vm';
 
 // =============================================================================
 // Test Fixtures

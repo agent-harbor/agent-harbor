@@ -1,0 +1,42 @@
+#+TITLE: The Grok sandbox-modes cells fail when the test's TMPDIR is below /tmp
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: minimax-impl (merged with origin/agents =634b5cefbb=), nixos-ci-bare-001, =cargo nextest run -p agent-matrix-sandbox-modes --test grok_sandbox_modes= inside =./scripts/nix-env.sh= (TMPDIR =/tmp/nix-shell.*=)
+  :area: =tests/agent-matrix/sandbox-modes/tests/grok_sandbox_modes.rs=
+  :END:
+
+* Observed
+
+  Three of the four cells fail; only =fake_grok_contract_self_check= passes.
+
+  - =cell_grok_default_sandbox= and =cell_grok_allow_network=: =ah grok=
+    exits 1 with
+    #+begin_example
+    ah: cannot run /tmp/nix-shell.NnSRfb/.tmpZF5bAq/grok: No such file or directory (os error 2)
+    Error: Failed to execute agent in sandbox
+    #+end_example
+    The fake binary is written to a =TempDir::new()= below the nix shell's
+    =TMPDIR=, inside =/tmp=, and the sandbox gives the agent a private
+    =/tmp=, so the path the launcher resolved does not exist where the agent
+    runs.
+  - =cell_grok_no_sandbox=: the shim runs, but its argv assertion
+    (=ARGS=<-p><test prompt>=) does not hold. Under the same conditions the
+    MiniMax Code cell showed why: the prompt now reaches the agent with Agent
+    Harbor's session-report preamble prepended, so =test prompt= is only the
+    tail of the last argument.
+
+* Expected
+
+  The cells pass from the dev shell, whatever =TMPDIR= is.
+
+* Fix (applied to the MiniMax Code cells, not to Grok's)
+
+  =minimax_code_sandbox_modes.rs= (MiniMax Code campaign M13) writes its fake
+  binary under =env!("CARGO_TARGET_TMPDIR")=, which the sandbox leaves
+  visible. It also matches the prompt as the tail of the last argument, and
+  expects a sandboxed launch's loopback endpoint at the slirp host
+  =10.0.2.2=. The first two changes are likely what the Grok cells need too
+  (not verified); they were left to the Grok owners.

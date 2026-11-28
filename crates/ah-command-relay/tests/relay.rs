@@ -6,7 +6,7 @@
 //! and signal deaths, output content and order, input, terminals, the types
 //! of its standard descriptors (but a regular file, which becomes a pipe) —
 //! a harness's kills still kill it, and a takeover releases the waiting
-//! parent with the block and exit 130 while the command keeps running, owned
+//! parent with the block and exit 119 while the command keeps running, owned
 //! by the recorder's side (the test plays the recorder, with the real
 //! [`TakeoverServer`]).
 //!
@@ -182,17 +182,12 @@ fn direct(program: &str, argv: &[&str]) -> Command {
 }
 
 /// Whether `pid` is gone (or a zombie).
+///
+/// Read from the process table directly, never through a `ps` subprocess: a
+/// `ps` that cannot be run is no evidence of death, and on NixOS there is no
+/// `/bin/ps` to run (`ah_test_process_tree::state`).
 fn gone(pid: u32) -> bool {
-    // SAFETY: kill(pid, 0) only checks for existence.
-    if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
-        return true;
-    }
-    let state = Command::new("/bin/ps")
-        .args(["-o", "stat=", "-p", &pid.to_string()])
-        .reliable_output()
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        .unwrap_or_default();
-    state.is_empty() || state.starts_with('Z')
+    ah_test_process_tree::pid_terminated(pid)
 }
 
 fn poll_until(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
@@ -247,7 +242,7 @@ fn read_all(fd: OwnedFd) -> Vec<u8> {
 fn keep_io(
     block: &str,
 ) -> impl FnOnce(Detachment) -> Result<(Detachment, String, i32), String> + '_ {
-    move |detachment| Ok((detachment, block.to_owned(), 130))
+    move |detachment| Ok((detachment, block.to_owned(), 119))
 }
 
 /// The process group of `pid`.
@@ -722,7 +717,7 @@ fn read_until(fd: &OwnedFd, prompt: &str) -> String {
 
 /// The core of the takeover, Claude Code's Bash-tool shape (standard output
 /// and error to one regular file, standard input a pipe): the parent waiting
-/// on the relay is released with exit 130 and the block after the command's
+/// on the relay is released with exit 119 and the block after the command's
 /// own output (on a new line), the command keeps running in a session of its
 /// own, and the recorder's side holds its I/O — what it types reaches the
 /// command, what the command answers reaches it, never the agent's file.
@@ -758,7 +753,7 @@ fn test_a_takeover_releases_the_waiting_parent_with_the_block() {
         "{log}"
     );
 
-    let block = "[AH-ANTI-HALT] Process moved to background\nExit code: 130 (synthetic - process backgrounded)\n";
+    let block = "[AH-ANTI-HALT] Command detached - still running, not a failure\nExit code: 119 (detached - still running, not a failure; do not re-run)\n";
     let detachment = recorder
         .server
         .take_over(command_pid, keep_io(block))
@@ -767,8 +762,8 @@ fn test_a_takeover_releases_the_waiting_parent_with_the_block() {
     log.line(format!("relay {relay} after the takeover: {status:?}"));
     assert_eq!(
         status.and_then(|status| status.code()),
-        Some(130),
-        "the waiting parent is released with exit 130, a normal exit: {log}"
+        Some(119),
+        "the waiting parent is released with exit 119, a normal exit: {log}"
     );
     let text = std::fs::read_to_string(output.path()).unwrap_or_default();
     log.line(format!("agent's output file: {text:?}"));
@@ -835,7 +830,7 @@ fn test_a_takeover_releases_the_waiting_parent_with_the_block() {
 
 /// A takeover on a terminal (Codex `tty: true`, Gemini CLI's node-pty path):
 /// the agent's terminal gets the block and is handed back with its own
-/// settings, the relay exits 130, and the recorder's side gets the command's
+/// settings, the relay exits 119, and the recorder's side gets the command's
 /// own terminal, whose line discipline still turns Ctrl-C into `SIGINT`.
 #[test]
 fn test_a_takeover_on_a_terminal_hands_over_the_command_s_terminal() {
@@ -875,7 +870,7 @@ fn test_a_takeover_on_a_terminal_hands_over_the_command_s_terminal() {
     });
     let status = wait_with_timeout(&mut child, Duration::from_secs(10));
     if status.is_none() {
-        let ps = Command::new("/bin/ps")
+        let ps = Command::new(ah_test_process_tree::ps_program())
             .args([
                 "-o",
                 "pid,ppid,pgid,stat,wchan,command",
@@ -891,7 +886,7 @@ fn test_a_takeover_on_a_terminal_hands_over_the_command_s_terminal() {
         "relay {status:?}; agent's terminal after: {:?}",
         String::from_utf8_lossy(&after)
     ));
-    assert_eq!(status.and_then(|status| status.code()), Some(130), "{log}");
+    assert_eq!(status.and_then(|status| status.code()), Some(119), "{log}");
     assert!(
         String::from_utf8_lossy(&after).contains("\r\nBLOCK\r\n"),
         "the block, on a new line, with the agent's terminal settings back: {log}"
@@ -932,7 +927,7 @@ fn test_a_takeover_on_a_terminal_hands_over_the_command_s_terminal() {
     ));
     let interrupted = poll_until(Duration::from_secs(5), || gone(command_pid));
     if !interrupted {
-        let ps = Command::new("/bin/ps")
+        let ps = Command::new(ah_test_process_tree::ps_program())
             .args([
                 "-o",
                 "pid,ppid,pgid,sess,tpgid,stat,tty,wchan,command",
@@ -1462,7 +1457,7 @@ fn test_a_goose_shaped_call_without_a_terminal_is_released_by_the_takeover() {
         process_group(command_pid) != process_group(stand_in)
     ));
 
-    let block = "[AH-ANTI-HALT] Process moved to background\nExit code: 130 (synthetic - process backgrounded)\n";
+    let block = "[AH-ANTI-HALT] Command detached - still running, not a failure\nExit code: 119 (detached - still running, not a failure; do not re-run)\n";
     let detachment = recorder
         .server
         .take_over(command_pid, keep_io(block))
@@ -1475,7 +1470,7 @@ fn test_a_goose_shaped_call_without_a_terminal_is_released_by_the_takeover() {
     log.line(format!("goose's tool call: {status:?} output {text:?}"));
     assert_eq!(
         status.and_then(|status| status.code()),
-        Some(130),
+        Some(119),
         "the call Goose waits on ends with the synthetic exit code: {log}"
     );
     assert!(

@@ -745,6 +745,23 @@ fn build_acp_client_arg_plan(
 /// Codex `exec -`) require stdin EOF before they begin work. The in-VM
 /// executor therefore stores the prompt in an agent-owned temp file and
 /// wraps the real command with shell stdin redirection.
+///
+/// OpenCode's top-level positional is the TUI's project directory
+/// (`opencode [project]`), never a prompt, so it gets its own arm. It picks
+/// the subcommand as the host-side launcher does (`ah_agents::opencode`,
+/// `prepare_launch`), but delivers a non-interactive prompt on stdin, not as
+/// `run -- <prompt>`:
+///
+/// - Non-interactive: `opencode run [--model M]` with the prompt on stdin.
+///   `--model` is an option of `run`, so it follows the subcommand. When its
+///   stdin is not a terminal, `run` reads it to the end and, with no message
+///   argument, takes it verbatim as the message (the bundled `run` handler of
+///   OpenCode 1.18.31, the release the AWS session image pins:
+///   `process.stdin.isTTY ? void 0 : await Bun.stdin.text()`). A prompt that
+///   starts with `-` therefore never reaches the option parser, and argv
+///   arguments, which `run` re-quotes when they contain a space, are avoided.
+/// - Interactive: the TUI with `--prompt=<prompt>`; the `=` form keeps a
+///   prompt that starts with `-` from being parsed as an option.
 fn build_agent_arg_plan(
     binary: &str,
     model: Option<&str>,
@@ -755,6 +772,7 @@ fn build_agent_arg_plan(
     let is_codex = is_agent_binary(binary, "codex");
     let is_claude = is_agent_binary(binary, "claude");
     let is_gemini = is_agent_binary(binary, "gemini");
+    let is_opencode = is_agent_binary(binary, "opencode");
     if is_codex {
         args.push("exec".to_string());
         args.push("--dangerously-bypass-approvals-and-sandbox".to_string());
@@ -767,6 +785,9 @@ fn build_agent_arg_plan(
         args.push("--print".to_string());
         args.push("--permission-mode".to_string());
         args.push("bypassPermissions".to_string());
+    }
+    if is_opencode && non_interactive {
+        args.push("run".to_string());
     }
     if let Some(model) = model {
         args.push("--model".to_string());
@@ -785,6 +806,14 @@ fn build_agent_arg_plan(
         } else if is_gemini && non_interactive {
             stdin_prompt = Some(prompt.to_string());
             prompt_dir = Some(".gemini/agent-harbor-prompts");
+        } else if is_opencode && non_interactive {
+            stdin_prompt = Some(prompt.to_string());
+            // OpenCode's own state directory (`$XDG_STATE_HOME/opencode`),
+            // which, unlike `~/.opencode` and `~/.config/opencode`, it does
+            // not scan for configuration, agents, commands or plugins.
+            prompt_dir = Some(".local/state/opencode/agent-harbor-prompts");
+        } else if is_opencode {
+            args.push(format!("--prompt={prompt}"));
         } else {
             if prompt.starts_with('-') {
                 args.push("--".to_string());
@@ -4905,7 +4934,9 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::SessionDeepResearchCompleted(_)
         | RestSessionEvent::AgentSessionReport(_)
         | RestSessionEvent::LlmUsageTiming(_)
-        | RestSessionEvent::AgentCacheReport(_) => EVENT_TAG_SESSION_INFO,
+        | RestSessionEvent::AgentCacheReport(_)
+        // The derived prevented-halts level (PHM-AREQ1), never written to an AHR.
+        | RestSessionEvent::PreventedHalts(_) => EVENT_TAG_SESSION_INFO,
         RestSessionEvent::LlmTraffic(_) => EVENT_TAG_AGENT_MESSAGE,
         RestSessionEvent::LinkSpans(_) => EVENT_TAG_LINK_SPANS,
         RestSessionEvent::SubAgent(_) | RestSessionEvent::Delegation(_) => EVENT_TAG_SESSION_INFO,
@@ -11093,6 +11124,61 @@ mod tests {
         let plan = build_agent_arg_plan("goose", None, Some("-not-a-flag"), true);
         assert_eq!(plan.args, vec!["--", "-not-a-flag"]);
         assert_eq!(plan.stdin_prompt, None);
+    }
+
+    /// A non-interactive OpenCode session runs its prompt with `opencode run`,
+    /// never as OpenCode's top-level positional, which is the TUI's project
+    /// directory (`opencode [project]` in the `--help` of the 1.18.31 release
+    /// the AWS session image bakes in). `--model` is an option of `run`, so it
+    /// follows the subcommand. The prompt travels on standard input: `run`
+    /// reads its stdin to the end when it is not a terminal and, with no
+    /// message argument, takes it verbatim as the message. So a prompt that
+    /// starts with `-` can never be read as an option, and the prompt stays out
+    /// of argv, as it does for Codex, Claude Code and Gemini.
+    ///
+    /// @tag unit
+    #[test]
+    #[serial_test::parallel(env)]
+    fn build_agent_args_opencode_non_interactive_runs_the_prompt_on_stdin() {
+        for binary in ["opencode", "/usr/local/bin/opencode"] {
+            let plan = build_agent_arg_plan(binary, Some("openai/gpt-4o"), Some("hello"), true);
+            assert_eq!(
+                plan.args,
+                vec!["run", "--model", "openai/gpt-4o"],
+                "{binary}"
+            );
+            assert_eq!(plan.stdin_prompt.as_deref(), Some("hello"), "{binary}");
+            assert_eq!(
+                plan.prompt_dir,
+                Some(".local/state/opencode/agent-harbor-prompts"),
+                "{binary}"
+            );
+        }
+
+        let plan = build_agent_arg_plan("opencode", None, Some("--help me fix it"), true);
+        assert_eq!(plan.args, vec!["run"]);
+        assert_eq!(plan.stdin_prompt.as_deref(), Some("--help me fix it"));
+    }
+
+    /// An interactive OpenCode session starts the TUI with the prompt as the
+    /// value of its `--prompt` option, never as the positional project
+    /// directory. The `--prompt=<value>` form keeps a prompt that starts with
+    /// `-` from being parsed as an option.
+    ///
+    /// @tag unit
+    #[test]
+    #[serial_test::parallel(env)]
+    fn build_agent_args_opencode_interactive_passes_the_prompt_as_an_option() {
+        let plan = build_agent_arg_plan("opencode", Some("openai/gpt-4o"), Some("-x hello"), false);
+        assert_eq!(
+            plan.args,
+            vec!["--model", "openai/gpt-4o", "--prompt=-x hello"]
+        );
+        assert_eq!(plan.stdin_prompt, None);
+        assert_eq!(plan.prompt_dir, None);
+
+        let plan = build_agent_arg_plan("opencode", None, None, false);
+        assert!(plan.args.is_empty(), "{:?}", plan.args);
     }
 
     #[test]

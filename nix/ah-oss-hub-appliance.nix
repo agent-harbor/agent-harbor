@@ -30,15 +30,21 @@
 # key for the break-glass user `admin`.
 #
 # Runtime selection (specs/One-Click-Cloud-Launchers.md § Runtime Selection of
-# TLS Mode and Database; milestone M6, stage 2 of the selector): the hub
+# TLS Mode and Database; milestone M6, stages 2 to 4a of the selector): the hub
 # module's `runtimeSelection.enable` is on, so `ah-hub-selection.service` reads
 # `/etc/ah/hub-launcher.env` at every boot (or the record of the first choice on
 # the volume) and everything that depends on the choice requires it and runs
-# only for the choice made. Stage 2 realises the internal CA and SQLite; a
-# document that selects another mode or database makes the selection fail and
-# nothing listens (the other modes are later stages, see the milestone). The
-# PostgreSQL-profile configuration (nix/ah-oss-hub-images.nix) is the retired
-# build-time path and keeps `runtimeSelection.enable` off.
+# only for the choice made. The image realises the internal CA, the operator's
+# certificate (`custom`), SQLite and PostgreSQL (`AH_DATABASE_BACKEND`; the
+# PostgreSQL units are part of this one configuration, gated on the selection's
+# `db-postgresql` marker); a document that selects ACME makes the selection
+# fail and nothing listens (a later stage, see the milestone). The load balancer is nginx in its
+# `runtime` mode: it knows neither the domain nor the certificate, and reads
+# the certificate from the TLS slot `ah-hub-tls-slot.service` fills for the
+# selected mode. The appliance is the only image (the separate PostgreSQL
+# image variant was retired by the selection spec); the hub module's
+# build-time path (`runtimeSelection.enable = false`) remains for hosts that
+# are not this appliance.
 
 {
   config,
@@ -135,7 +141,7 @@ in
     # could not reach the hub, so it is only the fallback.
     gatewayUrl = lib.mkDefault "https://127.0.0.1:${fleetPort}";
     # The launcher's `hub-launcher.env` decides the TLS mode and the database
-    # at boot. `mkDefault`: the build-time PostgreSQL profile turns it off.
+    # at boot. `mkDefault`: a host that imports the appliance can turn it off.
     runtimeSelection.enable = lib.mkDefault true;
   };
 
@@ -241,8 +247,8 @@ in
   };
 
   # The break-glass account the payload names (`creator.ssh_user = "admin"`).
-  # Key-only: no password, and the key is written by `ah-bootstrap-from-carrier`
-  # from the payload. `sudo` without a password is what
+  # Key-only: no password, and the key is written by `ah-hub-creator-key` from
+  # the payload. `sudo` without a password is what
   # `ssh admin@host sudo ah server bootstrap-token` needs
   # (specs/One-Click-Cloud-Launchers.md § Initial Admin Bootstrap Token).
   users.users.admin = {
@@ -252,6 +258,32 @@ in
     hashedPassword = "!";
   };
   security.sudo.wheelNeedsPassword = false;
+
+  # The creator's break-glass key, independent of the selection (spec Runtime
+  # Selection section 4 item 3 and section 6; decision G, approved 2026-11-26 by
+  # operator, relayed by fm-mgr). A boot whose selection was refused must still
+  # let the operator log in as `admin` to read the refusal and correct the
+  # launcher file, so this unit does NOT order itself after, or require, the
+  # selection. It installs the key only; staging the payload, seeding the
+  # enrollment registry and scrubbing the carrier stay with
+  # `ah-bootstrap-from-carrier`, which must not start in a refused boot.
+  systemd.services.ah-hub-creator-key = {
+    description = "Agent Harbor hub creator break-glass SSH key";
+    wantedBy = [ "multi-user.target" ];
+    after = [
+      "cloud-init.service"
+      "cloud-config.service"
+      "ah-hub-volume-mount.service"
+    ];
+    unitConfig.RequiresMountsFor = [ hub.dataVolume.path ];
+    environment.AH_BOOTSTRAP_JSON_PATH = "${hub.dataVolume.path}/enrollment-daemon/bootstrap.json";
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      ExecStart = "${hub.package}/bin/ah server bootstrap-from-carrier --creator-key-only";
+      SyslogIdentifier = "ah-creator-key";
+    };
+  };
 
   # Consumes the hub's own `BootstrapPayload` (Cloud-VM-Bootstrap-Wire.md
   # sections 4 and 9). cloud-init writes /var/lib/ah/bootstrap.json before it
@@ -270,6 +302,8 @@ in
       "cloud-init.service"
       "cloud-config.service"
       "ah-hub-volume-mount.service"
+      # The key step leaves the handoff for this unit to scrub.
+      "ah-hub-creator-key.service"
     ]
     ++ selectionUnits;
     requires = selectionUnits;
@@ -335,9 +369,14 @@ in
     "hv_vmbus"
     "sd_mod"
   ];
+  # The kernel makes the LAST `console=` parameter /dev/console, the device
+  # systemd's `journal+console` output goes to. The serial port must therefore
+  # come last (as on Ubuntu's cloud images): with it first, the selection unit's
+  # refusal reached the virtual terminal only and no cloud's console log showed
+  # it (real image boot, milestone M6 REAL IMAGE BOOT, DECISION A).
   boot.kernelParams = [
-    (if isAarch64 then "console=ttyAMA0,115200n8" else "console=ttyS0,115200n8")
     "console=tty0"
+    (if isAarch64 then "console=ttyAMA0,115200n8" else "console=ttyS0,115200n8")
   ];
   boot.loader.timeout = lib.mkDefault 1;
   # The ESP (`disk-image.nix` mounts it at /boot by label, vfat) is mounted

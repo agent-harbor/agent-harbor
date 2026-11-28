@@ -499,7 +499,7 @@ class PushGateFixture:
         home = self.tmp / "home"
         home.mkdir()
         env = scrubbed_git_env()
-        for name in ("TMUX", "TMUX_PANE", "RUSTC_WORKSPACE_WRAPPER", "GITHUB_ACTIONS", "RUSTFLAGS"):
+        for name in ("TMUX", "TMUX_PANE", "RUSTC_WORKSPACE_WRAPPER", "GITHUB_ACTIONS", "RUSTFLAGS", "AH_LANDING_STORE"):
             env.pop(name, None)
         # As in the dev shell, where a package setup hook exports CI=1 on
         # every host: the gate must not read it as "running in CI".
@@ -648,8 +648,9 @@ class PushGateFixture:
         extra_env: dict[str, str] | None = None,
         target: Path | None = None,
         args: tuple[str, ...] = ("origin", "HEAD:refs/heads/agents"),
+        cwd: Path | None = None,
     ) -> tuple[int, str, set[str]]:
-        """`git push` from our clone; returns its status, output and the crates clippy checked.
+        """`git push` from our clone (or ``cwd``); returns its status, output and the crates clippy checked.
 
         Each push compiles into a fresh target directory unless ``target`` names one.
         """
@@ -659,7 +660,7 @@ class PushGateFixture:
         self.pushes += 1
         target = target or self.tmp / f"target-{self.pushes}"
         env = {**self.env, "CARGO_TARGET_DIR": str(target), **(extra_env or {})}
-        result = self.sh(self.us, "git", "push", *args, check=False, env=env)
+        result = self.sh(cwd or self.us, "git", "push", *args, check=False, env=env)
         output = result.stdout + result.stderr
         return result.returncode, output, set(CHECKING.findall(output))
 
@@ -687,11 +688,6 @@ class PushGateFixture:
         common = self.git(self.us, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
         return Path(common) / "ah-clippy-push-gate"
 
-class PushGateTests(PushGateFixture, unittest.TestCase):
-    """The gate's rules, through `git push`, in the default fixture."""
-
-    # -- the gate ----------------------------------------------------------
-
     def register_with_the_queue(self, branch: str, state: str = "active") -> None:
         """A record store above our clone holding a registration of ``branch`` (rule 0)."""
 
@@ -704,6 +700,12 @@ class PushGateTests(PushGateFixture, unittest.TestCase):
             f'schema = "agent-harbor.landing.branch.v1"\nrepo = "agent-harbor"\nbranch = "{branch}"\n'
             f'session = "host:window@manager"\ntarget = "agents"\nstate = "{state}"\n'
         )
+
+
+class PushGateTests(PushGateFixture, unittest.TestCase):
+    """The gate's rules, through `git push`, in the default fixture."""
+
+    # -- the gate ----------------------------------------------------------
 
     def test_only_a_push_of_a_registered_branch_skips_the_lint(self) -> None:
         # Rule 0: a session pushes its registered branch with the changed-file
@@ -1418,6 +1420,60 @@ class RemoteMovedTests(PushGateFixture, unittest.TestCase):
 
     def assertNotLinted(self, output: str) -> None:
         self.assertFalse((self.tmp / f"target-{self.pushes}").exists(), output)
+
+    # -- the record store rule 0 reads (land_queue.find_store) -----------------
+
+    def outside_worktree(self, branch: str) -> Path:
+        """A `git worktree add` of our clone on ``branch``, in a directory with no record store above it."""
+
+        outside = Path(tempfile.mkdtemp(prefix="clippy-push-gate-worktree-"))
+        self.addCleanup(shutil.rmtree, outside, ignore_errors=True)
+        worktree = outside / "wt"
+        self.git(self.us, "worktree", "add", "-q", "-b", branch, str(worktree))
+        self.addCleanup(self.git, self.us, "worktree", "prune")
+        return worktree
+
+    def test_a_push_with_no_record_store_stops_before_the_lint_and_says_how_to_name_it(self) -> None:
+        # Seen from hub-perf-fanout: a worktree with no .repro/records above it
+        # read no registration, and its push linted the whole workspace.
+        self.commit(self.us, {"crates/alpha/src/lib.rs": NEEDLESS_RETURN}, "a lint, pushed to a topic branch")
+        status, output, linted = self.push(args=("origin", "HEAD:refs/heads/topic"))
+        self.assertNotEqual(status, 0, output)
+        self.assertIn("No record store (.repro/records)", output)
+        self.assertIn("AH_LANDING_STORE=none", output)
+        self.assertEqual(linted, set(), output)
+        status, output, linted = self.push(
+            args=("origin", "HEAD:refs/heads/topic"), extra_env={"AH_LANDING_STORE": str(self.tmp / "nowhere")}
+        )
+        self.assertNotEqual(status, 0, output)
+        self.assertIn("is not a checkout of the record store", output)
+        self.assertEqual(linted, set(), output)
+        # agents is linted with or without a store, so its push is not stopped.
+        status, output, linted = self.push()
+        self.assertNotIn("No record store", output)
+        self.assertIn("alpha", linted, output)
+
+    def test_a_linked_worktree_finds_the_store_above_its_main_checkout(self) -> None:
+        self.register_with_the_queue("topic")
+        worktree = self.outside_worktree("topic")
+        self.commit(worktree, {"crates/alpha/src/lib.rs": NEEDLESS_RETURN}, "a lint, pushed from a worktree")
+        status, output, linted = self.push(args=("origin", "HEAD:refs/heads/topic"), cwd=worktree)
+        self.assertEqual(status, 0, output)
+        self.assertEqual(linted, set(), output)
+        self.assertIn("registered with the landing queue", output)
+
+    def test_the_store_can_be_named_for_a_checkout_with_none_above_it(self) -> None:
+        self.register_with_the_queue("topic")
+        store = self.tmp / ".repro" / "records"
+        moved = self.tmp / "store-elsewhere"
+        store.rename(moved)
+        self.commit(self.us, {"crates/alpha/src/lib.rs": NEEDLESS_RETURN}, "a lint, pushed to a topic branch")
+        status, output, linted = self.push(
+            args=("origin", "HEAD:refs/heads/topic"), extra_env={"AH_LANDING_STORE": str(moved)}
+        )
+        self.assertEqual(status, 0, output)
+        self.assertEqual(linted, set(), output)
+        self.assertIn("registered with the landing queue", output)
         self.assertNotIn("clippy passed", output)
 
     def test_a_push_the_remote_moved_past_since_the_fetch_fails_before_the_lint(self) -> None:
@@ -1518,7 +1574,9 @@ class RemoteMovedTests(PushGateFixture, unittest.TestCase):
         self.assertEqual(status, 0, output)
         self.assertIn("clippy passed", output)
         self.commit(self.us, {"crates/alpha/src/lib.rs": "pub fn value() -> i32 {\n    5\n}\n"}, "more")
-        status, output, _ = self.push(args=("origin", "HEAD:refs/heads/topic"))
+        status, output, _ = self.push(
+            args=("origin", "HEAD:refs/heads/topic"), extra_env={"AH_LANDING_STORE": "none"}
+        )
         self.assertEqual(status, 0, output)
 
     def test_an_unreachable_remote_does_not_fail_the_push(self) -> None:
@@ -1536,10 +1594,11 @@ class RemoteMovedTests(PushGateFixture, unittest.TestCase):
         self.assertEqual(status, 0, output)
 
     def test_a_force_push_over_a_tip_we_pushed_goes_through(self) -> None:
+        unregistered = {"AH_LANDING_STORE": "none"}  # this clone has no record store
         self.commit_ours()
-        self.assertEqual(self.push(args=("origin", "HEAD:refs/heads/topic"))[0], 0)
+        self.assertEqual(self.push(args=("origin", "HEAD:refs/heads/topic"), extra_env=unregistered)[0], 0)
         self.git(self.us, "commit", "-q", "--amend", "-m", "our change, reworded")
-        status, output, _ = self.push(args=("--force", "origin", "HEAD:refs/heads/topic"))
+        status, output, _ = self.push(args=("--force", "origin", "HEAD:refs/heads/topic"), extra_env=unregistered)
         self.assertEqual(status, 0, output)
 
     def test_a_deliberate_force_push_over_an_unfetched_tip_skips_the_check_by_name(self) -> None:

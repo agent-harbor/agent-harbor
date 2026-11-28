@@ -1,0 +1,207 @@
+#+TITLE: Four takeover tests report a live detached command as dead: their liveness probe shells out to =/bin/ps=, which NixOS does not have
+
+* Issue
+  :PROPERTIES:
+  :status: fixed on branch halt-discovery (see Fix)
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor =263f9bd0f8= (origin/agents) and =92faa74486=; host gpu-server-001 (NixOS, Linux 6.18.55)
+  :area: crates/ah-test-process-tree/src/state.rs, crates/ah-command-relay/tests/relay.rs, tests/anti-halting-recorded-harness/src/lib.rs, crates/ah-command-trace-server/src/anti_halting/tests.rs
+  :END:
+
+* Observed
+
+  Four tests assert that a command Agent Harbor took over is *still running*
+  once the agent's call has been released. All four reported it gone:
+
+  | test                                                           | file:line                       |
+  |----------------------------------------------------------------+---------------------------------|
+  | =test_a_takeover_releases_the_waiting_parent_with_the_block=    | =relay.rs:780=                  |
+  | =test_a_takeover_on_a_terminal_hands_over_the_command_s_terminal= | =relay.rs:920=                |
+  | =test_a_goose_shaped_call_without_a_terminal_is_released_by_the_takeover= | =relay.rs:1485=      |
+  | =test_an_opencode_shell_call_is_released_by_the_takeover=       | =live_anti_halting_record.rs:2364= |
+
+  *The takeover was never broken.* The command was alive and exactly where the
+  design puts it. Instrumenting =relay.rs:780= to read the process table
+  directly, at the moment the assertion fails:
+
+  #+begin_example
+  DIAG command 1360744: kill(pid,0)=0;
+    status=[State: S (sleeping) | PPid: 1360743];
+    cmdline=[sh -c printf 'Proceed? [y/N] '; IFS= read -r answer; ...];
+    wchan=[anon_pipe_read];
+    ps="<ps failed: No such file or directory (os error 2)>"
+  #+end_example
+
+  The command is sleeping in =anon_pipe_read= — blocked on its input, which is
+  what the test wants it to be doing — and its keeper is alive beside it. The
+  relay log of the same run completes the handshake and stops there, with no
+  =relay_gone=, no =terminate_kept= and no =exited= event: nothing killed
+  anything.
+
+* Root cause
+
+  =/bin= on NixOS holds exactly one file, =sh=. There is no =/bin/ps=.
+
+  The liveness probes behind these assertions shell out to it and read the
+  spawn failure as an empty process state, which the same expression then
+  reads as "no such process":
+
+  #+begin_src rust
+  let state = Command::new("/bin/ps")
+      .args(["-o", "stat=", "-p", &pid.to_string()])
+      .reliable_output()
+      .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+      .unwrap_or_default();          // ENOENT becomes ""
+  state.is_empty() || state.starts_with('Z')   // "" reads as gone
+  #+end_src
+
+  Reduced to a shell, on this host:
+
+  #+begin_example
+  OLD gone()=TRUE  (reported dead) for live pid 1436234
+  reality: pid 1436234 is ALIVE
+  #+end_example
+
+  =tests/anti-halting-recorded-harness/src/lib.rs= =process_gone= did not even
+  check =kill(pid, 0)= first, so it answered "gone" for *every* pid on this
+  host.
+
+** The mistake is not symmetric
+
+  This is worse than four red tests, because the same defect silently disarms
+  the assertions that point the other way:
+
+  - =assert!(!process_gone(pid))= — "it keeps running" — *fails* although it does.
+  - =poll_for(.., || process_gone(pid))= — "session end terminated it" — *passes
+    immediately without checking anything*, and so protects nothing.
+
+  Two call sites were in the second class and had been passing vacuously:
+  =live_anti_halting_record.rs:2404= and =:2788=
+  (=poll_for(.., process_gone)=), plus the inline probe in
+  =ah-command-trace-server/src/anti_halting/tests.rs=, whose =.unwrap_or(false)=
+  made =alive= false and its termination assertion unconditionally true.
+
+** What the codebase already knew
+
+  Two correct implementations existed and were not shared:
+  =ah-agents/.../live_anti_halting.rs= (whose comment reads "`/proc/<pid>/stat`
+  on Linux (NixOS has no `/bin/ps`)") and the =ah-background-proc= manager
+  tests. That is precisely why
+  =test_the_relay_transport_detaches_a_blocked_command_and_the_manager_drives_it=
+  drives the same transport through the same takeover and sees its command
+  survive: it used the correct probe. The rule is stated in the production code
+  already, on =ah_proc_contain::walk::Probe::exited= — *"No information is still
+  never taken for an exit."*
+
+* Expected
+
+  A probe that could not run is no evidence of death. The spec's premise — §
+  "Cleanup Safety Guarantees" item 2 of =specs/Agent-Anti-Halting.md=, that a
+  taken-over tree outlives the call and Agent Harbor becomes its sole owner —
+  held throughout; only the measurement was wrong.
+
+* Fix
+
+  One shared probe, =crates/ah-test-process-tree/src/state.rs=, with
+  =pid_terminated= / =pid_running= read through
+  =ah_proc_contain::walk::probe= — the identity-aware reader the production
+  containment code already uses (=/proc/<pid>/stat= on Linux,
+  =proc_pidinfo=/=sysctl= on macOS). It runs no subprocess, needs nothing on
+  =PATH=, and maps =Probe::Hidden= and =Probe::Unknown= to *not terminated*, so
+  an unreadable state can never again be reported as an exit.
+
+  Call sites now delegate to it: =relay.rs= =gone=,
+  =anti-halting-recorded-harness= =process_gone=, the =ah-command-trace-server=
+  inline probe, and the =ah-agents= copy (de-duplicated rather than left as a
+  fourth implementation).
+
+  =ps_program()= in the same module serves the *diagnostic* listings a test
+  writes to its log before failing (=/bin/ps= on macOS and the BSDs for their
+  flags, else the =ps= on =PATH=). Those listings were blank on this host,
+  which is why the failure looked like a dead process tree instead of a
+  missing binary.
+
+* Verification
+
+  Green on gpu-server-001:
+
+  | suite                                                     | result                                  |
+  |-----------------------------------------------------------+-----------------------------------------|
+  | =ah-test-process-tree= (the new shared probe)              | 6/6, incl. the regression test          |
+  | =ah-command-relay= (whole suite)                           | 20/20 — all eleven =gone()= call sites  |
+  | =ah-agents= real-transport takeover test                   | 1/1 — the de-duplication holds          |
+  | =ah-command-trace-server= auto-background containment      | 1/1 — its probe was vacuous before      |
+
+  =a_running_child_is_not_reported_terminated= is the regression test: it
+  fails against the =/bin/ps= logic this change removes.
+
+  *Deferred, and why.* The two =ah-cli= test files this change re-arms —
+  =live_anti_halting_record.rs= (the four =*_is_released_by_the_takeover=
+  tests and =test_a_relayed_sessions_ordinary_commands_are_unchanged=) and
+  =background_proc_cli.rs= — could not be run on gpu-server-001: its pool
+  crossed the 12 GiB floor three times in two hours under other workspaces'
+  builds, and =ah-cli='s test binaries are the heaviest link in the repo.
+  Two compiles were abandoned mid-flight for that reason. They run on
+  =nixos-ci-bare-004= from the landed commit instead, and the results are
+  recorded here.
+
+  Those files matter more than the count suggests: they hold four of the
+  assertions this change turns from vacuous into real
+  (=live_anti_halting_record.rs:2404= and =:2788=,
+  =background_proc_cli.rs:377= and =:390=). A failure there is a genuine
+  defect the old probe was hiding, not a regression from this change.
+
+*** The deferred run, on nixos-ci-bare-004
+
+  Clean clone of the landed =af2fbf81b2b5= (=platform= at =ff3ae0f1355f=),
+  =CARGO_BUILD_JOBS=4=, 1.1 TiB free:
+
+  | test                                                      | result | stopped at             |
+  |-----------------------------------------------------------+--------+------------------------|
+  | =test_an_opencode_shell_call_is_released_by_the_takeover=  | *PASS* | —                      |
+  | =test_a_claude_code_bash_tool_call_is_released_by_the_takeover= | FAIL | =:2313=, harness dead |
+  | =test_a_codex_unified_exec_call_is_released_by_the_takeover=    | FAIL | =:2313=, harness dead |
+  | =test_a_gemini_cli_child_process_call_is_released_by_the_takeover= | FAIL | =:2313=, harness dead |
+  | =test_a_relayed_sessions_ordinary_commands_are_unchanged=  | FAIL   | =:2672=, harness dead  |
+  | =test_ah_agent_background_cli_commands_interact_with_backgrounded_process= | FAIL | =background_proc_cli.rs:256=, harness dead |
+
+  *The one test this issue listed passes.*
+  =test_an_opencode_shell_call_is_released_by_the_takeover= was the fourth of
+  the four failures recorded above, and the only takeover shape that can run
+  on a NixOS host at all. It now passes, which confirms the fix through the
+  live-recorder path and not only through =ah-command-relay='s own tests.
+
+  The five failures are *not* this change and not the re-armed assertions.
+  Every one dies in its Node stand-in harness, which spawns =/bin/bash= —
+  a path NixOS does not have — before any liveness assertion is reached:
+  =issues/2026-11-26-the-stand-in-agent-harness-spawns-bin-bash-so-three-of-the-four-takeover-shapes-cannot-run-on-nixos.org=.
+  The same hardcoded-=/bin= mistake as this issue, one layer up, in the spawn
+  rather than the probe.
+
+  So the four re-armed assertions are still *unexercised*, not failing:
+  their tests cannot reach them on this platform. An earlier revision of this
+  issue said =background_proc_cli.rs:350= "always fails instantly on this
+  host". That is wrong: the old probe would have failed there, but the test
+  dies at =:256= and never consults it. They are first exercised when the
+  =/bin/bash= issue is fixed.
+
+* Not fixed here
+
+  Two diagnostic process listings still spawn =/bin/ps= unconditionally:
+  =crates/ah-cli/tests/browser_handoff.rs= =electron_processes= and
+  =own_descendants= (=ps -axww -o pid=,ppid=,command==, =.expect("ps")=).
+  Those are left alone deliberately. They are the *loud* form of the same
+  trap: on a host without =/bin/ps= they panic instead of answering "the
+  process is gone", so they cannot pass vacuously and they report
+  themselves. Switching them to =ah_test_process_tree::ps_program()= would
+  let those tests run on NixOS, which is worth doing — as its own change,
+  with the browser-handoff suite run behind it.
+
+* Related
+
+  - =issues/2026-11-24-the-anti-halt-takeovers-synthetic-exit-130-is-a-sigint-death-so-a-driver-retries-the-detached-command.org=
+    — the change during which this was found.
+  - An earlier revision of this issue proposed two hypotheses, that something
+    on the host reaped the orphaned session, or that a concurrent workspace's
+    cleanup killed a tree it did not own. Both were wrong, and both were
+    plausible only because the diagnostic =ps= listings were empty.

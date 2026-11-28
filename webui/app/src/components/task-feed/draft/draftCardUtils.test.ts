@@ -11,8 +11,11 @@ import {
   NO_REPOSITORY,
   requiredFeature,
   toRepository,
-} from './draftCardUtils';
-import { parseRequiredFeatures, type LaunchAccountChoice } from './LaunchOptionsModal';
+} from '@agent-harbor/webui-shared/components/task-feed/draft/draftCardUtils';
+import {
+  parseRequiredFeatures,
+  type LaunchAccountChoice,
+} from '@agent-harbor/webui-shared/components/task-feed/draft/LaunchOptionsModal';
 
 const repositoryFreeDraft: DraftTask = {
   id: 'draft-byo',

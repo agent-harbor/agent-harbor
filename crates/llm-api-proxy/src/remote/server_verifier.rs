@@ -409,9 +409,13 @@ impl crate::account_limits::IngestPoster for ServerClient {
 /// The hub's stored limit history, for the unspent-limits-loss counters
 /// (milestone LSM2, `specs/Loss-Metrics.md` LOSS-INV2): `GET
 /// /api/v1/account-limits/{account_id}/history` with the service token. The
-/// route is a data read, so the token needs the read scope of the
-/// `account-limits` source; without it the server answers `401`/`403`, the
-/// read fails and `super::loss_metrics` skips the window and logs it.
+/// server admits a service token on that route only when it carries the
+/// `account-limits:read` scope (`ah servers proxy service-token mint --scope
+/// account-limits:read`; `specs/Loss-Metrics.md` § Design, "Hub history
+/// read", milestone LSM2b). Without the scope the server answers `403` and the
+/// error names the scope to add; a token it does not know, or one revoked or
+/// expired, is `401` and the error says so. Either way the read fails and
+/// `super::loss_metrics` skips the window and logs it.
 impl ah_credentials::unspent_loss::LimitHistorySource for ServerClient {
     fn history<'a>(
         &'a self,
@@ -440,6 +444,22 @@ impl ah_credentials::unspent_loss::LimitHistorySource for ServerClient {
                 // reqwest's error text names the URL, never a header or body.
                 .context("read the limit history from the Agent Harbor server")?;
             let status = response.status();
+            match status.as_u16() {
+                // The token is valid but lacks the read scope: name it, as an
+                // addition to the scopes the token already has.
+                403 => anyhow::bail!(
+                    "the Agent Harbor server answered HTTP {status} to the limit history read; \
+                     mint this proxy a service token with its current scopes plus --scope \
+                     account-limits:read"
+                ),
+                // Not a scope question: the server does not know the token, or
+                // it was revoked or expired.
+                401 => anyhow::bail!(
+                    "the Agent Harbor server answered HTTP {status} to the limit history read; \
+                     this proxy's service token is not active (revoked, expired or unknown)"
+                ),
+                _ => {}
+            }
             if !status.is_success() {
                 anyhow::bail!(
                     "the Agent Harbor server answered HTTP {status} to the limit history read"

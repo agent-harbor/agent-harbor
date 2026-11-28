@@ -1,10 +1,10 @@
-<!-- cspell:words AREQ AREQs cardless coalesce coalesced coalescing Codex deuteranopia protanopia tritanopia monogram ux-home achromatopsia activityfeed activitytimeline agentactivity branchinsertionpoint deletedcard editedcard feedbackrequestcard harnessactivitycards herocard llmrequestcard outputinspectionmodal plancard rancard readcard signifiers taskcompletedcard taskdetails thoughtcard timelinesearchoverlay usercard -->
+<!-- cspell:words AREQ AREQs cardless coalesce coalesced coalescing Codex deuteranopia protanopia tritanopia monogram ux-home obscrures apprecaited achromatopsia activityfeed activitytimeline agentactivity branchinsertionpoint deletedcard editedcard feedbackrequestcard harnessactivitycards herocard llmrequestcard outputinspectionmodal plancard rancard readcard signifiers taskcompletedcard taskdetails thoughtcard timelinesearchoverlay usercard insturction -->
 
 # The activity feed (the central column's GUI view) — design brief
 
 **Prefix:** `FEED` · **Surface:** (d) of the campaign plan · **Priority:**
 first among the centre surfaces; **this brief is the yardstick for the three
-alternative feed styles** ([feed-styles.md](feed-styles.md)): every
+alternative feed styles** ([activity-feed-gui.md](activity-feed-gui.md)): every
 requirement below is written so that any style (a compact log, a chat, a
 document, or another) can pass or fail it. Where a requirement names a
 mechanism ("a rail", "a mark"), it is an example; the measurable outcome is
@@ -21,7 +21,7 @@ human-factors rules, evaluation criteria),
 adopted from Claude Code and Grok),
 [TDP-AREQ22](../../WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)
 (question rows at the top),
-[TDP-AREQ23](../../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-chat-feed-on-one-background)
+[TDP-AREQ23](../../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-activity-feed-on-one-background)
 (cardless feed, model-family avatar, one background, quiet scrollbars),
 [TDP-AREQ25](../../WebUI-Task-Details-Page.md#tdp-areq25-the-feed-follows-new-content-only-while-it-is-at-the-bottom)
 (follow mode, Jump to latest), the model names note under
@@ -100,15 +100,16 @@ The feed has five author roles. Every row belongs to exactly one.
   §9 (deuteranopia, protanopia, tritanopia, achromatopsia).
 - **FEED-2** The five roles use five author colour tokens
   (`--author-self`, `--author-operator-<n>`, `--author-agent`,
-  `--author-subagent`, `--author-system`), defined for both themes in
-  `app.css`, never raw Tailwind hues (`orange-400`, `cyan-400`,
+  `--author-subagent`, `--author-system`), defined once for every theme
+  (the feed's `tokens.css`, derived from the theme's text tokens;
+  activity-feed-gui.md FST-2), never raw Tailwind hues (`orange-400`, `cyan-400`,
   `purple-400`) in components.
 - **FEED-3** Author colours never collide with the status colours. A
   reader must never confuse "authored by X" with "succeeded / running /
   warning / failed": no author hue is the success green, the error red,
-  the warning yellow or the running orange of
-  [Design-System.md → Status](../Design-System.md#status). Today `self`
-  is orange, the same hue as `--status-active` (fails).
+  the waiting amber, the warning orange or the running blue
+  (`--status-active`) of
+  [Design-System.md → Status](../Design-System.md#status).
 - **FEED-4** **Other operators** each get a distinct, stable colour derived
   from a hash of their identity (account id, not display name), from a
   palette of at least 8 hues that excludes the `self`, agent, sub-agent and
@@ -130,8 +131,8 @@ The feed has five author roles. Every row belongs to exactly one.
   recorder and harness notices, the starting point) are visibly quieter
   than any authored row: smaller or lighter type and no avatar, but still
   ≥ 4.5:1 text contrast (FEED-71).
-- **FEED-8** Author colour is applied to small areas only (a mark, a rail
-  ≤ 3 px, a name, a ≤ 8 % tint): no row is filled with a saturated author
+- **FEED-8** Author colour is applied to small areas only (a mark, an
+  avatar ring, a name, a ≤ 8 % tint; never a coloured left rail (Design-System.md, "Borders", rule 7)): no row is filled with a saturated author
   colour, and the prose of a message stays `--text-primary`.
 - **FEED-9** Every author colour passes, in both themes, 3:1 against the
   feed background for marks and rails and 4.5:1 for author-name text
@@ -211,10 +212,10 @@ row's bounding box (`~/wt/.tmp-ux-home/dc-center/measure-feed.mjs`).
 | Plan / todo (`PlanCard`) `○ ● ✓`                                                                                                      | PRD PLAN, AFID                         | header + one line per entry                                                         |
 | Task completed (`TaskCompletedCard`)                                                                                                  | PRD TASK COMPLETED                     | header + markdown                                                                   |
 | LLM request (`LlmRequestCard`), "Open in LLM"                                                                                         | LTV-AREQ7, AFP-AREQ2                   | technical; card at verbosity 3                                                      |
-| Question inline (`AgentQuestionCard`), feedback request (`FeedbackRequestCard`)                                                       | TDP-AREQ22, Agent-Feedback             | card with choices / free text / answered                                            |
+| Question inline (`AgentQuestionCard`; it replaced the removed `FeedbackRequestCard`)                                                  | TDP-AREQ22, Agent-Feedback             | card with choices / free text / answered                                            |
 | Approvals (`ApprovalRequestCard`, `SudoApprovalCard`, `DomainApprovalCard`, `LoginRequiredCard`), `SuggestionCard`, `BudgetPauseCard` | Agent-Feedback, Spend-Circuit-Breakers | cards; **no stories**                                                               |
 | Starting point (`StartingPointCard`, the feed's `leading`)                                                                            | Session-Starting-Points                | card above the first row                                                            |
-| Hero (the active row, `HeroCard` wrapper)                                                                                             | PRD Hero Card                          | left accent `border-l-2 border-l-cyan-400`, elapsed and Stop on hover               |
+| Hero (the active row, `HeroCard` wrapper)                                                                                             | PRD Hero Card                          | running bullet (no left accent), elapsed and Stop on hover                          |
 | Branch insertion point (`BranchInsertionPoint`) and fork state                                                                        | PRD Forking                            | hover line "Branch here"; dimmed rows with a "Forked" badge; "Fork Point" separator |
 | Manager conversation turn (`ConversationTurnCard`, home page)                                                                         | WHOME, TDP-AREQ17                      | `home-conversation-turn--*`                                                         |
 | Plain row (`ActivityPlainRow`, a lone diff)                                                                                           | AFP-AREQ3b                             | ~32–48 px                                                                           |
@@ -307,7 +308,8 @@ Requirements per kind (all styles):
   Default.
 - **FEED-33 Questions and approvals in the feed.** A pending question,
   approval, sudo or domain request, login request or budget pause is the
-  most prominent row kind in the feed (a warning-tinted rail or frame, its
+  most prominent row kind in the feed (a warning tint or frame, never a left
+  rail (Design-System.md, "Borders", rule 7), its
   verb as a label "Question", "Approval needed"), with its choices as real
   buttons (≥ 32 px high) and its free-text input visibly an input. Answered,
   it collapses to one line `Answered: <choice>` in the answerer's author
@@ -327,21 +329,42 @@ Requirements per kind (all styles):
   milestone, memory) are `system` rows (FEED-7) of one line each, with a
   plain glyph per kind (no emoji) and the target session as a link.
 - **FEED-37 Starting point.** The starting-point row sits above the first
-  event, one or two lines, quiet (`system`), with its source as a link.
+  event, one or two lines, quiet (`system`), with its source as a link. It is
+  a feed row, not a framed card: no border, and its text starts on the feed's
+  text edge, the left margin of the rows below it. The operator (2026-11-24):
+  "At the top of the event feed, there is a card-like element called started.
+  It's left border is not aligned with the rest of the elements in the feed
+  (it doesn't have the same margin on the left). I think it may actually work
+  better without a border."
 - **FEED-38 Hero (the running row).** The active row is marked by one quiet
-  cue (a running bullet, a left accent ≤ 2 px) and shows elapsed time and
+  cue (a running bullet, never a left accent (Design-System.md, "Borders", rule 7)) and shows elapsed time and
   Stop on hover or focus; it never adds a row of chrome. One turn-level
   "working" line with the elapsed time is allowed at the end of the feed
   while the agent works (AFP-AREQ5), ≤ 24 px.
-- **FEED-39 Branch insertion point.** Between top-level rows, hovering (or
-  focusing with the keyboard) reveals a "Branch here" line with a branch
-  glyph; it overlays the gap and moves no row (no layout shift ≥ 1 px).
-  Disabled (`--disabled`) it shows nothing or a disabled cursor with a
-  tooltip saying why.
-- **FEED-40 Fork state.** Rows after a fork point are dimmed to 50 % (still
-  ≥ 3:1 for their text) with a "Forked" cue that does not overlap text
-  (today's badge sits at `top-1 left-1` over the avatar); the fork point is
-  one labelled separator.
+- **FEED-39 Fork insertion point.** Between top-level rows, hovering (or
+  focusing with the keyboard) reveals a "Fork here" line with the fork
+  glyph (TDP-AREQ7 naming, 2026-11-18); it overlays the gap and moves no row
+  (no layout shift ≥ 1 px). Clicking it moves the Instructions Card to that
+  point (FEED-40). Never inside a row: a question with its choices,
+  form and Send is one row, and an Executive turn's unfolded events are
+  inside the turn's row. The feed is an isolated stacking context, so a
+  point never shows through an overlay above the feed (the open question
+  strip, FB-27). Disabled (`--disabled`) it shows nothing or a
+  disabled cursor with a tooltip saying why.
+- **FEED-40 Fork state.** While a fork is pending, the rows after its point
+  are dimmed to 45 % (`.af[data-dimmed]`; still ≥ 3:1 for their text), and
+  the point holds the page's Instructions Card itself, in the sticky
+  `.af-fork-slot` (the operator, 2026-11-25: "clicking fork here was
+  supposed to move the insturction card to the position where the fork
+  starts [...] If the user scrolls the timeline in such a way that the fork
+  instructions composer would fall off the screen, it sticks to either the
+  top or the bottom of the screen depending in which direction the fork
+  point is"; FST-B-57 in [activity-feed-gui.md](activity-feed-gui.md);
+  TDP-AREQ7). Inline it has no label, only its × at the top right; stuck to the top or bottom edge its
+  header strip reads "Fork Instructions · from HH:MM ↑/↓" (CARD-36 in
+  [instruction-card.md](instruction-card.md)). Dismissing it (the card's ×,
+  inline or in the strip, or Esc in the composer) restores every row and returns the card to
+  the bottom.
 - **FEED-41 Manager conversation turns** (`home-conversation-turn--*`) use
   the same author marks, colours and row grammar as the task feed; a
   citation list is muted links, one per line.
@@ -392,13 +415,27 @@ Requirements per kind (all styles):
 
 - **FEED-50** Streaming text grows in place without reflowing earlier
   rows; the row's height grows only downward. A running tool shows a
-  running state (pulsing bullet or spinner) that stops under
-  `prefers-reduced-motion` (a static "running" glyph remains).
+  running state (pulsing bullet or spinner) that stops with
+  motion off (Design-System.md § Motion) (a static "running" glyph remains).
 - **FEED-51** Follow mode (TDP-AREQ25): while following, new rows keep the
   bottom in view; after the user scrolls up, nothing moves. The only sign
-  of paused follow is **Jump to latest** at the bottom centre with the
-  unseen count, opaque on the popup surface, ≥ 32 px high, using tokens
-  (today hard-coded `cyan-400`).
+  of paused follow is **Jump to latest**: a 32 px round icon button (a
+  down arrow, no text label) in the feed's bottom-right corner, 12 px above
+  the feed's bottom edge (the composer and the bottom dock are below the
+  feed, never under the button) and 20 px from its right edge (clear of the
+  scrollbar), so it covers as little of the rows as possible. The operator
+  (2026-11-23): "The Jump to latest button is currently too long and
+  obscrures too much of the content. Making it smaller would be
+  apprecaited." It is opaque on the popup surface (`--surface-popup`,
+  `--border-popup`, `--shadow-popup`), the arrow in `--brand-primary`, the
+  border `--brand-primary` on hover, a 2 px `--brand-primary` focus ring;
+  it is a real button, reached with Tab and activated with Enter or Space.
+  When events arrived since the reader scrolled up, a badge on its top-right
+  corner counts them (`--brand-primary` fill, `--text-inverse` text, 11 px,
+  "99+" above 99). Its tooltip (`title`) and accessible name are "Jump to
+  latest (N new)", or "Jump to latest" when nothing arrived. A click scrolls
+  to the bottom and follows again; the button then goes (`.af-jump`,
+  `.af-jump-count`; `jump-to-latest-button`, `unseen-event-count`).
 - **FEED-52** Reconnecting and stream errors show a small connection badge
   ("Reconnecting…", "Disconnected — Retry") that does not cover rows'
   text and uses the status tokens.
@@ -407,7 +444,7 @@ Requirements per kind (all styles):
 
 - **FEED-53** At most these are sticky in the column: the question rows at
   the top (TDP-AREQ22, at most three rows ≤ 32 px each, plus the paging
-  header), Jump to latest at the bottom, and the instruction card below the
+  header), Jump to latest in the bottom-right corner, and the instruction card below the
   column. No row header, author label or date divider is sticky unless a
   style documents it and it is ≤ 24 px.
 - **FEED-54** Sticky elements never hide the first or last row
@@ -642,7 +679,6 @@ Row-kind stories (1280, dark and light, each at its default story width):
 - `task-details-cards-plancard--{in-progress,all-completed,plan-update,large-plan,long-items,with-high-priority,dimmed}`
 - `task-details-cards-taskcompletedcard--{one-liner,simple-summary,with-code-block,with-headers,long-content,dimmed-with-content}`
 - `task-details-cards-llmrequestcard--{session-tied-text-only,session-tied-with-tool-calls,auxiliary-inline,short-model-names,high-token-count,empty-summary}`
-- `task-details-cards-feedbackrequestcard--{pending-with-choices,pending-free-text,with-context,long-question,responded}`
 - `task-details-cards-harnessactivitycards--{sub-agent-spawned,sub-agent-running,sub-agent-completed,sub-agent-failed,sub-agent-with-drill-down,parallel-sub-agents,delegation-started,delegation-step,delegation-completed,orch-session-created,orch-prompt-sent,orch-branch-created,orch-review-requested,combined-timeline}`
 - `task-details-branchinsertionpoint--{default,timeline,mixed-states,disabled,always-visible}`
 - `task-details-herocard--{running,docked-running,docked-completed,long-elapsed-time,without-stop-button}`
@@ -652,15 +688,16 @@ Row-kind stories (1280, dark and light, each at its default story width):
 - `task-details-timelinesearchoverlay--{active-with-matches,no-matches,many-matches}`
 - `task-details-outputinspectionmodal--{long-output,mixed-stdout-stderr}`
   (also in `popups`)
-- Live behaviour: `pages-taskdetails--streaming-feed` (play: scroll up,
-  wait 3 s, capture; Jump to latest with a count).
+- Live behaviour: `pages-taskdetails--streaming-feed` (its play scrolls
+  up and waits for new events: Jump to latest with a count, FEED-51).
 
-### `feed-styles`
+### `activity-feed-gui`
 
-The three styles of [feed-styles.md](feed-styles.md) rendered on the three
-reference recordings at 1280 and 1920, dark and light, top and middle
-scroll positions, each style rated against **this brief**; plus the
-colour-blind captures and the measurement table per style.
+The activity feed of [activity-feed-gui.md](activity-feed-gui.md) in each
+GUI style on the reference recordings and the synthetic multi-author
+session at 1280 and 1920, dark and light, top and middle scroll positions,
+rated against **this brief**; plus the colour-blind captures. (Until
+2026-11-24 the `feed-styles` group compared three proposed styles.)
 
 ### `components` (model marks and author marks)
 
@@ -686,14 +723,13 @@ The three GUI stories at 1600, dark vs light side by side.
   row) and `--hover-actions` (play: hover a command row) (FEED-46, FEED-47).
 - `components-taskdetails-activityfeed--group-expanded` and
   `--output-expanded` (play: click a group header and a `+N lines`).
-- `components-taskdetails-activityfeed--fork-mode`: rows dimmed after a
-  fork point with the Fork Point separator (FEED-40).
+- `pages-taskdetails--card-fork-mode`, `--card-fork-stuck-top` and
+  `--card-fork-stuck-bottom`: rows dimmed after a fork point holding the
+  Instructions Card, inline and stuck to each edge (FEED-40).
 - `components-taskdetails-activityfeed--seek-highlight`: a row selected from
   LLM's GUI button (FEED-48).
-- `pages-taskdetails--recorded-claude-code-gui-follow-paused`: scrolled up
-  with Jump to latest and an unseen count (FEED-51).
 - Capture tooling: a scroll-fraction option (top / middle / bottom) and the
-  vision-deficiency emulation for the `feed` and `feed-styles` groups.
+  vision-deficiency emulation for the `feed` and `activity-feed-gui` groups.
 
 ### Target and stop criteria
 

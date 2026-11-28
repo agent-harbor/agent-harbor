@@ -22,7 +22,9 @@ import { Show, createEffect, createSignal, onCleanup, onMount, type JSX } from '
 
 import type { TerminalAtMoment } from '@agent-harbor/webui-shared/lib/terminal-keyframes';
 
+import { disposeTerminal } from '../../lib/terminal-dispose';
 import { TERMINAL_FONT_PX } from '../../lib/terminal-layout';
+import { followTerminalTheme, terminalThemeColors } from '../../lib/terminal-theme';
 
 interface PreviewTerminal {
   write(data: string | Uint8Array, callback?: () => void): void;
@@ -30,6 +32,7 @@ interface PreviewTerminal {
   reset(): void;
   open(container: HTMLElement): void;
   dispose(): void;
+  options?: { theme?: Record<string, string> };
 }
 
 function bytes(base64: string): Uint8Array {
@@ -55,6 +58,7 @@ export function TerminalSeekPreview(props: {
   const [error, setError] = createSignal<string>();
   let generation = 0;
 
+  let stopTheme = () => {};
   onMount(() => {
     let disposed = false;
     void (async () => {
@@ -70,17 +74,24 @@ export function TerminalSeekPreview(props: {
         rows: 24,
         cursorBlink: false,
         disableStdin: true,
+        // A moment in the past: nobody types into it (VIEW-6).
+        cursorInactiveStyle: 'none',
         fontFamily:
           'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace',
         fontSize: TERMINAL_FONT_PX,
-        theme: { background: '#0b0f14' },
+        theme: terminalThemeColors(),
       });
       instance.open(host);
+      stopTheme = followTerminalTheme(instance);
       setTerm(instance);
     })();
     onCleanup(() => {
       disposed = true;
-      term()?.dispose();
+      stopTheme();
+      // No answer still loading writes into it once it is gone.
+      generation++;
+      const instance = term();
+      if (instance) disposeTerminal(instance);
     });
   });
 
@@ -130,23 +141,23 @@ export function TerminalSeekPreview(props: {
 
   return (
     <div
-      class={`absolute inset-0 flex flex-col bg-[#0b0f14] ${props.bare ? 'z-10' : 'z-20'}`}
+      class={`absolute inset-0 flex flex-col bg-terminal ${props.bare ? 'z-10' : 'z-20'}`}
       data-testid={props.bare ? 'terminal-latest-state' : 'terminal-seek-preview'}
       data-at={props.atMs}
       data-rendered-at={renderedAt()}
     >
       <Show when={!props.bare}>
-        <div class="flex flex-none items-center gap-2 border-b border-bdr-subtle px-3 py-1 text-xs">
-          <span class="text-muted">
+        <div class="flex min-h-9 flex-none items-center gap-2 border-b border-terminal-frame bg-surface-section px-3 py-1 text-xs">
+          <span class="text-secondary">
             {props.committed ? 'The terminal at' : 'Preview of the terminal at'}{' '}
             <span class="tabular-nums text-primary">{clock()}</span>
           </span>
           <Show when={error()}>
-            <span class="truncate text-status-error">{error()}</span>
+            <span class="truncate text-status-error-text">{error()}</span>
           </Show>
           <button
             type="button"
-            class="ml-auto rounded-full border border-cyan-400/60 px-2.5 py-0.5 text-brand-primary hover:border-cyan-400"
+            class="btn btn-secondary btn-sm ml-auto h-7"
             data-testid="terminal-back-to-live"
             onClick={() => props.onBackToLive?.()}
           >
@@ -154,7 +165,7 @@ export function TerminalSeekPreview(props: {
           </button>
         </div>
       </Show>
-      <div ref={host} class="min-h-0 flex-1 overflow-auto p-2" />
+      <div ref={host} class="min-h-0 flex-1 overflow-auto p-1.5" />
     </div>
   );
 }

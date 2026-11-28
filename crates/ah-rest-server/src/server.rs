@@ -25,7 +25,6 @@ use axum::{
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use tokio::net::TcpListener;
-use tower::ServiceBuilder;
 use tower_http::{
     compression::CompressionLayer,
     cors::{Any, CorsLayer},
@@ -94,6 +93,8 @@ mod task_names {
     pub(super) const OPERATION_ORPHAN_SWEEPER: &str = "operation orphan sweeper";
     pub(super) const WORKSPACE_FEED_COMMIT_SWEEP: &str = "workspace feed commit sweep";
     pub(super) const REPOSITORY_FETCHER: &str = "repository state fetcher";
+    pub(super) const BADGE_PERIODIC_MERGE_DETECTOR: &str = "badge periodic merge detector";
+    pub(super) const VCS_ACTIVITY_CONSUMER: &str = "VCS activity metrics consumer";
     pub(super) const OPERATION_PROGRESS_DRIVER: &str = "operation progress driver";
     pub(super) const SUGGESTION_AUTO_APPROVAL_REAPER: &str = "suggestion auto-approval reaper";
     pub(super) const LOGIN_SURFACE_IDLE_REAPER: &str = "login-surface idle reaper";
@@ -111,6 +112,7 @@ mod task_names {
     pub(super) const FEEDBACK_DELIVERY_RECOVERY: &str = "feedback delivery recovery";
     pub(super) const INBOX_CACHE_EXPIRY_NOTIFIER: &str = "inbox cache-expiry notifier";
     pub(super) const AREQ_LEDGER_REFRESHER: &str = "AREQ ledger refresher";
+    pub(super) const CONVERSATION_SUMMARY_SWEEPER: &str = "conversation summary sweeper";
     pub(super) const BUDGET_PAUSE_COORDINATOR: &str = "budget-pause coordinator";
     pub(super) const PAUSED_PROCESS_RETIRER: &str = "paused-process retirer";
     pub(super) const MANAGER_EVALUATION_SCHEDULER: &str = "manager evaluation scheduler";
@@ -145,6 +147,10 @@ fn start_budget_pause_workers(state: &AppState, dependency_tasks: &mut Dependenc
 /// This follows the same pattern as `llm-api-proxy` to enable dynamic port discovery
 /// when the server is spawned as a subprocess with `--bind-addr 127.0.0.1:0`.
 pub const PORT_ANNOUNCEMENT_PREFIX: &str = "[ah-rest-server] Server listening on port ";
+
+/// The largest body of a session's snapshot-intent request: a plan or an
+/// identity, a few hundred bytes (`crate::session_snapshot_intents`).
+const SESSION_INTENT_BODY_LIMIT: usize = 4 * 1024;
 
 /// REST API server
 pub struct Server {
@@ -233,6 +239,8 @@ pub struct BoundServer {
     hosted_cell: Option<ah_platform_api::hosted_cell::HostedCell>,
     product_request_pool: sqlx::AnyPool,
     product_worker_pool: sqlx::AnyPool,
+    /// Where to serve `GET /metrics` ([`ServerConfig::metrics_listen`]).
+    metrics_listen: Option<SocketAddr>,
 }
 
 /// A [`Server`] construction or bind step, on the heap.
@@ -353,6 +361,26 @@ impl Server {
         let mut dependency_tasks = DependencyTaskGuard::new(dependency_abort_handles);
         validate_security_config(&config)?;
         validate_share_origin_at_boot(&config)?;
+        // Open the session index store, and with it migrate the legacy chat
+        // history into `history.sqlite` (SDS3), in the background and once:
+        // no request waits for it, and none has to start it.
+        crate::session_index::start_background_open(&state);
+        // RSF-M1 stage 4: a multi-tenant server refuses to start with
+        // `[repository-fetcher] mirror-location = "reprobuild-clones"`, however
+        // the configuration reached it (its TOML file refuses it on load).
+        crate::repository_fetcher::check_repository_fetcher_deployment(
+            &config.repository_fetcher,
+            config.deployment_mode,
+        )
+        .map_err(ServerError::Internal)?;
+        // VAM-M1: a multi-tenant server refuses to start with
+        // `[vcs-activity-metrics] enabled = true`, however the configuration
+        // reached it.
+        crate::vcs_activity_consumer::check_vcs_activity_deployment(
+            config.vcs_activity_metrics.as_ref(),
+            config.deployment_mode,
+        )
+        .map_err(ServerError::Internal)?;
         // Department SaaS Connectors M3: the connector proposal directory and
         // its approver credential exist before this server serves its first
         // request (idempotent; the dependency builder and the daemon do it too).
@@ -531,10 +559,35 @@ impl Server {
             );
         }
 
+        // FM-AREQ43: a branch a live session works on is an active branch;
+        // the ledger reads the live sessions' branches at each recomputation.
+        {
+            let db = state.db.clone();
+            state.config.areq_ledger.set_session_branch_source(std::sync::Arc::new(move || {
+                let db = db.clone();
+                Box::pin(async move {
+                    ah_local_db::task_operations::live_session_branches(&db)
+                        .await
+                        .unwrap_or_else(|error| {
+                            tracing::warn!(%error, "could not read the live sessions' branches for the AREQ ledger");
+                            Vec::new()
+                        })
+                })
+            }));
+        }
         // FM-AREQ40: the AREQ ledger converges without events, recomputed
         // every `areq-ledger.refresh-interval`.
         let refresher = state.config.areq_ledger.start_refresher();
         dependency_tasks.push(task_names::AREQ_LEDGER_REFRESHER, refresher.abort_handle());
+
+        // FM-AREQ48: with `manager.conversation-summarize-on-expiry` on, a
+        // settled conversation is summarized before it is hidden.
+        if let Some(sweeper) = crate::manager_conversation_summary::start_summary_sweeper(&state) {
+            dependency_tasks.push(
+                task_names::CONVERSATION_SUMMARY_SWEEPER,
+                sweeper.abort_handle(),
+            );
+        }
 
         // Spend Circuit-Breakers M5: the budget-pause workers
         // (`start_budget_pause_workers`).
@@ -585,10 +638,29 @@ impl Server {
         // this server knows into mirrors of its own, never the user's
         // checkouts, and session finalization nudges it
         // (`crate::repository_fetcher`). Its rounds are not daemon activity.
-        if let Some((fetcher, _service)) =
+        if let Some((fetcher, service)) =
             crate::repository_fetcher::start_repository_fetcher(&state)
         {
             dependency_tasks.push(task_names::REPOSITORY_FETCHER, fetcher.abort_handle());
+            // Badge milestone M6: the periodic merge detector, a consumer of
+            // the fetcher (`specs/Public-Telemetry-Badges.md` §1 item 5,
+            // "Periodic detection"; `crate::badge_periodic_merge`).
+            if let Some(detector) =
+                crate::badge_periodic_merge::start_periodic_merge_detector(&state, &service)
+            {
+                dependency_tasks.push(
+                    task_names::BADGE_PERIODIC_MERGE_DETECTOR,
+                    detector.abort_handle(),
+                );
+            }
+            // VAM-M1: the VCS activity metrics consumer, beside the detector
+            // (`specs/VCS-Activity-Metrics.md` § "Computation and cost";
+            // `crate::vcs_activity_consumer`). Off unless counting is on.
+            if let Some(consumer) =
+                crate::vcs_activity_consumer::start_vcs_activity_consumer(&state, &service)
+            {
+                dependency_tasks.push(task_names::VCS_ACTIVITY_CONSUMER, consumer.abort_handle());
+            }
         }
 
         // Graph-Workflows GW2: the operation progress driver. Every replica
@@ -1016,99 +1088,236 @@ impl Server {
         };
         let novnc_tenant_config = tenant_config.clone();
 
-        // Build middleware stack
+        // The middleware, outermost first.
         // NOTE: Tenant middleware must run before rate limiting so authenticated
         // multi-tenant requests are bucketed by TenantContext instead of by a
         // shared proxy/client IP. CORS remains before tenant resolution so
         // browser preflights are handled before auth requirements.
-        // The order is: request ID -> tracing -> compression -> CORS -> data-endpoint auth -> tenant -> rate limiting -> SDK auth.
-        let middleware_stack = ServiceBuilder::new()
-            .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
-            .layer(PropagateRequestIdLayer::x_request_id())
-            // The request span records the method and the path only, never
-            // the query: a query can carry a single-use secret (the WebUI's
-            // login code, SDS5) and must not reach the log.
-            .layer(TraceLayer::new_for_http().make_span_with(
-                |request: &axum::http::Request<axum::body::Body>| {
-                    tracing::debug_span!(
-                        "request",
-                        method = %request.method(),
-                        path = %request.uri().path(),
-                        version = ?request.version(),
-                    )
-                },
-            ))
-            .layer(CompressionLayer::new())
-            .layer({
-                if config.enable_cors {
-                    CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any)
-                } else {
-                    CorsLayer::new()
-                        .allow_origin(vec![
-                            HeaderValue::from_static("http://localhost:3000"),
-                            HeaderValue::from_static("http://127.0.0.1:3000"),
-                        ])
-                        .allow_methods([
-                            axum::http::Method::GET,
-                            axum::http::Method::POST,
-                            axum::http::Method::PUT,
-                            axum::http::Method::DELETE,
-                        ])
-                        .allow_headers([
-                            axum::http::header::AUTHORIZATION,
-                            axum::http::header::CONTENT_TYPE,
-                            axum::http::HeaderName::from_static("x-csrf-token"),
-                        ])
-                }
-            })
-            // SDS5: data endpoints (`/api/v1/chat-history/*`) never take the
-            // tenant middleware's unauthenticated tenant-zero path. This layer
-            // authenticates their callers (session capability token, UI
-            // credential) and injects the tenant context itself, or leaves a
-            // REST credential to the tenant middleware to validate; it also
-            // refuses a session capability token on every other route. See
-            // `crate::data_auth`.
-            .layer(axum::middleware::from_fn_with_state(
-                state.clone(),
-                crate::data_auth::data_endpoint_auth_middleware,
-            ))
-            // Tenant middleware resolves TenantContext/TeamContext for every
-            // downstream authorization layer. Keep this before session scope:
-            // the real hosted PostgreSQL regression asserts an owning-team
-            // request succeeds while the same resource is hidden from a
-            // foreign selected team.
-            .layer(axum::middleware::from_fn_with_state(
-                create_tenant_layer(tenant_config),
-                tenant_middleware,
-            ))
-            .layer(from_fn({
-                // Inbound Email: signed mail-adapter requests are limited per
-                // adapter key (inbound-email.adapter-requests-per-minute), not
-                // per client IP.
-                let rate_limit_state = std::sync::Arc::new(
-                    RateLimitState::new(config.rate_limit.clone())
-                        .with_inbound_email(std::sync::Arc::clone(&state.inbound_email)),
-                );
-                move |req, next| {
-                    let state = std::sync::Arc::clone(&rate_limit_state);
-                    rate_limit_middleware(state, req, next)
-                }
-            }))
-            // SDK auth middleware: when an AhSdkToken is present, validate its
-            // task scope and reject any endpoint outside the SDK allowlist.
-            .layer(axum::middleware::from_fn_with_state(
-                state.clone(),
-                crate::sdk_auth::sdk_auth_middleware,
-            ))
-            // Every genuine by-id session resource is team-owned. Run this
-            // after tenant/team resolution and SDK task-scope authorization,
-            // and before handlers (including SSE and WebSocket upgrades), so
-            // selected-team ownership is a transport-independent invariant.
-            .layer(axum::middleware::from_fn_with_state(
-                state.clone(),
-                handlers::sessions::session_team_scope_middleware,
-            ));
+        // The order is: request ID -> metrics -> tracing -> compression -> CORS
+        // -> data-endpoint auth -> tenant -> rate limiting -> SDK auth -> session
+        // team scope. Each is applied to the router by its own `Router::layer`
+        // below, not as one `ServiceBuilder`; see there for why.
+        let set_request_id = SetRequestIdLayer::x_request_id(MakeRequestUuid);
+        let propagate_request_id = PropagateRequestIdLayer::x_request_id();
+        // HHP-M1: per-route timing, in-flight and counts, the slow-request
+        // log, and the request's context for pool waits and blocked-worker
+        // reports (`crate::perf`). Inside the request-id layers, so a slow
+        // request's line carries its id.
+        let request_metrics = axum::middleware::from_fn(crate::perf::request_metrics_middleware);
+        // The request span records the method and the path only, never
+        // the query: a query can carry a single-use secret (the WebUI's
+        // login code, SDS5) and must not reach the log.
+        let trace = TraceLayer::new_for_http().make_span_with(
+            |request: &axum::http::Request<axum::body::Body>| {
+                tracing::debug_span!(
+                    "request",
+                    method = %request.method(),
+                    path = %request.uri().path(),
+                    version = ?request.version(),
+                )
+            },
+        );
+        let compression = CompressionLayer::new();
+        let cors = {
+            if config.enable_cors {
+                CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any)
+            } else {
+                CorsLayer::new()
+                    .allow_origin(vec![
+                        HeaderValue::from_static("http://localhost:3000"),
+                        HeaderValue::from_static("http://127.0.0.1:3000"),
+                    ])
+                    .allow_methods([
+                        axum::http::Method::GET,
+                        axum::http::Method::POST,
+                        axum::http::Method::PUT,
+                        axum::http::Method::DELETE,
+                    ])
+                    .allow_headers([
+                        axum::http::header::AUTHORIZATION,
+                        axum::http::header::CONTENT_TYPE,
+                        axum::http::HeaderName::from_static("x-csrf-token"),
+                    ])
+            }
+        };
+        // SDS5: data endpoints (`/api/v1/chat-history/*`) never take the
+        // tenant middleware's unauthenticated tenant-zero path. This layer
+        // authenticates their callers (session capability token, UI
+        // credential) and injects the tenant context itself, or leaves a
+        // REST credential to the tenant middleware to validate; it also
+        // refuses a session capability token on every other route. See
+        // `crate::data_auth`.
+        let data_endpoint_auth = axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::data_auth::data_endpoint_auth_middleware,
+        );
+        // Tenant middleware resolves TenantContext/TeamContext for every
+        // downstream authorization layer. Keep this before session scope:
+        // the real hosted PostgreSQL regression asserts an owning-team
+        // request succeeds while the same resource is hidden from a
+        // foreign selected team.
+        let tenant = axum::middleware::from_fn_with_state(
+            create_tenant_layer(tenant_config),
+            tenant_middleware,
+        );
+        let rate_limit = from_fn({
+            // Inbound Email: signed mail-adapter requests are limited per
+            // adapter key (inbound-email.adapter-requests-per-minute), not
+            // per client IP.
+            let rate_limit_state = std::sync::Arc::new(
+                RateLimitState::new(config.rate_limit.clone())
+                    .with_inbound_email(std::sync::Arc::clone(&state.inbound_email)),
+            );
+            move |req, next| {
+                let state = std::sync::Arc::clone(&rate_limit_state);
+                rate_limit_middleware(state, req, next)
+            }
+        });
+        // SDK auth middleware: when an AhSdkToken is present, validate its
+        // task scope and reject any endpoint outside the SDK allowlist.
+        let sdk_auth = axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::sdk_auth::sdk_auth_middleware,
+        );
+        // Every genuine by-id session resource is team-owned. Run this
+        // after tenant/team resolution and SDK task-scope authorization,
+        // and before handlers (including SSE and WebSocket upgrades), so
+        // selected-team ownership is a transport-independent invariant.
+        let session_team_scope = axum::middleware::from_fn_with_state(
+            state.clone(),
+            handlers::sessions::session_team_scope_middleware,
+        );
 
+        // The routes are assembled out of line: the builder temporaries of
+        // their hundreds of routes make a frame of several hundred KiB in a
+        // debug build, which must not stay on the stack while the router is
+        // layered below, as deep as a test thread's 2 MiB allows (issues
+        // `2026-11-21-rest-task-harness-tests-overflow-their-stack-in-the-servers-router-layering.org`).
+        let (app, webui_state, novnc_state) = Self::build_routes(state, config, hosted_cell);
+        // Applied one layer per `Router::layer`, innermost first, which is the
+        // order a single `ServiceBuilder` of the same layers would give. A
+        // `ServiceBuilder` layers each route through nested `Stack::layer`
+        // frames that each hold the whole layered service by value; in a debug
+        // build their sum overflowed a 2 MiB test thread
+        // (issues/2026-11-21-rest-task-harness-tests-overflow-their-stack-in-the-servers-router-layering.org).
+        // `Router::layer` boxes each route back into a `Route` after every
+        // call, so each frame holds one layer over a boxed service.
+        let mut app = app
+            .layer(session_team_scope)
+            .layer(sdk_auth)
+            .layer(rate_limit)
+            .layer(tenant)
+            .layer(data_endpoint_auth)
+            .layer(cors)
+            .layer(compression)
+            .layer(trace)
+            .layer(request_metrics)
+            .layer(propagate_request_id)
+            .layer(set_request_id);
+
+        // Request-scoped, same-origin noVNC reverse proxy. Sits at the bare
+        // `/novnc/{request_id}/...` path (NOT under `/api/v1`) so the WebUI login
+        // card iframe and its VNC WebSocket are same-origin and pass the WebUI
+        // CSP. It resolves the live upstream noVNC bind from the request's own
+        // surface-registry entry at request time (enforcing the request
+        // `owner`, and for an approval request's surface the person credential
+        // of APR-AREQ6, which is why it carries the state), so it is merged here —
+        // after `with_state(state)` and crucially BEFORE the WebUI SPA fallback
+        // so `/novnc/*` is handled by the proxy rather than swallowed by the
+        // SPA's catch-all. Since M6 there is no global remote-view fallthrough.
+        // See `crate::handlers::novnc_proxy`.
+        let novnc = crate::handlers::novnc_proxy::router(novnc_state).layer(
+            axum::middleware::from_fn_with_state(
+                create_tenant_layer(novnc_tenant_config),
+                tenant_middleware,
+            ),
+        );
+        app = app.merge(novnc);
+
+        // When webui serving is enabled, merge the static asset router as a
+        // fallback so the API routes (/api/v1/...) always take precedence.
+        // The webui router is stateless (Router<()>), so we merge it after
+        // converting the main router to Router<()> via `with_state`.
+        if config.enable_webui {
+            let webui = crate::webui_assets::webui_router();
+            if hosted_cell.is_some() {
+                // The real hosted app is wrapped by `front_door_layer` below.
+                // Do not also apply the OSS readiness harness middleware here:
+                // that middleware validates a different, in-memory
+                // `__Host-ah_hosted_session` cookie and would reject every real
+                // PostgreSQL-backed `__Host-ah_session` user before the CSR
+                // bundle could load.
+                app = app.merge(webui);
+            } else {
+                app = app.merge(webui.layer(axum::middleware::from_fn_with_state(
+                    webui_state.clone(),
+                    handlers::hosted_platform::hosted_webui_access_middleware,
+                )));
+            }
+        }
+
+        // Session-Handles.md SH-AREQ7: every `/api/v1/sessions/{id}/…` route
+        // takes a handle or an id prefix where it takes a session id. The
+        // reference is resolved before routing, so the layer wraps the whole
+        // application as its fallback service: a route's `{id}` capture is
+        // fixed once the router has matched it. Single-user servers only (see
+        // `resolve_session_path_reference`).
+        if !matches!(config.deployment_mode, crate::DeploymentMode::MultiTenant) {
+            let resolver = axum::middleware::from_fn_with_state(
+                webui_state.clone(),
+                crate::session_handles::resolve_session_path_reference,
+            );
+            app = Router::new().fallback_service(tower::Layer::layer(&resolver, app));
+        }
+
+        // REAL-HOSTED surface: merge the DB-backed `platform_router` (from the
+        // forced-RLS hosted serving cell) onto the assembled app, then wrap the
+        // WHOLE app with the M15-G1 front-door layer. The platform router's
+        // request handlers run over the request-role serving pool the cell opened
+        // (NOT the server's own pool), so forced-RLS genuinely binds; its routes
+        // (auth/orgs/team/executors/usage/billing/sso/vault) do NOT collide with
+        // the agent-execution / enrollment / vm-session routes already mounted (see
+        // the route-collision audit in this file's module docs / the integration
+        // test). A public `/healthz` is added BEFORE the merge so the front-door
+        // layer (which treats it as public) never bounces an ingress liveness probe.
+        if let Some(cell) = hosted_cell {
+            app = app.route("/healthz", get(real_hosted_healthz));
+            // A token that carries the Manager claim is refused on the
+            // platform routes explicitly (FM23): they sit outside the tenant
+            // middleware and its Manager allowlist.
+            app = app.merge(
+                cell.router.clone().layer(axum::middleware::from_fn_with_state(
+                    AuthConfig::from_server_config(config),
+                    crate::manager_consent::refuse_manager_token_on_platform_router,
+                )),
+            );
+
+            // The front-door layer enforces the normative Worker-Contract behaviors
+            // on the DEPLOYABLE origin (audit finding M15-G1): alias hosts
+            // `308`-redirect to the canonical origin, an unauthenticated `/api/*`
+            // request gets JSON `401`, and a logged-out app-route browser
+            // navigation is redirected to the marketing site with a SIGNED
+            // return-target. The return-target signing key is DERIVED from the JWT
+            // secret (validated non-empty above) via the front-door KDF, so no
+            // separate secret needs provisioning.
+            let front_door = hosted_front_door_config(config);
+            app = ah_platform_api::front_door::front_door_layer(front_door, app);
+        }
+
+        app
+    }
+
+    /// The application's routes, with the state applied and before the
+    /// middleware stack ([`Self::build_app`]), and the two handles of the
+    /// state the routes merged after the stack take (the WebUI's and the
+    /// noVNC proxy's). Out of line, so its frame is gone before the router
+    /// is layered.
+    #[inline(never)]
+    fn build_routes(
+        state: AppState,
+        config: &ServerConfig,
+        hosted_cell: Option<&ah_platform_api::hosted_cell::HostedCell>,
+    ) -> (Router, AppState, AppState) {
         // API routes
         let api_routes = Router::new()
             // Health and status endpoints
@@ -1483,7 +1692,7 @@ impl Server {
             // POST /tasks/{id}/feedback/{fid}/respond - submit response
             .route(
                 "/tasks/:id/feedback/:fid/respond",
-                post(handlers::feedback::respond_to_feedback),
+                post(crate::manager_consent::guarded::respond_to_feedback),
             )
             // DELETE /tasks/{id}/feedback/{fid} - withdraw request
             .route(
@@ -1596,6 +1805,31 @@ impl Server {
             // Session capability token only (`crate::data_auth`); a session
             // cannot raise a handoff (`crate::browser_handoffs`).
             .route("/browser-handoffs", get(crate::browser_handoffs::list))
+            // A sandboxed session's own rows of the daemon database, which its
+            // sandbox never opens (SDS3 items 8 and 9): its notification queue
+            // (`crate::session_queue`) and its retained snapshots' resource
+            // intents (`crate::session_snapshot_intents`). Session capability
+            // token only (`crate::data_auth::is_session_ledger_route`).
+            .route(
+                "/session-queue/:reader",
+                post(crate::session_queue::answer).layer(DefaultBodyLimit::max(
+                    crate::session_queue::MAX_REQUEST_BYTES,
+                )),
+            )
+            .route(
+                "/session-snapshot-intents",
+                post(crate::session_snapshot_intents::commit)
+                    .layer(DefaultBodyLimit::max(SESSION_INTENT_BODY_LIMIT)),
+            )
+            .route(
+                "/session-snapshot-intents/:token",
+                get(crate::session_snapshot_intents::get),
+            )
+            .route(
+                "/session-snapshot-intents/:token/:transition",
+                post(crate::session_snapshot_intents::transition)
+                    .layer(DefaultBodyLimit::max(SESSION_INTENT_BODY_LIMIT)),
+            )
             .route(
                 "/browser-runs",
                 post(crate::browser_hosts::run).layer(DefaultBodyLimit::max(
@@ -1743,15 +1977,9 @@ impl Server {
                 "/approval-requests/:id/surface/verify",
                 post(handlers::approval_surfaces::verify_surface_completion),
             )
-            // Session capabilities (APR-AREQ4): policy, grants, revocation.
-            .route(
-                "/capability-policy",
-                get(handlers::session_capabilities::get_capability_policy),
-            )
-            .route(
-                "/capability-policy/:scope",
-                put(handlers::session_capabilities::put_capability_policy),
-            )
+            // Session capabilities (APR-AREQ4) and the capability policy
+            // (APR-AREQ7 to APR-AREQ11), built in their own function.
+            .merge(capability_policy_routes())
             .route(
                 "/capability-grants",
                 post(handlers::session_capabilities::create_capability_grants)
@@ -1941,6 +2169,13 @@ impl Server {
             // GET /inbox - the waiting items in the next-item selector's order
             // (specs/Inbox-Prioritization.md § "Next-Item Selector")
             .route("/inbox", get(handlers::inbox::get_inbox))
+            // GET /inbox/events - the inbox's change stream (HHP-M3;
+            // specs/REST-Service/API.md § Inbox, "The inbox stream"): the
+            // same router, so the same credentials, as GET /inbox.
+            .route(
+                "/inbox/events",
+                get(handlers::inbox_events::stream_inbox_events),
+            )
             // The AREQ ledger and the operator's decisions on proposals
             // (specs/REST-Service/API.md § AREQ Ledger; Manager-Agent.md
             // FM-AREQ39..44).
@@ -1951,9 +2186,14 @@ impl Server {
             )
             .route("/areqs/:key/approve", post(handlers::areqs::approve_areq))
             .route("/areqs/:key/reject", post(handlers::areqs::reject_areq))
-            // WHOME-AREQ2: initiatives with per-campaign progress, from the
-            // workspace's milestones files.
-            .route("/initiatives", get(handlers::areqs::list_initiatives))
+            // Active branches with per-campaign progress, from the
+            // workspace's milestones files (API.md § Active branches);
+            // `/initiatives` is its deprecated alias until the WebUI moves.
+            .route(
+                "/active-branches",
+                get(handlers::areqs::list_active_branches),
+            )
+            .route("/initiatives", get(handlers::areqs::list_active_branches))
             // Manager conversations (specs/REST-Service/API.md § Manager
             // Conversations; Manager-Agent.md FM-AREQ45..48).
             .route(
@@ -1982,6 +2222,11 @@ impl Server {
             .route(
                 "/manager/conversations/:id/read",
                 post(handlers::manager_conversations::mark_read),
+            )
+            // FB-8: the conversation's questions (its forks' feedback requests).
+            .route(
+                "/manager/conversations/:id/feedback",
+                get(handlers::manager_conversations::list_conversation_feedback),
             )
             // Department SaaS Connectors M3: write-gated tool proposals — the
             // Connector Tool Gateway's hold endpoint, the proposal reads, and the
@@ -2139,7 +2384,7 @@ impl Server {
             )
             .route(
                 "/sessions/:id/sudo-approvals/:rid/decision",
-                post(handlers::sudo_approvals::resolve_sudo_approval),
+                post(crate::manager_consent::guarded::resolve_sudo_approval),
             )
             // Configurable Egress (Domain) Broker (EG1): list a session's pending
             // domain approvals and resolve one with a DomainDecision (no
@@ -2150,7 +2395,7 @@ impl Server {
             )
             .route(
                 "/sessions/:id/domain-approvals/:rid/decision",
-                post(handlers::domain_approvals::resolve_domain_approval),
+                post(crate::manager_consent::guarded::resolve_domain_approval),
             )
             // Session control
             .route("/sessions/:id/stop", post(handlers::sessions::stop_session))
@@ -2159,6 +2404,9 @@ impl Server {
                 "/sessions/:id/viewing",
                 put(handlers::inbox::put_session_viewing),
             )
+            // A Manager decision made on another server
+            // (specs/REST-Service/API.md § Deliver a Manager decision).
+            .merge(manager_decision_routes())
             .route(
                 "/sessions/:id/pause",
                 post(handlers::sessions::pause_session),
@@ -2172,7 +2420,7 @@ impl Server {
             .merge(budget_approval_routes())
             .route(
                 "/sessions/:id/prompt",
-                post(handlers::sessions::prompt_session),
+                post(crate::manager_consent::guarded::prompt_session),
             )
             .route(
                 "/sessions/:id/delivery-operations/:operation_id",
@@ -2201,7 +2449,7 @@ impl Server {
             // SC32 RunningAgent — typed input, model selection, permission responses
             .route(
                 "/sessions/:id/input",
-                post(handlers::running_agent::post_input),
+                post(crate::manager_consent::guarded::post_input),
             )
             .route(
                 "/sessions/:id/model",
@@ -2209,7 +2457,13 @@ impl Server {
             )
             .route(
                 "/sessions/:id/permissions/:req_id",
-                post(handlers::running_agent::post_respond_permission),
+                post(crate::manager_consent::guarded::post_respond_permission),
+            )
+            // AQA-AREQ1: a person's answer to a question the session is held
+            // on, a feedback request or a question its recorder parked.
+            .route(
+                "/sessions/:id/feedback/:request/respond",
+                post(crate::manager_consent::guarded::respond_to_session_question),
             )
             // Logs and events
             .route(
@@ -2569,6 +2823,13 @@ impl Server {
                 "/repositories/:id/autocomplete",
                 get(handlers::repositories::autocomplete),
             )
+            // The composers' completion and prompt history (API.md § Composer
+            // Autocomplete, § Prompt History).
+            .route(
+                "/autocomplete",
+                get(handlers::composer::composer_autocomplete),
+            )
+            .route("/prompt-history", get(handlers::composer::prompt_history))
             // Workspaces
             .route(
                 "/workspaces",
@@ -2601,6 +2862,27 @@ impl Server {
             .route(
                 "/workspaces/:id/template",
                 post(handlers::workspaces::apply_workspace_template),
+            )
+            // The daemon's in-memory index of the hosted checkout's issues and AREQs
+            .route(
+                "/workspaces/:id/index",
+                get(handlers::workspace_index::get_workspace_index),
+            )
+            .route(
+                "/workspaces/:id/issues",
+                get(handlers::workspace_index::list_workspace_issues),
+            )
+            .route(
+                "/workspaces/:id/issues/:name",
+                get(handlers::workspace_index::get_workspace_issue),
+            )
+            .route(
+                "/workspaces/:id/areqs",
+                get(handlers::workspace_index::list_workspace_areqs),
+            )
+            .route(
+                "/workspaces/:id/areqs/:areq_id",
+                get(handlers::workspace_index::get_workspace_areq),
             )
             .route(
                 "/workspaces/:id/enrollment",
@@ -2940,6 +3222,10 @@ impl Server {
             .route(
                 "/manager/status",
                 get(handlers::manager_channels::get_status),
+            )
+            .route(
+                "/manager/baseline",
+                post(handlers::manager_baseline::register_baseline),
             )
             .route(
                 "/manager/channels",
@@ -3287,7 +3573,13 @@ impl Server {
             // settings endpoints (`telemetry_badge_routes`).
             .merge(telemetry_badge_routes())
             // Tray-icon metrics SSE feed (M8)
-            .route("/metrics/tokens", get(handlers::metrics::tokens_stream));
+            .route("/metrics/tokens", get(handlers::metrics::tokens_stream))
+            // Fleet Balance skeleton (Balance-Model.md, Interfaces): the
+            // snapshot and its `balance` events, served from the source in
+            // `AppState::fleet_balance` until FBAL-M1/M2 compute one. Paths
+            // are `ah_rest_api_contract::fleet_balance::FLEET_*_PATH`.
+            .route("/fleet/balance", get(handlers::fleet_balance::get_balance))
+            .route("/fleet/events", get(handlers::fleet_balance::fleet_events));
 
         // Blind vault-object relay (Credential-Automation M21): the open
         // server is the target of `ah credentials sync`. Opaque ciphertext
@@ -3331,6 +3623,9 @@ impl Server {
                 // Breakage Ingestion BI5b: the device daemon's outbox (local
                 // routes; `breakage_reports_routes`).
                 .merge(breakage_reports_routes())
+                // The cloud-session registry (CLD-AREQ1): open server only,
+                // like the account standings (`cloud_session_routes`).
+                .merge(cloud_session_routes())
         } else {
             api_routes
         };
@@ -3755,90 +4050,7 @@ impl Server {
         if let Some(nr_router) = nr_router_opt {
             app = app.merge(nr_router);
         }
-        let mut app = app.layer(middleware_stack);
-
-        // Request-scoped, same-origin noVNC reverse proxy. Sits at the bare
-        // `/novnc/{request_id}/...` path (NOT under `/api/v1`) so the WebUI login
-        // card iframe and its VNC WebSocket are same-origin and pass the WebUI
-        // CSP. It resolves the live upstream noVNC bind from the request's own
-        // surface-registry entry at request time (enforcing the request
-        // `owner`, and for an approval request's surface the person credential
-        // of APR-AREQ6, which is why it carries the state), so it is merged here —
-        // after `with_state(state)` and crucially BEFORE the WebUI SPA fallback
-        // so `/novnc/*` is handled by the proxy rather than swallowed by the
-        // SPA's catch-all. Since M6 there is no global remote-view fallthrough.
-        // See `crate::handlers::novnc_proxy`.
-        let novnc = crate::handlers::novnc_proxy::router(novnc_state).layer(
-            axum::middleware::from_fn_with_state(
-                create_tenant_layer(novnc_tenant_config),
-                tenant_middleware,
-            ),
-        );
-        app = app.merge(novnc);
-
-        // When webui serving is enabled, merge the static asset router as a
-        // fallback so the API routes (/api/v1/...) always take precedence.
-        // The webui router is stateless (Router<()>), so we merge it after
-        // converting the main router to Router<()> via `with_state`.
-        if config.enable_webui {
-            let webui = crate::webui_assets::webui_router();
-            if hosted_cell.is_some() {
-                // The real hosted app is wrapped by `front_door_layer` below.
-                // Do not also apply the OSS readiness harness middleware here:
-                // that middleware validates a different, in-memory
-                // `__Host-ah_hosted_session` cookie and would reject every real
-                // PostgreSQL-backed `__Host-ah_session` user before the CSR
-                // bundle could load.
-                app = app.merge(webui);
-            } else {
-                app = app.merge(webui.layer(axum::middleware::from_fn_with_state(
-                    webui_state.clone(),
-                    handlers::hosted_platform::hosted_webui_access_middleware,
-                )));
-            }
-        }
-
-        // Session-Handles.md SH-AREQ7: every `/api/v1/sessions/{id}/…` route
-        // takes a handle or an id prefix where it takes a session id. The
-        // reference is resolved before routing, so the layer wraps the whole
-        // application as its fallback service: a route's `{id}` capture is
-        // fixed once the router has matched it. Single-user servers only (see
-        // `resolve_session_path_reference`).
-        if !matches!(config.deployment_mode, crate::DeploymentMode::MultiTenant) {
-            let resolver = axum::middleware::from_fn_with_state(
-                webui_state.clone(),
-                crate::session_handles::resolve_session_path_reference,
-            );
-            app = Router::new().fallback_service(tower::Layer::layer(&resolver, app));
-        }
-
-        // REAL-HOSTED surface: merge the DB-backed `platform_router` (from the
-        // forced-RLS hosted serving cell) onto the assembled app, then wrap the
-        // WHOLE app with the M15-G1 front-door layer. The platform router's
-        // request handlers run over the request-role serving pool the cell opened
-        // (NOT the server's own pool), so forced-RLS genuinely binds; its routes
-        // (auth/orgs/team/executors/usage/billing/sso/vault) do NOT collide with
-        // the agent-execution / enrollment / vm-session routes already mounted (see
-        // the route-collision audit in this file's module docs / the integration
-        // test). A public `/healthz` is added BEFORE the merge so the front-door
-        // layer (which treats it as public) never bounces an ingress liveness probe.
-        if let Some(cell) = hosted_cell {
-            app = app.route("/healthz", get(real_hosted_healthz));
-            app = app.merge(cell.router.clone());
-
-            // The front-door layer enforces the normative Worker-Contract behaviors
-            // on the DEPLOYABLE origin (audit finding M15-G1): alias hosts
-            // `308`-redirect to the canonical origin, an unauthenticated `/api/*`
-            // request gets JSON `401`, and a logged-out app-route browser
-            // navigation is redirected to the marketing site with a SIGNED
-            // return-target. The return-target signing key is DERIVED from the JWT
-            // secret (validated non-empty above) via the front-door KDF, so no
-            // separate secret needs provisioning.
-            let front_door = hosted_front_door_config(config);
-            app = ah_platform_api::front_door::front_door_layer(front_door, app);
-        }
-
-        app
+        (app, webui_state, novnc_state)
     }
 
     /// Report every REST request to `observer`, from its arrival until its
@@ -4043,6 +4255,11 @@ impl Server {
             self.pending_state.branch_maintenance_shutdown_tx.clone();
         let product_request_pool = self.pending_state.db.pool().clone();
         let product_worker_pool = self.pending_state.background_db.pool().clone();
+        // HHP-M1: the pools' occupancy, sampled at each scrape.
+        crate::perf::register_database_pools(
+            &self.pending_state.db,
+            &self.pending_state.background_db,
+        );
         Ok(BoundServer {
             listener,
             session_listener: None,
@@ -4057,6 +4274,7 @@ impl Server {
             hosted_cell: self.hosted_cell,
             product_request_pool,
             product_worker_pool,
+            metrics_listen: self.config.metrics_listen,
         })
     }
 
@@ -4859,6 +5077,48 @@ fn terminal_handoff_host_routes() -> Router<AppState> {
         )
 }
 
+/// The capability policy routes, relative to `/api/v1`
+/// (`specs/Interactive-Login-Requests.md` APR-AREQ7 to APR-AREQ11): the
+/// policy, its presets, preview and pending settlements, the registry, and a
+/// session's effective policy. Built here, not in `build_app`'s route chain,
+/// whose frame in an unoptimized build is already close to a test thread's
+/// stack (see [`ServerFuture`]): chained inline, they pushed three server
+/// tests that start a server from their body past a 2 MiB debug stack.
+#[inline(never)]
+fn capability_policy_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/capability-policy",
+            get(handlers::capability_policy::get_capability_policy),
+        )
+        .route(
+            "/capability-policy/presets",
+            get(handlers::capability_policy::list_policy_presets),
+        )
+        .route(
+            "/capability-policy/:scope/pending-settlements",
+            get(handlers::capability_policy::list_pending_settlements)
+                .post(handlers::capability_policy::settle_pending_requests),
+        )
+        .route(
+            "/capability-policy/:scope/preview",
+            post(handlers::capability_policy::preview_capability_policy),
+        )
+        .route(
+            "/capability-policy/:scope",
+            put(handlers::capability_policy::put_capability_policy)
+                .patch(handlers::capability_policy::patch_capability_policy),
+        )
+        .route(
+            "/capabilities",
+            get(handlers::capability_policy::list_capabilities),
+        )
+        .route(
+            "/sessions/:id/capability-policy",
+            get(handlers::capability_policy::get_session_capability_policy),
+        )
+}
+
 /// The budget-approval routes, relative to `/api/v1`
 /// (`specs/Spend-Circuit-Breakers.md` § "Authority Check and Audit Trail").
 /// Built here, not in `build_app`'s route chain, whose frame in an
@@ -4892,6 +5152,20 @@ fn usage_summary_routes() -> Router<AppState> {
             get(handlers::usage_summary::get_usage_summary),
         )
         .route("/sessions/:id/watch", get(handlers::watch::watch_session))
+}
+
+/// The Manager decision route, relative to `/api/v1`
+/// (`specs/REST-Service/API.md` § Deliver a Manager decision): a decision a
+/// Manager's scheduler on another server made about one of this server's
+/// sessions. Built in a function of its own, like [`account_switch_routes`],
+/// so its router temporaries do not enlarge `build_app`'s frame, which debug
+/// builds keep close to a test thread's stack size.
+#[inline(never)]
+fn manager_decision_routes() -> Router<AppState> {
+    Router::new().route(
+        "/sessions/:id/manager-decision",
+        post(handlers::manager_decision::deliver_manager_decision),
+    )
 }
 
 /// The operator-initiated account switch, relative to `/api/v1`
@@ -5004,6 +5278,31 @@ fn telemetry_badge_routes() -> Router<AppState> {
             "/org/telemetry-badge-settings",
             get(handlers::badges::get_org_badge_settings)
                 .put(handlers::badges::put_org_badge_settings),
+        )
+        .route(
+            "/user/badge-observations",
+            post(handlers::badges::post_badge_observations),
+        )
+}
+
+/// The cloud-session registry's routes, relative to `/api/v1`
+/// (`specs/3rd-Party-Agents/Claude-Code-Web.md` § "Registry (CLD-AREQ1)":
+/// the hub store). They take the server's normal authentication (the tenant
+/// middleware's [`ah_local_db::TenantContext`]), not a data-endpoint
+/// credential. Open server only: `cloud_sessions` is one of the real-hosted
+/// posture's unserved tenant tables
+/// (`dependencies::REAL_HOSTED_UNSERVED_TENANT_TABLES`).
+#[inline(never)]
+fn cloud_session_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/cloud-sessions",
+            get(handlers::cloud_sessions::list_cloud_sessions)
+                .post(handlers::cloud_sessions::exchange_cloud_sessions),
+        )
+        .route(
+            "/cloud-sessions/:id",
+            get(handlers::cloud_sessions::get_cloud_session),
         )
 }
 
@@ -5241,7 +5540,18 @@ impl BoundServer {
             println!("{}{}", PORT_ANNOUNCEMENT_PREFIX, addr.port());
         }
 
-        info!("Starting server on {}", addr);
+        // The announcement through tracing as well, with the log file's path,
+        // so the journal and the log say where the hub listens and logs
+        // (HHP-M1; `specs/CLI/server.md` § `ah server start`).
+        info!(
+            target: ah_hub_metrics::PERF_TARGET,
+            port = addr.port(),
+            %addr,
+            log_file = %ah_logging::get_current_log_file_path()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "(stderr)".to_string()),
+            "Server listening"
+        );
 
         let BoundServer {
             listener,
@@ -5257,7 +5567,25 @@ impl BoundServer {
             hosted_cell,
             product_request_pool,
             product_worker_pool,
+            metrics_listen,
         } = self;
+
+        // HHP-M1: the runtime watchdog (once per process) and `GET /metrics`
+        // on its own listener while this server runs. A metrics listener that
+        // cannot bind is reported and the hub serves without it.
+        ah_hub_metrics::watchdog::start(&tokio::runtime::Handle::current());
+        let _metrics_listener_guard = match metrics_listen {
+            Some(metrics_addr) => match TcpListener::bind(metrics_addr).await {
+                Ok(metrics_listener) => Some(crate::channel_inbound::AbortOnDrop(
+                    crate::perf::spawn_metrics_listener(metrics_listener),
+                )),
+                Err(error) => {
+                    tracing::error!(%metrics_addr, %error, "cannot serve metrics: bind failed");
+                    None
+                }
+            },
+            None => None,
+        };
 
         // SDS5: the session listener serves the same application behind the
         // token-only gate. It lives exactly as long as the main listener: the
@@ -5810,11 +6138,13 @@ mod tests {
     /// the server has a project materializer directory (both callers give it
     /// one of their own, so the sweep never reads this user's), and the
     /// repository state fetcher, which starts on a single-tenant server with
-    /// a state directory (that same directory, for an in-memory database).
+    /// a state directory (that same directory, for an in-memory database),
+    /// with the badge periodic merge detector as its consumer.
     fn expected_dependency_task_names(names: &[&'static str]) -> Vec<&'static str> {
         let mut expected = names.to_vec();
         expected.push(task_names::WORKSPACE_FEED_COMMIT_SWEEP);
         expected.push(task_names::REPOSITORY_FETCHER);
+        expected.push(task_names::BADGE_PERIODIC_MERGE_DETECTOR);
         expected.sort_unstable();
         expected
     }
@@ -5832,13 +6162,19 @@ mod tests {
         };
         config.execution.project_materializer_dir = Some(materializer_dir.path().to_path_buf());
         let server = Server::new(config).await.expect("construct production dependencies");
-        // Dependency construction spawns three: the executor, the
-        // durable-delivery recovery and the wait-state backfill
+        // Dependency construction spawns seven: the executor, the
+        // durable-delivery recovery, the wait-state backfill
         // (`crate::wait_state::start_backfill`, which a single-user server
-        // over an in-memory database starts as well).
+        // over an in-memory database starts as well), the roster's journal
+        // writer and row checks (HHP-M3), and the session topics' eviction
+        // and warmth router (HHP-M4 F5, F7).
         assert_eq!(
             server.dependency_tasks.names(),
             expected_dependency_task_names(&[
+                task_names::DEPENDENCY_CONSTRUCTION,
+                task_names::DEPENDENCY_CONSTRUCTION,
+                task_names::DEPENDENCY_CONSTRUCTION,
+                task_names::DEPENDENCY_CONSTRUCTION,
                 task_names::DEPENDENCY_CONSTRUCTION,
                 task_names::DEPENDENCY_CONSTRUCTION,
                 task_names::DEPENDENCY_CONSTRUCTION,

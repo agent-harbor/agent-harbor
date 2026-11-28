@@ -6,52 +6,25 @@
  * demo and for reviewing it without a session. `?scope=manager` (default) shows
  * the Manager-conversation scope; `?scope=branch&session=<id>` a branch session's.
  * Pages that embed the sidebar (the task-details page, the Manager
- * conversation page) use `ChangesSidebar` directly.
+ * conversation page) use `ChangesSidebar` directly. The page is
+ * `ChangesPageView` over `createChangesPageVM`; this route supplies the
+ * changes API and the router's query and navigation.
  */
 
 import { useNavigate, useSearchParams } from '@solidjs/router';
 import type { JSX } from 'solid-js';
 
-import { ChangesSidebar } from '../../components/changes-sidebar/ChangesSidebar';
-import { createLiveChangesApi } from '../../components/changes-sidebar/changes-client';
+import { ChangesPageView } from '../../pages/changes/ChangesPageView';
+import { createChangesPageVM } from '../../pages/changes/changes-page-vm';
+import { useChangesPageApi } from '../../pages/changes/services-context';
 
 export default function ChangesPage(): JSX.Element {
   const [params] = useSearchParams<{ scope?: string; session?: string }>();
   const navigate = useNavigate();
-  const api = createLiveChangesApi();
-  const scope = () =>
-    params.scope === 'branch'
-      ? ({ kind: 'branch', sessionId: params.session ?? 'ux-changes' } as const)
-      : ({ kind: 'manager' } as const);
-
-  return (
-    <div
-      class="mx-auto flex h-[calc(100vh-4rem)] max-w-3xl flex-col gap-2 p-3"
-      data-testid="changes-page"
-    >
-      <header class="flex items-center gap-3 text-xs text-secondary">
-        <h1 class="text-sm font-semibold text-heading">Changes</h1>
-        <a
-          class="hover:text-brand"
-          href="/changes?scope=manager"
-          data-testid="changes-scope-manager"
-        >
-          Manager conversation
-        </a>
-        <a
-          class="hover:text-brand"
-          href="/changes?scope=branch&session=ux-changes"
-          data-testid="changes-scope-branch"
-        >
-          Branch session
-        </a>
-      </header>
-      <ChangesSidebar
-        class="min-h-0 flex-1 rounded border border-bdr"
-        api={api}
-        scope={scope()}
-        onOpenSession={id => navigate(`/tasks/${encodeURIComponent(id)}`)}
-      />
-    </div>
-  );
+  const vm = createChangesPageVM({
+    api: useChangesPageApi(),
+    query: () => ({ scope: params.scope, session: params.session }),
+    navigate: path => navigate(path),
+  });
+  return <ChangesPageView vm={vm} />;
 }

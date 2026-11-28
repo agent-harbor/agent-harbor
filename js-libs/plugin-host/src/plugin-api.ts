@@ -34,7 +34,11 @@ export interface PanelContribution {
 /**
  * A typed interaction the container forwards to a contribution. Mirrors the
  * `contribution/event` protocol message: `type` is one of `action`, `input`,
- * `key`, `scope`, `timeRange`, `theme`.
+ * `key`, `scope`, `timeRange`, `theme`, `resize` (a TUI box, `value: { w, h }`),
+ * and, for a status row widget (protocol 1.4, specs/Plugin-Framework.md
+ * § Per-viewer slot content), `open` (`value: {@link SlotViewerOpen}`: a viewer
+ * shows the widget, or its session or view changed) and `close`
+ * (`value: { viewer }`: that viewer stopped showing it).
  */
 export interface ContributionEvent {
   contributionId: string;
@@ -42,6 +46,17 @@ export interface ContributionEvent {
   type: string;
   name?: string;
   value?: unknown;
+}
+
+/**
+ * What an `open` event of a status row widget tells its plugin (protocol 1.4):
+ * the viewer's id, to address content to it with {@link SlotContent.viewer},
+ * the id of the session it shows, and the view it shows it in.
+ */
+export interface SlotViewerOpen {
+  viewer: string;
+  session: string;
+  view: 'native-live' | 'post-record' | 'activity';
 }
 
 /** A handler a plugin registers to react to `contribution/event`s. */
@@ -139,6 +154,41 @@ export interface SessionsApi {
    * in the shared tier, or the read fails. Read-only: there is no write.
    */
   list(query?: SessionsQuery): Promise<PluginSession[]>;
+}
+
+/**
+ * Why an intent was refused (protocol 1.5, specs/Intents.md § Capabilities,
+ * "Using"); a later minor may add codes, which a plugin treats as `refused`.
+ */
+export type IntentsErrorCode =
+  | 'not-granted'
+  | 'invalid'
+  | 'unavailable'
+  | 'refused'
+  | (string & {});
+
+/** Options of {@link IntentsApi.run}. */
+export interface IntentRunOptions {
+  /**
+   * The viewer the plugin acts for: one it was told of by an `open`
+   * contribution event. A grant scoped to the viewed session (`sessions:
+   * "viewed"`) covers only the session that viewer shows.
+   */
+  viewer?: string;
+}
+
+/** The intents layer as a plugin sees it (protocol 1.5). */
+export interface IntentsApi {
+  /**
+   * Ask Agent Harbor to do one thing for the user, named by an
+   * `agent-harbor://` URL (specs/Intents.md § The first intent forms), with
+   * this plugin's Extension as the origin. Resolves when it ran; rejects with
+   * an `Error` whose `code` is an {@link IntentsErrorCode}: `not-granted` when
+   * the Extension holds no grant for the URL's form (`capabilities.intents` in
+   * its manifest, approved at install), `invalid`, `unavailable` or `refused`.
+   * A shared-tier worker is always refused.
+   */
+  run(url: string, options?: IntentRunOptions): Promise<void>;
 }
 
 /** The context handed to a plugin's `activate` function. */
@@ -245,6 +295,11 @@ export interface PluginContext {
    * refused.
    */
   readonly sessions: SessionsApi;
+  /**
+   * The intents layer (protocol 1.5): run an `agent-harbor://` intent with
+   * this plugin's Extension as the origin. The core checks the grant.
+   */
+  readonly intents: IntentsApi;
   /** (Consumer) Upsert an actionable inbox item (attributed to this plugin). */
   upsertInbox(contributionId: string, item: unknown): void;
   /** (Consumer) Retract a previously-upserted inbox item by id. */
@@ -288,6 +343,12 @@ export interface SlotContent {
   /** Its forms, widest first; the host shows the widest that fits. */
   forms: SlotForm[];
   action?: SlotAction;
+  /**
+   * Protocol 1.4: the viewer this content is for, as an `open` event named it;
+   * only that viewer draws it. The host drops content addressed to a viewer
+   * that has not opened the widget (or has closed it). Absent: every viewer.
+   */
+  viewer?: string;
 }
 
 /** A plugin module exports `activate(ctx)`. */
@@ -337,7 +398,9 @@ export type WorkerToHost =
   // (provider) emit a normalized event for a live subscription:
   | { type: 'providerEvent'; subId: string; event: unknown }
   // Protocol 1.3 — ask for the tenant's sessions (`sessions.read`):
-  | { type: 'sessionsQuery'; reqId: string; query: SessionsQuery };
+  | { type: 'sessionsQuery'; reqId: string; query: SessionsQuery }
+  // Protocol 1.5 — run an intent with the plugin's Extension as the origin:
+  | { type: 'intentRun'; reqId: string; url: string; viewer?: string };
 
 /** Messages the host sends down to a worker. */
 export type HostToWorker =
@@ -370,4 +433,6 @@ export type HostToWorker =
       sessions?: PluginSession[];
       error?: string;
       code?: SessionsErrorCode;
-    };
+    }
+  // Protocol 1.5 — the answer to an `intentRun`:
+  | { type: 'intentResult'; reqId: string; ok: boolean; error?: string; code?: IntentsErrorCode };

@@ -6,33 +6,35 @@
  *
  * Gates on the `auth` platform capability (UpgradeCTA in local mode) and, in
  * commercial mode, renders the real `ResetPasswordPage` from the platform
- * submodule via the `@agent-harbor/platform-contract/auth` seam. The page picks
- * request- vs confirm-mode from the `?token=` query param the shell exposes.
+ * submodule via the `@agent-harbor/platform-contract/auth` seam
+ * (pages/auth/AuthFormPageView). The page picks request- vs confirm-mode from
+ * the `?token=` query param the shell exposes. The platform submodule's
+ * stories import this module's default export.
  */
 
 import { Title } from '@solidjs/meta';
 import { useNavigate, useSearchParams } from '@solidjs/router';
-import { ResetPasswordPage } from '@agent-harbor/platform-contract/auth';
-import { apiClient } from '~/lib/api';
-import { PlatformOnly } from '~/components/platform/PlatformOnly';
 
-function ResetPasswordForm() {
+import { AuthFormPageView } from '~/pages/auth/AuthFormPageView';
+import { createAuthFormPageVM } from '~/pages/auth/auth-form-page-vm';
+import { useAuthPageServices } from '~/pages/auth/services-context';
+
+export default function ResetPasswordRoute() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const getParam = (key: string) => {
     const v = searchParams[key];
     return typeof v === 'string' ? v : undefined;
   };
-  return <ResetPasswordPage api={apiClient} navigate={navigate} getParam={getParam} />;
-}
-
-export default function ResetPasswordRoute() {
+  const vm = createAuthFormPageVM(useAuthPageServices(), {
+    kind: 'reset-password',
+    navigate: (path, options) => navigate(path, options),
+    getParam,
+  });
   return (
     <>
       <Title>Password Reset - Agent Harbor</Title>
-      <PlatformOnly feature="auth" featureLabel="Authentication">
-        <ResetPasswordForm />
-      </PlatformOnly>
+      <AuthFormPageView vm={vm} />
     </>
   );
 }

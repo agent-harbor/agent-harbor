@@ -102,7 +102,7 @@ FAKE
 chmod +x "${bin}/rclone"
 printf 'x64 msi' >"${work}/dist/Agent Harbor 0.7.0.msi"
 printf 'arm64 msi carrying x64 binaries' >"${work}/dist/Agent Harbor 0.7.0 arm64.msi"
-printf 'nsis' >"${work}/dist/Agent Harbor Setup 0.7.0.exe"
+printf 'an NSIS installer of an earlier build' >"${work}/dist/Agent Harbor Setup 0.7.0.exe"
 
 run_upload() {
   : >"${work}/rclone.log"

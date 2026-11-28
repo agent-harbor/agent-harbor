@@ -5,7 +5,8 @@
  * Inbox Prioritization M5 (Playwright e2e): the WebUI renders the server's
  * inbox order (`GET /api/v1/inbox`), walks it with ‹ Prev / Next › beside the
  * bell onto each item's task-details page, counts the cache down, shows the
- * priority chips and never shows money; keys 1 to 4 set the shown session's
+ * priority chips and shows money only in WUI-AREQ1's allowed forms (here none:
+ * no unlabelled amount and no API-rate figure outside a details popup); keys 1 to 4 set the shown session's
  * priority (specs/Inbox-Prioritization.md § "Navigation", § "WebUI Changes").
  *
  * The backend is the established WebUI E2E harness's mock server: the real
@@ -24,6 +25,7 @@
 
 import { expect, test, type Page } from '@playwright/test';
 import { MockServerClient, TestContext } from '../test-helpers/mock-server';
+import { moneyForms } from '../../app/src/test/money-forms';
 
 const LIVE = process.env.AH_E2E_WEBUI_LIVE === '1';
 
@@ -125,7 +127,7 @@ async function seed(contexts: TestContext[]) {
   }
 }
 
-async function open(page: Page, context: TestContext, path = '/') {
+async function open(page: Page, context: TestContext, path = '/dashboard') {
   await page.goto(`${path}?${new URLSearchParams(context.getQueryParams())}`, {
     waitUntil: 'domcontentloaded',
   });
@@ -242,10 +244,15 @@ test.describe('Inbox Prioritization M5', () => {
     await page.locator('[data-testid="nav-menu-dashboard"]:visible').click();
     await expect(page).not.toHaveURL(/\/tasks\//);
     await step(page, () => page.locator('body').press('Alt+BracketLeft'), WARM);
-    // No modal exists, and no money is shown anywhere.
+    // No modal exists, and money only in WUI-AREQ1's allowed forms: no unlabelled
+    // amount and no API-rate figure outside a details popup. These sessions report no
+    // usage, so the page has no cost chip either.
     await expect(page.locator('[data-testid="input-required-modal"]:visible')).toHaveCount(0);
-    const text = await page.locator('body').innerText();
-    expect(text).not.toMatch(/[$€£¥]/);
+    expect(await page.locator('body').evaluate(moneyForms)).toEqual({
+      unlabelled: [],
+      apiRateOutsidePopup: [],
+      chips: [],
+    });
 
     // The cards carry the priority chips (none for normal).
     await open(page, context);
@@ -255,7 +262,11 @@ test.describe('Inbox Prioritization M5', () => {
     await expect(card(LOW).getByTestId('priority-chip')).toHaveText('Low');
     await expect(card(WARM).getByTestId('priority-chip')).toHaveCount(0);
     await expect(card(WARM).getByTestId('warmth-chip')).toContainText('warm');
-    expect(await page.locator('body').innerText()).not.toMatch(/[$€£¥]/);
+    expect(await page.locator('body').evaluate(moneyForms)).toEqual({
+      unlabelled: [],
+      apiRateOutsidePopup: [],
+      chips: [],
+    });
 
     // "Inbox order" sorts the list by the server's order. Newest first (the
     // default) lists the seeded sessions the other way round.

@@ -1,0 +1,227 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * CodeLines (FST-B-24, FST-B-35): a fixed, lean gutter at rest and open —
+ * the line number as wide as the LARGEST number's digits (--af-code-digits, in
+ * ch of its own 11 px tabular face), 4 px each side, then a 1 px hairline
+ * and 6 px to the text (no second indentation); the stderr `!` sits just
+ * left of the number and takes no width; a diff sign after the hairline.
+ * The text column scrolls sideways; a fade on a clipped edge. Every line
+ * is 18 px, so the gutter and the text stay in step.
+ *
+ * Contrast (sRGB, on --surface-section): numbers --af-code-ln-fg 3.9:1 dark,
+ * 3.9:1 light — secondary, non-essential (≥ 3:1); the hairline ≈ 1.4:1.
+ */
+
+.af-code {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  max-width: 100%;
+  font-family: var(--font-jetbrains-mono);
+  /* FST-B-46: the content code size. */
+  font-size: var(--content-code-size, 12.5px);
+  line-height: 18px;
+  color: var(--text-primary);
+}
+
+.af-code-gutter {
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.af-code-g,
+.af-code-row {
+  position: relative;
+}
+
+.af-code-g,
+.af-code-line {
+  display: flex;
+  height: 18px;
+  white-space: pre;
+}
+
+/* stderr's `!`: just left of the gutter, no width of its own (the gutter never changes). */
+.af-code-mark {
+  position: absolute;
+  top: 0;
+  right: 100%;
+  width: 1ch;
+  margin-right: -2px;
+  color: var(--status-error-text);
+  font-weight: 700;
+  text-align: center;
+}
+
+.af-code-row > .af-code-mark {
+  right: auto;
+  left: -1ch;
+}
+
+.af-code-ln {
+  box-sizing: content-box;
+  width: calc(var(--af-code-digits, 3) * 1ch);
+  padding: 0 4px;
+  flex-shrink: 0;
+  border-right: 1px solid
+    var(--af-code-rule, color-mix(in oklch, var(--text-primary) 13%, transparent));
+  margin-right: 6px;
+  text-align: right;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--af-code-ln-fg, color-mix(in oklch, var(--text-secondary) 72%, var(--surface-page)));
+}
+
+.af-code-sign {
+  width: 1.5ch;
+  flex-shrink: 0;
+  margin-left: -4px;
+  text-align: center;
+}
+
+.af-code-scroll {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+}
+
+.af-code-scroll:focus-visible {
+  outline: 2px solid var(--border-focus, var(--brand-primary));
+  outline-offset: 1px;
+  border-radius: 2px;
+}
+
+.af-code-body {
+  width: max-content;
+  min-width: 100%;
+}
+
+.af-code-text {
+  white-space: pre;
+  tab-size: 4;
+}
+
+/* "More this way": a 32 px fade on a clipped edge (alpha only; no colour). */
+.af-code[data-fade-right] .af-code-scroll {
+  mask-image: linear-gradient(to right, black calc(100% - 32px), transparent);
+}
+
+.af-code[data-fade-left] .af-code-scroll {
+  mask-image: linear-gradient(to right, transparent, black 32px);
+}
+
+.af-code[data-fade-left][data-fade-right] .af-code-scroll {
+  mask-image: linear-gradient(
+    to right,
+    transparent,
+    black 32px,
+    black calc(100% - 32px),
+    transparent
+  );
+}
+
+.af-code-g[data-stderr],
+.af-code-line[data-stderr] {
+  background: var(--output-error-bg);
+}
+
+.af-code-line[data-stderr] .af-code-text {
+  color: var(--status-error-text);
+}
+
+.af-code-g[data-type='+'],
+.af-code-line[data-type='+'] {
+  background: var(--diff-add-bg);
+  color: var(--status-success-text);
+}
+
+.af-code-g[data-type='-'],
+.af-code-line[data-type='-'] {
+  background: var(--diff-del-bg);
+  color: var(--status-error-text);
+}
+
+/* The tail ("… +7 lines") on the last line's right end. */
+.af-code-tail {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  height: 18px;
+  padding-left: 24px;
+  background: linear-gradient(
+    to right,
+    transparent,
+    var(--af-code-tail-bg, var(--surface-page)) 20px
+  );
+}
+
+/*
+ * At rest (FEED-65): no sideways scroll; each line is cut with an ellipsis,
+ * the last one before the tail's reserved slot. The glyphs keep their x / y,
+ * so opening only reveals (FST-B-24).
+ */
+.af-code[data-tone='rest'] .af-code-scroll {
+  overflow: hidden;
+  mask-image: none;
+}
+
+.af-code[data-tone='rest'] .af-code-body {
+  width: auto;
+}
+
+.af-code[data-tone='rest'] .af-code-text {
+  display: block;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.af-code[data-tone='rest'][data-has-tail] .af-code-line:last-child {
+  padding-right: var(--af-code-tail-slot, 92px);
+}
+
+.af-code[data-tone='rest'] .af-code-tail {
+  padding-left: 8px;
+  background: none;
+}
+
+/*
+ * `wrap` (PIPE's panels): one row per logical line; the text soft-wraps with
+ * a hanging indent under itself, the gutter cells only on the first visual
+ * line; no sideways scroll.
+ */
+.af-code[data-wrap] {
+  display: block;
+}
+
+.af-code-row {
+  display: flex;
+  min-width: 0;
+}
+
+.af-code-row .af-code-mark,
+.af-code-row .af-code-ln {
+  user-select: none;
+}
+
+.af-code[data-wrap] .af-code-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.af-code-row[data-stderr] {
+  background: var(--output-error-bg);
+}
+
+.af-code-row[data-stderr] .af-code-text {
+  color: var(--status-error-text);
+}

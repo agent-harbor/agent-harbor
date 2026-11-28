@@ -41,6 +41,7 @@ pub fn question_agent_of(software: AgentSoftware) -> Option<QuestionAgent> {
         AgentSoftware::Grok => QuestionAgent::Grok,
         AgentSoftware::Amp => QuestionAgent::Amp,
         AgentSoftware::AntiGravity => QuestionAgent::AntiGravity,
+        AgentSoftware::Zcode => QuestionAgent::Zcode,
         AgentSoftware::Acp
         | AgentSoftware::CloudCodex
         | AgentSoftware::CloudCopilot
@@ -51,6 +52,7 @@ pub fn question_agent_of(software: AgentSoftware) -> Option<QuestionAgent> {
         // Muse's question capability axis (MSP `request_user_input`) joins
         // `QuestionAgent` with its campaign's M8.
         AgentSoftware::Muse => return None,
+        AgentSoftware::MinimaxCode => QuestionAgent::MinimaxCode,
     })
 }
 

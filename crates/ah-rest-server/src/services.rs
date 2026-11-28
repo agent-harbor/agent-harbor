@@ -10,9 +10,10 @@ use ah_core::{
 };
 use ah_local_db::{Database, RepoRecord, RepoStore, TeamContext, TenantContext};
 use ah_rest_api_contract::{
-    AutocompleteFile, AutocompleteResponse, AutocompleteWorkflow, AutocompleteWorkspaceTerm,
-    BranchInfo, CreateTaskRequest, CreateTaskResponse, FilterQuery, LogEntry, LogQuery, Session,
-    SessionEvent, SessionListResponse, SessionLogsResponse, SessionStatus, TaskLinks,
+    AutocompleteFile, AutocompleteGhost, AutocompleteResponse, AutocompleteWorkflow,
+    AutocompleteWorkspaceTerm, BranchInfo, CreateTaskRequest, CreateTaskResponse, FilterQuery,
+    LogEntry, LogQuery, Session, SessionEvent, SessionListResponse, SessionLogsResponse,
+    SessionStatus, TaskLinks,
 };
 use futures::StreamExt;
 use std::collections::HashMap;
@@ -149,21 +150,96 @@ impl Default for TaskService {
     }
 }
 
+type WorkspaceTermsCache = Arc<RwLock<HashMap<String, Arc<dyn WorkspaceTermsEnumerator>>>>;
+
+fn process_workspace_terms_cache() -> WorkspaceTermsCache {
+    static CACHE: std::sync::OnceLock<WorkspaceTermsCache> = std::sync::OnceLock::new();
+    Arc::clone(CACHE.get_or_init(|| Arc::new(RwLock::new(HashMap::new()))))
+}
+
 /// Repository service for repository-related operations
 pub struct RepositoryService {
     database: Arc<Database>,
     /// Cache of workspace terms enumerators keyed by repository ID.
     /// This ensures the background indexing task runs once per repository
     /// and persists across autocomplete requests.
-    workspace_terms_cache: Arc<RwLock<HashMap<String, Arc<dyn WorkspaceTermsEnumerator>>>>,
+    workspace_terms_cache: WorkspaceTermsCache,
 }
 
 impl RepositoryService {
     pub fn new(database: Arc<Database>) -> Self {
         Self {
             database,
-            workspace_terms_cache: Arc::new(RwLock::new(HashMap::new())),
+            // One cache for the process: a service is built per request, and a
+            // per-instance cache restarted the term index's background build on
+            // every request, so it was never ready.
+            workspace_terms_cache: process_workspace_terms_cache(),
         }
+    }
+
+    /// The tracked files of the checkout at `root`.
+    pub(crate) async fn repository_files_at(
+        root: &Path,
+    ) -> ServerResult<Vec<ah_core::workspace_files_enumerator::RepositoryFile>> {
+        let vcs_repo = ah_repo::VcsRepo::new(root).map_err(|e| {
+            ServerError::Internal(format!(
+                "Failed to open repository at {}: {}",
+                root.display(),
+                e
+            ))
+        })?;
+        let mut stream = vcs_repo.stream_repository_files().await.map_err(|e| {
+            ServerError::Internal(format!("Failed to stream repository files: {e}"))
+        })?;
+        let mut files = Vec::new();
+        while let Some(result) = stream.next().await {
+            let file =
+                result.map_err(|e| ServerError::Internal(format!("Error reading file: {e}")))?;
+            files.push(ah_core::workspace_files_enumerator::RepositoryFile {
+                path: file.path,
+                detail: file.detail,
+            });
+        }
+        Ok(files)
+    }
+
+    /// The checkout root and record of repository `repository_id` in the
+    /// caller's scope (`404` otherwise).
+    pub(crate) async fn repository_root(
+        &self,
+        team_ctx: &TeamContext,
+        include_org_level: bool,
+        repository_id: &str,
+    ) -> ServerResult<(PathBuf, RepoRecord)> {
+        let record = self.get_tenant_repository(team_ctx, include_org_level, repository_id).await?;
+        let root = Self::repository_root_path_from_record(&record, repository_id)?;
+        Ok((root, record))
+    }
+
+    /// The repositories of the caller's scope.
+    pub(crate) async fn repository_records(
+        &self,
+        team_ctx: &TeamContext,
+        include_org_level: bool,
+    ) -> ServerResult<Vec<RepoRecord>> {
+        Ok(
+            RepoStore::for_database(self.database.as_ref(), team_ctx.tenant())
+                .with_team(team_ctx.team().cloned())
+                .with_org_level_access(include_org_level)
+                .list()
+                .await?,
+        )
+    }
+
+    /// The workspace-terms enumerator of a repository (built once per process).
+    pub(crate) async fn workspace_terms_enumerator(
+        &self,
+        tenant_ctx: &TenantContext,
+        repo_record: &RepoRecord,
+        root_path: &Path,
+    ) -> ServerResult<Arc<dyn WorkspaceTermsEnumerator>> {
+        self.get_or_create_workspace_terms_enumerator(tenant_ctx, repo_record, root_path)
+            .await
     }
 
     /// Get branches for a repository
@@ -336,6 +412,7 @@ impl RepositoryService {
         include_hidden: Option<bool>,
         current_path: Option<&str>,
         limit: u32,
+        paths_outside_root: bool,
     ) -> ServerResult<AutocompleteResponse> {
         let repo_record =
             self.get_tenant_repository(team_ctx, include_org_level, repository_id).await?;
@@ -344,7 +421,15 @@ impl RepositoryService {
         let limit = limit.min(50) as usize;
 
         let files = if include_files {
-            Some(self.search_files_internal(&root_path, query, limit).await?)
+            Some(
+                self.search_files_internal(
+                    &root_path,
+                    query,
+                    include_hidden.unwrap_or(true),
+                    limit,
+                )
+                .await?,
+            )
         } else {
             None
         };
@@ -355,29 +440,36 @@ impl RepositoryService {
             None
         };
 
-        let workspace_terms = if include_workspace_terms {
-            Some(
-                self.search_workspace_terms_internal(
+        let (workspace_terms, workspace_terms_ghost) = if include_workspace_terms {
+            let (terms, ghost) = self
+                .search_workspace_terms_internal(
                     team_ctx.tenant(),
                     &repo_record,
                     &root_path,
                     query,
                     limit,
                 )
-                .await?,
-            )
+                .await?;
+            (Some(terms), ghost)
         } else {
-            None
+            (None, None)
         };
 
         let paths = if include_paths {
             let current_path = current_path.filter(|path| !path.trim().is_empty());
-            let current_path = self.autocomplete_current_path(&root_path, current_path)?;
-            self.require_path_completion_within_root(
-                &root_path,
-                query_str,
-                Some(current_path.as_path()),
-            )?;
+            let current_path = if paths_outside_root {
+                // The server's own user completes their own filesystem: any
+                // directory, `~` included (a single-user server).
+                current_path.map(PathBuf::from).unwrap_or_else(|| root_path.clone())
+            } else {
+                let current_path = self.autocomplete_current_path(&root_path, current_path)?;
+                self.require_path_completion_within_root(
+                    &root_path,
+                    query_str,
+                    Some(current_path.as_path()),
+                )?;
+                current_path
+            };
             Some(ah_core::autocomplete::complete_filesystem_paths(
                 query_str,
                 Some(current_path.as_path()),
@@ -390,7 +482,7 @@ impl RepositoryService {
 
         let commands = if include_commands {
             let path_env = std::env::var("PATH").unwrap_or_default();
-            Some(ah_core::autocomplete::complete_shell_commands(
+            Some(Self::shell_commands_with_builtins(
                 &path_env, query_str, limit,
             ))
         } else {
@@ -405,6 +497,7 @@ impl RepositoryService {
             workspace_terms,
             paths,
             commands,
+            workspace_terms_ghost,
         })
     }
 
@@ -461,114 +554,107 @@ impl RepositoryService {
         candidate.starts_with(&root).then_some(candidate)
     }
 
-    /// Internal file search implementation.
+    /// The `@` files: the checkout's tracked files and their directories,
+    /// ranked by the dashboard's fuzzy matcher (`ah-composer-complete`, shared
+    /// with the TUI and `GET /api/v1/autocomplete`); `include_hidden: false`
+    /// leaves out every path with a segment that starts with `.`.
     async fn search_files_internal(
         &self,
         root_path: &std::path::Path,
         query: Option<&str>,
+        include_hidden: bool,
         limit: usize,
     ) -> ServerResult<Vec<AutocompleteFile>> {
-        let all_files = self.get_repository_files_for_root(root_path).await?;
-        let query_lower = query.map(|q| q.to_lowercase());
-
-        let mut scored_files: Vec<(AutocompleteFile, f64)> = all_files
-            .into_iter()
-            .filter_map(|file| {
-                let score = match &query_lower {
-                    Some(q) if !q.is_empty() => Self::calculate_file_relevance(&file.path, q),
-                    _ => 1.0,
-                };
-
-                if score > 0.0 {
-                    let is_dir = file.path.ends_with('/');
-                    // NOTE: Directory entries are represented with a trailing `/` (e.g. `src/`).
-                    // `rsplit('/').next()` would yield `""` in that case, so trim first.
-                    let path_for_basename = file.path.trim_end_matches('/');
-                    let basename = path_for_basename
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or(path_for_basename)
-                        .to_string();
-                    Some((
-                        AutocompleteFile {
-                            path: file.path,
-                            entry_type: Some(if is_dir { "directory" } else { "file" }.to_string()),
-                            basename: Some(basename),
-                            relevance_score: score,
-                        },
-                        score,
-                    ))
-                } else {
-                    None
+        let mut paths: Vec<String> = Vec::new();
+        let mut dirs = std::collections::HashSet::new();
+        for file in Self::repository_files_at(root_path).await? {
+            let path = file.path.replace('\\', "/");
+            let mut dir = path.as_str();
+            while let Some(slash) = dir.rfind('/') {
+                dir = &dir[..slash];
+                if !dirs.insert(format!("{dir}/")) {
+                    break;
                 }
+            }
+            paths.push(path);
+        }
+        paths.extend(dirs);
+        if !include_hidden {
+            paths.retain(|p| !p.split('/').any(|segment| segment.starts_with('.')));
+        }
+        let query = query.unwrap_or("").trim();
+        let to_file = |path: String, score: f64| {
+            let is_dir = path.ends_with('/');
+            let basename = path.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string();
+            AutocompleteFile {
+                entry_type: Some(if is_dir { "directory" } else { "file" }.to_string()),
+                basename: Some(basename),
+                relevance_score: score,
+                path,
+            }
+        };
+        if query.is_empty() {
+            paths.sort();
+            return Ok(paths.into_iter().take(limit).map(|p| to_file(p, 1.0)).collect());
+        }
+        let index = ah_composer_complete::FileIndex::from_paths(paths);
+        let mut matcher = ah_composer_complete::nucleo_matcher::Matcher::new(
+            ah_composer_complete::nucleo_matcher::Config::DEFAULT,
+        );
+        let found = index.search(query, &mut matcher, &mut None, limit);
+        let best = found.first().map_or(1, |m| m.score.max(1));
+        Ok(found
+            .into_iter()
+            .map(|m| {
+                let score = f64::from(m.score) / f64::from(best);
+                to_file(m.path, score)
             })
-            .collect();
-
-        scored_files.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        Ok(scored_files.into_iter().take(limit).map(|(f, _)| f).collect())
+            .collect())
     }
 
-    /// Internal workflow search implementation.
+    /// The `/` workflows: every workflow file of `.agents/workflows/`
+    /// (scripts, `.txt` and `.yaml`), ranked by fuzzy
+    /// score over the name (the dashboard's matcher).
     async fn search_workflows_internal(
         &self,
         root_path: &std::path::Path,
         query: Option<&str>,
         limit: usize,
     ) -> ServerResult<Vec<AutocompleteWorkflow>> {
-        let workflows_dir = root_path.join(".agents/workflows");
-        let mut workflows = Vec::new();
-
-        if workflows_dir.exists() && workflows_dir.is_dir() {
-            if let Ok(entries) = std::fs::read_dir(&workflows_dir) {
-                for entry in entries.filter_map(|e| e.ok()) {
-                    let path = entry.path();
-                    if path.is_file() {
-                        if let Some(ext) = path.extension() {
-                            if ext == "yaml" || ext == "yml" {
-                                let name = path
-                                    .file_stem()
-                                    .and_then(|s| s.to_str())
-                                    .unwrap_or("unknown")
-                                    .to_string();
-
-                                let description = Self::extract_workflow_description(&path);
-                                let rel_path = path
-                                    .strip_prefix(root_path)
-                                    .map(|p| p.to_string_lossy().to_string())
-                                    .unwrap_or_else(|_| path.to_string_lossy().to_string());
-
-                                workflows.push(AutocompleteWorkflow {
-                                    name,
-                                    path: rel_path,
-                                    description,
-                                    relevance_score: 1.0,
-                                });
-                            }
-                        }
-                    }
+        let dir = root_path.join(".agents").join("workflows");
+        let commands = ah_composer_complete::workflows::list_workflow_files(&dir);
+        let file_of = |path: &std::path::Path| -> String {
+            path.strip_prefix(root_path)
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| path.to_string_lossy().to_string())
+        };
+        let names: Vec<&str> = commands.iter().map(|c| c.name.as_str()).collect();
+        let mut matcher = ah_composer_complete::nucleo_matcher::Matcher::new(
+            ah_composer_complete::nucleo_matcher::Config::DEFAULT,
+        );
+        let ranked = ah_composer_complete::rank::fuzzy_rank(
+            query.unwrap_or("").trim(),
+            &names,
+            &mut matcher,
+        );
+        let best = ranked.first().map_or(1, |(_, score)| (*score).max(1));
+        Ok(ranked
+            .into_iter()
+            .take(limit)
+            .map(|(i, score)| {
+                let command = &commands[i];
+                AutocompleteWorkflow {
+                    name: command.name.clone(),
+                    path: file_of(&command.path),
+                    description: command.description.clone(),
+                    relevance_score: if score == 0 {
+                        1.0
+                    } else {
+                        f64::from(score) / f64::from(best)
+                    },
                 }
-            }
-        }
-
-        let query_lower = query.map(|q| q.to_lowercase());
-        if let Some(q) = &query_lower {
-            if !q.is_empty() {
-                for workflow in &mut workflows {
-                    workflow.relevance_score = Self::calculate_workflow_relevance(workflow, q);
-                }
-                workflows.retain(|w| w.relevance_score > 0.0);
-            }
-        }
-
-        workflows.sort_by(|a, b| {
-            b.relevance_score
-                .partial_cmp(&a.relevance_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.name.cmp(&b.name))
-        });
-
-        workflows.truncate(limit);
-        Ok(workflows)
+            })
+            .collect())
     }
 
     /// Search workspace terms using the repository's indexed dictionary.
@@ -583,10 +669,10 @@ impl RepositoryService {
         root_path: &std::path::Path,
         query: Option<&str>,
         limit: usize,
-    ) -> ServerResult<Vec<AutocompleteWorkspaceTerm>> {
+    ) -> ServerResult<(Vec<AutocompleteWorkspaceTerm>, Option<AutocompleteGhost>)> {
         let query_str = query.unwrap_or("");
         if query_str.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
 
         // Get or create a cached workspace terms enumerator for this repository
@@ -596,17 +682,25 @@ impl RepositoryService {
 
         let outcome = terms_enum.lookup(query_str, limit);
 
-        let results: Vec<AutocompleteWorkspaceTerm> = outcome
-            .entries
-            .into_iter()
-            .map(|entry| AutocompleteWorkspaceTerm {
-                term: entry.term.clone(),
-                context: None,
-                relevance_score: (entry.weight as f64 / 100.0).min(1.0),
-            })
-            .collect();
+        let ghost = (!outcome.entries.is_empty()).then(|| AutocompleteGhost {
+            shared: outcome.shared_extension.clone(),
+            shortest: outcome.shortest_completion.clone(),
+        });
+        let names: Vec<&str> = outcome.entries.iter().map(|e| e.term.as_str()).collect();
+        let results: Vec<AutocompleteWorkspaceTerm> =
+            ah_composer_complete::rank::rank_terms(query_str, &names)
+                .into_iter()
+                .map(|i| {
+                    let entry = &outcome.entries[i];
+                    AutocompleteWorkspaceTerm {
+                        term: entry.term.clone(),
+                        context: Some("workspace term".to_string()),
+                        relevance_score: (entry.weight as f64 / 100.0).min(1.0),
+                    }
+                })
+                .collect();
 
-        Ok(results)
+        Ok((results, ghost))
     }
 
     /// Get or create a cached workspace terms enumerator for the given repository.
@@ -645,92 +739,46 @@ impl RepositoryService {
         Ok(terms_enum)
     }
 
-    /// Calculate relevance score for a file path against a query.
-    fn calculate_file_relevance(path: &str, query: &str) -> f64 {
-        let path_lower = path.to_lowercase();
-        // Directory entries end with `/` which would produce an empty "filename".
-        let filename = path.trim_end_matches('/').rsplit('/').next().unwrap_or(path).to_lowercase();
-
-        if path_lower == query {
-            return 1.0;
+    /// The `commands` completion: shell builtins (with their descriptions)
+    /// beside the `$PATH` executables and the subcommand table, ranked as the
+    /// dashboard ranks them (shell-sourced first, then the shorter name).
+    pub(crate) fn shell_commands_with_builtins(
+        path_env: &str,
+        query: &str,
+        limit: usize,
+    ) -> Vec<ah_rest_api_contract::AutocompleteCommand> {
+        if query.contains(' ') {
+            return ah_core::autocomplete::complete_shell_commands(path_env, query, limit);
         }
-        if path_lower.starts_with(query) {
-            return 0.95;
-        }
-        if filename.starts_with(query) {
-            return 0.90;
-        }
-        if filename.contains(query) {
-            return 0.80;
-        }
-        if path_lower.contains(query) {
-            return 0.70;
-        }
-        if Self::fuzzy_match(&path_lower, query) {
-            let compactness = query.len() as f64 / path_lower.len() as f64;
-            return 0.30 + (compactness * 0.30).min(0.30);
-        }
-        0.0
-    }
-
-    /// Check if all characters in the query appear in order in the target.
-    fn fuzzy_match(target: &str, query: &str) -> bool {
-        let mut target_chars = target.chars().peekable();
-        for query_char in query.chars() {
-            loop {
-                match target_chars.next() {
-                    Some(t) if t == query_char => break,
-                    Some(_) => continue,
-                    None => return false,
+        let from_path = ah_core::autocomplete::complete_shell_commands(path_env, query, usize::MAX);
+        let mut candidates: Vec<ah_composer_complete::rank::CommandCandidate> =
+            ah_composer_complete::shell::BUILTINS
+                .iter()
+                .map(|(name, _)| ah_composer_complete::rank::CommandCandidate {
+                    name: (*name).to_string(),
+                    from_shell: true,
+                })
+                .collect();
+        candidates.extend(
+            from_path.iter().map(|c| ah_composer_complete::rank::CommandCandidate {
+                name: c.command.clone(),
+                from_shell: false,
+            }),
+        );
+        ah_composer_complete::rank::rank_commands(query, &candidates)
+            .into_iter()
+            .take(limit)
+            .map(|i| {
+                let name = candidates[i].name.clone();
+                let builtin = ah_composer_complete::shell::builtin_description(&name);
+                let path_entry = from_path.iter().find(|c| c.command == name);
+                ah_rest_api_contract::AutocompleteCommand {
+                    subcommands: path_entry.map(|c| c.subcommands.clone()).unwrap_or_default(),
+                    description: builtin.map(str::to_string),
+                    relevance_score: if name == query { 1.0 } else { 0.9 },
+                    command: name,
                 }
-            }
-        }
-        true
-    }
-
-    /// Calculate relevance score for a workflow against a query.
-    fn calculate_workflow_relevance(workflow: &AutocompleteWorkflow, query: &str) -> f64 {
-        let name_lower = workflow.name.to_lowercase();
-
-        if name_lower == query {
-            return 1.0;
-        }
-        if name_lower.starts_with(query) {
-            return 0.95;
-        }
-        if name_lower.contains(query) {
-            return 0.85;
-        }
-        if let Some(desc) = &workflow.description {
-            if desc.to_lowercase().contains(query) {
-                return 0.70;
-            }
-        }
-        if Self::fuzzy_match(&name_lower, query) {
-            return 0.50;
-        }
-        0.0
-    }
-
-    /// Extract description from a workflow YAML file.
-    fn extract_workflow_description(path: &std::path::Path) -> Option<String> {
-        let content = std::fs::read_to_string(path).ok()?;
-        let content = if content.len() > 4096 {
-            &content[..4096]
-        } else {
-            &content
-        };
-
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("description:") {
-                let value = trimmed.strip_prefix("description:").unwrap().trim();
-                if !value.is_empty() && value != "|" && value != ">" {
-                    let value = value.trim_matches('"').trim_matches('\'');
-                    return Some(value.to_string());
-                }
-            }
-        }
-        None
+            })
+            .collect()
     }
 }

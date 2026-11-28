@@ -93,6 +93,13 @@ param customCertificateFile string = ''
 @maxLength(255)
 param customKeyFile string = ''
 
+@description('AH_DATABASE_BACKEND: the hub\'s database, sqlite or postgresql. PostgreSQL needs an instance with at least 8 GiB of RAM (the default settings); on a smaller instance the boot-time selection refuses PostgreSQL and the hub does not start (the refusal is on the serial console).')
+@allowed([
+  'sqlite'
+  'postgresql'
+])
+param databaseBackend string = 'sqlite'
+
 // Bicep has no pattern constraint, so every value that reaches the first-boot
 // document is checked against a denylist of the characters that could break
 // out of the YAML scalar or inject a line or variable into an environment
@@ -145,6 +152,9 @@ var safeKeyFile = length(split(customKeyFile, unsafeCharsWithSpace)) == 1 ? cust
 // or key; so does the launcher, before a VM exists.
 var tlsCoherent = (empty(publicDomain) || !empty(acmeEmail) || tlsMode == 'custom' || tlsMode == 'internal-ca') && (empty(customCertificateFile) == empty(customKeyFile))
 var checkedTlsMode = tlsCoherent ? tlsMode : string(int('launcher-input-rejected'))
+// databaseBackend is an @allowed value, which ARM enforces before deployment;
+// the check repeats it where the value enters the document, as the others do.
+var checkedDatabaseBackend = (databaseBackend == 'sqlite' || databaseBackend == 'postgresql') ? databaseBackend : string(int('launcher-input-rejected'))
 
 var publicIpName = '${vmName}-ip'
 var nsgName = '${vmName}-nsg'
@@ -175,6 +185,7 @@ write_files:
       AH_ACME_EMAIL=@@ACME_EMAIL@@
       AH_TLS_CUSTOM_CERT_FILE=@@CUSTOM_CERT_FILE@@
       AH_TLS_CUSTOM_KEY_FILE=@@CUSTOM_KEY_FILE@@
+      AH_DATABASE_BACKEND=@@DATABASE_BACKEND@@
 fs_setup:
   - label: ah-data
     filesystem: ext4
@@ -366,7 +377,7 @@ resource vm 'Microsoft.Compute/virtualMachines@2024-03-01' = {
       // user (admin) is created in the guest by the bootstrap.
       adminUsername: adminUser
       // customData: the cloud-config document, base64 (Azure's carrier).
-      customData: base64(replace(replace(replace(replace(replace(replace(replace(replace(replace(cloudConfigTemplate, '@@VM_ID@@', safeVmName), '@@SSH_KEY@@', safeSshKey), '@@SSH_CIDR@@', safeSshCidr), '@@TLS_SANS@@', empty(tlsExtraSans) ? publicIp.properties.ipAddress : '${publicIp.properties.ipAddress},${safeExtraSans}'), '@@TLS_MODE@@', checkedTlsMode), '@@PUBLIC_DOMAIN@@', safePublicDomain), '@@ACME_EMAIL@@', safeAcmeEmail), '@@CUSTOM_CERT_FILE@@', safeCertFile), '@@CUSTOM_KEY_FILE@@', safeKeyFile))
+      customData: base64(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(cloudConfigTemplate, '@@VM_ID@@', safeVmName), '@@SSH_KEY@@', safeSshKey), '@@SSH_CIDR@@', safeSshCidr), '@@TLS_SANS@@', empty(tlsExtraSans) ? publicIp.properties.ipAddress : '${publicIp.properties.ipAddress},${safeExtraSans}'), '@@TLS_MODE@@', checkedTlsMode), '@@PUBLIC_DOMAIN@@', safePublicDomain), '@@ACME_EMAIL@@', safeAcmeEmail), '@@CUSTOM_CERT_FILE@@', safeCertFile), '@@CUSTOM_KEY_FILE@@', safeKeyFile), '@@DATABASE_BACKEND@@', checkedDatabaseBackend))
       linuxConfiguration: {
         disablePasswordAuthentication: true
         provisionVMAgent: true

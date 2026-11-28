@@ -20,6 +20,14 @@
 //! [`crate::browser_real_sites_schedule`] installs the suite as a per-user
 //! recurring job (`ah browser real-sites schedule`), on request only.
 //!
+//! Besides the operator's sites, every run checks each installed site pack's
+//! `health_check` (SITE-AREQ5; [`crate::browser_site_pack_health`]): the
+//! check's URL is judged as a start page is, then the pack's own script runs
+//! on it through the SP1 trust gate and domain confinement, and the check is
+//! reported `pass`, `challenge`, `block` or `broken` (or `error`). A broken
+//! version raises one issue for its publisher, or one repair task for the
+//! workspace that wrote it.
+//!
 //! Guard rails, each enforced here rather than left to the operator:
 //!
 //! - The suite file comes from the user's configuration only
@@ -255,6 +263,25 @@ impl SitePlan {
 pub struct Suite {
     pub pacing: Pacing,
     pub sites: Vec<SitePlan>,
+    /// `[defaults] retries`, for the site packs' health checks.
+    pub pack_retries: u32,
+    /// `[defaults] timeout_secs`, for the site packs' health checks.
+    pub pack_timeout_secs: u64,
+}
+
+impl Suite {
+    /// The suite without a suite file: no sites of the operator's own, the
+    /// default pacing, retries and timeout. The installed site packs'
+    /// health checks still run.
+    pub fn without_file() -> Self {
+        SuiteFile {
+            defaults: SuiteDefaults::default(),
+            pacing: SuitePacing::default(),
+            sites: Vec::new(),
+        }
+        .validate()
+        .expect("the defaults are valid")
+    }
 }
 
 fn host_within(host: &str, site: &str) -> bool {
@@ -268,6 +295,13 @@ fn validate_id(id: &str) -> Result<()> {
         && !id.starts_with('-');
     if !ok {
         bail!("site id {id:?} must be 1-40 characters of a-z, 0-9 and '-', not starting with '-'");
+    }
+    if id.starts_with(crate::browser_site_pack_health::PACK_ID_PREFIX) {
+        bail!(
+            "site id {id:?} must not start with {:?}: that names the installed site packs' \
+             health checks",
+            crate::browser_site_pack_health::PACK_ID_PREFIX
+        );
     }
     Ok(())
 }
@@ -327,8 +361,21 @@ impl SuiteFile {
         if retry_delay_ms > MAX_DELAY_MS || settle_ms > MAX_DELAY_MS {
             bail!("pacing: retry_delay_ms and settle_ms must not exceed {MAX_DELAY_MS}");
         }
-        if self.sites.is_empty() {
-            bail!("the suite file lists no [[sites]]");
+        // A file with no [[sites]] is valid: it sets the defaults and the
+        // pacing of the installed site packs' health checks.
+        let pack_retries = self.defaults.retries.unwrap_or(DEFAULT_RETRIES);
+        if pack_retries > MAX_RETRIES {
+            bail!(
+                "[defaults] retries must be at most {MAX_RETRIES}: a blocked site is not retried \
+                 harder"
+            );
+        }
+        let pack_timeout_secs = self.defaults.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS);
+        if !(MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(&pack_timeout_secs) {
+            bail!(
+                "[defaults] timeout_secs must be between {MIN_TIMEOUT_SECS} and \
+                 {MAX_TIMEOUT_SECS}"
+            );
         }
         let mut seen = BTreeSet::new();
         let mut sites = Vec::with_capacity(self.sites.len());
@@ -349,6 +396,8 @@ impl SuiteFile {
                 settle_ms,
             },
             sites,
+            pack_retries,
+            pack_timeout_secs,
         })
     }
 
@@ -787,6 +836,10 @@ pub enum Outcome {
     Pass,
     Challenge,
     Block,
+    /// A site pack's health check: the site answered with ordinary pages,
+    /// and the pack's own script failed on them (or said it found the site
+    /// changed). Only a pack check has this outcome; it is not retried.
+    Broken,
     /// The flow could not be judged (a timeout, no search form, a script
     /// failure); see `reason`.
     Error,
@@ -813,6 +866,7 @@ impl Outcome {
             Outcome::Pass => "pass",
             Outcome::Challenge => "challenge",
             Outcome::Block => "block",
+            Outcome::Broken => "broken",
             Outcome::Error => "error",
         }
     }
@@ -1113,6 +1167,59 @@ impl ChildRunner {
         cmd
     }
 
+    /// Run `ah <args>` with `script` (when given) on its stdin, for at most
+    /// `limit`: its exit status (`None` when it was killed) and its stdout
+    /// parsed as the JSON envelope. stderr is discarded: it can quote page
+    /// URLs.
+    fn run_child(
+        &self,
+        args: &[std::ffi::OsString],
+        script: Option<&str>,
+        limit: Duration,
+    ) -> Result<ChildRun> {
+        let started = Instant::now();
+        let mut cmd = self.base_command();
+        cmd.args(args);
+        cmd.stdin(if script.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let mut child = cmd.spawn().context("starting ah browser run-script")?;
+        if let (Some(script), Some(mut stdin)) = (script, child.stdin.take()) {
+            stdin.write_all(script.as_bytes())?;
+        }
+        // Drain both pipes so a chatty child never blocks on a full pipe.
+        let mut stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
+        let mut stderr = child.stderr.take().ok_or_else(|| anyhow!("no stderr"))?;
+        let out_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf);
+            buf
+        });
+        let err_reader = std::thread::spawn(move || {
+            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+        });
+        let code = match child.wait_timeout(limit)? {
+            Some(status) => status.code(),
+            None => {
+                // Our own child, by handle: never a kill by name.
+                let _ = child.kill();
+                let _ = child.wait();
+                None
+            }
+        };
+        let stdout = out_reader.join().unwrap_or_default();
+        let _ = err_reader.join();
+        Ok(ChildRun {
+            code,
+            envelope: serde_json::from_slice(&stdout).ok(),
+            wall: started.elapsed(),
+        })
+    }
+
     /// One attempt; its captures go to `capture_dir` (owner-only).
     fn run_attempt(
         &self,
@@ -1123,7 +1230,6 @@ impl ChildRunner {
         capture_dir: &Path,
     ) -> AttemptReport {
         let started_at = Utc::now();
-        let started = Instant::now();
         // Without its private capture directory the attempt does not run:
         // the screenshots must not land anywhere else.
         if create_private_dir(capture_dir).is_err() {
@@ -1131,69 +1237,200 @@ impl ChildRunner {
             report.reason = Some("capture_dir_failed".into());
             return report;
         }
-        let mut cmd = self.base_command();
-        cmd.args([
-            "browser",
-            "run-script",
-            "--profile",
-            profile,
-            "--new",
-            "--json",
-            "--timeout",
-        ])
-        .arg(plan.timeout_secs.to_string())
-        .arg("--output-dir")
-        .arg(capture_dir);
-        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let outcome = (|| -> Result<(Option<i32>, Vec<u8>)> {
-            let mut child = cmd.spawn().context("starting ah browser run-script")?;
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin.write_all(script.as_bytes())?;
-            }
-            // Drain both pipes so a chatty child never blocks on a full pipe.
-            // stderr is discarded: it can quote page URLs.
-            let mut stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
-            let mut stderr = child.stderr.take().ok_or_else(|| anyhow!("no stderr"))?;
-            let out_reader = std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                let _ = stdout.read_to_end(&mut buf);
-                buf
-            });
-            let err_reader = std::thread::spawn(move || {
-                let _ = std::io::copy(&mut stderr, &mut std::io::sink());
-            });
-            let limit = Duration::from_secs(plan.timeout_secs) + CHILD_GRACE;
-            let status = match child.wait_timeout(limit)? {
-                Some(status) => status.code(),
-                None => {
-                    // Our own child, by handle: never a kill by name.
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    None
-                }
-            };
-            let stdout = out_reader.join().unwrap_or_default();
-            let _ = err_reader.join();
-            Ok((status, stdout))
-        })();
-        let wall = started.elapsed();
-        let mut report = match outcome {
-            Ok((code, stdout)) => {
-                let envelope: Option<Value> = serde_json::from_slice(&stdout).ok();
-                attempt_from_envelope(attempt, started_at, wall, code, envelope.as_ref())
-            }
+        let args = run_script_args(profile, None, plan.timeout_secs, capture_dir);
+        let limit = Duration::from_secs(plan.timeout_secs) + CHILD_GRACE;
+        let mut report = match self.run_child(&args, Some(script), limit) {
+            Ok(run) => attempt_from_envelope(
+                attempt,
+                started_at,
+                run.wall,
+                run.code,
+                run.envelope.as_ref(),
+            ),
             Err(_) => {
-                let mut report = attempt_from_envelope(attempt, started_at, wall, None, None);
+                let mut report =
+                    attempt_from_envelope(attempt, started_at, Duration::ZERO, None, None);
                 report.reason = Some("spawn_failed".into());
                 report
             }
         };
+        self.finish_attempt(profile, capture_dir, &mut report);
+        report
+    }
+
+    /// After an attempt: stop the profile's instances, make the captures
+    /// owner-only, count them, and remove an empty capture directory.
+    fn finish_attempt(&self, profile: &str, capture_dir: &Path, report: &mut AttemptReport) {
         self.kill_profile_instances(profile);
         // The run-script child wrote the captures with the default umask.
         let _ = restrict_tree(capture_dir);
         report.record_captures(capture_dir);
         // An attempt that captured nothing leaves no directory behind.
         let _ = fs::remove_dir(capture_dir);
+    }
+
+    /// One attempt at a site pack's health check
+    /// ([`crate::browser_site_pack_health`]), in three `run-script` runs on
+    /// one fresh durable instance of the check's profile:
+    ///
+    /// 1. the suite's flow loads the check's URL (a GET) and judges it as a
+    ///    start page: a challenge or a block ends the attempt there, before
+    ///    the pack's code runs;
+    /// 2. the pack's health-check script runs on that page through the SP1
+    ///    gate and the domain confinement (`run-script --pack --instance`);
+    /// 3. when the script failed, or returned `healthy: false`, the suite's
+    ///    flow judges the page the script left, without loading anything: a
+    ///    challenge or a block there is the site's doing; anything else is a
+    ///    `broken` pack.
+    fn run_pack_attempt(
+        &self,
+        plan: &crate::browser_site_pack_health::PackPlan,
+        profile: &str,
+        pacing: &Pacing,
+        attempt: u32,
+        capture_dir: &Path,
+    ) -> AttemptReport {
+        let started_at = Utc::now();
+        let started = Instant::now();
+        if create_private_dir(capture_dir).is_err() {
+            let mut report = attempt_from_envelope(attempt, started_at, Duration::ZERO, None, None);
+            report.reason = Some("capture_dir_failed".into());
+            return report;
+        }
+        let mut report =
+            self.pack_attempt_steps(plan, profile, pacing, attempt, started_at, capture_dir);
+        report.wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.finish_attempt(profile, capture_dir, &mut report);
+        report
+    }
+
+    fn pack_attempt_steps(
+        &self,
+        plan: &crate::browser_site_pack_health::PackPlan,
+        profile: &str,
+        pacing: &Pacing,
+        attempt: u32,
+        started_at: DateTime<Utc>,
+        capture_dir: &Path,
+    ) -> AttemptReport {
+        let limit = Duration::from_secs(plan.timeout_secs) + CHILD_GRACE;
+        let spawn_failed = || {
+            let mut report = attempt_from_envelope(attempt, started_at, Duration::ZERO, None, None);
+            report.reason = Some("spawn_failed".into());
+            report
+        };
+        // 1. The check's page, judged as a start page.
+        let Ok(probe_script) =
+            health_flow_script(Some(&plan.url), "start", pacing, plan.timeout_secs)
+        else {
+            return spawn_failed();
+        };
+        let args = run_script_args(profile, None, plan.timeout_secs, capture_dir);
+        let Ok(probe) = self.run_child(&args, Some(&probe_script), limit) else {
+            return spawn_failed();
+        };
+        let mut report = attempt_from_envelope(
+            attempt,
+            started_at,
+            probe.wall,
+            probe.code,
+            probe.envelope.as_ref(),
+        );
+        match report.outcome {
+            Outcome::Pass => {}
+            // The pack's page is gone: the site changed under the pack.
+            Outcome::Error
+                if matches!(
+                    report.reason.as_deref(),
+                    Some("http_404") | Some("http_410")
+                ) =>
+            {
+                report.outcome = Outcome::Broken;
+                return report;
+            }
+            _ => return report,
+        }
+        let Some(instance) = probe
+            .envelope
+            .as_ref()
+            .and_then(|envelope| envelope["instance_id"].as_str())
+            .map(str::to_string)
+        else {
+            report.outcome = Outcome::Error;
+            report.reason = Some("no_instance".into());
+            return report;
+        };
+        // 2. The pack's own script, on that page.
+        let args = run_script_args(
+            profile,
+            Some((&plan.qualified, &plan.script, &instance)),
+            plan.timeout_secs,
+            capture_dir,
+        );
+        let Ok(run) = self.run_child(&args, None, limit) else {
+            return spawn_failed();
+        };
+        let verdict = pack_run_verdict(run.code, run.envelope.as_ref());
+        report.steps.push(json!({
+            "kind": "pack",
+            "ms": u64::try_from(run.wall.as_millis()).unwrap_or(u64::MAX),
+            "error_code": run
+                .envelope
+                .as_ref()
+                .and_then(|envelope| token(&envelope["error"]["code"])),
+        }));
+        let failure = match verdict {
+            PackRunVerdict::Passed => {
+                report.outcome = Outcome::Pass;
+                report.reason = None;
+                return report;
+            }
+            PackRunVerdict::Unjudged(reason) => {
+                report.outcome = Outcome::Error;
+                report.reason = Some(reason);
+                return report;
+            }
+            PackRunVerdict::Failed(reason) => reason,
+        };
+        report.error_code =
+            run.envelope.as_ref().and_then(|envelope| token(&envelope["error"]["code"]));
+        // 3. The page the script left: the site's doing, or the pack's?
+        let judged = health_flow_script(None, "after", pacing, plan.timeout_secs)
+            .ok()
+            .and_then(|script| {
+                let args = run_script_args(
+                    profile,
+                    Some(("", "", &instance)),
+                    plan.timeout_secs,
+                    capture_dir,
+                );
+                self.run_child(&args, Some(&script), limit).ok()
+            })
+            .map(|after| {
+                attempt_from_envelope(
+                    attempt,
+                    started_at,
+                    after.wall,
+                    after.code,
+                    after.envelope.as_ref(),
+                )
+            });
+        match judged {
+            Some(after) if matches!(after.outcome, Outcome::Challenge | Outcome::Block) => {
+                report.steps.extend(after.steps);
+                report.outcome = after.outcome;
+                report.reason = after.reason;
+            }
+            Some(after) => {
+                report.steps.extend(after.steps);
+                report.outcome = Outcome::Broken;
+                report.reason = Some(failure);
+            }
+            None => {
+                report.outcome = Outcome::Broken;
+                report.reason = Some(failure);
+            }
+        }
         report
     }
 
@@ -1219,26 +1456,188 @@ impl ChildRunner {
     }
 }
 
+/// What [`ChildRunner::run_child`] saw.
+struct ChildRun {
+    code: Option<i32>,
+    envelope: Option<Value>,
+    wall: Duration,
+}
+
+/// The arguments of one `ah browser run-script` child: on a fresh durable
+/// instance of `profile` (`--new`), or, with `on_instance` = `(pack, script,
+/// instance)`, on that instance: the pack's script when `pack` is not
+/// empty, else the script on stdin.
+fn run_script_args(
+    profile: &str,
+    on_instance: Option<(&str, &str, &str)>,
+    timeout_secs: u64,
+    capture_dir: &Path,
+) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec!["browser".into(), "run-script".into()];
+    match on_instance {
+        Some((pack, script, instance)) => {
+            if !pack.is_empty() {
+                args.extend(["--pack".into(), pack.into(), script.into()]);
+            }
+            args.extend(["--instance".into(), instance.into()]);
+        }
+        None => args.push("--new".into()),
+    }
+    args.extend([
+        "--profile".into(),
+        profile.into(),
+        "--json".into(),
+        "--timeout".into(),
+        timeout_secs.to_string().into(),
+        "--output-dir".into(),
+        capture_dir.as_os_str().to_os_string(),
+    ]);
+    args
+}
+
+/// How a pack's health-check script ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PackRunVerdict {
+    /// It returned, and not `healthy: false`.
+    Passed,
+    /// It failed (thrown, timed out, refused, a missing selector) or said
+    /// it found the site changed: the reason token.
+    Failed(String),
+    /// The run could not be judged (no envelope, the host was busy or not
+    /// ready): the reason token. Never counts against the pack.
+    Unjudged(String),
+}
+
+/// Judge a `run-script --pack` child by its exit status and envelope.
+fn pack_run_verdict(code: Option<i32>, envelope: Option<&Value>) -> PackRunVerdict {
+    let Some(envelope) = envelope else {
+        return PackRunVerdict::Unjudged(
+            if code.is_none() {
+                "killed"
+            } else {
+                "no_envelope"
+            }
+            .to_string(),
+        );
+    };
+    if code == Some(0) && envelope["error"].is_null() {
+        let payload = &envelope["result"]["payload"];
+        if payload["healthy"] == Value::Bool(false) {
+            return PackRunVerdict::Failed(
+                token(&payload["reason"]).unwrap_or_else(|| "reported_unhealthy".to_string()),
+            );
+        }
+        return PackRunVerdict::Passed;
+    }
+    let outside_domains = envelope["events"].as_array().is_some_and(|events| {
+        events.iter().any(|event| {
+            event["type"] == "site_mode_refused"
+                && event["reason"] == crate::browser_site_pack::OUTSIDE_PACK_DOMAINS
+        })
+    });
+    let reason = match envelope["error"]["code"].as_str() {
+        _ if code == Some(124) => "timeout",
+        Some("TIMEOUT") => "timeout",
+        Some("SITE_MODE_REFUSED") if outside_domains => "outside_pack_domains",
+        Some("SITE_MODE_REFUSED") => "site_mode_refused",
+        Some("EVAL_ERROR") => "script_failed",
+        Some("SELECTOR_NOT_FOUND") => "selector_not_found",
+        Some("NAVIGATION_FAILED") => "navigation_failed",
+        Some("NETWORK_REFUSED") => "network_refused",
+        Some("FILE_INPUT_REFUSED") => "script_failed",
+        Some(code) if code.starts_with("HANDOFF_") => "handoff_requested",
+        // The host or the instance, not the pack.
+        Some(_) | None => return PackRunVerdict::Unjudged("run_failed".to_string()),
+    };
+    PackRunVerdict::Failed(reason.to_string())
+}
+
+/// The flow script of a pack check's judgement (`phase` `start`: load
+/// `url` and judge it; `after`: judge the page shown now).
+pub fn health_flow_script(
+    url: Option<&Url>,
+    phase: &str,
+    pacing: &Pacing,
+    timeout_secs: u64,
+) -> Result<String> {
+    let cfg = json!({
+        "health": phase,
+        "start_url": url.map(Url::as_str),
+        "capture": false,
+        "min_delay_ms": pacing.min_delay_ms,
+        "max_delay_ms": pacing.max_delay_ms,
+        "settle_ms": pacing.settle_ms,
+        "step_timeout_ms": STEP_TIMEOUT_MS.min(timeout_secs * 1000),
+    });
+    Ok(format!(
+        "{FLOW_SCRIPT}\nreturn await globalThis.ahRealSiteFlow(Object.freeze({}));\n",
+        serde_json::to_string(&cfg)?
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // The report
 // ---------------------------------------------------------------------------
+
+/// A site pack's health check (SITE-AREQ5).
+#[derive(Debug, Clone, Serialize)]
+pub struct PackCheckReport {
+    /// `pack-<extension>-<pack>`: the report file's name.
+    pub id: String,
+    /// `<extension>/<pack>`.
+    pub pack: String,
+    /// The pack version checked (its content hash), when it loaded.
+    pub pack_hash: Option<String>,
+    pub extension_identity: Option<String>,
+    /// `bundled`, `marketplace` or `unsigned`.
+    pub source: Option<String>,
+    /// Who repairs it when it is broken.
+    pub owner: Option<crate::browser_site_pack_health::PackOwner>,
+    pub profile: Option<String>,
+    pub outcome: Outcome,
+    pub reason: Option<String>,
+    /// The approval request the SP1 gate named when it refused to run this
+    /// version (`reason` `unapproved`).
+    pub approval_request: Option<String>,
+    /// The issue or repair task this broken version raised (`new` when this
+    /// run raised it).
+    pub raised: Option<crate::browser_site_pack_health::Raised>,
+    pub retries_allowed: u32,
+    pub attempts: Vec<AttemptReport>,
+    pub started_at: DateTime<Utc>,
+    pub wall_ms: u64,
+}
+
+/// An installed pack whose health check does not run.
+#[derive(Debug, Clone, Serialize)]
+pub struct SkippedPack {
+    pub pack: String,
+    /// `operator_only`: the pack's terms posture keeps agents off the site.
+    pub reason: String,
+}
 
 /// The whole run.
 #[derive(Debug, Clone, Serialize)]
 pub struct SuiteReport {
     pub started_at: DateTime<Utc>,
     pub finished_at: DateTime<Utc>,
-    pub suite_file: PathBuf,
+    /// The suite file, when there is one (without one only the installed
+    /// site packs' health checks run).
+    pub suite_file: Option<PathBuf>,
     pub pacing: Pacing,
     pub sites: Vec<SiteReport>,
+    /// The installed site packs' health checks.
+    pub packs: Vec<PackCheckReport>,
+    pub skipped_packs: Vec<SkippedPack>,
 }
 
 impl SuiteReport {
     /// One line per site.
     pub fn summary(&self) -> String {
         let mut text = format!(
-            "ah browser real-sites: {} site(s), started {}\n",
+            "ah browser real-sites: {} site(s), {} site pack check(s), started {}\n",
             self.sites.len(),
+            self.packs.len(),
             self.started_at.to_rfc3339()
         );
         for site in &self.sites {
@@ -1283,7 +1682,49 @@ impl SuiteReport {
                 captures,
             ));
         }
+        for pack in &self.packs {
+            let raised = pack
+                .raised
+                .as_ref()
+                .map(|raised| {
+                    format!(
+                        "  {} {}{}",
+                        raised.kind,
+                        raised.id,
+                        if raised.new { " (new)" } else { "" }
+                    )
+                })
+                .or_else(|| {
+                    pack.approval_request
+                        .as_ref()
+                        .map(|request| format!("  approval request {request}"))
+                })
+                .unwrap_or_default();
+            text.push_str(&format!(
+                "{:<20} {:<14} {:<9} {:<32} attempts {} ({:.1}s){}\n",
+                pack.pack,
+                "site-pack",
+                pack.outcome.as_str(),
+                pack.reason.as_deref().unwrap_or("-"),
+                pack.attempts.len(),
+                pack.wall_ms as f64 / 1000.0,
+                raised,
+            ));
+        }
+        for skipped in &self.skipped_packs {
+            text.push_str(&format!(
+                "{:<20} {:<14} skipped   {}\n",
+                skipped.pack, "site-pack", skipped.reason
+            ));
+        }
         text
+    }
+
+    /// Whether a site or a pack check could not be judged (exit status
+    /// [`EXIT_SITE_ERROR`]).
+    pub fn has_error(&self) -> bool {
+        self.sites.iter().any(|s| s.outcome == Outcome::Error)
+            || self.packs.iter().any(|p| p.outcome == Outcome::Error)
     }
 
     /// Write `report.json`, `summary.txt` and `sites/<id>.json` into `dir`.
@@ -1298,6 +1739,15 @@ impl SuiteReport {
         for site in &self.sites {
             let path = dir.join("sites").join(format!("{}.json", site.id));
             fs::write(&path, serde_json::to_string_pretty(site)? + "\n")
+                .with_context(|| format!("writing {}", path.display()))?;
+        }
+        if !self.packs.is_empty() {
+            fs::create_dir_all(dir.join("packs"))
+                .with_context(|| format!("creating {}", dir.join("packs").display()))?;
+        }
+        for pack in &self.packs {
+            let path = dir.join("packs").join(format!("{}.json", pack.id));
+            fs::write(&path, serde_json::to_string_pretty(pack)? + "\n")
                 .with_context(|| format!("writing {}", path.display()))?;
         }
         fs::write(
@@ -1331,9 +1781,16 @@ pub struct RealSitesArgs {
     #[arg(long, value_name = "DIR")]
     pub capture_dir: Option<PathBuf>,
 
-    /// Only the site with this id (repeatable)
+    /// Only the site with this id (repeatable). With `--site` and no
+    /// `--pack`, no site pack's health check runs
     #[arg(long = "site", value_name = "ID")]
     pub sites: Vec<String>,
+
+    /// Only the health check of this installed site pack, `<extension>/<pack>`
+    /// (repeatable). With `--pack` and no `--site`, none of the suite
+    /// file's sites runs
+    #[arg(long = "pack", value_name = "EXTENSION/PACK")]
+    pub packs: Vec<String>,
 
     /// Print the report as JSON instead of the summary
     #[arg(long)]
@@ -1704,7 +2161,7 @@ impl RealSitesArgs {
         }
         eprintln!("report: {}", dir.display());
         eprintln!("captures (private): {}", capture_dir.display());
-        if report.sites.iter().any(|s| s.outcome == Outcome::Error) {
+        if report.has_error() {
             std::process::exit(EXIT_SITE_ERROR);
         }
         Ok(())
@@ -1712,14 +2169,62 @@ impl RealSitesArgs {
 
     fn run_blocking(self) -> Result<(SuiteReport, PathBuf, PathBuf)> {
         refuse_environment()?;
-        let (suite_file, mut suite) = load_suite()?;
+        // The test-only redirect of a pack's check to a loopback fixture is
+        // refused outright outside the test harness, before anything runs.
+        crate::browser_site_pack::test_site_pack_redirect("")
+            .map_err(|message| anyhow!(message))?;
+        let installed = installed_packs();
+        let (suite_file, mut suite) = match load_suite() {
+            Ok((file, suite)) => (Some(file), suite),
+            // No suite file: the installed packs' health checks still run.
+            // A suite file that exists but is refused (it does not parse,
+            // it is inside a git work tree) stays an error: silently
+            // dropping the operator's sites would hide the mistake.
+            Err(_)
+                if !installed.is_empty()
+                    && !suite_candidates_from_env().iter().any(|path| path.is_file()) =>
+            {
+                (None, Suite::without_file())
+            }
+            Err(error) => return Err(error),
+        };
+        let file_label = || {
+            suite_file
+                .as_ref()
+                .map(|file| file.display().to_string())
+                .unwrap_or_else(|| "the suite (no suite file)".to_string())
+        };
         if !self.sites.is_empty() {
             for wanted in &self.sites {
                 if !suite.sites.iter().any(|s| &s.id == wanted) {
-                    bail!("--site {wanted}: no such site in {}", suite_file.display());
+                    bail!("--site {wanted}: no such site in {}", file_label());
                 }
             }
             suite.sites.retain(|s| self.sites.contains(&s.id));
+        } else if !self.packs.is_empty() {
+            suite.sites.clear();
+        }
+        for wanted in &self.packs {
+            if !installed.iter().any(|(name, _)| name == wanted) {
+                bail!("--pack {wanted}: no installed site pack of that name (<extension>/<pack>)");
+            }
+        }
+        let installed: Vec<_> = installed
+            .into_iter()
+            .filter(|(name, _)| {
+                if self.packs.is_empty() {
+                    self.sites.is_empty()
+                } else {
+                    self.packs.contains(name)
+                }
+            })
+            .collect();
+        if suite.sites.is_empty() && installed.is_empty() {
+            bail!(
+                "nothing to run: {} lists no [[sites]] and no installed site pack has a health \
+                 check",
+                file_label()
+            );
         }
         let started_at = Utc::now();
         let dir = match self.output_dir {
@@ -1758,12 +2263,71 @@ impl RealSitesArgs {
                 &capture_dir.join(&plan.id),
             )?);
         }
+        let mut packs = Vec::with_capacity(installed.len());
+        let mut skipped_packs = Vec::new();
+        for (name, loaded) in installed {
+            let started = Utc::now();
+            let plan = loaded.map_err(|error| anyhow!("{error}")).and_then(|resolved| {
+                crate::browser_site_pack_health::PackPlan::new(
+                    &resolved,
+                    suite.pack_retries,
+                    suite.pack_timeout_secs,
+                )
+            });
+            let plan = match plan {
+                Ok(plan) => plan,
+                Err(_) => {
+                    // The pack no longer loads: it is reported, not run.
+                    packs.push(PackCheckReport {
+                        id: crate::browser_site_pack_health::pack_check_id(
+                            name.split('/').next().unwrap_or(&name),
+                            name.split('/').nth(1).unwrap_or_default(),
+                        ),
+                        pack: name,
+                        pack_hash: None,
+                        extension_identity: None,
+                        source: None,
+                        owner: None,
+                        profile: None,
+                        outcome: Outcome::Error,
+                        reason: Some("pack_invalid".into()),
+                        approval_request: None,
+                        raised: None,
+                        retries_allowed: suite.pack_retries,
+                        attempts: Vec::new(),
+                        started_at: started,
+                        wall_ms: 0,
+                    });
+                    continue;
+                }
+            };
+            if plan.operator_only {
+                skipped_packs.push(SkippedPack {
+                    pack: plan.qualified.clone(),
+                    reason: "operator_only".into(),
+                });
+                continue;
+            }
+            if !sites.is_empty() || !packs.is_empty() {
+                std::thread::sleep(suite.pacing.delay());
+            }
+            packs.push(run_pack_check(
+                &runner,
+                &base_dir,
+                &plan,
+                &suite.pacing,
+                &capture_dir.join(&plan.id),
+                &dir,
+            )?);
+        }
         let report = SuiteReport {
             started_at,
             finished_at: Utc::now(),
             suite_file,
             pacing: suite.pacing,
             sites,
+            packs,
+            skipped_packs,
         };
         report.write(&dir)?;
         // A run that captured nothing leaves no empty directories behind.
@@ -1832,6 +2396,205 @@ fn run_site(
         started_at,
         wall_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         attempts,
+    })
+}
+
+/// The site packs the suite checks, loaded: every installed pack and every
+/// pack of a bundled Extension a person enabled
+/// ([`ah_extensions::site_pack::checked_site_packs`]).
+fn installed_packs() -> Vec<(
+    String,
+    std::result::Result<ah_extensions::site_pack::ResolvedSitePack, ah_extensions::ExtraError>,
+)> {
+    let context = crate::browser_site_pack::pack_context();
+    ah_extensions::site_pack::checked_site_packs(&context.store, &context.enabled)
+}
+
+/// What a run of the suite covers now: the suite file's site ids (none
+/// without a readable file) and the installed site packs' checks
+/// (`<extension>/<pack>`, operator-only packs left out). `schedule status`
+/// shows them: a pack installed since the schedule was is in its next run.
+pub fn scheduled_checks() -> (Vec<String>, Vec<String>) {
+    let sites = load_suite()
+        .map(|(_, suite)| suite.sites.into_iter().map(|site| site.id).collect())
+        .unwrap_or_default();
+    let packs = installed_packs()
+        .into_iter()
+        .filter(|(_, loaded)| {
+            !matches!(loaded, Ok(resolved) if resolved.pack.effective_default_mode()
+                == agent_browser_profiles::SiteMode::OperatorOnly)
+        })
+        .map(|(name, _)| name)
+        .collect();
+    (sites, packs)
+}
+
+/// Who asks the SP1 gate for a health check's run, in the audit log and on
+/// an approval request it raises.
+pub const HEALTH_CHECK_REQUESTER: &str = "ah browser real-sites (site-pack health check)";
+
+/// Write the pack check's profile: `read-only` everywhere, its domains
+/// included ([`crate::browser_site_pack_health::PackPlan::site_modes`]).
+fn prepare_pack_profile(
+    base_dir: &Path,
+    plan: &crate::browser_site_pack_health::PackPlan,
+) -> Result<String> {
+    let name = plan.profile_name();
+    agent_browser_profiles::validate_profile_name(&name)?;
+    let dir = base_dir.join(&name);
+    fs::create_dir_all(dir.join("browsers").join("chromium"))
+        .with_context(|| format!("creating the profile {}", dir.display()))?;
+    let metadata_path = dir.join(METADATA_FILE_NAME);
+    let mut metadata = if metadata_path.exists() {
+        ProfileMetadata::read_from(&metadata_path)?
+    } else {
+        ProfileMetadata {
+            profile_name: name.clone(),
+            description: Some(
+                "Profile of one site pack's health check (ah browser real-sites)".into(),
+            ),
+            created_by: vec!["ah-cli".into(), "browser real-sites".into()],
+            ..ProfileMetadata::default()
+        }
+    };
+    let modes = plan.site_modes();
+    SitePolicy::from_config(Some(&modes)).map_err(|err| anyhow!("siteModes: {err}"))?;
+    metadata.extra.insert(SITE_MODES_KEY.to_string(), modes);
+    metadata.updated_at = Utc::now();
+    metadata.write_to(&metadata_path)?;
+    Ok(name)
+}
+
+/// One installed pack's health check: the SP1 gate first (an unapproved
+/// version loads nothing and is reported `error` / `unapproved`, the gate
+/// having raised or named its approval request), then up to `retries`
+/// retries of [`ChildRunner::run_pack_attempt`], then the ledger and what a
+/// broken version raises ([`crate::browser_site_pack_health::record_check`]).
+fn run_pack_check(
+    runner: &ChildRunner,
+    base_dir: &Path,
+    plan: &crate::browser_site_pack_health::PackPlan,
+    pacing: &Pacing,
+    capture_dir: &Path,
+    report_dir: &Path,
+) -> Result<PackCheckReport> {
+    use crate::browser_site_pack_health as health;
+    let started_at = Utc::now();
+    let started = Instant::now();
+    let profile = prepare_pack_profile(base_dir, plan)?;
+    let gate = health::block_on(crate::browser_site_pack::gate_as(
+        &plan.qualified,
+        &plan.script,
+        &profile,
+        HEALTH_CHECK_REQUESTER,
+        false,
+    ));
+    let (attempts, outcome, reason, approval_request) = match gate {
+        Err(refusal) => {
+            let reason = match refusal.code {
+                crate::browser_site_pack::SITE_PACK_UNAPPROVED => "unapproved",
+                // Disabled between the listing and the check.
+                crate::browser_site_pack::SITE_PACK_DISABLED => "disabled",
+                _ => "pack_invalid",
+            };
+            (
+                Vec::new(),
+                Outcome::Error,
+                Some(reason.to_string()),
+                refusal.request,
+            )
+        }
+        Ok(_) => {
+            let attempts = run_with_retries(
+                plan.retries,
+                |number| {
+                    runner.run_pack_attempt(
+                        plan,
+                        &profile,
+                        pacing,
+                        number,
+                        &capture_dir.join(format!("attempt-{number}")),
+                    )
+                },
+                || std::thread::sleep(pacing.retry_delay()),
+            );
+            let last = attempts.last().ok_or_else(|| anyhow!("no attempt ran"))?;
+            let (outcome, reason) = (last.outcome, last.reason.clone());
+            (attempts, outcome, reason, None)
+        }
+    };
+    let _ = fs::remove_dir(capture_dir);
+    let checked_at = Utc::now();
+    let issues = health::OutboxIssueSink::in_store();
+    let repairs = health::DraftRepairSink::from_env()?;
+    let raised = match health::record_check(
+        &health::ledger_path(),
+        &health::CheckResult {
+            plan,
+            outcome: outcome.as_str(),
+            reason: reason.as_deref(),
+            at: checked_at,
+            report: Some(report_dir),
+        },
+        &health::Sinks {
+            issues: &issues,
+            repairs: &repairs,
+        },
+    ) {
+        Ok(raised) => raised,
+        Err(error) => {
+            // The check itself is still reported; the next run that finds
+            // the version broken raises what this one could not.
+            eprintln!(
+                "site pack {}: recording the health check failed: {error:#}",
+                plan.qualified
+            );
+            None
+        }
+    };
+    ah_extensions::site_pack::append_site_pack_audit(
+        &ah_extensions::site_pack::SitePackAuditRecord {
+            timestamp: checked_at.to_rfc3339(),
+            event: "health_checked".to_string(),
+            pack: plan.qualified.clone(),
+            pack_hash: Some(plan.hash.clone()),
+            script: Some(plan.script.clone()),
+            profile: profile.clone(),
+            requested_by: HEALTH_CHECK_REQUESTER.to_string(),
+            detail: match (&reason, &raised) {
+                (Some(reason), Some(raised)) => format!(
+                    "{}: {reason}; {} {}{}",
+                    outcome.as_str(),
+                    raised.kind,
+                    raised.id,
+                    if raised.new {
+                        " raised"
+                    } else {
+                        " (already raised)"
+                    }
+                ),
+                (Some(reason), None) => format!("{}: {reason}", outcome.as_str()),
+                _ => outcome.as_str().to_string(),
+            },
+            approval_request: approval_request.clone(),
+        },
+    );
+    Ok(PackCheckReport {
+        id: plan.id.clone(),
+        pack: plan.qualified.clone(),
+        pack_hash: Some(plan.hash.clone()),
+        extension_identity: Some(plan.extension_identity.clone()),
+        source: Some(plan.source.clone()),
+        owner: Some(plan.owner.clone()),
+        profile: Some(profile),
+        outcome,
+        reason,
+        approval_request,
+        raised,
+        retries_allowed: plan.retries,
+        attempts,
+        started_at,
+        wall_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     })
 }
 
@@ -1918,9 +2681,147 @@ retries = 0
             assert!(result.is_err(), "{what} should be refused");
         }
         assert!(
-            SuiteFile::parse("").unwrap().validate().is_err(),
-            "no sites"
+            SuiteFile::parse(&SAMPLE.replace("id = \"shop-a\"", "id = \"pack-shop\""))
+                .and_then(SuiteFile::validate)
+                .is_err(),
+            "a site id in the pack checks' namespace"
         );
+        assert!(
+            SuiteFile::parse("[defaults]\nretries = 4\n").unwrap().validate().is_err(),
+            "retries past the cap, for the packs"
+        );
+    }
+
+    #[test]
+    fn a_suite_file_without_sites_sets_the_pack_checks_defaults() {
+        let suite = SuiteFile::parse("[defaults]\nretries = 2\ntimeout_secs = 60\n")
+            .unwrap()
+            .validate()
+            .unwrap();
+        assert!(suite.sites.is_empty());
+        assert_eq!((suite.pack_retries, suite.pack_timeout_secs), (2, 60));
+        let none = Suite::without_file();
+        assert!(none.sites.is_empty());
+        assert_eq!(
+            (none.pack_retries, none.pack_timeout_secs),
+            (DEFAULT_RETRIES, DEFAULT_TIMEOUT_SECS)
+        );
+    }
+
+    #[test]
+    fn a_pack_run_is_judged_by_its_envelope() {
+        let ok = |payload: Value| json!({ "status": "ok", "result": { "payload": payload }, "error": null });
+        assert_eq!(
+            pack_run_verdict(Some(0), Some(&ok(json!({ "items": 2 })))),
+            PackRunVerdict::Passed
+        );
+        assert_eq!(
+            pack_run_verdict(
+                Some(0),
+                Some(&ok(json!({ "healthy": false, "reason": "grid_changed" })))
+            ),
+            PackRunVerdict::Failed("grid_changed".into())
+        );
+        assert_eq!(
+            pack_run_verdict(
+                Some(0),
+                Some(&ok(
+                    json!({ "healthy": false, "reason": "a sentence with spaces" })
+                ))
+            ),
+            PackRunVerdict::Failed("reported_unhealthy".into()),
+            "a reason that is no token is not copied"
+        );
+        let failed = |code: &str, events: Value| json!({ "status": "error", "error": { "code": code, "message": "m" }, "events": events });
+        for (code, reason) in [
+            ("EVAL_ERROR", "script_failed"),
+            ("SELECTOR_NOT_FOUND", "selector_not_found"),
+            ("NAVIGATION_FAILED", "navigation_failed"),
+            ("TIMEOUT", "timeout"),
+            ("SITE_MODE_REFUSED", "site_mode_refused"),
+            ("HANDOFF_UNAVAILABLE", "handoff_requested"),
+        ] {
+            assert_eq!(
+                pack_run_verdict(Some(1), Some(&failed(code, json!([])))),
+                PackRunVerdict::Failed(reason.into()),
+                "{code}"
+            );
+        }
+        assert_eq!(
+            pack_run_verdict(
+                Some(1),
+                Some(&failed(
+                    "SITE_MODE_REFUSED",
+                    json!([{ "type": "site_mode_refused", "reason": "outside-pack-domains" }])
+                ))
+            ),
+            PackRunVerdict::Failed("outside_pack_domains".into())
+        );
+        // The host or the run, not the pack: never counted against it.
+        for code in [
+            "PROFILE_BUSY",
+            "PROFILE_NOT_READY",
+            "INTERNAL",
+            "INVALID_ARGUMENT",
+        ] {
+            assert_eq!(
+                pack_run_verdict(Some(1), Some(&failed(code, json!([])))),
+                PackRunVerdict::Unjudged("run_failed".into()),
+                "{code}"
+            );
+        }
+        assert_eq!(
+            pack_run_verdict(Some(1), None),
+            PackRunVerdict::Unjudged("no_envelope".into())
+        );
+        assert_eq!(
+            pack_run_verdict(None, None),
+            PackRunVerdict::Unjudged("killed".into())
+        );
+    }
+
+    #[test]
+    fn a_broken_pack_is_not_retried_and_a_block_is_within_the_bound() {
+        let attempt = |outcome: Outcome| AttemptReport {
+            attempt: 1,
+            started_at: Utc::now(),
+            wall_ms: 0,
+            outcome,
+            reason: None,
+            exit_code: Some(0),
+            error_code: None,
+            steps: Vec::new(),
+            results_found: 0,
+            results_opened: 0,
+            listings: Vec::new(),
+            captures: 0,
+        };
+        for (outcome, retries, expected) in [
+            (Outcome::Broken, 3, 1),
+            (Outcome::Challenge, 3, 1),
+            (Outcome::Block, 2, 3),
+            (Outcome::Block, 0, 1),
+        ] {
+            let mut pauses = 0;
+            let attempts = run_with_retries(retries, |_| attempt(outcome), || pauses += 1);
+            assert_eq!(
+                attempts.len(),
+                expected,
+                "{outcome:?} with {retries} retries"
+            );
+            assert_eq!(pauses, expected - 1);
+        }
+    }
+
+    #[test]
+    fn a_health_flow_script_judges_without_capturing() {
+        let pacing = SuiteFile::parse("").unwrap().validate().unwrap().pacing;
+        let url = Url::parse("https://shop.example/catalog").unwrap();
+        let start = health_flow_script(Some(&url), "start", &pacing, 60).unwrap();
+        assert!(start.contains("\"health\":\"start\"") && start.contains("shop.example/catalog"));
+        assert!(start.contains("\"capture\":false"));
+        let after = health_flow_script(None, "after", &pacing, 60).unwrap();
+        assert!(after.contains("\"health\":\"after\"") && after.contains("\"start_url\":null"));
     }
 
     #[test]

@@ -159,7 +159,7 @@ below; only the appliance image selects at runtime. The contract is
 `specs/One-Click-Cloud-Launchers.md`, section "Runtime Selection of TLS Mode
 and Database (Appliance Image)".
 
-**What exists so far (stage 2).** The selection logic is the hidden command
+**What exists.** The selection logic is the hidden command
 `ah server hub-select`. The hub module has the option
 `services.agent-harbor.fleet-hub.runtimeSelection.enable` (default `false`: a
 hub you configure yourself is unchanged, and so are the module's own tests);
@@ -168,20 +168,36 @@ the appliance turns it on. Enabled, the module adds `ah-hub-selection.service`
 with its message on the journal and the serial console) and gates the units
 that depend on the choice: each requires and follows it and runs only when the
 selector left the marker of the choice it implements under
-`/run/ah-hub/selection/` (`ConditionPathExists=`). Gated so far: the internal
-CA and its renewal timer, the SQLite snapshot service and timer, nginx, the
-first-boot token unit and the hub (which also reads `hub.env` from there), plus
-the payload consumer and the gateway-environment unit in the appliance. Only
-the internal CA and SQLite are implemented: a launcher document that selects
-ACME, a custom certificate or PostgreSQL makes the selection unit fail after
-the selector has run, and nothing starts (those modes are later stages), and
-with `runtimeSelection.enable` the module refuses to evaluate unless it is
-configured for the internal CA and SQLite. A refused selection leaves sshd and
-cloud-init running; the hub, nginx, the certificate and token units and the
-payload consumer do not start, nothing listens on 80, 443 or 9443, and the
-message is `journalctl -u ah-hub-selection`. The build-time PostgreSQL profile
-configuration keeps the old build-time path (it sets the option to `false`)
-until a later stage retires it.
+`/run/ah-hub/selection/` (`ConditionPathExists=`). Gated: the internal CA and
+its renewal timer, the ACME service and timer, PostgreSQL's units, the SQLite
+snapshot service and timer, nginx, the first-boot token unit and the hub (which
+also reads `hub.env` from there), plus the payload consumer and the
+gateway-environment unit in the appliance. nginx reads its certificate from one
+slot, `/run/ah-hub/tls/`, which `ah-hub-tls-slot.service` points at the selected
+mode's files.
+
+In `acme` mode `ah-hub-acme.service` runs `lego` (HTTP-01 only), started by
+`ah-hub-acme.timer` 30 seconds after boot and an hour after each run, which is
+also how a failed order is retried. The challenge is answered by nginx on port
+80 from `/run/ah-hub/acme-challenge`; lego keeps its account and certificates
+under `/var/lib/ah/acme/`. Until the first certificate exists nginx serves a
+self-signed placeholder certificate, never the internal CA's. The ACME
+directory is the module option
+`services.agent-harbor.fleet-hub.acme.directoryUrl` (Let's Encrypt production by
+default, pebble in the VM test); it is not a launcher key. A refused selection
+leaves sshd and cloud-init running; the hub, nginx, the certificate and token
+units and the payload consumer do not start, nothing listens on 80, 443 or
+9443, and the message is `journalctl -u ah-hub-selection`. The build-time
+PostgreSQL profile configuration is gone: PostgreSQL is the runtime choice
+`AH_DATABASE_BACKEND=postgresql` of the one image.
+
+The recorded choice survives reboots and edits of the launcher file. To change
+it on purpose, stop the hub (`systemctl stop ah-fleet-hub`) and run
+`ah server hub-select --reset` as root: it removes the record (it refuses while
+the hub runs) and nothing else, and the next boot, or
+`systemctl restart ah-hub-selection.service`, selects again from the launcher
+file. Data of another database than the one requested still refuses the choice;
+no database is migrated.
 
 ## Quick Start
 

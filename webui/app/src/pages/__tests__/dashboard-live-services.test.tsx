@@ -58,7 +58,7 @@ vi.mock('~/lib/api.js', () => ({
     listAgents: state.listAgents,
   },
 }));
-vi.mock('~/state/repository-catalog', () => ({
+vi.mock('@agent-harbor/webui-shared/state/repository-catalog', () => ({
   createRepositoryCatalog: (options: { scope: () => unknown }) => {
     state.catalogScopes.push(options.scope);
     return { dispose: () => undefined };

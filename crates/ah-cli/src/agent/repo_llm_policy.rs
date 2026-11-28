@@ -524,7 +524,9 @@ pub enum ManagerLaunch {
     /// The full workspace's policies are disjoint and
     /// `[manager_agent.llm-policy] triage-mode = "manifest-only"`: the Manager
     /// launches in a triage root holding only the workspace manifest, every
-    /// member parked, on the account `[manager_agent.llm-policy]` permits.
+    /// member parked, on an account `[manager_agent.llm-policy]` permits,
+    /// chosen by the launcher's admission-aware selection
+    /// ([`triage_account`]).
     ManifestOnlyTriage(Box<LaunchRepoPolicy>),
 }
 
@@ -546,12 +548,14 @@ pub async fn resolve_manager_launch(
         return Ok(ManagerLaunch::Workspace);
     };
     match resolve_session_llm_policy(&inputs, None, Some(agent)) {
-        Ok(session) if session.manifest_only_triage => Ok(ManagerLaunch::ManifestOnlyTriage(
-            Box::new(LaunchRepoPolicy {
+        Ok(session) if session.manifest_only_triage => {
+            let mut triage = LaunchRepoPolicy {
                 session_root,
                 session,
-            }),
-        )),
+            };
+            bind_triage_account(&mut triage, credentials_config, agent).await?;
+            Ok(ManagerLaunch::ManifestOnlyTriage(Box::new(triage)))
+        }
         Ok(_) => Ok(ManagerLaunch::Workspace),
         Err(error) if unrestricted_without_accounts(&inputs, &error) => {
             Ok(ManagerLaunch::Workspace)
@@ -563,6 +567,121 @@ pub async fn resolve_manager_launch(
             )
         }),
     }
+}
+
+/// Choose the account of the Manager's manifest-only triage launch through
+/// the launcher's admission-aware selection, and record it as the session's
+/// `associated_account`, which `ah manager run` hands to the Manager's launch
+/// as `--account`.
+///
+/// The policy resolver binds the first account `[manager_agent.llm-policy]`
+/// permits for `agent`; that is an implicit choice, not the operator's
+/// `--account`, so like every other implicit choice of the launcher it binds
+/// no account at its concurrency bound and none the admission gate refused
+/// (`specs/Credentials-Management.md` § Five-hour admission, "Every binding
+/// path"; `MAS-INV2`, `MAS-INV7`). The launch reads the live sessions per
+/// account (this device's daemon session registry and other devices' load)
+/// and the accounts' usage windows as `ah agent start` would, and the
+/// operator's `[credentials.selection]` and strategy.
+///
+/// When no launch-usable registry account of `agent` is permitted (none is
+/// signed in here, or the permitted account is a custom provider), the
+/// resolver's choice stands: there is no stored account to bound, and the
+/// Manager's launch reports why it cannot use the one it is given.
+async fn bind_triage_account(
+    triage: &mut LaunchRepoPolicy,
+    credentials_config: &CredentialsConfig,
+    agent: &str,
+) -> anyhow::Result<()> {
+    let Ok(agent) = agent.parse::<ah_credentials::AgentSoftware>() else {
+        return Ok(());
+    };
+    let registry = AccountRegistry::new(credentials_config.clone());
+    if registry.load().await.is_err() {
+        // The policy resolver read the same registry; an unreadable one
+        // permits no stored account to choose among.
+        return Ok(());
+    }
+    let (mut accounts, _) = crate::agent::account_resolution::launch_usable_accounts(
+        credentials_config,
+        registry.accounts_for_agent(&agent).await,
+    )
+    .await;
+    // Most recently used first, as the launcher's account resolution orders
+    // them for its strategies.
+    accounts.sort_by(|a, b| b.last_used.cmp(&a.last_used));
+    let affinity = crate::agent::session_affinity::LaunchAccountAffinity::open(
+        crate::agent::session_affinity::LaunchAccountAffinity::daemon_db_path().as_deref(),
+        None,
+    )
+    .await;
+    let mut live = affinity.live_session_counts(None).await;
+    affinity.add_other_devices_load(&mut live, agent).await;
+    let limits = affinity.limit_snapshots().await;
+    if let Some(account) = triage_account(
+        credentials_config,
+        &agent,
+        &accounts,
+        &triage.session.policy,
+        &live,
+        &limits,
+    )
+    .await?
+    {
+        triage.session.associated_account = Some(account);
+    }
+    Ok(())
+}
+
+/// The account a Manager in manifest-only triage binds among `accounts`
+/// (the launch-usable registry accounts of `agent`, most recently used
+/// first): the launcher's admission-aware selection
+/// ([`crate::agent::credential_selection::select_credential_with_admission`])
+/// over those `policy` (the triage policy of `[manager_agent.llm-policy]`)
+/// permits, under `live_session_counts` and `limits`, so no account at its
+/// concurrency bound and none the gate refused is chosen; its
+/// `preferred-accounts` rank first. `None` when `policy` permits none of
+/// `accounts`.
+///
+/// `ah manager run` is the operator's launch in a terminal, so it selects as
+/// an interactive launch (an assumption pending approval, EWS9 S3): with no
+/// account that can take it, it goes above a bound only by the logged
+/// `cap_override` (or onto a refused account only by the gate's logged
+/// override), and it never waits.
+pub async fn triage_account(
+    credentials_config: &CredentialsConfig,
+    agent: &ah_credentials::AgentSoftware,
+    accounts: &[ah_credentials::Account],
+    policy: &EffectiveRepoLlmPolicy,
+    live_session_counts: &ah_credentials::LiveSessionCounts,
+    limits: &dyn ah_credentials::LimitSnapshotSource,
+) -> anyhow::Result<Option<String>> {
+    let permitted: Vec<ah_credentials::Account> = accounts
+        .iter()
+        .filter(|account| policy.permits(&ConfiguredAccount::from_account(account)))
+        .cloned()
+        .collect();
+    if permitted.is_empty() {
+        return Ok(None);
+    }
+    let selected = crate::agent::credential_selection::select_credential_with_admission(
+        credentials_config,
+        agent,
+        &permitted,
+        Some(policy),
+        live_session_counts,
+        limits,
+        ah_credentials::LaunchClass::Interactive,
+    )
+    .await
+    .context("choosing the account of the Manager's manifest-only triage")?;
+    tracing::info!(
+        account = %selected.account.name,
+        agent = %agent.cli_arg(),
+        reason = %selected.reason,
+        "Bound the Manager's manifest-only triage account"
+    );
+    Ok(Some(selected.account.name))
 }
 
 /// The workspace files a Manager in manifest-only triage reads: the workspace
@@ -1149,6 +1268,152 @@ mod tests {
         assert!(
             check_ask_expert_repo_policy(ChatService::Gemini, "company-a-claude", &account_only)
                 .is_err()
+        );
+    }
+
+    // =========================================================================
+    // SEL-T-136 at the Manager's manifest-only triage launch (EWS9 S3,
+    // MUT-120). The account the triage binds reaches the Manager's launch as
+    // `--account`, which that launch treats as named and leaves outside the
+    // bound, so the triage itself chooses through the launcher's
+    // admission-aware selection: never the first permitted account when it is
+    // at its concurrency bound (the configured `max-concurrent-per-account`,
+    // 2 when unset as here) or refused by the 5-hour or the weekly gate; a
+    // lone permitted account at its bound only by the logged `cap_override`.
+    //
+    // No mocks: the production selection library over readings seeded in
+    // memory, the policy resolved by the production resolver, and a temporary
+    // AH home for the rotation state.
+    // =========================================================================
+
+    /// A policy permitting exactly `names` (in that order), resolved over
+    /// those accounts.
+    fn triage_policy(accounts: &[ah_credentials::Account]) -> EffectiveRepoLlmPolicy {
+        let configured: Vec<ConfiguredAccount> =
+            accounts.iter().map(ConfiguredAccount::from_account).collect();
+        ah_credentials::config::resolve_effective_repo_llm_policy(
+            &[GovernedRepo::new("company-a").with_layer(
+                ScopeRef::new("workspace-file", ConfigScopeTier::Configured),
+                ah_credentials::config::RepoLlmPolicyConfig {
+                    allowed_accounts: Some(accounts.iter().map(|a| a.name.clone()).collect()),
+                    ..Default::default()
+                },
+            )],
+            &[],
+            &configured,
+        )
+        .expect("permits the accounts")
+    }
+
+    /// The triage's account among `accounts` under `live` and `limits`, with
+    /// what it logged at WARN.
+    async fn triage_logged(
+        config: &CredentialsConfig,
+        accounts: &[ah_credentials::Account],
+        live: &[(&str, u32)],
+        limits: &ah_credentials::InMemoryLimitSnapshots,
+    ) -> (String, String) {
+        let policy = triage_policy(accounts);
+        assert_eq!(
+            policy.permitted_for_agent("claude").next().map(|a| a.name.as_str()),
+            accounts.first().map(|a| a.name.as_str()),
+            "vacuity: the resolver's own choice is the first account"
+        );
+        let live: ah_credentials::LiveSessionCounts =
+            live.iter().map(|(name, count)| ((*name).to_string(), *count)).collect();
+        let (chosen, logged) = crate::agent::credential_selection::warnings_while(triage_account(
+            config,
+            &ah_credentials::AgentSoftware::Claude,
+            accounts,
+            &policy,
+            &live,
+            limits,
+        ))
+        .await;
+        (
+            chosen.expect("the triage chooses").expect("a permitted account"),
+            logged,
+        )
+    }
+
+    /// The triage leaves its first permitted account when that account is at
+    /// its bound, refused by the 5-hour gate or refused by the weekly gate,
+    /// for the permitted account with room; control: with room the first
+    /// permitted account is kept.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_manager_triage_account_keeps_the_cap_and_the_gate() {
+        use crate::agent::credential_selection::binding_path_fixtures::*;
+        let home = tempfile::tempdir().expect("tempdir");
+        let config = CredentialsConfig {
+            ah_home_override: Some(home.path().to_path_buf()),
+            ..CredentialsConfig::default()
+        };
+        let cases: [(&str, u32, Option<&str>); 4] = [
+            (
+                "at the bound",
+                2,
+                Some(ah_credentials::CONCURRENCY_CAP_DEFERRED_CAUSE),
+            ),
+            ("refused by the 5-hour gate", 1, Some("five_hour_admission")),
+            ("refused by the weekly gate", 1, Some("weekly_admission")),
+            ("with room", 1, None),
+        ];
+        // Every case is decided and checked before the test fails, so a red
+        // run names each case that went wrong.
+        let mut decided = 0;
+        let mut wrong = Vec::new();
+        for (case, first_live, cause) in cases {
+            let mut limits = ah_credentials::InMemoryLimitSnapshots::new();
+            let first = match cause {
+                Some("five_hour_admission") => refused_by_the_five_hour_gate(&mut limits, "first"),
+                Some("weekly_admission") => refused_by_the_weekly_gate(&mut limits, "first"),
+                _ => with_room(&mut limits, "first"),
+            };
+            let accounts = [first, with_room(&mut limits, "second")];
+            let live = [("first", first_live)];
+            let counts: ah_credentials::LiveSessionCounts =
+                live.iter().map(|(name, count)| ((*name).to_string(), *count)).collect();
+            assert_eq!(
+                scheduled_wait_cause(&config, &accounts[0], &counts, &limits).await,
+                cause,
+                "premise: {case}"
+            );
+            let (chosen, logged) = triage_logged(&config, &accounts, &live, &limits).await;
+            let expected = if cause.is_some() { "second" } else { "first" };
+            if chosen != expected || logged.contains("override") {
+                wrong.push(format!(
+                    "{case}: chose {chosen}, expected {expected}; {logged}"
+                ));
+            }
+            decided += 1;
+        }
+        assert_eq!(decided, 4, "vacuity: every case was decided");
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A lone permitted account at its bound is the triage's account only by
+    /// the logged `cap_override`, never silently above its bound.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_manager_triage_goes_past_the_bound_only_by_the_logged_cap_override() {
+        use crate::agent::credential_selection::binding_path_fixtures::*;
+        let home = tempfile::tempdir().expect("tempdir");
+        let config = CredentialsConfig {
+            ah_home_override: Some(home.path().to_path_buf()),
+            ..CredentialsConfig::default()
+        };
+        let mut limits = ah_credentials::InMemoryLimitSnapshots::new();
+        let accounts = [with_room(&mut limits, "lone")];
+        let (chosen, logged) = triage_logged(&config, &accounts, &[("lone", 2)], &limits).await;
+        assert_eq!(chosen, "lone");
+        let line = logged
+            .lines()
+            .find(|line| line.contains("cap_override"))
+            .unwrap_or_else(|| panic!("no logged cap_override: {logged:?}"));
+        assert!(
+            line.contains("WARN") && line.contains("account=lone"),
+            "{line}"
         );
     }
 }

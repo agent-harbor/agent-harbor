@@ -228,13 +228,15 @@ Measured on `pages-taskdetails--default` (viewport height 1000):
 ## 5. Colour and contrast (across regions)
 
 - **TDP-32** One calm background for the four regions
-  ([TDP-AREQ23](../../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-chat-feed-on-one-background)),
+  ([TDP-AREQ23](../../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-activity-feed-on-one-background)),
   separated by one 1 px border token that is visible (≥ 1.15:1) but quiet
   (≤ 1.6:1); tonal separation of a whole region is allowed only if the
   master brief adopts it for every page.
 - **TDP-33** Accent roles are page-wide and exclusive: brand (cyan dark /
   blue light) for selection, focus and primary actions; amber for questions;
-  green running; yellow waiting; red errors; orange active spend. No region
+  the semantic status tokens for states (`--status-active` running,
+  `--status-waiting` waiting, `--status-warning` stuck, `--status-error`
+  errors; Design-System.md → Status). No region
   uses an accent for another meaning (e.g. the title painted in brand cyan
   competes with the selected tab and the primary button).
 - **TDP-34** All text ≥ 4.5:1 and UI boundaries ≥ 3:1 in both themes (dark
@@ -254,7 +256,7 @@ Measured on `pages-taskdetails--default` (viewport height 1000):
 - **TDP-38** Page shortcuts (Next `Alt+]`, priority keys, `Ctrl+K`) do not
   fire while typing in an input or the terminal.
 - **TDP-39** Sidebar toggle, maximize and restore animate width ≤ 150 ms
-  (WHOME-AREQ3), instantly under `prefers-reduced-motion`; no infinite
+  (WHOME-AREQ3), instantly with motion off (Design-System.md § Motion); no infinite
   animation on an idle page or under the terminal
   ([PLB-AREQ9](../../WebUI-Task-Page-Load-Budget.md#plb-areq9-no-infinite-animation-runs-on-an-idle-page),
   [TDP-AREQ15](../../WebUI-Task-Details-Page.md#tdp-areq15-no-infinite-animation-runs-while-the-terminal-is-shown)).
@@ -395,15 +397,13 @@ renders it at 390×844 (an exception to the named sizes).
 The lead's older names map to current ids: `default-left-maximized` →
 `left-wide`; `default-right-maximized` / `files-wide` → `code-wide`;
 `files-wide-diff-only` → `code-wide-diff-only`; `one-agent-pill` …
-`six-agents-pill` → `one-agent` … `six-agents`. These have no current story:
+`six-agents-pill` → `one-agent` … `six-agents`; `default-strip-hover` →
+`shell-top-bar--strip-popup-moment`; `default-inbox-open` →
+`pages-taskdetails--inbox-list-open`; `search-open` →
+`shell-top-bar--search-completions`. These have no current story:
 
 - `pages-taskdetails--default-top` — the feed scrolled to its top, the
   STARTED event first (header model's starting-point event).
-- `pages-taskdetails--default-strip-hover` — the activity strip hovered with
-  its popup ([top-bar.md](top-bar.md)).
-- `pages-taskdetails--default-inbox-open` — the status bar's inbox list open
-  ([status-bar.md](status-bar.md)).
-- `pages-taskdetails--search-open` — the top bar search completion open.
 - `pages-taskdetails--loading` — every read pending: shell and skeletons
   (TDP-4, PLB-AREQ2).
 - `pages-taskdetails--sidebars-loading` — the centre loaded, both sidebars

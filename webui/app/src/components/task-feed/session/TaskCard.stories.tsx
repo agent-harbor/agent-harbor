@@ -16,7 +16,7 @@ import {
   type ResearchThread,
   type FeatureCatalogSummary,
   type MilestoneInfo,
-} from './TaskCard';
+} from '@agent-harbor/webui-shared/components/task-feed/session/TaskCard';
 
 export default {
   title: 'Task Feed/TaskCard',
@@ -30,7 +30,6 @@ export default {
   ],
   parameters: {
     layout: 'fullscreen',
-    backgrounds: { options: { dark: { name: 'dark', value: '#030712' } } },
   },
   globals: { backgrounds: { value: 'dark' } },
 } satisfies Meta<typeof TaskCard>;

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * THE command line of the activity feed (Agent-Activity-TUI-PRD "Unified
- * Command Display"; WebUI-PRD RAN card; feed-styles.md FST-B-32/33). Every
+ * Command Display"; WebUI-PRD RAN card; activity-feed-gui.md FST-B-32/33). Every
  * surface that draws a shell command — RanCard, the chat prototype, any
  * story — draws it through `CommandLine`; byte counts come from
  * `formatBytes` (lib/pipe-bytes.ts). A guard test
@@ -338,7 +338,7 @@ export function CommandLine(props: CommandLineProps): JSX.Element {
               text-xs font-medium
               text-cmd-stop bg-cmd-stop-bg border border-cmd-stop-border
               hover:text-cmd-fail
-              transition-colors duration-200
+              transition-colors duration-base
             `}
             title="Stop command"
             aria-label="Stop running command"
@@ -356,7 +356,7 @@ export function CommandLine(props: CommandLineProps): JSX.Element {
             e.stopPropagation();
             props.onStop?.();
           }}
-          class={`ml-1.5 px-1 text-cmd-stop hover:text-cmd-fail transition-colors duration-200 ${LINE_BUTTON}`}
+          class={`ml-1.5 px-1 text-cmd-stop hover:text-cmd-fail transition-colors duration-base ${LINE_BUTTON}`}
           title="Stop command"
           aria-label="Stop running command"
           data-testid="stop-button"

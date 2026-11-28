@@ -57,6 +57,11 @@ use tracing::{debug, info, warn};
 /// what `recording.ahr` may hold unflushed (one writer block, 256 KiB), so the
 /// recording and the resent bytes always meet.
 pub const RING_BYTES: usize = 1024 * 1024;
+/// The longest [`RecorderControlLink::send_exit_status`] waits for room in a
+/// full queue (`specs/CLI/session.md` SESSEND-AREQ1): the queue is full only
+/// while the link's writer is stuck on a task manager that stopped reading,
+/// and the recorder queues the child's exit status on its exit path.
+pub const RELIABLE_FRAME_QUEUE_WAIT: Duration = Duration::from_secs(5);
 /// Frames the recorder's main loop may queue ahead of the socket.
 pub const QUEUE_FRAMES: usize = 1024;
 /// Reconnect backoff bounds.
@@ -83,6 +88,11 @@ pub struct InboundRoutes {
     /// runner answers on this link with `UpgradePrepared`
     /// ([`RecorderControlLink::send_frame`]).
     pub prepare: mpsc::UnboundedSender<ah_core::task_manager_wire::PrepareUpgradePayload>,
+    /// `DeliverQuestionAnswer` (a human's) and `DeliverManagerQuestionAnswer`
+    /// (the Manager's): an answer for the parked native-TUI question, which
+    /// the record loop hands to its question pipe. The task manager sends
+    /// them here first, as it does `InjectInput`.
+    pub answer: mpsc::UnboundedSender<crate::record::QuestionAnswer>,
 }
 
 /// What identifies the recorder to the task manager.
@@ -160,10 +170,35 @@ impl RecorderControlLink {
         let _ = self.commands.try_send(Command::Frame(Box::new(frame)));
     }
 
-    /// Queue a frame that must not be dropped (the child's `ExitStatus`): it
-    /// waits for the next connection if there is none.
+    /// Queue a frame that must not be dropped: it waits for the next
+    /// connection if there is none.
     pub async fn send_frame(&self, frame: TaskManagerMessage) {
         let _ = self.commands.send(Command::Reliable(Box::new(frame))).await;
+    }
+
+    /// Queue the child's exit status, as [`Self::send_frame`] does, but wait
+    /// at most [`RELIABLE_FRAME_QUEUE_WAIT`] for room in the queue: the
+    /// recorder sends it on its exit path, which must not wait without a
+    /// bound (`specs/CLI/session.md` SESSEND-AREQ1). The queue stays full
+    /// only while the link's writer is stuck on a task manager that stopped
+    /// reading; the status is then dropped, and the session's terminal status
+    /// is recorded without it. Returns whether it was queued.
+    pub async fn send_exit_status(&self, exit_code: u32) -> bool {
+        let frame = Command::Reliable(Box::new(TaskManagerMessage::ExitStatus(exit_code)));
+        match self.commands.send_timeout(frame, RELIABLE_FRAME_QUEUE_WAIT).await {
+            Ok(()) => true,
+            // The link task has ended (the recorder is closing).
+            Err(mpsc::error::SendTimeoutError::Closed(_)) => false,
+            Err(mpsc::error::SendTimeoutError::Timeout(_)) => {
+                warn!(
+                    exit_code,
+                    wait_ms = RELIABLE_FRAME_QUEUE_WAIT.as_millis() as u64,
+                    "the task manager stopped reading this recorder's control link; its exit \
+                     status is not sent"
+                );
+                false
+            }
+        }
     }
 
     /// Deliver what is queued (within `timeout`) and close the connection.
@@ -324,8 +359,48 @@ impl Link {
     }
 
     /// Connect and register. `Ok(None)` is a refusal.
+    /// Connect and register on the task manager: on the socket the recorder
+    /// was handed, or, for an `AH_HOME` daemon's `run/` socket that does not
+    /// answer the registration in time, on the transition path a daemon that
+    /// predates `run/` serves (`specs/Auto-Daemonization.md` AD-AREQ10). The
+    /// registration's verdict is the answer waited for: a `run/` socket that
+    /// listens with nobody accepting completes the connect and never answers.
     async fn connect(&mut self) -> std::io::Result<Option<Halves>> {
-        let stream = connect_trusted(&self.config.socket).await.inspect_err(|error| {
+        let candidates =
+            ah_core::task_manager_wire::task_manager_socket_fallbacks(&self.config.socket);
+        let (last, earlier) = candidates.split_last().expect("at least the handed socket");
+        for candidate in earlier {
+            match tokio::time::timeout(
+                ah_core::task_manager_wire::TASK_MANAGER_CANDIDATE_PROBE_TIMEOUT
+                    .min(VERDICT_TIMEOUT),
+                self.connect_to(candidate, VERDICT_TIMEOUT),
+            )
+            .await
+            {
+                Ok(Ok(registered)) => return Ok(registered),
+                Ok(Err(error)) => debug!(
+                    session_id = %self.config.session_id,
+                    socket = %candidate.display(),
+                    %error,
+                    "task-manager socket unavailable; trying the next"
+                ),
+                Err(_) => debug!(
+                    session_id = %self.config.session_id,
+                    socket = %candidate.display(),
+                    "task-manager socket did not answer in time; trying the next"
+                ),
+            }
+        }
+        let last = last.clone();
+        self.connect_to(&last, VERDICT_TIMEOUT).await
+    }
+
+    async fn connect_to(
+        &mut self,
+        socket: &std::path::Path,
+        verdict_timeout: std::time::Duration,
+    ) -> std::io::Result<Option<Halves>> {
+        let stream = connect_trusted(socket).await.inspect_err(|error| {
             if error.kind() == std::io::ErrorKind::PermissionDenied {
                 warn!(session_id = %self.config.session_id, %error, "not registering with an untrusted listener");
             }
@@ -339,7 +414,7 @@ impl Link {
         .write_to(&mut writer)
         .await?;
         let verdict =
-            tokio::time::timeout(VERDICT_TIMEOUT, TaskManagerMessage::read_from(&mut reader))
+            tokio::time::timeout(verdict_timeout, TaskManagerMessage::read_from(&mut reader))
                 .await
                 .map_err(|_| {
                     std::io::Error::new(
@@ -484,9 +559,15 @@ async fn read_inbound(
             Ok(TaskManagerMessage::PrepareUpgrade(request)) => {
                 let _ = routes.prepare.send(request);
             }
-            // `SendPrompt` belongs to an ACP launcher's prompt subscription and
-            // `DeliverQuestionAnswer` to the session socket; nothing else is
-            // addressed to a recorder.
+            Ok(TaskManagerMessage::DeliverQuestionAnswer(bytes)) => {
+                let _ = routes.answer.send((ah_rest_api_contract::SessionDeliverer::Human, bytes));
+            }
+            Ok(TaskManagerMessage::DeliverManagerQuestionAnswer(bytes)) => {
+                let _ =
+                    routes.answer.send((ah_rest_api_contract::SessionDeliverer::Manager, bytes));
+            }
+            // `SendPrompt` belongs to an ACP launcher's prompt subscription;
+            // nothing else is addressed to a recorder.
             Ok(other) => {
                 debug!(session_id = %session_id, frame = ?other, "ignoring a control frame not addressed to the recorder");
             }
@@ -519,12 +600,15 @@ mod tests {
         let (signal, signal_rx) = mpsc::unbounded_channel();
         let (resize, resize_rx) = mpsc::unbounded_channel();
         let (prepare, prepare_rx) = mpsc::unbounded_channel();
+        // A test that reads answers installs its own sender.
+        let (answer, _) = mpsc::unbounded_channel();
         (
             InboundRoutes {
                 inject,
                 signal,
                 resize,
                 prepare,
+                answer,
             },
             inject_rx,
             signal_rx,
@@ -566,6 +650,124 @@ mod tests {
         .await
         .expect("a frame in time")
         .expect("read frame")
+    }
+
+    /// `specs/Auto-Daemonization.md` AD-AREQ10: a recorder handed an `AH_HOME`
+    /// daemon's `$AH_HOME/run/task-manager/task-manager.sock` registers on the transition
+    /// path `$AH_HOME/task-manager.sock` when `run/` does not answer: with no
+    /// `run/` socket (a daemon that predates `run/`), and with a `run/` socket
+    /// that listens but is never accepted on (one an in-place exec passed to
+    /// an image that did not take it), within the probe budget rather than
+    /// the registration's 10 s.
+    ///
+    /// Real sockets; the "daemon" is this test answering the registration, as
+    /// the other tests here do. `AH_HOME` is set for the duration (serialized
+    /// with every test that sets the environment).
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn a_recorder_handed_run_registers_on_the_transition_path_of_an_older_daemon() {
+        let ah_home = tempfile::tempdir_in("/tmp").expect("tempdir");
+        let layout = ah_core::task_manager_wire::AhHomeTaskManagerSockets::of(ah_home.path());
+        let saved: Vec<_> = ["AH_HOME", "AH_SOCKET_DIR"]
+            .iter()
+            .map(|name| (*name, std::env::var_os(name)))
+            .collect();
+        std::env::set_var("AH_HOME", ah_home.path());
+        std::env::remove_var("AH_SOCKET_DIR");
+        let restore = || {
+            for (name, value) in &saved {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        };
+
+        let mut legacy =
+            ah_core::task_manager_ipc::IpcListener::bind(&layout.legacy).expect("bind legacy");
+        let spawn = |session: &str| {
+            let (routes, _inject_rx, _signal_rx, _resize_rx, _prepare_rx) = routes();
+            RecorderControlLink::spawn(
+                LinkConfig {
+                    socket: layout.run.clone(),
+                    session_id: session.into(),
+                    session_socket: None,
+                    capability: RecorderControlCapability::mint(),
+                    start_offset: 0,
+                    initial_size: None,
+                },
+                routes,
+            )
+        };
+
+        // No run/ socket at all.
+        let _first = spawn("ses-older-daemon");
+        let (_stream, payload) = accept_registration(&mut legacy, RECORDER_CONTROL_ACCEPTED).await;
+        assert_eq!(payload.session_id, b"ses-older-daemon".to_vec());
+
+        // A run/ socket nobody accepts on.
+        std::fs::create_dir_all(layout.run.parent().expect("run/")).expect("run/");
+        let _unaccepted =
+            ah_core::task_manager_ipc::IpcListener::bind(&layout.run).expect("bind run/");
+        let started = std::time::Instant::now();
+        let _second = spawn("ses-unaccepted-run");
+        let (_stream, payload) = accept_registration(&mut legacy, RECORDER_CONTROL_ACCEPTED).await;
+        let took = started.elapsed();
+        restore();
+        assert_eq!(payload.session_id, b"ses-unaccepted-run".to_vec());
+        assert!(
+            took < VERDICT_TIMEOUT,
+            "fell back within the probe budget, not the registration's: {took:?}"
+        );
+    }
+
+    /// An answer for the parked native-TUI question reaches the record loop
+    /// over the control connection, tagged with who gave it: the task
+    /// manager sends the Manager's answer here first, as it does terminal
+    /// input (`specs/Agent-Question-Automation.md` § Delivering to a held
+    /// question).
+    #[tokio::test]
+    async fn the_link_routes_question_answers_with_who_gave_them() {
+        use ah_rest_api_contract::SessionDeliverer;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("tm.sock");
+        let (mut routes, _inject_rx, _signal_rx, _resize_rx, _prepare_rx) = routes();
+        let (answer, mut answer_rx) = mpsc::unbounded_channel();
+        routes.answer = answer;
+
+        let mut listener = ah_core::task_manager_ipc::IpcListener::bind(&socket).expect("bind");
+        let _link = RecorderControlLink::spawn(
+            LinkConfig {
+                socket: socket.clone(),
+                session_id: "ses-answers".into(),
+                session_socket: None,
+                capability: RecorderControlCapability::mint(),
+                start_offset: 0,
+                initial_size: None,
+            },
+            routes,
+        );
+        let (mut stream, _) = accept_registration(&mut listener, RECORDER_CONTROL_ACCEPTED).await;
+        TaskManagerMessage::DeliverManagerQuestionAnswer(b"JWT".to_vec())
+            .write_to(&mut stream)
+            .await
+            .expect("send the Manager's answer");
+        TaskManagerMessage::DeliverQuestionAnswer(b"Sessions".to_vec())
+            .write_to(&mut stream)
+            .await
+            .expect("send a human answer");
+
+        for expected in [
+            (SessionDeliverer::Manager, b"JWT".to_vec()),
+            (SessionDeliverer::Human, b"Sessions".to_vec()),
+        ] {
+            let answer = tokio::time::timeout(Duration::from_secs(10), answer_rx.recv())
+                .await
+                .expect("an answer in time")
+                .expect("the answer route is open");
+            assert_eq!(answer, expected);
+        }
     }
 
     /// The link survives the task manager going away: it reconnects to the
@@ -735,6 +937,64 @@ mod tests {
             TaskManagerMessage::PtyData(b"served".to_vec())
         );
         refused.close(Duration::from_secs(5)).await;
+    }
+
+    /// AH-EXIT-HANG (`specs/CLI/session.md` SESSEND-AREQ1): a task manager
+    /// that accepts the recorder and then stops reading wedges the link's
+    /// writer, and the queue fills behind it. Queuing the child's exit status,
+    /// which the recorder does on its exit path, must still return within
+    /// [`RELIABLE_FRAME_QUEUE_WAIT`] instead of waiting for a reader that
+    /// never comes. On the unbounded queue wait (`send_frame`, which the
+    /// recorder used here before) this test fails by its own timeout.
+    #[tokio::test]
+    async fn queuing_the_exit_status_behind_a_task_manager_that_stopped_reading_is_bounded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("tm.sock");
+        let (routes, _inject_rx, _signal_rx, _resize_rx, _prepare_rx) = routes();
+        let mut listener = ah_core::task_manager_ipc::IpcListener::bind(&socket).expect("bind");
+        let link = RecorderControlLink::spawn(
+            LinkConfig {
+                socket: socket.clone(),
+                session_id: "ses-wedged".into(),
+                session_socket: None,
+                capability: RecorderControlCapability::mint(),
+                start_offset: 0,
+                initial_size: None,
+            },
+            routes,
+        );
+        // Accepted, then never read again: the socket buffer fills, the
+        // writer blocks in its write, and the queue fills behind it.
+        let (_never_read, _) = accept_registration(&mut listener, RECORDER_CONTROL_ACCEPTED).await;
+        let chunk = vec![b'x'; 16 * 1024];
+        let mut offset = 0u64;
+        for _ in 0..(QUEUE_FRAMES * 2) {
+            link.forward_pty(offset, &chunk);
+            offset += chunk.len() as u64;
+            tokio::task::yield_now().await;
+        }
+        let started = std::time::Instant::now();
+        let queued = tokio::time::timeout(Duration::from_secs(30), link.send_exit_status(0)).await;
+        let waited = started.elapsed();
+        let queued = queued.unwrap_or_else(|_| {
+            panic!("queuing the exit status waited {waited:?} behind a wedged task manager")
+        });
+        assert!(
+            waited < RELIABLE_FRAME_QUEUE_WAIT + Duration::from_secs(3),
+            "queuing the exit status waited {waited:?}"
+        );
+        // Vacuity: the queue really was full, so the bound is what ended the
+        // wait, not room in the queue.
+        assert!(
+            !queued,
+            "the exit status was queued: the queue never filled"
+        );
+        assert!(
+            waited + Duration::from_millis(500) >= RELIABLE_FRAME_QUEUE_WAIT,
+            "the exit status gave up after {waited:?}, before its bound"
+        );
+        // The link task is wedged in its write too; close gives up on it.
+        link.close(Duration::from_millis(100)).await;
     }
 
     /// W1 host review of 68cdafdf8, item 2: a process inside the default

@@ -9,10 +9,16 @@
  * credential status (`GET /api/v1/extensions/{name}/credential-status`,
  * `specs/REST-Service/API.md` §"Extensions") into the vault credential health
  * badge a connector card shows — `Connected`, `Token Expired` or
- * `Needs Setup` — and one row per declared credential. The rules are the
- * spec's, first that applies:
+ * `Needs Setup` — and one row per declared credential. The answer lists the
+ * session credentials and then the executor credentials, each with its
+ * `role` (the operator's ruling of 2026-11-23 on M4's QuickBooks
+ * credential-card question), and every rule applies to both roles: a missing
+ * executor credential is `Needs Setup`, because every approved write-gated
+ * call would fail at execution. An entry without `role`, from a server that
+ * predates it, is a session credential. The rules are the spec's, first that
+ * applies:
  *
- * 1. no declared credential: no badge;
+ * 1. no declared credential of either role: no badge;
  * 2. a vault the server cannot read, or a failed request: no badge, and the
  *    reason;
  * 3. a credential missing, ambiguous, or sealed but released to no host:
@@ -26,6 +32,7 @@
  */
 
 import type {
+  DeclaredCredentialRole,
   DeclaredCredentialStatus,
   ExtensionCredentialStatusResponse,
 } from '@agent-harbor/rest-client';
@@ -33,9 +40,16 @@ import type {
 /** The three badges of the spec. */
 export type CredentialHealthBadge = 'Connected' | 'Token Expired' | 'Needs Setup';
 
+/** The role of a status entry: `session` when an older server sent none. */
+export function credentialRole(credential: DeclaredCredentialStatus): DeclaredCredentialRole {
+  return credential.role ?? 'session';
+}
+
 /** One declared credential as the card lists it. */
 export interface CredentialRow {
   name: string;
+  /** Who uses it; `session` for an entry an older server sent without one. */
+  role: DeclaredCredentialRole;
   kind: string;
   state: DeclaredCredentialStatus['state'];
   /** The vault service of the sealed entry. */
@@ -84,6 +98,7 @@ export function credentialRow(credential: DeclaredCredentialStatus): CredentialR
   const expiresAt = credential.oauth?.expiresAt;
   return {
     name: credential.name,
+    role: credentialRole(credential),
     kind: credential.kind,
     state: credential.state,
     service: credential.service,
@@ -93,7 +108,7 @@ export function credentialRow(credential: DeclaredCredentialStatus): CredentialR
   };
 }
 
-/** Whether a declared credential needs setting up (rule 3). */
+/** Whether a declared credential, of either role, needs setting up (rule 3). */
 function needsSetup(credential: DeclaredCredentialStatus): boolean {
   if (credential.state === 'missing' || credential.state === 'ambiguous') return true;
   if (credential.state !== 'sealed') return true;

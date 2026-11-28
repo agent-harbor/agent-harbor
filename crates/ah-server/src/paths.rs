@@ -227,6 +227,34 @@ pub fn control_socket_path_from_env_or_default() -> PathBuf {
         .unwrap_or_else(|_| default_control_socket_path())
 }
 
+/// The Background Process's (`ah-background`) instance lock: the file whose
+/// lock makes one process the resident launcher.
+///
+/// `AH_BACKGROUND_INSTANCE_LOCK` names it; otherwise it sits beside the
+/// daemon's PID file (`AH_DAEMON_PID_FILE`, or the default), so a redirected
+/// daemon state directory redirects the Background Process with it. One
+/// definition for the process that takes the lock and the `ah` commands that
+/// look for it.
+pub fn background_instance_lock_path() -> PathBuf {
+    non_empty_env_path("AH_BACKGROUND_INSTANCE_LOCK").unwrap_or_else(|| {
+        non_empty_env_path("AH_DAEMON_PID_FILE")
+            .unwrap_or_else(default_pid_file_path)
+            .with_file_name("ah-background.lock")
+    })
+}
+
+/// The Background Process's launcher control endpoint, which
+/// `ah server show-launcher` connects to: `AH_BACKGROUND_LAUNCHER_SOCK`, or
+/// `ah-background.sock` beside [`background_instance_lock_path`].
+pub fn background_launcher_socket_path() -> PathBuf {
+    non_empty_env_path("AH_BACKGROUND_LAUNCHER_SOCK")
+        .unwrap_or_else(|| background_instance_lock_path().with_file_name("ah-background.sock"))
+}
+
+fn non_empty_env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from)
+}
+
 /// Ensure the parent directory of `path` exists with `0o700` permissions on
 /// Unix. Mirrors `ah_acp_bridge::ensure_uds_parent`. Errors are returned for
 /// directory creation failures; permission tightening is best-effort.

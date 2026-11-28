@@ -94,6 +94,21 @@ impl RecordedLifecycle {
         }
     }
 
+    /// Fold one agent-event record of the recording, in recording order:
+    /// `tag` is its `event_kind_tag`, `payload` its JSON. Only status,
+    /// orchestration and exit-log records are decoded: tool output, however
+    /// large, is skipped.
+    pub fn observe_record(&mut self, tag: u8, payload: &[u8], pending_mark: &mut Option<u64>) {
+        let decode = tag == EVENT_TAG_SESSION_INFO
+            || (tag == EVENT_TAG_AGENT_MESSAGE
+                && EXIT_LOG_PREFIXES.iter().any(|prefix| contains(payload, prefix)));
+        if decode {
+            if let Ok(event) = serde_json::from_slice::<SessionEvent>(payload) {
+                self.observe(&event, pending_mark);
+            }
+        }
+    }
+
     /// The lifecycle `events` describe.
     pub fn from_events<'a>(events: impl IntoIterator<Item = &'a SessionEvent>) -> Self {
         let mut lifecycle = Self::default();
@@ -116,14 +131,7 @@ impl RecordedLifecycle {
         let mut pending = None;
         reader
             .visit_agent_event_records(|_ts, _idx, tag, payload| {
-                let decode = tag == EVENT_TAG_SESSION_INFO
-                    || (tag == EVENT_TAG_AGENT_MESSAGE
-                        && EXIT_LOG_PREFIXES.iter().any(|prefix| contains(payload, prefix)));
-                if decode {
-                    if let Ok(event) = serde_json::from_slice::<SessionEvent>(payload) {
-                        lifecycle.observe(&event, &mut pending);
-                    }
-                }
+                lifecycle.observe_record(tag, payload, &mut pending);
                 Ok(())
             })
             .with_context(|| format!("reading {}", events_ahr.display()))?;
@@ -184,10 +192,12 @@ pub fn recording_awaits_its_recorder(recordings_dir: &Path, session_id: &str) ->
 /// session that ended long ago.
 ///
 /// A direct session (another machine registered it here and uploads its
-/// recording; [`ah_local_db::DirectSessions`]) is never spared: it has no
-/// recorder on this machine, the aggregator never decides it, and a spared
-/// row would stay `running` however long its origin is gone. It is
-/// interrupted as it was stopped before adoption existed; a live origin registers it again.
+/// recording; [`ah_local_db::DirectSessions`]) is never interrupted, with or
+/// without `recordings_dir`: its recorder runs on its origin, which decides
+/// how it stands and registers it again on its new connection, with the
+/// status it has there. A restart of this server stops none of them
+/// (operator decision of 2026-11-26, `specs/Auto-Daemonization.md`
+/// § Foreground reconnection, "Adoption", step 1).
 pub async fn interrupt_persisted_running_sessions(
     pool: &ah_local_db::AnyPool,
     tenant: &ah_local_db::TenantContext,
@@ -197,11 +207,10 @@ pub async fn interrupt_persisted_running_sessions(
 ) -> ah_local_db::Result<Vec<String>> {
     let sessions = ah_local_db::SessionStore::new(pool, tenant);
     let mut spared = live_runner_sessions.clone();
+    spared.extend(ah_local_db::DirectSessions::all_session_ids(pool).await?);
     if let Some(recordings_dir) = recordings_dir {
-        let direct: HashSet<String> =
-            ah_local_db::DirectSessions::all_session_ids(pool).await?.into_iter().collect();
         for row in sessions.list_by_status("running").await? {
-            if !direct.contains(&row.id) && recording_awaits_its_recorder(recordings_dir, &row.id) {
+            if !spared.contains(&row.id) && recording_awaits_its_recorder(recordings_dir, &row.id) {
                 spared.insert(row.id);
             }
         }

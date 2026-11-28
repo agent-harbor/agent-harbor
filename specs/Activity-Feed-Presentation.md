@@ -50,8 +50,8 @@ Expansion is local: it changes one group, not the style. A fuller GUI style
 **Amended (operator, 2026-11-23): details and raw events only in LLM.**
 The operator, verbatim: "The information that's currently displayed in
 DETAILS and RAW EVENTS should really be accessible only through the RAW LLM
-interface". The feed-styles prototype's expansion ladder (its FST-24, on the
-design branch) stepped an entry through rest, open, **details** (the facts
+interface". The feed's former prototype's expansion ladder (FST-24,
+[activity-feed-gui.md](Design-System/WebUI/activity-feed-gui.md)) stepped an entry through rest, open, **details** (the facts
 panel) and **raw** (the wire events as JSON). In the feed the ladder now has
 two steps:
 
@@ -176,10 +176,11 @@ Its default is Compact (default; the operator may revise).
 | Full      | technical events inline as quiet rows; full outputs                                                                                                                                                                      |
 
 - **Where the knob is.**
-  - In the WebUI, the knob is the `[GUI [E]]` control: a tinted box with
-    the style's initial nested in the view switch's **GUI** choice, which
+  - In the WebUI, the knob is the `[[E] GUI]` control: a tinted box with
+    the style's initial nested in the view switch's **GUI** choice, in
+    front of the label, which
     opens the GUI style menu
-    ([Executive-Turn-Summary.md → ETS-AREQ2](Executive-Turn-Summary.md#ets-areq2-the-gui-e-control)).
+    ([Executive-Turn-Summary.md → ETS-AREQ2](Executive-Turn-Summary.md#ets-areq2-the-e-gui-control)).
     It replaces the level glyph of the operator's 2026-11-21 amendment ("I
     think the verbosity picker can be shown as a popup menu that can be
     opened by clicking at appropriate control/symbol within the GUI
@@ -306,6 +307,10 @@ they expand as a hex dump plus text column."
   agent run without the command-trace shim), the stages are parsed from the
   command and are not buttons, no byte counters are drawn, and one quiet
   line says `stage results not recorded`, as the prototype's FST-28 says.
+  The per-stage records come from the `tool_result`'s `pipeline_stages`, which
+  the command tracer fills ([Command-Execution-Tracing.md CET-AREQ2 – CET-AREQ7](Command-Execution-Tracing.md#pipeline-byte-counts),
+  proposed 2026-11-24; nothing fills it yet, so every pipeline is drawn from
+  its parsed stages today).
 - **Keyboard.** The stages and counters are in the tab order; Enter or
   Space toggles; Escape closes the panel that holds focus.
 - _Observed by:_ a component test over a synthetic four-stage pipeline with

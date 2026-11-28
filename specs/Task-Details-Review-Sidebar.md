@@ -212,6 +212,12 @@ sampled from the spec repositories (operator, 2026-11-18: "Aren't AREQs
 typically shorter? You can sample some real AREQs from our spec repos for
 reference.").
 
+☐ Extended (operator, 2026-11-24): a spec file whose format has a
+structure of its own (a feature catalog, a milestones file) opens in the
+Specs tab in a specialized renderer, with the source and the diff one switch
+away. [Specialized-Spec-Renderers.md](Specialized-Spec-Renderers.md) defines
+the detection, the registry, the views and each renderer.
+
 ### RS-AREQ10: The scope follows the page: branches for the Manager, milestones or commits for a branch
 
 - **The main Manager conversation** (the root Manager session has no branch;
@@ -255,6 +261,11 @@ Zahary Karadjov.) Approve records the approval at once,
 puts the AREQ in the undelivered inventory and writes its spec edit as edited;
 the effects, and how the edit lands, are specified in
 [Manager-Agent.md → Approving, rewording and rejecting](Manager-Agent.md#approving-rewording-and-rejecting).
+Approve, Reject and the inline edit are UI actions
+([UI-Actions-On-Session-Files.md](UI-Actions-On-Session-Files.md), 2026-11-25):
+applied by the executor of the session that holds the card, with the card as the
+operator read it as the expected value; a conflict or an unreachable session is
+shown on the card, and nothing is queued.
 A card already approved keeps RS-AREQ4's **Undo / Revert** and **Request
 Changes**; an agent-added card also offers Approve, which confirms it
 (FM-AREQ50). The card shows the conversation the AREQ came from and links to

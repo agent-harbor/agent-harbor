@@ -1978,7 +1978,16 @@ waits also have deadlines. No inspection locks or manifests are
 created in the workspace. Obsolete `.ah/session-git` artifacts are removed without
 reading or locking them; they are never imported as trusted endpoints.
 
-Private Git refs retain the objects, but are not the source of truth. Before
+Private Git refs retain the objects, but are not the source of truth. Each
+repository's refs are named for the session and for the repository's path in
+the workspace. Linked worktrees of one repository share a ref store, and a
+workspace often holds several (sibling workspaces). A name shared by every
+repository made two worktrees pin the same ref: pinned at once, one failed on
+the other's ref lock; pinned in turn, the second replaced the first's
+targets (pin 25.1 trial). Refs recorded under the old shared name are still
+verified and removed. A repository that cannot be pinned is logged and
+skipped: the others are pinned, the end is still recorded, and that
+repository reads as unavailable. Before
 inspection, their targets must match the host-stored tree ids. Replacement refs
 are disabled. Missing or altered refs/objects produce an explicit inspection
 error, never a successful empty diff. Session deletion removes the host record
@@ -1993,7 +2002,16 @@ so it costs about what `git status` costs in each repository plus hashing the
 files that differ from the index, never a read of every file. Untracked files
 that no ignore rule covers differ from the index too, so each one is read. The
 repositories are found and captured several at a time (at most eight), never
-one after another.
+one after another. This holds at the session's end too: its capture, the
+pinning of its objects and its badge attribution each go through the
+repositories several at a time. Pinning takes one Git command per repository.
+
+At the end, a repository in which nothing changed since launch costs about a
+`git status`. Every file it lists matches its launch fingerprint, and every
+file of its launch tree is still there. Its end is then its launch tree, and
+no index or tree is written for it. This is the common case in a workspace of
+many repositories (in the pin 25 trial, 286 repositories, most of them
+untouched).
 
 **Launch wait.** A foreground `ah <agent>` launch waits for the baseline before
 it starts the agent, but only for the **launch wait**: 5 s by default, set by
@@ -2025,16 +2043,24 @@ launching process:
     session's diff.
   - Commits the agent made before its ref tips were read count as existing
     history, so they are not attributed to the session.
-  - Such a capture takes no blobs from the user's index, which the agent can
-    already write; it re-reads every file.
+  - The agent can already write the user's index, so such a capture takes
+    blobs from it only when the index file last changed (its inode change
+    time, which a process cannot set back) at least a second before the
+    launch let the agent start, and is unchanged once listed. Otherwise it
+    re-reads every file. A capture that re-read every file made the
+    first minutes of a launch in a workspace of hundreds of repositories,
+    where finding them alone outlasts the wait, re-hash every file
+    (349 k files and about three minutes of CPU on bare-004, 2026-11-25).
   - Repositories captured within the wait are not affected.
 - **Logging.** The launch logs that it stopped waiting. The capture's summary
   counts the repositories captured after launch.
 - **The session's end.** The launch's own end waits for the capture first, then
-  captures the end against the complete baseline. While it waits it logs that,
-  and tells the operator on stderr why the command has not returned. This
-  includes an end the operator asked for (`ah session stop`): the stop keeps
-  its status, and the launch still finishes the capture and records the end.
+  captures the end against the complete baseline. Both waits are bounded
+  (SESSEND-AREQ1, "Bounded exit" below). While it waits it logs that, and
+  tells the operator on stderr why the command has not returned and for how
+  long it will wait at most. This includes an end the operator asked for
+  (`ah session stop`): the stop keeps its status, and the launch still
+  finishes the capture and records the end within the same bound.
 - **An end from another process.** Ending the session from any other process
   while the capture still runs, or after it was interrupted, records no end.
   The attempt fails with that reason instead of finalizing an empty baseline.
@@ -2042,6 +2068,95 @@ launching process:
   pid (`kill(pid, 0)` on Unix, `GetExitCodeProcess` on Windows). A pid the
   system has reused for another process reads as alive, so in that rare case
   the session keeps answering `503` until that process ends too.
+
+#### SESSEND-AREQ1: A session's end never waits without a bound `[status:implemented]`
+
+Operator requirement (2026-11-23, AH-EXIT-HANG), authoritative: the wrapper's
+exit path must never wait unboundedly. Every wait on the baseline finish, and
+on every other step of exit and finalization, has a bound. When the bound
+runs out, the wrapper logs what it was waiting for, skips or abandons that
+step, still records what it can, and exits.
+
+_Why:_ an `ah claude` wrapper on a workspace of many repositories printed
+"finishing this session's Git baseline" and then did not return for over an
+hour after its agent exited. That blocked the pane's relaunch. Its end capture
+went through the repositories one after another, with no limit on the whole.
+_Observed by:_ `session_git_end_waits_for_a_hung_launch_baseline_at_most_the_end_bound`,
+`session_git_end_tells_a_running_launch_baseline_to_stop_at_the_end_bound`,
+`session_git_end_capture_stops_at_the_end_bound_and_records_what_it_captured`,
+`session_git_end_that_captured_nothing_within_the_end_bound_is_not_finalized`,
+`session_git_end_is_woken_when_the_launch_baseline_producer_dies`,
+`queuing_the_exit_status_behind_a_task_manager_that_stopped_reading_is_bounded`,
+`session_git_end_of_many_slow_repositories_fits_the_end_bound`,
+`session_git_end_whose_attribution_outruns_the_end_bound_is_still_recorded`.
+
+**Bounded exit** (serves SESSEND-AREQ1). The Git finalization at a session's
+end has a single bound, the **end bound**. That finalization is: finishing the
+launch baseline, capturing the end, pinning its objects, and attributing its
+commits. The end bound is 120 s by default, set by
+`AH_SESSION_END_GIT_TIMEOUT_MS` in milliseconds. A value that is not a number
+is reported and the default is used. `0` abandons at once whatever the
+finalization would still have waited for.
+
+- **Deadline.** The bound starts when the finalization does. Every step that
+  remains when the deadline passes is told to stop. The finalization then
+  waits for that step at most a **grace**, the end bound or 10 s, whichever
+  is smaller. After that it stops waiting.
+- **Stopping.** Capture work stops between files and between Git commands. A
+  single Git command of the capture or of pinning is already limited by its
+  own deadline (30 s). So a step that was told to stop ends within one Git
+  command, even if the finalization has stopped waiting for it. Badge
+  attribution stops between repositories, but its own Git commands do not
+  have a deadline yet (see
+  [the tracking issue](../../issues/2026-11-24-badge-attribution-git-commands-have-no-deadline-and-can-hold-the-wrappers-exit.org)).
+- **Leaving the process.** `ah` waits at most 60 s at exit for blocking work
+  that is still running once its command has returned. It then exits without
+  that work and logs that it did. Work that stops when told stops well within
+  that time. The 60 s covers what no step can be told: a Git command without
+  a deadline.
+- **An abandoned baseline.** A launch baseline still being captured at the
+  deadline is recorded as failed. Its reason says that the session's end
+  abandoned it, and after how long. The launch records this itself, whether
+  or not the capture stopped within the grace. The end is then not recorded,
+  as for any baseline that is not complete.
+- **An abandoned end capture.** Each repository whose end was captured before
+  the deadline is recorded. Each remaining repository carries a capture error
+  saying that it was abandoned at the end bound. The inspection is finalized
+  with both. The session's diff then reports the abandoned repositories as
+  not captured, as it does for any capture failure. If the deadline passes
+  before any repository was captured, no end is recorded, and a later end
+  (the daemon's) can still record all of it. Pinning and badge attribution of
+  the captured end run within the grace after the deadline. They stop when
+  the grace runs out, and say so in the log. A repository whose objects were
+  not pinned reads later as unavailable, never as an empty diff. Attribution
+  that runs out does not undo the end: the end stays recorded and pinned,
+  and only the session's badge attribution is missing. (In the pin 25 trial,
+  an attribution that ran past the grace failed the whole end, and the
+  operator saw "could not freeze the session's Git diff".)
+- **Only the launching process.** The end bound applies to the end that the
+  launching process records on its way out. The daemon's own recording of a
+  session's end is on no process's exit path, so it still captures the whole
+  end.
+- **Operator messages.** Before it waits for the launch baseline, the launch
+  says on stderr that it is finishing the baseline and the longest it will
+  wait. An end capture that has not finished within 2 s says that it is
+  recording the session's Git changes and how much longer it will wait at
+  most. A quick end says nothing. When a step is abandoned, the launch says
+  which step and after how long. For the end capture it also says how many
+  repositories were not captured, names the first five, and says that the
+  others are recorded. An abandoned attribution says that the session's Git
+  changes are recorded. The log also names the five slowest repositories of
+  the end and how long each took.
+- **A producer that dies.** If the producer of a wait dies, the wait ends at
+  once with the producer's failure. It does not wait for the deadline. A
+  panicking capture is one case, a failed publication another.
+- **Everything else is still recorded.** The session's terminal status and the
+  rest of the exit run whether or not the Git finalization was abandoned.
+- **The exit status for the task manager.** On its exit path the recorder
+  queues the child's exit status for the task manager over its control link.
+  It waits at most 5 s for room in that queue. The queue stays full only when
+  the task manager has stopped reading. In that case the frame is dropped
+  with a warning, and the session's terminal status is still recorded.
 
 At launch the agent has not run, so the user's index is not
 agent-written: a file whose current stat data (mtime, ctime, inode, owner and
@@ -2272,6 +2387,23 @@ When branching or forking an `agent_native` session discovered via federated sea
 `ah session attach <SESSION_ID>` and `ah session run <SESSION_ID> <PROCESS>` are
 local-only ideas tied to a terminal multiplexer or namespace launcher. They do
 not currently have REST endpoints or implemented top-level CLI commands.
+
+### ah session contract
+
+```
+ah session contract <SESSION_ID> [--remote-server <URL>] [--json]
+```
+
+Prints the execution contract a session launched under, read from
+`GET /api/v1/sessions/{id}/execution-contract`: its identity and digest, then,
+for a session started from a named starting point, its **contraction record**
+([Named Starting Points](../Named-Starting-Points.md#eligibility-at-admission-nsp5)):
+the starting point and cache mode, each removed repository with the reason
+admission removed it (`removed <repo>: <reason>`), the remaining repositories,
+the removed or rebuilt cache artifacts and the summary reason, or
+`full selection: nothing removed`. The lines are
+`ContractContraction::display_lines`, the same text the TUI and WebUI session
+views show. `--json` prints the whole contract record.
 
 ### Planned Changes: Session Names, Descriptions, and Questions
 

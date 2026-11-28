@@ -11,8 +11,8 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { render, screen, cleanup, fireEvent } from '@solidjs/testing-library';
 
-import { ContextFilesPanel } from '../ContextFilesPanel';
-import type { ContextFilesGrouped } from '~/viewmodel/context-files-vm';
+import { ContextFilesPanel } from '@agent-harbor/webui-shared/components/task-details/ContextFilesPanel';
+import type { ContextFilesGrouped } from '@agent-harbor/webui-shared/viewmodel/context-files-vm';
 
 describe('ContextFilesPanel', () => {
   afterEach(() => {
@@ -58,10 +58,10 @@ describe('ContextFilesPanel', () => {
       expect(screen.getByText('No files')).toBeTruthy();
     });
 
-    it('shows count badge when files exist', () => {
+    it('shows the count once, as "N files", when files exist', () => {
       render(() => <ContextFilesPanel grouped={populatedGrouped} totalCount={5} />);
 
-      expect(screen.getByText('5')).toBeTruthy();
+      expect(screen.queryByText('5')).toBeNull();
       expect(screen.getByText('5 files')).toBeTruthy();
     });
 

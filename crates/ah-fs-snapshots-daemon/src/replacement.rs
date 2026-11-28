@@ -16,6 +16,9 @@
 //! This module holds the pieces that do not depend on the server loop:
 //!
 //! - [`ReplacementRequest`], the flag SIGHUP sets and the server loop reads;
+//! - [`ReplacementReporter`], [`ReplacementStatus`] and the status file, how
+//!   a request that live work holds past `--replacement-deadline` is reported
+//!   (the "Deadline" rule);
 //! - [`validate_replace_via`], the trust check on `--replace-via`;
 //! - [`adopt_inherited_listener`], the next image's intake of the listener;
 //! - [`prepare_descriptors`], [`restore_listener`], [`reexec_environment`],
@@ -25,13 +28,17 @@
 //! re-exec". The OpenRC side is `packaging/openrc/ah-fs-snapshots-daemon`.
 
 use std::ffi::{OsStr, OsString};
-use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+// `FromRawFd` serves `adopt_inherited_listener` and the tests, both Linux only.
+#[cfg(target_os = "linux")]
+use std::os::fd::FromRawFd;
+use std::os::fd::{OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
+use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
 /// Names the inherited listening descriptor to the next image.
@@ -46,6 +53,26 @@ pub const REPLACED_VERSION_ENV: &str = "AH_FS_SNAPSHOTS_DAEMON_REPLACED_VERSION"
 /// How long the `--version` probe of the launcher may run.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long live work may hold a request before it is overdue, unless
+/// `--replacement-deadline` says otherwise: the system's own bound for
+/// unattended work (the per-user daemon's idle timeout, the ZFS builder lease
+/// and the automation-session idle cap are all 24 hours), so an ordinary long
+/// agent session does not trip it. Decided by Zahary Karadjov, 2026-11-25
+/// (IS-M6 Q3 D1).
+pub const DEFAULT_REPLACEMENT_DEADLINE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How often `replacement_overdue` is logged again while a request stays
+/// overdue.
+pub const OVERDUE_REPEAT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The status file's name, in the directory of the daemon's socket
+/// (`/run/agentharborfsd/replacement-status.json` under the services).
+pub const STATUS_FILE_NAME: &str = "replacement-status.json";
+
+/// The status file's mode: the owner (root) writes it, the socket's group
+/// (`agent-harbor`) reads it.
+pub const STATUS_FILE_MODE: u32 = 0o640;
+
 /// A pending request to replace the daemon's image.
 ///
 /// SIGHUP calls [`Self::request`]; the server loop waits on
@@ -57,8 +84,9 @@ pub struct ReplacementRequest {
     pending: Arc<AtomicBool>,
     notify: Arc<Notify>,
     /// When the pending request was first made, for the log of how long
-    /// live work held it.
-    requested_at: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    /// live work held it, and the wall-clock time of the same moment, for
+    /// the status file.
+    requested_at: Arc<std::sync::Mutex<Option<(std::time::Instant, SystemTime)>>>,
 }
 
 impl ReplacementRequest {
@@ -69,7 +97,7 @@ impl ReplacementRequest {
     /// Ask for a replacement at the first moment without live work.
     pub fn request(&self) {
         if let Ok(mut requested_at) = self.requested_at.lock() {
-            requested_at.get_or_insert_with(std::time::Instant::now);
+            requested_at.get_or_insert_with(|| (std::time::Instant::now(), SystemTime::now()));
         }
         self.pending.store(true, Ordering::Release);
         // `notify_one` stores a permit when no task is waiting, so a request
@@ -95,8 +123,16 @@ impl ReplacementRequest {
         self.requested_at
             .lock()
             .ok()
-            .and_then(|requested_at| requested_at.map(|at| at.elapsed()))
+            .and_then(|requested_at| requested_at.map(|(at, _)| at.elapsed()))
             .unwrap_or_default()
+    }
+
+    /// The wall-clock time the pending request was first made.
+    pub fn requested_at(&self) -> Option<SystemTime> {
+        self.requested_at
+            .lock()
+            .ok()
+            .and_then(|requested_at| requested_at.map(|(_, wall)| wall))
     }
 
     /// Resolves after [`Self::request`] has been called (possibly before this
@@ -104,6 +140,416 @@ impl ReplacementRequest {
     pub async fn notified(&self) {
         self.notify.notified().await;
     }
+}
+
+/// One kind of live work and how many of it hold a replacement.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct LiveWork {
+    /// What it is, in words: `client connection`, `AgentHarborFS FUSE mount
+    /// host`, and so on.
+    pub kind: String,
+    pub count: u64,
+}
+
+impl LiveWork {
+    pub fn new(kind: impl Into<String>, count: usize) -> Self {
+        Self {
+            kind: kind.into(),
+            count: count as u64,
+        }
+    }
+
+    /// `kind (count), ...`, for log lines and the status file.
+    pub fn describe(live_work: &[LiveWork]) -> String {
+        live_work
+            .iter()
+            .map(|work| format!("{} ({})", work.kind, work.count))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// The state of a replacement the daemon has not made yet.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReplacementState {
+    /// Live work holds the request, and the deadline has not passed.
+    Pending,
+    /// Live work has held the request for longer than the deadline.
+    Overdue,
+    /// The last replacement failed (its probe or `execve`); the old image
+    /// keeps serving and the next request retries.
+    Failed,
+}
+
+impl ReplacementState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Overdue => "overdue",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// What the status file holds: the replacement state and the fields the
+/// `replacement_overdue` log line names (specs/Daemon-Hot-Upgrades.md, "Under
+/// OpenRC: idle re-exec", "Deadline"). `ah health`, `rc-service
+/// ah-fs-snapshots-daemon upgrade` and the Alpine installer read it. The
+/// file is compact JSON, one object, so the shell readers can match
+/// `"state":"overdue"` without a JSON parser.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ReplacementStatus {
+    pub state: ReplacementState,
+    /// The running image's version (`<crate version>[/<runtime version>]`).
+    pub version: String,
+    /// What the launcher's `--version` reports: the activated version the
+    /// replacement would run. `None` when it could not be read.
+    pub activated_version: Option<String>,
+    /// When the request was first made (seconds since the Unix epoch).
+    pub requested_at_unix: u64,
+    /// When this file was written (seconds since the Unix epoch).
+    pub updated_at_unix: u64,
+    /// How long live work had held the request when this file was written.
+    pub waited_secs: u64,
+    /// `--replacement-deadline`, in seconds.
+    pub deadline_secs: u64,
+    /// The live work holding the request, by kind and count.
+    pub live_work: Vec<LiveWork>,
+    /// [`LiveWork::describe`] of `live_work`, for readers without a JSON
+    /// parser.
+    pub live_work_text: String,
+    /// Why the last replacement failed (`failed` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl ReplacementStatus {
+    // The binary compiles this module too (main.rs declares it) and calls
+    // only part of it; `ah health` and the tests use the rest.
+    #[allow(dead_code)]
+    /// Read the status file. `Ok(None)` when there is none: no replacement is
+    /// pending, overdue or failed.
+    pub fn read(path: &Path) -> std::io::Result<Option<Self>> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str(&text).map(Some).map_err(|error| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("{}: {error}", path.display()),
+                )
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// The status file of the daemon whose socket is `socket_path`: in the same
+/// directory, so it has the socket directory's owner and group.
+pub fn status_file_for(socket_path: &Path) -> PathBuf {
+    socket_path.parent().unwrap_or_else(|| Path::new(".")).join(STATUS_FILE_NAME)
+}
+
+/// The running image's version, as the status file and the re-exec
+/// environment name it: the crate version, then `/` and `AH_RUNTIME_VERSION`
+/// when the launcher set one.
+pub fn running_version() -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    match std::env::var("AH_RUNTIME_VERSION") {
+        Ok(runtime) if !runtime.is_empty() => format!("{version}/{runtime}"),
+        _ => version.to_string(),
+    }
+}
+
+fn unix_secs(time: SystemTime) -> u64 {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default()
+}
+
+/// Write `status` to `path`, replacing any earlier file atomically.
+///
+/// The file is written beside `path` under a fresh name (created exclusively,
+/// so a planted file or link is never opened), given [`STATUS_FILE_MODE`]
+/// and the owner and group of its directory (root and `agent-harbor` under
+/// the services, as the socket gets them), and renamed over `path`, so a
+/// reader never sees a partial file and `rename` replaces a link at `path`
+/// rather than following it.
+pub fn write_status(path: &Path, status: &ReplacementStatus) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    let directory = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut text = serde_json::to_vec(status).map_err(std::io::Error::other)?;
+    text.push(b'\n');
+    let temporary = directory.join(format!(
+        ".{STATUS_FILE_NAME}.{}.{}",
+        std::process::id(),
+        unix_secs(SystemTime::now())
+    ));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(STATUS_FILE_MODE)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&temporary)?;
+        // The creation mode is masked by the umask; set it exactly.
+        file.set_permissions(std::fs::Permissions::from_mode(STATUS_FILE_MODE))?;
+        let owner = std::fs::metadata(directory)?;
+        let (uid, gid) = (owner.uid(), owner.gid());
+        let current = file.metadata()?;
+        if current.uid() != uid || current.gid() != gid {
+            std::os::unix::fs::fchown(&file, Some(uid), Some(gid))?;
+        }
+        file.write_all(&text)?;
+        file.sync_all()?;
+        std::fs::rename(&temporary, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
+/// Remove the status file; a missing file is not an error.
+pub fn remove_status(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Reports a request that live work holds: `replacement_deferred` once, the
+/// `pending` state at once, and, once the hold outlasts the deadline,
+/// `replacement_overdue` at error level and the `overdue` state, repeated
+/// every [`OVERDUE_REPEAT`] while it stays overdue
+/// (specs/Daemon-Hot-Upgrades.md, "Under OpenRC: idle re-exec", "Deadline").
+///
+/// It never forces the replacement and never clears the request: the server
+/// loop still replaces at the first moment without live work.
+#[derive(Debug)]
+pub struct ReplacementReporter {
+    deadline: Duration,
+    overdue_repeat: Duration,
+    /// Where the state is kept; `None` keeps it nowhere (the log only).
+    status_path: Option<PathBuf>,
+    /// The launcher whose `--version` names the activated version.
+    launcher: Option<PathBuf>,
+    /// Per request: whether `replacement_deferred` was logged.
+    deferred_logged: bool,
+    /// Per request: when `replacement_overdue` was last logged.
+    last_overdue: Option<std::time::Instant>,
+    /// Per request: the activated version read at the last report.
+    activated_version: Option<String>,
+    /// How many times `replacement_overdue` was logged (for tests and the
+    /// log's `report` field).
+    overdue_reports: u64,
+}
+
+impl Default for ReplacementReporter {
+    fn default() -> Self {
+        Self::new(DEFAULT_REPLACEMENT_DEADLINE, None, None)
+    }
+}
+
+impl ReplacementReporter {
+    pub fn new(
+        deadline: Duration,
+        status_path: Option<PathBuf>,
+        launcher: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            deadline,
+            overdue_repeat: OVERDUE_REPEAT,
+            status_path,
+            launcher,
+            deferred_logged: false,
+            last_overdue: None,
+            activated_version: None,
+            overdue_reports: 0,
+        }
+    }
+
+    // The binary compiles this module too (main.rs declares it) and calls
+    // only part of it; `ah health` and the tests use the rest.
+    #[allow(dead_code)]
+    /// Repeat `replacement_overdue` every `period` instead of every 24
+    /// hours (tests).
+    pub fn with_overdue_repeat(mut self, period: Duration) -> Self {
+        self.overdue_repeat = period;
+        self
+    }
+
+    // The binary compiles this module too (main.rs declares it) and calls
+    // only part of it; `ah health` and the tests use the rest.
+    #[allow(dead_code)]
+    /// How many times `replacement_overdue` has been logged.
+    pub fn overdue_reports(&self) -> u64 {
+        self.overdue_reports
+    }
+
+    /// No request is pending: forget the per-request reporting, so the next
+    /// request is reported afresh. The status file is left as it is (a
+    /// `failed` state stays until the next request or replacement).
+    pub fn reset(&mut self) {
+        self.deferred_logged = false;
+        self.last_overdue = None;
+        self.activated_version = None;
+    }
+
+    /// Live work (`live_work`, by kind and count) holds `request`. Called
+    /// when the request arrives and on every re-check while it is held.
+    pub async fn held(&mut self, request: &ReplacementRequest, live_work: &[LiveWork]) {
+        let waited = request.waited();
+        let described = LiveWork::describe(live_work);
+        if !self.deferred_logged {
+            self.deferred_logged = true;
+            self.activated_version = self.read_activated_version().await;
+            tracing::warn!(
+                operation = "replacement_deferred",
+                version = %running_version(),
+                activated_version = self.activated_version.as_deref().unwrap_or("unknown"),
+                live_work = %described,
+                replacement_deadline_secs = self.deadline.as_secs(),
+                "Replacement requested; waiting until the daemon has no live work"
+            );
+            if waited < self.deadline {
+                self.keep(ReplacementState::Pending, request, live_work, None);
+            }
+        }
+        if waited < self.deadline {
+            return;
+        }
+        let due = self.last_overdue.is_none_or(|last| last.elapsed() >= self.overdue_repeat);
+        if !due {
+            return;
+        }
+        self.last_overdue = Some(std::time::Instant::now());
+        self.overdue_reports += 1;
+        // A newer package may have been activated since the request.
+        self.activated_version = self.read_activated_version().await;
+        tracing::error!(
+            operation = "replacement_overdue",
+            version = %running_version(),
+            activated_version = self.activated_version.as_deref().unwrap_or("unknown"),
+            waited_secs = waited.as_secs(),
+            replacement_deadline_secs = self.deadline.as_secs(),
+            live_work = %described,
+            report = self.overdue_reports,
+            "Replacement overdue: live work has held it past the deadline; the old binary keeps serving, and the daemon still replaces itself at its first moment without live work (rc-service ah-fs-snapshots-daemon restart forces it, stopping that work)"
+        );
+        self.keep(ReplacementState::Overdue, request, live_work, None);
+    }
+
+    /// The replacement failed with `reason`: keep the `failed` state.
+    pub fn failed(&mut self, request: &ReplacementRequest, reason: &str) {
+        self.keep(
+            ReplacementState::Failed,
+            request,
+            &[],
+            Some(reason.to_string()),
+        );
+    }
+
+    fn keep(
+        &self,
+        state: ReplacementState,
+        request: &ReplacementRequest,
+        live_work: &[LiveWork],
+        reason: Option<String>,
+    ) {
+        let Some(path) = &self.status_path else {
+            return;
+        };
+        let now = SystemTime::now();
+        let status = ReplacementStatus {
+            state,
+            version: running_version(),
+            activated_version: self.activated_version.clone(),
+            requested_at_unix: unix_secs(request.requested_at().unwrap_or(now)),
+            updated_at_unix: unix_secs(now),
+            waited_secs: request.waited().as_secs(),
+            deadline_secs: self.deadline.as_secs(),
+            live_work: live_work.to_vec(),
+            live_work_text: LiveWork::describe(live_work),
+            reason,
+        };
+        if let Err(error) = write_status(path, &status) {
+            tracing::warn!(
+                operation = "replacement_status_write_failed",
+                path = %path.display(),
+                state = state.as_str(),
+                error = %error,
+                "Cannot write the replacement status file"
+            );
+        }
+    }
+
+    async fn read_activated_version(&self) -> Option<String> {
+        let launcher = self.launcher.clone()?;
+        tokio::task::spawn_blocking(move || launcher_version(&launcher, PROBE_TIMEOUT).ok())
+            .await
+            .ok()
+            .flatten()
+    }
+}
+
+/// The first line `launcher --version` prints, bounded by `limit`: the
+/// activated version the launcher would run.
+pub fn launcher_version(launcher: &Path, limit: Duration) -> Result<String, String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    let mut child = Command::new(launcher)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("cannot run {} --version: {error}", launcher.display()))?;
+    let deadline = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(status)) => {
+                return Err(format!(
+                    "{} --version exited with {status}",
+                    launcher.display()
+                ));
+            }
+            Ok(None) if Instant::now() >= deadline => {
+                // The probe is this function's own child; kill only it.
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{} --version did not finish within {limit:?}",
+                    launcher.display()
+                ));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(error) => {
+                return Err(format!(
+                    "cannot wait for {} --version: {error}",
+                    launcher.display()
+                ));
+            }
+        }
+    }
+    // `--version` prints one short line, far below a pipe's capacity, so
+    // reading after the exit cannot deadlock on a full pipe.
+    let mut output = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_string(&mut output);
+    }
+    output
+        .lines()
+        .next()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| format!("{} --version printed nothing", launcher.display()))
 }
 
 /// Check that `path` may be executed as the daemon's replacement.
@@ -815,6 +1261,188 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "the probe bound was not applied"
+        );
+    }
+
+    fn status(state: ReplacementState) -> ReplacementStatus {
+        ReplacementStatus {
+            state,
+            version: "1.0.0".to_string(),
+            activated_version: Some("ah-fs-snapshots-daemon 1.1.0".to_string()),
+            requested_at_unix: 10,
+            updated_at_unix: 20,
+            waited_secs: 10,
+            deadline_secs: 86400,
+            live_work: vec![LiveWork::new("client connection", 2)],
+            live_work_text: "client connection (2)".to_string(),
+            reason: None,
+        }
+    }
+
+    #[test]
+    fn status_file_round_trips_compact_with_mode_0640() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join(STATUS_FILE_NAME);
+        assert_eq!(ReplacementStatus::read(&path).expect("read missing"), None);
+        let written = status(ReplacementState::Overdue);
+        write_status(&path, &written).expect("write");
+        assert_eq!(
+            ReplacementStatus::read(&path).expect("read").as_ref(),
+            Some(&written)
+        );
+        let text = std::fs::read_to_string(&path).expect("text");
+        // The shell readers match these byte sequences.
+        assert!(text.contains("\"state\":\"overdue\""), "{text}");
+        assert!(
+            text.contains("\"live_work_text\":\"client connection (2)\""),
+            "{text}"
+        );
+        assert!(!text.contains("reason"), "{text}");
+        let mode = std::fs::metadata(&path).expect("stat").permissions().mode() & 0o7777;
+        assert_eq!(mode, STATUS_FILE_MODE);
+        // No temporary file is left beside it.
+        let names: Vec<_> = std::fs::read_dir(temp.path())
+            .expect("list")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(names, [std::ffi::OsString::from(STATUS_FILE_NAME)]);
+
+        remove_status(&path).expect("remove");
+        remove_status(&path).expect("removing a missing file is not an error");
+        assert_eq!(ReplacementStatus::read(&path).expect("read"), None);
+    }
+
+    #[test]
+    fn status_write_replaces_a_link_instead_of_following_it() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let target = temp.path().join("victim");
+        std::fs::write(&target, "untouched").expect("victim");
+        let path = temp.path().join(STATUS_FILE_NAME);
+        std::os::unix::fs::symlink(&target, &path).expect("plant link");
+        write_status(&path, &status(ReplacementState::Pending)).expect("write");
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("victim"),
+            "untouched"
+        );
+        assert!(!std::fs::symlink_metadata(&path).expect("lstat").file_type().is_symlink());
+    }
+
+    #[test]
+    fn unreadable_status_is_an_error_not_an_absent_file() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join(STATUS_FILE_NAME);
+        std::fs::write(&path, "not json").expect("write");
+        assert!(ReplacementStatus::read(&path).is_err());
+    }
+
+    fn version_script(dir: &Path) -> PathBuf {
+        let path = dir.join("launcher");
+        std::fs::write(
+            &path,
+            "#!/bin/sh\n[ \"$1\" = --version ] && echo 'ah-fs-snapshots-daemon 9.9.9' && echo second\n",
+        )
+        .expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        path
+    }
+
+    #[test]
+    fn launcher_version_reads_the_first_line() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let launcher = version_script(temp.path());
+        assert_eq!(
+            launcher_version(&launcher, PROBE_TIMEOUT).as_deref(),
+            Ok("ah-fs-snapshots-daemon 9.9.9")
+        );
+        let silent = script(temp.path(), "silent", 0o755);
+        assert!(launcher_version(&silent, PROBE_TIMEOUT).is_err());
+        assert!(launcher_version(&temp.path().join("missing"), PROBE_TIMEOUT).is_err());
+    }
+
+    fn state_of(path: &Path) -> Option<ReplacementStatus> {
+        ReplacementStatus::read(path).expect("read status")
+    }
+
+    /// The Deadline rule at the reporter: pending at once, overdue only past
+    /// the deadline, repeated only after the repeat period, failed with its
+    /// reason. The request itself is never cleared.
+    #[tokio::test]
+    async fn reporter_keeps_pending_then_overdue_and_repeats_on_its_period() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join(STATUS_FILE_NAME);
+        let launcher = version_script(temp.path());
+        let mut reporter = ReplacementReporter::new(
+            Duration::from_millis(300),
+            Some(path.clone()),
+            Some(launcher),
+        )
+        .with_overdue_repeat(Duration::from_millis(400));
+        let request = ReplacementRequest::new();
+        request.request();
+        let work = [LiveWork::new("client connection", 1)];
+
+        reporter.held(&request, &work).await;
+        let pending = state_of(&path).expect("pending state");
+        assert_eq!(pending.state, ReplacementState::Pending);
+        assert_eq!(pending.deadline_secs, 0, "300 ms rounds down to 0 s");
+        assert_eq!(
+            pending.activated_version.as_deref(),
+            Some("ah-fs-snapshots-daemon 9.9.9")
+        );
+        assert_eq!(pending.live_work, work);
+        assert_eq!(reporter.overdue_reports(), 0);
+
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        reporter.held(&request, &work).await;
+        assert_eq!(
+            state_of(&path).expect("state").state,
+            ReplacementState::Overdue
+        );
+        assert_eq!(reporter.overdue_reports(), 1);
+        reporter.held(&request, &work).await;
+        assert_eq!(reporter.overdue_reports(), 1, "repeated before its period");
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        reporter.held(&request, &work).await;
+        assert_eq!(
+            reporter.overdue_reports(),
+            2,
+            "not repeated after its period"
+        );
+        assert!(request.is_pending(), "the reporter cleared the request");
+
+        reporter.failed(&request, "execve failed: ENOENT");
+        let failed = state_of(&path).expect("failed state");
+        assert_eq!(failed.state, ReplacementState::Failed);
+        assert_eq!(failed.reason.as_deref(), Some("execve failed: ENOENT"));
+        assert!(failed.live_work.is_empty());
+
+        // A new request after a reset is reported afresh.
+        request.clear();
+        reporter.reset();
+        request.request();
+        reporter.held(&request, &work).await;
+        assert_eq!(
+            state_of(&path).expect("state").state,
+            ReplacementState::Pending
+        );
+    }
+
+    #[tokio::test]
+    async fn reporter_without_a_status_path_writes_nothing() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut reporter = ReplacementReporter::new(Duration::ZERO, None, None);
+        let request = ReplacementRequest::new();
+        request.request();
+        reporter.held(&request, &[LiveWork::new("x", 1)]).await;
+        assert_eq!(reporter.overdue_reports(), 1);
+        assert_eq!(std::fs::read_dir(temp.path()).expect("list").count(), 0);
+    }
+
+    #[test]
+    fn status_file_sits_beside_the_socket() {
+        assert_eq!(
+            status_file_for(Path::new("/run/agentharborfsd/ah-fs-snapshots-daemon")),
+            Path::new("/run/agentharborfsd/replacement-status.json")
         );
     }
 

@@ -162,6 +162,7 @@ fn initialize_shim() {
     // veto set pinned while armed, the trace endpoint restored when a caller
     // removed or emptied it (specs/Command-Execution-Tracing.md § 8).
     crate::exec_veto::latch();
+    crate::net_redirect::latch_config();
     stackable_hooks::declare_overridable(&[core::ENV_SOCKET]);
 
     let is_node = current_executable_is_node();

@@ -12,10 +12,10 @@ import type {
   FocusAssertion,
   FooterAssertion,
 } from './scenario-types';
-import { resetTestTime, advanceTime } from '~/services/clock';
+import { resetTestTime, advanceTime } from '@agent-harbor/webui-shared/services/clock';
 import { Effect } from 'effect';
 import type { Session, DraftTask } from '~/lib/api';
-import type { DraftSaveState, FocusState } from '~/state/types';
+import type { DraftSaveState, FocusState } from '@agent-harbor/webui-shared/state/types/index';
 
 /**
  * Result of executing a scenario.
@@ -347,7 +347,7 @@ export class ScenarioRunner {
    * - Completion: { type: 'tool_execution', tool_name: '...', tool_output: '...', tool_status: '...' }
    *
    * See: js-libs/sse-client/src/types.ts ToolExecutionEvent interface
-   * See: webui/app/src/state/types/index.ts applyEventToActivity()
+   * See: webui/shared/src/state/types/index.ts applyEventToActivity()
    */
   private async executeAgentToolUse(step: any, _index: number): Promise<void> {
     // Tool start event — triggers new activity row in LiveStore

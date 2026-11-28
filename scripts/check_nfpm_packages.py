@@ -36,19 +36,26 @@ dist/), this refuses:
   here;
 - an `agent-harbor` package whose Electron tree carries a locale
   (locales/<locale>.pak) that electron-builder.yml's electronLanguages does
-  not keep (BPP-M2p size follow-up).
+  not keep (BPP-M2p size follow-up);
+- an `agent-harbor` package whose Electron app has no resources/cli/ah, or
+  carries one of the package's own bin/ payloads in resources/cli/ as
+  anything but a relative link that resolves to that payload (BPP-M2p size
+  follow-up: one copy of each CLI binary, scripts/stage-nfpm-electron-tree.sh);
+- with --stripped-ah, an `ah` payload that still has its symbol table
+  (BPP-M2p size follow-up: nix/packages.nix strips the ah-portable outputs).
 
 Packages are read the way each package manager reads them: dpkg-deb for the
 .deb, rpm and rpm2cpio for the .rpm, bsdtar for the Arch package and the
 .apk. Usable as a library: tests/lib/nfpm_packages.py reads packages with the
 functions below.
 
-Usage: check_nfpm_packages.py [--root <repo>] [--ah-channel release|dev] [--electron-libraries] <dist>
+Usage: check_nfpm_packages.py [--root <repo>] [--ah-channel release|dev] [--electron-libraries] [--stripped-ah] <dist>
 """
 
 from __future__ import annotations
 
 import argparse
+import posixpath
 import re
 import struct
 import subprocess
@@ -136,6 +143,25 @@ def files(packager: str, package: Path) -> dict[str, str]:
             continue
         result[path] = mode
     return result
+
+
+def link_targets(packager: str, package: Path) -> dict[str, str]:
+    """Each symbolic link the package installs (path as `files()` lists it) mapped to its target.
+
+    dpkg-deb -c and bsdtar -tv print a link as `<path> -> <target>`; the rpm
+    query prints FILELINKTOS beside each name, empty for anything but a link
+    (https://rpm-software-management.github.io/rpm/manual/queryformat.html).
+    """
+    if packager == "rpm":
+        pairs = (line.split("\t", 1) for line in
+                 run("rpm", "-qp", "--qf", "[%{FILENAMES}\t%{FILELINKTOS}\n]", str(package)).splitlines() if line)
+        entries = [(path, target) for path, target in pairs if target]
+    else:
+        lines = run("dpkg-deb", "-c", str(package)) if packager == "deb" else run("bsdtar", "-tvf", str(package))
+        fields = 5 if packager == "deb" else 8
+        entries = [tuple(line.split(None, fields)[-1].split(" -> ", 1)) for line in lines.splitlines()
+                   if line.startswith("l")]
+    return {path.removeprefix("./").lstrip("/"): target for path, target in entries}
 
 
 def member(packager: str, package: Path, path: str) -> bytes:
@@ -268,11 +294,6 @@ def ah_channel_problems(ah: bytes, label: str, channel: str) -> list[str]:
     return []
 
 
-def channel_problems(packager: str, package: Path, payload: str, channel: str) -> list[str]:
-    """Whether the package's `ah` payload reports `channel <channel>` in `--version`."""
-    return ah_channel_problems(member(packager, package, payload), f"{package.name}: {payload}", channel)
-
-
 # The libraries the bundled Electron executable links (its ELF NEEDED entries),
 # each with the Debian package and the Arch package that ship it; the RPM
 # declares the soname capability itself. glibc's own libraries and libgcc_s,
@@ -383,6 +404,115 @@ ELECTRON_DIR = re.compile(r"^usr/lib/agent-harbor/pkg/[^/]+/opt/agent-harbor/ele
 ELECTRON_EXECUTABLE = re.compile(r"^usr/lib/agent-harbor/pkg/[^/]+/opt/agent-harbor/electron/agent-harbor-gui(\.bin)?$")
 
 
+def electron_mode_problems(package: Path, listing: dict[str, str]) -> list[str]:
+    """The Electron app's files that an ordinary user cannot read.
+
+    nFPM packages a tree with the modes its source has. An unpacked app that
+    arrives with `resources/app.asar` at 0600 installs a payload only root can
+    open: the app, started by anyone else, exits with status 1 and
+    FILE_ERROR_ACCESS_DENIED (release dry run 45219458527). `listing` maps each
+    regular file to its `ls -l` mode string (files() above); a symbolic link is
+    `l` and its own bits mean nothing, so it is skipped. Other-read is the
+    fourth column of the third triplet: the user that runs the app is neither
+    root nor in root's group.
+    """
+    unreadable = sorted(path for path, mode in listing.items()
+                        if ELECTRON_DIR.match(path) and mode != "l" and not (len(mode) >= 10 and mode[7] == "r"))
+    if not unreadable:
+        return []
+    shown = ", ".join(f"{path.rsplit('/', 1)[1]} ({listing[path]})" for path in unreadable[:3])
+    return [f"{package.name}: {len(unreadable)} Electron file(s) are not readable by other users, such as {shown}; "
+            "the app cannot start for an ordinary user (scripts/build-lightweight-packages.sh must chmod the tree "
+            "before nfpm)"]
+
+
+ELECTRON_CLI = re.compile(r"^(?P<payload>usr/lib/agent-harbor/pkg/[^/]+/)opt/agent-harbor/electron/resources/cli/"
+                          r"(?P<name>[^/]+)$")
+
+
+def electron_cli_link_problems(package: Path, listing: dict[str, str], links: dict[str, str]) -> list[str]:
+    """The app's CLI copies that are not links to the package's own payload (BPP-M2p size follow-up).
+
+    The nFPM agent-harbor carries each CLI binary once, in
+    <payload>/bin/, and the Electron app's resources/cli/<name> is a relative
+    link to it (scripts/stage-nfpm-electron-tree.sh). A relative link keeps
+    resolving in each activated copy of the payload; an absolute one would
+    point back into the package-source directory. `listing` is files(),
+    `links` link_targets(). Files in resources/cli/ with no bin/ payload of
+    that name (ah-background) are not this check's business.
+    """
+    problems = []
+    cli = {match.group("name"): (path, match.group("payload")) for path in listing
+           if (match := ELECTRON_CLI.match(path))}
+    if "ah" not in cli:
+        versions = sorted({match.group("version") for path in listing if (match := PAYLOAD.match(path))})
+        shown = (f"usr/lib/agent-harbor/pkg/{versions[0]}/opt/agent-harbor/electron/resources/cli/ah" if versions
+                 else "resources/cli/ah")
+        return [f"{package.name}: the Electron app has no {shown}"]
+    for name, (path, payload) in sorted(cli.items(), key=lambda item: item[1][0]):
+        wanted = f"{payload}bin/{name}"
+        if wanted not in listing or listing[wanted] == "l":
+            continue
+        if listing[path] != "l":
+            problems.append(f"{package.name}: {path} is a regular file, not a link to {wanted}: the package would "
+                            "carry that binary twice")
+            continue
+        target = links.get(path, "")
+        if target.startswith("/"):
+            problems.append(f"{package.name}: {path} links to {target}, an absolute path; the link must be "
+                            f"relative, to {wanted}, so that it holds in each activated copy")
+            continue
+        resolved = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
+        if resolved != wanted:
+            problems.append(f"{package.name}: {path} links to {target}, which resolves to {resolved}, not {wanted}")
+    return problems
+
+
+def elf_section_names(data: bytes) -> set[str]:
+    """The names of an ELF file's sections, read from its section header table.
+
+    ELF specification, "Sections" (https://refspecs.linuxfoundation.org/elf/gabi4+/ch4.sheader.html):
+    e_shoff, e_shentsize and e_shnum locate the headers, and e_shstrndx names
+    the section whose string table holds each header's sh_name. Raises
+    ValueError for data that is not an ELF file.
+    """
+    if data[:4] != b"\x7fELF":
+        raise ValueError("not an ELF file")
+    wide, order = {1: False, 2: True}.get(data[4]), {1: "<", 2: ">"}.get(data[5])
+    if wide is None or order is None:
+        raise ValueError("unknown ELF class or data encoding")
+    if wide:
+        shoff, = struct.unpack_from(order + "Q", data, 0x28)
+        shentsize, shnum, shstrndx = struct.unpack_from(order + "HHH", data, 0x3A)
+        header, name_at, offset_at = order + "IIQQQQIIQQ", 0, 4
+    else:
+        shoff, = struct.unpack_from(order + "I", data, 0x20)
+        shentsize, shnum, shstrndx = struct.unpack_from(order + "HHH", data, 0x2E)
+        header, name_at, offset_at = order + "IIIIIIIIII", 0, 4
+    if shoff == 0 or shnum == 0 or shstrndx >= shnum:
+        return set()
+    headers = [struct.unpack_from(header, data, shoff + index * shentsize) for index in range(shnum)]
+    strings = headers[shstrndx][offset_at]
+    names = set()
+    for fields in headers:
+        start = strings + fields[name_at]
+        names.add(data[start:data.index(b"\0", start)].decode(errors="replace"))
+    return names
+
+
+def stripped_problems(ah: bytes, label: str) -> list[str]:
+    """Whether the `ah` executable still has a symbol table or debug sections (BPP-M2p size follow-up)."""
+    try:
+        sections = elf_section_names(ah)
+    except (ValueError, struct.error) as error:
+        return [f"{label}: {error}"]
+    kept = sorted(name for name in sections if name in (".symtab", ".strtab") or name.startswith(".debug"))
+    if kept:
+        return [f"{label} is not stripped: it has {', '.join(kept)} (nix/packages.nix strips the ah-portable "
+                "outputs)"]
+    return []
+
+
 def declared_depends(packager: str, package: Path) -> set[str]:
     """The package names (deb: every alternative; rpm: the capabilities) a package hard-depends on."""
     if packager == "deb":
@@ -431,7 +561,7 @@ def electron_library_problems(packager: str, package: Path, listing: dict[str, s
 
 
 def check(dist: Path, root: Path = ROOT, ah_channel: str | None = None,
-          electron_libraries: bool = False) -> list[str]:
+          electron_libraries: bool = False, stripped_ah: bool = False) -> list[str]:
     """Every problem with the nFPM packages in `dist`; empty when they pass."""
     languages = electron_languages(root)
     found, problems = find_packages(dist)
@@ -462,10 +592,20 @@ def check(dist: Path, root: Path = ROOT, ah_channel: str | None = None,
             problems += upgrade_hook_problems(packager, packages[packager])
             if name == "agent-harbor":
                 problems += locale_problems(packages[packager], listing, languages)
+                problems += electron_mode_problems(packages[packager], listing)
+                problems += electron_cli_link_problems(packages[packager], listing,
+                                                       link_targets(packager, packages[packager]))
             if electron_libraries and name == "agent-harbor":
                 problems += electron_library_problems(packager, packages[packager], listing)
-            if ah_channel and name in CLI_PACKAGES and packager == "deb" and "ah" in payloads:
-                problems += channel_problems(packager, packages[packager], payloads["ah"], ah_channel)
+            # The `ah` payload is read once, from the .deb: the formats carry
+            # the same file (format parity above compares their listings).
+            if (ah_channel or stripped_ah) and name in CLI_PACKAGES and packager == "deb" and "ah" in payloads:
+                ah = member(packager, packages[packager], payloads["ah"])
+                label = f"{packages[packager].name}: {payloads['ah']}"
+                if ah_channel:
+                    problems += ah_channel_problems(ah, label, ah_channel)
+                if stripped_ah:
+                    problems += stripped_problems(ah, label)
     # No path has two owners: each format's package manager would refuse the
     # second package, or hand the file to whichever was installed last.
     for (packager, path), names in sorted(owners.items()):
@@ -483,16 +623,21 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--electron-libraries", action="store_true",
                         help="read the Electron executable's NEEDED libraries and require a dependency for each"
                              " (the release's packages; the tests' stand-ins are not ELF files)")
+    parser.add_argument("--stripped-ah", action="store_true",
+                        help="require the `ah` payload to be a stripped ELF file (the release's packages; the"
+                             " tests' stand-ins are scripts)")
     arguments = parser.parse_args(argv)
-    problems = check(arguments.dist, arguments.root, arguments.ah_channel, arguments.electron_libraries)
+    problems = check(arguments.dist, arguments.root, arguments.ah_channel, arguments.electron_libraries,
+                     arguments.stripped_ah)
     for problem in problems:
         print(f"nFPM package check: {problem}", file=sys.stderr)
     if problems:
         return 1
-    print(f"nFPM packages in {arguments.dist}: four formats each, identical files, no shared path, the Electron app,"
-          " oq on PATH, upgrade hooks"
+    print(f"nFPM packages in {arguments.dist}: four formats each, identical files, no shared path, the Electron app"
+          " with its CLI linked to the payload, oq on PATH, upgrade hooks"
           + (f", ah channel {arguments.ah_channel}" if arguments.ah_channel else "")
-          + (", the Electron libraries declared" if arguments.electron_libraries else ""))
+          + (", the Electron libraries declared" if arguments.electron_libraries else "")
+          + (", ah stripped" if arguments.stripped_ah else ""))
     return 0
 
 

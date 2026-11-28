@@ -43,10 +43,13 @@ use ah_rest_server::handlers::approvals::{
     create_approval_request, decide_approval_request, get_approval_request, list_approval_requests,
     run_granted_step_sweep_at, withdraw_approval_request,
 };
+use ah_rest_server::handlers::capability_policy::{
+    get_capability_policy, get_session_capability_policy, patch_capability_policy,
+    put_capability_policy,
+};
 use ah_rest_server::handlers::login::run_login_request_expiry_sweep_at;
 use ah_rest_server::handlers::session_capabilities::{
-    create_capability_grants, get_capability_policy, list_capability_grants, put_capability_policy,
-    revoke_capability_grant,
+    create_capability_grants, list_capability_grants, revoke_capability_grant,
 };
 use ah_rest_server::inbox::WaitFold;
 use ah_rest_server::middleware::tenant::{AuthenticatedTenantPrincipal, RequestPrincipal};
@@ -166,6 +169,7 @@ fn make_task_request() -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     }
 }
@@ -182,6 +186,8 @@ struct Harness {
     /// operating system's confirmation, which the stand-in gives, it is the
     /// person credential a decision needs (APR-AREQ6).
     ui_token: String,
+    /// The operating system's prompt the person answers.
+    presence: Arc<person_presence::ScriptedPresence>,
 }
 
 /// An authority for an authenticated, bound person holding exactly `grants`.
@@ -218,7 +224,8 @@ impl Harness {
         // A host where the person confirms every prompt (APR-AREQ6), so these
         // tests decide as the person does; `approval_person_credential.rs`
         // covers the refusals.
-        state.person_credentials = person_presence::ScriptedPresence::confirming().credentials();
+        let presence = person_presence::ScriptedPresence::confirming();
+        state.person_credentials = presence.credentials();
         let ui_token = state
             .ui_auth
             .mint(ah_rest_server::data_auth::UiCredentialKind::GuiToken)
@@ -229,6 +236,7 @@ impl Harness {
             resolver,
             tenant: TenantContext::default(),
             ui_token,
+            presence,
         }
     }
 
@@ -876,6 +884,7 @@ async fn approval_request_expires_and_withdraws() {
                 decision: None,
                 covered_by: None,
                 pending_grant: None,
+                pending_policy: None,
                 also_requires: vec![],
                 also_covered_by: vec![],
                 order: None,
@@ -1154,8 +1163,9 @@ impl Harness {
             caller.sdk(),
             State(self.state.clone()),
             Path(scope.to_string()),
+            axum::extract::Query(Default::default()),
             self.headers(caller),
-            Json(body),
+            Json(ah_rest_api_contract::CapabilityPolicyUpdate::from(body)),
         ))
         .await
         .map(|json| json.0)
@@ -1168,6 +1178,7 @@ impl Harness {
             Extension(AuthenticatedTenantPrincipal::default()),
             None,
             State(self.state.clone()),
+            Query(Default::default()),
         )
         .await
         .expect("policies")
@@ -1930,6 +1941,7 @@ async fn capability_ceiling_caps_session_grant() {
                 defaults: vec![spec(Capability::MessageNew, limits(), Some(0))],
                 profiles: Default::default(),
                 templates: Default::default(),
+                ..Default::default()
             },
         )
         .await
@@ -1948,6 +1960,7 @@ async fn capability_ceiling_caps_session_grant() {
                 defaults: vec![spec(Capability::MessageNew, limits(), Some(0))],
                 profiles: Default::default(),
                 templates: Default::default(),
+                ..Default::default()
             },
         )
         .await
@@ -1990,6 +2003,7 @@ async fn capability_ceiling_caps_session_grant() {
                 )]
                 .into(),
                 templates: Default::default(),
+                ..Default::default()
             },
         )
         .await
@@ -2554,11 +2568,12 @@ async fn captcha_cover_is_the_sessions_own_grant_for_the_site_with_no_window() {
         ])
         .await;
     let db = harness.state.db.as_ref();
+    let registry = harness.state.capability_registry.as_ref();
     let tenant = harness.tenant.clone();
     let cover = |session: String, site: &'static str, attempt: &'static str| {
         let tenant = tenant.clone();
         async move {
-            reserve_captcha_cover(db, &tenant, &session, site, attempt)
+            reserve_captcha_cover(db, &tenant, registry, &session, site, attempt)
                 .await
                 .expect("cover")
         }
@@ -3720,4 +3735,2142 @@ async fn rest_publish_of_a_site_pack_waits_for_the_gates() {
     assert!(message.contains("site-pack promote"), "{message}");
     assert_eq!(audit.records().len(), 1, "the refusal is audited");
     assert!(ah_extensions::Registry::new(&market).versions("shop-tools").is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// The capability policy (APR-AREQ7 to APR-AREQ11; milestone AQ11)
+
+/// Two catalog workspaces of the default tenant.
+const WORKSPACE_A: &str = "ws_01JCQHK6ADDPXFQ7T2DSN87XXF";
+const WORKSPACE_B: &str = "ws_01JC68GJ02SBFGKMRERN53HNDA";
+
+/// The grants of a person who may change policies and grant every step.
+fn admin_grants() -> Vec<RequestCategory> {
+    let mut grants = approver_grants();
+    grants.push(RequestCategory::OrgChange);
+    grants
+}
+
+/// The grants of a person who approves every step and does not hold
+/// `org.change`.
+fn approver_grants() -> Vec<RequestCategory> {
+    vec![
+        RequestCategory::PublicationApprove,
+        RequestCategory::SpendApprove,
+        RequestCategory::LegalApprove,
+    ]
+}
+
+/// The agent's SDK token for one session of [`AGENT_TASK`] only.
+fn session_agent_context(session_id: &str) -> SdkAuthContext {
+    SdkAuthContext {
+        session_id: Some(session_id.to_string()),
+        ..agent_context(AGENT_TASK)
+    }
+}
+
+impl Harness {
+    /// Register catalog workspace `uid` in the tenant.
+    async fn catalog_workspace(&self, uid: &str) {
+        let org_id = self.tenant.org_id().as_str().to_string();
+        let mut tx = self.state.db.begin_tenant_tx(&org_id).await.expect("tenant tx");
+        ah_local_db::WorkspaceCatalog::create(tx.as_mut(), &org_id, None, uid, uid)
+            .await
+            .expect("create the catalog workspace");
+        tx.commit().await.expect("commit");
+    }
+
+    /// A session of [`AGENT_TASK`] that runs for catalog workspace `uid`.
+    async fn session_in(&self, uid: &str) -> String {
+        let session_id = self.session().await;
+        let org_id = self.tenant.org_id().as_str().to_string();
+        let mut tx = self.state.db.begin_tenant_tx(&org_id).await.expect("tenant tx");
+        let recorded =
+            ah_local_db::WorkspaceReferences::record(tx.as_mut(), "sessions", &session_id, uid)
+                .await
+                .expect("record the session's workspace");
+        tx.commit().await.expect("commit");
+        assert!(recorded, "the session records workspace {uid}");
+        session_id
+    }
+
+    fn policy_headers(&self, caller: &Caller, if_match: Option<u64>) -> axum::http::HeaderMap {
+        let mut headers = self.headers(caller);
+        if let Some(revision) = if_match {
+            headers.insert(
+                axum::http::header::IF_MATCH,
+                format!("\"{revision}\"").parse().expect("header"),
+            );
+        }
+        headers
+    }
+
+    /// `PUT /capability-policy/{scope}?workspace=` with `update` as sent.
+    async fn put_policy_in(
+        &self,
+        caller: &Caller,
+        scope: &str,
+        workspace: Option<&str>,
+        update: serde_json::Value,
+        if_match: Option<u64>,
+    ) -> Result<CapabilityPolicy, ServerError> {
+        let update: ah_rest_api_contract::CapabilityPolicyUpdate =
+            serde_json::from_value(update).expect("an update body");
+        Box::pin(put_capability_policy(
+            Extension(self.tenant.clone()),
+            Extension(caller.principal()),
+            Extension(AuthenticatedTenantPrincipal::default()),
+            caller.sdk(),
+            State(self.state.clone()),
+            Path(scope.to_string()),
+            Query(ah_rest_api_contract::CapabilityPolicyQuery {
+                workspace: workspace.map(str::to_string),
+            }),
+            self.policy_headers(caller, if_match),
+            Json(update),
+        ))
+        .await
+        .map(|json| json.0)
+    }
+
+    /// `PATCH /capability-policy/{scope}?workspace=` with a JSON merge patch.
+    async fn patch_policy_in(
+        &self,
+        caller: &Caller,
+        scope: &str,
+        workspace: Option<&str>,
+        patch: serde_json::Value,
+        if_match: Option<u64>,
+    ) -> Result<CapabilityPolicy, ServerError> {
+        let mut headers = self.policy_headers(caller, if_match);
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            "application/merge-patch+json".parse().expect("header"),
+        );
+        Box::pin(patch_capability_policy(
+            Extension(self.tenant.clone()),
+            Extension(caller.principal()),
+            Extension(AuthenticatedTenantPrincipal::default()),
+            caller.sdk(),
+            State(self.state.clone()),
+            Path(scope.to_string()),
+            Query(ah_rest_api_contract::CapabilityPolicyQuery {
+                workspace: workspace.map(str::to_string),
+            }),
+            headers,
+            axum::body::Bytes::from(serde_json::to_vec(&patch).expect("patch")),
+        ))
+        .await
+        .map(|json| json.0)
+    }
+
+    /// The workspace policy `GET /capability-policy?workspace=` serves.
+    async fn workspace_policy_of(&self, workspace: Option<&str>) -> CapabilityPolicy {
+        let mut both = get_capability_policy(
+            Extension(self.tenant.clone()),
+            Extension(Caller::Person("operator").principal()),
+            Extension(AuthenticatedTenantPrincipal::default()),
+            None,
+            State(self.state.clone()),
+            Query(ah_rest_api_contract::CapabilityPolicyQuery {
+                workspace: workspace.map(str::to_string),
+            }),
+        )
+        .await
+        .expect("policies")
+        .0;
+        both.pop().expect("the workspace policy")
+    }
+
+    /// `GET /sessions/{id}/capability-policy` as `principal` and `sdk` call it.
+    async fn session_policy_as(
+        &self,
+        principal: RequestPrincipal,
+        sdk: Option<SdkAuthContext>,
+        session_id: &str,
+    ) -> Result<serde_json::Value, ServerError> {
+        get_session_capability_policy(
+            Extension(self.tenant.clone()),
+            Extension(principal),
+            Extension(AuthenticatedTenantPrincipal::default()),
+            sdk.map(Extension),
+            State(self.state.clone()),
+            Path(session_id.to_string()),
+        )
+        .await
+        .map(|json| serde_json::to_value(json.0).expect("encode"))
+    }
+}
+
+fn ceiling_json(capability: &str, counterparties: &[&str]) -> serde_json::Value {
+    serde_json::json!({
+        "capability": capability,
+        "limits": { "counterparties": counterparties }
+    })
+}
+
+fn message_approved_to(counterparties: &[&str]) -> GrantSpec {
+    spec(
+        Capability::MessageApproved,
+        CapabilityLimits {
+            counterparties: names(counterparties),
+            ..limits()
+        },
+        Some(0),
+    )
+}
+
+/// The policy is kept per workspace (APR-AREQ11): a grant is checked against
+/// the ceiling of its session's workspace, a workspace with no policy of its
+/// own uses the tenant's, and `org.change` for a workspace's policy is
+/// checked against that workspace's org configuration.
+#[tokio::test]
+async fn workspace_policy_is_read_from_the_steps_workspace() {
+    let mut log = FailureLog::new("approval-requests", "workspace-policy-per-workspace");
+    let harness = Harness::new().await;
+    harness.catalog_workspace(WORKSPACE_A).await;
+    harness.catalog_workspace(WORKSPACE_B).await;
+    let admin = Caller::Person("operator");
+    harness.person_holds(&admin_grants());
+
+    // The tenant default allows messaging anyone; A and B each allow only
+    // their own approved counterparty.
+    harness
+        .put_policy_in(
+            &admin,
+            "workspace",
+            None,
+            serde_json::json!({
+                "ceiling": [ ceiling_json("message_new", &[]), ceiling_json("message_approved", &["seller-a@example.test", "seller-b@example.test"]) ]
+            }),
+            None,
+        )
+        .await
+        .expect("set the tenant default");
+    for (uid, seller) in [
+        (WORKSPACE_A, "seller-a@example.test"),
+        (WORKSPACE_B, "seller-b@example.test"),
+    ] {
+        harness
+            .put_policy_in(
+                &admin,
+                "workspace",
+                Some(uid),
+                serde_json::json!({ "ceiling": [ ceiling_json("message_approved", &[seller]) ] }),
+                None,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("set {uid}'s policy: {error:?}"));
+    }
+    let in_a = harness.session_in(WORKSPACE_A).await;
+    let in_b = harness.session_in(WORKSPACE_B).await;
+    let in_none = harness.session().await;
+    log.record(format_args!("sessions: a={in_a} b={in_b} none={in_none}"));
+
+    // A grant in A is checked against A's ceiling, one in B against B's.
+    harness
+        .grant_specs(&in_a, vec![message_approved_to(&["seller-a@example.test"])])
+        .await
+        .expect("A's ceiling allows A's seller");
+    let refused = harness
+        .grant_specs(&in_a, vec![message_approved_to(&["seller-b@example.test"])])
+        .await
+        .expect_err("A's ceiling does not allow B's seller");
+    log.record(format_args!("A, B's seller: {refused:?}"));
+    assert!(matches!(refused, ServerError::Forbidden(_)), "{refused:?}");
+    harness
+        .grant_specs(&in_b, vec![message_approved_to(&["seller-b@example.test"])])
+        .await
+        .expect("B's ceiling allows B's seller");
+    assert!(
+        harness
+            .grant_specs(&in_b, vec![message_approved_to(&["seller-a@example.test"])])
+            .await
+            .is_err(),
+        "B's ceiling does not allow A's seller"
+    );
+    // A's own policy replaced the ceiling it started from, so messaging
+    // anyone is not grantable there; a session of no workspace uses the
+    // tenant default, which allows it.
+    assert!(
+        harness
+            .grant_specs(&in_a, vec![spec(Capability::MessageNew, limits(), Some(0))])
+            .await
+            .is_err(),
+        "A's ceiling has no message_new"
+    );
+    harness
+        .grant_specs(
+            &in_none,
+            vec![spec(Capability::MessageNew, limits(), Some(0))],
+        )
+        .await
+        .expect("the tenant default allows message_new");
+
+    // Reads: A's own, B's own, and a workspace with none served the tenant
+    // default, marked inherited.
+    let policy_a = harness.workspace_policy_of(Some(WORKSPACE_A)).await;
+    assert_eq!(policy_a.workspace.as_deref(), Some(WORKSPACE_A));
+    assert!(!policy_a.inherited);
+    assert_eq!(policy_a.policy.ceiling.len(), 1);
+    let fallback = harness.workspace_policy_of(None).await;
+    assert_eq!(fallback.policy.ceiling.len(), 2);
+
+    // A person holding org.change only in B's org configuration changes B's
+    // policy and neither A's nor the tenant default.
+    harness.person_holds(&approver_grants());
+    harness
+        .resolver
+        .set_workspace_authority(WORKSPACE_B, person_authority(&admin_grants()));
+    harness
+        .put_policy_in(
+            &admin,
+            "workspace",
+            Some(WORKSPACE_B),
+            serde_json::json!({ "ceiling": [] }),
+            None,
+        )
+        .await
+        .expect("org.change in B changes B's policy");
+    for workspace in [Some(WORKSPACE_A), None] {
+        let refused = harness
+            .put_policy_in(
+                &admin,
+                "workspace",
+                workspace,
+                serde_json::json!({ "ceiling": [] }),
+                None,
+            )
+            .await
+            .expect_err("org.change only in B");
+        log.record(format_args!("{workspace:?}: {refused:?}"));
+        assert!(
+            matches!(refused, ServerError::Forbidden(ref why) if why.contains("org.change")),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(
+        harness.workspace_policy_of(Some(WORKSPACE_A)).await.policy.ceiling.len(),
+        1,
+        "A's policy is unchanged"
+    );
+    // A workspace the catalog does not hold is not found.
+    let unknown = harness
+        .put_policy_in(
+            &admin,
+            "workspace",
+            Some("ws_01JC0000000000000000000000"),
+            serde_json::json!({}),
+            None,
+        )
+        .await
+        .expect_err("not in the catalog");
+    assert!(matches!(unknown, ServerError::NotFound(_)), "{unknown:?}");
+}
+
+/// `PUT` keeps every field the body leaves out and replaces the ones it
+/// sends; `PATCH` changes one entry at a time; a write based on an older
+/// revision is `409` and changes nothing (APR-AREQ11).
+#[tokio::test]
+async fn policy_put_keeps_fields_the_body_leaves_out() {
+    let mut log = FailureLog::new("approval-requests", "policy-put-keeps-fields");
+    let harness = Harness::new().await;
+    let admin = Caller::Person("operator");
+    harness.person_holds(&admin_grants());
+    let full = harness
+        .put_policy_in(
+            &admin,
+            "workspace",
+            None,
+            serde_json::json!({
+                "ceiling": [ ceiling_json("message_new", &[]) ],
+                "defaults": [ { "capability": "message_new", "cancelWindowSeconds": 0 } ],
+                "profiles": { "procurement": [ { "capability": "message_new" } ] },
+                "templates": { "intro": { "body": "Dear {{seller}}, a quote please." } },
+                "effects": {
+                    "message_new": { "effect": "unattended" },
+                    "solve_captcha": { "effect": "approval" }
+                }
+            }),
+            None,
+        )
+        .await
+        .expect("set every field");
+    log.record(format_args!(
+        "revision after the full write: {}",
+        full.revision
+    ));
+    assert_eq!(full.revision, 1);
+
+    // A PUT naming only the ceiling keeps the rest.
+    let narrowed = harness
+        .put_policy_in(
+            &admin,
+            "workspace",
+            None,
+            serde_json::json!({ "ceiling": [ ceiling_json("solve_captcha", &[]) ] }),
+            Some(1),
+        )
+        .await
+        .expect("a ceiling-only write");
+    assert_eq!(narrowed.revision, 2);
+    assert_eq!(narrowed.policy.ceiling.len(), 1);
+    assert_eq!(
+        narrowed.policy.ceiling[0].capability,
+        Capability::SolveCaptcha
+    );
+    assert_eq!(
+        narrowed.policy.defaults, full.policy.defaults,
+        "defaults kept"
+    );
+    assert_eq!(
+        narrowed.policy.profiles, full.policy.profiles,
+        "profiles kept"
+    );
+    assert_eq!(
+        narrowed.policy.templates, full.policy.templates,
+        "templates kept"
+    );
+    assert_eq!(narrowed.policy.effects, full.policy.effects, "effects kept");
+
+    // An empty list clears that field only.
+    let cleared = harness
+        .put_policy_in(
+            &admin,
+            "workspace",
+            None,
+            serde_json::json!({ "profiles": {} }),
+            None,
+        )
+        .await
+        .expect("clear the profiles");
+    assert!(cleared.policy.profiles.is_empty());
+    assert_eq!(cleared.policy.defaults, full.policy.defaults);
+    assert_eq!(cleared.revision, 3);
+
+    // A merge patch removing one entry keeps the others.
+    let patched = harness
+        .patch_policy_in(
+            &admin,
+            "workspace",
+            None,
+            serde_json::json!({ "effects": { "solve_captcha": null } }),
+            Some(3),
+        )
+        .await
+        .expect("remove one entry");
+    assert_eq!(patched.revision, 4);
+    assert_eq!(
+        patched.policy.effects.keys().cloned().collect::<Vec<_>>(),
+        vec!["message_new".to_string()]
+    );
+    assert_eq!(
+        patched.policy.ceiling, narrowed.policy.ceiling,
+        "the ceiling kept"
+    );
+
+    // Writes based on an older revision change nothing.
+    for stale in [
+        harness
+            .put_policy_in(
+                &admin,
+                "workspace",
+                None,
+                serde_json::json!({ "ceiling": [] }),
+                Some(2),
+            )
+            .await,
+        harness
+            .patch_policy_in(
+                &admin,
+                "workspace",
+                None,
+                serde_json::json!({ "effects": { "message_new": null } }),
+                Some(3),
+            )
+            .await,
+    ] {
+        let error = stale.expect_err("a stale revision");
+        log.record(format_args!("stale: {error:?}"));
+        assert!(matches!(error, ServerError::Conflict(_)), "{error:?}");
+    }
+    let now = harness.workspace_policy_of(None).await;
+    assert_eq!(now.revision, 4);
+    assert_eq!(now.policy, patched.policy, "nothing changed");
+    // Each accepted change is audited with both revisions.
+    let changes: Vec<_> = now
+        .audit
+        .iter()
+        .filter(|entry| entry.event == ApprovalAuditEvent::PolicyChanged)
+        .filter_map(|entry| entry.policy_change.as_ref())
+        .map(|change| (change.revision_before, change.revision_after))
+        .collect();
+    assert_eq!(changes, vec![(0, 1), (1, 2), (2, 3), (3, 4)]);
+}
+
+/// A session's own agent credential reads its effective policy, and nothing
+/// of another session's or the full policy (APR-AREQ11).
+#[tokio::test]
+async fn session_reads_its_effective_policy_with_its_agent_credential() {
+    let mut log = FailureLog::new("approval-requests", "session-effective-policy");
+    let harness = Harness::new().await;
+    let admin = Caller::Person("operator");
+    harness.person_holds(&admin_grants());
+    let set = harness
+        .put_policy_in(
+            &admin,
+            "workspace",
+            None,
+            serde_json::json!({
+                "ceiling": [ ceiling_json("message_new", &[]), ceiling_json("message_approved", &["seller-a@example.test"]) ],
+                "profiles": { "procurement": [ { "capability": "message_new" } ] },
+                "effects": { "message_new": { "effect": "unattended" } }
+            }),
+            None,
+        )
+        .await
+        .expect("set the policy");
+    let own = harness.session().await;
+    let sibling = harness.session().await;
+    let foreign = harness.task_session("task-other").await;
+    // Another session's grant, which the agent must not see.
+    harness
+        .grant_specs(
+            &sibling,
+            vec![message_approved_to(&["seller-a@example.test"])],
+        )
+        .await
+        .expect("grant the sibling");
+
+    let read = harness
+        .session_policy_as(
+            RequestPrincipal::default(),
+            Some(agent_context(AGENT_TASK)),
+            &own,
+        )
+        .await
+        .expect("the agent reads its own session's effective policy");
+    log.record(format_args!("effective: {read}"));
+    assert_eq!(read["revision"], set.revision);
+    let message_new = read["operations"]
+        .as_array()
+        .expect("operations")
+        .iter()
+        .find(|op| op["capability"] == "message_new")
+        .expect("message_new");
+    assert_eq!(message_new["effect"], "unattended");
+    assert_eq!(message_new["source"]["kind"], "entry");
+    assert_eq!(message_new["source"]["key"], "message_new");
+    let pay = read["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|op| op["capability"] == "pay")
+        .expect("pay");
+    assert_eq!(pay["effect"], "approval");
+    // No budgets, grants, profiles, limits or audit entries.
+    let text = read.to_string();
+    for absent in [
+        "audit", "uses", "profiles", "limits", "ceiling", "grant", "seller-a",
+    ] {
+        assert!(
+            !text.contains(absent),
+            "the effective policy shows {absent}: {text}"
+        );
+    }
+
+    // A deny spec of the session makes an unattended capability approval for
+    // it.
+    harness
+        .grant_specs(
+            &own,
+            vec![GrantSpec {
+                deny: true,
+                ..spec(Capability::MessageNew, limits(), None)
+            }],
+        )
+        .await
+        .expect("narrow the session");
+    let narrowed = harness
+        .session_policy_as(
+            RequestPrincipal::default(),
+            Some(agent_context(AGENT_TASK)),
+            &own,
+        )
+        .await
+        .expect("read again");
+    let message_new = narrowed["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|op| op["capability"] == "message_new")
+        .expect("message_new");
+    assert_eq!(message_new["effect"], "approval");
+    assert_eq!(message_new["source"]["kind"], "sessionDeny");
+
+    // Another task's session, another session of a session-scoped token, and
+    // the full policy are refused.
+    for (sdk, session) in [
+        (agent_context(AGENT_TASK), foreign.as_str()),
+        (session_agent_context(&own), sibling.as_str()),
+    ] {
+        let refused = harness
+            .session_policy_as(RequestPrincipal::default(), Some(sdk), session)
+            .await
+            .expect_err("not the agent's own session");
+        log.record(format_args!("{session}: {refused:?}"));
+        assert!(matches!(refused, ServerError::Forbidden(_)), "{refused:?}");
+    }
+    harness
+        .session_policy_as(
+            RequestPrincipal::default(),
+            Some(session_agent_context(&own)),
+            &own,
+        )
+        .await
+        .expect("a session-scoped token reads its own session");
+    let full = get_capability_policy(
+        Extension(harness.tenant.clone()),
+        Extension(RequestPrincipal::default()),
+        Extension(AuthenticatedTenantPrincipal::default()),
+        Some(Extension(agent_context(AGENT_TASK))),
+        State(harness.state.clone()),
+        Query(Default::default()),
+    )
+    .await
+    .expect_err("the full policy is a person's");
+    assert!(matches!(full, ServerError::Forbidden(_)), "{full:?}");
+    // A person reads any session's.
+    harness
+        .session_policy_as(Caller::Person("operator").principal(), None, &foreign)
+        .await
+        .expect("a person reads it");
+    // The answers about a held step carry the policy revision to the agent.
+    let held = harness
+        .raise_in(
+            &own,
+            "publication.approve",
+            message_step(None, "seller-a@example.test", "Hello."),
+        )
+        .await
+        .expect("a held message");
+    assert_eq!(held.policy_revision, Some(set.revision), "{held:?}");
+}
+
+fn offer_step(seller: &str, amount_minor: u64, currency: &str) -> ApprovalStep {
+    ApprovalStep {
+        kind: ApprovalStepKind::Offer,
+        summary: format!("Accept {seller}'s offer"),
+        counterparty: Some(seller.to_string()),
+        template: None,
+        template_fields: None,
+        rendered_from_template: false,
+        text: None,
+        details: vec![ApprovalDetail {
+            label: "price".into(),
+            value: format!("{amount_minor} {currency}"),
+        }],
+        site: None,
+        amount_minor: Some(amount_minor),
+        currency: Some(currency.to_string()),
+    }
+}
+
+fn captcha_step(site: &str) -> ApprovalStep {
+    ApprovalStep {
+        kind: ApprovalStepKind::Captcha,
+        summary: format!("Solve the captcha on {site}"),
+        counterparty: None,
+        template: None,
+        template_fields: None,
+        rendered_from_template: false,
+        text: None,
+        details: Vec::new(),
+        site: Some(site.to_string()),
+        amount_minor: None,
+        currency: None,
+    }
+}
+
+/// Spend limits: a per-step cap and a cap per day, in `currency`.
+fn spend_caps(per_step: u64, per_day: u64, currency: &str) -> serde_json::Value {
+    serde_json::json!({
+        "maxPerStepMinor": per_step,
+        "periodCap": { "maxMinor": per_day, "windowSeconds": 86400 },
+        "currency": currency
+    })
+}
+
+/// An instant `hours` from now, as the sweep compares it.
+fn sweep_at(hours: i64) -> String {
+    in_hours(hours)
+}
+
+impl Harness {
+    /// A request raised by the agent for `session`, of `category`.
+    async fn raise_in(
+        &self,
+        session: &str,
+        category: &str,
+        step: ApprovalStep,
+    ) -> Result<ApprovalRequest, ServerError> {
+        let mut request = request_for(step, Some(session.to_string()));
+        request.category = category.to_string();
+        Box::pin(self.agent_raises(request)).await
+    }
+
+    async fn request(&self, id: &str) -> ApprovalRequest {
+        self.get(&Caller::Person("operator"), id).await.expect("read the request")
+    }
+
+    async fn count_requests(&self) -> usize {
+        list_approval_requests(
+            Extension(self.tenant.clone()),
+            Extension(Caller::Person("operator").principal()),
+            Extension(AuthenticatedTenantPrincipal::default()),
+            None,
+            State(self.state.clone()),
+            Query(ApprovalListQuery::default()),
+        )
+        .await
+        .expect("list")
+        .0
+        .items
+        .len()
+    }
+
+    async fn capabilities_of(
+        &self,
+        workspace: &str,
+    ) -> Vec<ah_rest_api_contract::CapabilitySummary> {
+        ah_rest_server::handlers::capability_policy::list_capabilities(
+            Extension(self.tenant.clone()),
+            Extension(Caller::Person("operator").principal()),
+            Extension(AuthenticatedTenantPrincipal::default()),
+            None,
+            State(self.state.clone()),
+            Query(ah_rest_api_contract::CapabilityListQuery {
+                workspace: Some(workspace.to_string()),
+                family: None,
+                class: None,
+            }),
+        )
+        .await
+        .expect("capabilities")
+        .0
+    }
+
+    async fn pending_settlements(
+        &self,
+        settle: Option<Vec<String>>,
+    ) -> Result<ah_rest_api_contract::PendingSettlements, ServerError> {
+        self.pending_settlements_as(&Caller::Person("operator"), settle).await
+    }
+
+    async fn pending_settlements_as(
+        &self,
+        caller: &Caller,
+        settle: Option<Vec<String>>,
+    ) -> Result<ah_rest_api_contract::PendingSettlements, ServerError> {
+        if let Some(request_ids) = settle {
+            Box::pin(
+                ah_rest_server::handlers::capability_policy::settle_pending_requests(
+                    Extension(self.tenant.clone()),
+                    Extension(caller.principal()),
+                    Extension(AuthenticatedTenantPrincipal::default()),
+                    caller.sdk(),
+                    State(self.state.clone()),
+                    Path("workspace".to_string()),
+                    Query(Default::default()),
+                    self.headers(caller),
+                    Json(ah_rest_api_contract::SettlePendingRequests { request_ids }),
+                ),
+            )
+            .await
+            .map(|json| json.0)
+        } else {
+            ah_rest_server::handlers::capability_policy::list_pending_settlements(
+                Extension(self.tenant.clone()),
+                Extension(caller.principal()),
+                Extension(AuthenticatedTenantPrincipal::default()),
+                caller.sdk(),
+                State(self.state.clone()),
+                Path("workspace".to_string()),
+                Query(Default::default()),
+            )
+            .await
+            .map(|json| json.0)
+        }
+    }
+
+    async fn sweep(&self, hours: i64) -> Vec<String> {
+        Box::pin(run_granted_step_sweep_at(&self.state, sweep_at(hours))).await
+    }
+}
+
+fn decision_kind(request: &ApprovalRequest) -> Option<ah_rest_api_contract::DecisionKind> {
+    request.decision.as_ref().map(|decision| decision.settled_by())
+}
+
+/// A limit field no matched capability can take, or any limit on a read
+/// capability, is refused when the policy is written; a step in another
+/// currency than the limits' is outside them (APR-AREQ9).
+#[tokio::test]
+async fn policy_write_refuses_limits_that_cannot_apply() {
+    let mut log = FailureLog::new("approval-requests", "policy-limits-that-cannot-apply");
+    let mut harness = Harness::new().await;
+    // A registry with one connector read capability, as Department SaaS
+    // Connectors registers them.
+    harness.state.capability_registry = Arc::new(
+        ah_rest_api_contract::CapabilityRegistry::steps()
+            .with([ah_rest_api_contract::RegistryEntry {
+                name: "cms.posts.read".to_string(),
+                family: "cms".to_string(),
+                class: ah_rest_api_contract::CapabilityClass::Read,
+                bundle: RequestCategory::PublicationApprove,
+                refines: None,
+                default_cancel_window_seconds: 0,
+                limit_fields: Vec::new(),
+                tiers: vec!["read_only".to_string()],
+                has_trigger_operation: true,
+            }])
+            .expect("registry"),
+    );
+    let admin = Caller::Person("operator");
+    harness.person_holds(&admin_grants());
+    for (effects, names) in [
+        (
+            serde_json::json!({ "pay": { "effect": "approval", "limits": { "templates": ["intro-quote"] } } }),
+            "templates",
+        ),
+        (
+            serde_json::json!({ "sign": { "effect": "approval", "limits": spend_caps(100, 500, "EUR") } }),
+            "amount",
+        ),
+        (
+            serde_json::json!({ "cms.posts.read": { "effect": "unattended", "limits": { "sites": ["shop.example.test"] } } }),
+            "read or local",
+        ),
+    ] {
+        let refused = harness
+            .put_policy_in(
+                &admin,
+                "workspace",
+                None,
+                serde_json::json!({ "effects": effects }),
+                None,
+            )
+            .await
+            .expect_err("an inapplicable limit");
+        log.record(format_args!("{effects}: {refused:?}"));
+        assert!(
+            matches!(refused, ServerError::BadRequest(ref why) if why.contains(names)),
+            "{refused:?}"
+        );
+        assert_eq!(
+            harness.workspace_policy_of(None).await.revision,
+            0,
+            "nothing written"
+        );
+    }
+
+    // An unattended accept_offer entry in EUR settles an offer in EUR and
+    // not one in USD, which goes to a person.
+    harness
+        .put_policy_in(
+            &admin,
+            "workspace",
+            None,
+            serde_json::json!({
+                "effects": { "accept_offer": { "effect": "unattended", "limits": spend_caps(100_000, 500_000, "EUR"), "cancelWindowSeconds": 0 } }
+            }),
+            None,
+        )
+        .await
+        .expect("an unattended offer entry in EUR");
+    let session = harness.session().await;
+    let usd = harness
+        .raise_in(
+            &session,
+            "spend.approve",
+            offer_step("seller-a@example.test", 5_000, "USD"),
+        )
+        .await
+        .expect("raise an offer in USD");
+    log.record(format_args!("usd: {usd:?}"));
+    assert_eq!(usd.status, LoginStatus::Pending);
+    assert!(usd.decision.is_none() && usd.pending_policy.is_none());
+    assert!(
+        usd.audit.iter().any(|entry| entry.event == ApprovalAuditEvent::LimitExceeded
+            && entry
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("limit_exceeded") && d.contains("currency"))),
+        "{usd:?}"
+    );
+    let eur = harness
+        .raise_in(
+            &session,
+            "spend.approve",
+            offer_step("seller-a@example.test", 5_000, "EUR"),
+        )
+        .await
+        .expect("raise an offer in EUR");
+    assert_eq!(eur.status, LoginStatus::Completed, "{eur:?}");
+    assert_eq!(
+        decision_kind(&eur),
+        Some(ah_rest_api_contract::DecisionKind::Policy)
+    );
+    assert_eq!(
+        eur.decision.as_ref().and_then(|d| d.policy.as_ref()).map(|p| p.key.as_str()),
+        Some("accept_offer")
+    );
+}
+
+/// A write after which a spend capability resolves to unattended without a
+/// per-step and a period cap on the entry that makes it so is refused, by any
+/// key (APR-AREQ9).
+#[tokio::test]
+async fn unattended_spend_needs_per_step_and_period_caps() {
+    let mut log = FailureLog::new("approval-requests", "unattended-spend-needs-caps");
+    let harness = Harness::new().await;
+    let admin = Caller::Person("operator");
+    harness.person_holds(&admin_grants());
+    let per_step_only = serde_json::json!({ "maxPerStepMinor": 100, "currency": "EUR" });
+    let period_only = serde_json::json!({ "periodCap": { "maxMinor": 500, "windowSeconds": 86400 }, "currency": "EUR" });
+    for (key, limits) in [
+        ("pay", serde_json::Value::Null),
+        ("pay", per_step_only),
+        ("pay", period_only),
+        ("class:spend", serde_json::Value::Null),
+        ("bundle:spend.approve", serde_json::Value::Null),
+        ("*", serde_json::Value::Null),
+    ] {
+        let mut entry = serde_json::json!({ "effect": "unattended" });
+        if !limits.is_null() {
+            entry["limits"] = limits.clone();
+        }
+        let refused = harness
+            .put_policy_in(
+                &admin,
+                "workspace",
+                None,
+                serde_json::json!({ "effects": { key: entry } }),
+                None,
+            )
+            .await
+            .expect_err("unattended spend without both caps");
+        log.record(format_args!("{key} {limits}: {refused:?}"));
+        assert!(
+            matches!(refused, ServerError::BadRequest(ref why) if why.contains("spend") && why.contains(&format!("'{key}'"))),
+            "{key}: {refused:?}"
+        );
+    }
+    let refused = harness
+        .put_policy_in(
+            &admin,
+            "workspace",
+            None,
+            serde_json::json!({ "preset": "unattended-all" }),
+            None,
+        )
+        .await
+        .expect_err("unattended-all without spend caps");
+    assert!(
+        matches!(refused, ServerError::BadRequest(ref why) if why.contains("unattended-all")),
+        "{refused:?}"
+    );
+    let unchanged = harness.workspace_policy_of(None).await;
+    assert_eq!(unchanged.revision, 0, "nothing was written");
+    assert!(unchanged.policy.effects.is_empty());
+    harness
+        .put_policy_in(
+            &admin,
+            "workspace",
+            None,
+            serde_json::json!({
+                "preset": "unattended-all",
+                "effects": { "class:spend": { "effect": "unattended", "limits": spend_caps(10_000, 50_000, "EUR") } }
+            }),
+            None,
+        )
+        .await
+        .expect("unattended-all with both caps on the spend class");
+    // An unattended entry of another class with no limits is accepted.
+    harness
+        .patch_policy_in(
+            &admin,
+            "workspace",
+            None,
+            serde_json::json!({ "effects": { "message_new": { "effect": "unattended" } } }),
+            None,
+        )
+        .await
+        .expect("an uncapped unattended message entry");
+}
+
+/// After a loosening, the WebUI's action settles exactly the pending requests
+/// the new policy would settle, each as the admin's own approval; one the
+/// admin's grants do not cover stays pending (APR-AREQ10).
+#[tokio::test]
+async fn settle_pending_after_loosening_records_admin_approvals() {
+    let mut log = FailureLog::new("approval-requests", "settle-pending-after-loosening");
+    let harness = Harness::new().await;
+    let admin = Caller::Person("operator");
+    // The admin may change the policy and approve messages, not spend.
+    harness.person_holds(&[
+        RequestCategory::PublicationApprove,
+        RequestCategory::OrgChange,
+    ]);
+    let session = harness.session().await;
+    let message = harness
+        .raise_in(
+            &session,
+            "publication.approve",
+            message_step(None, "seller-a@example.test", "A quote, please."),
+        )
+        .await
+        .expect("a message");
+    let captcha = harness
+        .raise_in(
+            &session,
+            "publication.approve",
+            captcha_step("shop.example.test"),
+        )
+        .await
+        .expect("a captcha");
+    let offer = harness
+        .raise_in(
+            &session,
+            "spend.approve",
+            offer_step("seller-a@example.test", 5_000, "USD"),
+        )
+        .await
+        .expect("an offer");
+    let unselected = harness
+        .raise_in(
+            &session,
+            "publication.approve",
+            message_step(None, "seller-b@example.test", "Another one."),
+        )
+        .await
+        .expect("a message the admin leaves pending");
+    let sign = harness
+        .raise_in(
+            &session,
+            "legal.approve",
+            ApprovalStep {
+                kind: ApprovalStepKind::Contract,
+                summary: "Sign the lease".to_string(),
+                ..captcha_step("shop.example.test")
+            },
+        )
+        .await
+        .expect("a contract");
+    harness
+        .put_policy_in(
+            &admin,
+            "workspace",
+            None,
+            serde_json::json!({
+                "effects": {
+                    "class:outward": { "effect": "unattended", "cancelWindowSeconds": 0 },
+                    "accept_offer": { "effect": "unattended", "limits": spend_caps(100_000, 500_000, "USD"), "cancelWindowSeconds": 0 }
+                }
+            }),
+            None,
+        )
+        .await
+        .expect("loosen the policy");
+    // The loosening settled nothing already pending.
+    for id in [&message.id, &captcha.id, &offer.id, &sign.id] {
+        let request = harness.request(id).await;
+        assert_eq!(request.status, LoginStatus::Pending, "{request:?}");
+        assert!(request.decision.is_none() && request.pending_policy.is_none());
+    }
+    // An agent's credential sees and settles nothing, and previews nothing.
+    let agent = Caller::Agent(AGENT_TASK);
+    for refused in [
+        harness.pending_settlements_as(&agent, None).await.expect_err("an agent lists"),
+        harness
+            .pending_settlements_as(&agent, Some(vec![message.id.clone()]))
+            .await
+            .expect_err("an agent settles"),
+    ] {
+        assert!(matches!(refused, ServerError::Forbidden(_)), "{refused:?}");
+    }
+    let preview = Box::pin(
+        ah_rest_server::handlers::capability_policy::preview_capability_policy(
+            Extension(harness.tenant.clone()),
+            Extension(agent.principal()),
+            Extension(AuthenticatedTenantPrincipal::default()),
+            agent.sdk(),
+            State(harness.state.clone()),
+            Path("workspace".to_string()),
+            Query(Default::default()),
+            harness.headers(&agent),
+            Json(serde_json::json!({ "effects": { "sign": { "effect": "unattended" } } })),
+        ),
+    )
+    .await
+    .expect_err("an agent previews");
+    assert!(matches!(preview, ServerError::Forbidden(_)), "{preview:?}");
+    assert_eq!(
+        harness.request(&message.id).await.status,
+        LoginStatus::Pending
+    );
+
+    let listed = harness.pending_settlements(None).await.expect("list");
+    log.record(format_args!("listed: {listed:?}"));
+    let ids: BTreeSet<&str> = listed.items.iter().map(|item| item.request_id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            message.id.as_str(),
+            captcha.id.as_str(),
+            offer.id.as_str(),
+            unselected.id.as_str()
+        ]
+        .into_iter()
+        .collect(),
+        "the contract is not one the policy would settle"
+    );
+    assert!(
+        listed
+            .items
+            .iter()
+            .find(|item| item.request_id == offer.id)
+            .is_some_and(|item| !item.approvable)
+    );
+    let prompts = harness.presence.prompts();
+    // Only what the admin selects is settled.
+    let settled = harness
+        .pending_settlements(Some(vec![
+            message.id.clone(),
+            captcha.id.clone(),
+            offer.id.clone(),
+        ]))
+        .await
+        .expect("settle");
+    log.record(format_args!("settled: {settled:?}"));
+    assert_eq!(
+        settled.settled.iter().map(String::as_str).collect::<BTreeSet<_>>(),
+        [message.id.as_str(), captcha.id.as_str()].into_iter().collect()
+    );
+    assert_eq!(
+        harness.presence.prompts(),
+        prompts + 2,
+        "the person confirmed each approval"
+    );
+    for id in [&message.id, &captcha.id] {
+        let request = harness.request(id).await;
+        assert_eq!(request.status, LoginStatus::Completed);
+        let decision = request.decision.as_ref().expect("decided");
+        assert_eq!(
+            decision.settled_by(),
+            ah_rest_api_contract::DecisionKind::Person
+        );
+        assert_eq!(decision.decided_by, "operator");
+        assert_eq!(request.settled_by.as_deref(), Some("person"));
+    }
+    for id in [&offer.id, &sign.id, &unselected.id] {
+        assert_eq!(harness.request(id).await.status, LoginStatus::Pending);
+    }
+}
+
+/// Under `standard` with no entries, every step capability resolves to
+/// approval and a step waits for a person or a grant, as before the policy
+/// layer (APR-AREQ8).
+#[tokio::test]
+async fn standard_preset_keeps_todays_behaviour() {
+    let mut log = FailureLog::new("approval-requests", "standard-keeps-behaviour");
+    let harness = Harness::new().await;
+    let summaries = harness.capabilities_of("default").await;
+    log.record(format_args!("{summaries:?}"));
+    // The registry also holds the connector capabilities
+    // (`policy_routes_accept_connector_capability_keys` checks their
+    // effects); this test is about the step capabilities.
+    assert_eq!(
+        summaries.len(),
+        Capability::ALL.len() + ah_extensions::connector_capability::CONNECTOR_CAPABILITIES.len()
+    );
+    let steps: Vec<_> = summaries
+        .iter()
+        .filter(|summary| Capability::ALL.iter().any(|step| step.name() == summary.entry.name))
+        .collect();
+    assert_eq!(steps.len(), Capability::ALL.len());
+    for summary in steps {
+        assert_eq!(summary.effects.len(), 1);
+        assert_eq!(
+            summary.effects[0].session.effect,
+            ah_rest_api_contract::Effect::Approval
+        );
+        assert_eq!(
+            summary.effects[0].session.source,
+            ah_rest_api_contract::EffectSource::Default
+        );
+    }
+    let session = harness.session().await;
+    let waiting = harness
+        .raise_in(
+            &session,
+            "publication.approve",
+            message_step(None, "seller-a@example.test", "Hello."),
+        )
+        .await
+        .expect("a message");
+    assert_eq!(waiting.status, LoginStatus::Pending);
+    assert!(waiting.pending_policy.is_none() && waiting.decision.is_none());
+    assert!(!audit_events(&waiting).contains(&ApprovalAuditEvent::LimitExceeded));
+}
+
+/// approve-all and unattended-all span the range; denied refuses even with a
+/// grant (APR-AREQ7, APR-AREQ8, APR-AREQ9).
+#[tokio::test]
+async fn approve_all_and_unattended_all_span_the_range() {
+    let mut log = FailureLog::new("approval-requests", "presets-span-the-range");
+    let harness = Harness::new().await;
+    let admin = Caller::Person("operator");
+    harness.person_holds(&admin_grants());
+    harness
+        .put_policy_in(
+            &admin,
+            "workspace",
+            None,
+            serde_json::json!({
+                "preset": "approve-all",
+                "ceiling": [ { "capability": "solve_captcha", "limits": { "sites": ["shop.example.test"] } } ],
+                "templates": { "intro-quote": { "body": "Dear {{seller}}, we would like a quote for {{item}}." } }
+            }),
+            None,
+        )
+        .await
+        .expect("approve-all");
+    let session = harness.session().await;
+    let waits = harness
+        .raise_in(
+            &session,
+            "publication.approve",
+            captcha_step("shop.example.test"),
+        )
+        .await
+        .expect("a captcha with no grant");
+    assert_eq!(waits.status, LoginStatus::Pending, "{waits:?}");
+    let granted = harness
+        .grant_specs(
+            &session,
+            vec![spec(
+                Capability::SolveCaptcha,
+                CapabilityLimits {
+                    sites: names(&["shop.example.test"]),
+                    ..limits()
+                },
+                Some(0),
+            )],
+        )
+        .await
+        .expect("grant captchas");
+    let covered = harness
+        .raise_in(
+            &session,
+            "publication.approve",
+            captcha_step("shop.example.test"),
+        )
+        .await
+        .expect("a captcha a grant covers");
+    assert_eq!(covered.status, LoginStatus::Completed, "{covered:?}");
+    assert_eq!(
+        decision_kind(&covered),
+        Some(ah_rest_api_contract::DecisionKind::Grant)
+    );
+    assert_eq!(
+        covered.settled_by.as_deref(),
+        Some(format!("grant:{}", granted.items[0].id).as_str())
+    );
+
+    // unattended-all: a message from an approved template is settled by the
+    // policy, announced, and runs when its window ends.
+    harness
+        .put_policy_in(
+            &admin,
+            "workspace",
+            None,
+            serde_json::json!({
+                "preset": "unattended-all",
+                "effects": { "class:spend": { "effect": "unattended", "limits": spend_caps(10_000, 50_000, "EUR") } }
+            }),
+            None,
+        )
+        .await
+        .expect("unattended-all");
+    let message = harness
+        .raise_in(
+            &session,
+            "publication.approve",
+            template_step("intro-quote", "seller-a@example.test"),
+        )
+        .await
+        .expect("a message from a template");
+    log.record(format_args!("message: {message:?}"));
+    assert_eq!(message.status, LoginStatus::Pending);
+    let pending = message.pending_policy.clone().expect("announced, in its cancel window");
+    assert_eq!(pending.settlement.key, "preset:unattended-all:*");
+    assert!(audit_events(&message).contains(&ApprovalAuditEvent::PolicySettled));
+    assert!(
+        harness.sweep(1).await.contains(&message.id),
+        "the window ran out"
+    );
+    let ran = harness.request(&message.id).await;
+    assert_eq!(ran.status, LoginStatus::Completed);
+    assert_eq!(
+        decision_kind(&ran),
+        Some(ah_rest_api_contract::DecisionKind::Policy)
+    );
+    let settlement = ran
+        .decision
+        .as_ref()
+        .and_then(|d| d.policy.clone())
+        .expect("the entry that settled it");
+    assert_eq!(settlement.effect, ah_rest_api_contract::Effect::Unattended);
+    assert!(
+        ran.settled_by.as_deref().is_some_and(|by| by.starts_with("policy:")),
+        "{ran:?}"
+    );
+
+    // denied refuses with 403 capability-denied and raises nothing, even with
+    // a grant.
+    harness
+        .patch_policy_in(
+            &admin,
+            "workspace",
+            None,
+            serde_json::json!({ "effects": { "solve_captcha": { "effect": "denied" } } }),
+            None,
+        )
+        .await
+        .expect("deny captchas");
+    let before = harness.count_requests().await;
+    let refused = harness
+        .raise_in(
+            &session,
+            "publication.approve",
+            captcha_step("shop.example.test"),
+        )
+        .await
+        .expect_err("denied");
+    log.record(format_args!("denied: {refused:?}"));
+    assert!(
+        matches!(refused, ServerError::CapabilityDenied(ref why) if why.contains("solve_captcha") && why.contains("solve_captcha)")),
+        "{refused:?}"
+    );
+    assert_eq!(
+        refused.to_problem().problem_type,
+        "https://docs.example.com/errors/capability-denied"
+    );
+    assert_eq!(
+        harness.count_requests().await,
+        before,
+        "no request was raised"
+    );
+}
+
+/// An unattended entry with caps settles only within them, counting its uses
+/// across the workspace's sessions; a cancelled use is given back (APR-AREQ9).
+#[tokio::test]
+async fn unattended_entry_covers_only_within_its_limits() {
+    let mut log = FailureLog::new("approval-requests", "unattended-within-limits");
+    let harness = Harness::new().await;
+    let admin = Caller::Person("operator");
+    harness.person_holds(&admin_grants());
+    harness
+        .put_policy_in(
+            &admin,
+            "workspace",
+            None,
+            serde_json::json!({
+                "effects": { "accept_offer": { "effect": "unattended", "limits": spend_caps(10_000, 15_000, "EUR"), "cancelWindowSeconds": 600 } }
+            }),
+            None,
+        )
+        .await
+        .expect("an unattended offer entry");
+    let first = harness.session().await;
+    let second = harness.session().await;
+    let offer = |amount| offer_step("seller-a@example.test", amount, "EUR");
+    let a = harness.raise_in(&first, "spend.approve", offer(8_000)).await.expect("80");
+    let b = harness.raise_in(&second, "spend.approve", offer(6_000)).await.expect("60");
+    for settled in [&a, &b] {
+        assert!(
+            settled.pending_policy.is_some(),
+            "settled in its window: {settled:?}"
+        );
+    }
+    // 80 + 60 + 20 is over the period cap of 150, counted across both
+    // sessions: a person decides.
+    let over = harness.raise_in(&first, "spend.approve", offer(2_000)).await.expect("20");
+    log.record(format_args!("over: {over:?}"));
+    assert!(over.pending_policy.is_none() && over.decision.is_none());
+    assert!(
+        over.audit.iter().any(|entry| entry.event == ApprovalAuditEvent::LimitExceeded
+            && entry
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("limit_exceeded") && d.contains("period cap"))),
+        "{over:?}"
+    );
+    // Over the per-step cap: a person decides.
+    let big = harness.raise_in(&second, "spend.approve", offer(12_000)).await.expect("120");
+    assert!(big.pending_policy.is_none());
+    // A cancelled use is given back.
+    harness
+        .withdraw(&Caller::Person("operator"), &b.id)
+        .await
+        .expect("cancel in the window");
+    let cancelled = harness.request(&b.id).await;
+    assert!(
+        cancelled.audit.iter().any(|entry| entry
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains("cancelled in the cancel window"))),
+        "{cancelled:?}"
+    );
+    let again = harness
+        .raise_in(&second, "spend.approve", offer(6_000))
+        .await
+        .expect("60 again");
+    assert!(
+        again.pending_policy.is_some(),
+        "the cancelled use was given back: {again:?}"
+    );
+}
+
+/// A tightening applies to a settled step not yet run; a loosening settles
+/// nothing already pending (APR-AREQ10).
+#[tokio::test]
+async fn tightening_returns_a_settled_step_to_a_person() {
+    let mut log = FailureLog::new("approval-requests", "tightening-returns-to-person");
+    let harness = Harness::new().await;
+    let admin = Caller::Person("operator");
+    harness.person_holds(&admin_grants());
+    harness
+        .put_policy_in(
+            &admin,
+            "workspace",
+            None,
+            serde_json::json!({ "effects": { "message_new": { "effect": "unattended", "cancelWindowSeconds": 600 } } }),
+            None,
+        )
+        .await
+        .expect("unattended messages");
+    let session = harness.session().await;
+    let first = harness
+        .raise_in(
+            &session,
+            "publication.approve",
+            message_step(None, "seller-a@example.test", "Hello."),
+        )
+        .await
+        .expect("a message");
+    assert!(first.pending_policy.is_some());
+    // The admin changes it to approval during the window.
+    harness
+        .patch_policy_in(
+            &admin,
+            "workspace",
+            None,
+            serde_json::json!({ "effects": { "message_new": { "effect": "approval" } } }),
+            None,
+        )
+        .await
+        .expect("tighten");
+    harness.sweep(1).await;
+    let returned = harness.request(&first.id).await;
+    log.record(format_args!("returned: {returned:?}"));
+    assert_eq!(returned.status, LoginStatus::Pending);
+    assert!(
+        returned.pending_policy.is_none() && returned.decision.is_none(),
+        "nothing ran"
+    );
+    assert!(audit_events(&returned).contains(&ApprovalAuditEvent::ReturnedToPerson));
+
+    // Changed to denied, a settled step is rejected with the revision.
+    let loosened = harness
+        .patch_policy_in(
+            &admin,
+            "workspace",
+            None,
+            serde_json::json!({ "effects": { "message_new": { "effect": "unattended", "cancelWindowSeconds": 600 } } }),
+            None,
+        )
+        .await
+        .expect("loosen again");
+    // The loosening did not settle the request already pending.
+    let still = harness.request(&first.id).await;
+    assert_eq!(still.status, LoginStatus::Pending);
+    assert!(still.pending_policy.is_none() && still.decision.is_none());
+    let second = harness
+        .raise_in(
+            &session,
+            "publication.approve",
+            message_step(None, "seller-b@example.test", "Hello."),
+        )
+        .await
+        .expect("another message");
+    assert!(second.pending_policy.is_some());
+    let denied = harness
+        .patch_policy_in(
+            &admin,
+            "workspace",
+            None,
+            serde_json::json!({ "effects": { "message_new": { "effect": "denied" } } }),
+            None,
+        )
+        .await
+        .expect("deny");
+    assert_eq!(denied.revision, loosened.revision + 1);
+    for id in [&first.id, &second.id] {
+        let rejected = harness.request(id).await;
+        log.record(format_args!("rejected: {rejected:?}"));
+        assert_eq!(rejected.status, LoginStatus::Completed);
+        let decision = rejected.decision.as_ref().expect("decided");
+        assert_eq!(decision.outcome, ApprovalOutcome::Rejected);
+        assert_eq!(
+            decision.reason.as_deref(),
+            Some(format!("denied by policy, revision {}", denied.revision).as_str())
+        );
+        assert!(rejected.pending_policy.is_none(), "nothing ran");
+    }
+}
+
+/// Only a person with org.change changes a policy; making a spend or binding
+/// capability unattended, by any key, needs the person's confirmation of
+/// APR-AREQ6; each change is audited with its revisions and effective changes
+/// (APR-AREQ10).
+#[tokio::test]
+async fn only_a_person_loosens_and_spend_needs_the_os_confirmation() {
+    let mut log = FailureLog::new("approval-requests", "only-a-person-loosens");
+    let harness = Harness::new().await;
+    let unattended_message =
+        serde_json::json!({ "effects": { "message_new": { "effect": "unattended" } } });
+    // An agent's credential cannot.
+    let agent = harness
+        .put_policy_in(
+            &Caller::Agent(AGENT_TASK),
+            "workspace",
+            None,
+            unattended_message.clone(),
+            None,
+        )
+        .await
+        .expect_err("an agent");
+    assert!(matches!(agent, ServerError::Forbidden(_)), "{agent:?}");
+    // A person without org.change cannot.
+    harness.person_holds(&approver_grants());
+    let no_grant = harness
+        .put_policy_in(
+            &Caller::Person("operator"),
+            "workspace",
+            None,
+            unattended_message.clone(),
+            None,
+        )
+        .await
+        .expect_err("no org.change");
+    assert!(
+        matches!(no_grant, ServerError::Forbidden(ref why) if why.contains("org.change")),
+        "{no_grant:?}"
+    );
+
+    // With the UI credential, making message_new unattended asks nothing more.
+    harness.person_holds(&admin_grants());
+    let admin = Caller::Person("operator");
+    let prompts = harness.presence.prompts();
+    let changed = harness
+        .put_policy_in(&admin, "workspace", None, unattended_message, None)
+        .await
+        .expect("message_new unattended");
+    assert_eq!(
+        harness.presence.prompts(),
+        prompts,
+        "no confirmation for an outward capability"
+    );
+    let change = changed
+        .audit
+        .iter()
+        .rev()
+        .find(|entry| entry.event == ApprovalAuditEvent::PolicyChanged)
+        .and_then(|entry| entry.policy_change.clone())
+        .expect("a policy_changed entry");
+    log.record(format_args!("change: {change:?}"));
+    assert_eq!((change.revision_before, change.revision_after), (0, 1));
+    assert_eq!(change.entries.len(), 1);
+    assert_eq!(change.entries[0].key, "message_new");
+    assert!(
+        change.effective.iter().any(|effect| effect.capability == "message_new"
+            && effect.after == ah_rest_api_contract::Effect::Unattended)
+    );
+
+    // Making pay or sign unattended, by any key, needs the confirmation.
+    for key in ["pay", "class:spend", "bundle:spend.approve", "*", "sign"] {
+        let mut entry = serde_json::json!({ "effect": "unattended" });
+        if key != "sign" {
+            entry["limits"] = spend_caps(10_000, 50_000, "EUR");
+        }
+        let revision = harness.workspace_policy_of(None).await.revision;
+        harness.presence.then(ah_user_presence::PresenceOutcome::Declined(
+            "the person cancelled".into(),
+        ));
+        let declined = harness
+            .patch_policy_in(
+                &admin,
+                "workspace",
+                None,
+                serde_json::json!({ "effects": { key: entry.clone() } }),
+                None,
+            )
+            .await
+            .expect_err("declined at the prompt");
+        log.record(format_args!("{key}: {declined:?}"));
+        assert!(
+            matches!(declined, ServerError::Forbidden(ref why) if why.contains("APR-AREQ6")),
+            "{key}: {declined:?}"
+        );
+        assert_eq!(
+            harness.workspace_policy_of(None).await.revision,
+            revision,
+            "{key}: nothing written"
+        );
+        let prompts = harness.presence.prompts();
+        harness
+            .patch_policy_in(
+                &admin,
+                "workspace",
+                None,
+                serde_json::json!({ "effects": { key: entry } }),
+                None,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{key} confirmed: {error:?}"));
+        assert_eq!(
+            harness.presence.prompts(),
+            prompts + 1,
+            "{key}: the person confirmed"
+        );
+        // Back to approval: a tightening needs no confirmation.
+        harness
+            .patch_policy_in(
+                &admin,
+                "workspace",
+                None,
+                serde_json::json!({ "effects": { key: null } }),
+                None,
+            )
+            .await
+            .expect("remove the entry");
+    }
+    // Where APR-AREQ6 is not met, it is refused.
+    harness.presence.set_available(false);
+    let unmet = harness
+        .patch_policy_in(
+            &admin,
+            "workspace",
+            None,
+            serde_json::json!({ "effects": { "pay": { "effect": "unattended", "limits": spend_caps(10_000, 50_000, "EUR") } } }),
+            None,
+        )
+        .await
+        .expect_err("APR-AREQ6 is not met");
+    assert!(
+        matches!(unmet, ServerError::Forbidden(ref why) if why.contains("APR-AREQ6")),
+        "{unmet:?}"
+    );
+}
+
+impl Harness {
+    /// A session of [`AGENT_TASK`] that runs in workspace directory `root`.
+    async fn session_at(&self, root: &std::path::Path) -> String {
+        let session_id = self.session().await;
+        let store: &Arc<dyn SessionStore> = &self.state.session_store;
+        let mut internal = store.get_session(&session_id).await.unwrap().expect("session exists");
+        internal.session.workspace.mount_path = root.display().to_string();
+        store.update_session(&session_id, &internal).await.unwrap();
+        session_id
+    }
+}
+
+/// A workspace's or repository's own configuration file may only make an
+/// effect stricter: a looser value is ignored with a warning (APR-AREQ10);
+/// the org configuration's `[org.capability_policy.cap]` bounds every
+/// workspace (APR-AREQ9).
+#[tokio::test]
+async fn workspace_files_only_tighten_and_the_org_configuration_caps() {
+    let mut log = FailureLog::new("approval-requests", "workspace-files-and-org-config-cap");
+    let harness = Harness::new().await;
+    let admin = Caller::Person("operator");
+    harness.person_holds(&admin_grants());
+    harness
+        .put_policy_in(
+            &admin,
+            "workspace",
+            None,
+            serde_json::json!({ "effects": { "message_new": { "effect": "unattended", "cancelWindowSeconds": 0 } } }),
+            None,
+        )
+        .await
+        .expect("unattended messages");
+    let root = tempfile::tempdir().expect("a workspace directory");
+    std::fs::create_dir_all(root.path().join(".agents")).expect("config dir");
+    std::fs::write(
+        root.path().join(".agents/config.toml"),
+        "[capability_policy.effects]\npay = { effect = \"unattended\" }\nsolve_captcha = { effect = \"denied\" }\n",
+    )
+    .expect("write the workspace file");
+    let session = harness.session_at(root.path()).await;
+    let effective = harness
+        .session_policy_as(Caller::Person("operator").principal(), None, &session)
+        .await
+        .expect("the effective policy");
+    log.record(format_args!("effective: {effective}"));
+    let effect_of = |capability: &str| {
+        effective["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|op| op["capability"] == capability)
+            .cloned()
+            .unwrap_or_else(|| panic!("{capability}"))
+    };
+    assert_eq!(
+        effect_of("pay")["effect"],
+        "approval",
+        "the looser file value is ignored"
+    );
+    assert_eq!(
+        effect_of("solve_captcha")["effect"],
+        "denied",
+        "the stricter one applies"
+    );
+    assert_eq!(
+        effect_of("solve_captcha")["source"]["layer"],
+        "workspace-file"
+    );
+    assert!(
+        effective["warnings"]
+            .as_array()
+            .is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.contains("'pay'")))),
+        "{effective}"
+    );
+    let refused = harness
+        .raise_in(
+            &session,
+            "publication.approve",
+            captcha_step("shop.example.test"),
+        )
+        .await
+        .expect_err("denied by the workspace file");
+    assert!(
+        matches!(refused, ServerError::CapabilityDenied(_)),
+        "{refused:?}"
+    );
+
+    // The org configuration caps every workspace: messages need a person.
+    ah_local_db::ConfigFragmentsStore::new(harness.state.db.pool())
+        .upsert_fragment(
+            harness.tenant.org_id().as_str(),
+            &ah_local_db::NewConfigFragment {
+                scope: ah_local_db::FragmentScope::Org,
+                scope_key: String::new(),
+                fragment_name: "capability-cap".to_string(),
+                document: serde_json::json!({
+                    "org": { "capability_policy": { "cap": { "class:outward": { "effect": "approval" } } } }
+                }),
+                enforced: Vec::new(),
+                updated_by: None,
+            },
+        )
+        .await
+        .expect("seed the org configuration");
+    let other = harness.session().await;
+    let capped = harness
+        .raise_in(
+            &other,
+            "publication.approve",
+            message_step(None, "seller-a@example.test", "Hello."),
+        )
+        .await
+        .expect("a message");
+    log.record(format_args!("capped: {capped:?}"));
+    assert_eq!(capped.status, LoginStatus::Pending);
+    assert!(
+        capped.decision.is_none() && capped.pending_policy.is_none(),
+        "the cap holds it for a person"
+    );
+    let summaries = harness.capabilities_of("default").await;
+    let message_new =
+        summaries.iter().find(|s| s.entry.name == "message_new").expect("message_new");
+    assert_eq!(
+        message_new.effects[0].session.source,
+        ah_rest_api_contract::EffectSource::Cap {
+            layer: "org-config".into(),
+            key: "class:outward".into()
+        }
+    );
+}
+
+/// Set the org configuration's `[org.capability_policy.cap]` (a tenant
+/// fragment, replaced on every call) to `cap`.
+async fn seed_org_configuration_cap(harness: &Harness, cap: serde_json::Value) {
+    ah_local_db::ConfigFragmentsStore::new(harness.state.db.pool())
+        .upsert_fragment(
+            harness.tenant.org_id().as_str(),
+            &ah_local_db::NewConfigFragment {
+                scope: ah_local_db::FragmentScope::Org,
+                scope_key: String::new(),
+                fragment_name: "capability-cap".to_string(),
+                document: serde_json::json!({ "org": { "capability_policy": { "cap": cap } } }),
+                enforced: Vec::new(),
+                updated_by: None,
+            },
+        )
+        .await
+        .expect("seed the org configuration");
+}
+
+/// The session-context effect and source of `capability`'s operation in
+/// `tier` (`None` for a step capability) in a `GET /api/v1/capabilities`
+/// listing.
+fn listed_effect(
+    summaries: &[ah_rest_api_contract::CapabilitySummary],
+    capability: &str,
+    tier: Option<&str>,
+) -> ah_rest_api_contract::ContextEffect {
+    summaries
+        .iter()
+        .find(|summary| summary.entry.name == capability)
+        .and_then(|summary| summary.effects.iter().find(|op| op.tier.as_deref() == tier))
+        .unwrap_or_else(|| panic!("{capability} in tier {tier:?} is listed"))
+        .session
+        .clone()
+}
+
+/// The org configuration's cap is checked against the server's registry, with
+/// the connector entries of the Extensions it serves (APR-AREQ9; Department
+/// SaaS Connectors § "The connector entries of the registry"). A cap naming a
+/// connector capability is read like any other cap and bounds exactly that
+/// capability. A cap with a dotted key the registry does not know cannot be
+/// read: like a malformed one it fails closed, so nothing runs unattended,
+/// instead of a key that matches nothing silently dropping the rule it was
+/// written to keep (APR-AREQ7's keys; `400` for an unknown key on a written
+/// policy, REST-Service/API.md).
+#[tokio::test]
+async fn the_org_configuration_cap_reads_connector_keys_and_fails_closed_on_an_unknown_one() {
+    let mut log = FailureLog::new("approval-requests", "org-configuration-cap-connector-keys");
+    let harness = Harness::new().await;
+
+    // A connector key: `ledger.read` is capped to a person, the other
+    // read-tier reads keep `standard`'s `unattended`.
+    seed_org_configuration_cap(
+        &harness,
+        serde_json::json!({ "ledger.read": { "effect": "approval" } }),
+    )
+    .await;
+    let summaries = harness.capabilities_of("default").await;
+    let ledger = listed_effect(&summaries, "ledger.read", Some("read_only"));
+    let payments = listed_effect(&summaries, "payments.read", Some("read_only"));
+    log.record(format_args!(
+        "connector key: ledger.read {ledger:?}; payments.read {payments:?}"
+    ));
+    assert_eq!(ledger.effect, ah_rest_api_contract::Effect::Approval);
+    assert_eq!(
+        ledger.source,
+        ah_rest_api_contract::EffectSource::Cap {
+            layer: "org-config".into(),
+            key: "ledger.read".into()
+        }
+    );
+    assert_eq!(
+        payments.effect,
+        ah_rest_api_contract::Effect::Unattended,
+        "a connector key caps only its own capability"
+    );
+
+    // An unknown dotted key: the cap cannot be read, and every operation is
+    // capped to a person.
+    seed_org_configuration_cap(
+        &harness,
+        serde_json::json!({ "ledger.raed": { "effect": "approval" } }),
+    )
+    .await;
+    let summaries = harness.capabilities_of("default").await;
+    let payments = listed_effect(&summaries, "payments.read", Some("read_only"));
+    log.record(format_args!("unknown key: payments.read {payments:?}"));
+    assert_eq!(payments.effect, ah_rest_api_contract::Effect::Approval);
+    assert_eq!(
+        payments.source,
+        ah_rest_api_contract::EffectSource::Cap {
+            layer: "org-config".into(),
+            key: "*".into()
+        },
+        "the unreadable cap fails closed"
+    );
+}
+
+/// The captcha cover (`reserve_captcha_cover`, which the daemon's browser
+/// host calls) resolves the workspace policy and the caps under the registry
+/// it is given, the server's: an org configuration cap naming a connector key
+/// leaves a policy-settled solve settled, and one naming an unknown key fails
+/// closed, so the solve waits for a grant or a person.
+#[tokio::test]
+async fn the_captcha_cover_resolves_under_the_servers_registry() {
+    use ah_rest_server::handlers::session_capabilities::{CaptchaCover, reserve_captcha_cover};
+    let mut log = FailureLog::new("approval-requests", "captcha-cover-server-registry");
+    let harness = Harness::new().await;
+    let admin = Caller::Person("operator");
+    harness.person_holds(&admin_grants());
+    let site = "captcha.example.invalid";
+    harness
+        .put_policy_in(
+            &admin,
+            "workspace",
+            None,
+            serde_json::json!({ "effects": { "solve_captcha": {
+                "effect": "unattended", "cancelWindowSeconds": 0,
+                "limits": { "sites": [site] }
+            } } }),
+            None,
+        )
+        .await
+        .expect("unattended captcha solves");
+    let session = harness.session().await;
+    let registry = harness.state.capability_registry.as_ref();
+    let db = harness.state.db.as_ref();
+
+    seed_org_configuration_cap(
+        &harness,
+        serde_json::json!({ "ledger.read": { "effect": "approval" } }),
+    )
+    .await;
+    let cover = reserve_captcha_cover(db, &harness.tenant, registry, &session, site, "a1")
+        .await
+        .expect("cover");
+    log.record(format_args!("connector key cap: {cover:?}"));
+    assert!(
+        matches!(cover, CaptchaCover::CoveredByPolicy { .. }),
+        "{cover:?}"
+    );
+
+    seed_org_configuration_cap(
+        &harness,
+        serde_json::json!({ "ledger.raed": { "effect": "approval" } }),
+    )
+    .await;
+    let cover = reserve_captcha_cover(db, &harness.tenant, registry, &session, site, "a2")
+        .await
+        .expect("cover");
+    log.record(format_args!("unknown key cap: {cover:?}"));
+    assert_eq!(cover, CaptchaCover::NotGranted);
+}
+
+/// A counterparty is approved when a person approved it (APR-AREQ7, after
+/// EML-AREQ2): a person approved a message to it, or put it in a grant's or a
+/// policy entry's counterparties. A message the policy or a grant settled on
+/// its own approves nothing, and an entry naming another address does not
+/// approve this one.
+#[tokio::test]
+async fn approved_counterparty_is_one_a_person_approved() {
+    let mut log = FailureLog::new("approval-requests", "approved-counterparty");
+    let harness = Harness::new().await;
+    let admin = Caller::Person("operator");
+    harness.person_holds(&admin_grants());
+    harness
+        .put_policy_in(
+            &admin,
+            "workspace",
+            None,
+            serde_json::json!({
+                "ceiling": [ ceiling_json("message_new", &[]) ],
+                "effects": {
+                    "message_approved": { "effect": "unattended", "cancelWindowSeconds": 0 },
+                    "message_new": { "effect": "approval" },
+                    "sign": { "effect": "approval", "limits": { "counterparties": ["listed@example.test"] } }
+                }
+            }),
+            None,
+        )
+        .await
+        .expect("the policy");
+    let session = harness.session().await;
+    let other = harness.session().await;
+    let message = |to: &str| message_step(None, to, "Hello.");
+    let raise = |session: String, to: String| {
+        let harness = &harness;
+        async move {
+            harness
+                .raise_in(&session, "publication.approve", message(&to))
+                .await
+                .expect("raise a message")
+        }
+    };
+    let settled_by_policy = |request: &ApprovalRequest| {
+        request.status == LoginStatus::Completed
+            && decision_kind(request) == Some(ah_rest_api_contract::DecisionKind::Policy)
+    };
+
+    // (i) A person approved a first message to it: the next one is to an
+    // approved counterparty.
+    let first = raise(session.clone(), "person@example.test".into()).await;
+    assert_eq!(
+        first.status,
+        LoginStatus::Pending,
+        "a new counterparty waits: {first:?}"
+    );
+    harness
+        .decide(&admin, &first.id, approve(None))
+        .await
+        .expect("the person approves");
+    let again = raise(session.clone(), "person@example.test".into()).await;
+    log.record(format_args!("again: {again:?}"));
+    assert!(
+        settled_by_policy(&again),
+        "message_approved settles it: {again:?}"
+    );
+
+    // (ii) On a policy entry's counterparties.
+    let listed = raise(session.clone(), "listed@example.test".into()).await;
+    assert!(settled_by_policy(&listed), "{listed:?}");
+    // ... and on a grant's.
+    harness
+        .grant_specs(
+            &other,
+            vec![spec(
+                Capability::MessageNew,
+                CapabilityLimits {
+                    counterparties: names(&["granted@example.test"]),
+                    ..limits()
+                },
+                Some(0),
+            )],
+        )
+        .await
+        .expect("a grant naming a counterparty");
+    let granted = raise(other.clone(), "granted@example.test".into()).await;
+    assert!(settled_by_policy(&granted), "{granted:?}");
+
+    // A message a grant settled on its own approves nothing: the session
+    // without that grant still waits for a person.
+    harness
+        .grant_specs(
+            &other,
+            vec![spec(Capability::MessageNew, limits(), Some(0))],
+        )
+        .await
+        .expect("an unlimited message grant");
+    let by_grant = raise(other.clone(), "unknown@example.test".into()).await;
+    assert_eq!(
+        decision_kind(&by_grant),
+        Some(ah_rest_api_contract::DecisionKind::Grant),
+        "{by_grant:?}"
+    );
+    let still_new = raise(session.clone(), "unknown@example.test".into()).await;
+    assert_eq!(still_new.status, LoginStatus::Pending, "{still_new:?}");
+
+    // An entry naming another address does not approve this one.
+    let elsewhere = raise(session.clone(), "elsewhere@example.test".into()).await;
+    assert_eq!(elsewhere.status, LoginStatus::Pending, "{elsewhere:?}");
+}
+
+/// The server registers the connector capabilities
+/// (`specs/Department-SaaS-Connectors.md` § "The connector entries of the
+/// registry"): the policy routes accept a key naming a connector operation,
+/// which a registry of the step capabilities alone refuses, and the
+/// capability listing shows the connector entries with their tiers. The
+/// connectors are the built-in manifests the server's own Extension store
+/// serves; no connector is faked.
+#[tokio::test]
+async fn policy_routes_accept_connector_capability_keys() {
+    let mut log = FailureLog::new("approval-requests", "policy-connector-capability-keys");
+    let mut harness = Harness::new().await;
+    harness.catalog_workspace(WORKSPACE_A).await;
+    let admin = Caller::Person("operator");
+    harness.person_holds(&admin_grants());
+
+    // The server's registry holds them.
+    for name in ["cms.draft.create", "ledger.read", "docs.suggest.legal"] {
+        assert!(
+            harness.state.capability_registry.get(name).is_some(),
+            "{name}"
+        );
+    }
+    let summaries = harness.capabilities_of(WORKSPACE_A).await;
+    let cms_read = summaries
+        .iter()
+        .find(|summary| summary.entry.name == "cms.read")
+        .expect("cms.read is listed");
+    assert_eq!(cms_read.entry.tiers, ["read_only", "write_gated"]);
+    let tiers: Vec<(Option<&str>, ah_rest_api_contract::Effect)> = cms_read
+        .effects
+        .iter()
+        .map(|row| (row.tier.as_deref(), row.session.effect))
+        .collect();
+    log.record(format_args!("cms.read under standard: {tiers:?}"));
+    assert_eq!(
+        tiers,
+        [
+            (Some("read_only"), ah_rest_api_contract::Effect::Unattended),
+            (Some("write_gated"), ah_rest_api_contract::Effect::Approval),
+        ]
+    );
+
+    let effects = serde_json::json!({
+        "cms.draft.create": { "effect": "unattended" },
+        "family:ledger": { "effect": "approval" },
+        "tier:read_only": { "effect": "unattended" },
+    });
+    let written = harness
+        .put_policy_in(
+            &admin,
+            "workspace",
+            Some(WORKSPACE_A),
+            serde_json::json!({ "effects": effects }),
+            None,
+        )
+        .await
+        .expect("connector keys are accepted");
+    assert_eq!(written.revision, 1);
+    for key in ["cms.draft.create", "family:ledger", "tier:read_only"] {
+        assert!(written.policy.effects.contains_key(key), "{key}");
+    }
+    harness
+        .patch_policy_in(
+            &admin,
+            "workspace",
+            Some(WORKSPACE_A),
+            serde_json::json!({ "effects": { "cms.publish.public": { "effect": "denied" } } }),
+            Some(1),
+        )
+        .await
+        .expect("a connector key is accepted by PATCH");
+
+    // A registry of the step capabilities alone refuses the same keys.
+    harness.state.capability_registry = Arc::new(ah_rest_api_contract::CapabilityRegistry::steps());
+    for (key, why) in [
+        ("cms.draft.create", "is not a capability of the registry"),
+        ("family:ledger", "no capability is of family 'ledger'"),
+    ] {
+        let refused = harness
+            .put_policy_in(
+                &admin,
+                "workspace",
+                None,
+                serde_json::json!({ "effects": { key: { "effect": "approval" } } }),
+                None,
+            )
+            .await
+            .expect_err("a steps-only registry refuses a connector key");
+        log.record(format_args!("steps only, {key}: {refused:?}"));
+        assert!(
+            matches!(refused, ServerError::BadRequest(ref message) if message.contains(why)),
+            "{key}: {refused:?}"
+        );
+    }
 }

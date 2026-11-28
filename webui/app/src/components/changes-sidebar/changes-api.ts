@@ -7,10 +7,11 @@
  * The shapes are the ones `ux-changes` proposed to `ux-ledger`
  * (`~/ah/ux-changes-questions.md`, P1); JSON is snake_case like
  * `crates/ah-rest-server/src/review_record.rs`. Storybook injects the stand-in
- * (`changes-mock.ts`) that implements the same `ChangesApi`.
+ * (`stand-ins/changes.ts`) that implements the same `ChangesApi`.
  */
 
-import { SESSION_CHANGES_PATH } from './changes-config';
+import { SESSION_CHANGES_PATH } from './changes-config.js';
+import { createHttpUiActionsApi, type UiActionsApi } from './ui-actions.js';
 
 export type AreqStage =
   | 'proposed'
@@ -54,7 +55,8 @@ export interface AreqApproval {
     state: LandingState;
     repo: string;
     branch?: string | null;
-    via: 'land_queue' | 'pull_request';
+    /** `session`: the session holding the card applied it (UIA-AREQ12). */
+    via: 'land_queue' | 'pull_request' | 'session';
     url?: string | null;
     message?: string | null;
   } | null;
@@ -231,6 +233,23 @@ export interface ChangesApi {
   milestoneReviews?(branches: readonly BranchChanges[]): Promise<MilestoneReview[]>;
   /** `GET /api/v1/tasks/{id}/review-record` (RS-AREQ7): one task's record, ungrouped. */
   reviewRecord?(taskId: string): Promise<ReviewRecord>;
+  /**
+   * One file of a session's workspace as text (the session file route,
+   * `GET /api/v1/sessions/{id}/files/content/*path`): the Specs tab's
+   * renderers read the spec documents with it
+   * (specs/Specialized-Spec-Renderers.md SSR-AREQ6). Absent: a document shows
+   * what the record's patches carry (an added file whole, a modified one as
+   * its diff).
+   */
+  readFile?(sessionId: string, path: string): Promise<string>;
+  /**
+   * The UI action service (specs/UI-Actions-On-Session-Files.md): a feature's
+   * priority or status, an AREQ's approval, rejection or rewording, applied to
+   * the session's file by the process that holds the session. Absent (a
+   * wrapper client that predates it): catalog fields are read-only and the
+   * AREQ card uses the AREQ methods above.
+   */
+  actions?: UiActionsApi;
 }
 
 export interface ManagerCommentInput {
@@ -355,5 +374,6 @@ export function createHttpChangesApi(options?: {
     sendToManager: input => sendToManagerOverHttp(input, call),
     reviewRecord: taskId =>
       call<ReviewRecord>('GET', `/api/v1/tasks/${encodeURIComponent(taskId)}/review-record`),
+    actions: createHttpUiActionsApi(options),
   };
 }

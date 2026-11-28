@@ -1084,6 +1084,30 @@ stores, searches and excerpts entries).
   (FSA13: introspection p99 4.0 s, worst 8.8 s locally; up to 6.9 s on the
   fleet hub under one throttled import).
 
+  <!-- cspell:ignore heaptrack mallopt -->
+
+  **Memory while indexing (FSA13, reopened 2026-11-26).** The throwaway
+  server of FSA13's re-run (the installed release build) reached 1,352 MB
+  resident while it indexed its backlog after an import, against 670 MB on
+  the older build. The growth is the C library's allocator, not live data:
+  glibc's `malloc` gives each thread that contends for the heap an arena of
+  its own (up to eight per core) and keeps what is freed in it, and a
+  rebuild runs on the blocking pool, a different thread each time, with
+  transient buffers of tens of MB (an entry rendered, sealed and parsed,
+  its segments rendered). Measured on the same store during backlog
+  indexing (`/proc/<pid>/smaps`; a heap profiler was not usable on the
+  measuring host, `heaptrack` 1.5 aborts there): of 860 MiB resident,
+  about 650 MiB were some 20 glibc arenas (7 of them full 64 MiB heaps), 45
+  MiB the main heap, 70 threads; with `MALLOC_ARENA_MAX=2` the same build
+  peaked at 465 MiB over the same kind of work. **The bound:** a server
+  process (`ah server start`, the standalone `ah-rest-server`) limits glibc
+  to two arenas when it starts (`ah_rest_server::allocator`,
+  `mallopt(M_ARENA_MAX, 2)`), and at most one rendered entry is in memory
+  at a time (above), so its resident memory while indexing stays under
+  about 500 MiB on this host's store (465 MiB measured; the importing
+  server's resident peak stays below 670 MiB, FSA13's earlier bound). A
+  libc other than glibc is unaffected.
+
   An indexing failure never fails the upload. The flag is on in the daemon
   (`ah server start`) and the standalone `ah-rest-server`, whose history key
   storage is configured; a server built from `ServerConfig::default()` (tests,
@@ -1196,7 +1220,7 @@ stores, searches and excerpts entries).
     `501`. The design is in
     [Encrypted-Chat-History-Database.md § Tenant-scoped history](Encrypted-Chat-History-Database.md#-tenant-scoped-history-fsa12),
     and moving a tenant's data between deployments in
-    [Tenant-Data-Moves.md](Tenant-Data-Moves.md) (draft).
+    [Tenant-Data-Moves.md](Tenant-Data-Moves.md) (approved 2026-11-24).
 
 - **`GET /api/v1/search/sessions?q=&limit=&agent=&stream=`:** the server side
   of Federated-Session-Search.md §3.3, item 1, returning its §5 hit schema
@@ -1249,6 +1273,27 @@ n / (n + 1.2)) / 8`, in `[0, 1)`, so occurrences never lift a session past a
   scans the 500 most recently updated entries. At most 2,000 candidates, the
   most recently updated, are decrypted and verified (`truncated` says when
   there were more).
+
+  **Proposed (for operator approval, 2026-11-26; replaces the ranking above
+  for the SDS3 SQLite and the PostgreSQL index, the SDS8 store keeps it):**
+  a search ranks from the index alone and decompresses only the hits it
+  returns ([Encrypted-Chat-History-Database.md § "Search ranks from the
+  index"](Encrypted-Chat-History-Database.md)). The tiers keep their
+  meaning and order, but they are decided by which classes of the session's
+  text hold every query word as a word of the word index (created, then
+  created or authored, then any class but the URL list, then the URL list
+  too), not by one turn; a session found only through substrings ranks
+  _scattered_. The phrase flag is the whole query as a phrase of the word
+  index in those classes. The occurrence count no longer ranks: the score
+  is `(2 × tier + phrase + ½ × event) / 8`, `event` being 1 unless the match
+  needed the URL list, and the most recently updated session breaks ties.
+  The candidates are the lookup rule's; at most 2,000 of them, the most
+  recently updated, are ranked (`truncated` says when there were more), and
+  nothing is verified against a transcript. A
+  hit's `matched_in` and snippet come from the first turn of its tier's
+  classes that holds the query. Why: verifying candidates against their
+  transcripts cost seconds on 173 sessions and grows with the candidates;
+  the latency target is in that section.
 
 - **`GET /api/v1/sessions/{id}/excerpt?around=&context=&max=`:** the turns
   around the first `max` (default 3, at most 20) turns of one session that

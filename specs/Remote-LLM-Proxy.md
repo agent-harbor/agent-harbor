@@ -571,8 +571,8 @@ response time, tokens, credential and rate-limit wait), `backends` (per
 
 Every metric is prefixed `ah_llm_proxy_`. Labels are agent names, account
 names, window kinds and scopes, request outcomes, health states, switch
-reasons, shim outcomes, pass-on causes, backend names and the closed
-selection, admission and limit-event sets below; no token, token
+reasons, shim outcomes, pass-on causes, backend names, cold-cache causes
+and turn classes, and the closed selection, admission and limit-event sets below; no token, token
 digest, credential, device id or capture session id is exported.
 
 | Metric                                                                                                                                                                                                                                                        | Type           | Served by    |
@@ -597,6 +597,8 @@ digest, credential, device id or capture session id is exported.
 | `limits_passed_on_total{agent,cause}`                                                                                                                                                                                                                         | counter        | serve-remote |
 | `account_unspent_limit_loss_ratio_total{agent,account,window,cause}`, `account_windows_ended_total{agent,account,window,outcome}` (LOSS-AREQ1)                                                                                                                | counter        | serve-remote |
 | `account_unspent_ratio{agent,account,window}`, `account_hours_to_reset{agent,account,window}` (LOSS-AREQ2)                                                                                                                                                    | gauge          | serve-remote |
+| `cold_cache_turns_total{agent,account,cause}`, `cold_cache_write_tokens_total{agent,account,cause}`, `cold_cache_loss_input_token_equivalents_total{agent,account,cause}` (LOSS-AREQ3; absent until the first cold turn)                                      | counter        | serve-remote |
+| `cold_cache_classified_turns_total{class}` (LOSS-AREQ4; the seven classes from the first scrape)                                                                                                                                                              | counter        | serve-remote |
 | `ingest_buffer_entries`; `ingest_dropped_total`, `ingest_rejected_total`                                                                                                                                                                                      | gauge; counter | serve-remote |
 | `token_verifier_last_good_tokens`; `token_verifier_stale_acceptances_total` (decision Q117)                                                                                                                                                                   | gauge; counter | serve-remote |
 | `ca_not_after_timestamp_seconds`                                                                                                                                                                                                                              | gauge          | serve-remote |
@@ -604,8 +606,9 @@ digest, credential, device id or capture session id is exported.
 | `backend_healthy{backend}`, `backend_circuit_open{backend}`, `backend_active_requests{backend}`                                                                                                                                                               | gauge          | proxy        |
 
 The usage families (`usage_tokens_total`, `usage_reasoning_tokens_total`, `usage_exchanges_total`,
-`usage_list_price_cost_usd_total`, `usage_unpriced_exchanges_total`, `account_ratelimit_*`) are proposed in
-[Remote-LLM-Proxy-Usage-Metrics.md](Remote-LLM-Proxy-Usage-Metrics.md) and not exported yet.
+`usage_list_price_cost_usd_total`, `usage_unpriced_exchanges_total`, `account_ratelimit_*`) are specified in
+[Remote-LLM-Proxy-Usage-Metrics.md](Remote-LLM-Proxy-Usage-Metrics.md) and exported since EWS12
+([Usage metrics](#usage-metrics) below).
 
 The names follow the Prometheus naming practice
 (<https://prometheus.io/docs/practices/naming/>): base units (seconds, not
@@ -641,7 +644,9 @@ ordering by weekly reset changed which account was chosen and `false` otherwise
 name every other family carries; the family adds no other free text. Counters
 start again at zero with a restart. The latest binding of each account is also
 kept in the proxy host's store file `account-bindings.json`, which
-`ah credentials status` reads on that host; it is not a field of any API payload.
+`ah credentials status` reads on that host and from which the host uploads each
+account's latest record to the hub with its limit batches (EWS10,
+`specs/Account-Limits-Dashboard.md` § "Push: every collection point to the hub").
 
 The RLP-AREQ7 series exist only while they say something. `account_health_cause`
 has one sample, `1`, for the cause of an account's current unhealthy mark
@@ -765,6 +770,40 @@ session id, prompt, model or path.
   `absent`, `unknown`; AL48-SEL) is read at the same instant from the limit
   snapshot the selection reads, so `MAS-AREQ9`'s population is the selector
   `five_hour_state="absent"`.
+
+#### Usage metrics
+
+The tokens, list-price dollars and coverage of the traffic the proxy relays are
+specified in [Remote-LLM-Proxy-Usage-Metrics.md](Remote-LLM-Proxy-Usage-Metrics.md)
+(RUM-AREQ1 to RUM-AREQ5); the families exported so far (milestone EWS12) are:
+
+- `usage_tokens_total{agent,provider,account,model,type}` (RUM-AREQ1, EWS12 S1);
+- `usage_reasoning_tokens_total{agent,provider,account,model}` (RUM-AREQ1, EWS12 S1);
+- `usage_exchanges_total{agent,provider,account,model,usage}` (RUM-AREQ2, EWS12 S1),
+  which also counts, as `absent`, each fault answer the proxy replays or detours,
+  under the account that attempt was sent on.
+- `usage_list_price_cost_usd_total{agent,provider,account,model,source}` (RUM-AREQ3,
+  EWS12 S2): the API-equivalent list price, `source` `provider_reported` (the
+  provider's own `usage.cost`) or `price_table`, computed by the function the session
+  viewer's `request_cost` uses;
+- `usage_unpriced_exchanges_total{agent,provider,account,model}` (RUM-AREQ3, EWS12 S2):
+  exchanges with usage that cannot be priced, which add no dollar.
+- `account_ratelimit_limit`, `account_ratelimit_remaining` and
+  `account_ratelimit_reset_timestamp_seconds{agent,account,resource}` (RUM-AREQ4,
+  EWS12 S3): gauges of the headroom an API-key account's provider reports
+  (`anthropic-ratelimit-<resource>-*`, `x-ratelimit-*-<resource>`), `resource` in
+  `requests`, `tokens`, `input_tokens`, `output_tokens`, from its latest response; a
+  subscription account's unified windows set none (they are
+  `account_window_*`), so the family is empty on a fleet of subscription accounts.
+
+The two rare series (`usage_unpriced_exchanges_total` and the `provider_reported`
+dollars) are exported at `0` for every account served and every allow-listed model
+of its provider from the first scrape; the others are created at their first
+increment.
+
+`agent` and `account` are written as every `account_*` family writes them, and
+`model` is an id of the price table's section of the exchange's provider, else
+`other` (RUM-AREQ5).
 
 ## Decisions
 
@@ -894,6 +933,7 @@ in the file named.
 | Q116 | A fault body is classified on its decoded content (gzip, deflate, br, zstd, stacked); the agent gets the bytes unchanged                                    | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
 | Q117 | Operator decisions, 2026-11-10: an unanswered introspection keeps a token's last good answer (kept across restarts); only a server answer ends it           | [LLM-Request-Capture.md § Hub outages](LLM-Request-Capture.md#device-token-hub-outages)          |
 | Q118 | An unnamed session whose account is removed or inactive is moved to another; the relay passes on its re-registration refusal, backing off to 5 min          | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
+| Q127 | An ACP client's `codex-acp` (Q96) carries the user's hook trust as Q101 does, in the bridge's `CODEX_CONFIG` object; not the deprecated bridge              | [Placeholder logins § Decisions](Remote-LLM-Proxy-Placeholder-Logins.md#decisions)               |
 
 ## Open Questions
 

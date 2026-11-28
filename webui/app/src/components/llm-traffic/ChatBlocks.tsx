@@ -46,16 +46,18 @@ export const ExchangeName = createContext<(id: string) => string>(id => id);
 /** Lines a block shows before "show all". */
 export const CLAMP_LINES = 12;
 
-const ROLE_RULE: Record<string, string> = {
-  system: 'border-l-status-warning',
-  developer: 'border-l-status-warning',
-  user: 'border-l-brand',
-  assistant: 'border-l-status-success',
-  tool: 'border-l-purple-400',
-  response: 'border-l-status-success',
+/** The role label's colour: the role is told by its label, not a left-edge rule
+ * (Design-System.md, "No left-edge accent bars"). */
+const ROLE_TONE: Record<string, string> = {
+  system: 'text-status-warning-text',
+  developer: 'text-status-warning-text',
+  user: 'text-brand',
+  assistant: 'text-status-success-text',
+  tool: 'text-cmd-op',
+  response: 'text-status-success-text',
 };
-const ruleOf = (role: string, block: LlmTrafficBlock) =>
-  block.kind === 'tool_result' ? 'border-l-purple-400' : (ROLE_RULE[role] ?? 'border-l-bdr');
+const toneOf = (role: string, block: LlmTrafficBlock) =>
+  block.kind === 'tool_result' ? 'text-cmd-op' : (ROLE_TONE[role] ?? 'text-secondary');
 
 /** About four characters a token. */
 export const estimateTokens = (chars: number) => Math.round(chars / 4);
@@ -67,14 +69,14 @@ function ClampedText(props: { text: string; mono?: boolean }): JSX.Element {
   return (
     <>
       <div
-        class={`${props.mono ? 'font-mono text-[11px]' : 'text-xs'} whitespace-pre-wrap break-words text-primary`}
+        class={`${props.mono ? 'font-mono text-[11px]' : 'max-w-[75ch] text-xs'} whitespace-pre-wrap break-words text-primary`}
       >
         {clamped() ? lines().slice(0, CLAMP_LINES).join('\n') : props.text}
       </div>
       <Show when={clamped()}>
         <button
           type="button"
-          class="mt-0.5 text-[10px] text-brand hover:underline"
+          class="mt-0.5 text-[11px] text-brand hover:underline"
           onClick={() => setAll(true)}
         >
           show all ({lines().length.toLocaleString()} lines)
@@ -110,7 +112,7 @@ export function ChatBlock(props: {
       {target => (
         <button
           type="button"
-          class="ml-auto flex-none text-[10px] text-brand hover:underline"
+          class="ml-auto flex-none text-[11px] text-brand hover:underline"
           data-testid="tool-link"
           onClick={() => props.onOpenExchange?.(target())}
         >
@@ -136,15 +138,13 @@ export function ChatBlock(props: {
     }
   };
   return (
-    <div
-      class={`border-l-2 ${ruleOf(props.role, b())} py-0.5 pl-2`}
-      data-role={props.role}
-      data-kind={b().kind}
-    >
-      <div class="flex items-center gap-2 text-[10px] text-muted">
-        <span class="font-semibold uppercase tracking-wide">{props.role}</span>
+    <div class="py-0.5" data-role={props.role} data-kind={b().kind}>
+      <div class="flex items-center gap-2 text-[11px] text-secondary">
+        <span class={`font-semibold uppercase tracking-wide ${toneOf(props.role, b())}`}>
+          {props.role}
+        </span>
         <Show when={kindLabel()}>
-          <span classList={{ 'text-status-error': !!b().isError }}>{kindLabel()}</span>
+          <span classList={{ 'text-status-error-text': !!b().isError }}>{kindLabel()}</span>
         </Show>
         <Show when={b().kind === 'tool_use'}>
           {link(props.links?.resultIn.get(b().toolId ?? ''), 'result in {id} →')}
@@ -249,7 +249,7 @@ function Messages(props: {
 }
 
 const SectionTitle = (props: { children: JSX.Element }) => (
-  <h3 class="mt-1 mb-1 text-[10px] font-semibold uppercase tracking-wide text-muted">
+  <h3 class="mt-1 mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">
     {props.children}
   </h3>
 );
@@ -268,7 +268,7 @@ function ResponseBlocks(props: {
       <Show when={response()?.error}>
         {error => (
           <div
-            class="border-l-2 border-l-status-error py-0.5 pl-2 text-xs text-status-error"
+            class="rounded bg-status-error-bg px-2 py-1 text-xs text-status-error-text"
             data-kind="error"
           >
             error · {error()}
@@ -276,7 +276,7 @@ function ResponseBlocks(props: {
               {next => (
                 <button
                   type="button"
-                  class="ml-2 text-[10px] text-brand hover:underline"
+                  class="ml-2 text-[11px] text-brand hover:underline"
                   onClick={() => props.onOpenExchange?.(next())}
                 >
                   retried as {nameOf(next())} →
@@ -310,7 +310,7 @@ function ResponseBlocks(props: {
         </For>
       </Show>
       <Show when={response()?.stopReason}>
-        {stop => <p class="mt-1 text-[10px] text-muted">stop: {stop()}</p>}
+        {stop => <p class="mt-1 text-[11px] text-muted">stop: {stop()}</p>}
       </Show>
     </>
   );
@@ -375,7 +375,7 @@ export function TurnTab(props: {
             <Show when={props.onShowDiff}>
               <button
                 type="button"
-                class="ml-auto text-brand hover:underline"
+                class="btn btn-ghost btn-sm ml-auto -my-0.5 text-brand"
                 onClick={() => props.onShowDiff?.()}
               >
                 Show diff
@@ -456,15 +456,18 @@ function Collapsible(props: {
 const messageChars = (message: LlmTrafficMessage) =>
   message.blocks.reduce((n, b) => n + (b.text ?? b.input ?? b.raw ?? '').length, 0);
 
+/** The cached prefix: a faint brand tint (not a left-edge rule), its divider
+ * lines in the brand at 45%. */
 const CACHED_RAIL: JSX.CSSProperties = {
-  'border-color': 'color-mix(in oklab, var(--brand-primary) 45%, transparent)',
+  'background-color': 'color-mix(in oklab, var(--brand-primary) 6%, transparent)',
 };
+const CACHED_LINE = 'color-mix(in oklab, var(--brand-primary) 45%, transparent)';
 
 /** `— cached above (12.3k tokens) —`: where the provider's cache stopped matching. */
 function CachedDivider(props: { prefix: CachedPrefix }): JSX.Element {
   return (
     <div
-      class="flex items-center gap-2 text-[10px] text-muted"
+      class="flex items-center gap-2 text-[11px] text-muted"
       role="separator"
       aria-label={cachedPrefixLabel(props.prefix)}
       title={
@@ -474,9 +477,9 @@ function CachedDivider(props: { prefix: CachedPrefix }): JSX.Element {
       }
       data-testid="conversation-cached-divider"
     >
-      <span class="h-px flex-1" style={{ 'background-color': CACHED_RAIL['border-color'] }} />
+      <span class="h-px flex-1" style={{ 'background-color': CACHED_LINE }} />
       <span>{cachedPrefixLabel(props.prefix)}</span>
-      <span class="h-px flex-1" style={{ 'background-color': CACHED_RAIL['border-color'] }} />
+      <span class="h-px flex-1" style={{ 'background-color': CACHED_LINE }} />
     </div>
   );
 }
@@ -492,7 +495,7 @@ export function ConversationTab(props: {
   );
   const recent = () => Math.min(indexed().length, 4);
   // Where the provider's cache stopped matching (LTV-AREQ10): the messages
-  // before it ride a quiet "cached" rail, a divider marks the stop.
+  // before it sit on a faint brand tint, a divider marks the stop.
   const prefix = createMemo(() => cachedPrefix(props.detail));
   /**
    * The messages in chunks: the earlier ones in collapsed groups, the last
@@ -538,7 +541,7 @@ export function ConversationTab(props: {
         {c => (
           <>
             <Show when={c().parseError}>
-              <p class="text-xs text-status-warning">
+              <p class="text-xs text-status-warning-text">
                 Request not parsed: {c().parseError} (see the Request tab)
               </p>
             </Show>
@@ -571,7 +574,7 @@ export function ConversationTab(props: {
                   </Show>
                   <div
                     class="flex flex-col gap-1.5"
-                    classList={{ 'border-l-2 pl-1.5': chunk.cached }}
+                    classList={{ 'rounded p-1.5': chunk.cached }}
                     style={chunk.cached ? CACHED_RAIL : {}}
                     data-cached={chunk.cached ? 'true' : undefined}
                   >

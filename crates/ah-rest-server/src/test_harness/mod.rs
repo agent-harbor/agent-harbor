@@ -54,3 +54,64 @@ pub async fn retire_paused_processes_at(
 ) -> anyhow::Result<Vec<String>> {
     Box::pin(crate::budget_pause::retire_paused_processes(state, now_ms)).await
 }
+
+/// Record, for a session a test created directly in the session store, the
+/// execution contract the server's Manager launch writes for the Manager's
+/// own session (`FreshSpawnHost`, through `TaskLaunchOrigin`: caller kind
+/// `manager`, the role as its reference). The route layer recognizes a Manager
+/// session by this contract and not by its `ah.manager.role` label
+/// (`data_auth::manager_session`), so a fixture that needs a Manager session
+/// without launching one through the hub binds it here. A session that
+/// carries the label but no such contract is a worker with a spoofed label.
+pub async fn record_manager_launch(
+    db: &ah_local_db::Database,
+    session_id: &str,
+    role: &str,
+) -> anyhow::Result<()> {
+    let sealed =
+        ah_execution_profiles::admission::canonicalize(ah_rest_api_contract::ExecutionContract {
+            schema_version: ah_execution_profiles::admission::CONTRACT_SCHEMA_VERSION,
+            profile: None,
+            profile_revision: None,
+            fields: Default::default(),
+            workspace: None,
+            sandbox: None,
+            closure: None,
+            grants: Default::default(),
+            launch_slot: None,
+            llm_policy: None,
+            contraction: None,
+            policy_revision: ah_execution_profiles::admission::policy_revision([]),
+        })
+        .map_err(|diagnostic| anyhow::anyhow!("{diagnostic}"))?;
+    let contract_id = format!("ctr_{}", uuid::Uuid::new_v4().simple());
+    let mut tx = db.begin_tenant_tx(ah_local_db::DEFAULT_TENANT_ID).await?;
+    let outcome = ah_local_db::ExecutionContracts::insert(
+        tx.as_mut(),
+        ah_local_db::DEFAULT_TENANT_ID,
+        &ah_local_db::NewContract {
+            contract_id: &contract_id,
+            team_key: "",
+            digest: &sealed.digest,
+            document: &sealed.canonical_json,
+            origins: "{}",
+            caller_kind: ah_rest_api_contract::execution_profiles::LaunchCallerKind::Manager
+                .as_str(),
+            caller_ref: Some(role),
+            task_id: None,
+            session_id: Some(session_id),
+            parent_contract_id: None,
+            idempotency_key: None,
+            request_digest: None,
+            principal: None,
+            scope_workspace: None,
+            binding: None,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    match outcome {
+        ah_local_db::ContractInsertOutcome::Inserted(_) => Ok(()),
+        other => anyhow::bail!("the Manager's contract was not stored: {other:?}"),
+    }
+}

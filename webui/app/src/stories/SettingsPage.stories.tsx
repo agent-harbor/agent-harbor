@@ -2,100 +2,188 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Storybook stories for the Settings page.
- *
- * The Settings page is a self-contained component with tab navigation
- * (General, Keyboard Shortcuts, Agent Settings, Active Agents). Since it
- * uses no context providers or live data, it can be rendered directly.
+ * Settings page stories (specs/WebUI-Testing-Architecture.md, WTA-AREQ5):
+ * every story renders the production SettingsPageView driven by the
+ * production createSettingsPageVM over the stand-in services
+ * (`stand-ins/settings.ts`), in the app frame. A story is the tab the page
+ * opens on.
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
+import { expect, userEvent, within } from 'storybook/test';
 
+import { neverSavedBadgeFixture } from '@agent-harbor/webui-shared/viewmodel/__fixtures__/telemetry-badge';
+import { testExportSuccessFixture } from '@agent-harbor/webui-shared/viewmodel/__fixtures__/telemetry-health';
+
+import { SettingsPageView } from '../pages/settings/SettingsPageView';
+import { createSettingsPageVM, type TabId } from '../pages/settings/settings-page-vm';
+import { standInServices } from '../stand-ins';
+import {
+  createStandInSettingsServices,
+  telemetryStatusNow,
+  type StandInSettingsOptions,
+} from '../stand-ins/settings';
+import { AppPageFrame } from './app-page-frame';
 import { StorybookProviders } from './MockProviders';
-import Settings from '../routes/(app)/settings';
 
-// =============================================================================
-// Layout wrapper
-// =============================================================================
-
-/**
- * App layout matching routes/(app).tsx structure.
- * Uses inline header/footer to avoid @solidjs/router <A> conflicts in Storybook.
- */
-const AppPageLayout = (props: { children: any }) => {
+/** The page over the stand-ins, in the app frame, as routes/(app).tsx renders it. */
+function page(initialTab?: TabId, options: StandInSettingsOptions = {}) {
+  const vm = createSettingsPageVM(
+    standInServices(createStandInSettingsServices(options)),
+    initialTab ? { initialTab } : {},
+  );
   return (
     <StorybookProviders>
-      <div class="flex h-screen flex-col bg-surface-page">
-        {/* A stand-in for the Navbar, with its window-controls safe area: in
-            the macOS app it starts after the traffic lights and centres its
-            32 px row on them (16 + 16 = --window-controls-center-y). */}
-        <header class="window-titlebar border-b border-white/10 bg-surface-page/80 px-6 py-3 backdrop-blur-md window-inset:py-4 window-inset:pl-[var(--window-controls-inset-start)]">
-          <div class="flex items-center">
-            <div class="flex items-center space-x-3">
-              <div class="h-8 w-8 rounded-lg bg-brand/20 flex items-center justify-center text-brand font-bold text-sm">
-                AH
-              </div>
-              <h1 class="text-xl font-bold text-heading">Agent Harbor</h1>
-            </div>
-          </div>
-        </header>
-        <main id="main" class="flex-1 overflow-hidden">
-          {props.children}
-        </main>
-        <footer class="flex items-center justify-between border-t border-bdr bg-surface-card px-4 py-2 font-mono text-[9px] text-muted">
-          <span>
-            <span class="text-secondary font-bold">Ctrl+N</span> New task
-          </span>
-          <span>
-            <span class="text-secondary font-bold">↑↓</span> Navigate
-          </span>
-        </footer>
-      </div>
+      <AppPageFrame title="Settings">
+        <SettingsPageView vm={vm} />
+      </AppPageFrame>
     </StorybookProviders>
   );
-};
-
-// =============================================================================
-// Storybook configuration
-// =============================================================================
+}
 
 export default {
   title: 'Pages/Settings',
-  component: Settings,
-  parameters: {
-    layout: 'fullscreen',
+  component: SettingsPageView,
+  parameters: { layout: 'fullscreen' },
+} satisfies Meta<typeof SettingsPageView>;
+
+type Story = StoryObj<typeof SettingsPageView>;
+
+/** All settings sections, the General tab open. */
+export const Default: Story = { render: () => page() };
+
+/** The Agent Settings tab open. */
+export const AgentSettings: Story = { render: () => page('agents') };
+
+/** The Voice tab open. */
+export const VoiceSettings: Story = { render: () => page('voice') };
+
+/** The Keyboard Shortcuts tab open. */
+export const KeyboardShortcuts: Story = { render: () => page('keyboard') };
+
+/** The Active Agents tab open. */
+export const ActiveAgents: Story = { render: () => page('active') };
+
+/**
+ * The Extras tab: the installed Extras (one in the default set, one clamped
+ * out of it by policy) and the default editors of each scope.
+ */
+export const Extras: Story = {
+  render: () =>
+    page('extras', {
+      extras: {
+        default: ['spec-review', 'figma-wireframing'],
+        installed: ['spec-review', 'repo-guard', 'figma-wireframing'],
+        clamped: ['figma-wireframing'],
+      },
+    }),
+};
+
+/** The Extras tab when the hub cannot list the Extras. */
+export const ExtrasError: Story = {
+  render: () => page('extras', { extrasError: { status: 503, detail: 'The hub is restarting.' } }),
+};
+
+/** The Telemetry tab: a configured export, every process reporting, nothing dropped. */
+export const Telemetry: Story = { render: () => page('telemetry') };
+
+/** The Telemetry tab before the status read answers. */
+export const TelemetryLoading: Story = {
+  render: () => page('telemetry', { telemetryStatus: 'pending' }),
+};
+
+/** The Telemetry tab for a user who is not a host administrator. */
+export const TelemetryForbidden: Story = {
+  render: () => page('telemetry', { telemetryStatus: { status: 403 } }),
+};
+
+/** A proxy that dropped spans and metric points, and a recorder gone stale: the alerts. */
+export const TelemetryDroppedItems: Story = {
+  render: () => page('telemetry', { telemetryStatus: telemetryStatusNow() }),
+};
+
+/** Self-test pressed: it runs (the button disabled) until the export answers. */
+export const TelemetryTestRunning: Story = {
+  render: () => page('telemetry', { telemetryTestExport: 'pending' }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(await canvas.findByTestId('telemetry-test-export-button'));
   },
-} satisfies Meta<typeof Settings>;
-
-type Story = StoryObj<typeof Settings>;
-
-// =============================================================================
-// Stories
-// =============================================================================
-
-/** All settings sections rendered with the General tab active by default. */
-export const Default: Story = {
-  render: () => (
-    <AppPageLayout>
-      <Settings />
-    </AppPageLayout>
-  ),
 };
 
-/** Agent Settings tab focused — opens directly on the Agent Settings tab. */
-export const AgentSettings: Story = {
-  render: () => (
-    <AppPageLayout>
-      <Settings initialTab="agents" />
-    </AppPageLayout>
-  ),
+/** Self-test failed: the collector refused the export, the checks say which failed. */
+export const TelemetryTestFailed: Story = {
+  render: () =>
+    page('telemetry', {
+      telemetryTestExport: {
+        ...testExportSuccessFixture(),
+        ok: false,
+        accepted: false,
+        exportedSpans: 0,
+        exportedMetricPoints: 0,
+        error: 'The collector at http://127.0.0.1:4318 refused the connection.',
+      },
+    }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(await canvas.findByTestId('telemetry-test-export-button'));
+    await canvas.findByTestId('telemetry-test-export-result');
+  },
 };
 
-/** Voice tab focused. */
-export const VoiceSettings: Story = {
-  render: () => (
-    <AppPageLayout>
-      <Settings initialTab="voice" />
-    </AppPageLayout>
-  ),
+/** The Public Badge tab: an enabled badge, its preview, snippet and organizations. */
+export const PublicBadge: Story = { render: () => page('badge') };
+
+/** A badge never saved: off, the preview says so. */
+export const PublicBadgeDisabled: Story = {
+  render: () => page('badge', { badgeConfig: neverSavedBadgeFixture() }),
+};
+
+/** An unsaved edit: the handle changed, Save enabled. */
+export const PublicBadgeDirty: Story = {
+  render: () => page('badge'),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    const handle = await canvas.findByTestId('telemetry-badge-handle');
+    await userEvent.clear(handle);
+    await userEvent.type(handle, 'harbor-team');
+  },
+};
+
+/** The edit saved: the "Saved" notice. */
+export const PublicBadgeSaved: Story = {
+  render: () => page('badge'),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    const handle = await canvas.findByTestId('telemetry-badge-handle');
+    await userEvent.clear(handle);
+    await userEvent.type(handle, 'harbor-team');
+    await userEvent.click(canvas.getByTestId('telemetry-badge-save'));
+    await expect(await canvas.findByTestId('telemetry-badge-saved')).toBeTruthy();
+  },
+};
+
+/** The save refused by the server. */
+export const PublicBadgeSaveError: Story = {
+  render: () =>
+    page('badge', {
+      badgeSave: { status: 422, detail: 'The handle is taken by another account.' },
+    }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    const handle = await canvas.findByTestId('telemetry-badge-handle');
+    await userEvent.clear(handle);
+    await userEvent.type(handle, 'harbor-team');
+    await userEvent.click(canvas.getByTestId('telemetry-badge-save'));
+  },
+};
+
+/** Copy pressed where the clipboard refuses: the copy error. */
+export const PublicBadgeCopyFailed: Story = {
+  render: () => page('badge', { clipboard: 'refuses' }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(await canvas.findByTestId('telemetry-badge-copy'));
+    await canvas.findByTestId('telemetry-badge-copy-error');
+  },
 };

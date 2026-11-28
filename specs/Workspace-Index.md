@@ -1,10 +1,10 @@
 ---
 title: Workspace Index (issues and AREQs per workspace)
-status: Draft, Needs-Implementation
-last_updated: 2026-11-23
+status: Partly implemented (WebUI built; the daemon's index pending)
+last_updated: 2026-11-24
 ---
 
-<!-- cspell:words uncarded preseve accordeon -->
+<!-- cspell:words uncarded preseve accordeon visibile breadcrumps taskdetails -->
 
 # Workspace Index
 
@@ -40,16 +40,22 @@ stay the source of truth; nothing here is a record store.
 
 ## Implementation Status
 
-| Surface                                                 | Status                                                                                                                                             |
-| ------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Counters in the workspace selector (WSIX-AREQ1, 2)      | ☐ implemented in the WebUI                                                                                                                         |
-| Browse page `/workspaces/:id/issues` and `/areqs` (3–4) | ☐ implemented in the WebUI                                                                                                                         |
-| Status rules (WSIX-AREQ5, 6)                            | ☐ drafted for the daemon's index (`crates/ah-rest-server/src/workspace_index.rs`); not committed: no Rust build below the disk floor on 2026-11-23 |
-| Endpoints (WSIX-AREQ7)                                  | ☐ drafted with `crates/ah-rest-server/tests/workspace_index.rs`; not committed, not compiled or run (the disk floor, 2026-11-23)                   |
+| Surface                                                 | Status                                                                                                                                                           |
+| ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Counters in the workspace selector (WSIX-AREQ1, 2)      | ✓ implemented in the WebUI (`WorkspaceSwitcher`, `WorkspaceIndexCounters`); against a daemon without the endpoints a count is unknown and not shown (WSIX-AREQ2) |
+| Browse page `/workspaces/:id/issues` and `/areqs` (3–4) | ✓ implemented in the WebUI (`WorkspaceIndexPageView`, `workspace-index-page-vm.ts`)                                                                              |
+| Status rules (WSIX-AREQ5, 6)                            | ✓ implemented in the daemon's index (`crates/ah-rest-server/src/workspace_index.rs`, 2026-11-25)                                                                 |
+| Counters in the breadcrumb (8)                          | ✓ implemented in the WebUI (2026-11-24; TOP-60..TOP-62)                                                                                                          |
+| Endpoints (WSIX-AREQ7)                                  | ✓ implemented (`handlers/workspace_index.rs`), tested by `crates/ah-rest-server/tests/workspace_index.rs` (2026-11-25)                                           |
+
+The operator asked for WSIX-AREQ1..4 and 8 (2026-11-23 and 2026-11-24), so
+their cards are `[status:approved]`; the ledger reads them `implemented` once a
+completed milestone cites them. WSIX-AREQ5..7 are built (2026-11-25) and keep
+`[status:proposed]` until the operator approves them.
 
 ## Requirements
 
-### WSIX-AREQ1: Each workspace in the selector popup shows its issue count and its outstanding-AREQ count `[status:proposed]`
+### WSIX-AREQ1: Each workspace in the selector popup shows its issue count and its outstanding-AREQ count `[status:approved]`
 
 Origin: operator, 2026-11-23 (the words quoted in § Summary).
 
@@ -69,7 +75,7 @@ down by status. The counters use the shared design tokens (`text-muted`,
 Observed (☐ not yet): in the selector story with counters, each row shows both
 counters, and a screen reader names them as above.
 
-### WSIX-AREQ2: A count that is not known is not shown `[status:proposed]`
+### WSIX-AREQ2: A count that is not known is not shown `[status:approved]`
 
 While a workspace's counts load, its row shows a skeleton in the counters' place,
 of the counters' width, so the row does not shift when they arrive. When the
@@ -85,7 +91,7 @@ Observed (☐ not yet): a vitest renders a row whose counts are loading (a
 skeleton with `aria-busy`), one whose counts failed (no counter, no skeleton),
 and one whose counts are zero (`0 live issues`).
 
-### WSIX-AREQ3: Clicking a counter opens the browse page on the matching tab and closes the popup `[status:proposed]`
+### WSIX-AREQ3: Clicking a counter opens the browse page on the matching tab and closes the popup `[status:approved]`
 
 Clicking the issues counter goes to `/workspaces/:id/issues`, and the AREQs
 counter to `/workspaces/:id/areqs`, where `:id` is the workspace's identity
@@ -96,7 +102,7 @@ ordinary links, so a middle click opens the page in a new tab.
 Observed (☐ not yet): a vitest clicks the AREQs counter of a non-current
 workspace and sees the link's target, the popup closed and no `onSwitch` call.
 
-### WSIX-AREQ4: The browse page lists, filters, sorts and shows one item in detail `[status:proposed]`
+### WSIX-AREQ4: The browse page lists, filters, sorts and shows one item in detail `[status:approved]`
 
 The operator, 2026-11-23, reviewing the first version (verbatim): "The search in
 the upper right corner should remain global (i.e. the same control and behavior
@@ -137,12 +143,17 @@ in the task page's shell (TDP-AREQ17):
   contents, an issue's org file rendered (headings, the drawer as a property
   table, source blocks as code, links), or an AREQ's card text, its spec file and
   line, the milestones citing it and the spec section it sits in;
-- with **the right sidebar hidden**, the selected card's contents open under the
-  card's row of cards, as an accordion; with **both sidebars hidden**, the
-  cards flow into as many columns as the width holds (at least 20 rem each);
+- with **the right sidebar hidden**, a click on a card (or Enter on the selected
+  card in the list) opens the right sidebar with that item loaded, as a click
+  does with the sidebar open; with **both sidebars hidden**, the cards flow
+  into as many columns as the width holds (at least 20 rem each). Amended
+  (operator, 2026-11-24, verbatim): "I've changed my mind regarding the behavior of clicking an issue or AREQ while the sidebar is collapsed. This should just open the sidebar". This reverses the
+  accordion of 2026-11-23 (the selected card's contents opening under its row
+  of cards), which is removed;
 - **the keyboard**: `j`/`k` (and `←`/`→`) move the selection one card, `↑`/`↓`
-  one row of cards, `/` focuses the filter box, `Escape` closes the selection,
-  `[` and `]` switch tabs; in both layouts;
+  one row of cards, Enter (from the list) opens the selected card in the right
+  sidebar, `/` focuses the filter box, `Escape` closes the selection, `[` and
+  `]` switch tabs; in both layouts;
 - **both themes**, through the shared tokens only.
 
 A card shows only what its item carries: an issue its status, title, `:area:`
@@ -150,9 +161,11 @@ and `:recorded:`; an AREQ its status, id, title, the card's short text, its spec
 file and line, and the id and status of each milestone citing it. The selected
 item is in the URL (`?item=<name or id>`).
 
-Observed (☐ not yet): the browse page stories render each tab, the accordion and
-the grid in both themes; unit tests filter, move the selection with the
-keyboard and open the accordion.
+Observed (☐ not yet): the browse page stories render each tab and the grid in
+both themes, and `GridClickOpensSidebar` and `AreqsEnterOpensSidebar` play a
+click and an Enter that open the right sidebar; unit tests filter, move the
+selection with the keyboard, and open the sidebar from a click and from Enter
+in the list (not from Enter elsewhere).
 
 ### WSIX-AREQ5: The issue status rule `[status:proposed]`
 
@@ -236,10 +249,50 @@ which is never stale and re-parses only changed files. A workspace whose
 checkout the server does not host answers `409`, and the selector shows no
 counters for it (WSIX-AREQ2).
 
-Observed (☐ not yet): `crates/ah-rest-server/tests/workspace_index.rs`
+Observed: `crates/ah-rest-server/tests/workspace_index.rs`
 checks the counts and listings over a real checkout, that an unchanged checkout
 keeps its revision, that an added and a deleted issue file show at the next
 read, and the `409` and `404` answers.
+
+### WSIX-AREQ8: The breadcrumb's workspace item shows the selected workspace's counters `[status:approved]`
+
+Origin: operator, 2026-11-24 (verbatim, typos kept), first as a variant:
+
+> I'd like to see a version where the issue counts and the areqs count are
+> visibile right in the breadcrumps for the selected workspace. We can also
+> move the title before the progress bar circle and the priority setter.
+
+then as the design:
+
+> OK, I see the stories that you are mentioning, but the task details pages
+> are still using the old designs. You really need to reduce the proliferation
+> of duplicated code and alternative implementations. Let's try to drop the
+> black background on the issues and areqs counters in the top bar.
+
+The breadcrumb's workspace item (the first crumb of every shell page,
+TDP-AREQ2, and the secondary pages' `Navbar`) shows the **current workspace's**
+two counters of WSIX-AREQ1 between its name and its ▾: the same component,
+look, accessible names and tooltips with the breakdown by status, each a link
+to its browse page (WSIX-AREQ3; it does not open the popup). The counters are
+glyph and digits on the bar's background, with no chip fill
+([top-bar.md → TOP-60..TOP-63](Design-System/WebUI/top-bar.md#24a-the-workspace-items-counters-and-the-title-first-top-60top-63)).
+The workspace's name and its ▾ still open the selector popup, whose rows keep
+their own counters.
+
+- The item asks for the current workspace's counts **when the page shows it**
+  (not only when the popup opens: the one exception to WSIX-AREQ2's last
+  paragraph), again when the current workspace changes, and again when the popup
+  opens; the shown counts stay while a refresh loads.
+- WSIX-AREQ2's states hold in the item: a skeleton of the counters' size while
+  loading, **nothing** when the counts cannot be had, and `0` for a known zero.
+
+Observed: `WorkspaceSwitcher-counters.test.tsx` ("the crumb's own counters")
+checks the counts asked for at mount without the popup, the links, the name and
+▾ opening the popup while a counter does not, the three states, and a new
+request after a switch; `task-details-top-bar.test.tsx` checks the counters
+and the title-first order on the task page; the Storybook stories
+`pages-taskdetails--workspace-counters-*` and `--long-names*` cover the
+states.
 
 ## Cross-references
 

@@ -1,0 +1,22 @@
+{
+  "items": [
+    {
+      "id": "inbox-sim-0044",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0044",
+        "title": "Write the migration for accounts",
+        "host": "build-02",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 1,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T11:05:31Z",
+      "question": "Which of the two approaches should I take?"
+    }
+  ],
+  "generatedAt": "2026-11-24T11:15:00Z"
+}

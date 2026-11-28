@@ -38,7 +38,7 @@ use uuid::Uuid;
 use super::{
     DEFAULT_POLL_INTERVAL, EntryParseFailures, IgnoredRecordReason, IncrementalJsonlParser,
     SessionEntryType, SessionFileEvent, SessionFileWatcher, SessionWatcherError,
-    SessionWatcherResult,
+    SessionWatcherResult, TailWake,
 };
 
 /// Grok Build CLI session file watcher.
@@ -52,7 +52,16 @@ pub struct GrokSessionWatcher {
     offset: Arc<AtomicU64>,
     /// Entries that failed to parse; see [`EntryParseFailures`].
     parse_failures: Arc<EntryParseFailures>,
+    /// How the watch loop waits at the end of the file for more
+    /// ([`SessionFileWatcher::set_tail_wake`]).
+    tail_wake: TailWake,
     shutdown_tx: Option<mpsc::Sender<()>>,
+}
+
+/// How a watch loop reads: where it starts and how it waits for more.
+struct LoopMode {
+    start_from_end: bool,
+    tail_wake: TailWake,
 }
 
 impl GrokSessionWatcher {
@@ -63,6 +72,7 @@ impl GrokSessionWatcher {
             running: Arc::new(AtomicBool::new(false)),
             offset: Arc::new(AtomicU64::new(0)),
             parse_failures: EntryParseFailures::new(),
+            tail_wake: TailWake::polling(),
             shutdown_tx: None,
         }
     }
@@ -285,13 +295,18 @@ impl GrokSessionWatcher {
         parse_failures: Arc<EntryParseFailures>,
         event_tx: mpsc::Sender<SessionFileEvent>,
         mut shutdown_rx: mpsc::Receiver<()>,
-        start_from_end: bool,
+        mode: LoopMode,
     ) {
+        let LoopMode {
+            start_from_end,
+            tail_wake,
+        } = mode;
         let watcher = GrokSessionWatcher {
             session_path: session_path.clone(),
             running: running.clone(),
             offset: offset.clone(),
             parse_failures: Arc::clone(&parse_failures),
+            tail_wake: tail_wake.clone(),
             shutdown_tx: None,
         };
 
@@ -315,7 +330,7 @@ impl GrokSessionWatcher {
                         "GrokSessionWatcher: File not found, waiting: {}",
                         session_path.display()
                     );
-                    tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+                    tail_wake.wait().await;
                 }
                 Err(e) => {
                     warn!(
@@ -387,7 +402,7 @@ impl GrokSessionWatcher {
                         }
                     }
 
-                    tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+                    tail_wake.wait().await;
                 }
                 Ok(bytes_read) => {
                     let data = &buffer[..bytes_read];
@@ -560,6 +575,9 @@ fn parse_tool_arguments(arguments: Option<&Value>) -> Value {
 /// [`super::signal_watch_task_stop`].
 impl Drop for GrokSessionWatcher {
     fn drop(&mut self) {
+        if self.shutdown_tx.is_some() {
+            self.tail_wake.interrupt();
+        }
         super::signal_watch_task_stop(&self.running, &mut self.shutdown_tx);
     }
 }
@@ -595,6 +613,10 @@ impl SessionFileWatcher for GrokSessionWatcher {
         let running = self.running.clone();
         let offset = self.offset.clone();
         let parse_failures = self.parse_failures.clone();
+        let mode = LoopMode {
+            start_from_end,
+            tail_wake: self.tail_wake.clone(),
+        };
 
         tokio::spawn(async move {
             Self::watch_loop(
@@ -604,7 +626,7 @@ impl SessionFileWatcher for GrokSessionWatcher {
                 parse_failures,
                 event_tx,
                 shutdown_rx,
-                start_from_end,
+                mode,
             )
             .await;
         });
@@ -626,6 +648,7 @@ impl SessionFileWatcher for GrokSessionWatcher {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(()).await;
         }
+        self.tail_wake.interrupt();
 
         debug!(
             "GrokSessionWatcher: Stopped watching {}",
@@ -644,6 +667,10 @@ impl SessionFileWatcher for GrokSessionWatcher {
 
     fn entry_parse_failures(&self) -> Option<Arc<EntryParseFailures>> {
         Some(Arc::clone(&self.parse_failures))
+    }
+
+    fn set_tail_wake(&mut self, wake: TailWake) {
+        self.tail_wake = wake;
     }
 }
 

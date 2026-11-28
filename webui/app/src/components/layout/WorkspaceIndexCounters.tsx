@@ -26,17 +26,33 @@ export interface WorkspaceIndexCountersProps {
   state: WorkspaceCountsState | undefined;
   /** Called when a counter is followed (the popup closes). */
   onOpen?: (tab: WorkspaceIndexTab) => void;
+  /**
+   * The breadcrumb's counters (TOP-62): the same look, without the popup's
+   * column width (it aligns the rows' counters) below `lg`, so a narrow bar
+   * gives the title the room.
+   */
+  dense?: boolean;
 }
 
+// One fixed 52 px slot per counter (glyph, then up to four digits, "1.2k"),
+// left-aligned, so the popup's rows line up in columns and the loading
+// skeleton holds exactly the loaded width: nothing shifts when counts arrive
+// (WSI-49, WSI-53). The crumb's dense counters size to their content below `lg`.
+const COUNTER_WIDTH = 'w-[3.25rem]';
+const DENSE_COUNTER_WIDTH = 'lg:w-[3.25rem]';
+
+// Plain glyph and digits on the surface they sit on (the bar, the popup row):
+// no chip fill or border (operator, 2026-11-24: "Let's try to drop the black
+// background on the issues and areqs counters in the top bar"); a hover fill
+// and the focus ring say they are links. One look in the bar and the popup.
 const COUNTER_CLASS =
-  'inline-flex h-6 min-w-[2.75rem] items-center justify-center gap-1 rounded border border-bdr-subtle ' +
-  'bg-surface-inset px-1.5 font-mono text-[11px] tabular-nums text-secondary transition-colors ' +
-  'hover:border-bdr hover:bg-surface-hover hover:text-heading ' +
+  'inline-flex h-6 flex-none items-center justify-start gap-1 rounded px-1 font-mono text-[11px] ' +
+  'tabular-nums text-secondary transition-colors hover:bg-surface-hover hover:text-heading ' +
   'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary';
 
 function IssueGlyph(): JSX.Element {
   return (
-    <svg class="h-3 w-3 flex-none" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <svg class="h-3.5 w-3.5 flex-none" viewBox="0 0 16 16" fill="none" aria-hidden="true">
       <circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.5" />
       <circle cx="8" cy="8" r="1.75" fill="currentColor" />
     </svg>
@@ -45,7 +61,7 @@ function IssueGlyph(): JSX.Element {
 
 function AreqGlyph(): JSX.Element {
   return (
-    <svg class="h-3 w-3 flex-none" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <svg class="h-3.5 w-3.5 flex-none" viewBox="0 0 16 16" fill="none" aria-hidden="true">
       <rect x="3" y="2" width="10" height="12" rx="1.5" stroke="currentColor" stroke-width="1.5" />
       <path
         d="M5.5 6h5M5.5 9h5M5.5 12h3"
@@ -62,12 +78,13 @@ function Counter(props: {
   href: string;
   testId: string;
   glyph: JSX.Element;
+  dense?: boolean | undefined;
   onOpen?: () => void;
 }): JSX.Element {
   return (
     <a
       href={props.href}
-      class={COUNTER_CLASS}
+      class={`${COUNTER_CLASS} ${props.dense ? DENSE_COUNTER_WIDTH : COUNTER_WIDTH}`}
       aria-label={props.text.label}
       title={props.text.title}
       data-testid={props.testId}
@@ -84,6 +101,13 @@ function Counter(props: {
 }
 
 export function WorkspaceIndexCounters(props: WorkspaceIndexCountersProps): JSX.Element {
+  // A counter's slot with a text-high pulsing bar: it reads as loading, not
+  // as an empty counter, and holds the counters' width (WSIX-AREQ2), in the
+  // app's one skeleton fill.
+  const skeletonClass = () =>
+    `inline-flex h-6 flex-none items-center px-1 before:h-3 before:w-full before:animate-pulse before:rounded-full before:bg-surface-skeleton before:content-[''] ${
+      props.dense ? 'w-9 lg:w-[3.25rem]' : COUNTER_WIDTH
+    }`;
   return (
     <Switch>
       <Match when={props.state?.kind === 'loading'}>
@@ -93,8 +117,8 @@ export function WorkspaceIndexCounters(props: WorkspaceIndexCountersProps): JSX.
           aria-label="Loading counts"
           data-testid="workspace-counters-loading"
         >
-          <span class="h-6 w-11 animate-pulse rounded border border-bdr-subtle bg-surface-hover" />
-          <span class="h-6 w-11 animate-pulse rounded border border-bdr-subtle bg-surface-hover" />
+          <span class={skeletonClass()} />
+          <span class={skeletonClass()} />
         </span>
       </Match>
       <Match when={props.state?.kind === 'ready' && props.state}>
@@ -108,6 +132,7 @@ export function WorkspaceIndexCounters(props: WorkspaceIndexCountersProps): JSX.
                 href={workspaceIndexHref(props.workspaceId, 'issues')}
                 testId="workspace-counter-issues"
                 glyph={<IssueGlyph />}
+                dense={props.dense}
                 onOpen={() => props.onOpen?.('issues')}
               />
               <Counter
@@ -115,6 +140,7 @@ export function WorkspaceIndexCounters(props: WorkspaceIndexCountersProps): JSX.
                 href={workspaceIndexHref(props.workspaceId, 'areqs')}
                 testId="workspace-counter-areqs"
                 glyph={<AreqGlyph />}
+                dense={props.dense}
                 onOpen={() => props.onOpen?.('areqs')}
               />
             </span>

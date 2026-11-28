@@ -33,6 +33,7 @@ ah-command-trace-proto = { workspace = true }
 # it to the command-trace bridge the shim asks before a destructive exec
 # (`src/session_safety.rs`).
 ah-command-trace-server = { workspace = true }
+ah-composer-complete = { workspace = true }
 # HD-AREQ5: the recorder refuses captured LLM traffic in a third-party-grant
 # session and redacts it again before writing it to the AHR file
 # (`src/record.rs`, `RecorderLlmTrafficPolicy`).
@@ -49,6 +50,7 @@ ah-fs-snapshots-traits = { workspace = true }
 # against (`specs/Halt-Mechanisms.md`), and the closed detector vocabularies
 # it is generated from.
 ah-hang-diag = { workspace = true }
+ah-intents = { workspace = true }
 # The recorder's request-capture notification sink listens on it.
 ah-ipc = { workspace = true }
 ah-llm-cost = { workspace = true }

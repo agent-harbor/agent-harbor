@@ -47,7 +47,10 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ah_cli::extras::gateway::{Interceptor, ProposalSink, load_connector_policy, run_proxy};
+use ah_cli::extras::gateway::{
+    HoldRefusal, Interceptor, ProposalSink, hold_refusal, load_connector_policy, run_proxy,
+};
+use ah_cli::extras::gateway_policy::PolicySource;
 use ah_mcp_connector::test_support::{InterceptingProxy, TestCa};
 use ah_rest_api_contract::{CreateProposalRequest, CreateProposalResponse};
 use ah_rest_server::ServerConfig;
@@ -70,8 +73,28 @@ struct ServerSink {
 }
 
 impl ProposalSink for ServerSink {
-    async fn hold(&self, request: CreateProposalRequest) -> Result<CreateProposalResponse, String> {
-        self.client.create_proposal(&request).await.map_err(|error| error.to_string())
+    async fn hold(
+        &self,
+        request: CreateProposalRequest,
+    ) -> Result<CreateProposalResponse, HoldRefusal> {
+        self.client
+            .create_proposal(&request)
+            .await
+            .map_err(|error| hold_refusal(&error))
+    }
+}
+
+/// The gateway's read of its session's effective capability policy
+/// (`GET /api/v1/sessions/{id}/capability-policy`), on the same client.
+impl PolicySource for ServerSink {
+    async fn effective_policy(
+        &self,
+        session_id: &str,
+    ) -> Result<ah_rest_api_contract::SessionEffectivePolicy, String> {
+        self.client
+            .session_capability_policy(session_id)
+            .await
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -110,10 +133,14 @@ async fn the_packaged_cms_policy_passes_reads_refuses_deletion_and_holds_publica
         .iter()
         .find(|rule| rule.tool == "wordpress.posts.publish")
         .expect("the packaged publication rule");
-    assert_eq!(publish_rule.approval_category, "publication.approve");
+    assert_eq!(publish_rule.capability, "cms.publish.public");
+    assert_eq!(
+        publish_rule.approval_category(),
+        Some("publication.approve")
+    );
     assert_eq!(publish_rule.amount_field, None);
     assert!(
-        !policy.read_only_tools.iter().any(|tool| tool == "wordpress.posts.list"),
+        !policy.read_only_tool_names().any(|tool| tool == "wordpress.posts.list"),
         "the WordPress.com read is not read-only"
     );
 
@@ -214,7 +241,7 @@ async fn the_packaged_cms_policy_passes_reads_refuses_deletion_and_holds_publica
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    let mut expected: Vec<&str> = policy.read_only_tools.iter().map(String::as_str).collect();
+    let mut expected: Vec<&str> = policy.read_only_tool_names().collect();
     expected.extend(policy.write_gated_tools.iter().map(|rule| rule.tool.as_str()));
     assert_eq!(listed, expected);
 

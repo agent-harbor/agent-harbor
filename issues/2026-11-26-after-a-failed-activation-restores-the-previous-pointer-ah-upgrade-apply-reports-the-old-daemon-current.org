@@ -1,0 +1,111 @@
+#+TITLE: After a failed activation restores the previous pointer, ah upgrade apply reports the old daemon current
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-26
+  :observed_in: m4 (macOS), Home Manager generation 246 (pin 25.1, agent-harbor-cli sjci4qnl…-0.6.17) over pin 25 (5r12ys2g…-0.6.17); agent-harbor agents 0cc2b48472
+  :area: crates/ah-cli/src/upgrade_cmd.rs (=plan_daemon_step=, =compose_status=), crates/ah-server/src/current_build.rs (=CurrentBuild::read_store=), crates/ah-cli/src/daemon/activate.rs (=activate_in_place=, =restore_previous_current_runtime=)
+  :spec: specs/Live-Upgrades.md § CLI (=apply= step (1)) and § Display; specs/Daemon-Hot-Upgrades.md § In-place hand-over (macOS), step 2
+  :END:
+
+* Observed
+
+  On 2026-11-26 m4 switched from pin 25 to pin 25.1. Both builds report
+  version 0.6.17. After the switch, =ah upgrade apply= printed
+  =daemon current (pid 31112)=, but pid 31112 runs pin 25's build
+  (=/nix/store/5r12ys2g…-agent-harbor-cli-0.6.17/bin/ah=, up 22 h). The
+  host's =ah= (=~/.nix-profile/bin/ah=) resolves to pin 25.1
+  (=/nix/store/sjci4qnl…-agent-harbor-cli-0.6.17=).
+
+  The comparison is not by version string. =apply= judges the daemon by
+  whether the executable its payload identity names lies under the root of
+  the activation store's current pointer (=BuildState::of=,
+  =CurrentBuild::contains=). The pointer still named pin 25:
+
+  - Generation 246's activation ran
+    =/nix/store/sjci4qnl…/bin/ah server activate-installed-version= for
+    sjci4qnl at 07:01 local. Its gcroot
+    =nix-gcroots/daemon-sjci4qnl…= was created then.
+  - Its log has
+    =handing the running daemon over to the installed version pid=31112 handover=ExecInPlace=
+    (05:01:06 UTC).
+  - At 05:03:06 UTC =current.json= and =current= were rewritten, naming
+    =5r12ys2g…= again, with pin 25's metadata as its own activation wrote
+    it (=restore_previous_current_runtime= copies it unchanged). The two
+    minutes are the take budget (=AH_DAEMON_ACTIVATION_PREPARE_TIMEOUT_SECS=,
+    default 120 s), after which the coordinator gives up and restores the
+    pointer.
+  - Pid 31112's argv still names 5r12ys2g. It was started on 2026-11-25 at
+    11:16 as an overlapping successor (=--upgrade-from=;
+    =server.pid.handover= says =phase: serving=, =predecessor_pid: 56511=).
+    Its log has no in-place exec event.
+  - Pin 25's binary lacks the in-place hand-over's messages; pin 25.1's has
+    them.
+
+  The switch's own output, with the exact reason, has not been read yet, so
+  the failure path below is inferred from the log, the store and the code.
+  Pin 25.1's activation is the first on m4 to carry AQ7. It asked a pin 25
+  daemon to exec in place by =SIGWINCH=. A daemon that predates AQ7 ignores
+  that signal. The activation then took the "did not take the in-place
+  hand-over request" path (=hand_over_in_place_with=), restored the previous
+  pointer (=activate_in_place=) and failed. The Home Manager script prints
+  "handing the per-user daemon over to … failed; the previous daemon keeps
+  serving", and the switch goes on. Daemon-Hot-Upgrades.md § In-place
+  hand-over (macOS), step 2, specifies this: the coordinator reports that
+  the request was not taken and names the operator action.
+
+* Cause
+
+  After the failure:
+
+  - the host's =ah= is pin 25.1;
+  - its daemon is pin 25's;
+  - the pointer names pin 25 again.
+
+  =ah upgrade status= and =apply= judge the daemon only against that
+  restored pointer, so both read it as =current=. Live-Upgrades.md § CLI
+  defines step (1)'s installed version as the current pointer. A version
+  whose activation was rolled back leaves no trace in the store, so step (1)
+  cannot tell it from one never installed, and the spec allows this report.
+
+  The failure is reported once, in the switch's output. After that, nothing
+  on the host says the daemon is behind what was installed:
+
+  - =status= and =apply= say =current=;
+  - every later =apply= (the switch's own step, § CLI, "Target (after
+    LU-M7)") leaves the daemon where it is;
+  - every later activation fails the same way while that pre-AQ7 daemon
+    runs.
+
+  On a Mac whose running daemon predates AQ7, the first AQ7 pin ends this
+  way, and so does every later one until that daemon is stopped. Pin 25.1
+  is the first on m4.
+
+* Expected
+
+  After a failed activation, =status= and =apply= report the daemon as
+  behind the version the host installed, with the failure, rather than as
+  current. =apply= retries it, or names what blocks it. Here that is a
+  daemon that predates the in-place hand-over, which needs the operator
+  action the coordinator names.
+
+* Suggested direction (needs a § CLI amendment)
+
+  - The activation records the attempt it rolled back in the store, beside
+    the pointer: the target root, its pin, the reason and the time. A later
+    successful activation clears that record.
+  - =status= prints that daemon as
+    =behind (activation of <root> failed: <reason>)=.
+  - =apply= step (1) repeats the recorded activation, as it repeats the
+    pointer's own today.
+
+  Comparing =apply='s own executable or digest with the daemon's instead
+  would be wrong. =apply= may run from any build (an older shell, a
+  session's =ah=), and its own build says nothing about what was installed.
+
+  Tests:
+  - =apply_reports_a_daemon_behind_a_rolled_back_activation=
+    (=upgrade_cmd.rs=, from a store fixture whose pointer was restored);
+  - an in-place activation test in which a daemon that ignores =SIGWINCH=
+    leaves the record.

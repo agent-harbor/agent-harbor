@@ -42,9 +42,10 @@ use ah_rest_server::grantee_resolver::StubGranteeResolver;
 use ah_rest_server::handlers::approvals::{
     decide_approval_request, list_approval_requests, run_granted_step_sweep_at,
 };
+use ah_rest_server::handlers::capability_policy::put_capability_policy;
 use ah_rest_server::handlers::compute_orders::{create_compute_order, get_compute_order};
 use ah_rest_server::handlers::session_capabilities::{
-    create_capability_grants, list_capability_grants, put_capability_policy,
+    create_capability_grants, list_capability_grants,
 };
 use ah_rest_server::middleware::tenant::{AuthenticatedTenantPrincipal, RequestPrincipal};
 use ah_rest_server::models::SessionStore;
@@ -151,6 +152,7 @@ fn make_task_request() -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     }
 }
@@ -420,19 +422,22 @@ impl Harness {
             None,
             State(self.state.clone()),
             Path("workspace".to_string()),
+            axum::extract::Query(Default::default()),
             self.headers(&Caller::Person("operator")),
-            Json(CapabilityPolicyBody {
-                ceiling: capabilities
-                    .iter()
-                    .map(|capability| CeilingEntry {
-                        capability: *capability,
-                        limits: payment_limits(per_step_minor),
-                        min_cancel_window_seconds: None,
-                        max_duration_seconds: None,
-                    })
-                    .collect(),
-                ..Default::default()
-            }),
+            Json(ah_rest_api_contract::CapabilityPolicyUpdate::from(
+                CapabilityPolicyBody {
+                    ceiling: capabilities
+                        .iter()
+                        .map(|capability| CeilingEntry {
+                            capability: *capability,
+                            limits: payment_limits(per_step_minor),
+                            min_cancel_window_seconds: None,
+                            max_duration_seconds: None,
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+            )),
         )
         .await
         .expect("set the workspace ceiling");

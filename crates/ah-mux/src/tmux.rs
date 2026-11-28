@@ -693,11 +693,22 @@ fn write_env_launcher_script(
 
     if let Some(cmd) = initial_cmd {
         writeln!(file, "tmux set-option -p remain-on-exit on").ok()?;
+        // A login shell (`-l`) runs the user's profile, which may export some
+        // of these very variables (a profile exporting `AH_BIN`, `PATH` or
+        // `AH_HOME`). The exports above would then lose to it, and the
+        // command would see a different environment than a window whose
+        // environment fits inline (`-e`, no login shell) — so a large
+        // environment changed which binaries and state a task window used.
+        // The command re-applies them after the profile has run.
+        let exports: String = env_vars
+            .iter()
+            .map(|(key, value)| format!("export {key}={}; ", shell_single_quote(value)))
+            .collect();
         writeln!(
             file,
             "exec {} -lc {}",
             shell_single_quote(&shell),
-            shell_single_quote(cmd)
+            shell_single_quote(&format!("{exports}{cmd}"))
         )
         .ok()?;
     } else {
@@ -2748,11 +2759,67 @@ mod tests {
             "Pane command launcher should preserve remain-on-exit diagnostics; got:\n{content}"
         );
         assert!(
-            content.contains("exec '/bin/sh' -lc 'echo '\\''hello world'\\'''"),
+            content.contains("exec '/bin/sh' -lc '"),
             "Pane command launcher should run the initial command through the shell; got:\n{content}"
+        );
+        assert!(
+            content.contains("echo '\\''hello world'\\'''"),
+            "the initial command is passed to the shell intact; got:\n{content}"
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// The launcher script's command runs in a login shell, whose profile
+    /// may export the same variables the task manager set. The task
+    /// manager's values win, as they do for an environment small enough to
+    /// pass inline: a profile exporting `AH_BIN` made a large-environment
+    /// task window run another `ah`
+    /// (`issues/2026-11-24-a-local-task-created-with-ah-priority-low-is-intermittently-stored-as-normal-on-linux.org`).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn env_launcher_script_keeps_its_environment_over_the_login_profile() {
+        let mut log =
+            TestLog::new("env_launcher_script_keeps_its_environment_over_the_login_profile");
+        let Ok(bash) = which::which("bash") else {
+            let _ = writeln!(log.file, "skipped: no bash on PATH");
+            return;
+        };
+        let home = tempfile::tempdir().expect("tempdir");
+        // What a login bash reads first.
+        std::fs::write(
+            home.path().join(".bash_profile"),
+            "export AH_BIN=/from/the/profile\nexport PROFILE_ONLY=kept\n",
+        )
+        .expect("write the profile");
+        let out = home.path().join("seen");
+        let cmd = format!(
+            "printf '%s %s' \"$AH_BIN\" \"$PROFILE_ONLY\" > '{}'",
+            out.display()
+        );
+        let bash = bash.to_string_lossy().into_owned();
+        let home_dir = home.path().to_string_lossy().into_owned();
+        let env_vars: Vec<(&str, &str)> = vec![
+            ("SHELL", bash.as_str()),
+            ("HOME", home_dir.as_str()),
+            ("AH_BIN", "/from/the/task/manager"),
+        ];
+        let path =
+            write_env_launcher_script(&env_vars, Some(&cmd)).expect("script creation must succeed");
+        let status = std::process::Command::new("sh")
+            .arg(&path)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", home.path())
+            .status()
+            .expect("run the launcher script");
+        let seen = std::fs::read_to_string(&out).unwrap_or_default();
+        let _ = writeln!(log.file, "status: {status:?}\nseen: {seen}");
+        assert_eq!(
+            seen, "/from/the/task/manager kept",
+            "the task manager's AH_BIN wins over the profile's, and the profile still runs"
+        );
     }
 
     /// Regression for task launches with very long Nix devshell environments:

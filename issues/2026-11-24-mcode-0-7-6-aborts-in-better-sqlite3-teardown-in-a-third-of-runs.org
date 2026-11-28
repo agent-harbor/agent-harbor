@@ -1,0 +1,108 @@
+#+TITLE: =mcode= 0.7.6 aborts in better-sqlite3's teardown in about a third of runs
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-24
+  :observed_in: MiniMax Code 0.7.6 (=/nix/store/02cs04r3wn68548cs6zgm0sf8a207b8d-minimax-code-0.7.6=, Node 24.21.0, better-sqlite3 12.11.1) on nixos-ci-bare-001
+  :area: upstream =@minimax-ai/code= / its Nix package; crates/ah-agents/src/minimax_code.rs (real-binary test)
+  :END:
+
+* Observed
+
+  During the MiniMax Code campaign's M1 PoC, =mcode exec= (every output
+  format) and =mcode acp= die with SIGABRT (exit 134) in roughly 30% of runs,
+  in a fresh synthetic data dir as well as a reused one:
+
+  #+begin_example
+  #  minimax-code[1982408]: void node::RemoveEnvironmentCleanupHook(v8::Isolate*, CleanupHook, void*) at ../../src/api/hooks.cc:142
+  #  Assertion failed: (env) != nullptr
+   3: node::RemoveEnvironmentCleanupHook(v8::Isolate*, void (*)(void*), void*) [minimax-code]
+   4: Statement::~Statement() [.../node_modules/better-sqlite3/build/Release/better_sqlite3.node]
+  #+end_example
+
+  Ten fresh-home =exec --output-format stream-json= runs gave
+  =134 134 0 0 0 134 0 0 0 0=. Most aborted =exec= runs print nothing on
+  stdout and send no model request; one (2026-11-24 20:54 UTC, under heavy host
+  load) aborted after printing =exec.started=, =session.started= and
+  =turn.started=. =mcode acp= aborted after completing a prompt, at exit. A data dir that has seen several aborts is "quarantined"
+  (=Startup recovery skipped: startup execution is quarantined= in
+  =v2/observability/logs/=) and then aborted in every run.
+
+  A better-sqlite3 =Statement= is finalized from a GC'd handle after its
+  Node environment (a worker thread's, most likely) was torn down; nothing in
+  the bundle selects another SQLite binding (=MAVIS_SQLITE3_MODULE_PATH= only
+  relocates better-sqlite3).
+
+* Under the recorder (2026-11-25, MiniMax Code campaign M12)
+
+  The native-TUI question tests run =mcode= under =ah agent record=. In three
+  runs (=e2e_native_tui_question_human_path_minimax_code=,
+  =e2e_native_tui_question_real_agent_minimax_code=, and a repeat of the
+  latter with =AH_DEBUG_AHR=) =mcode= reached =● Ready= with the scenario
+  prompt in its composer and aborted with this assertion every time, before
+  its first model request. Outside the recorder, the same build typing the
+  same prompt and Enter rendered its =ask_user= card in two of three runs (the
+  third aborted at startup). The recorder already removes an inherited
+  =LD_PRELOAD= (=ah_recorder::pty=, =ambient_command_trace_env_keys=); what
+  else raises the abort rate under it is not established. The two real-agent
+  tests stay off the landing branch until it is.
+
+* Follow-up (2026-11-25): the approval gate in the TUI
+
+  Four TUI runs in a fresh synthetic data dir with =permissionMode: default=
+  (=Ask=), each scripted to answer the prompt =remove old.log= with a =bash=
+  call =rm old.log=, died of this assertion as the turn started (=Loading=
+  shown, no approval prompt rendered, =old.log= left in place); the
+  captures are 80x24 =pyte= frames from a PTY, run outside the recorder. In
+  other runs of the same setup, a harmless =bash= call that =Ask= mode runs
+  without a prompt completed, as did =ask_user= turns under =bypassPermissions=. The
+  approval prompt's capture (MiniMax Code campaign M1) waits on this issue.
+
+* Re-measured on the window (2026-11-26, MiniMax Code campaign M21)
+
+  Each run had a fresh =HOME= and =MINIMAX_DATA_DIR=, a =custom_provider=
+  pointing at a local Anthropic Messages stub (one streamed text turn),
+  =dataContribution= off and =bypassPermissions=, on nixos-ci-bare-001. The
+  0.7.9 build is the window's (=nix/agent-versions.nix=,
+  =/nix/store/pjqccld1gm6w167xv08j3pwl2z89fgzs-minimax-code-0.7.9=); 0.7.6 is
+  the store path above.
+
+  | run                                                     | 0.7.6           | 0.7.9          |
+  |---------------------------------------------------------+-----------------+----------------|
+  | =exec --output-format stream-json=, =MAVIS_REGION=en=   | 10/10 exit 0    | 10/10 exit 0   |
+  | the same, =MAVIS_REGION= unset                          | 10/10 exit 0    | 10/10 exit 0   |
+  | the same, the command-trace shim in =LD_PRELOAD=        | 10/10 exit 0    | 10/10 exit 0   |
+  | TUI under =ah agent record --headless= (0.6.17), one turn | 4/4 abort (134) | 8/8 clean, exit 0 |
+
+  Under the recorder 0.7.6 still dies of this assertion at =Starting
+  server...=, before its first model request, every time. 0.7.9 answers the
+  turn and exits cleanly every time. The =exec= abort did not reproduce on
+  either version at today's host load, so 0.7.6's 30% rate outside the
+  recorder looks load-dependent.
+
+* Expected
+
+  Every run exits with the status of the turn; teardown never aborts.
+
+* Impact on Agent Harbor
+
+  - =test_minimax_code_real_binary_exec_turn_in_synthetic_home= retries a run
+    that shows exactly this signature (SIGABRT, the assertion on stderr, and
+    no =exec.completed= on stdout) in a fresh home, at most three attempts;
+    any other failure fails the test at once.
+  - Session automation (M7, M11) must treat a SIGABRT at exit after a
+    completed ACP prompt as this defect, not as an agent failure.
+
+* Next steps
+
+  - Reproduce with the upstream installer's own Node build, to tell a Nix
+    packaging fault (M15) from an upstream one; report upstream if it
+    reproduces there.
+  - Re-measure on every pinned version (M21). Done for 0.7.9 above: it does not
+    abort under the recorder.
+  - Decide whether =minimax-code-default= (the measured version, spec
+    § Measured behaviour) moves to 0.7.9. That re-bases the dev shell's
+    =mcode= and every measurement made on 0.7.6. The native-TUI (M12) and
+    snapshot-indicator (M17) rows are blocked on the recorder abort until it
+    moves.

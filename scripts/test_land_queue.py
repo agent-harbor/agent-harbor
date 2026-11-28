@@ -64,6 +64,14 @@ recording command too, for the same reason as the ``ah`` stand-in.
 reprobuild workspace and publishes to a real record store, so the test of
 §3.4's records below the tip passes a command that records only where it ran
 and what was checked out: the two facts the queue is responsible for.
+
+**A fifth: systemd's command-line expansion.** ``UnitFileTests`` check that
+``scripts/land-queue.service`` and the template ``scripts/land-queue@.service``
+start the queue they mean to, without running it. A test cannot start a user
+unit, so it expands ``ExecStart`` as systemd.service(5) specifies (specifiers,
+quotes, ``${VAR}`` within a word, ``$VAR`` alone split at whitespace) and hands
+the queue's arguments to its own parser, ``build_parser``. The template's
+start guard runs for real, in ``/bin/sh``.
 """
 
 from __future__ import annotations
@@ -74,6 +82,8 @@ import dataclasses
 import io
 import json
 import os
+import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -125,7 +135,7 @@ opts, positional = {{}}, []
 while rest:
     word = rest.pop(0)
     if word.startswith("--"):
-        subcommand = positional[:2] == ["session", "prompt"]
+        subcommand = positional[:1] == ["session"] and len(positional) >= 2
         if (word == "--api-base-url" and positional) or (word == "--server" and not subcommand):
             print(f"error: unexpected argument '{{word}}' found", file=sys.stderr)
             sys.exit(2)
@@ -134,6 +144,20 @@ while rest:
         positional.append(word)
 if positional[:2] == ["daemon", "status"]:
     print("running\npid=1\nrest=127.0.0.1:4242\n")
+    sys.exit(0)
+unknown = CONTROL / "unknown"
+if positional[:2] == ["session", "show"]:
+    # The hub's lookup by handle (register's check, §1): 404 for an unknown one.
+    handle = positional[2]
+    with open(CONTROL / "ah-show.jsonl", "a") as log:
+        log.write(json.dumps({{"server": opts.get("--server"), "handle": handle}}) + "\n")
+    if (CONTROL / "hub-down").exists():
+        print("Error: Service Unavailable (HTTP 503)", file=sys.stderr)
+        sys.exit(1)
+    if unknown.exists() and ({{"*", handle}} & set(unknown.read_text().split())):
+        print("Error: Session Not Found: Session with ID '" + handle + "' not found (HTTP 404)", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps({{"id": "00000000-0000-0000-0000-000000000001", "status": "running"}}))
     sys.exit(0)
 assert positional[:2] == ["session", "prompt"], sys.argv
 positional = positional[2:]
@@ -151,9 +175,17 @@ refuse = CONTROL / "refuse"
 if refuse.exists() and ({{"*", handle}} & set(refuse.read_text().split())):
     print("Error: the prompt was not delivered to session " + handle + ": structured_prompt_unavailable (no live prompt subscriber); delivery state rejected", file=sys.stderr)
     sys.exit(1)
-unknown = CONTROL / "unknown"
 if unknown.exists() and ({{"*", handle}} & set(unknown.read_text().split())):
     print("Error: Session Not Found: Session with ID '" + handle + "' not found (HTTP 404)", file=sys.stderr)
+    sys.exit(1)
+# The hub's own failures, as it words them (bare-004's journal, 2026-11-24).
+origin = CONTROL / "origin-no-answer"
+if origin.exists() and ({{"*", handle}} & set(origin.read_text().split())):
+    print('Error: Service Unavailable: {{"code":"origin_no_answer","message":"the machine running this session did not answer"}} (HTTP 503)', file=sys.stderr)
+    sys.exit(1)
+behind = CONTROL / "behind"
+if behind.exists() and ({{"*", handle}} & set(behind.read_text().split())):
+    print("Error: Conflict: session routing changed before message delivery: delivery operation " + opts.get("--operation-id", "") + " is waiting behind an earlier ordered input (HTTP 409)", file=sys.stderr)
     sys.exit(1)
 conflict = CONTROL / "conflict"
 if conflict.exists() and ({{"*", handle}} & set(conflict.read_text().split())):
@@ -201,6 +233,11 @@ if delay.exists():
 own = CONTROL / "refuse-own"
 only_if = CONTROL / "refuse-own-if"  # refuse only a tree holding this file (a candidate's own lock)
 refused = own.exists() and not errors and (not only_if.exists() or only_if.read_text().strip() in files)
+times = CONTROL / "refuse-own-times"  # refuse only this many more pushes, then pass
+if refused and times.exists():
+    left = int(times.read_text().strip() or 0)
+    refused = left > 0
+    times.write_text(str(max(0, left - 1)))
 with open(CONTROL / "gate.log", "a") as log:
     log.write(f"{{tree}} {{'fail' if errors else 'refused' if refused else 'pass'}}\n")
 if errors:
@@ -260,8 +297,46 @@ if [ -e "$GIT_DIR/move-to" ]; then
   env -u GIT_QUARANTINE_PATH git update-ref refs/heads/agents "$(cat "$GIT_DIR/move-to")" || exit 1
   rm -f "$GIT_DIR/move-to"
 fi
+# `reject` holds how many more pushes of agents the remote refuses after the
+# pre-push hooks passed, as GitHub did on 2026-11-24 ("[remote rejected] (failed)").
+if [ -e "$GIT_DIR/reject" ]; then
+  left=$(cat "$GIT_DIR/reject")
+  if [ "$left" -gt 0 ]; then
+    echo $((left - 1)) > "$GIT_DIR/reject"
+    echo "internal server error" >&2
+    exit 1
+  fi
+fi
 exit 0
 """
+
+#: The end of the gate log of 2026-11-24 (20261124T065025Z-a88b843be192): every
+#: hook passed and the check said OK, then GitHub refused the update.
+REMOTE_REJECTION = (
+    "repro check: mode=pre-push project=agent-harbor branch=landing-queue-host\n"
+    "repro check: OK\n"
+    "repro hooks: pre-push above was produced by /nix/store/b46a-reprobuild-0.2.31/bin/.reprobuild-wrapped (resolved from installing-build).\n"
+    "remote: \n"
+    "remote: GitHub found 725 vulnerabilities on agent-harbor/agent-harbor's default branch (24 critical, 310 high).\n"
+    "remote: \n"
+    "error: failed to push some refs to 'https://github.com/agent-harbor/agent-harbor'\n"
+    "To https://github.com/agent-harbor/agent-harbor\n"
+    "!\ta88b843be192da66c7acdfccd1d85f8547f54c60:refs/heads/agents\t[remote rejected] (failed)\n"
+    "Done\n"
+)
+
+
+#: The repro hook's refusal of c86099edda01 (2026-11-25T15:47Z): every gate
+#: hook passed, then its record-store publication got a GitHub 500.
+LOCK_PUBLISH_500 = (
+    "repro check: lock publication failed: git push origin HEAD:latest failed; verified local lock-only commit "
+    "retained; check backend connectivity, credentials, and branch policy; git said: remote: Internal Server Error "
+    "/ remote: Request ID D3BE:155430:8867874:C28B29B:6B0702FA\n"
+    "repro check: mode=pre-push project=agent-harbor branch=landing-queue-host\n"
+    "repro check: lock-publish-failure \u2014 run 'repro push' to publish the workspace lock to the manifest repo and re-push\n"
+    "repro hooks: pre-push above was produced by /nix/store/4rqr-reprobuild-0.2.34/bin/reprobuild (resolved from installing-build).\n"
+    "error: failed to push some refs to 'https://github.com/agent-harbor/agent-harbor'\n"
+)
 
 
 class Harness:
@@ -406,6 +481,18 @@ class QueueTests(Harness, unittest.TestCase):
             "{window}",
             "{message}",
         ]
+        # fleet-campaign send for another host: recorded, and refused while
+        # control/fleet-down exists (an SSH hop the host's key cannot make).
+        remote = [
+            sys.executable,
+            "-c",
+            "import json, os, sys\n"
+            f"if os.path.exists({str(self.control / 'fleet-down')!r}): sys.exit('Permission denied (publickey).')\n"
+            f"open({str(self.control / 'fleet.jsonl')!r}, 'a').write(json.dumps(sys.argv[1:]) + chr(10))",
+            "{host}",
+            "{window}",
+            "{message}",
+        ]
         config = dict(
             checkout=checkout,
             store=store,
@@ -416,9 +503,14 @@ class QueueTests(Harness, unittest.TestCase):
             host="gate-host",
             daemon_socket=self.daemon_socket,
             notify=fallback,
-            notify_timeout=10,
+            remote_notify=remote,
+            # Generous: on a host at load ~40 a fake's Python start alone has
+            # taken over 10 s, which read as a hub timeout (2026-11-25).
+            notify_timeout=30,
             poll_seconds=0,
             git_timeout=60,
+            # As many retries as the default, without the waits.
+            push_retry_delays=(0.0,) * len(lq.Config.__dataclass_fields__["push_retry_delays"].default),
             instance=name,
             metrics_path=self.tmp / f"{name}.prom",
         )
@@ -445,6 +537,12 @@ class QueueTests(Harness, unittest.TestCase):
         """The local tmux fallback's invocations: [host, window, message]."""
 
         path = self.control / "tmux.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def fleet_calls(self) -> list[list[str]]:
+        """The hub-independent fallback's invocations for another host: [host, window, message]."""
+
+        path = self.control / "fleet.jsonl"
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
     def store_remote(self) -> Path:
@@ -575,6 +673,125 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertNotIn("below the batch tip", self.sent("host-two:two@mgr")[0])
         self.assertEqual(q.metrics["landing_notify_failures_total"], 0)
 
+    # -- merge messages in a public history --------------------------------
+
+    def set_repo_config(self, text: str) -> None:
+        """Publishes ``landing/<repo>/config.toml`` to the record store, as an operator does."""
+
+        def apply() -> list[Path]:
+            path = self.manager_store.root / "config.toml"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+            return [path]
+
+        self.manager_store.write(apply, "test: repository config")
+
+    def merge_message(self, commit: str) -> str:
+        """The commit's message exactly as stored: everything after the header."""
+
+        return self.run_git(self.origin, "cat-file", "commit", commit).stdout.split("\n\n", 1)[1]
+
+    def test_without_public_history_the_merge_message_is_unchanged(self) -> None:
+        """agent-harbor's store sets no ``public_history``: its merges read exactly as before."""
+
+        q = self.make_queue()
+        for name, config in (("absent", None), ("other", 'mode = "direct"\n'), ("off", "public_history = false\n")):
+            if config is not None:
+                self.set_repo_config(config)
+            sha = self.push(self.session(name), (f"{name}.rs", f"fn {name}\n"))
+            self.assertTrue(q.step())
+            self.assertEqual(self.merge_message(self.agents()), (
+                f"Merge {name} ({sha[:12]}) into agents\n\n"
+                f"Landed by the landing queue for session host-{name}:{name}@mgr.\n\n"
+                f"Landing-Branch: {name}\nLanding-Snapshot: {sha}\n"
+            ), config)
+        self.assertEveryTipGated()
+
+    def test_a_public_history_merge_names_no_session(self) -> None:
+        self.set_repo_config('mode = "direct"\npublic_history = true\n')
+        sha = self.push(self.session("feat"), ("feature.rs", "fn feature\n"))
+        q = self.make_queue()
+        self.assertTrue(q.step())
+        message = self.merge_message(self.agents())
+        self.assertEqual(message, (
+            f"Merge feat ({sha[:12]}) into agents\n\n"
+            "Landed by the landing queue.\n\n"
+            f"Landing-Branch: feat\nLanding-Snapshot: {sha}\n"
+        ))
+        self.assertNotIn("host-feat", message)
+        self.assertNotIn("@mgr", message)
+        self.assertEqual(self.landed_snapshots(self.base), [sha], "the trailers still parse")
+        self.assertEveryTipGated()
+
+    def test_a_public_history_still_tells_the_session_by_its_handle_of_its_landing_and_its_bounce(self) -> None:
+        """Notices and bounce records are private (the hub, the record store): they keep the session."""
+
+        self.set_repo_config("public_history = true\n")
+        a, b = self.session("a"), self.session("b")
+        asha = self.push(a, ("README.md", "from a\n"))
+        bsha = self.push(b, ("README.md", "from b\n"))
+        q = self.make_queue()
+        q.state["seen"] = {"a": {"sha": asha, "first_seen": 1}, "b": {"sha": bsha, "first_seen": 2}}
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [asha])
+        landed = self.sent("host-a:a@mgr")
+        self.assertEqual(len(landed), 1, landed)
+        self.assertTrue(landed[0].startswith(f"landing queue: a @ {asha[:12]} landed on agents"), landed)
+        q.step()  # b waited behind a (§3.2), and now conflicts with agents
+        record = self.bounce("b", bsha)
+        self.assertEqual((record["reason"], record["session"]), (lq.CONFLICT, "host-b:b@mgr"))
+        self.assertEqual(len(self.sent("host-b:b@mgr")), 1)
+
+    def test_a_malformed_public_history_is_a_queue_error_and_lands_nothing(self) -> None:
+        """A typo on a public repository must stop landing, never publish session handles."""
+
+        self.set_repo_config('public_history = "true"\n')
+        one = self.push(self.session("one"), ("one.rs", "x\n"))
+        q = self.make_queue(alert="ops-host:ops@mgr")
+        q.step()
+        self.assertEqual(self.agents(), self.base, "nothing landed")
+        self.assertEqual(self.gate_log(), [], "nothing was gated")
+        self.assertIsNone(self.bounce("one", one), "and no candidate is bounced for it")
+        self.assertEqual(q.state["queue_error"]["codes"], ["public_history_malformed"])
+        [alert] = self.sent("ops-host:ops@mgr")
+        self.assertIn("public_history", alert)
+        self.assertIn("config.toml", alert)
+        self.assertIn("landing_queue_errors_total 1", (self.tmp / "q.prom").read_text())
+        self.assertFalse(q.step(), "the queue pauses after its own error")
+
+        self.set_repo_config("public_history = true\n")
+        q.suspect_until = 0.0
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [one], "the candidate lands once the setting is fixed")
+        self.assertNotIn("host-one", self.merge_message(self.agents()))
+        self.assertIsNone(q.state.get("queue_error"))
+        self.assertEveryTipGated()
+
+    def test_public_history_is_false_only_when_absent_or_false_and_fails_closed_otherwise(self) -> None:
+        store = lq.Store(self.tmp / "settings-store")
+        self.assertFalse(store.public_history(), "no config.toml")
+        store.root.mkdir(parents=True)
+        path = store.root / "config.toml"
+        for text, expected in (
+            ("public_history = true\n", True),
+            ("public_history = false\n", False),
+            ('mode = "queue"\n', False),
+            ("", False),
+        ):
+            path.write_text(text)
+            self.assertIs(store.public_history(), expected, text)
+        for text in (
+            'public_history = "true"\n',
+            "public_history = 1\n",
+            "public_history = [true]\n",
+            "public_history = True\n",  # not TOML
+        ):
+            path.write_text(text)
+            with self.assertRaises(lq.LandQueueError, msg=text) as raised:
+                store.public_history()
+            self.assertIn("public_history", str(raised.exception))
+            self.assertIn(str(path), str(raised.exception))
+
     # -- notices by handle (§5.1, §5.2; §7 tests 16 and 17) ----------------
 
     def test_a_notice_to_a_session_on_another_host_goes_through_the_hub_by_handle(self) -> None:
@@ -592,20 +809,92 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertIsNone(call["base"])
         self.assertTrue(call["message"].startswith(f"landing queue: feat @ {sha[:12]} landed"), call["message"])
         self.assertEqual(self.tmux_calls(), [], "no tmux or ssh for a session on another host")
+        self.assertEqual(self.fleet_calls(), [], "the hub delivered it: no fallback")
         self.assertEqual(q.metrics["landing_notify_failures_total"], 0)
 
-    def test_a_refused_notice_to_another_host_is_counted_and_the_landing_stands(self) -> None:
+    def test_a_notice_neither_route_delivers_is_counted_and_the_landing_stands(self) -> None:
         (self.control / "refuse").write_text("host-feat:feat@mgr\n")
+        (self.control / "fleet-down").write_text("")
         sha = self.push(self.session("feat"), ("feat.rs", "fn feat\n"))
         q = self.make_queue()
         self.assertTrue(q.step())
         self.assertEqual(self.landed_snapshots(self.base), [sha])
         self.assertEqual(len(self.ah_calls()), 1)
-        self.assertEqual(self.tmux_calls(), [], "the tmux fallback is for a session on the queue's host only")
+        self.assertEqual(self.tmux_calls(), [], "the local tmux fallback is for a session on the queue's host only")
         self.assertEqual(q.metrics["landing_notify_failures_total"], 1)
+        self.assertEqual(q.metrics["landing_notify_remote_fallbacks_total"], 0)
+
+    def _hub_fails_then_fleet_campaign_delivers(self, control: str, reason: str) -> None:
+        """2026-11-24: high-mem-server:mgr-consent@agent-upgrades missed notice
+        after notice (503 origin_no_answer, then 409 "waiting behind an earlier
+        ordered input"), and a manager relayed them by hand."""
+
+        (self.control / control).write_text("host-feat:feat@mgr\n")
+        sha = self.push(self.session("feat"), ("feat.rs", "fn feat\n"))
+        q = self.make_queue()
+        logged: list[str] = []
+        q.log = logged.append
+        self.assertTrue(q.step())
+        [call] = self.ah_calls()
+        self.assertEqual(call["handle"], "host-feat:feat@mgr", "the hub is tried first")
+        [(host, window, text)] = self.fleet_calls()
+        self.assertEqual((host, window), ("host-feat", "feat@mgr"), "the handle's host and window")
+        self.assertTrue(text.startswith(call["message"]), "the whole notice")
+        self.assertIn(reason, text, "it says why the hub did not deliver it")
+        self.assertIn(call["operation_id"], text, "a later copy from the hub is known for the same notice")
+        self.assertEqual(self.tmux_calls(), [])
+        self.assertEqual(q.metrics["landing_notify_remote_fallbacks_total"], 1)
+        self.assertEqual(q.metrics["landing_notify_failures_total"], 0, "the notice was delivered")
+        self.assertTrue(any("sent it to host-feat:feat@mgr instead" in line for line in logged), logged)
+        self.assertEqual(self.landed_snapshots(self.base), [sha])
+
+    def test_a_notice_the_hub_cannot_take_to_its_host_goes_by_fleet_campaign(self) -> None:
+        self._hub_fails_then_fleet_campaign_delivers("origin-no-answer", "origin_no_answer")
+
+    def test_a_notice_waiting_behind_an_earlier_input_goes_by_fleet_campaign(self) -> None:
+        self._hub_fails_then_fleet_campaign_delivers("behind", "waiting behind an earlier ordered input")
+
+    def test_a_handle_the_hub_does_not_know_is_still_tried_by_its_window(self) -> None:
+        self._hub_fails_then_fleet_campaign_delivers("unknown", "(HTTP 404)")
+
+    def test_with_no_hub_a_notice_to_another_host_goes_by_fleet_campaign(self) -> None:
+        self.push(self.session("feat"), ("feat.rs", "fn feat\n"))
+        q = self.make_queue(hub=None)
+        self.assertTrue(q.step())
+        self.assertEqual(self.ah_calls(), [])
+        [(host, window, text)] = self.fleet_calls()
+        self.assertEqual((host, window), ("host-feat", "feat@mgr"))
+        self.assertIn("no --hub is configured", text)
+
+    def test_the_hub_independent_fallback_can_be_turned_off(self) -> None:
+        (self.control / "origin-no-answer").write_text("*\n")
+        self.push(self.session("feat"), ("feat.rs", "fn feat\n"))
+        q = self.make_queue(remote_notify=None)
+        self.assertTrue(q.step())
+        self.assertEqual(self.fleet_calls(), [])
+        self.assertEqual(q.metrics["landing_notify_failures_total"], 1)
+
+    def test_run_sends_no_notice_over_ssh_unless_given_a_remote_fallback_template(self) -> None:
+        checkout, store = self.gated_checkout("cli")
+        configs = []
+
+        class Recorder:
+            def __init__(self, config):
+                configs.append(config)
+
+            def run(self, once):
+                pass
+
+        base = ["run", "--checkout", str(checkout), "--store", str(store), "--once"]
+        with mock.patch.object(lq, "Queue", Recorder):
+            self.assertEqual(lq.main(base), 0)
+            self.assertEqual(lq.main([*base, "--remote-notify", "fleet-campaign send {host} {window} {message}"]), 0)
+        self.assertIsNone(configs[0].remote_notify, "off by default: the queue has no SSH key (decision 7)")
+        self.assertEqual(configs[1].remote_notify, ["fleet-campaign", "send", "{host}", "{window}", "{message}"])
 
     def test_a_notice_that_hangs_times_out_and_is_counted(self) -> None:
         (self.control / "ah-sleep").write_text("5")
+        (self.control / "fleet-down").write_text("")
         sha = self.push(self.session("feat"), ("feat.rs", "fn feat\n"))
         q = self.make_queue(notify_timeout=1)
         started = time.monotonic()
@@ -678,6 +967,7 @@ class QueueTests(Harness, unittest.TestCase):
         q = self.make_queue()
         q.state["seen"] = {"a": {"sha": self.out(a, "rev-parse", "HEAD"), "first_seen": 1}, "b": {"sha": bsha, "first_seen": 2}}
         q.step()
+        q.step()  # b waited behind a (§3.2), and now conflicts with agents
         calls = self.ah_calls("host-b:b@mgr")
         self.assertEqual(len(calls), 1, calls)
         self.assertEqual(calls[0]["operation_id"], lq.notice_operation_id("bounced", bsha, calls[0]["message"]))
@@ -711,9 +1001,10 @@ class QueueTests(Harness, unittest.TestCase):
         q1 = self.make_queue("q1")
         q1.state["seen"] = {"a": {"sha": self.out(a, "rev-parse", "HEAD"), "first_seen": 1}, "b": {"sha": bsha, "first_seen": 2}}
         q1.step()
+        q1.step()  # b waited behind a (§3.2), and now conflicts with agents
         self.assertEqual(len(self.ah_calls("host-b:b@mgr")), 1)
         q2 = self.make_queue("q2", state_dir=self.tmp / "q2-state")
-        bounce = lq.Bounce(branch="b", snapshot=bsha, reason=lq.CONFLICT, detail="README.md", tried_against=self.base, session="host-b:b@mgr", at="later")
+        bounce = lq.Bounce(branch="b", snapshot=bsha, reason=lq.CONFLICT, detail="README.md", tried_against=self.agents(), session="host-b:b@mgr", at="later")
         q2.publish_bounces([bounce])
         self.assertEqual(q2.metrics.get(f'landing_bounces_total{{reason="{lq.CONFLICT}"}}', 0), 0)
         self.assertEqual(len(self.ah_calls("host-b:b@mgr")), 1)
@@ -1076,7 +1367,7 @@ class QueueTests(Harness, unittest.TestCase):
         metrics = self.tmp / "cli.prom"
         argv = [
             "run", "--checkout", str(checkout), "--store", str(store), "--once",
-            "--no-lease", "--no-lock-records", "--ah", "", "--notify", "",
+            "--no-lease", "--no-lock-records", "--ah", "", "--notify", "", "--remote-notify", "",
             "--state-dir", str(self.tmp / "cli-state"), "--metrics", str(metrics), *flags,
         ]
         with contextlib.redirect_stderr(io.StringIO()):
@@ -1289,21 +1580,64 @@ class QueueTests(Harness, unittest.TestCase):
 
     # -- bounces (§2, §3.2, §5) -----------------------------------------------
 
-    def test_a_conflict_bounces_naming_the_paths_and_messages_the_session(self) -> None:
+    def test_a_conflict_with_the_target_bounces_naming_the_paths_and_messages_the_session(self) -> None:
+        b = self.session("b")
+        a = self.session("a")
+        self.push(a, ("README.md", "from a\n"))
+        q = self.make_queue()
+        q.step()
+        landed = self.agents()
+        self.assertNotEqual(landed, self.base)
+        bsha = self.push(b, ("README.md", "from b\n"))  # still on the old base
+        q.step()
+        record = self.bounce("b", bsha)
+        self.assertEqual(record["reason"], lq.CONFLICT)
+        self.assertIn("README.md", record["detail"])
+        self.assertEqual(record["tried_against"], landed, "the tip it conflicts with")
+        self.assertIn("host-b:b@mgr landing queue: b @", self.messages.read_text())
+        self.assertEveryTipGated()
+
+    def test_a_conflict_only_with_a_batch_mate_waits_for_the_next_batch(self) -> None:
+        """2026-11-24: hub-perf-quick@1ee88d7ed386 was bounced for a conflict
+        "against" 07a39e882aae, onto which it merges cleanly: it conflicted
+        with a candidate merged before it in the same batch. Its driver could
+        not reproduce the conflict by merging agents."""
+
         a = self.session("a")
         b = self.session("b")
         self.push(a, ("README.md", "from a\n"))
         bsha = self.push(b, ("README.md", "from b\n"))
         q = self.make_queue()
+        logged: list[str] = []
+        q.log = logged.append
         q.state["seen"] = {"a": {"sha": self.out(a, "rev-parse", "HEAD"), "first_seen": 1}, "b": {"sha": bsha, "first_seen": 2}}
         q.step()
+        self.assertIsNone(self.bounce("b", bsha), "b merges cleanly onto the target it was tried against")
+        self.assertEqual(len(self.landed_snapshots(self.base)), 1, "a landed alone")
+        self.assertEqual(q.metrics["landing_deferred_total"], 1)
+        self.assertTrue(any("waits for the next batch" in line for line in logged), logged)
+        self.assertEqual(self.sent("host-b:b@mgr"), [], "nothing to tell b yet")
+        landed = self.agents()
+        q.step()
         record = self.bounce("b", bsha)
-        self.assertEqual(record["reason"], lq.CONFLICT)
+        self.assertEqual(record["reason"], lq.CONFLICT, "now it conflicts with the target itself")
+        self.assertEqual(record["tried_against"], landed)
         self.assertIn("README.md", record["detail"])
-        self.assertEqual(record["tried_against"], self.base)
-        self.assertIn("host-b:b@mgr landing queue: b @", self.messages.read_text())
-        self.assertEqual(len(self.landed_snapshots(self.base)), 1)
         self.assertEveryTipGated()
+
+    def test_a_candidate_that_waited_lands_when_its_batch_mate_does_not(self) -> None:
+        a = self.session("a")
+        b = self.session("b")
+        asha = self.push(a, ("README.md", "LINT from a\n"))
+        bsha = self.push(b, ("README.md", "from b\n"))
+        q = self.make_queue()
+        q.state["seen"] = {"a": {"sha": asha, "first_seen": 1}, "b": {"sha": bsha, "first_seen": 2}}
+        q.step()
+        self.assertEqual(self.bounce("a", asha)["reason"], lq.RED)
+        self.assertIsNone(self.bounce("b", bsha))
+        q.step()
+        self.assertIn(bsha, self.landed_snapshots(self.base), "b lands once a is out of the way")
+        self.assertIsNone(self.bounce("b", bsha))
 
     def test_R1_a_rewritten_branch_bounces(self) -> None:
         s = self.session("feat")
@@ -1409,6 +1743,181 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertEqual(len(self.gate_log()), gates, "no gate run while paused")
         self.assertIn("landing_gate_suspect 2", (self.tmp / "q.prom").read_text())
 
+    # -- a notice the session certainly missed goes to its manager (§5.1) -------
+
+    def test_a_notice_the_session_certainly_missed_is_copied_to_its_manager(self) -> None:
+        """2026-11-24: the bounce of m12c-account-stories@b402967cb24e went to a
+        registered handle the hub did not know (404); its driver never heard."""
+
+        repo = self.session("one", register=False)
+        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
+        (self.control / "unknown").write_text("host-one:one@mgr")
+        (self.control / "fleet-down").write_text("")
+        bad = self.push(repo, ("bad.rs", "LINT\n"))
+        self.make_queue().step()
+        self.assertEqual(self.bounce("one", bad)["reason"], lq.RED)
+        self.assertEqual(len(self.sent("host-one:one@mgr")), 1, "the session is tried first")
+        [copy] = self.sent("host-boss:boss")
+        self.assertIn("host-one:one@mgr", copy.splitlines()[0], "the copy says whose notice it is")
+        self.assertIn(f"one @ {bad[:12]} did not land", copy)
+
+    def test_a_notice_its_window_took_is_not_copied_to_the_manager(self) -> None:
+        repo = self.session("one", register=False)
+        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
+        (self.control / "unknown").write_text("host-one:one@mgr")
+        self.push(repo, ("one.rs", "x\n"))
+        self.make_queue().step()
+        self.assertEqual(len(self.fleet_calls()), 1)
+        self.assertEqual(self.sent("host-boss:boss"), [], "fleet-campaign delivered it")
+
+    def test_a_landing_notice_the_session_missed_is_copied_too(self) -> None:
+        repo = self.session("one", register=False)
+        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
+        (self.control / "unknown").write_text("host-one:one@mgr")
+        (self.control / "fleet-down").write_text("")
+        self.push(repo, ("one.rs", "x\n"))
+        self.make_queue().step()
+        [copy] = self.sent("host-boss:boss")
+        self.assertIn("landed", copy.lower())
+
+    def test_a_notice_that_may_have_arrived_is_not_copied(self) -> None:
+        repo = self.session("one", register=False)
+        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
+        (self.control / "conflict").write_text("host-one:one@mgr")
+        (self.control / "fleet-down").write_text("")
+        self.push(repo, ("one.rs", "x\n"))
+        self.make_queue().step()
+        self.assertEqual(self.sent("host-boss:boss"), [], "a 409 may hide a delivery")
+
+    def test_a_delivered_notice_is_not_copied(self) -> None:
+        repo = self.session("one", register=False)
+        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
+        self.push(repo, ("one.rs", "x\n"))
+        self.make_queue().step()
+        self.assertEqual(len(self.sent("host-one:one@mgr")), 1)
+        self.assertEqual(self.sent("host-boss:boss"), [])
+
+    # -- register checks the handles with the hub (§1) ---------------------------
+
+    def register_cli(self, *extra: str) -> int:
+        ah = self.tmp / "fake-ah"
+        if not ah.exists():
+            ah.write_text(FAKE_AH.format(control=str(self.control), messages=str(self.messages)))
+            ah.chmod(0o755)
+        argv = ["register", "--store", str(self.manager_store.path), "--branch", "reg", "--ah", str(ah), *extra]
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            code = lq.main(argv)
+        self.register_said = err.getvalue()
+        return code
+
+    def test_a_fresh_clone_is_named_for_its_missing_hook_and_sibling(self) -> None:
+        """2026-11-26: roster's b44489f034 was pushed from a fresh clone, which
+        has only git's sample hooks, so its push ran no check at all."""
+
+        clone = self.clone(self.origin, "workspace/agent-harbor")
+        problems = lq.push_setup_problems(clone)
+        self.assertEqual(len(problems), 2, problems)
+        self.assertIn(f"repro hooks ensure --vcs {clone}", problems[0])
+        self.assertIn("reprobuild-llm-agent-packages", problems[1])
+
+        hook = Path(self.out(clone, "rev-parse", "--path-format=absolute", "--git-path", "hooks/pre-push"))
+        hook.write_text("#!/usr/bin/env sh\n# reprobuild hook dispatcher protocol=2\nexit 0\n")
+        hook.chmod(0o755)
+        (clone.parent / "reprobuild-llm-agent-packages" / ".git").mkdir(parents=True)
+        self.assertEqual(lq.push_setup_problems(clone), [])
+        (clone / "sub").mkdir()
+        self.assertEqual(lq.push_setup_problems(clone / "sub"), [], "any directory of the checkout")
+        hook.chmod(0o644)
+        self.assertEqual(len(lq.push_setup_problems(clone)), 1, "a hook git will not run is no hook")
+        self.assertEqual(lq.push_setup_problems(self.tmp / "workspace"), [], "not a checkout: nothing to say")
+
+    def test_register_from_a_fresh_clone_registers_and_warns(self) -> None:
+        clone = self.clone(self.origin, "fresh/agent-harbor")
+        with contextlib.chdir(clone):
+            self.assertEqual(self.register_cli("--session", "host-one:one@mgr", "--hub", "test-hub"), 0)
+        self.assertIsNotNone(self.manager_store.registration("reg"))
+        self.assertIn("no managed pre-push hook", self.register_said)
+        self.assertIn("repro hooks ensure --vcs", self.register_said)
+
+    def test_register_refuses_a_handle_the_hub_does_not_know(self) -> None:
+        (self.control / "unknown").write_text("host-x:x@mgr")
+        self.assertNotEqual(self.register_cli("--session", "host-x:x@mgr", "--hub", "test-hub"), 0)
+        self.assertIsNone(self.manager_store.registration("reg"))
+        self.assertIn("host-x:x@mgr", self.register_said)
+        self.assertIn("--unverified", self.register_said, "the refusal names the way past it")
+
+    def fake_tmux(self, *windows: str) -> str:
+        tmux = self.tmp / "fake-tmux"
+        tmux.write_text("#!/bin/sh\n" + "".join(f"echo '{w}'\n" for w in windows))
+        tmux.chmod(0o755)
+        return str(tmux)
+
+    def test_register_takes_a_tmux_window_on_its_own_host_the_hub_does_not_know(self) -> None:
+        """2026-11-24: hub-perf-quick, mgr-seed-proxy and hub-perf-lead were
+        live tmux sessions with no hub session behind them: their handles were
+        right, and only a tmux route reaches them."""
+
+        (self.control / "unknown").write_text("*")
+        tmux = self.fake_tmux("zsh", "x@mgr")
+        self.assertEqual(self.register_cli("--session", "Host-X.lan:x@mgr", "--hub", "test-hub", "--host", "host-x",
+                                           "--tmux", tmux), 0)
+        self.assertEqual(self.manager_store.registration("reg").session, "Host-X.lan:x@mgr")
+        self.assertIn("--remote-notify", self.register_said, "it says which route reaches it")
+
+    def test_register_refuses_an_unknown_handle_with_no_such_window_here(self) -> None:
+        (self.control / "unknown").write_text("*")
+        tmux = self.fake_tmux("x@other-mgr", "x")
+        self.assertNotEqual(self.register_cli("--session", "host-x:x@mgr", "--hub", "test-hub", "--host", "host-x",
+                                              "--tmux", tmux), 0, "the window name must match exactly")
+        self.assertNotEqual(self.register_cli("--session", "host-y:x@mgr", "--hub", "test-hub", "--host", "host-x",
+                                              "--tmux", self.fake_tmux("x@mgr")), 0, "a window on another host is not checked")
+        self.assertIsNone(self.manager_store.registration("reg"))
+
+    def test_register_refuses_a_manager_the_hub_does_not_know(self) -> None:
+        (self.control / "unknown").write_text("host-boss:boss")
+        code = self.register_cli("--session", "host-x:x@mgr", "--manager", "host-boss:boss", "--hub", "test-hub")
+        self.assertNotEqual(code, 0)
+        self.assertIsNone(self.manager_store.registration("reg"))
+
+    def test_register_records_a_known_handle_and_its_manager(self) -> None:
+        code = self.register_cli("--session", "host-x:x@mgr", "--manager", "host-boss:boss", "--hub", "test-hub")
+        self.assertEqual(code, 0)
+        reg = self.manager_store.registration("reg")
+        self.assertEqual((reg.session, reg.manager), ("host-x:x@mgr", "host-boss:boss"))
+        shown = [json.loads(line) for line in (self.control / "ah-show.jsonl").read_text().splitlines()]
+        self.assertEqual({c["handle"] for c in shown}, {"host-x:x@mgr", "host-boss:boss"})
+        self.assertEqual({c["server"] for c in shown}, {"test-hub"})
+
+    def test_register_unverified_skips_the_check(self) -> None:
+        (self.control / "unknown").write_text("*")
+        self.assertEqual(self.register_cli("--session", "host-x:x@mgr", "--hub", "test-hub", "--unverified"), 0)
+        self.assertFalse((self.control / "ah-show.jsonl").exists())
+        self.assertIsNotNone(self.manager_store.registration("reg"))
+
+    def test_register_with_an_unreachable_hub_registers_and_warns(self) -> None:
+        (self.control / "hub-down").write_text("")
+        self.assertEqual(self.register_cli("--session", "host-x:x@mgr", "--hub", "test-hub"), 0)
+        self.assertIsNotNone(self.manager_store.registration("reg"))
+        self.assertIn("not verified", self.register_said)
+
+    def test_register_with_no_hub_refuses_so_the_check_cannot_be_skipped_by_accident(self) -> None:
+        """2026-11-25: hook-installer registered with no --hub, so its handle was
+        never checked, and every notice to it 404'd."""
+
+        with mock.patch.dict(os.environ, {"AH_LANDING_HUB": ""}):
+            self.assertNotEqual(self.register_cli("--session", "host-x:x@mgr"), 0)
+            self.assertIsNone(self.manager_store.registration("reg"))
+            self.assertIn("--hub", self.register_said)
+            self.assertIn("--unverified", self.register_said, "the refusal names the way past it")
+            self.assertEqual(self.register_cli("--session", "host-x:x@mgr", "--unverified"), 0)
+        self.assertIsNotNone(self.manager_store.registration("reg"))
+
+    def test_register_reads_the_hub_from_the_environment(self) -> None:
+        with mock.patch.dict(os.environ, {"AH_LANDING_HUB": "env-hub"}):
+            self.assertEqual(self.register_cli("--session", "host-x:x@mgr"), 0)
+        [call] = [json.loads(line) for line in (self.control / "ah-show.jsonl").read_text().splitlines()]
+        self.assertEqual(call["server"], "env-hub")
+
     # -- the queue's own refusals (§3.5) ----------------------------------------
 
     def test_a_refusal_of_the_queues_own_push_alerts_and_bounces_no_one(self) -> None:
@@ -1458,8 +1967,114 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertIsNone(self.bounce("one", one))
         self.assertEqual(q.suspect, 0, "not a candidate's red")
         self.assertEqual(q.state["queue_error"]["codes"], ["hook_contract_mismatch"])
+        self.assertEqual(len(self.gate_log()), 1, "only a push the remote rejected is pushed again at once")
         [alert] = self.sent("ops-host:ops@mgr")
         self.assertIn("hooks ensure --vcs", alert, "the alert carries the dispatcher's own remedy")
+
+    def test_a_push_the_remote_rejected_once_is_pushed_again_not_bounced(self) -> None:
+        """2026-11-24: GitHub refused the queue's push of a88b843be192 with
+        "[remote rejected] (failed)" after every hook passed, while agents
+        stayed put; the queue bounced m12c-account-stories as red."""
+
+        (self.origin / "reject").write_text("1")
+        one = self.push(self.session("one"), ("one.rs", "x\n"))
+        q = self.make_queue(alert="ops-host:ops@mgr")
+        q.step()
+        self.assertIsNone(self.bounce("one", one), "a remote rejection is no red")
+        self.assertEqual(self.landed_snapshots(self.base), [one], "the same tip is pushed again and lands")
+        self.assertEqual(q.metrics["landing_push_rejections_total"], 1)
+        self.assertEqual(q.metrics["landing_lost_races_total"], 0)
+        self.assertIsNone(q.state.get("queue_error"))
+        self.assertEqual(self.sent("ops-host:ops@mgr"), [], "a rejection the retry cured alerts no one")
+        self.assertEveryTipGated()
+
+    def test_a_push_github_answers_500_is_pushed_again_after_growing_pauses(self) -> None:
+        """2026-11-25T15:47Z: GitHub answered 500 to the push of 77da1ebaaf0c
+        and to its one immediate retry 27 s later; the batch was a queue error."""
+
+        (self.origin / "reject").write_text("3")
+        one = self.push(self.session("one"), ("one.rs", "x\n"))
+        q = self.make_queue(alert="ops-host:ops@mgr", push_retry_delays=(1.0, 2.0, 4.0, 8.0))
+        paused: list[float] = []
+        q._pause = lambda seconds, started: paused.append(seconds)
+        q.step()
+        self.assertEqual(paused, [1.0, 2.0, 4.0], "one pause before each new push, growing")
+        self.assertEqual(self.landed_snapshots(self.base), [one])
+        self.assertIsNone(self.bounce("one", one))
+        self.assertIsNone(q.state.get("queue_error"))
+        self.assertEqual(self.sent("ops-host:ops@mgr"), [])
+
+    def test_a_500_in_the_hooks_record_publication_is_pushed_again_not_an_error(self) -> None:
+        """The same outage refused c86099edda01: the repro hook's publication of
+        its lock record to the record store got the 500 (lock-publish-failure)."""
+
+        (self.control / "refuse-own").write_text(LOCK_PUBLISH_500)
+        (self.control / "refuse-own-times").write_text("1")
+        one = self.push(self.session("one"), ("one.rs", "x\n"))
+        q = self.make_queue(alert="ops-host:ops@mgr")
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [one])
+        self.assertIsNone(q.state.get("queue_error"))
+        self.assertEqual(self.sent("ops-host:ops@mgr"), [])
+
+    def test_a_refusal_with_no_server_error_is_not_pushed_again(self) -> None:
+        (self.control / "refuse-own").write_text(OWN_REFUSAL)
+        self.push(self.session("one"), ("one.rs", "x\n"))
+        q = self.make_queue(alert="ops-host:ops@mgr")
+        paused: list[float] = []
+        q._pause = lambda seconds, started: paused.append(seconds)
+        q.step()
+        self.assertEqual(paused, [])
+        self.assertEqual(q.state["queue_error"]["codes"], ["committed_lock_sibling_pin_stale"])
+
+    def test_agents_moving_during_the_pause_ends_the_retries(self) -> None:
+        (self.origin / "reject").write_text("99")
+        one = self.push(self.session("one"), ("one.rs", "x\n"))
+        q = self.make_queue(alert="ops-host:ops@mgr")
+        other = self.clone(self.origin, "interloper")
+        interloper = self.write_commit(other, {"NOTES.md": "direct push\n"}, "direct")
+        self.run_git(other, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/interloper")
+        self.interlopers.add(interloper)
+        # Someone pushes agents during the first pause, while the hold is released.
+        pauses: list[float] = []
+
+        def pause(seconds: float, started: float) -> None:
+            if not pauses:
+                self.run_git(self.origin, "update-ref", "refs/heads/agents", interloper)
+            pauses.append(seconds)
+
+        q._pause = pause
+        q.step()
+        self.assertEqual(q.metrics["landing_lost_races_total"], 1)
+        trees = [tree for tree, _ in self.gate_log()]
+        self.assertEqual(trees.count(trees[0]), 1, "the tip agents moved past is not pushed again")
+        self.assertGreater(len(set(trees)), 1, "the batch is merged again onto the new tip")
+        self.assertIsNone(self.bounce("one", one))
+
+    def test_only_server_errors_and_remote_rejections_are_transient(self) -> None:
+        self.assertTrue(lq.transient_push_failure(["remote_rejected"], ""))
+        self.assertTrue(lq.transient_push_failure(["repro_hooks_refused"], LOCK_PUBLISH_500))
+        self.assertTrue(lq.transient_push_failure(["x"], "fatal: unable to access: The requested URL returned error: 502"))
+        self.assertFalse(lq.transient_push_failure(["committed_lock_sibling_pin_stale"], OWN_REFUSAL))
+        self.assertFalse(lq.transient_push_failure(["hook_contract_mismatch"], HOOK_CONTRACT_REFUSAL))
+
+    def test_a_push_the_remote_keeps_rejecting_is_a_queue_error(self) -> None:
+        (self.origin / "reject").write_text("99")
+        one = self.push(self.session("one"), ("one.rs", "x\n"))
+        q = self.make_queue(alert="ops-host:ops@mgr")
+        q.step()
+        self.assertIsNone(self.bounce("one", one))
+        self.assertEqual(self.agents(), self.base)
+        self.assertEqual(q.suspect, 0)
+        self.assertEqual(q.state["queue_error"]["codes"], ["remote_rejected"])
+        [alert] = self.sent("ops-host:ops@mgr")
+        self.assertIn("[remote rejected]", alert, "the alert names the remote's refusal")
+
+        (self.origin / "reject").write_text("0")
+        q.suspect_until = 0.0
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [one], "it lands once the remote accepts again")
+        self.assertIsNone(q.state.get("queue_error"))
 
     def test_a_gate_hook_failure_stays_red_even_beside_an_own_refusal(self) -> None:
         (self.control / "refuse-own").write_text(OWN_REFUSAL)
@@ -1505,10 +2120,11 @@ class QueueTests(Harness, unittest.TestCase):
     def test_an_alert_that_was_not_delivered_is_sent_again(self) -> None:
         (self.control / "refuse-own").write_text(OWN_REFUSAL)
         (self.control / "refuse").write_text("ops-host:ops@mgr")
+        (self.control / "fleet-down").write_text("")
         self.push(self.session("one"), ("one.rs", "x\n"))
         q = self.make_queue(alert="ops-host:ops@mgr")
         q.step()
-        self.assertFalse(q.state["queue_error"]["alerted"])
+        self.assertFalse(q.state["queue_error"]["alerted"], "neither the hub nor fleet-campaign delivered it")
         (self.control / "refuse").unlink()
         q.suspect_until = 0.0
         q.step()
@@ -1715,6 +2331,79 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertEqual(sorted(r.branch for r in self.manager_store.registrations()), names)
 
 
+    def test_writers_sharing_one_store_checkout_do_not_break_each_others_refresh(self) -> None:
+        """voice-mgr's BPP drivers, 2026-11-25: processes refreshing one shared
+        .repro/records at once failed with "Cannot rebase onto multiple
+        branches" (overlapping ``git pull`` runs, two FETCH_HEAD entries)."""
+
+        shared = self.clone(self.records, "shared-store", "latest")
+        mover = lq.Store(self.clone(self.records, "mover-store", "latest"))
+        script = (
+            "import sys; from pathlib import Path\n"
+            f"sys.path.insert(0, {str(Path(lq.__file__).parent)!r})\n"
+            "import land_queue as lq\n"
+            "store = lq.Store(Path(sys.argv[1]))\n"
+            "for round in range(4):\n"
+            "    store.refresh()\n"
+            "    lq.register(store, f'{sys.argv[2]}-{round}', f'h:{sys.argv[2]}', 't')\n"
+        )
+        # Git's repository pointers would aim the writers at another repository
+        # (scripts/hook_test_env.py); the harness's identity and config stay.
+        pointers = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY")
+        env = {k: v for k, v in os.environ.items() if k not in pointers and k != "AH_LANDING_STORE"}
+        writers = [
+            subprocess.Popen([sys.executable, "-c", script, str(shared), f"w{i}"], env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            for i in range(6)
+        ]
+        for round in range(4):  # the remote moves under them, from another clone
+            lq.register(mover, f"mover-{round}", "h:mover", "t")
+        outputs = [w.communicate(timeout=300)[0] for w in writers]
+        for writer, output in zip(writers, outputs):
+            self.assertEqual(writer.returncode, 0, output)
+        self.manager_store.refresh()
+        expected = sorted([f"w{i}-{r}" for i in range(6) for r in range(4)] + [f"mover-{r}" for r in range(4)])
+        self.assertEqual(sorted(r.branch for r in self.manager_store.registrations()), expected)
+
+    def _a_draft_then_its_published_record(self, draft: str, published: str) -> tuple[Path, str]:
+        """ra-cli-start, 2026-11-26: a commit made on -003 and pushed from a
+        sibling workspace on -002 left -003's post-commit draft untracked in
+        its store; once -002 published the record, every refresh on -003 failed
+        with "untracked working tree files would be overwritten"."""
+
+        name = "locks/agent-harbor/agent-harbor/" + "ab" * 20 + ".toml"
+        here = self.manager_store.path
+        (here / name).parent.mkdir(parents=True, exist_ok=True)
+        (here / name).write_text(draft, encoding="utf-8")
+        elsewhere = self.clone(self.records, "other-host-store", "latest")
+        self.write_commit(elsewhere, {name: published}, "lock: publish")
+        self.run_git(elsewhere, "push", "-q", "origin", "HEAD:latest")
+        return here, name
+
+    def test_a_refresh_takes_a_published_record_its_identical_draft_was_in_the_way_of(self) -> None:
+        here, name = self._a_draft_then_its_published_record("sha = 1\n", "sha = 1\n")
+        self.manager_store.refresh()
+        self.assertEqual((here / name).read_text(encoding="utf-8"), "sha = 1\n")
+        self.assertEqual(self.run_git(here, "status", "--porcelain").stdout, "")
+
+    def test_a_draft_that_differs_from_the_published_record_is_moved_aside_not_lost(self) -> None:
+        here, name = self._a_draft_then_its_published_record("sha = 1\nhost = 'here'\n", "sha = 1\n")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.manager_store.refresh()
+        self.assertEqual((here / name).read_text(encoding="utf-8"), "sha = 1\n")
+        aside = Path(self.run_git(here, "rev-parse", "--path-format=absolute", "--git-path",
+                                  lq.Store.DISPLACED_DRAFTS).stdout.strip()) / name
+        self.assertEqual(aside.read_text(encoding="utf-8"), "sha = 1\nhost = 'here'\n")
+        self.assertIn(str(aside), err.getvalue())
+
+    def test_other_untracked_files_are_left_alone(self) -> None:
+        here, name = self._a_draft_then_its_published_record("sha = 1\n", "sha = 1\n")
+        unrelated = here / "locks" / "agent-harbor" / "agent-harbor" / ("cd" * 20 + ".toml")
+        unrelated.write_text("draft\n", encoding="utf-8")
+        self.manager_store.refresh()
+        self.assertEqual(unrelated.read_text(encoding="utf-8"), "draft\n")
+
+
 class DiagnosticsTests(unittest.TestCase):
     """What a bounce names from a gate log (§3.5), in prek's indented output."""
 
@@ -1781,6 +2470,19 @@ class DiagnosticsTests(unittest.TestCase):
 
     def test_a_failed_hook_beside_a_dispatcher_refusal_is_a_red(self) -> None:
         self.assertIsNone(lq.own_refusal(self.LOG + HOOK_CONTRACT_REFUSAL))
+
+    def test_a_remote_rejection_after_a_passing_check_is_the_queues_own(self) -> None:
+        codes, detail = lq.own_refusal(REMOTE_REJECTION)
+        self.assertEqual(codes, ["remote_rejected"])
+        self.assertIn("[remote rejected] (failed)", detail)
+        self.assertNotIn("vulnerabilities", detail, "the remote's banner is no reason")
+
+    def test_a_rejection_in_gits_human_format_is_recognised(self) -> None:
+        log = " ! [remote rejected]   a88b843be192 -> agents (pre-receive hook declined)\nerror: failed to push some refs\n"
+        self.assertEqual(lq.own_refusal(log)[0], ["remote_rejected"])
+
+    def test_a_failed_hook_beside_a_remote_rejection_is_a_red(self) -> None:
+        self.assertIsNone(lq.own_refusal(self.LOG + REMOTE_REJECTION))
 
     def test_a_passing_check_is_no_refusal(self) -> None:
         log = "repro check: mode=pre-push project=agent-harbor branch=b\nrepro check: OK\nerror: failed to push some refs\n"
@@ -1899,6 +2601,177 @@ class GitHubAppTests(unittest.TestCase):
         (store / "landing" / "agent-harbor" / "config.toml").write_text('mode = "direct"\n[github_app]\napp_id = 4242\ninstallation_id = 77\n')
         self.assertEqual(lq.Store(store, "agent-harbor").github_app(), {"app_id": "4242", "installation_id": "77"})
         self.assertIsNone(lq.Store(store, "other-repo").github_app())
+
+
+#: The specifiers the unit files use (systemd.unit(5), "Specifiers"), as a user manager fills them.
+SPECIFIERS = {"%h": "/home/user", "%t": "/run/user/1000"}
+
+
+def read_unit(path: Path) -> dict[str, list[tuple[str, str]]]:
+    """A unit file's ``Key=value`` settings by section, in order (a key may repeat, as Environment= does)."""
+
+    sections: dict[str, list[tuple[str, str]]] = {}
+    current: list[tuple[str, str]] = []
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            current = sections.setdefault(line[1:-1], [])
+            continue
+        key, _, value = line.partition("=")
+        current.append((key, value))
+    return sections
+
+
+def unit_setting(unit: dict[str, list[tuple[str, str]]], section: str, key: str) -> list[str]:
+    return [value for k, value in unit.get(section, []) if k == key]
+
+
+def systemd_argv(command: str, env: dict[str, str], specifiers: dict[str, str]) -> list[str]:
+    """``command`` as systemd turns it into argv (systemd.service(5), "Command lines").
+
+    Specifiers first, then quoting; a word that is only ``$VAR`` becomes the
+    variable's value split at whitespace (no word when it is empty or unset),
+    ``${VAR}`` inside a word is replaced in place, and ``$$`` is a literal ``$``.
+    https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#Command%20lines
+    """
+
+    for specifier, value in specifiers.items():
+        command = command.replace(specifier, value)
+    argv: list[str] = []
+    for word in shlex.split(command):
+        alone = re.fullmatch(r"\$([A-Za-z_][A-Za-z0-9_]*)", word)
+        if alone:
+            argv.extend(env.get(alone.group(1), "").split())
+            continue
+        argv.append(re.sub(r"\$\$|\$\{([A-Za-z_][A-Za-z0-9_]*)\}", lambda m: env.get(m.group(1), "") if m.group(1) else "$", word))
+    return argv
+
+
+class UnitFileTests(unittest.TestCase):
+    """The unit files start the queue they mean to (see the module docstring)."""
+
+    SERVICE = ROOT / "scripts" / "land-queue.service"
+    TEMPLATE = ROOT / "scripts" / "land-queue@.service"
+    REQUIRED = ("LAND_QUEUE_CHECKOUT", "LAND_QUEUE_STORE", "LAND_QUEUE_REPO", "LAND_QUEUE_STATE_DIR", "LAND_QUEUE_METRICS")
+
+    def example_instance(self) -> dict[str, str]:
+        """The example instance file in the template's header comment."""
+
+        found = dict(re.findall(r"^#   ([A-Z][A-Z0-9_]*)=(.*)$", self.TEMPLATE.read_text(), re.M))
+        self.assertTrue(set(self.REQUIRED) <= set(found), found)
+        return found
+
+    def template_argv(self, env: dict[str, str], key: str = "ExecStart") -> list[str]:
+        unit = read_unit(self.TEMPLATE)
+        self.assertEqual(unit_setting(unit, "Service", "EnvironmentFile"), ["%h/.config/land-queue/%i.env"])
+        [command] = unit_setting(unit, "Service", key)
+        return systemd_argv(command, env, {**SPECIFIERS, "%i": "codetracer"})
+
+    def parse_queue_argv(self, argv: list[str], checkout: str, script: str, env: dict[str, str]):
+        """Checks the launcher in front of the queue's arguments, then parses them with the queue's parser."""
+
+        self.assertEqual(argv[:6], ["/usr/bin/env", "direnv", "exec", checkout, "python3", script], argv)
+        # The parser's defaults read the service's environment ($AH_LANDING_HUB, ...).
+        with mock.patch.dict(os.environ, env, clear=True):
+            return lq.build_parser().parse_args(argv[6:])
+
+    def test_the_template_s_example_instance_parses_as_a_run_of_the_queue(self) -> None:
+        env = self.example_instance()
+        checkout = env["LAND_QUEUE_CHECKOUT"]
+        args = self.parse_queue_argv(self.template_argv(env), checkout, f"{checkout}/scripts/land_queue.py", env)
+        self.assertEqual(args.command, "run")
+        self.assertEqual(args.checkout, Path(checkout))
+        self.assertEqual(args.store, Path(env["LAND_QUEUE_STORE"]))
+        self.assertEqual(args.repo, "codetracer")
+        self.assertEqual(args.state_dir, Path(env["LAND_QUEUE_STATE_DIR"]))
+        self.assertEqual(args.metrics, Path(env["LAND_QUEUE_METRICS"]))
+        self.assertEqual((args.no_lock_records, args.batch_max), (True, 2), "LAND_QUEUE_FLAGS, split into options")
+        self.assertEqual(args.hub, env["AH_LANDING_HUB"], "the instance file is the queue's environment")
+
+    def test_the_template_without_extra_flags_passes_none(self) -> None:
+        env = {k: v for k, v in self.example_instance().items() if k != "LAND_QUEUE_FLAGS"}
+        checkout = env["LAND_QUEUE_CHECKOUT"]
+        argv = self.template_argv(env)
+        self.assertNotIn("", argv, "an unset $LAND_QUEUE_FLAGS is no argument, not an empty one")
+        args = self.parse_queue_argv(argv, checkout, f"{checkout}/scripts/land_queue.py", env)
+        self.assertEqual((args.no_lock_records, args.batch_max), (False, 4))
+
+    def test_the_template_refuses_to_start_without_each_required_variable(self) -> None:
+        full = self.example_instance()
+        for missing in (None, *self.REQUIRED):
+            env = {k: v for k, v in full.items() if k != missing}
+            argv = self.template_argv(env, "ExecStartPre")
+            ran = subprocess.run(argv, env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), **env},
+                                 capture_output=True, text=True, timeout=30, check=False)
+            if missing is None:
+                self.assertEqual(ran.returncode, 0, ran.stderr)
+            else:
+                self.assertNotEqual(ran.returncode, 0, missing)
+                self.assertIn(f"{missing} is not set in /home/user/.config/land-queue/codetracer.env", ran.stderr)
+
+    def test_land_queue_service_still_starts_today_s_queue(self) -> None:
+        """agent-harbor's own unit is untouched: its ExecStart parses to the same arguments as before."""
+
+        unit = read_unit(self.SERVICE)
+        env = dict(value.partition("=")[::2] for value in unit_setting(unit, "Service", "Environment"))
+        env = {k: v.replace("%t", SPECIFIERS["%t"]) for k, v in env.items()}
+        [command] = unit_setting(unit, "Service", "ExecStart")
+        args = self.parse_queue_argv(systemd_argv(command, env, SPECIFIERS), ".", "scripts/land_queue.py", env)
+        self.assertEqual(vars(args), {
+            "command": "run",
+            "checkout": Path("."),
+            "store": Path("../.repro/records"),
+            "repo": "agent-harbor",
+            "once": False,
+            "batch_max": 4,
+            "max_staleness_hours": 24,
+            "min_interval_minutes": 0,
+            "interval_max_hours": 4,
+            "gate_timeout_minutes": 45,
+            "poll_seconds": 30,
+            "state_dir": Path("/home/user/.local/state/agent-harbor-land-queue"),
+            "metrics": Path("/home/user/.local/state/node-exporter-textfile/agent_harbor_landing_queue.prom"),
+            "ah": "ah",
+            "hub": "macbook-2012",
+            "host": socket.gethostname(),
+            "notify": "fleet-campaign send {host} {window} {message}",
+            "remote_notify": "",
+            "alert_session": None,
+            "no_lock_records": False,
+            "no_lease": False,
+            "no_hold": False,
+            "app_key": None,
+        })
+
+    def test_land_queue_service_caps_the_gate_s_memory(self) -> None:
+        """nixos-ci-bare-004 (31 GB) ran out of memory on 2026-11-27 at 11:44 with
+        the service at 11.7 GB: no limit, CARGO_BUILD_JOBS=32."""
+
+        unit = read_unit(self.SERVICE)
+        self.assertEqual(unit_setting(unit, "Service", "MemoryHigh"), ["10G"])
+        self.assertEqual(unit_setting(unit, "Service", "MemoryMax"), ["14G"])
+        self.assertEqual(unit_setting(unit, "Service", "MemorySwapMax"), ["0"])
+        self.assertIn("CARGO_BUILD_JOBS=8", unit_setting(unit, "Service", "Environment"))
+
+    def test_the_template_keeps_land_queue_service_s_service_semantics(self) -> None:
+        service, template = read_unit(self.SERVICE), read_unit(self.TEMPLATE)
+        for section, key in (
+            ("Unit", "After"),
+            ("Service", "Type"),
+            ("Service", "NotifyAccess"),
+            ("Service", "Restart"),
+            ("Service", "RestartSec"),
+            ("Service", "WatchdogSec"),
+            ("Service", "TimeoutStartSec"),
+            ("Service", "TimeoutStopSec"),
+            ("Service", "KillMode"),
+            ("Install", "WantedBy"),
+        ):
+            self.assertEqual(unit_setting(template, section, key), unit_setting(service, section, key), key)
+            self.assertTrue(unit_setting(service, section, key), key)
+        self.assertIn("TMUX_TMPDIR=%t", unit_setting(template, "Service", "Environment"))
 
 
 @unittest.skipUnless(_have("prek") and _have("cargo-clippy"), "needs prek and cargo clippy (the dev shell)")
