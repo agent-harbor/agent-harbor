@@ -47,6 +47,10 @@
     =MemoryMax=16G= and =CARGO_BUILD_JOBS=8=, was killed by the kernel's OOM
     killer at the cap after 1 h 16 min (systemd: "16G memory peak",
     =oom-kill=): the selection does not fit in 16 GB at 8 jobs either.
+  - A third run, with =MemoryMax=24G= and =CARGO_BUILD_JOBS=4=, no =nice=,
+    passed the clippy hook: 2 h 11 min of wall time and 2 h 23 min of CPU for
+    the whole commit, **18.5 GB memory peak** (systemd's scope accounting).
+    So the selection needs about 19 GB even at 4 jobs.
 
 * Related
 
