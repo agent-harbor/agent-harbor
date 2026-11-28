@@ -146,7 +146,8 @@ const COLUMNS: &str = "session_id, org_id, team_id, state, state_source, state_s
     runner_lease_until, manager_due_at, wait_source, version, updated_at";
 
 /// [`SessionWaitStateStore::on_row_written`]'s hook.
-static ROW_WRITTEN: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+static ROW_WRITTEN: std::sync::OnceLock<fn(&SessionWaitStateRecord) -> u64> =
+    std::sync::OnceLock::new();
 
 /// How many ids one `IN (…)` lists: well under SQLite's default bound of 999
 /// parameters (<https://www.sqlite.org/limits.html#max_variable_number>).
@@ -221,9 +222,11 @@ impl SessionWaitStateStore {
     /// Call `hook` with the session id of every row written through
     /// [`Self::upsert_in_tx`] from now on, before the write and whether or
     /// not its transaction commits (HHP-M6: a reader that trusts a row it
-    /// read earlier drops it and reads the row again). The first hook set
-    /// is kept.
-    pub fn on_row_written(hook: fn(&str)) {
+    /// read earlier drops it and reads the row again). The hook returns the
+    /// write's number, which [`Self::upsert_in_tx`] returns, so a writer
+    /// can hand the row back once its transaction committed. The first hook
+    /// set is kept.
+    pub fn on_row_written(hook: fn(&SessionWaitStateRecord) -> u64) {
         let _ = ROW_WRITTEN.set(hook);
     }
 
@@ -232,10 +235,8 @@ impl SessionWaitStateStore {
     pub async fn upsert_in_tx(
         conn: &mut AnyConnection,
         record: &SessionWaitStateRecord,
-    ) -> crate::Result<()> {
-        if let Some(hook) = ROW_WRITTEN.get() {
-            hook(&record.session_id);
-        }
+    ) -> crate::Result<u64> {
+        let written = ROW_WRITTEN.get().map_or(0, |hook| hook(record));
         let now = crate::db_time::db_now_conn(conn).await?;
         // `version` only grows, across a delete and a re-insert too: an
         // update takes the larger of the old value plus one and now in
@@ -300,7 +301,7 @@ impl SessionWaitStateStore {
             .bind(&now)
             .execute(&mut *conn)
             .await?;
-        Ok(())
+        Ok(written)
     }
 
     /// Mark the row of `session_id`, if it has one, `partial` inside the

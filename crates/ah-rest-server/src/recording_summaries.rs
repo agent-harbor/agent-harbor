@@ -1009,7 +1009,15 @@ impl RecordingSummaryMaintainer {
         }
         if !rows.is_empty() {
             let transaction = std::time::Instant::now();
-            let result = self.commit_rows(&rows).await;
+            // HHP-M6: the wait rows the fold writes are installed in the
+            // startup facts once the transaction committed.
+            let (result, written_waits) =
+                crate::wait_state::collect_writes(self.commit_rows(&rows)).await;
+            if result.is_ok() {
+                crate::wait_state::install_writes(&written_waits);
+            } else {
+                crate::wait_state::forget_writes(&written_waits);
+            }
             committed = Some((rows.len(), transaction.elapsed()));
             match result {
                 Ok(written) => {
@@ -1111,6 +1119,7 @@ impl RecordingSummaryMaintainer {
             &queued.row,
         )
         .await?;
+        let mark = crate::wait_state::writes_mark();
         match self.advance_wait_state(&mut savepoint, session_id, &queued.wait, status).await {
             Ok(Some(wait_changed)) => {
                 savepoint.commit().await?;
@@ -1124,6 +1133,7 @@ impl RecordingSummaryMaintainer {
             Ok(None) => {
                 // The row was written since it was read: fold again from the
                 // row as it is now.
+                crate::wait_state::forget_writes_since(mark);
                 savepoint.rollback().await?;
                 Ok(RowKept::Again)
             }
@@ -1138,6 +1148,7 @@ impl RecordingSummaryMaintainer {
                     session_id = %session_id,
                     "advancing a session's wait state failed; it is rebuilt: {error:#}"
                 );
+                crate::wait_state::forget_writes_since(mark);
                 savepoint.rollback().await?;
                 let mut savepoint = sqlx::Connection::begin(&mut **tx).await?;
                 RecordingSummaries::upsert_in_tx(
@@ -2538,6 +2549,46 @@ mod tests {
         assert_eq!(row_list_cost(&row), cost, "the row's stored fold");
         let recording = crate::roster::RosterRecording::of_row(&row).expect("listable");
         assert_eq!(recording.list_cost, cost, "the roster's recording summary");
+    }
+
+    /// HHP-M6, keeping the startup facts current: a fold installs the wait
+    /// row it wrote once its transaction committed, so a card of a session
+    /// that appended since the seed still answers from the facts.
+    #[tokio::test]
+    async fn a_fold_installs_its_wait_row_in_the_startup_facts() {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies");
+        let state = deps.into_state();
+        let id = "sess-fold-facts";
+        crate::wait_state::take_startup_facts(
+            &state,
+            &[id.to_string()],
+            crate::wait_state::STARTUP_FACTS_WINDOW,
+        )
+        .await;
+        assert!(
+            matches!(crate::wait_state::startup_wait(&state, id), Some(None)),
+            "no row at the seed"
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, maintainer, registry) = maintained(tmp.path()).await;
+        record(&registry, id, 3);
+        maintainer.settle().await;
+        let installed = crate::wait_state::startup_wait(&state, id)
+            .flatten()
+            .expect("the fold's row is installed");
+        let stored = ah_local_db::SessionWaitStateStore::get_many(db.pool(), &[id.to_string()])
+            .await
+            .expect("read")
+            .pop()
+            .expect("the stored row");
+        assert_eq!(
+            (installed.needs_input, &installed.status, &installed.fold),
+            (stored.needs_input, &stored.status, &stored.fold),
+            "the row the fold stored"
+        );
     }
 
     fn record(registry: &ahr_events::AhrEventWriterRegistry, session_id: &str, count: u32) {
