@@ -195,7 +195,10 @@ whose sets also differ per command.
     `approval: pending`; not in effect. Operator decisions of 2026-11-27 (relayed by
     fm-mgr): "a second outbound port in the third-party profile for the connector
     listener"; and of 2026-11-28 (relayed by fm-mgr): the widened profile is a new
-    version with its own conformance artifact, and `_v1` stays as it is.)_ The Linux
+    version with its own conformance artifact, and `_v1` stays as it is; and, also of
+    2026-11-28 (relayed by fm-mgr): under a third-party grant the session's own connector
+    credentials are bound nowhere, and only approved connector calls use the second
+    port.)_ The Linux
     realization grants a confined process exactly one outbound TCP connect port today,
     the provider credential broker's (`ProfileRequest::broker_tcp_port` in
     `sandbox-third-party-profile`; `None` grants none). That stays
@@ -207,25 +210,28 @@ whose sets also differ per command.
     artifact (`"profile_name": "third_party_native_minimal_v2"`), whose probe proves the
     same denials with both ports granted and that a connect to any third port is
     refused. The grant router chooses between the two:
-    - it selects `_v2` for a session, or an approved connector call, that has at least
-      one brokered department SaaS connector binding, and `_v1` for every other
-      third-party grant; the selection follows the launch's binding set, not
-      configuration;
+    - it selects `_v2` only for the confinement of an approved department SaaS connector
+      call of a third-party-grant session that binds at least one connector credential,
+      and `_v1` for every third-party-grant session itself, whatever connectors it
+      enables: the session's agent, tools and connector servers never reach the
+      connector listener, and its connector servers run without credentials; the
+      selection follows the session's frozen binding list and whether the confinement is
+      an approved call's, not configuration;
     - its exact match on `profile_name` (condition 2 of the gate below) means a `_v1`
       artifact never satisfies a `_v2` selection and a `_v2` artifact never satisfies a
-      `_v1` one; a session that needs `_v2` on a host without a passing, matching `_v2`
-      artifact falls back to a stronger executor or is refused, and is never run under
-      `_v1` with its connectors dropped;
+      `_v1` one; an approved call that needs `_v2` on a host without a passing, matching
+      `_v2` artifact is refused before anything is sent, and is never run under `_v1` or
+      outside the confinement;
     - `[sandbox-conformance.profile-aliases]` maps a generic kind to a `_v1` version
       only; nothing in configuration selects `_v2`.
 
     The connector listener's own rules (frozen bindings, the destination lock, one
-    session's placeholders only) are in
+    approved call's placeholders only) are in
     [Third-Party-Web-Integration.md → Department SaaS connector hosts through the out-of-uid broker](../platform/specs/Third-Party-Web-Integration.md#department-saas-connector-hosts-through-the-out-of-uid-broker-proposed),
-    rule 7, which is the governing text and is pending with this note. Once approved,
-    this list's opening sentence (the **only** profile a third-party BYOS grant may use)
-    names both profiles, `_v2` only under the router's rule above, and the gate's
-    sentence on generic aliases keeps naming `_v1`.
+    rules 5 and 7, which are the governing text and are pending with this note. Once
+    approved, this list's opening sentence (the **only** profile a third-party BYOS grant
+    may use) names both profiles, `_v2` only for approved connector calls under the
+    router's rule above, and the gate's sentence on generic aliases keeps naming `_v1`.
 
   - **No inherited credentials or ambient authority**; **no cross-process reach** — no
     `ptrace`, no shared PID/IPC/mount namespace with host or broker, no host clipboard,

@@ -1399,8 +1399,10 @@ field yet.
 > ☐ (M8, agent-proposed, revised 2026-11-28 to the operator's answers,
 > `approval: pending`; not in effect) a shared out-of-uid connector broker
 > service serving connector hosts with a tenant-vault handoff to a standing
-> broker identity, on every launch path and for approved calls, which would
-> lift the `third_party_no_store` refusal below; see
+> broker identity, which under a third-party grant serves only a session's
+> approved calls, never the session's own connector servers, which then launch
+> without credentials on every launch path; that would lift the
+> `third_party_no_store` refusal below; see
 > [The out-of-uid broker for connector hosts (proposed, M8)](#the-out-of-uid-broker-for-connector-hosts-proposed-m8).
 
 ### Vault Sealing & OAuth2 Flows (`ah credentials`)
@@ -1497,7 +1499,10 @@ two CLI flows and the WebUI **Credentials → Service Connectors** panel:
    not in effect: this refusal is lifted for a launch, on every launch path,
    only under the conditions of
    [The out-of-uid broker for connector hosts](#the-out-of-uid-broker-for-connector-hosts-proposed-m8)
-   item 8, and stands everywhere else. The function checks `[[credentials]]`
+   item 8, and stands everywhere else. A lifted launch binds no connector
+   credential for the session: its connector servers start without one, and
+   connector requests go only through the session's approved calls (items 6
+   and 7 there; operator, 2026-11-28 (relayed by fm-mgr)). The function checks `[[credentials]]`
    only today, so a connector that declares only `[[executor_credentials]]`
    (the built-in `quickbooks-accounting`) is not refused by it, and its
    approved calls bind the write credential in a broker under the REST
@@ -1771,8 +1776,10 @@ These are recorded in the milestone file.
 
 > **Status:** ☐ Proposed, agent-proposed 2026-11-27 and revised 2026-11-28 to
 > the operator's answers to its nine open questions (operator, 2026-11-27
-> (relayed by fm-mgr)) and to the operator's rulings on the four points that
-> revision left open (operator, 2026-11-28 (relayed by fm-mgr)),
+> (relayed by fm-mgr)), to the operator's rulings on the four points that
+> revision left open, and to the ruling on the one point the next revision
+> left open (operator, 2026-11-28 (relayed by fm-mgr)); no question is open,
+> and one derived consequence needs the operator's confirmation (item 3);
 > `approval: pending` (M8 Spec Changes). Nothing here is
 > in effect or built. The governing text is the platform's
 > [Third-Party-Web-Integration.md → Department SaaS connector hosts through the out-of-uid broker](../platform/specs/Third-Party-Web-Integration.md#department-saas-connector-hosts-through-the-out-of-uid-broker-proposed),
@@ -1794,30 +1801,40 @@ third-party grant that is the session's uid, which the platform's credential
 isolation profile forbids for a broker that holds a credential. So until this
 proposal is approved and built, a `third_party_no_store` session refuses every
 credentialed connector (decision F3), and a launch path without a broker keeps
-decision C. Once approved, the proposal makes these changes:
+decision C. Once approved, the proposal makes these changes. Under a
+third-party grant the session's own `[[credentials]]` are bound nowhere: the
+session's connector servers run without credentials, its sandbox reaches no
+connector listener, and a connector host is reached only by an approved call
+that a first-party user approved (operator, 2026-11-28 (relayed by fm-mgr)).
 
-1. **A shared connector broker service serves the session's bindings.** A
+1. **A shared connector broker service serves approved calls.** A
    long-lived service of the TPWI broker service account (the account
    `llm-api-proxy credential-broker-serve`,
    `crates/llm-api-proxy/src/credential_broker.rs`, runs under) runs this
    document's `ConnectorEgressBroker` on a connector listener of its own, and
-   holds the binding tables of several sessions, each selected by its own
-   proxy secret; a placeholder resolves only in the table of the session that
-   presents it. On a multi-tenant hub's hosts one instance serves the sessions
-   on its host; for a tenant whose hub runs in its own AgentHarborOS instance,
-   the service is instantiated inside that instance and serves that tenant
-   only. The provider broker keeps its per-session process and its four LLM
-   hosts (`ProviderEndpoint`); the provider allowlist is not widened. The
-   bindings are exactly those of item 2's "The bindings": one per
-   `[[credentials]]` entry, keyed on the declared `service`, released to the
-   intersection of sealed and manifest hosts, the whole load refused on any
-   failure.
+   holds several binding tables, each with its own CA and selected by its own
+   proxy secret; a placeholder resolves only in the table that presents it.
+   Under a third-party grant a table belongs to one approved call of the
+   session (item 6), and the session itself has none. A session not under a
+   third-party grant whose launch uses the service instead of the launcher
+   broker (where none runs, as on the executor daemon's route) has a table of
+   its own. On a multi-tenant hub's hosts one instance serves the approved
+   calls of the REST server on its host and the sessions on its host; for a
+   tenant whose hub runs in its own AgentHarborOS instance, the service is
+   instantiated inside that instance and serves that tenant only. The
+   provider broker keeps its per-session process and its four LLM hosts
+   (`ProviderEndpoint`); the provider allowlist is not widened. The bindings
+   follow item 2's "The bindings": keyed on the declared `service`, released
+   to the intersection of sealed and manifest hosts, the whole load refused
+   on any failure; an approved call's table holds the called connector's
+   `[[executor_credentials]]` (and, for a held read once the executor runs
+   held reads, its `[[credentials]]`).
 2. **The same lock.** The [Destination lock](#destination-lock) and every
-   step of item 2 apply unchanged: the tunnel gate, the per-session CA (its key
+   step of item 2 apply unchanged: the tunnel gate, the table's CA (its key
    generated inside the service), the tunnel's lock,
    `ConnectorRelay::substitute` before any upstream connection, forwarding
    verified against the platform roots, the redirect rule, one relay owner per
-   credential and the per-session proxy secret. A query string in a connector
+   credential and the table's proxy secret. A query string in a connector
    request is allowed: the lock already refuses a placeholder anywhere in the
    request target, and the provider relay's query-free rule does not apply to
    connector hosts.
@@ -1830,11 +1847,22 @@ decision C. Once approved, the proposal makes these changes:
    service decrypts only after it has hardened itself. Nothing at the
    session's uid unlocks the vault for a connector credential: not the
    launcher, the gateway or the connector's server. The launcher's list of
-   non-secret binding specs (`connector_binding_specs`) is the binding set on
-   every launch path, local and hosted. It reaches the service before the
-   agent starts, through the TPWI handshake directory, and only once the
-   launch holds the service's isolation witness (`resolve_credential_broker`).
-   The bindings are then frozen for the session.
+   non-secret binding specs (`connector_binding_specs`, gaining the executor
+   credentials) is the binding set on every launch path, local and hosted,
+   frozen at launch. Under a third-party grant the launcher hands it to no
+   broker: it is kept with the session's record on the REST server that runs
+   the session's approved calls, and each approved call binds only specs of
+   its connector that are in it. _(Derived consequence, for the operator to
+   confirm: no ruling names where the list is kept. The drafter derived it
+   from the launcher's list everywhere with no platform-signed record, and
+   from the session binding nothing, which leaves that REST server's approved
+   calls as the list's only consumer; platform "Derived, for the operator to
+   confirm".)_ An approved call's specs reach the service
+   through the TPWI handshake directory, only once the call holds the
+   service's isolation witness (`resolve_credential_broker`), and the call's
+   table is frozen until the call ends. A session not under a third-party
+   grant that uses the service hands it its list the same way before the
+   agent starts.
 4. **Refresh and re-seal as sole holder.** Refreshes run in the service. A
    rotated grant is re-sealed into the tenant vault by the service, which
    signs the new version as the credential's authorized refresher. It does so
@@ -1847,26 +1875,34 @@ decision C. Once approved, the proposal makes these changes:
    service alone withdraws the members' own decrypt access to that
    credential; they use it only through the service (operator, 2026-11-28
    (relayed by fm-mgr)).
-5. **The sandbox's second port.** A new profile,
-   `third_party_native_minimal_v2`, with its own conformance artifact, grants
-   the connector listener's port beside the provider broker's;
-   `third_party_native_minimal_v1` keeps its one port (operator, 2026-11-28
-   (relayed by fm-mgr)). The grant router selects `_v2` only for a session
-   or approved call with a brokered connector binding, and `_v1` otherwise;
-   a session that needs `_v2` on a host without a passing `_v2` artifact
-   falls back to a stronger executor or is refused, never run under `_v1`
+5. **The second port, for approved calls only.** Under a third-party grant
+   the session's sandbox (on native or local execution,
+   `third_party_native_minimal_v1`, unchanged) keeps only the provider
+   broker's port, and the session's connector servers receive no placeholder,
+   no `HTTPS_PROXY` and no connector CA (operator, 2026-11-28 (relayed by
+   fm-mgr)). A new profile, `third_party_native_minimal_v2`, with its own
+   conformance artifact, grants the connector listener's port beside the
+   provider broker's; `_v1` keeps its one port (operator, 2026-11-28 (relayed
+   by fm-mgr)). The grant router selects `_v2` only for the confinement of an
+   approved call of a session under a third-party grant whose binding table
+   is not empty, and `_v1` for every session under a third-party grant; an
+   approved call that needs `_v2` on a host without a passing `_v2` artifact
+   is refused before anything is sent, never run under `_v1`
    ([Sandbox-Profiles.md → Named, versioned confinement profiles](Sandbox-Profiles.md#named-versioned-confinement-profiles),
-   pending with this proposal). The connector's server receives
-   `HTTPS_PROXY` and the CA as with the launcher broker.
+   pending with this proposal). In that confinement the connector's server
+   receives `HTTPS_PROXY` and the table's CA as with the launcher broker.
 6. **Approved calls.** For a session under a third-party grant, the
-   approved-call executor binds through the service too. The REST server's
+   approved-call executor binds through the service, and its approved calls
+   are the only connector requests the session can cause. The REST server's
    plan (`ApprovedCallPlan`, from `stdio_target` and `plan_approved_call`)
-   carries the session's trust class from the server's own session record;
-   `ah extensions connector-call`'s `run_planned_call` then hands the call's
-   binding specs to the service instead of starting
-   `start_connector_broker`, runs the connector's server in the third-party
-   confinement, and refuses the call before sending it when the service or
-   its witness is missing. The launch predicate for "credentialed" counts
+   carries the session's trust class and frozen binding list from the
+   server's own session record; `ah extensions connector-call`'s
+   `run_planned_call` then hands the call's binding specs to the service
+   instead of starting `start_connector_broker`, runs the connector's server
+   in a `third_party_native_minimal_v2` confinement, and refuses the call
+   before sending it when the service, its witness or a binding is missing,
+   when a spec is not in the session's frozen list, or when the host has no
+   passing `_v2` artifact. The launch predicate for "credentialed" counts
    `[[executor_credentials]]`, so `quickbooks-accounting` falls under item 8's
    conditions like any other credentialed connector.
 7. **Consent and cross-service tools.** The grant screen lists the
@@ -1875,34 +1911,50 @@ decision C. Once approved, the proposal makes these changes:
    to such a tool is a cross-boundary flow: its effective capability-policy
    effect is `approval` (held through `POST /api/v1/proposals`) or `denied`,
    never `unattended`, whatever the preset says for trusted-local sessions.
+   Until the executor runs held reads (today `POST /api/v1/proposals`
+   accepts only write-gated tools), a held read is refused, and the
+   session's credential-less connector servers cannot serve it either, so a
+   read with the session's credentials is unavailable in such a session.
    The reverse direction, SaaS data from a connector's results reaching the
    site, gets no egress class or rule of its own (operator, 2026-11-28
    (relayed by fm-mgr)): "How could we possibly enforce this? ... the user
    will be easily able to circumvent that by adding alternative tools to
-   their agent workspace". The hold guards against a flow nobody chose, the agent moving
-   the site's data into a SaaS account under the site's prompt; it is not a
-   control against the first-party user, who approves held calls and can copy
-   the data by hand. A process in the confinement that reaches the connector
-   listener directly also bypasses it, within the session's frozen hosts
-   (platform rule 10, "What the hold protects"; whether such a session binds
-   its `[[credentials]]` at all is still open there, awaiting the
-   operator's ruling).
+   their agent workspace". The forward check (site data copied into a
+   workspace connector is held or refused) protects against the agent and
+   against prompt injection: since the session binds no connector credential
+   and its sandbox reaches no connector listener, neither the agent, steered
+   by the site's prompt or a tool result, nor a compromised process in the
+   sandbox can reach a SaaS account without a first-party user approving the
+   call. It is advisory against a determined first-party user, who approves
+   held calls and can copy the data by hand (operator, 2026-11-28 (relayed by
+   fm-mgr); platform rule 10, "What the hold protects").
 8. **Lifting the refusals, on all launch paths.** The F3 refusal
    (`refuse_credentialed_connectors_in_third_party_session`) is lifted for a
-   launch only when all of these hold: the service has an isolation witness;
-   it has bound every connector credential of the session from the tenant
-   vault; the connector's server can reach its listener and nothing else
-   besides the provider broker; shielding is active (M7f); and the grant's
-   consent lists the connectors. Otherwise the refusal stands, and the
-   launcher broker is never a fallback under a third-party grant. This
+   launch only when all of these hold: nothing binds a connector credential
+   for the session (no launcher broker, no service table, and no
+   placeholder, proxy or CA for its connector servers); the session's sandbox
+   reaches the provider broker and nothing else (`_v1` with a passing
+   artifact on native or local execution); shielding is active (M7f); the
+   grant's consent lists the connectors; and the session's frozen binding
+   list and trust class are in its record on the REST server that runs its
+   approved calls. Otherwise the refusal stands. A lifted launch starts the
+   session's credentialed connectors with no proxy, CA or placeholder,
+   instead of refusing them as decision G's check
+   (`refuse_connectors_before_launch`) does today for a connector it does not
+   broker; decision G holds, since nothing is materialized. Each approved call is then
+   checked when it runs (item 6), and the launcher broker is never a
+   fallback under a third-party grant, for a launch or an approved call. This
    holds on every launch path, through the two points every session launch
    already reaches (platform rule 11): `ah agent start` (`apply_launch_extras`)
    for local launches and the REST server's own tasks, and the executor
    daemon's `execute_agent` (`InVmLocalServices`) for `vm`, `devcontainer`,
    hosted and bring-your-own executors. The second point runs no connector
    refusal and no broker today, so M8 adds the binding specs to its request
-   and the same setup there, and in the approved-call executor (item 6); no
-   new launch path is added. A cloud VM image launch refuses a task that
+   and the same launch-time setup there; under a third-party grant that
+   setup needs no service on the executor host, since the session binds
+   nothing there, and the service the session's approved calls use is the
+   one on the host of the REST server that runs them (item 6). No new launch
+   path is added. A cloud VM image launch refuses a task that
    requests Extensions. Three hand-offs drop the Extension selection today
    (`issues/2026-11-28-remote-hand-offs-and-hosted-placement-drop-a-tasks-extension-selection.org`),
    and M8 fixes them (operator, 2026-11-28 (relayed by fm-mgr)): the remote
@@ -1920,8 +1972,11 @@ decision C. Once approved, the proposal makes these changes:
    delivered, the selection reaches one of the two points, where M8's setup
    applies.
    Decision C's refusal where nothing brokers
-   (`ConnectorCredentialDelivery::Cleartext`) is lifted at each point once it
-   runs the service; a REST role set, which nothing launches, keeps it. A
+   (`ConnectorCredentialDelivery::Cleartext`) is lifted at each point, for a
+   session not under a third-party grant, once it runs the service; a session
+   under a third-party grant is delivered no session credential, so the
+   refusal has nothing to refuse for it; a REST role set, which nothing
+   launches, keeps it. A
    connector credential is still never materialized in cleartext (decision
    G).
 
@@ -1938,7 +1993,16 @@ left open (operator, 2026-11-28 (relayed by fm-mgr)): the reverse direction
 of consent is not adopted (item 7); sole holding withdraws the members'
 decrypt access (item 4); the widened profile is
 `third_party_native_minimal_v2`, and `_v1` keeps one port (item 5); and
-delivering the dropped Extension selection is M8's work (item 8).
+delivering the dropped Extension selection is M8's work (item 8). It then
+ruled on the one point the next revision left open (operator, 2026-11-28
+(relayed by fm-mgr)): under a third-party grant the session's own
+`[[credentials]]` are bound nowhere, so connector access goes only through
+approved calls, which alone use `_v2`'s second port (items 1, 3, 5, 6 and 8),
+and the forward check protects against the agent and prompt injection and is
+advisory against a determined first-party user (item 7). No question is
+open. One consequence the drafter derived from these rulings, where the frozen
+binding list is kept under a third-party grant (item 3), is not itself a
+ruling and needs the operator's confirmation when approving.
 
 ### Outbound Secret Shielding for Department Data
 
@@ -3867,10 +3931,12 @@ the built-ins) and the same expansion
    connector hosts from the tenant vault, a `third_party_no_store` launch
    whose conditions in
    [The out-of-uid broker for connector hosts](#the-out-of-uid-broker-for-connector-hosts-proposed-m8)
-   item 8 hold materializes its connectors as above, on every launch path,
-   with the placeholders substituted by that service instead of the
-   launcher's broker, and with the connectors' tools marked cross-service
-   (item 7). M8 also makes every hand-off that starts the session elsewhere
+   item 8 hold materializes its connectors on every launch path **without
+   any credential**: no declared target receives a placeholder, no broker
+   binds anything for the session, and the connectors' tools are marked
+   cross-service (item 7). Their calls reach a SaaS account only as approved
+   calls, which bind the connector's credentials in that service (item 6;
+   operator, 2026-11-28 (relayed by fm-mgr)). M8 also makes every hand-off that starts the session elsewhere
    deliver the selection or refuse the task (item 8), so the selection is
    never dropped on the way, for a connector or any other Extension. A
    launch that does not meet them is still refused before anything is
