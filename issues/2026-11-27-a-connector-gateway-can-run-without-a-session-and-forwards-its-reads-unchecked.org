@@ -71,21 +71,27 @@
   § "Capabilities and Grant Bundles for Connector Tool Calls", which replaces
   open question 13. The proposal:
 
-  1. Every launch path refuses to start *any* connector, meaning any Extension
-     with =[connector_policy]=, without a non-blank session id. This happens
+  1. Every launch path starts *any* connector, meaning any Extension with
+     =[connector_policy]=, only with a non-blank session id. A launch with
+     none obtains one from the daemon (below), or else refuses. This happens
      before anything is translated or written, as decision B already does for
      write-gated connectors. =require_session_for_write_gated= becomes a
-     refusal for every connector.
+     check for every connector.
   2. The gateway refuses to start without a non-blank =--session=. It exits
      with an error naming the connector, before it starts the connector's
      server, so it cannot forward anything. The flag becomes required.
-  3. The gateway's sessionless read path, and the call-log record with no
-     session, are removed.
+  3. The gateway's read path for a missing session, and the call-log record
+     with no session, are removed.
 
   A plain =ah agent start --with <connector>= run outside the daemon then
-  needs a session id. Whether such a launch should obtain one from the daemon
-  itself, or must be given one, is for the operator. Until that is settled
-  the fix refuses it.
+  needs a session id. The operator answered open question 17 on 2026-11-28,
+  relayed by fm-mgr, with option (a): such a launch obtains a session from
+  the daemon itself, registering it the way a direct =ah <agent>= launch
+  does, in the launch's workspace, and passes it as =--session=. The session
+  must be one the server holds with its workspace, so that the gateway can
+  fetch its policy. The launch is refused, naming the connector, only when
+  no daemon answers, or when the daemon answers with an error and registers
+  no session. A launch never runs a connector without a session.
 
   Existing tests that run the gateway without a session change with the
   fix:

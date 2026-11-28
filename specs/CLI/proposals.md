@@ -21,6 +21,13 @@
 > without a non-blank `--session`, and a launch refuses any connector without
 > a session id
 > ([Every connector call has a session](../Department-SaaS-Connectors.md#every-connector-call-has-a-session)).
+> Revised 2026-11-28 to the operator's answer of that day (relayed by
+> fm-mgr), not built: a launch with no session id obtains one from the
+> daemon, which registers it as it registers a direct `ah <agent>` launch,
+> and refuses the connector only when no daemon answers or the daemon
+> registers no session. The proposal's capability is a tool capability, for
+> a write as for a read
+> ([Capability sets](../Department-SaaS-Connectors.md#capability-sets-families-connectors-and-tools)).
 
 A write-gated tool of a Department SaaS connector (a Stripe refund, a QuickBooks
 journal entry, a CMS post, a DocuSign envelope) is never run by the agent that

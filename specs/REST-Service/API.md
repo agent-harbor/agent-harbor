@@ -3490,14 +3490,20 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   never sent again. Rejecting is never checked. Revised 2026-11-27 to the
   operator's answers of that day (relayed by fm-mgr), not built: a read's
   capability is its tool capability, a member of a connector and a family
-  capability; `GET /api/v1/capabilities` gives each read or local entry its
-  `level`, `member_of` and `members`; a workspace policy entry keyed by a
-  family or connector capability takes `exclude` and `admitted`; a held call
+  capability; `GET /api/v1/capabilities` gives each connector entry its
+  `level` (`top`, `connector` or `tool`), `member_of` and `members`; a
+  workspace policy entry keyed by a capability set (a top-level or connector
+  capability) takes `exclude` and `admitted`; a held call
   whose `escalate` conditions the server cannot evaluate routes to the bundle
   of its strictest candidate, recorded in `capability_selection.candidates`;
   a held read-tier call runs with the connector's session credentials; and
   `POST /api/v1/sessions/{id}/connector-calls` takes the gateway's call-log
-  records, at most once a minute, from the session's agent credential. See
+  records, at most once a minute, from the session's agent credential.
+  Revised 2026-11-28 to the operator's answers of that day (relayed by
+  fm-mgr), not built: every connector call's capability is a tool
+  capability, a write's included, so a write-gated proposal's `capability`
+  is the tool capability, for its tool, of the capability its rule selects,
+  and `capability_selection.candidates` lists tool capabilities. See
   [Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](../Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls).
 
 #### Capability policy (APR-AREQ7 to APR-AREQ11)

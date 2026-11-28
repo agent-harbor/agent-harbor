@@ -250,7 +250,10 @@ it carries no spend-envelope gate.
 > relayed by fm-mgr; revised 2026-11-24 to APR-AREQ7 to APR-AREQ11 of
 > Interactive-Login-Requests.md, which own the policy layer; revised
 > 2026-11-27 to the operator's answers of that day, relayed by fm-mgr, which
-> add capability sets, grants to people and envelopes per capability). The model, the
+> add capability sets, grants to people and envelopes per capability; revised
+> 2026-11-28 to the operator's answers of that day, relayed by fm-mgr, which
+> give write capabilities connector and tool levels and let a person carry
+> an envelope of their own). The model, the
 > capability registry's connector entries and the rules for connector calls
 > are specified in
 > [Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls).
@@ -273,8 +276,9 @@ that belong to them.
 - a request category, as today; an approval category also grants every
   capability of its bundle;
 - a single capability (`cms.draft.create`);
-- a capability set, a family or connector capability such as `ledger.read`
-  or `ledger.read.xero_accounting`, which grants every capability in it
+- a capability set, a top-level or connector capability such as
+  `ledger.read`, `cms.publish.public` or `ledger.read.xero_accounting`, which
+  grants every capability in it
   ([Department-SaaS-Connectors.md → Capability sets](Department-SaaS-Connectors.md#capability-sets-families-connectors-and-tools));
 - an organization bundle (below), which grants each capability it lists; or
 - `"*"`.
@@ -323,12 +327,16 @@ its bundle and not the request category. They may not name another request
 category or `"*"`, which stay role grants. An entry that is none of these
 makes the `org` configuration malformed. A direct grant is unscoped, as a role
 grant with no `projects` or `data_sources` key is, and it puts the person in
-no escalation chain, which lists roles. It carries no spend envelope (below).
+no escalation chain, which lists roles. It carries no spend envelope by
+itself, but the person's entry may carry `spend` (below).
 
 **Holding a capability.** A resolved person holds capability C when a role they
 hold grants C, a capability set containing C, a bundle containing C, C's
 built-in bundle, or `"*"`, or when their own `grants` name C, a capability set
-containing C, a bundle containing C or C's built-in bundle. A solo
+containing C, a bundle containing C or C's built-in bundle. A bundle contains
+C when it lists C or a capability set containing C. A connector call's
+capability is a tool capability, a member of its connector and top-level
+capabilities, whose built-in bundle is its top-level capability's. A solo
 workspace and the local owner hold every capability. The proposed
 `OrgContext::holds_capability(person, capability)` is the one check behind the
 following:
@@ -341,7 +349,7 @@ following:
 
 **Escalation.** `[org.escalation]` may also be keyed by a capability. The chain
 for C is the entry keyed by C, then the one keyed by a capability set
-containing C (its connector capability, then its family capability), then the
+containing C (its connector capability, then its top-level capability), then the
 one keyed by C's bundle category, then `default`. An organization bundle is not a key. A configuration that keys only
 categories routes exactly as before.
 
@@ -354,16 +362,32 @@ under the role's total:
 product-owner = { monthly_usd = 500, capabilities = { "payments.refund" = { monthly_usd = 200 } } }
 ```
 
-A role's envelope for capability C is its `capabilities` entry for C, capped
-by the role's total, or the total when it has no entry for C. A key of
-`capabilities` must be a capability that takes an amount; another key makes
-the configuration malformed. A person's envelope for C is the most permissive
-of their roles' envelopes for C, so a direct grant gives no envelope: a person
-who holds a spend capability only by a direct grant, and whose roles carry no
-envelope, approves no amount of it. Approving a proposal that carries an
+A role's envelope for capability C is its `capabilities` entry for the
+innermost key among C, C's connector capability and C's top-level
+capability, capped by the role's total, or the total when it has no entry for
+any of them. A key of `capabilities` must be a capability, of any level, that
+takes an amount; another key makes the configuration malformed.
+
+A `[[org.people]]` entry may carry `spend` of the same shape (operator,
+2026-11-28, relayed by fm-mgr):
+
+```toml
+[[org.people]]
+id = "maria"
+roles = ["product-owner"]
+spend = { monthly_usd = 300, capabilities = { "payments.refund" = { monthly_usd = 100 } } }
+```
+
+The person's own envelope for C is read as a role's is. A person's envelope
+for C is the most permissive of their roles' envelopes for C and their own. A
+direct grant gives no envelope by itself: a person who holds a spend
+capability only by a direct grant, with no `spend` of their own and no role
+envelope, approves no amount of it. A malformed `spend` on a person (an
+unknown key, a negative figure) makes the configuration malformed, as a
+role's does. Approving a proposal that carries an
 amount needs the approver's own envelope for its capability to cover the
 amount. Each figure stays a per-request ceiling. A configuration with no
-`capabilities` entry decides exactly as before. This changes the approved
+`capabilities` entry and no person's `spend` decides exactly as before. This changes the approved
 sentence on `OrgContext::spend_envelope` in
 [Escalation and spend-envelope consumption](#escalation-and-spend-envelope-consumption),
 which

@@ -2649,10 +2649,16 @@ task operations). _(Amended in M3: decision A.)_
 > envelopes per capability and grants to people (§ Who may decide); the
 > ancestor walk of the Google Docs folder condition (§ The manifest rule);
 > the batched upload of the call log; and the M4 items of open questions 8
-> and 9. The code still differs from this text in three ways: slices 1 to 5
-> resolve a read with the family capability its manifest entry names, not
-> with its tool capability; slice 1's registry gives `ledger.categorize` the
-> class `spend`; and it gives `billing.invoice.create` no amount fields.
+> and 9. The operator's answers of 2026-11-28 to open questions 15 to 17 are
+> folded in too (operator, 2026-11-28 (relayed by fm-mgr)), and nothing they
+> add is built either: the connector and tool levels of the write
+> capabilities, a person's own spend envelope, and the session a plain
+> launch obtains from the daemon. The code still differs from this text in
+> three ways: slices 1 to 5 resolve each call with the capability its
+> manifest names (a read's family capability, a write's rule capability or
+> the `escalate` capability selected), not with its tool capability; slice
+> 1's registry gives `ledger.categorize` the class `spend`; and it gives
+> `billing.invoice.create` no amount fields.
 >
 > Until a human approves it,
 > [Approval Proposals](#approval-proposals) stands as written, and
@@ -2692,7 +2698,7 @@ what the directive makes the admin's choice, for reads as much as for writes.
 | ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
 | **Operation**                | One `tools/call` of one connector tool, or the one server-side step of a trigger adapter (a poll's read, a webhook's dispatch)           | APR-AREQ7 (the term); this section (the connector operations)                               |
 | **Capability**               | The registered name of an operation's effect (`ledger.read`, `cms.publish.public`). Each operation has exactly one                       | APR-AREQ7 (the registry); this section (the connector entries)                              |
-| **Capability set**           | A family or connector capability, whose members are derived from the connectors installed (§ Capability sets)                            | this section                                                                                |
+| **Capability set**           | A top-level or connector capability, whose members are derived from the connectors installed (§ Capability sets)                         | this section                                                                                |
 | **Tier**                     | The operation's attribute that says where it runs: `read_only` or `write_gated`                                                          | APR-AREQ7 (the attribute); this section (the values)                                        |
 | **Effect**                   | `unattended`, `approval` or `denied`, per context (`session`, `trigger`), from the workspace policy, its preset and the organization cap | APR-AREQ7 to APR-AREQ9                                                                      |
 | **Grant bundle**             | A named set of capabilities a role grants in one line. The three request categories are the built-in bundles; an organization adds more  | [Organizational Context](Organizational-Context.md#capabilities-and-grant-bundles-proposed) |
@@ -2778,12 +2784,13 @@ window is APR-AREQ9's: `0` seconds for `read` and `local`, `600` otherwise.
 A policy entry that names a field its capability cannot take is refused (`400`)
 by the generic layer.
 
-**Entries no installed connector runs.** Every write capability and every
-family capability (§ Capability sets) is registered whichever connectors are
-installed, because the registry is closed and Agent Harbor's (APR-AREQ7), so
-such a policy key means the same before and after a connector is installed.
-The connector and tool capabilities beneath a family exist only while their
-connector is installed (§ Capability sets). An entry's tiers are the tiers the installed
+**Entries no installed connector runs.** Every top-level capability
+(§ Capability sets), each write capability and each family capability, is
+registered whichever connectors are installed, because the registry is
+closed and Agent Harbor's (APR-AREQ7), so such a policy key means the same
+before and after a connector is installed. The connector and tool
+capabilities beneath a top-level capability exist only while their connector
+is installed (§ Capability sets). An entry's tiers are the tiers the installed
 connectors run its operations in (an `escalate` capability runs in its rule's
 tier, and a webhook dispatch in `read_only`); an entry that no installed
 connector runs in any tier, including one whose tools wait on decisions P and
@@ -2811,7 +2818,10 @@ wants.
 entry of the eleven built-in manifests and the seven reads in
 `write_gated_tools`: 64 operations (62 reads and 2 local calls) under 11 read
 and 2 local family capabilities, 15 connector capabilities and 64 tool
-capabilities (§ Capability sets). M4 adds an eighth read in
+capabilities (§ Capability sets). The write table's rows each gain connector
+and tool capabilities too, derived as § Capability sets says from the
+installed connectors' rules, so their number changes as M4, M5 and M6 move
+tools into the write tier. M4 adds an eighth read in
 `write_gated_tools`, `quickbooks.purchases.list` (open question 8, § What M4,
 M5 and M6 implement). Each row is one connector capability. Its name is the
 family capability, a dot and the connector segment (the Extension's name
@@ -2851,12 +2861,17 @@ The family capabilities keep the names of the 2026-11-16 proposal, which the
 operator confirmed (operator, 2026-11-27 (relayed by fm-mgr), open question
 11): `ledger.read` covers QuickBooks and Xero, and `cms.read` covers
 WordPress.com and Webflow, as family capabilities (§ Capability sets). The
-family also matches the write families, so `family:ledger` covers every
-`ledger.read` capability at each level and `ledger.journal_entry.post`.
+family also matches the write families, so `family:ledger` covers
+`ledger.read`, `ledger.journal_entry.post` and `ledger.categorize`, each at
+every level.
 
 **Write capabilities** (the 2026-11-16 table, with the tier and limit fields).
 Every write is `write_gated`, and none may be in `read_only_tools`.
-`idempotent` stays a property of the rule, not of the capability.
+`idempotent` stays a property of the rule, not of the capability. Each row is
+a **named capability**, the top level of its write. Its connector and tool
+capabilities are derived as for a read (§ Capability sets), so
+`wordpress.posts.publish` has
+`cms.publish.public.cms_social_publisher.wordpress_posts_publish`.
 
 | Capability                  | Bundle                | Class     | Refines        | Limit fields | Tools                                                                                                                                            |
 | --------------------------- | --------------------- | --------- | -------------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -2942,61 +2957,80 @@ have listed the same family, but the workspace admin can exclude somehow
 certain connectors from the family sets. We can go all the way and treat the
 connector capabilities as a set of tool capabilities with the same
 admin-driven exclusion perhaps." It replaces the 2026-11-24 proposal of one
-read capability per data family (option (a)). It covers the read and local
-capabilities. Whether write capabilities get the same levels is open
-question 15.
+read capability per data family (option (a)). It first covered the read and
+local capabilities. It covers the write capabilities too, with the same
+exclusions and admissions (operator, 2026-11-28 (relayed by fm-mgr), open
+question 15, option (b)).
 
-**The three levels.** Every read and local capability exists at three levels.
-The read table is the one under "Read and local capabilities" in § The
-connector entries of the registry.
+**The three levels.** Every connector capability exists at three levels. The
+read table is the one under "Read and local capabilities" in § The connector
+entries of the registry, and the write table the one under "Write
+capabilities".
 
-| Level                | Spelled                                      | Example                                                    | What it is                                                                                                           |
-| -------------------- | -------------------------------------------- | ---------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| family capability    | a name in the first column of the read table | `ledger.read`                                              | the set of the connector capabilities of every installed connector that lists the family                             |
-| connector capability | `<family capability>.<connector segment>`    | `ledger.read.xero_accounting`                              | the set of one connector's tool capabilities in that family, and the capability of that connector's webhook dispatch |
-| tool capability      | `<connector capability>.<tool segment>`      | `ledger.read.xero_accounting.xero_reports_profit_and_loss` | the capability of one tool's calls, and of a poll that names the tool                                                |
+| Level                | Spelled                                                                                                                       | Example                                                                                                                       | What it is                                                                                                     |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| top-level capability | a name in the first column of the read table (a **family capability**) or of the write table (a write's **named capability**) | `ledger.read`; `cms.publish.public`                                                                                           | the set of the connector capabilities of every installed connector that names it                               |
+| connector capability | `<top-level capability>.<connector segment>`                                                                                  | `ledger.read.xero_accounting`; `cms.publish.public.cms_social_publisher`                                                      | the set of one connector's tool capabilities under it, and the capability of that connector's webhook dispatch |
+| tool capability      | `<connector capability>.<tool segment>`                                                                                       | `ledger.read.xero_accounting.xero_reports_profit_and_loss`; `cms.publish.public.cms_social_publisher.wordpress_posts_publish` | the capability of one tool's calls, and of a poll that names the tool                                          |
 
 - The **connector segment** is the Extension's name with each `-` replaced by
   `_`.
 - The **tool segment** is the tool's name with each `.` replaced by `_`.
 
-Every derived name keeps the naming rule of the registry: at most four
-segments of lowercase ASCII letters, digits and `_`, no segment `approve`,
-never a request category. `ah-extensions` refuses a manifest that would break
-it or make two names equal (§ The manifest rule), so two connectors, or two
-tools of one connector, never share a capability. The first segment of every
-level is the family of APR-AREQ7, so `family:ledger` matches all three.
+A **capability set** is a top-level or connector capability. The step
+capabilities of APR-AREQ4 have no levels.
 
-A family capability is the **set** of its connector capabilities, and a
+The naming rule of the registry (2026-11-16, this section's own rule) gives a
+top-level capability two to four segments of lowercase ASCII letters, digits
+and `_`, no segment `approve`, never a request category. A derived name keeps
+every part of the rule but the length: it has at most two segments more than
+its top-level capability, so at most six. The tool capabilities of
+`docs.suggest.legal` have five, for example
+`docs.suggest.legal.google_workspace_docs.gdocs_comments_reply`.
+`ah-extensions` refuses a manifest that would break the rule or make two
+names equal (§ The manifest rule), so two connectors, or two tools of one
+connector, never share a capability. A connector named `legal` with a rule
+of `docs.suggest` would derive `docs.suggest.legal`, a registered name, and
+is refused. The first segment of every level is the family of APR-AREQ7, so
+`family:ledger` matches all three.
+
+A top-level capability is the **set** of its connector capabilities, and a
 connector capability is the set of its tool capabilities. A member takes its
-set's class, bundle, default cancel window and limit fields (none, since a
-`read` or `local` capability takes none). A set's tiers are the union of its
-members' tiers. A connector capability exists for each pair of a connector and
-a family capability that one of the connector's `read_only_tools` entries,
-`write_gated_tools` rules of class `read` or `http-webhook` adapters names. A
-connector capability with a webhook and no tool has no members, and its one
-operation is the dispatch.
+set's class, bundle, default cancel window and limit fields: the members of
+a read or local capability take no limit fields, and a write's members take
+its write-table row's. A set's
+tiers are the union of its members' tiers. A connector capability exists for
+each pair of a connector and a top-level capability that one of the
+connector's `read_only_tools` entries, `write_gated_tools` rules (the rule's
+`capability` or any of its `escalate` capabilities) or `http-webhook`
+adapters names. A connector capability with a webhook and no tool has no
+members, and its one operation is the dispatch.
 
 **Each operation's capability.** An operation still has exactly one
 capability, the innermost level that names it:
 
 - a call of a read or local tool has its tool capability;
+- a write-gated call has the tool capability, for its tool, of the top-level
+  capability its rule selects (below);
 - a poll has the tool capability of the tool it names;
 - a webhook dispatch has the connector capability of its connector in the
   family its adapter names.
 
-A manifest names the family capability (`capability = "ledger.read"`). The
-connector and tool capabilities are derived from it and never written in a
-manifest. One pure function derives them,
-`ah_extensions::capability::operation_capability(extension, family, tool)`,
-used by the server and the gateway alike.
-`select_capability` takes the connector's name as well:
-`select_capability(extension, rule, arguments, options)`. For a rule of class
-`read`, it returns the rule's tool capability. For any other rule, it selects
-as § The manifest rule says, and a write's capability is the one its rule
-names. The server resolves the operation `(capability, tier)` with that
-capability, finding its entry as below. The gateway's copy of the effective
-policy (APR-AREQ11) is keyed by tool capability and tier.
+A manifest names the top-level capability (`capability = "ledger.read"`,
+`capability = "cms.publish.public"`). The connector and tool capabilities are
+derived from it and never written in a manifest. One pure function derives
+them,
+`ah_extensions::capability::operation_capability(extension, capability, tool)`,
+used by the server and the gateway alike. `select_capability` takes the
+connector's name as well:
+`select_capability(extension, rule, arguments, options)`. It selects the
+top-level capability as § The manifest rule says (for a rule of class
+`read`, the family capability the rule names), and returns that
+capability's tool capability for the rule's tool. A proposal's `capability`
+is that tool capability, and its bundle is its top-level capability's. The
+server resolves the operation `(capability, tier)` with that capability,
+finding its entry as below. The gateway's copy of the effective policy
+(APR-AREQ11) is keyed by tool capability and tier.
 
 **How the sets are derived.** The server derives every connector and tool
 capability, and the members of every set, from the connectors its Extension
@@ -3007,9 +3041,9 @@ connector. A connector or tool capability exists only while its connector is
 installed. An operation whose capability the server's registry does not hold
 is refused, not resolved.
 
-**Excluding members.** An entry of the workspace policy keyed by a family or
-connector capability may carry `exclude`, a list of its direct members:
-connector capabilities for a family, tool capabilities for a connector.
+**Excluding members.** An entry of the workspace policy keyed by a capability
+set may carry `exclude`, a list of its direct members: connector capabilities
+for a top-level capability, tool capabilities for a connector capability.
 
 ```json
 {
@@ -3031,16 +3065,16 @@ presents the person credential, through `PUT` or `PATCH
 /api/v1/capability-policy/workspace`, shown first by its `preview`, from
 Settings → Capability policy. What this adds to them is two entry fields,
 `exclude` and `admitted` (below), which are allowed only on an entry keyed by
-a family or connector capability. The audit trail records them as it records
+a capability set. The audit trail records them as it records
 every entry field: the old and the new value, and every capability whose
 effective effect the change moved. A write that names a member the set does
 not have is refused with `400`. The organization cap, the presets, session
 grants and role grants take no exclusions.
 
-**Admitted members.** An entry keyed by a family or connector capability also
-holds `admitted`: the operations' capabilities of the set (its tool
-capabilities, and the connector capabilities of its webhook dispatches),
-less those excluded, that a person has accepted for the entry. When an entry
+**Admitted members.** An entry keyed by a capability set also holds
+`admitted`: the operations' capabilities of the set (its tool capabilities,
+and the connector capabilities of its webhook dispatches), less those
+excluded, that a person has accepted for the entry. When an entry
 is created by a write that does not name `admitted`, the server fills it with
 the set's operations' capabilities at that moment, which the review step has
 shown. A later write changes it only when it names it, as with every field
@@ -3054,8 +3088,8 @@ L, innermost first:
 
 1. the entry keyed by L, if it sets X;
 2. otherwise, the entry keyed by L's connector capability (when L is a tool
-   capability), then the entry keyed by its family capability: the first that
-   sets X. The walk stops at an entry that excludes the member L belongs
+   capability), then the entry keyed by its top-level capability: the first
+   that sets X. The walk stops at an entry that excludes the member L belongs
    through (L itself, or L's connector capability). Neither that entry nor an
    entry of a set above it applies to L;
 3. an entry that step 2 finds and whose `admitted` lacks L does not decide
@@ -3063,11 +3097,16 @@ L, innermost first:
    have without it (the walk continued above it, then APR-AREQ7's rules 2 to
    5);
 4. when steps 1 and 2 find nothing, APR-AREQ7's rules 2 to 5 apply to L: the
-   shorthands, `*`, the preset and `approval`.
+   shorthands, `*`, the preset and `approval`. When L refines another member
+   (below), APR-AREQ7's refinement rule applies as well, since L then has no
+   entry: L takes the stricter of what rules 2 to 5 give it and the effect of
+   the same operation under the member it refines.
 
 An **excluded member** therefore takes its own entry, and otherwise the
-shorthands, `*`, the preset and `approval`. It never takes the effect of the
-set that excluded it, nor of a set above that one. The other reading, falling
+shorthands, `*`, the preset and `approval`, made no looser than the member it
+refines, if any: an exclusion never loosens a refinement, which fails closed.
+It never takes the effect of the set that excluded it, nor of a set above
+that one. The other reading, falling
 to the next enclosing set, would give the member an effect the admin wrote
 for a set they had just taken it out of: excluding a connector from a
 connector entry would then hand it the family's entry. The shorthands and the
@@ -3083,13 +3122,31 @@ named.
 - **`refines`.** Membership is not refinement. A member's own entry may be
   looser or stricter than its set's, and a member without one takes the set's
   entry as its own (step 2), not the stricter of the two, except a member not
-  admitted (step 3). `refines` keeps APR-AREQ7's meaning among write
-  capabilities. No read or local capability refines another, so a read rule
-  takes no `escalate`.
+  admitted (step 3). `refines` keeps APR-AREQ7's meaning among top-level
+  capabilities, and carries down to their members: a member of a capability
+  that refines P refines P's member with the same connector segment (at the
+  connector level), or with the same connector and tool segments (at the
+  tool level). So
+  `docs.suggest.legal.google_workspace_docs.gdocs_comments_reply` refines
+  `docs.suggest.google_workspace_docs.gdocs_comments_reply`. APR-AREQ7's
+  refinement rule applies to a member when steps 1 and 2 find no entry for
+  it, an excluded member included (step 4). So `"docs.suggest" =
+"unattended"` still leaves every `docs.suggest.legal` member at `approval`
+  under `standard`. No read or local capability refines another, so a read
+  rule takes no `escalate`.
+- **Limits.** The limits of the entry that decides a member apply to it
+  (APR-AREQ9 item 5). APR-AREQ9 has a period cap count the uses recorded on
+  its entry, so the period cap of an entry keyed by a set counts the uses of
+  every member that entry decides, together, as one period. Splitting a
+  capability into members therefore never raises a cap the admin wrote. A
+  member with an entry of its own has that entry's limits, and its uses are
+  recorded there, in its own period.
 - **The organization cap.** A cap entry keyed by a set caps every operation of
   every member, present and future, with no exclusion and no admission. A cap
   only bounds, so a member that joins it can only become stricter. A cap on a
-  connector capability caps that connector's tools.
+  connector capability caps that connector's tools. The bounds on `limits` of
+  a cap entry keyed by a set bound the limits of every workspace entry that
+  decides one of its members.
 - **The presets.** A preset's entries are shorthands and `*` (APR-AREQ8),
   never a set, so a member resolves under its preset as any capability does.
 - **Grants.** A session grant (APR-AREQ4) of a set covers the operations'
@@ -3101,7 +3158,7 @@ named.
 
 **When the store changes.**
 
-- **A connector is added**, or a new version adds a read or local tool. Its
+- **A connector is added**, or a new version adds a tool. Its
   connector and tool capabilities join their sets at the next derivation, and
   no entry admits them. An entry of a set that would loosen them does not
   (step 3), and a stricter one applies at once. A person admits them by
@@ -3126,12 +3183,13 @@ named.
   that name them carry over. Installing the replacement is governed by the
   trust rules of [Extensions](Extensions.md), not by the policy.
 
-**Why three levels.** The family stays the level an admin normally sets. A
+**Why three levels.** The top level stays the level an admin normally sets. A
 tool entry governs a tool, not the data it returns: `stripe.events.list`
 returns every Stripe object type, so a `denied` on `stripe.invoices.list`
 keeps no invoice out. The connector and tool levels let an admin set one
 provider or one tool apart without a provider field in limits, which
-APR-AREQ9 does not have: QuickBooks' reads apart from Xero's, for example.
+APR-AREQ9 does not have: QuickBooks' reads apart from Xero's, or a
+WordPress.com publication apart from a Webflow one, for example.
 
 ### The manifest rule
 
@@ -3156,16 +3214,16 @@ write_gated_tools = [
 ]
 ```
 
-| Entry                          | Rule                                                                                                                                                                                                                                                                                                                                                                   |
-| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `read_only_tools` entry        | `{ tool, capability, artifact_dir? }`. `capability` is required and names a family capability of class `read` or `local` (§ Capability sets). A bare string is refused with an error naming the table form. `artifact_dir` is where a held read's proposal goes; absent, `departments/<department>/inbox/<extension name>/reads`.                                      |
-| `write_gated_tools` rule       | `{ tool, capability, amount_field?, artifact_dir, idempotent?, escalate? }`. `capability` replaces `approval_category`, and a rule naming `approval_category` is refused with an error naming the capability to use. A capability of class `read` is a family capability and needs `idempotent = true`, no `amount_field` and no `escalate`. A `local` one is refused. |
-| `amount_field`                 | Unchanged: a restricted field path to a JSON number in USD. It is allowed only on a rule whose capability lists the amount fields, and every rule of such a capability must have one.                                                                                                                                                                                  |
-| `escalate`                     | Optional, ordered `{ field, in_option, capability }` (below). Only on a rule whose capability is not of class `read`.                                                                                                                                                                                                                                                  |
-| derived names                  | Refused: a connector with a `[connector_policy]` whose name is not lowercase ASCII letters, digits and `-`; a connector two of whose read or local tools have the same tool segment; and one any of whose derived connector or tool capabilities breaks the registry's naming rule (§ Capability sets).                                                                |
-| `forbidden_tools`              | Unchanged, and takes no capability.                                                                                                                                                                                                                                                                                                                                    |
-| `[[trigger_adapters]]`         | Gains `capability`, required, naming a family capability of class `read`. A polling adapter's `tool` must be a tool of the connector whose rule names the same capability: a `read_only_tools` entry, or a `write_gated_tools` rule with `idempotent = true`.                                                                                                          |
-| any write in `read_only_tools` | Refused: a capability of a class other than `read` and `local` never runs in the session.                                                                                                                                                                                                                                                                              |
+| Entry                          | Rule                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `read_only_tools` entry        | `{ tool, capability, artifact_dir? }`. `capability` is required and names a family capability of class `read` or `local` (§ Capability sets). A bare string is refused with an error naming the table form. `artifact_dir` is where a held read's proposal goes; absent, `departments/<department>/inbox/<extension name>/reads`.                                                                                       |
+| `write_gated_tools` rule       | `{ tool, capability, amount_field?, artifact_dir, idempotent?, escalate? }`. `capability` replaces `approval_category` and names a top-level capability (§ Capability sets). A rule naming `approval_category` is refused with an error naming the capability to use. A capability of class `read` is a family capability and needs `idempotent = true`, no `amount_field` and no `escalate`. A `local` one is refused. |
+| `amount_field`                 | Unchanged: a restricted field path to a JSON number in USD. It is allowed only on a rule whose capability lists the amount fields, and every rule of such a capability must have one.                                                                                                                                                                                                                                   |
+| `escalate`                     | Optional, ordered `{ field, in_option, capability }` (below). Only on a rule whose capability is not of class `read`.                                                                                                                                                                                                                                                                                                   |
+| derived names                  | Refused: a connector with a `[connector_policy]` whose name is not lowercase ASCII letters, digits and `-`; a connector two of whose tools have the same tool segment; and one any of whose derived connector or tool capabilities breaks the registry's naming rule or equals another registered name (§ Capability sets).                                                                                             |
+| `forbidden_tools`              | Unchanged, and takes no capability.                                                                                                                                                                                                                                                                                                                                                                                     |
+| `[[trigger_adapters]]`         | Gains `capability`, required, naming a family capability of class `read`. A polling adapter's `tool` must be a tool of the connector whose rule names the same capability: a `read_only_tools` entry, or a `write_gated_tools` rule with `idempotent = true`.                                                                                                                                                           |
+| any write in `read_only_tools` | Refused: a capability of a class other than `read` and `local` never runs in the session.                                                                                                                                                                                                                                                                                                                               |
 
 The polling rule amends decision N, which required a `read_only_tools` tool and
 so blocks the QuickBooks poll today. A poll's arguments are fixed in the
@@ -3188,7 +3246,8 @@ stricter capability when the call targets an object the operator listed:
 - `capability` must refine the rule's `capability`, directly or through a chain
   of `refines`. A refinement inherits the stricter effect of the capability it
   refines only when it has no admin entry of its own (APR-AREQ7), and an
-  organization cap on a capability names that capability alone. So an admin
+  organization cap on a capability names that capability and its members
+  alone. So an admin
   can make a refinement looser than the rule's capability, and a condition
   does not by itself make a call stricter.
 
@@ -3204,9 +3263,10 @@ configured `legal_folder_ids` gets every Google Docs suggestion under
 `docs.suggest.legal` (decision O's option (c)).
 
 **While the server has no trusted option values**, it cannot tell whether a
-condition matches, so it does not select. It resolves the effect of the rule's
-capability and of every `escalate` capability, and the call takes the
-strictest: `denied`, then `approval`, then `unattended`. A refusal names the
+condition matches, so it does not select. It resolves the effect of the tool
+capabilities, for the rule's tool, of the rule's capability and of every
+`escalate` capability, and the call takes the strictest: `denied`, then
+`approval`, then `unattended`. A refusal names the
 capability and the key that produced `denied`. Taking the condition's
 capability alone would let an entry that loosens the refinement, or a cap on
 the rule's capability only, hold a call that the rule's capability denies.
@@ -3215,8 +3275,9 @@ Once trusted option values exist, `select_capability` decides as above.
 **The bundle such a call routes to** (operator, 2026-11-27 (relayed by
 fm-mgr), open question 14, option (c)). While the server cannot tell whether
 a condition matches, a held call is routed to the bundle and the escalation
-chain of the **strictest candidate**. The candidates are the rule's
-capability and every `escalate` capability. The strictest is the one whose
+chain of the **strictest candidate**. The candidates are the tool
+capabilities, for the rule's tool, of the rule's capability and of every
+`escalate` capability. The strictest is the one whose
 effect is strictest by slice 4's order: `denied`, then `approval`, then
 `unattended`. When several candidates share that effect, the rule's own
 capability wins if it is one of them, and otherwise the first of them in the
@@ -3225,12 +3286,15 @@ the choice matters when the strictest effect is `approval`, and for the
 announcement of a call that every candidate makes `unattended` (then the
 rule's own). The proposal records that capability as its `capability`, and
 `capability_selection` gives `matched: null` and `candidates`, each
-candidate with its effect and key. Under `standard` with no entries, both
-`docs.suggest` and `docs.suggest.legal` resolve to `approval`, so a reply
-routes to `publication.approve`, the rule's own bundle. With an entry
-`"docs.suggest" = "unattended"`, `docs.suggest.legal` still resolves to
-`approval` (a refinement with no entry of its own takes the stricter effect,
-APR-AREQ7), so the reply routes to `legal.approve`.
+candidate with its effect and key. For a reply, the candidates are
+`docs.suggest.google_workspace_docs.gdocs_comments_reply` and
+`docs.suggest.legal.google_workspace_docs.gdocs_comments_reply`. Under
+`standard` with no entries, both resolve to `approval`, so a reply routes to
+`publication.approve`, the rule's own bundle. With an entry
+`"docs.suggest" = "unattended"`, the `docs.suggest.legal` candidate still
+resolves to `approval` (a refinement with no entry takes the stricter effect,
+APR-AREQ7; § Capability sets, `refines`), so the reply routes to
+`legal.approve`.
 
 The agent can neither choose nor dodge the selection:
 
@@ -3284,9 +3348,9 @@ The agent can neither choose nor dodge the selection:
 
 Every connector call is resolved as the operation
 `(capability, tier)` in the `session` context, or in the `trigger` context for
-a trigger operation, with `resolve_effect` of APR-AREQ7. For a read, the
-capability is its tool capability, and its entry is found as § Capability
-sets says. The server's
+a trigger operation, with `resolve_effect` of APR-AREQ7. For a tool call, the
+capability is a tool capability, and its entry is found as § Capability sets
+says. The server's
 resolution decides every call it holds; the gateway's copy decides only reads
 that run inside the session (APR-AREQ11).
 
@@ -3328,14 +3392,15 @@ its own Extension store, selects the capability and resolves the effect:
   (APR-AREQ9 item 4), as today.
 - `denied`: refused with `403` `capability-denied`, and no proposal is held.
   The gateway already refuses it from its copy; this is the server's own
-  check. The gateway judges only the rule's own capability: when its copy
-  makes that capability `denied`, the gateway refuses the call with an MCP
-  tool error naming the capability and the key, sends nothing, and removes
-  the tool from `tools/list`, as for a denied read. A capability that an
-  `escalate` condition could select is judged by the server alone: while it
-  has no trusted option values, the call takes the strictest effect of the
-  rule's capability and every `escalate` capability, so a call that the
-  gateway refuses is one that the server refuses too. The problem's
+  check. The gateway judges only the tool capability, for the call's tool,
+  of the rule's own capability: when its copy makes that capability
+  `denied`, the gateway refuses the call with an MCP tool error naming the
+  capability and the key, sends nothing, and removes the tool from
+  `tools/list`, as for a denied read. A capability that an `escalate`
+  condition could select is judged by the server alone: while it has no
+  trusted option values, the call takes the strictest effect of the tool
+  capabilities of the rule's capability and of every `escalate` capability,
+  so a call that the gateway refuses is one that the server refuses too. The problem's
   `errors` name the capability (`capability`), the key (`key`) and the policy
   revision (`policy_revision`).
 
@@ -3455,11 +3520,12 @@ connectors, which is how running without a session survived.
 
 **The fix.**
 
-1. Every launch path refuses to start **any** connector, meaning any
-   Extension with a `[connector_policy]`, without a non-blank session id. It
-   refuses before anything is translated, written or injected, naming the
+1. Every launch path starts **any** connector, meaning any Extension with a
+   `[connector_policy]`, only with a non-blank session id. A launch that has
+   none obtains one from the daemon (below), or else refuses. It refuses
+   before anything is translated, written or injected, naming the
    connector, as decision B already does for a connector with write-gated
-   tools. `require_session_for_write_gated` becomes a refusal for every
+   tools. `require_session_for_write_gated` becomes a check for every
    connector.
 2. The gateway refuses to start without a non-blank `--session`. It exits
    with an error naming the connector before it starts the connector's
@@ -3473,11 +3539,27 @@ ways, as the issue records: `ah agent start` with neither `--session-id` nor
 write-gated tools, and a gateway run without `--session`. Such a gateway
 forwards every read-tier call without consulting the policy, and logs it with
 no session and no revision. The tests that pin that behaviour change with the
-fix.
+fix. No launch asks the daemon for a session yet.
 
-A plain `ah agent start --with <connector>` run outside the daemon then needs
-a session id. Whether it should obtain one from the daemon itself, or must be
-given one, is open question 17. Until it is answered, the fix refuses it.
+**A launch with no session id** (operator, 2026-11-28 (relayed by fm-mgr),
+open question 17, option (a)). A plain `ah agent start --with <connector>`
+run outside the daemon has no session id unless it is given `--session-id`
+or `AH_SESSION_ID`, or a sub-session report supplies one. Such a launch asks
+the daemon for a session. The daemon registers one the way it registers the
+session of a direct `ah <agent>` launch
+([Agent Activity TUI](Agent-Activity-TUI-PRD.md): the direct launchers
+"register their sessions and stream their recordings like any other"), in
+the launch's workspace. The registered session must be one the server holds
+with its workspace, so that the gateway can fetch its effective policy
+(APR-AREQ11). The launch asks before anything is translated or written, and
+passes the session's id to each gateway as `--session`. It is refused,
+naming the connector, in two cases, and runs no connector in either:
+
+- no daemon answers: the refusal says so;
+- the daemon answers but registers no session: the refusal names the
+  daemon's error.
+
+A launch never runs a connector without a session.
 
 This changes two approved sentences of decision B (§ Approved sentences this
 section would change).
@@ -3571,6 +3653,13 @@ context at decision time:
   or, for a role, `"*"`; or
 - they are in C's escalation chain.
 
+C is a tool capability, so a grant of its top-level capability, the name in
+the read or write table, covers it as a capability set. An org bundle
+contains C when it lists C or a capability set that contains C, so the
+`content-drafting` bundle, which lists `cms.draft.create`, contains
+`cms.draft.create.cms_social_publisher.wordpress_posts_create_draft`. C's
+built-in bundle is its top-level capability's.
+
 Approving a proposal with an amount still needs the person's own spend
 envelope for C to cover it (APR-AREQ9 item 6; below). The
 [local owner](#approval-proposals) (with the approver credential), a solo
@@ -3600,24 +3689,40 @@ grants = ["contracts.draft", "ledger.read.xero_accounting"]
   person in no escalation chain, because a chain lists roles. Such a person
   is notified only of a proposal whose capability has no chain, which routes
   to the holders of its capability.
-- **How it composes with envelopes:** a direct grant carries no envelope. A
-  person's envelope for C comes from their roles alone (below), so a person
-  who holds a spend capability only by a direct grant, and whose roles carry
-  no envelope, decides no proposal of that capability with an amount
-  ("Absent = no authority"). Whether a person may carry an envelope of their
-  own is open question 16.
+- **How it composes with envelopes** (operator, 2026-11-28 (relayed by
+  fm-mgr), open question 16, option (b)). A direct grant still carries no
+  envelope by itself. A `[[org.people]]` entry may carry `spend`, shaped as a
+  role's `[org.spend]` entry: `monthly_usd` and, optionally, `capabilities`.
+
+  ```toml
+  [[org.people]]
+  id = "maria"
+  roles = ["product-owner"]
+  grants = ["payments.refund"]
+  spend = { monthly_usd = 300, capabilities = { "payments.refund" = { monthly_usd = 100 } } }
+  ```
+
+  The person's own envelope for C is computed as a role's is (below): the
+  entry for the innermost key that covers C, capped by their own total, else
+  their own total. Their envelope for C is the most permissive of their
+  roles' envelopes for C and their own. A person with no `spend` and no role
+  envelope still decides no proposal of a capability with an amount
+  ("Absent = no authority"). A `spend` that breaks the rules of a role's
+  entry (an unknown key, a negative figure, a `capabilities` key that takes
+  no amount) makes the `org` configuration malformed, which fails closed, as
+  a role's would.
 
 **Escalation chains.** `[org.escalation]` may be keyed by a capability as well
 as by a category. C's chain is the first of: the entry keyed by C, the entry
 keyed by a capability set that contains C (its connector capability, then its
-family capability), the entry keyed by C's bundle category, then `default`
+top-level capability), the entry keyed by C's bundle category, then `default`
 (APR-AREQ9 item 7). An org bundle cannot be a key, because one capability can
 be in several. Today's configurations key only categories, so their proposals
 route as before.
 
 **Spend envelopes** (operator, 2026-11-27 (relayed by fm-mgr), open question
-3). An envelope stays per role (`[org.spend]`), and each capability that
-takes the amount fields gets its own envelope under the role's total:
+3). A role's envelope stays in `[org.spend]`, and each capability that takes
+the amount fields gets its own envelope under the role's total:
 
 ```toml
 [org.spend]
@@ -3625,24 +3730,29 @@ founder = { monthly_usd = "unlimited" }
 product-owner = { monthly_usd = 500, capabilities = { "payments.refund" = { monthly_usd = 200 } } }
 ```
 
-- A role's envelope for capability C is its `capabilities` entry for C,
-  capped by the role's total (`monthly_usd`), or the total when it has no
-  entry for C. A figure above the total therefore counts as the total. A role
-  with no `[org.spend]` entry has no envelope for any capability.
-- A key of `capabilities` must be a capability that takes the amount fields:
-  every `spend` capability and `billing.draft.create`, the one capability of
-  another class with an amount. Another key makes the `org` configuration
-  malformed.
+- A key of `capabilities` must be a capability, of any level, that takes the
+  amount fields: every `spend` capability and `billing.draft.create`, the
+  one capability of another class with an amount, and their connector and
+  tool capabilities. Another key makes the `org` configuration malformed.
+- A role's envelope for a tool capability C is its `capabilities` entry for
+  the innermost key among C, C's connector capability and C's top-level
+  capability, capped by the role's total (`monthly_usd`), or the total when
+  it has no entry for any of them. A figure above the total therefore counts
+  as the total. A role with no `[org.spend]` entry has no envelope for any
+  capability.
 - A person's envelope for C is the most permissive of their roles' envelopes
-  for C, as the role total is today
+  for C and their own (Grants to people, above), as the role total is today
   ([Organizational Context](Organizational-Context.md#escalation-and-spend-envelope-consumption)).
 - It applies to every proposal of C a person approves, and to the routing of
   such a proposal: a level covers the amount when one of its people's
-  envelope for C does.
+  envelope for C does, a person's own envelope included. A direct grant puts
+  nobody in a chain, so a person's own envelope matters for deciding, and
+  for a proposal with no chain, which routes to the holders of its
+  capability.
 - Each figure stays a per-request ceiling, with no cumulative ledger.
 
-A configuration with no `capabilities` entry routes and decides exactly as
-before. This changes the single role envelope of decision R for this purpose
+A configuration with no `capabilities` entry and no person's `spend` routes
+and decides exactly as before. This changes the single role envelope of decision R for this purpose
 (§ Approved sentences this section would change).
 
 **Compatibility.** A role whose `grants` list `publication.approve` holds every
@@ -3685,15 +3795,15 @@ adds:
 - **`GET /api/v1/proposals`:** gains `?capability=`, `?context=` and
   `?settled_by=`.
 - **`GET /api/v1/capabilities`** (APR-AREQ11): a connector entry also lists its
-  `tools` (`{ extension, tool, tier }`) and `adapters`. A read or local entry
-  also gives its `level` (`family`, `connector` or `tool`), the set it is a
-  member of (`member_of`) and, for a set, its `members`. With `?workspace=`
+  `tools` (`{ extension, tool, tier }`) and `adapters`. It also gives its
+  `level` (`top`, `connector` or `tool`), the set it is a member of
+  (`member_of`) and, for a set, its `members`. With `?workspace=`
   its effective effect is given per tier, with `enforcement` (`credential` or
   `gateway`) for read-tier tools, and a set's entry gives its `exclude` and
   the members it has not admitted.
-- **Workspace policy entries** keyed by a family or connector capability take
-  `exclude` and `admitted` (§ Capability sets), through APR-AREQ11's `PUT`,
-  `PATCH` and `preview`.
+- **Workspace policy entries** keyed by a capability set (a top-level or
+  connector capability) take `exclude` and `admitted` (§ Capability sets),
+  through APR-AREQ11's `PUT`, `PATCH` and `preview`.
 - **`POST /api/v1/sessions/{id}/connector-calls`:** the gateway's batched
   upload of its call log, at most once a minute, with the session's agent
   credential (§ What each effect does).
@@ -3704,7 +3814,7 @@ adds:
   "Origin" and "Settled by". `## Decision` states a policy settlement as
   APR-AREQ9 words it. The first-line marker stays `ah-proposal v1`, because
   every addition is a row.
-- **WebUI.** The capability policy table (APR-AREQ11) nests each family
+- **WebUI.** The capability policy table (APR-AREQ11) nests each top-level
   capability's connector capabilities, and each connector capability's tool
   capabilities, beneath it, with each set's exclusions and the members it has
   not admitted. It gives a connector
@@ -3717,20 +3827,20 @@ adds:
 
 ### Earlier rules: what stays and what becomes preset content
 
-| Earlier rule (where)                                                                                                               | Under this section                                                                                                       |
-| ---------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| Only a `draft` connector capability can be granted to a session, and every other class always needs a person (2026-11-16)          | Removed, as APR-AREQ9 item 4 says. The organization cap and the workspace ceiling decide                                 |
-| `read_only_tools` "run without human interruption" (Read-Only Default, item 1)                                                     | The content of `standard`'s `tier:read_only = unattended`; the tier itself fixes only the route                          |
-| `write_gated_tools` are "structurally blocked from direct execution" (item 2)                                                      | **Stays a hard rule**                                                                                                    |
-| Item 2's "Intercepted → Approval Proposal", decided by a person                                                                    | Every write-gated call is still held as a proposal; the policy decides who settles it                                    |
-| `forbidden_tools` refused "regardless of role grants" (item 3), and unclassified tools fail closed                                 | **Stay hard rules**, with no admin override                                                                              |
-| "Every QuickBooks read is therefore a decision of a person in the `spend.approve` chain" (§ Finance connector handlers)            | The content of `standard`'s `tier:write_gated = approval`. QuickBooks' lack of a session credential (option 4) **stays** |
-| WordPress.com reads held for `publication.approve` (option 2)                                                                      | Likewise. The lack of a session credential **stays**                                                                     |
-| Decision N: a polling adapter's `tool` "must be one of the connector's `read_only_tools`"                                          | Amended: a tool whose capability is of class `read` (a write-gated one must be `idempotent`)                             |
-| Decision P: publishing "needs `cms.publish.public`, which only a person can exercise"                                              | Preset content (every preset but `unattended-all`). Separate draft and publish capabilities **stay**                     |
-| The stdio executor binds "the connector's `[[executor_credentials]]` … never its session `[[credentials]]`" (§ Approval Proposals) | Amended for read-tier calls only (open question 4, option (a))                                                           |
-| A launch refuses a connector without a session only when it has write-gated tools (decision B, § The interceptor)                  | Amended: every connector, and the gateway itself, needs a session (§ Every connector call has a session)                 |
-| One spend envelope per role for every amount (decision R; [Organizational Context](Organizational-Context.md))                     | Amended: an envelope per capability with an amount, under the role's total (open question 3)                             |
+| Earlier rule (where)                                                                                                               | Under this section                                                                                                                                       |
+| ---------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Only a `draft` connector capability can be granted to a session, and every other class always needs a person (2026-11-16)          | Removed, as APR-AREQ9 item 4 says. The organization cap and the workspace ceiling decide                                                                 |
+| `read_only_tools` "run without human interruption" (Read-Only Default, item 1)                                                     | The content of `standard`'s `tier:read_only = unattended`; the tier itself fixes only the route                                                          |
+| `write_gated_tools` are "structurally blocked from direct execution" (item 2)                                                      | **Stays a hard rule**                                                                                                                                    |
+| Item 2's "Intercepted → Approval Proposal", decided by a person                                                                    | Every write-gated call is still held as a proposal; the policy decides who settles it                                                                    |
+| `forbidden_tools` refused "regardless of role grants" (item 3), and unclassified tools fail closed                                 | **Stay hard rules**, with no admin override                                                                                                              |
+| "Every QuickBooks read is therefore a decision of a person in the `spend.approve` chain" (§ Finance connector handlers)            | The content of `standard`'s `tier:write_gated = approval`. QuickBooks' lack of a session credential (option 4) **stays**                                 |
+| WordPress.com reads held for `publication.approve` (option 2)                                                                      | Likewise. The lack of a session credential **stays**                                                                                                     |
+| Decision N: a polling adapter's `tool` "must be one of the connector's `read_only_tools`"                                          | Amended: a tool whose capability is of class `read` (a write-gated one must be `idempotent`)                                                             |
+| Decision P: publishing "needs `cms.publish.public`, which only a person can exercise"                                              | Preset content (every preset but `unattended-all`). Separate draft and publish capabilities **stay**                                                     |
+| The stdio executor binds "the connector's `[[executor_credentials]]` … never its session `[[credentials]]`" (§ Approval Proposals) | Amended for read-tier calls only (open question 4, option (a))                                                                                           |
+| A launch refuses a connector without a session only when it has write-gated tools (decision B, § The interceptor)                  | Amended: every connector, and the gateway itself, needs a session; a launch with none obtains one from the daemon (§ Every connector call has a session) |
+| One spend envelope per role for every amount (decision R; [Organizational Context](Organizational-Context.md))                     | Amended: an envelope per capability with an amount, under the role's total (open question 3), and a person's own (open question 16)                      |
 
 The Manager Agent's `--auto-answer` rules are unrelated and unchanged: the
 Manager never decides a proposal, and a policy-settled proposal is settled by
@@ -3745,31 +3855,32 @@ This section, once approved, edits these approved sentences of this document:
   the `standard` preset". Item 2's bullet "It evaluates
   `OrgContext::escalation_chain(approval_category)`" names the capability's
   chain.
-- **[The interceptor](#the-interceptor)** (decision B; open question 13). "Both
-  launch paths pass the launch's session id, when it has one, as `--session`;
-  the gateway passes no workspace, so every proposal it holds is bound to that
-  session ("Which workspace" below). A launch that would start a connector
+- **[The interceptor](#the-interceptor)** (decision B; open questions 13 and
+  17). "Both launch paths pass the launch's session id, when it has one, as
+  `--session`; the gateway passes no workspace, so every proposal it holds is
+  bound to that session ("Which workspace" below). A launch that would start a connector
   with write-gated tools without a session id is refused, and a gateway
   started without `--session` refuses every write-gated call with a tool error
   (nothing is held or run)." becomes "Both launch paths pass the launch's
   session id as `--session`; the gateway passes no workspace, so every
   proposal it holds is bound to that session ("Which workspace" below). A
-  launch that would start any connector without a session id is refused, and
-  a gateway started without a non-blank `--session` refuses to start: it
-  exits with an error naming the connector before it starts the connector's
-  server."
+  launch that would start any connector without a session id obtains one
+  from the daemon, and is refused only when it cannot, and a gateway started
+  without a non-blank `--session` refuses to start: it exits with an error
+  naming the connector before it starts the connector's server."
 - **[Manifest Validation Rules](#manifest-validation-rules).** The rule shape
   names `capability`, and `read_only_tools` entries become tables.
 - **[Approval Proposals](#approval-proposals).** These sentences are listed
   here, not edited there.
-  - "Which workspace" (decision B; open question 13). "A launch with no
+  - "Which workspace" (decision B; open questions 13 and 17). "A launch with no
     session id cannot hold a write-gated call at all, so both launch paths
     refuse to start a connector with write-gated tools without one (the
     gateway itself, run by hand without `--session`, refuses each write-gated
     call)." becomes "A launch with no session id has no session whose policy
-    could decide a connector call, so both launch paths refuse to start any
-    connector without one, and the gateway itself, run by hand without
-    `--session`, refuses to start."
+    could decide a connector call, so both launch paths obtain one from the
+    daemon before they start any connector, and refuse to start it when they
+    cannot; the gateway itself, run by hand without `--session`, refuses to
+    start."
   - "Its credentials" (open question 4). "binds the connector's
     `[[executor_credentials]]` from the server's vault, never its session
     `[[credentials]]`" becomes "binds, for a call of a write-gated tool, the
@@ -3797,13 +3908,14 @@ This section, once approved, edits these approved sentences of this document:
   per-request `[spend]` envelope covers the amount
   (`routing.levels[].role_covers`)" becomes "… whether that role's
   per-request envelope for the proposal's capability (its `[org.spend]` entry
-  for the capability, capped by its total, else its total) covers the
+  for the innermost key among the capability, its connector capability and
+  its top-level capability, capped by its total, else its total) covers the
   amount".
 
 It also edits these approved sentences of other documents:
 
 - **[Interactive-Login-Requests.md APR-AREQ7](Interactive-Login-Requests.md#apr-areq7-every-capability-has-an-effect-set-by-the-workspace-admin-statusapproved)**
-  (open question 1):
+  (open questions 1 and 15):
   - "The registry holds the step capabilities of APR-AREQ4 and the connector
     capabilities of […], which that document lists, with their tools and
     trigger operations." becomes "…, which that document lists or derives
@@ -3818,22 +3930,31 @@ It also edits these approved sentences of other documents:
     says;".
   - "It may also carry `limits` […] and a `cancelWindowSeconds`." gains "An
     entry keyed by a capability set may also carry `exclude` and `admitted`."
+- **[Interactive-Login-Requests.md APR-AREQ9](Interactive-Login-Requests.md#apr-areq9-how-the-policy-composes-with-the-other-layers-and-what-it-records-statusapproved)
+  item 7** (open questions 1 and 15). "the chain for the capability, then its
+  bundle category's, then `default`" becomes "the chain for the capability,
+  then for each capability set that contains it (its connector capability,
+  then its top-level capability), then its bundle category's, then
+  `default`".
 - **[Organizational-Context.md § Escalation and spend-envelope consumption](Organizational-Context.md#escalation-and-spend-envelope-consumption)**
-  (open question 3). "`OrgContext::spend_envelope(person_id)` resolves a
-  person's applicable monthly envelope from the roles they hold (the `[spend]`
-  table is role-keyed), taking the **most permissive** envelope across those
-  roles" becomes "`OrgContext::spend_envelope(person_id, capability)` resolves
-  a person's applicable envelope for a capability from the roles they hold
-  (the `[spend]` table is role-keyed; a role's envelope for the capability is
-  its entry for it, capped by its total, else its total), taking the **most
-  permissive** envelope across those roles".
+  (open questions 3 and 16). "`OrgContext::spend_envelope(person_id)`
+  resolves a person's applicable monthly envelope from the roles they hold
+  (the `[spend]` table is role-keyed), taking the **most permissive** envelope
+  across those roles" becomes "`OrgContext::spend_envelope(person_id,
+capability)` resolves a person's applicable envelope for a capability from
+  the roles they hold and their own `spend` (a role's envelope for the
+  capability is its `[spend]` entry for the innermost key among the
+  capability, its connector capability and its top-level capability, capped
+  by its total, else its total, and the person's own `spend` is read the same
+  way), taking the **most permissive** of those envelopes".
 - **[CLI: `ah extensions connector-gateway`](CLI/proposals.md#ah-extensions-connector-gateway)**
-  (decision B; open question 13). "A gateway started without `--session`
+  (decision B; open questions 13 and 17). "A gateway started without `--session`
   refuses every write-gated call with a tool error (nothing is held or run),
   and a launch that would start a connector with write-gated tools without a
   session is refused." becomes "The gateway refuses to start without a
   non-blank `--session`, and a launch that would start any connector without
-  a session is refused." The `--session` option's "Without it a write-gated
+  a session obtains one from the daemon, and is refused only when it
+  cannot." The `--session` option's "Without it a write-gated
   call is refused, not held" becomes "Required: without it the gateway does
   not start".
 
@@ -3848,8 +3969,8 @@ pure parts.
 **Shared, built first in M5.**
 
 - The connector entries of the registry and the `tier` attribute.
-- The capability sets: deriving the connector and tool capabilities from the
-  Extension store, `operation_capability`, finding a set's entry, and the
+- The capability sets of reads, local calls and writes: deriving the
+  connector and tool capabilities from the Extension store, `operation_capability`, finding a set's entry, and the
   entry fields `exclude` and `admitted` (§ Capability sets).
 - The manifest rules and the migration of all eleven built-in manifests.
 - `select_capability`, and the invariant check.
@@ -3858,13 +3979,15 @@ pure parts.
 - The answers of `POST /api/v1/proposals`.
 - The gateway's copy of the effective policy, its read holding and `denied`
   filtering, and its call log with its batched upload.
-- The session that every connector launch and every gateway needs (§ Every
-  connector call has a session).
+- The session that every connector launch and every gateway needs, and the
+  session a launch without one obtains from the daemon (§ Every connector
+  call has a session).
 - Held read-tier reads in the executor with the session credential.
 - Credential withholding.
 - The proposal CLI and artifact rows.
 - Escalation and bundle resolution in `ah-org-context`, with grants to people
-  and spend envelopes per capability (§ Who may decide).
+  and spend envelopes per capability, a role's and a person's own (§ Who may
+  decide).
 
 Verification includes:
 
@@ -3882,8 +4005,20 @@ Verification includes:
   excluded, a Xero read runs alone and a QuickBooks read is held;
 - a connector installed after a family entry was written is not loosened by
   it until a person admits it, and is tightened by it at once;
-- a launch of any connector without a session id, and a gateway without
-  `--session`, are refused, and nothing is forwarded.
+- with `"cms.publish.public" = "unattended"` and
+  `cms.publish.public.cms_social_publisher.webflow_items_publish` excluded
+  from `cms.publish.public.cms_social_publisher`, a WordPress.com
+  publication is settled by the policy and a Webflow one is held;
+- with `"docs.suggest" = "unattended"` and no `docs.suggest.legal` entry, a
+  Google Docs reply under a legal folder is held under `standard`;
+- the period cap of an entry keyed by a set counts the uses of all the
+  members it decides together;
+- a person whose own `spend` covers an amount, and whose roles' envelopes do
+  not, may approve it, and a person with neither may not;
+- a launch of any connector without a session id obtains a session from the
+  daemon and passes it to the gateway; with no daemon answering, or a daemon
+  error, it is refused, naming the connector, and starts nothing;
+- a gateway without `--session` is refused, and nothing is forwarded.
 
 **M4 (finance).**
 
@@ -3964,8 +4099,10 @@ per-workspace record, the gateway's freshness, the read-only CLI, which
 loosening changes need the APR-AREQ6 confirmation, provider-scoped limits, and
 webhooks under `approve-all` (APR-AREQ8 holds their dispatch).
 
-**Answered 2026-11-27** (operator, 2026-11-27 (relayed by fm-mgr)). The
-answers settle choices inside this proposal. They do not approve it.
+**Answered 2026-11-27 and 2026-11-28** (operator, 2026-11-27 (relayed by
+fm-mgr), for 1 to 14; operator, 2026-11-28 (relayed by fm-mgr), for 15 to
+17). The answers settle choices inside this proposal. They do not approve
+it.
 
 1. Read granularity: a directive, not an option. Family capabilities are sets
    of connector capabilities, which are sets of tool capabilities, and the
@@ -4002,36 +4139,31 @@ answers settle choices inside this proposal. They do not approve it.
 14. The bundle of an escalated held call: (c), the strictest candidate's, or
     the rule's own when they are equally strict. § The manifest rule, "The
     bundle such a call routes to".
+15. Capability sets for writes: (b), every write capability gets connector
+    and tool levels, with the same exclusions and admissions; operator,
+    2026-11-28 (relayed by fm-mgr). § Capability sets.
+16. An envelope for a person: (b), a `[[org.people]]` entry may carry
+    `spend`, and the person's envelope is the most permissive of their roles'
+    and their own; operator, 2026-11-28 (relayed by fm-mgr). § Who may
+    decide, "Grants to people".
+17. A plain launch outside the daemon: (a), it obtains a session from the
+    daemon, and is refused only when no daemon answers or the daemon
+    registers none. § Every connector call has a session.
 
 **Open.** None is chosen.
 
-15. **Capability sets for writes.** § Capability sets gives the read and local
-    capabilities three levels. A write capability is still one capability
-    for every connector and tool it names (`cms.publish.public` covers
-    WordPress.com and Webflow). Options:
-    - (a) reads and local calls only, as written;
-    - (b) every write capability gets connector and tool levels too, with the
-      same exclusions and admissions;
-    - (c) only a write capability that more than one connector names gets the
-      levels.
-16. **An envelope for a person's direct grant.** A person's own `grants`
-    carry no envelope, so a person who holds a spend capability only by a
-    direct grant decides no proposal of it with an amount unless a role of
-    theirs carries an envelope. Options:
-    - (a) as written: envelopes stay role-keyed;
-    - (b) a `[[org.people]]` entry may carry `spend`, shaped as a role's
-      envelope, and the person's envelope for a capability is the most
-      permissive of their roles' and their own;
-    - (c) as (b), but a person's own envelope may only narrow what their roles
-      give.
-17. **A plain launch outside the daemon.** Every connector launch needs a
-    session id (§ Every connector call has a session). A plain
-    `ah agent start --with <connector>` run outside the daemon has none unless
-    it is given `--session-id` or `AH_SESSION_ID`. Options:
-    - (a) the launch obtains a session from the daemon itself, registering it
-      as a direct `ah <agent>` launch does, and is refused only when no daemon
-      answers;
-    - (b) the launch must be given a session id, and is refused without one.
+18. **Set entries written before `admitted` exists.** Slice 2's policy routes
+    already accept an entry keyed by a family or a write capability, which
+    are now capability sets. Such an entry, written before this change,
+    carries no `admitted`, and § Capability sets fills `admitted` only when
+    an entry is created. An entry that admits none of its members can
+    tighten them but loosen none (step 3), so the entry
+    `"cms.draft.create" = "unattended"` would hold every draft again.
+    Options:
+    - (a) the change fills each such entry's `admitted` with its set's
+      members at that moment, so it decides what it decided before;
+    - (b) such an entry admits nothing until a person admits its members on
+      the set's row, so each loosening it wrote waits for that person.
 
 ### Inconsistencies found in the existing specs and manifests
 
