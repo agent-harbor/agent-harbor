@@ -428,7 +428,18 @@ Rooms never decide authority or identity: rooms that share open air hear each ot
   ([Phone PWA → The Terminal App](Phone-PWA.md#the-terminal-app-android)), not the phone app or its
   shell.
 - **Small boards** (Raspberry Pi class) need a USB microphone; whether a spotter fits beside other
-  workloads is measured per device.
+  workloads is measured per device. **Without an echo canceller** such an endpoint is half duplex:
+  it does not listen while it plays sound of its own, and the room's other sources (a TV, a
+  receiver) reach its microphone unfiltered, so only the trigger and the speaker gate keep that
+  sound from acting. _No echo cancellation on the living-room Pi: accepted 2026-11-29 by Zahary
+  Karadjov (voice-apps question 7)._
+  - **Open alternative: software echo cancellation on the board** (WebRTC AEC in PipeWire's
+    echo-cancel module). Its limits: it cancels only what the board itself plays, never a cable box
+    or a TV app, whose sound the board never receives as a reference; it needs PipeWire on the board
+    and the media centre's sound routed through it; and it adds steady CPU load on a slow board.
+    Revisit it when the board plays replies through the room's speakers, when the board's own
+    playback causes missed or false triggers in use, or when the board is replaced by a faster
+    one.
 - <a id="webos-tvs"></a>**webOS TVs** are **output-only** endpoints (`screen`, `speaker`). LG
   states that webOS TV apps cannot capture audio from the built-in microphone, the Magic Remote or a
   connected microphone, and that WebRTC capture is limited to contracted partner apps

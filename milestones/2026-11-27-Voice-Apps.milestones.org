@@ -185,6 +185,7 @@
     - [ ] A frozen, hashed =say -o= Daria corpus: positives with "пансион" mid-sentence in varied phrasings and speeds; near-misses ("пансионът в Банско", "пансион на море"); neutral household speech; and the same items mixed with TV-like background at several SNRs
     - [ ] Candidates measured: a sherpa-onnx KWS with a Bulgarian lexicon (only if its models can represent the phones), a small streaming Bulgarian recogniser, and VAD segments sent to the hub's STT (the privacy-cost baseline)
     - [ ] On the fleet's rpi2 (the OSMC Pi's hardware), each endpoint candidate's cost also measured with a 1080p H.264 video decoding at the same time, for the living-room endpoint (voice-apps question 4, D24)
+      2026-11-29, cost only, on the OSMC Pi itself with Kodi idle (operator's approval, question 7): C1 needs 125 % (int8) or 128 % (fp32) of one core in real time with 1 thread, and 3.1 cores with 2; Silero VAD needs 33 %. So C1 does not fit a Pi 2. Results in PoC/voice-mode/voice-apps/results/pi2-cost-2026-11-29.json (question 8). The video-decoding condition is not measured yet.
     - [ ] Recall, false alarms per hour of neutral audio, the latency from the word to the hit, CPU and resident memory on m1-mini (measurement only, no builds there) and on the fleet's rpi2
 
 *** Verification
