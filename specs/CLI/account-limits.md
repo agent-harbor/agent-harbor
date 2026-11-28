@@ -324,7 +324,7 @@ claude:work              claude-max (assumed tier)       opus        standard  p
 | `PLAN`           | the prior rows' plan; `(assumed tier)` when the plan-tier mapping is assumed, not confirmed by the operator (Credentials-Management.md § Plan cost) |
 | `CLASS`          | the model class: `opus`, `sonnet`, `sol`, ...                                                                                                       |
 | `MODE`           | `standard` or `fast`                                                                                                                                |
-| `STATE`          | the estimate's state, `prior`, `blended` or `measured`; `(unrescaled)` on a `prior` row, whose prior is not rescaled to the account's cache mix     |
+| `STATE`          | the estimate's state, `prior`, `blended` or `measured`; `(unrescaled)` on a `prior` row whose prior is not rescaled to the account's cache mix      |
 | `K USD/WEEK`     | the estimate of `K`, API-equivalent USD of one full weekly window                                                                                   |
 | `K 90% INTERVAL` | its 90% interval                                                                                                                                    |
 | `WORTH/MONTH`    | `K` × 4.35, API-equivalent USD                                                                                                                      |

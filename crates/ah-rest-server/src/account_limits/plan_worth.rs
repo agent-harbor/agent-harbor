@@ -23,6 +23,7 @@ use ah_account_limits::plan_cost::{
     self, CapacityEstimate, PlanState, Prior, ServedUsage, WindowReading,
 };
 use ah_llm_cost::PriceTable;
+use ah_llm_cost::mix_rescale::{RequestMix, mix_rescale};
 use ah_llm_cost::plan_priors::{
     PlanPriors, plan_for, plan_price_usd_month, prior_series, windows_per_month,
 };
@@ -112,12 +113,37 @@ pub fn engine_usage(served: &[ServedRequest], account_id: &str) -> Vec<ServedUsa
 }
 
 /// One series the listing considers: a model class in a speed mode, with its
-/// prior when it has one, and whether that prior is derived by `[weights]`.
+/// prior when it has one, whether that prior is derived by `[weights]`, and
+/// the cache share of the row it comes from.
 struct Candidate {
     class: String,
     mode: String,
     prior: Option<Prior>,
     derived: bool,
+    cache_share: Option<f64>,
+}
+
+/// `prior` rescaled to the account's own cache mix
+/// (`specs/Credentials-Management.md` § Plan cost, "Mix rescale"): its three
+/// percentiles times `ah_llm_cost::mix_rescale`'s factor for the account's
+/// served requests of the series, with the meter weights in force for the
+/// plan's provider and window. `None` when the prior cannot be rescaled (no
+/// weights are recorded, the row states no cache share, the account was
+/// served no request of the series, or a request holds a kind the weights
+/// have no value for): the prior is then used as it is, and its row says
+/// `unrescaled`.
+fn rescaled_prior(
+    prior: Prior,
+    cache_share: Option<f64>,
+    weights: Option<&ah_llm_cost::plan_priors::MeterWeights>,
+    mixes: &[RequestMix],
+) -> Option<Prior> {
+    let factor = mix_rescale(mixes, weights?, cache_share?)?;
+    (factor.is_finite() && factor > 0.0).then_some(Prior {
+        low: prior.low * factor,
+        median: prior.median * factor,
+        high: prior.high * factor,
+    })
 }
 
 /// The window every row is for: the weekly window, which every plan with a
@@ -134,6 +160,10 @@ pub const PLAN_WORTH_WINDOW: &str = "weekly";
 /// series with neither, and an account whose `plan_tier` is unpriced
 /// ([`plan_for`]), has no row. Served traffic of no described class
 /// ([`OTHER_CLASS`]) is never a series of its own.
+///
+/// `requests` are the account's served requests with their token mixes,
+/// which rescale each prior to the account's cache mix ([`rescaled_prior`]);
+/// a row whose prior is rescaled is not `unrescaled`.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_worth_rows(
     priors: &PlanPriors,
@@ -143,6 +173,7 @@ pub fn plan_worth_rows(
     limit_provider: &str,
     plan_tier: &str,
     served: &[ServedUsage],
+    requests: &[ServedRequest],
     readings: &[WindowReading],
     today: NaiveDate,
 ) -> Vec<PlanWorthRow> {
@@ -177,6 +208,7 @@ pub fn plan_worth_rows(
                 high: known.prior.2,
             }),
             derived: known.derived,
+            cache_share: known.cache_share,
         })
         .collect();
     let observed: BTreeSet<(&str, &str)> = served
@@ -191,17 +223,29 @@ pub fn plan_worth_rows(
                 mode: mode.to_string(),
                 prior: None,
                 derived: false,
+                cache_share: None,
             });
         }
     }
+    let weights = priors.meter_weights_in_force(choice.provider, window, today);
     let mut rows = Vec::new();
     for Candidate {
         class,
         mode,
         prior,
         derived,
+        cache_share,
     } in series
     {
+        let mixes: Vec<RequestMix> = requests
+            .iter()
+            .filter(|request| {
+                request.account == account_id && request.class == class && request.mode == mode
+            })
+            .filter_map(|request| request.mix)
+            .collect();
+        let rescaled = prior.and_then(|prior| rescaled_prior(prior, cache_share, weights, &mixes));
+        let prior = rescaled.or(prior);
         let Some(estimate): Option<CapacityEstimate> =
             plan_cost::estimate(prior, readings, served, &class, &mode)
         else {
@@ -227,10 +271,9 @@ pub fn plan_worth_rows(
             k_usd: estimate.k_usd,
             k_interval_90_usd: estimate.interval_90,
             state: state.to_string(),
-            // The prior is not rescaled to the account's cache mix until
-            // milestone M6c fits the meter weights (operator decision of
-            // 2026-11-23): a prior-state row says so.
-            unrescaled: estimate.state == PlanState::Prior,
+            // A prior-state row whose prior could not be rescaled to the
+            // account's cache mix says so (operator decision of 2026-11-23).
+            unrescaled: estimate.state == PlanState::Prior && rescaled.is_none(),
             prior_derived: derived,
             observations: estimate.observations,
             worth_month_usd,
@@ -329,6 +372,7 @@ mod tests {
             usd: 2.5,
             class,
             mode: "standard",
+            mix: None,
         }
     }
 
@@ -342,7 +386,16 @@ mod tests {
         let table = PriceTable::builtin().unwrap();
         let today = NaiveDate::from_ymd_opt(2026, 11, 24).unwrap();
         plan_worth_rows(
-            &priors, &table, "acct:a", "a", provider, tier, served, readings, today,
+            &priors,
+            &table,
+            "acct:a",
+            "a",
+            provider,
+            tier,
+            served,
+            &[],
+            readings,
+            today,
         )
     }
 
@@ -502,6 +555,152 @@ mod tests {
         assert!(
             cache.begin_refresh("org-b").is_some(),
             "a failed refresh frees it"
+        );
+    }
+
+    /// Meter weights for Anthropic's weekly window, written as a fit records
+    /// them (synthetic: the fleet's are not fitted yet), appended to the
+    /// builtin priors, whose rows state their cache shares.
+    fn priors_with_weights() -> PlanPriors {
+        let text = format!(
+            "{}\n{}",
+            ah_llm_cost::plan_priors::BUILTIN_PLAN_PRIORS,
+            r#"
+[[meter_weights]]
+provider = "anthropic"
+window = "weekly"
+effective_from = "2026-11-20"
+fitted_from = "synthetic"
+accounts = 6
+increments = 2268
+input = { weight = 1.0, spread = 0.0 }
+output = { weight = 5.0, spread = 0.1 }
+cache_read = { weight = 0.01, spread = 0.001 }
+cache_creation = { weight = 1.25, spread = 0.05 }
+"#
+        );
+        PlanPriors::from_toml_str(&text).expect("the priors with weights load")
+    }
+
+    /// An Opus 5.5 request of `acct:a` with 97% of its input read from the
+    /// cache, as the store join builds it.
+    fn cache_heavy_request(at_ms: u64) -> ServedRequest {
+        let event = SessionLlmUsageEvent {
+            usage: Some(Arc::new(TokenUsage {
+                input_tokens: Some(1_000),
+                cache_read_input_tokens: Some(97_000),
+                cache_creation_input_tokens: Some(2_000),
+                output_tokens: Some(500),
+                ..TokenUsage::default()
+            })),
+            ..usage_event("acct:a", "claude-opus-5-5", at_ms, 0)
+        };
+        let table = PriceTable::builtin().unwrap();
+        served_request(&ah_llm_usage::usage_record(&event), &table).expect("priced")
+    }
+
+    fn rows_with(
+        priors: &PlanPriors,
+        requests: &[ServedRequest],
+        readings: &[WindowReading],
+    ) -> Vec<PlanWorthRow> {
+        let table = PriceTable::builtin().unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 11, 27).unwrap();
+        let served = engine_usage(requests, "acct:a");
+        plan_worth_rows(
+            priors,
+            &table,
+            "acct:a",
+            "a",
+            "anthropic",
+            "max_5x",
+            &served,
+            requests,
+            readings,
+            today,
+        )
+    }
+
+    /// With fitted weights, a row's cache share and the account's own Opus
+    /// requests, the Opus prior is rescaled to the account's mix (by the
+    /// factor the weights give, every percentile alike) and its row is no
+    /// longer `unrescaled`; the Sonnet series, which the account was not
+    /// served, keeps its prior and the label. Without weights nothing is
+    /// rescaled.
+    #[test]
+    fn a_rescaled_prior_row_is_not_unrescaled_and_the_others_are() {
+        let requests = vec![
+            cache_heavy_request(1_000_000),
+            cache_heavy_request(2_000_000),
+        ];
+        let priors = priors_with_weights();
+        let rows = rows_with(&priors, &requests, &[]);
+        let opus = rows.iter().find(|row| row.model_class == "opus").unwrap();
+        let sonnet = rows.iter().find(|row| row.model_class == "sonnet").unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 11, 27).unwrap();
+        let weights = priors.meter_weights_in_force("anthropic", "weekly", today).unwrap();
+        let mixes: Vec<RequestMix> = requests.iter().filter_map(|request| request.mix).collect();
+        let factor = mix_rescale(&mixes, weights, 0.92).unwrap();
+        // Vacuity guard: the account's mix is far enough from the row's that
+        // the factor is not 1.
+        assert!(factor > 1.1, "{factor}");
+        assert_eq!(opus.state, "prior");
+        assert!(!opus.unrescaled, "the rescaled Opus row: {opus:?}");
+        assert!((opus.k_usd - 775.0 * factor).abs() < 1e-6, "{}", opus.k_usd);
+        let (low, high) = opus.k_interval_90_usd;
+        let (prior_low, prior_high) = {
+            let mu = 775.0_f64.ln();
+            let sigma = (1316.0_f64.ln() - 520.0_f64.ln()) / (2.0 * 1.645);
+            ((mu - 1.645 * sigma).exp(), (mu + 1.645 * sigma).exp())
+        };
+        assert!(
+            (low - prior_low * factor).abs() < 1e-6 && (high - prior_high * factor).abs() < 1e-6
+        );
+        assert_eq!(sonnet.state, "prior");
+        assert!(sonnet.unrescaled, "no Sonnet request, no mix: {sonnet:?}");
+        assert!((sonnet.k_usd - 775.0).abs() < 1e-9);
+
+        let builtin = PlanPriors::builtin().unwrap();
+        let rows = rows_with(&builtin, &requests, &[]);
+        assert!(
+            rows.iter().all(|row| row.unrescaled),
+            "no weights: {rows:?}"
+        );
+        assert!((rows[0].k_usd - 775.0).abs() < 1e-9);
+    }
+
+    /// A row that states no cache share cannot be rescaled, weights or not.
+    #[test]
+    fn a_row_without_a_cache_share_stays_unrescaled() {
+        let text = format!(
+            "{}\n{}",
+            ah_llm_cost::plan_priors::BUILTIN_PLAN_PRIORS,
+            r#"
+[[meter_weights]]
+provider = "anthropic"
+window = "weekly"
+effective_from = "2026-11-20"
+fitted_from = "synthetic"
+accounts = 6
+increments = 2268
+input = { weight = 1.0, spread = 0.0 }
+output = { weight = 5.0, spread = 0.1 }
+cache_read = { weight = 0.01, spread = 0.001 }
+cache_creation = { weight = 1.25, spread = 0.05 }
+"#
+        );
+        // The Max rows without their share.
+        let text = text.replace(
+            "cache_mix = \"as claude-pro\"\ncache_share = 0.92\n",
+            "cache_mix = \"as claude-pro\"\n",
+        );
+        let priors = PlanPriors::from_toml_str(&text).expect("loads");
+        let requests = vec![cache_heavy_request(1_000_000)];
+        let rows = rows_with(&priors, &requests, &[]);
+        let opus = rows.iter().find(|row| row.model_class == "opus").unwrap();
+        assert!(
+            opus.unrescaled && (opus.k_usd - 775.0).abs() < 1e-9,
+            "{opus:?}"
         );
     }
 

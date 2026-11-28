@@ -39,10 +39,29 @@
 //! UTC day of the response. An exchange with usage that cannot be priced is
 //! counted apart and adds no dollar. The dollars are never a subscription or
 //! plan-worth figure, and no series carries both tokens and dollars.
+//!
+//! # Tokens per account (`account_tokens_total`, M6c)
+//!
+//! `ah_llm_proxy_account_tokens_total{agent,account,direction}` counts the
+//! tokens of each request the proxy served, once per request, from its usage
+//! record (the remote proxy's `LlmRequest` event, LRC-AREQ1): the figures the
+//! plan-cost oracle prices, under the account the record names (the one its
+//! last attempt was sent on). `direction` is the window meter's token kind
+//! (`ah_account_limits::meter_weights::TokenKind`: `input`, `output`,
+//! `cache_read`, `cache_creation`, every cache lifetime together). It is
+//! counted where the record is made ([`UsageCounters::record_served`]), not
+//! where it is posted, so a record the hub is sent again is not counted
+//! again, and a fault the proxy replayed is not a request of its own. Its
+//! consumer is the fit of the meter's weight per token kind
+//! (`specs/Credentials-Management.md` § Plan cost, "Mix rescale"), which
+//! reads the movement of `account_window_utilization_ratio` against it; every
+//! account the proxy serves has its four series at 0 from the first scrape,
+//! so `increase()` sees an account's first request.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
+use ah_account_limits::meter_weights::TokenKind;
 use ah_domain_types::{AgentSoftware, TokenUsage, TokenUsageSource};
 use ah_llm_cost::session_cost::ApiCostSource;
 use ah_llm_cost::{PriceTable, UsageBreakdown, UsageDialect};
@@ -492,9 +511,25 @@ struct UsageCounts {
     /// The (agent, provider, account) whose rare series exist at 0 for every
     /// allow-listed model; a seeded key is never taken back.
     seeded: std::collections::BTreeSet<(String, UsageProvider, String)>,
+    /// The tokens of the served requests by (agent, account, kind):
+    /// `account_tokens_total`.
+    account_tokens: BTreeMap<(String, String, TokenKind), u64>,
 }
 
 impl UsageCounts {
+    /// Create the four `account_tokens_total` series of `agent`'s
+    /// `account` at 0, where they do not exist yet.
+    fn seed_account_tokens(&mut self, agent: &str, account: &str) {
+        if agent.is_empty() || account.is_empty() {
+            return;
+        }
+        for kind in TokenKind::ALL {
+            self.account_tokens
+                .entry((agent.to_string(), account.to_string(), kind))
+                .or_insert(0);
+        }
+    }
+
     /// Create the rare series of `agent`'s `account` on `provider` at 0, for
     /// every allow-listed model of the provider and `other`, once.
     fn seed(&mut self, agent: &str, provider: UsageProvider, account: &str) {
@@ -547,6 +582,7 @@ impl UsageCounters {
     pub fn seed_accounts(&self, accounts: impl IntoIterator<Item = (AgentSoftware, String)>) {
         let mut counts = self.counts();
         for (agent, account) in accounts {
+            counts.seed_account_tokens(agent.cli_arg(), &account);
             if let Some(provider) = UsageProvider::of_agent(agent) {
                 counts.seed(agent.cli_arg(), provider, &account);
             }
@@ -573,6 +609,33 @@ impl UsageCounters {
             counts
                 .ratelimits
                 .insert((agent.to_string(), account.to_string(), resource), reading);
+        }
+    }
+
+    /// Count the tokens of one request the proxy served, from its usage
+    /// record (`account_tokens_total`): once per request, under the account
+    /// the record names. A record with no usage counts nothing.
+    pub fn record_served(&self, agent: &str, account: &str, usage: Option<&TokenUsage>) {
+        let Some(usage) = usage else {
+            return;
+        };
+        if agent.is_empty() || account.is_empty() {
+            return;
+        }
+        let tokens = UsageBreakdown::from_usage(usage);
+        let mut counts = self.counts();
+        counts.seed_account_tokens(agent, account);
+        for (kind, count) in [
+            (TokenKind::Input, tokens.uncached_input),
+            (TokenKind::Output, tokens.output),
+            (TokenKind::CacheRead, tokens.cache_read),
+            (TokenKind::CacheCreation, tokens.cache_write()),
+        ] {
+            let total = counts
+                .account_tokens
+                .entry((agent.to_string(), account.to_string(), kind))
+                .or_insert(0);
+            *total = total.saturating_add(count);
         }
     }
 
@@ -637,6 +700,11 @@ impl UsageCounters {
                 .map(|((series, source), usd)| (series.clone(), *source, *usd))
                 .collect(),
             unpriced: counts.unpriced.iter().map(|(series, n)| (series.clone(), *n)).collect(),
+            account_tokens: counts
+                .account_tokens
+                .iter()
+                .map(|((agent, account, kind), n)| (agent.clone(), account.clone(), *kind, *n))
+                .collect(),
             ratelimits: counts
                 .ratelimits
                 .iter()
@@ -656,6 +724,8 @@ pub struct UsageSnapshot {
     pub exchanges: Vec<(UsageSeries, UsageCoverage, u64)>,
     pub dollars: Vec<(UsageSeries, CostSource, f64)>,
     pub unpriced: Vec<(UsageSeries, u64)>,
+    /// (agent, account, kind) and the tokens of the served requests.
+    pub account_tokens: Vec<(String, String, TokenKind, u64)>,
     /// (agent, account, resource) and its latest reading (RUM-AREQ4).
     pub ratelimits: Vec<(String, String, RateLimitResource, RateLimitReading)>,
 }
@@ -711,6 +781,26 @@ pub fn render_usage(text: &mut PrometheusText, snapshot: &UsageSnapshot) {
         "Exchanges with usage that no price could be found for (a model the price table does not \
          have); they add nothing to usage_list_price_cost_usd_total.",
         snapshot.unpriced.iter().map(|(series, count)| (series.labels(), *count as f64)),
+    );
+    text.family(
+        "account_tokens_total",
+        MetricKind::Counter,
+        "Tokens of the requests served on the account, counted once per request from its usage \
+         record, by the window meter's kind: input (neither read from nor written to a cache), \
+         output, cache_read and cache_creation (every cache lifetime).",
+        snapshot
+            .account_tokens
+            .iter()
+            .map(|(agent, account, kind, count)| -> Sample<'_> {
+                (
+                    vec![
+                        ("agent", agent.clone()),
+                        ("account", account.clone()),
+                        ("direction", kind.as_str().to_string()),
+                    ],
+                    *count as f64,
+                )
+            }),
     );
     // RUM-AREQ4: the headroom an API-key account's provider reports. Labels
     // agent, account, resource; empty on a fleet of subscription accounts.

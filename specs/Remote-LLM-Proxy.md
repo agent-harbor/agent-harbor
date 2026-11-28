@@ -599,6 +599,7 @@ digest, credential, device id or capture session id is exported.
 | `account_unspent_ratio{agent,account,window}`, `account_hours_to_reset{agent,account,window}` (LOSS-AREQ2)                                                                                                                                                    | gauge          | serve-remote |
 | `cold_cache_turns_total{agent,account,cause}`, `cold_cache_write_tokens_total{agent,account,cause}`, `cold_cache_loss_input_token_equivalents_total{agent,account,cause}` (LOSS-AREQ3; absent until the first cold turn)                                      | counter        | serve-remote |
 | `cold_cache_classified_turns_total{class}` (LOSS-AREQ4; the seven classes from the first scrape)                                                                                                                                                              | counter        | serve-remote |
+| `account_tokens_total{agent,account,direction}` (M6c; every served account's four series from the first scrape)                                                                                                                                               | counter        | serve-remote |
 | `ingest_buffer_entries`; `ingest_dropped_total`, `ingest_rejected_total`                                                                                                                                                                                      | gauge; counter | serve-remote |
 | `token_verifier_last_good_tokens`; `token_verifier_stale_acceptances_total` (decision Q117)                                                                                                                                                                   | gauge; counter | serve-remote |
 | `ca_not_after_timestamp_seconds`                                                                                                                                                                                                                              | gauge          | serve-remote |
@@ -609,6 +610,22 @@ The usage families (`usage_tokens_total`, `usage_reasoning_tokens_total`, `usage
 `usage_list_price_cost_usd_total`, `usage_unpriced_exchanges_total`, `account_ratelimit_*`) are specified in
 [Remote-LLM-Proxy-Usage-Metrics.md](Remote-LLM-Proxy-Usage-Metrics.md) and exported since EWS12
 ([Usage metrics](#usage-metrics) below).
+
+`account_tokens_total{agent,account,direction}` (operator decision of 2026-11-23, milestone M6c) counts
+the tokens of each request the proxy served, once per request, from the request's usage record
+([LLM-Request-Capture.md § LRC-AREQ1](LLM-Request-Capture.md#lrc-areq1)): the same figures the
+plan-cost oracle prices, under the account the record names (the one the request's last attempt was
+sent on). `direction` is the window meter's token kind: `input` (neither read from nor written to a
+cache), `output`, `cache_read`, and `cache_creation` (every cache lifetime together). It is counted
+where the record is made, not where it is posted, so a record the hub is sent again counts once, and
+a fault the proxy replayed on another account adds nothing (the request counts once, under the account that served it); a proxy-made answer serves no
+tokens. Its labels are bounded by the accounts the proxy serves (four series each, exported at 0 from
+the first scrape for every configured account, so `increase()` sees the first request); no model, session
+or request is a label. Unlike `usage_tokens_total`, which counts every upstream exchange by the
+provider's wire figures, it counts the served requests the session's cost and the plan-cost estimate
+are built from. Its consumer is the fit of the window meter's weight per token kind
+([Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost), "Mix rescale"),
+which reads it against `account_window_utilization_ratio`.
 
 The names follow the Prometheus naming practice
 (<https://prometheus.io/docs/practices/naming/>): base units (seconds, not

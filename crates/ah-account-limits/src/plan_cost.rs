@@ -517,7 +517,9 @@ fn interval(state: PlanState, mu: f64, sigma: f64) -> (PlanState, f64, (f64, f64
     )
 }
 
-fn median(values: &[f64]) -> f64 {
+/// The median of `values` (shared with `crate::meter_weights`, whose drain
+/// rule is this module's).
+pub(crate) fn median(values: &[f64]) -> f64 {
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
     quantile_sorted(&sorted, 0.5)

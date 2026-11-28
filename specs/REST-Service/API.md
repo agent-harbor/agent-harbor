@@ -1,6 +1,6 @@
 ## Agent Harbor REST Service — Purpose and Specification
 
-<!-- cspell:words unenroll underutilization readbacks shuold prefilter autoc -->
+<!-- cspell:words unenroll underutilization readbacks shuold prefilter autoc WCALL -->
 <!-- cspell:ignore Awork -->
 
 ### Purpose
@@ -6175,6 +6175,7 @@ updates. Interventions record consent-aware proposed actions; consented
 - `GET /api/v1/voice/notes/proposals`, `POST /api/v1/voice/notes/proposals/{proposalId}/accept`, `POST /api/v1/voice/notes/proposals/{proposalId}/drop`, `PATCH /api/v1/voice/notes/proposals/{proposalId}` — review the proposals; accept returns the committed id as [What OK Commits](../Voice-Dictation-Intents.md#what-ok-commits) says.
 
 _Approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr; the phone proposal, rough notes)._
+
 - `DELETE /api/v1/voice/calls/{callId}` — finalize a persistent call and return final events.
 - `POST /api/v1/manager/call-requests` — publish a call request with its brief and questions; returns a request id ([Voice-Channel.md → The Prepared Call](../Voice-Channel.md#the-prepared-call)).
 - `GET /api/v1/manager/call-requests/{requestId}/brief` — the call brief as a context resource.
@@ -9615,8 +9616,10 @@ endpoint of the `account-limits` source like the routes above. A row is
 `{ account_id, account_name, provider, plan, assumed_tier, mapping_source, model_class, mode, window,
 plan_price_usd_month, k_usd, k_interval_90_usd: [low, high], state, unrescaled, prior_derived,
 observations, worth_month_usd, worth_per_dollar }`: `state` is `prior`, `blended` or `measured`;
-`unrescaled` is true on a `prior` row (the prior is not rescaled to the account's cache mix until
-milestone M6c); `assumed_tier` marks a plan-tier mapping the operator has not confirmed;
+`unrescaled` is true on a `prior` row whose prior is not rescaled to the account's cache mix (no meter
+weights are recorded for its provider's window, its prior row has no cache share, or the account was
+served no request of the series; [Credentials-Management.md § Plan cost](../Credentials-Management.md#mas-plan-cost),
+"Mix rescale"); `assumed_tier` marks a plan-tier mapping the operator has not confirmed;
 `prior_derived` a prior derived from another series' row by the priors' `[weights]`;
 `worth_per_dollar` is `null` for a plan priced at 0. An account whose plan tier is unpriced has no
 row. The server computes the listing from its own store and keeps each organization's for five

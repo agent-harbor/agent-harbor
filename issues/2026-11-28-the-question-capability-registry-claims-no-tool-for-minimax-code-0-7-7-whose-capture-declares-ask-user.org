@@ -1,0 +1,53 @@
+#+TITLE: The question-capability registry claims no question tool for MiniMax Code 0.7.7, whose captured request declares ask_user
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-28
+  :observed_in: agent-harbor @ 061ffb0a03 (origin/agents)
+  :area: crates/ah-scenario-format/src/agent_question/capabilities.rs, agent-requests/minimax-code/, crates/llm-api-proxy/tests/capability_registry_fixtures.rs
+  :END:
+
+* Observed
+
+  - =agent-requests/minimax-code/= holds captured requests for 0.7.6, 0.7.7
+    and 0.7.8 (the two newer ones added by =60f3d45b45=, "package
+    minimax-code with a rolling version window (M21)", 2026-11-26). Each
+    =tools.json= declares =ask_user=.
+  - The registry's MiniMax Code entry is scoped to
+    =VersionScope::Exact(&["0.7.6"])=, so for 0.7.7 and 0.7.8 it claims no
+    genuine question tool.
+  - Two tests of the full =llm-api-proxy= package fail on that drift:
+    =test_capability_registry_matches_captured_fixtures= ("REGISTRY DRIFT:
+    registry claims MiniMax Code (0.7.7) has NO genuine question tool, but the
+    captured fixture ... declares `ask_user`") and
+    =test_capability_registry_matches_captured_fixtures_full_supported_set=.
+  - Neither test is in a focused run of the M21 change's own crates, so the
+    package run is where it shows.
+
+* Expected
+
+  The registry records each captured version's question capability
+  (Agent-Capability-Model CM0, as the registry's header states): either the
+  MiniMax Code entry covers 0.7.7 and 0.7.8, once their =ask_user= surface is
+  confirmed to be the one 0.7.6 has, or a version scope says why they are
+  excluded.
+
+* Evidence
+
+  - The full =llm-api-proxy= package on arch, 2026-11-28 (the M6c review of
+    the status-bar campaign, a tree that touches neither the registry nor the
+    fixtures): both tests fail with the messages above; every other failure is
+    on the package's known list.
+  - =git show origin/agents:crates/ah-scenario-format/src/agent_question/capabilities.rs=
+    line 804: =versions: VersionScope::Exact(&["0.7.6"])=.
+
+* Suggested direction
+
+  Compare the 0.7.7 and 0.7.8 =ask_user= schemas with 0.7.6's; when they
+  match, widen the scope (a range, as the rolling version window implies),
+  and otherwise add an entry per surface. The M21 owner decides which.
+
+* Related
+
+  - =60f3d45b45= build(nix): package minimax-code with a rolling version window (M21)

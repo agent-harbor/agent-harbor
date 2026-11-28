@@ -4047,6 +4047,7 @@ pub(crate) async fn compute_plan_worth(
             &account.limit_provider,
             tier,
             &usage,
+            &served,
             &readings,
             today,
         ));

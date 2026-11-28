@@ -45,6 +45,13 @@ pub enum PlanPriorsError {
     },
     #[error("prior row {index}: effective_from {value:?} is not a date (YYYY-MM-DD)")]
     BadDate { index: usize, value: String },
+    #[error("meter_weights entry {index} ({provider}/{window}): {reason}")]
+    InvalidMeterWeights {
+        index: usize,
+        provider: String,
+        window: String,
+        reason: String,
+    },
 }
 
 /// One dated prior row, as written in the file.
@@ -69,6 +76,12 @@ pub struct PlanPriorRow {
     #[serde(default)]
     pub n: Option<u32>,
     pub cache_mix: String,
+    /// The share of the input the sources measured that was read from the
+    /// cache, 0 to 1: the numeric form of `cache_mix`, which the mix rescale
+    /// reads (`crate::mix_rescale`). `None` when the sources state no share;
+    /// such a row's prior cannot be rescaled and stays `unrescaled`.
+    #[serde(default)]
+    pub cache_share: Option<f64>,
     pub model_mix: String,
     /// The day the row took effect, `YYYY-MM-DD`, as written.
     pub effective_from: String,
@@ -103,6 +116,59 @@ pub enum WeightEntry {
     Speed { fast: f64, ultrafast: f64 },
 }
 
+/// One fitted weight of a [`MeterWeights`] entry, relative to uncached input.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct MeterKindWeight {
+    pub weight: f64,
+    /// The half-width of the fit's 90% bootstrap interval.
+    pub spread: f64,
+}
+
+/// One dated set of the window meter's weights per token kind for one
+/// provider's window kind (`[[meter_weights]]`), as the fit of
+/// `ah_account_limits::meter_weights` gave them from the fleet's own series
+/// (`specs/Credentials-Management.md` § Plan cost, "Mix rescale"). Like a
+/// prior row, a new fit is a new entry with a later `effective_from`, never
+/// an edit. A kind the fit's data never served has no weight.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct MeterWeights {
+    /// The `provider` of the prior rows the weights rescale.
+    pub provider: String,
+    /// `rolling_5h` or `weekly`.
+    pub window: String,
+    /// The day the weights took effect, `YYYY-MM-DD`.
+    pub effective_from: String,
+    /// What the fit read: the recorded-series fixture and its time range.
+    pub fitted_from: String,
+    /// Accounts and usable increments behind the fit.
+    pub accounts: u32,
+    pub increments: u32,
+    /// The reference kind: weight 1, spread 0.
+    pub input: MeterKindWeight,
+    #[serde(default)]
+    pub output: Option<MeterKindWeight>,
+    #[serde(default)]
+    pub cache_read: Option<MeterKindWeight>,
+    #[serde(default)]
+    pub cache_creation: Option<MeterKindWeight>,
+}
+
+impl MeterWeights {
+    /// The day the weights took effect.
+    pub fn effective_day(&self) -> Option<NaiveDate> {
+        NaiveDate::parse_from_str(&self.effective_from, "%Y-%m-%d").ok()
+    }
+
+    fn kinds(&self) -> [(&'static str, Option<&MeterKindWeight>); 4] {
+        [
+            ("input", Some(&self.input)),
+            ("output", self.output.as_ref()),
+            ("cache_read", self.cache_read.as_ref()),
+            ("cache_creation", self.cache_creation.as_ref()),
+        ]
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct RawFile {
     version: String,
@@ -113,6 +179,8 @@ struct RawFile {
     prior: Vec<PlanPriorRow>,
     #[serde(default)]
     weights: BTreeMap<String, BTreeMap<String, WeightEntry>>,
+    #[serde(default)]
+    meter_weights: Vec<MeterWeights>,
 }
 
 /// The loaded priors: the rows in file order, their version and the weights.
@@ -123,6 +191,7 @@ pub struct PlanPriors {
     sources: BTreeMap<String, String>,
     rows: Vec<PlanPriorRow>,
     weights: BTreeMap<String, BTreeMap<String, WeightEntry>>,
+    meter_weights: Vec<MeterWeights>,
 }
 
 impl PlanPriors {
@@ -159,6 +228,38 @@ impl PlanPriors {
                     value: row.effective_from.clone(),
                 });
             }
+            if row.cache_share.is_some_and(|share| !(0.0..=1.0).contains(&share)) {
+                return Err(invalid("cache_share must be between 0 and 1"));
+            }
+        }
+        for (index, entry) in raw.meter_weights.iter().enumerate() {
+            let invalid = |reason: &str| PlanPriorsError::InvalidMeterWeights {
+                index,
+                provider: entry.provider.clone(),
+                window: entry.window.clone(),
+                reason: reason.to_string(),
+            };
+            if !PRIOR_WINDOWS.contains(&entry.window.as_str()) {
+                return Err(invalid("window must be rolling_5h or weekly"));
+            }
+            if entry.effective_day().is_none() {
+                return Err(invalid("effective_from is not a date (YYYY-MM-DD)"));
+            }
+            if entry.input.weight != 1.0 || entry.input.spread != 0.0 {
+                return Err(invalid("input is the reference kind: weight 1, spread 0"));
+            }
+            for (kind, weight) in entry.kinds() {
+                let Some(weight) = weight else { continue };
+                let valid = weight.weight.is_finite()
+                    && weight.weight >= 0.0
+                    && weight.spread.is_finite()
+                    && weight.spread >= 0.0;
+                if !valid {
+                    return Err(invalid(&format!(
+                        "{kind}: weight and spread must be finite and not negative"
+                    )));
+                }
+            }
         }
         Ok(Self {
             version: raw.version,
@@ -166,6 +267,7 @@ impl PlanPriors {
             sources: raw.sources,
             rows: raw.prior,
             weights: raw.weights,
+            meter_weights: raw.meter_weights,
         })
     }
 
@@ -192,6 +294,25 @@ impl PlanPriors {
     /// The weight of `class` under `provider`, when the file gives one.
     pub fn weight(&self, provider: &str, class: &str) -> Option<&WeightEntry> {
         self.weights.get(provider)?.get(class)
+    }
+
+    /// The meter weights in force for `provider`'s `window` kind on `on`: the
+    /// entry with the latest `effective_from` on or before that day. `None`
+    /// when no fit has been recorded, so the prior is not rescaled.
+    pub fn meter_weights_in_force(
+        &self,
+        provider: &str,
+        window: &str,
+        on: NaiveDate,
+    ) -> Option<&MeterWeights> {
+        self.meter_weights
+            .iter()
+            .filter(|entry| entry.provider == provider && entry.window == window)
+            .filter_map(|entry| {
+                entry.effective_day().filter(|day| *day <= on).map(|day| (day, entry))
+            })
+            .max_by_key(|(day, _)| *day)
+            .map(|(_, entry)| entry)
     }
 
     /// The row in force for `(provider, plan, model_class, window)` on `on`:
@@ -409,6 +530,9 @@ pub struct SeriesPrior {
     /// The prior is derived from another series' row by `[weights]`, not
     /// written as a row of its own.
     pub derived: bool,
+    /// The cache share of the row the prior comes from
+    /// ([`PlanPriorRow::cache_share`]), which the mix rescale starts from.
+    pub cache_share: Option<f64>,
 }
 
 /// The family of a `[weights]` key: `opus-5.5` is `opus`, `sonnet-5.5` is
@@ -459,6 +583,7 @@ pub fn prior_series(
             mode: STANDARD_MODE,
             prior: (row.low, row.median, row.high),
             derived: false,
+            cache_share: row.cache_share,
         });
     }
     if let Some(weights) = priors.weights.get(provider) {
@@ -471,10 +596,10 @@ pub fn prior_series(
             if series.iter().any(|known| known.class == class) {
                 continue;
             }
-            let Some(prior) = series
+            let Some((prior, cache_share)) = series
                 .iter()
                 .find(|known| known.class == target && known.mode == STANDARD_MODE)
-                .map(|known| known.prior)
+                .map(|known| (known.prior, known.cache_share))
             else {
                 continue;
             };
@@ -483,6 +608,7 @@ pub fn prior_series(
                 mode: STANDARD_MODE,
                 prior,
                 derived: true,
+                cache_share,
             });
         }
         let fast_unpriced = table
@@ -503,6 +629,7 @@ pub fn prior_series(
                     mode: FAST_MODE,
                     prior: (low / fast, median / fast, high / fast),
                     derived: true,
+                    cache_share: known.cache_share,
                 });
             }
         }

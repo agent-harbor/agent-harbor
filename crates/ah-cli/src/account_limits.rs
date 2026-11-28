@@ -550,6 +550,44 @@ mod tests {
         }
     }
 
+    /// A `prior` row whose prior was rescaled to the account's cache mix
+    /// (milestone M6c) is shown as `prior`, without `(unrescaled)`; the label
+    /// follows the row's field, not its state.
+    #[test]
+    fn a_rescaled_prior_row_has_no_unrescaled_label() {
+        use ah_rest_api_contract::{PlanWorthList, PlanWorthRow};
+        let row = |unrescaled: bool| PlanWorthRow {
+            account_id: "claude:work".into(),
+            account_name: "work".into(),
+            provider: "anthropic".into(),
+            plan: "claude-max".into(),
+            assumed_tier: false,
+            mapping_source: String::new(),
+            model_class: "opus".into(),
+            mode: "standard".into(),
+            window: "weekly".into(),
+            plan_price_usd_month: 100.0,
+            k_usd: 900.0,
+            k_interval_90_usd: (600.0, 1500.0),
+            state: "prior".into(),
+            unrescaled,
+            prior_derived: false,
+            observations: 0,
+            worth_month_usd: 900.0 * 30.45 / 7.0,
+            worth_per_dollar: Some(39.1),
+        };
+        let listed = plan_worth_table(&PlanWorthList {
+            now_ms: NOW_MS,
+            rows: vec![row(false), row(true)],
+        });
+        let lines: Vec<&str> = listed.lines().collect();
+        assert!(
+            lines[1].contains("prior") && !lines[1].contains("unrescaled"),
+            "{listed}"
+        );
+        assert!(lines[2].contains("prior (unrescaled)"), "{listed}");
+    }
+
     /// `specs/CLI/account-limits.md` § `ah account-limits plan-worth`: its
     /// synopsis, and its sample output is what the table prints for the row
     /// it shows (Claude Max's weekly prior on a bare `max`).

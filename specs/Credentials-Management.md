@@ -3167,9 +3167,11 @@ analytics, and this estimate is labelled as one wherever it is shown.
   row took effect and its sources. A plan rename or limit change is a new dated row, never an
   edit. A class without a row derives its prior from the table's `[weights]`. The prior is
   log-normal: $\mu_0 = \ln K^{med}$, $\sigma_0 = (\ln K^{hi} - \ln K^{lo}) / (2 \cdot 1.645)$. The
-  row's cache mix is rescaled to the account's own: the prior's $K$ is multiplied by the ratio of
-  the account's API-equivalent dollars per window-percent at the account's mix to that at the row's
-  mix, computed with the same price table.
+  row's cache mix is rescaled to the account's own: every percentile of the prior's $K$ is
+  multiplied by the ratio of the account's API-equivalent dollars per unit of the window meter at
+  the account's mix to that at the row's mix, the dollars from the same price table and the meter
+  units from the meter's fitted weight per token kind. The row's mix is its numeric `cache_share`,
+  the share of the input its sources measured that was read from the cache ("Mix rescale" below).
 - **Measurement.** The account's served API-equivalent dollars per request
   ([LRC-AREQ1](LLM-Request-Capture.md#lrc-areq1)), weighted by model class and mode, regressed by
   Theil-Sen against the window's `used_percent` movement as for $\hat L_w$ above, gives
@@ -3255,15 +3257,69 @@ end]`. The regression is Theil-Sen through the origin: $\beta$ is the median of
     the 5th and 95th percentiles. It is symmetric in log space about the median, so it
     equals (low, high) only when the percentiles are log-symmetric.
   - _Month._ A month is 30.45 days: weekly is 4.35 windows, a 5-hour window 146.16.
-  - _Mix rescale: fitted from fleet data (operator decision, 2026-11-23)._ The price table gives
-    no meter weight per token kind and the rows give no numeric cache share (issue
-    `issues/2026-11-15-the-plan-prior-mix-rescale-has-no-meter-weight-per-token-kind.org`). Each
-    token kind's weight on the window meter is estimated from the fleet's own data: a regression
-    of the movement of `utilization_ratio` on the tokens served by kind, across accounts with
-    different mixes, from the `ah_llm_proxy_account_tokens_total{agent,account,direction}`
-    metric; the prior is then rescaled with those weights (milestone M6c). Until M6c lands the
-    prior is used without the rescale, and every row in the `prior` state, in the listing and in
-    the cost popup, is labelled `unrescaled`.
+  - _Mix rescale: the meter's weight per token kind, fitted from fleet data (operator decision,
+    2026-11-23; milestone M6c)._ The price table prices each token kind but says nothing of its
+    weight on the window meter, so each kind's weight relative to uncached input is estimated from
+    the fleet's own data, and the prior is rescaled with it.
+  - _Mix rescale, served tokens._ The remote proxy counts each served request's tokens per account and kind in
+    `ah_llm_proxy_account_tokens_total{agent,account,direction}` (`input`, `output`, `cache_read`,
+    `cache_creation`), once per request from its usage record
+    ([Remote-LLM-Proxy.md § Metrics](Remote-LLM-Proxy.md#metrics)).
+  - _Mix rescale, the regression._ A pool is one provider's window kind. Each increment $i$ of an account $a$
+    (two readings of one window instance at least an hour apart) satisfies
+    $\Delta u_i = s_a \sum_k w_k T_{ik}$: $\Delta u_i$ is the movement of
+    `account_window_utilization_ratio` in percentage points after drain, $T_{ik}$ the increase of
+    the account's counter of kind $k$, $w_{input} = 1$, and $s_a$ the account's own scale (its
+    capacity, which differs between accounts even on one plan). The weights, which the pool's
+    accounts share, and the scales minimize the squared residuals (Gauss-Newton from equal weights).
+    Because each account has its own scale, the kinds are told apart by how the mix varies
+    between an account's increments; accounts whose mixes differ from each other but never vary
+    between their own increments cannot separate a kind's weight from their capacity. Drain is
+    estimated and removed per account as in _Background drain_ above.
+  - _Mix rescale, minimum data and refusal._ A pool is fitted only with at least 2 accounts that each have at
+    least 5 usable increments, at least 30 usable increments in all, uncached input served, and a
+    separation of at least 0.01: the smallest singular value of the fit's Jacobian (one column per
+    account scale and per free weight, each scaled to unit length) at the fitted values. On the
+    synthetic fleets of the fit's tests (six accounts, three weeks of hours), one mix only gives
+    0, and a mix whose kinds vary between increments only by counting noise of 1% under 0.001;
+    hourly mixes that vary by tens of percent per kind give about 0.05. No fleet data has been
+    measured yet. A pool short of
+    any of these, one whose fit puts a weight below 0, and one whose bootstrap refits fail more
+    than one time in ten, is refused and reported as refused, never with weights. A kind the pool
+    was never served has no weight.
+  - _Mix rescale, spread._ A weight's spread is the half-width of its 90% bootstrap interval: 1.645 times the
+    standard deviation of the weight over 200 refits, each on every account's increments resampled
+    with replacement within the account, from a fixed seed.
+  - _Mix rescale, where the fit runs._ Offline, on the fleet's Prometheus as the probes read it (§ Probes for
+    the manager): `scripts/ews-proxy-series-fixture.py export` and `sanitize` turn the series into
+    an anonymized recorded-series fixture, and `cargo run -p ah-credentials --features
+test-support --example meter_weights -- <fixture>` fits each pool and prints either a
+    `[[meter_weights]]` entry or why the pool was refused. Its increments are taken an hour
+    apart (`ah_credentials::meter_fit`); one across a reset, one over which a counter fell (a
+    proxy restart) and one longer than four hours are dropped and counted. The fit is
+    `ah_account_limits::meter_weights`.
+  - _Mix rescale, versioning._ The weights are dated `[[meter_weights]]` entries of
+    `plan-capacity-priors.toml`, one per provider and window: `effective_from`, `fitted_from` (the
+    fixture and its time range), the accounts and increments behind the fit, and each kind's
+    weight and spread. An entry is recorded by a reviewed change to the file and, like a prior
+    row, never edited: a new fit is a new entry with a later `effective_from`, and the rescale
+    uses the entry in force on its day.
+  - _Mix rescale, the rescale._ The factor of an account's series is $(D/W)_{account} / (D/W)_{row}$ over the
+    account's served requests of that series: $D$ is their API-equivalent dollars at their own
+    rates, $W$ their meter units under the weights in force, and the row's mix is the same
+    requests with `cache_share` of their input read from the cache, the rest of the input split
+    between uncached input and cache writes as each request split it, and the output unchanged.
+    No factor is computed, and the prior is used as written, when no weights are in force for the
+    plan's provider and window, the row has no `cache_share`, the account was served no request
+    of the series, or a request holds a kind the weights give no value for. A row in the `prior`
+    state whose prior was not rescaled is labelled `unrescaled` in the listing, the CLI and the
+    cost popup; a rescaled one is not (`ah_llm_cost::mix_rescale`,
+    `ah_rest_server::account_limits::plan_worth`).
+  - _Mix rescale, until the first fit._ The priors file records no weights. Real weights need the counter
+    exported by the fleet's proxies (a deploy of the proxy host's `llm-api-proxy`) and several
+    days of its increments in Prometheus, within its 15-day retention, on accounts whose mixes
+    vary. The first fit the tool reports rather than refuses is recorded as the first entry.
+    Until then every prior is used unrescaled, and every `prior`-state row is `unrescaled`.
 
 **Claude plan rows (approved by the operator, relayed by the manager, 2026-11-15), and plan tiers
 mapped by evidence (operator decision, 2026-11-23).** An account's recorded plan tier, read under
@@ -3297,7 +3353,7 @@ No Gemini Code Assist tier is mapped: `loadCodeAssist` names the tier by an id (
 `g1-pro-tier`, ...) that neither Google's quota page nor Gemini CLI ties to a Google AI plan, so the
 Google AI Pro and Ultra rows price no account until such evidence is found.
 
-The prior table's main rows (`version = "2026-11-04.1"`; weekly windows, median and 90% range,
+The prior table's main rows (`version = "2026-11-27.1"`; weekly windows, median and 90% range,
 API-equivalent USD; month = week × 4.35; the file has the 5-hour rows, mixes, notes and sources):
 
 | Plan (price/month)                                     | Weekly $K$ (lo / med / hi) | Month (med) | Basis, confidence              | Main sources                                                                                                                                                     |
@@ -5806,7 +5862,7 @@ scripts replace them by `acct-1`, `acct-2` before the output is shared.
 | P7  | 5, 41                 | _Exporter prerequisite, then Prometheus, two weeks._ `ah_llm_proxy_requests_total` has only an `outcome` label. A counter `ah_llm_proxy_upstream_errors_total{agent,account,status,error_type,error_code,model,plan}` of every 4xx and 429 through the proxy is the prerequisite. No message text.                                                                                                                                                                                                                                                           |
 | P8  | 29                    | **NOT APPROVED; on hold, pending operator. Not read-only: it spends a few small model requests; run it only with the operator's approval.** `just probe-account-cache-affinity` with two real accounts per provider (the existing RAR1 probe). Output: cache read and creation tokens of the first request after a switch.                                                                                                                                                                                                                                   |
 | P9  | 23, 24, 31            | _Prometheus now._ For each window the distinct reset instants reduced to UTC weekday and hour, and the count of observations where a fresh window appears (utilization falls to near 0) while the old reset is more than 2 hours away. No account names in the output.                                                                                                                                                                                                                                                                                       |
-| P10 | 12                    | _Prometheus now, in part._ For one account for one day: the movement of `utilization_ratio` against the live sessions. The sum of served tokens needs `ah_llm_proxy_account_tokens_total{agent,account,direction}` (input, output, cache read, cache creation) from the `LlmRequest` events, a prerequisite; the residual is background drain.                                                                                                                                                                                                               |
+| P10 | 12                    | _Prometheus, once the proxy host exports the token counter._ For one account for one day: the movement of `utilization_ratio` against the live sessions and the served tokens of `ah_llm_proxy_account_tokens_total{agent,account,direction}` (input, output, cache read, cache creation, counted once per request from its usage record); the residual is background drain.                                                                                                                                                                                 |
 
 **Claim-effect analysis (Prometheus, after the Codex fix).** For each Codex account over the
 operator's recollected dates: every utilization fall that is not at the previous `reset_at`, with

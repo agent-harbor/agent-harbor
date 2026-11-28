@@ -13,7 +13,9 @@ Run it as ``python3 -I scripts/ews-proxy-series-fixture.py <command> ...``.
 Commands:
 
 ``export``
-    Reads the five ``ah_llm_proxy_account_*`` gauges with Prometheus
+    Reads the five ``ah_llm_proxy_account_*`` gauges, and the
+    ``ah_llm_proxy_account_tokens_total`` counter the window meter's weight fit
+    reads (milestone M6c, ``crates/ah-credentials/src/meter_fit.rs``), with Prometheus
     ``/api/v1/query_range`` (HTTP GET only; nothing is written to the server)
     and stores the raw responses, one JSON file per metric in the
     ``query_range`` result format, under ``--out``. The time range is cut into
@@ -25,7 +27,8 @@ Commands:
     de-duplicated by series and timestamp; two different values for the same
     series and timestamp are an error), replaces every account name by an
     invented opaque id (``acct-001`` ...) through a private mapping file, keeps
-    only the label values ``agent``, ``window`` and ``scope``, and writes the
+    only the label values ``agent``, ``window``, ``scope`` and ``direction``
+    (the token kind of the counter), and writes the
     fixture as gzip-compressed JSON lines. The mapping file holds the real
     names and must never be committed (MAS-CON2: metadata only, no credential,
     no content).
@@ -60,10 +63,17 @@ METRICS = {
     "ah_llm_proxy_account_live_sessions": "live_sessions",
     "ah_llm_proxy_account_limited": "limited",
     "ah_llm_proxy_account_healthy": "healthy",
+    # A counter of the tokens served per account and kind (M6c); its raw values
+    # are exported, and the fit takes their increases.
+    "ah_llm_proxy_account_tokens_total": "account_tokens_total",
 }
 
+# Metrics an export made before the proxy exported them does not have; such a
+# raw directory still merges, without their series.
+OPTIONAL_METRICS = ("ah_llm_proxy_account_tokens_total",)
+
 # Labels copied into the fixture. `account` is replaced by its opaque id.
-KEPT_LABELS = ("agent", "window", "scope")
+KEPT_LABELS = ("agent", "window", "scope", "direction")
 # Labels dropped on purpose: they name the scrape target, not the account.
 DROPPED_LABELS = ("__name__", "instance", "job", "account")
 
@@ -125,6 +135,8 @@ def _load_raw(dirs: list[Path]) -> dict[str, dict[tuple, dict[int, float]]]:
         for directory in dirs:
             path = directory / f"{metric}.json"
             if not path.exists():
+                if metric in OPTIONAL_METRICS:
+                    continue
                 raise FixtureError(f"{path} is missing")
             with open(path, encoding="utf-8") as handle:
                 document = json.load(handle)
@@ -219,23 +231,27 @@ def sanitize(dirs: list[Path], mapping_path: Path, out_path: Path, step: int) ->
             "step_seconds": step,
             "start": min(stamps),
             "end": max(stamps),
-            "source": "ah_llm_proxy_account_* gauges of the remote LLM proxy, Prometheus query_range",
-            "sanitized": "account names replaced by opaque ids; only agent, window and scope labels kept",
+            "source": "ah_llm_proxy_account_* gauges and token counter of the remote LLM proxy, Prometheus query_range",
+            "sanitized": "account names replaced by opaque ids; only agent, window, scope and direction labels kept",
         }
     ]
     counts = {}
     for metric, short in METRICS.items():
         counts[short] = 0
         records = []
-        for (name, agent, window, scope), samples in merged[metric].items():
+        for (name, agent, window, scope, direction), samples in merged[metric].items():
             record = {"kind": "series", "metric": short, "account": mapping[name], "agent": agent}
             if window or scope:
                 record["window"] = window
                 record["scope"] = scope
+            if direction:
+                record["direction"] = direction
             record["runs"] = _runs(samples, step)
             counts[short] += len(samples)
             records.append(record)
-        records.sort(key=lambda r: (r["account"], r["agent"], r.get("window", ""), r.get("scope", "")))
+        records.sort(
+            key=lambda r: (r["account"], r["agent"], r.get("window", ""), r.get("scope", ""), r.get("direction", ""))
+        )
         lines.extend(records)
     payload = "".join(json.dumps(line, separators=(",", ":")) + "\n" for line in lines).encode()
     out_path.parent.mkdir(parents=True, exist_ok=True)

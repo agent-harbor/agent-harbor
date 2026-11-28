@@ -19,6 +19,11 @@
 #   * `cache_mix` / `model_mix`: the traffic the sources measured. K depends
 #     on both (cache reads are cheap on the meter, so a high cache share
 #     raises K), and the spec rescales by the account's own mix.
+#   * `cache_share`: the numeric form of `cache_mix`, the share of the input
+#     read from the cache (0 to 1), which the mix rescale starts from. The
+#     value is the row's main source's (wokey's 92% where SemiAnalysis's
+#     96.6% is only the high end). A row whose sources state no share has
+#     none, and its prior is never rescaled.
 #   * `basis`: "reported" (a source measured it) or "inferred" (derived
 #     from other rows or published ratios); `confidence`: very-low, low,
 #     low-medium, medium, medium-high, high; `n`: accounts behind the
@@ -33,8 +38,18 @@
 #
 # Model-class weights (how much of a window a token of one class uses,
 # relative to the row's model class) are under [weights].
+#
+# The window meter's weight per token kind, relative to uncached input, is
+# under [[meter_weights]]: one dated entry per provider and window kind, as
+# the fit of the fleet's own series gave it (`ah_account_limits::meter_weights`
+# over a recorded-series fixture, `cargo run -p ah-credentials --example
+# meter_weights`), each weight with the half-width of its 90% bootstrap
+# interval. A new fit is a new entry with a later `effective_from`, never an
+# edit. No entry is recorded until the fleet's proxies export
+# `ah_llm_proxy_account_tokens_total` and the fit has data (milestone M6c),
+# so every prior is used unrescaled until then.
 
-version = "2026-11-04.1"
+version = "2026-11-27.1"
 researched = "2026-11-04"
 
 [sources]
@@ -68,6 +83,7 @@ high = 21
 basis = "inferred"
 confidence = "medium-high"
 cache_mix = "~92% cache reads (wokey, real mixed traffic)"
+cache_share = 0.92
 model_mix = "mixed Claude Code traffic"
 effective_from = "2026-09-22"
 sources = ["wokey", "semianalysis"]
@@ -86,6 +102,7 @@ basis = "reported"
 confidence = "medium-high"
 n = 79
 cache_mix = "~92% cache reads (wokey); 96.6% (SemiAnalysis, high end)"
+cache_share = 0.92
 model_mix = "mixed (wokey); Opus 5.5 only (SemiAnalysis)"
 effective_from = "2026-09-22"
 sources = ["wokey", "semianalysis"]
@@ -103,6 +120,7 @@ high = 105
 basis = "inferred"
 confidence = "low-medium"
 cache_mix = "as claude-pro"
+cache_share = 0.92
 model_mix = "as claude-pro"
 effective_from = "2026-10-30"
 sources = ["ultra-rename-1", "ultra-rename-2", "heybento"]
@@ -120,6 +138,7 @@ high = 1316
 basis = "inferred"
 confidence = "low-medium"
 cache_mix = "as claude-pro"
+cache_share = 0.92
 model_mix = "Opus 4.6 (Botfarm, low); Opus 5.5 (SemiAnalysis, high)"
 effective_from = "2026-10-30"
 sources = ["botfarm", "semianalysis", "kahn"]
@@ -138,6 +157,7 @@ basis = "reported"
 confidence = "medium-high"
 n = 18
 cache_mix = "~92% cache reads (wokey); 96.6% (SemiAnalysis, high end)"
+cache_share = 0.92
 model_mix = "mixed (wokey); Opus 5.5 only (SemiAnalysis)"
 effective_from = "2026-10-30"
 sources = [
@@ -162,6 +182,7 @@ basis = "reported"
 confidence = "medium"
 n = 18
 cache_mix = "~92% cache reads (wokey)"
+cache_share = 0.92
 model_mix = "mixed"
 effective_from = "2026-10-30"
 sources = ["wokey", "ultra-rename-1"]
@@ -181,6 +202,7 @@ high = 15
 basis = "inferred"
 confidence = "low-medium"
 cache_mix = "~96% cached input"
+cache_share = 0.96
 model_mix = "GPT-6 Sol"
 effective_from = "2026-08-25"
 sources = ["chatgpt-pricing", "tokensave"]
@@ -198,6 +220,7 @@ high = 66
 basis = "inferred"
 confidence = "low-medium"
 cache_mix = "~96% cached input"
+cache_share = 0.96
 model_mix = "~94% GPT-6 Sol"
 effective_from = "2026-08-25"
 sources = ["inventivehq", "semianalysis"]
@@ -216,6 +239,7 @@ basis = "reported"
 confidence = "medium"
 n = 1
 cache_mix = "~96% cached input"
+cache_share = 0.96
 model_mix = "~94% GPT-6 Sol"
 effective_from = "2026-09-30"
 sources = ["inventivehq", "semianalysis"]
@@ -234,6 +258,7 @@ basis = "reported"
 confidence = "medium"
 n = 1
 cache_mix = "~96% cached input"
+cache_share = 0.96
 model_mix = "~94% GPT-6 Sol"
 effective_from = "2026-10-29"
 sources = ["inventivehq", "semianalysis", "openai-forum"]
@@ -251,6 +276,7 @@ high = 2000
 basis = "inferred"
 confidence = "low"
 cache_mix = "~96% cached input"
+cache_share = 0.96
 model_mix = "GPT-6 Sol"
 effective_from = "2026-10-29"
 sources = ["inventivehq"]
@@ -270,6 +296,7 @@ high = 400
 basis = "inferred"
 confidence = "low"
 cache_mix = "assumed ~75% cached context"
+cache_share = 0.75
 model_mix = "Gemini 3.1 Pro with Flash fallback"
 effective_from = "2026-05-01"
 sources = ["gemini-quotas"]
@@ -287,6 +314,7 @@ high = 530
 basis = "inferred"
 confidence = "very-low"
 cache_mix = "assumed ~75% cached context"
+cache_share = 0.75
 model_mix = "Gemini 3.1 Pro"
 effective_from = "2026-05-01"
 sources = ["gemini-quotas"]

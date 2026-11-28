@@ -4915,11 +4915,9 @@ impl UpstreamRequestHooks for ConnectionInjection {
         }
         let sink = self.accounts.usage.get();
         let holder = self.accounts.context.get();
-        if sink.is_none() && holder.is_none() {
-            return;
-        }
         let record = self.session.record();
-        let account = self.attempt_credential(detour).account_name().to_string();
+        let attempt = self.attempt_identity(detour);
+        let account = attempt.account.clone();
         let call = crate::mitm::llm_api_call_data_with(capture, request_body, response_body, None);
         let event = ah_llm_usage::usage_event(
             &ah_llm_usage::CapturedUsage {
@@ -4944,6 +4942,22 @@ impl UpstreamRequestHooks for ConnectionInjection {
             },
             ah_llm_usage::UsageSource::RemoteProxy,
         );
+        // M6c: the request's tokens per account, counted here, where its one
+        // usage record is made, never where the record is posted (a re-post
+        // is the same request); a proxy-made answer served no tokens. The
+        // record is read as the plan-cost oracle reads it, so both count the
+        // same tokens.
+        if !capture.local_answer {
+            let served = ah_llm_usage::usage_record(&event);
+            self.accounts.usage_metrics.record_served(
+                &attempt.agent,
+                &account,
+                served.usage.as_ref(),
+            );
+        }
+        if sink.is_none() && holder.is_none() {
+            return;
+        }
         // LRC-AREQ4: a `main` request that completed with usage is the one a
         // context breakdown describes; its body stays in this process's memory.
         if let Some(holder) = holder {

@@ -357,8 +357,11 @@ Gemini plans where priors exist and the account's plan tier maps to them. A
 class or mode with neither is left out. Each row gives the estimate, its basis
 (`prior`, `blended` or `measured`), its interval, the number of window
 observations behind it, whether its plan-tier mapping is assumed, and, on a
-`prior` row, that the prior is `unrescaled` to the account's cache mix
-([Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost)).
+`prior` row whose prior could not be rescaled to the account's cache mix (no
+meter weights fitted from the fleet's data yet, no cache share on its prior
+row, or no served request of the series), that it is `unrescaled`
+([Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost),
+"Mix rescale").
 Rationale: with all the operator's usage through Agent Harbor, the proxy
 measures what each plan delivers. Observed: `GET
 /api/v1/account-limits/plan-worth` and `ah account-limits plan-worth` list
@@ -1374,7 +1377,10 @@ defines. The listing has one row per account, model class and speed mode the ora
 series with a prior (the plan's rows, the classes and modes `[weights]` derives from them) and
 each series of the account's served traffic with usable window observations, whether or not it has
 a prior. It shows, per row: plan, model class, mode, price, monthly worth, worth per dollar,
-basis, interval, observation count, `assumed_tier` and `unrescaled`. It is served as `GET
+basis, interval, observation count, `assumed_tier` and `unrescaled`. A prior is rescaled to the
+account's cache mix with the window meter's weights per token kind, fitted offline from the fleet's
+Prometheus series and recorded in the priors file; a `prior` row whose prior is not rescaled is
+`unrescaled`. It is served as `GET
 /api/v1/account-limits/plan-worth` and printed by `ah account-limits plan-worth [--json]`
 ([CLI/account-limits.md](CLI/account-limits.md#ah-account-limits-plan-worth)). The server
 computes it from its own store and keeps each organization's listing for five minutes; the session

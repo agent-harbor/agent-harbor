@@ -11,6 +11,7 @@
 //! and the join with the stored window readings is the server's.
 
 use crate::live_usage::UsageRecord;
+use crate::mix_rescale::{RequestMix, request_mix};
 use crate::prices::{PriceTable, PricingModifiers};
 use crate::session_cost::request_cost;
 
@@ -67,6 +68,9 @@ pub struct ServedRequest {
     pub class: &'static str,
     /// `fast` or `standard`.
     pub mode: &'static str,
+    /// Its tokens by kind and their rates, which the prior's mix rescale
+    /// reads (`crate::mix_rescale`); `None` when the table has no rates for it.
+    pub mix: Option<RequestMix>,
 }
 
 /// The served request of one usage record: `None` when the record names no
@@ -85,6 +89,7 @@ pub fn served_request(record: &UsageRecord, table: &PriceTable) -> Option<Served
         usd,
         class,
         mode,
+        mix: request_mix(record, table),
     })
 }
 
