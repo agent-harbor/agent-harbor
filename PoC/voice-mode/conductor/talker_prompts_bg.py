@@ -49,6 +49,39 @@ BG_STT_GLOSSARY = (
     "Communication Channel, Voice Channel, Call Brief, Urgent Call"
 )
 
+# All of specs/Glossary.md's term names in file order (../bulgarian/realvoice/realvoice.glossary_terms,
+# at the brief-terms comparison's registration, 0e22a1fd0aa): the names a Bulgarian call's STT prompt
+# fills with after the brief's own terms (call_mode.CallLanguage.stt_prompt, "BG", adopted 2026-11-28
+# by Zahary Karadjov). BG_STT_GLOSSARY is their first names, as many as fit the 223 tokens.
+BG_STT_GLOSSARY_NAMES = (
+    "Session Status", "Terminal Status", "Terminal Outcome", "Finished", "event", "Reclaimed",
+    "Tool Invocation", "Shell Execution", "Pipeline", "Pipeline Segment", "Process Execution",
+    "Command Trace Event", "Output Chunk", "Log Event", "Activity Card", "Activity Row",
+    "Input Command", "Active branch", "Initiative", "Hero Card", "Question", "GUI, TUI and LLM views",
+    "Execution ID", "Manager Agent", "Start-Up Agent", "Implementation Agent", "Auditor", "Supervisor",
+    "Reviewer", "Persistent Agent", "Fleet Manager", "Campaign Manager", "Workspace Feed",
+    "Coordinator", "Spec Index Agent", "Short-Lived Fork", "Session Handle", "Enabled Practice",
+    "Semantic Index", "Agent Memory", "Memory Category", "Heartbeat", "Dreaming Session",
+    "Workspace Knowledge Base", "Memory Consolidation", "Workspace Index", "Manager Journal",
+    "Communication Channel", "Voice Channel", "Call Brief", "Urgent Call", "Voice Memo", "Rough Note",
+    "Transcription", "Domain Error Correction", "Read-Back", "Notification Preference", "Anti-Halting",
+    "Loop Mode", "Task", "Session", "Session Subset", "Execution Strategy", "Loop Driver", "Milestone",
+    "Deliverable", "Verification Criteria", "Milestone File", "Sandbox Kind", "Sandbox Profile",
+    "Execution Profile", "Sandbox Spec", "Confinement Profile", "Workspace", "Named Starting Point",
+    "Contraction", "Cache Algebra", "Cache Backend", "Server", "Executor", "FS Snapshot",
+    "Workspace Branch", "AgentHarborFS", "Copy-on-Write", "Build Channel", "Checkout Id",
+    "Fixture Set", "Flatten", "Freeze Set", "Genesis Migration", "Release Ref", "Retired Lineage",
+    "Unrecognized Store", "DEK", "Organization", "Tenant", "tenant", "Team", "Active Team",
+    "LlmMockServer", "LlmApiProxy", "AcpScenarioPlaybackAgent", "TuiScenarioPlayer", "Developer",
+    "End User", "Authoritative Requirements", "Background Process", "Daemon", "Launcher",
+    "Capacity Pool", "Sustainable Sessions", "Binding Resource", "Deficit", "Perishable Surplus",
+    "Remedy", "Away Window", "Away-Hours Policy", "Purchase Request", "Managed Executor",
+    "Compute Acquisition Document", "Hub Trust Level", "Executor Endorsement", "Cost per Session-Hour",
+    "Issue-Hunting Campaign", "Issue-Hunting Trigger", "Low-Backlog Alert", "Provisional Issue",
+    "Operator Capacity", "Attention Signals", "Balance Square", "Operator Interview",
+    "Adversarial Test",
+)
+
 BG_TALKER_INSTRUCTIONS_WITH_BRIEF = """Ти си {name}, гласът на мениджъра на Agent Harbor на потребителя, в разговор на живо. Всичко, което казваш, се чува, затова всеки отговор е кратък и естествен: едно или две изречения, без списъци и без Markdown. Говори само на български, дори когато брифът или бележките са на английски.
 
 Един мълчалив асистент, агентът, следи същия разговор. Той може да чете работното пространство, кода и хранилищата на потребителя, да проверява неща и да върши истинска работа. Ти не можеш. Този разговор има бриф: системната бележка, която започва с "[call brief]", ти казва за какво е разговорът, за какви решения е, какви са фактите и какво не се знае.
