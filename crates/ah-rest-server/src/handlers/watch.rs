@@ -464,10 +464,7 @@ async fn read_topic_card(
     );
     let awaits_input = match awaits_input {
         Some(known) => known,
-        None => {
-            crate::wait_state::copy_rows_into(state, std::iter::once(&mut session)).await;
-            session.activity.awaiting_input
-        }
+        None => crate::wait_state::awaits_input_of(state, session_id, session.status.clone()).await,
     };
     ah_rest_api_contract::SessionWatchCard {
         status: Some(session.status),
@@ -889,6 +886,191 @@ mod facts_tests {
         crate::handlers::sessions::require_tenant_session_row(&state, &tenant, other_id)
             .await
             .expect("the store has its row");
+    }
+
+    /// HHP-M6, the restart batch: a topic card's first read takes its wait
+    /// state from the read pool, so with every main connection of a file
+    /// database held (a restart's appends, folds and fills queue there) it
+    /// answers at once. Revert check: the read through `copy_rows_into`
+    /// (its status catch-up and its read on the main pool) waits them out.
+    ///
+    /// @tag ah-rest-server
+    /// @tag performance
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_topic_cards_first_read_takes_no_main_connection() {
+        let tmp = tempfile::tempdir().expect("a temporary directory");
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies");
+        let mut state = deps.into_state();
+        let url = format!("sqlite:{}", tmp.path().join("hub.sqlite").display());
+        state.db = Arc::new(
+            ah_local_db::Database::open(&url, &Default::default())
+                .await
+                .expect("a file database"),
+        );
+        state.session_store = Arc::new(crate::models::DatabaseSessionStore::new(Arc::clone(
+            &state.db,
+        )));
+        let topics = crate::active_session::ActiveSessions::new(Default::default());
+        let session_id = "hhp-m6-first-read";
+        let topic = topics.get_or_enter(session_id, || {
+            (
+                crate::active_session::ActiveSessionMeta::new(
+                    crate::active_session::tests::session(session_id, SessionStatus::Running),
+                ),
+                0,
+            )
+        });
+        let pool = state.db.pool().clone();
+        let mut held = Vec::new();
+        for _ in 0..pool.options().get_max_connections() {
+            held.push(pool.acquire().await.expect("a connection"));
+        }
+        let card = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            read_topic_card(&state, &topic, session_id, None),
+        )
+        .await
+        .expect("the first read takes no main connection");
+        assert_eq!(card.status, Some(SessionStatus::Running));
+        assert!(!card.awaits_input, "no wait row: not waiting");
+        drop(held);
+    }
+
+    /// HHP-M6, the restart batch: a by-id session route's middleware reads
+    /// (the session path reference, the team scope) come from the roster.
+    /// With every main connection held, a short-id path passes the path
+    /// middleware, and the scope allows an org-level session and a team's own
+    /// session and refuses another team's, from memory, as the store would.
+    /// Negative control: a session the roster does not hold waits for the
+    /// store.
+    ///
+    /// @tag ah-rest-server
+    /// @tag performance
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_held_sessions_route_passes_the_middleware_with_every_main_connection_held() {
+        use tower::ServiceExt as _;
+        const TEAM: &str = "22222222-2222-2222-2222-222222222222";
+        const OTHER_TEAM: &str = "33333333-3333-3333-3333-333333333333";
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies");
+        let mut state = deps.into_state();
+        state.session_store = Arc::new(crate::models::DatabaseSessionStore::new(Arc::clone(
+            &state.db,
+        )));
+        crate::roster::seed(&state).await;
+        let topics = state.session_store.active_sessions().expect("topics");
+        let write = |id: &str, team: Option<&str>| {
+            let mut row = crate::active_session::tests::session(id, SessionStatus::Running);
+            row.org_id = Some(ah_local_db::DEFAULT_TENANT_ID.to_string());
+            crate::roster::session_written(
+                &topics,
+                &row,
+                &Some(team.map(str::to_string)),
+                crate::roster::ManagerWrite::Unknown,
+            );
+        };
+        write("hhp-m6-org-session", None);
+        write("hhp-m6-team-session", Some(TEAM));
+        ah_local_db::test_insert_minimal_session_row(
+            state.db.pool(),
+            "hhp-m6-store-only",
+            ah_local_db::DEFAULT_TENANT_ID,
+        )
+        .await
+        .expect("a session row");
+
+        let pool = state.db.pool().clone();
+        let mut held = Vec::new();
+        for _ in 0..pool.options().get_max_connections() {
+            held.push(pool.acquire().await.expect("a connection"));
+        }
+        let bound = std::time::Duration::from_millis(100);
+
+        // The path reference: a short (non-UUID) id the roster holds.
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/sessions/:id/watch",
+                axum::routing::get(|Path(id): Path<String>| async move { id }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                crate::session_handles::resolve_session_path_reference,
+            ));
+        let response = tokio::time::timeout(
+            bound,
+            app.oneshot(
+                axum::http::Request::get("/api/v1/sessions/hhp-m6-org-session/watch")
+                    .body(axum::body::Body::empty())
+                    .expect("a request"),
+            ),
+        )
+        .await
+        .expect("through the path middleware with no connection")
+        .expect("a response");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // The team scope, from memory.
+        let principal = AuthenticatedTenantPrincipal {
+            user_id: None,
+            role: None,
+        };
+        let request_principal = crate::middleware::tenant::RequestPrincipal(None);
+        let team = |id: Option<&str>| {
+            ah_local_db::TeamContext::new(
+                TenantContext::default(),
+                id.map(|id| ah_local_db::TeamId::new(id).expect("a team id")),
+            )
+        };
+        let may = |ctx: ah_local_db::TeamContext, id: &'static str| {
+            let state = state.clone();
+            let principal = principal.clone();
+            let request_principal = request_principal.clone();
+            async move {
+                crate::handlers::sessions::caller_may_address_session(
+                    &state,
+                    &ctx,
+                    &principal,
+                    &request_principal,
+                    id,
+                )
+                .await
+            }
+        };
+        let answer = |ctx, id| {
+            let call = may(ctx, id);
+            async move {
+                tokio::time::timeout(bound, call)
+                    .await
+                    .expect("answered with no connection")
+                    .expect("an answer")
+            }
+        };
+        assert!(
+            answer(team(None), "hhp-m6-org-session").await,
+            "an org-level session"
+        );
+        assert!(
+            answer(team(Some(TEAM)), "hhp-m6-team-session").await,
+            "its team's own"
+        );
+        assert!(
+            !answer(team(Some(OTHER_TEAM)), "hhp-m6-team-session").await,
+            "another team's session is refused from memory"
+        );
+        assert!(
+            tokio::time::timeout(bound, may(team(None), "hhp-m6-store-only")).await.is_err(),
+            "a session the roster does not hold waits for the store"
+        );
+        drop(held);
     }
 
     #[tokio::test]

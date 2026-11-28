@@ -750,6 +750,16 @@ pub async fn resolve_session_path_reference(
         return next.run(req).await;
     };
     let tail = tail.to_string();
+    // HHP-M6: a session the roster holds under exactly this id resolves to
+    // it (an id that exists as given is never rewritten, `resolve_on`), with
+    // no read: a restart's batch of stream opens takes no connection here.
+    if crate::handlers::sessions::roster_holds_tenant_row(
+        &state,
+        &TenantContext::default(),
+        &reference,
+    ) {
+        return next.run(req).await;
+    }
     match resolve_reference(&state.db, &TenantContext::default(), &reference).await {
         Ok(SessionResolution::Found { session_id, .. }) if session_id != reference => {
             if rewrite_session_path(&mut req, &session_id, &tail) {

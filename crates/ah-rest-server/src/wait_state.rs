@@ -1037,6 +1037,47 @@ pub async fn copy_rows_into<'a>(
     copy_rows_from_pool_into(state.db.pool(), sessions).await;
 }
 
+/// Whether `session_id` waits for input, from its wait row alone, read on
+/// the read pool (HHP-M6: a watch card's first read, which must take no
+/// main-pool connection while a restart's appends, folds and fills queue
+/// there). `status` is the session's status as the caller holds it (the
+/// topic's). A row whose status has drifted from it is re-projected in
+/// memory with it (the projection the catch-up writes, [`set_status`], as
+/// [`drifted_waits_of`] does for the inbox) and caught up in the background
+/// ([`catch_up_in_background`]). No row, or a read that fails: not waiting.
+pub async fn awaits_input_of(
+    state: &crate::state::AppState,
+    session_id: &str,
+    status: SessionStatus,
+) -> bool {
+    let ids = [session_id.to_string()];
+    let record = match SessionWaitStateStore::get_many(state.db.read_pool(), &ids).await {
+        Ok(mut records) => records.pop(),
+        Err(error) => {
+            tracing::warn!(
+                session_id,
+                "reading a session's wait state failed: {error:#}"
+            );
+            return false;
+        }
+    };
+    let Some(record) = record else {
+        return false;
+    };
+    if record.status.as_deref() == Some(status.to_string().as_str()) {
+        return record.needs_input;
+    }
+    catch_up_in_background(state.db.pool(), ids.to_vec());
+    match WaitStateRow::from_record(&record) {
+        Ok(row) => match set_status(row, status) {
+            Some(row) => row.waiting.is_some(),
+            None => waiting_of(&record).is_some(),
+        },
+        // A fold this build cannot read: the row as it is stored.
+        Err(_) => record.needs_input,
+    }
+}
+
 /// [`copy_rows_into`] for a reader that holds the database's pool rather than
 /// the server state (the plugin `sessions.read` source,
 /// [`crate::plugin_sessions`]).

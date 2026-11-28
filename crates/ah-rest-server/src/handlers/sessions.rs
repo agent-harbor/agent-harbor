@@ -272,22 +272,32 @@ pub(crate) async fn caller_may_address_session(
     session_id: &str,
 ) -> ServerResult<bool> {
     let tenant_ctx = team_ctx.tenant();
-    let scope = state
-        .session_store
-        .session_team_scope_for_tenant(
-            session_id,
-            tenant_ctx.org_id().as_str(),
-            allow_unscoped_sessions(state),
-        )
-        .await
-        .map_err(|error| {
-            tracing::error!(
+    // HHP-M6: the roster holds the session's row in the caller's
+    // organization with its owning team: the scope with no read. A row it
+    // does not hold, or an owner it does not know, asks the store.
+    let held = state.session_store.active_sessions().and_then(|topics| {
+        crate::roster::session_for(&topics, session_id, tenant_ctx.org_id().as_str(), None)?;
+        crate::roster::team_of(&topics, session_id)
+    });
+    let scope = match held {
+        Some(team) => Some(team),
+        None => state
+            .session_store
+            .session_team_scope_for_tenant(
                 session_id,
-                error = %error,
-                "failed to resolve session team ownership"
-            );
-            ServerError::Internal("Session ownership authorization is unavailable".to_string())
-        })?;
+                tenant_ctx.org_id().as_str(),
+                allow_unscoped_sessions(state),
+            )
+            .await
+            .map_err(|error| {
+                tracing::error!(
+                    session_id,
+                    error = %error,
+                    "failed to resolve session team ownership"
+                );
+                ServerError::Internal("Session ownership authorization is unavailable".to_string())
+            })?,
+    };
 
     match scope {
         // A missing ordinary resource ends here. Allowing the handler to repeat
