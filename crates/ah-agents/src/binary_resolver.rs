@@ -958,6 +958,7 @@ mod tests {
             version
         );
         ah_test_process_tree::write_executable(path, script).expect("write codex stub");
+        warm_up_stub(path);
     }
 
     #[test]
@@ -1420,18 +1421,34 @@ exec node  "$basedir/../{package}/{entry}" "$@"
             pid_file.display()
         );
         ah_test_process_tree::write_executable(path, script).expect("write hung stub");
-        // Run it once, so the first-exec cost of a new file (macOS scans it
-        // before it runs, which can outlast a short probe limit) is not
-        // charged to the probe under test.
+        warm_up_stub(path);
+    }
+
+    /// Run a freshly written stub once, so the first-exec cost of a new file
+    /// is not charged to the bounded `--version` probe that the test is
+    /// measuring.
+    ///
+    /// CAREFUL: EVERY stub a test puts on `PATH` for a version-aware
+    /// resolution needs this, not only the one whose probe is meant to hang.
+    /// On macOS the first exec of a new file waits for the system to scan it,
+    /// and on a loaded host that scan outlasts
+    /// [`RESOLUTION_VERSION_PROBE_TIMEOUT`]. When it is the *working* stub
+    /// that is scanned, its probe is abandoned too, every candidate is ranked
+    /// "version unknown", and
+    /// [`resolve_latest_codex_on_path`]'s last resort -- `which` semantics,
+    /// the first entry on `PATH` -- returns the HUNG candidate. That is how
+    /// `codex_resolution_is_bounded_when_a_candidates_version_probe_hangs`
+    /// failed on m3 while the whole suite ran beside it: 11.484 s elapsed,
+    /// which is both probes spending their full budget, and the hung stub
+    /// resolved in place of the good one. The warm-up was already here for
+    /// the hung stub alone; the asymmetry was the bug.
+    fn warm_up_stub(path: &Path) {
         let status = std::process::Command::new(path)
             .arg("warm-up")
             .stdin(std::process::Stdio::null())
             .status()
-            .expect("run the stand-in once");
-        assert!(
-            status.success(),
-            "the stand-in's warm-up run failed: {status}"
-        );
+            .expect("run the stub once");
+        assert!(status.success(), "the stub's warm-up run failed: {status}");
     }
 
     #[cfg(unix)]

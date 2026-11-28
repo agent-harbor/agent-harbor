@@ -4496,6 +4496,235 @@ itself proof that the config parses and the filterset compiles.
    N of M", and a fix that lands in one of two copies of a loop looks, from
    the outside, exactly like a fix that did not work.
 
+* Draw 32 (=867ae1a9ba=): seven of ten, three new reds, and not one of them is the cell this draw was for
+
+  The draw that was supposed to measure the second copy of the replay loop
+  did not measure it. Both =Rust tests= shards died before step 25, where
+  the areq2 cell lives, so =tmux_areq2_view_first_content_under_1s_private_tmux=
+  has now run in exactly one of the last four draws (30 no, 31 no, 31's
+  re-run yes, 32 no).
+
+  | context                                    | verdict | where                            |
+  |--------------------------------------------+---------+----------------------------------|
+  | Build devshell \vert{} aarch64-darwin      | SUCCESS |                                  |
+  | Build devshell \vert{} x86_64-linux        | SUCCESS |                                  |
+  | Build package \vert{} aarch64-darwin       | SUCCESS |                                  |
+  | Deploy WebUI / deploy-site                 | SUCCESS |                                  |
+  | Deploy Website / deploy-site               | SUCCESS |                                  |
+  | lint                                       | SUCCESS |                                  |
+  | webui                                      | SUCCESS |                                  |
+  | *Build package \vert{} x86_64-linux*       | FAILURE | gpu-server-002, Attic push       |
+  | *Deploy Docs site / deploy-site*           | FAILURE | garm on gpu-server-001, guard    |
+  | *Rust tests*                               | FAILURE | one cell per shard, three total  |
+
+  =mergeable=MERGEABLE status=BLOCKED=.
+
+** Two of the three reds are the disk, and they are not a verdict on the change
+
+   =Deploy Docs site= says so itself, in the job's own words:
+
+   #+begin_quote
+   gpu-server-001: the runner pool zfs_root/root/var/lib/incus-storage has
+   12.0 GiB free (guard floor 13 GiB), so the host stopped this job, the
+   largest writer on the pool, before the disk filled. This is an
+   infrastructure failure, not a verdict on the change: re-run the job.
+   #+end_quote
+
+   =Build package | x86_64-linux= is the same cause wearing different
+   clothes. The package *built*; what failed was the push to Attic, three
+   attempts out of three, and the errors name store paths that stopped
+   existing underneath it:
+
+   #+begin_example
+   ❌ ...-agent-harbor-cli-internal: error sending request for url (.../upload-path)
+     3: Unknown C++ exception: error: path '//nix/store/cr49r2n1y1pxmwcvgxcb24fd3if9xvk2-agentharborfs-fuse-0.1.0' does not exist.
+   Error: Unknown C++ exception: error: path '/nix/store/qqm9dg7n0ikag2qpdl8ds3rarii8aqsq-agent-harbor' is not valid.
+   #+end_example
+
+   A store path that exists when the push is planned and is gone when the
+   push reaches it is a concurrent collection. That job ran on
+   *gpu-server-002*, and at the time of writing:
+
+   | host           | pool free              | guard floor |
+   |----------------+------------------------+-------------|
+   | gpu-server-001 | 45.2 GiB (86% / 89%)   | 13 GiB      |
+   | gpu-server-002 | *6.76 GiB* (95% / 99%) | 13 GiB      |
+
+   So gpu-server-001 has recovered on its own and the =Deploy Docs site=
+   re-run would now pass, while gpu-server-002 is below every floor it has
+   and will fail whatever lands on it. This is the third distinct way the
+   two gpu-servers' disks have taken a required context in four draws:
+   exit 78 at step 9 (draw 31), the host guard (draws 28, 32), and now a
+   collection racing a cache push (draw 32). Operator items (29), (30) and
+   (33) are the ask; item (34) below adds this one.
+
+   I did not free anything on either host, and I am not re-running those
+   two jobs: this commit starts draw 33 anyway, which runs all ten
+   contexts from scratch.
+
+** The third red is three test cells, in three crates this branch never touched
+
+   | shard           | runner                        | step                                   | cell                                                        | of     |
+   |-----------------+-------------------------------+----------------------------------------+-------------------------------------------------------------+--------|
+   | x86_64-linux    | gpu-server-001-agent-harbor-002 | 12 Run complete plugin-host package tests | =ah-plugin-host::command_supervisor command_supervisor_retires_tree_on_terminal_hangup= (2.440 s) | 1/169  |
+   | x86_64-linux    | gpu-server-001-agent-harbor-002 | 23 Run library-unit tests (shard 1/1)  | =ah-cli tool_probe::tests::a_hung_tool_is_unavailable_within_the_limit= (1.203 s) | 1/22144 |
+   | aarch64-darwin  | m3-agent-harbor-001           | 23 Run library-unit tests (shard 1/1)  | =ah-agents binary_resolver::tests::codex_resolution_is_bounded_when_a_candidates_version_probe_hangs= (11.484 s) | 1/21196 |
+
+   None of the three has failed in any of the 31 draws before this one, and
+   none of them is in =ah-recorder= or =ah-tui=, the only crates
+   =867ae1a9ba= changed. Three first-time failures in one draw, in three
+   unrelated crates, on the two hosts whose disks were simultaneously
+   taking two other required contexts, is not three regressions. It is one
+   host condition surfacing three latent defects -- and all three are
+   *real defects in the tests*, each of which I could name without
+   guessing. Each is fixed in the commit that carries this section.
+
+*** =a_hung_tool_is_unavailable_within_the_limit=: the shim is killed before it can record what it started
+
+    The shim was =sleep 600 & echo $! > FILE; wait=, and the probe under
+    test abandons it at *300 ms* -- whatever it is doing. Recording the pid
+    is a second step, *after* the fork. Killed in the window between the
+    two, the payload exists and is unrecorded, and the test's very next act
+    is an unconditional read of a file that will now never be written. That
+    is exactly how it failed:
+
+    #+begin_example
+    panicked at crates/ah-cli/src/tool_probe.rs:82:14:
+    the shim recorded its payload: Os { code: 2, kind: NotFound, message: "No such file or directory" }
+    #+end_example
+
+    The fix makes the *payload* record its own pid, as its first act, before
+    it =exec=s the sleep -- =sh -c 'echo $$ > FILE; exec sleep 600' & wait=.
+    The record is then in place whatever happens to its parent, which is
+    what makes the bounded wait that replaces the bare read sound. Note
+    which way round that is: waiting longer on the old shim would not have
+    helped, because the file was never going to appear.
+
+*** =codex_resolution_is_bounded_when_a_candidates_version_probe_hangs=: the fixture warms up one stub of two
+
+    =write_hung_version_executable= runs its stub once before the test, and
+    says why:
+
+    #+begin_quote
+    Run it once, so the first-exec cost of a new file (macOS scans it before
+    it runs, which can outlast a short probe limit) is not charged to the
+    probe under test.
+    #+end_quote
+
+    =write_codex_executable= -- the *good* stub, the one that must win --
+    does not. Measured on an idle m3, twelve freshly written =/bin/sh=
+    stubs, each exec'd twice:
+
+    | exec   | mean    | max     |
+    |--------+---------+---------|
+    | first  | 162.0 ms | 292.2 ms |
+    | second |   5.6 ms |  11.0 ms |
+
+    A ~29x penalty, charged only to the first exec of a new file, on an
+    *idle* machine. On a host running 21196 cells beside it, that scan
+    outlasted =RESOLUTION_VERSION_PROBE_TIMEOUT= (5 s). Then the chain is
+    forced:
+
+    1. the hung stub's probe is killed at 5 s -> version unknown;
+    2. the good stub's probe is killed at 5 s too -> version unknown;
+    3. =select_best_version_index= skips every candidate whose version is
+       unknown, so it chooses nothing;
+    4. =resolve_latest_codex_on_path= falls through to its last resort --
+       =which= semantics, the first entry on =PATH= -- which is *the hung
+       candidate*.
+
+    The elapsed time is the fingerprint: *11.484 s* is both probes spending
+    their full budget. Had the good probe answered, resolution would have
+    taken ~5 s and picked it.
+
+    The fix warms up both stubs, through one shared helper with the comment
+    on it, so the asymmetry cannot come back.
+
+    The verification confirms the arithmetic as well as the outcome. Six
+    consecutive runs of the patched cell on m3 took *5.75-5.94 s* -- the
+    hung probe's full 5 s budget plus a good probe that now answers in
+    milliseconds -- against the *11.484 s* of the failure. The cell is not
+    merely passing; it is passing for the reason the diagnosis predicted,
+    with the second budget no longer being spent.
+
+**** A product behaviour this exposes, which I did NOT change here
+
+     Step 4 above is the resolver's own design: when no candidate's version
+     is known, =PATH= order decides. That hands the win to a hung install,
+     which is the exact outcome the surrounding comments say the
+     version-aware path exists to prevent, and the test's own doc string
+     says must not happen ("the candidate whose version is known is
+     chosen"). A resolver that ranked "answered, unparseable version" above
+     "did not answer at all" would be correct where this one is not.
+
+     I have not made that change. It is product behaviour, not CI
+     stabilisation, and the scope question of what this promotion branch
+     may carry is still open with the operator -- see the open questions.
+     It is recorded here as item (35).
+
+*** =command_supervisor_retires_tree_on_terminal_hangup=: the diagnosis was written to a file CI throws away
+
+    This cell cannot be run on m3 at all -- =command_supervisor.rs= is
+    =#![cfg(target_os = "linux")]=, the same wall areq2 sits behind. And
+    what CI reported of it was:
+
+    #+begin_example
+    panicked at crates/ah-plugin-host/tests/command_supervisor.rs:548:5:
+    log=/var/lib/github-runner-work/agent-harbor-002//.cache/ah/cargo-target/28263008dde3237e/tmp/command-supervisor/hangup-quNIua.log
+    #+end_example
+
+    That is the whole message. The test captures its Python driver's output,
+    writes it under =CARGO_TARGET_TMPDIR=, and names only the path -- which
+    is on the runner, is never collected as an artifact, and was gone
+    before anyone could read it. A required-gate failure was therefore
+    undiagnosable for reasons that have nothing to do with the failure.
+
+    The fix keeps writing the file *and* puts the captured stdout/stderr
+    (last 40 lines of each) in the assertion message, through one
+    =diagnosis()= helper used by the three assertions in that file whose
+    message was previously a bare path. This is the same family as the ~70
+    deferred =std::env::temp_dir()= sites, but here it actively blocked a
+    diagnosis, so it is fixed now rather than deferred.
+
+    What failed inside the test I can only narrow, not name. It failed at
+    *2.440 s*, and the driver's two deadlines are 5 s (agent readiness) and
+    a further 6 s (the hangup being acted on), so neither timed out: it is
+    one of the two post-conditions, which fail the instant they are
+    evaluated. The likelier of the two is
+
+    #+begin_example
+    for survivor in pids():
+        assert not os.path.exists('/proc/%d' % survivor), ('survivor', survivor)
+    #+end_example
+
+    because the detached grandchild it checks is =setsid=-ed with no parent
+    waiting on it, so between the =SIGKILL= that retires it and the moment
+    the kernel reaps it, =/proc/<pid>= still exists -- a zombie reads as a
+    survivor. That is a hypothesis, flagged as one. It is deliberately not
+    acted on: with the fix above, the next occurrence will print the
+    driver's own =('survivor', pid)= tuple or the status mismatch, and say
+    which it was instead of letting me guess.
+
+** A measurement of mine that went wrong again, the same way as before
+
+   I started a six-iteration local repro of the =binary_resolver= cell and
+   then edited =binary_resolver.rs= while it was still building. That is
+   the same error I made with the "before" run earlier in this campaign,
+   and it has the same consequence: the run was measuring the patched code,
+   not the code that failed. I stopped it rather than read it.
+
+   What replaced it is better than what I lost, and worth saying why. A
+   local repro of this cell was never going to show the defect: the
+   mechanism needs a saturated host, and on an idle m3 the unpatched test
+   passes. So the measurement that matters is not "does it fail here" but
+   "is the first-exec penalty real and first-exec-only", which is the
+   29x table above and is independent of the test entirely. The clean run
+   of the patched code is verification, and is labelled as that.
+
+   The lesson is the one already recorded, now with a second instance: do
+   not touch the tree while something is measuring it. The honest version
+   of this campaign's record includes both times I did.
+
 * The open questions of this campaign, and who can answer each
 
   Everything below needs a decision or an action *outside* this repository.
@@ -4505,7 +4734,7 @@ itself proof that the config parses and the filterset compiles.
 
   | # | the question | who | status |
   |---+--------------+-----+--------|
-  | (1) | the TMUX-AREQ2 question, which draw 29 turned from a spec question into a product defect | *fixed in BOTH copies, awaiting a draw* | *draw 31's re-run, 2026-11-28*: the cell finally ran and failed at *5.824524404 s*, with the =serve_follower= fix already in the branch. It never ran that fix: =ah session view --server= attaches to the runner's session socket, served by a *second, independent copy of the same replay loop* in =ah-tui/src/record.rs=, which had the =try_recv= race verbatim and was missed. The cell's own artifact names that copy (=record.rs:9923=, =record.rs:10036=). Both views lost the flip this time -- 4.313 s and 5.244 s of daemon silence between the follower being wired and the grid being sized -- and the =ResizeSequencer= named in draw 29 as the likely mechanism *is* the mechanism, behaving as specified: it was handed the retained start, whose recorded =Resize= sits at the backlog tail. Ported the same wait into =record.rs=, made =FIRST_FRAME_GRACE= =pub= so the two loops share the number, and pinned it with =ah-tui='s =session_socket_tests::every_viewer_that_asks_the_session_socket_for_the_screen_is_started_from_it= (600-frame recording, =Resize= at the tail, 40 screen requests, each one's first =BacklogFloor= read off the wire). Also corrected =second_attach_first_paint.rs='s module comment, which still said the recorder side was "ruled out" while its own tests asserted the opposite. /Earlier, and still true of the first copy:/ the budget is reachable as written and must NOT be relaxed -- the cell's own warm view painted in *0.075 s* (draw 26) and *0.472 s* (draw 29) on the hosts said to be too slow for it, beside measured views of the same session in the same second taking 3.839 s and 12.293 s. The cause is a race in =serve_follower=, not a host and not the spec: the writer consulted the screen-request swap with =try_recv= before each replayed frame, so whether it pre-empted the replay depended on whether the reader future of the same task had been polled. =crates/ah-recorder/tests/second_attach_first_paint.rs= puts a number on it -- *19 of 40* followers that asked for the screen were started from the recording instead, 47%, in-process on an idle host, and 9 of 20 at a slow drain rate. Losing costs seconds because the recorded =Resize= sits at the backlog's TAIL once any earlier viewer has attached, so the grid cannot be sized until every byte of the recording has arrived: first paint growing with recording length, which AREQ2 forbids by name. Fixed by having the writer wait for the reader's first turn (=FIRST_FRAME_GRACE=, 100 ms, reachable only by a follower that says nothing); 0 of 40 and 0 of 20 after. Two readings of mine that this corrects are recorded in draw 29's section: it is not a first-versus-second asymmetry (every attach flips the same coin; I generalised from =n=2=), and the recorder side is not exonerated (I wrote that after two green runs; the next run disagreed) |
+  | (1) | the TMUX-AREQ2 question, which draw 29 turned from a spec question into a product defect | *fixed in BOTH copies, still awaiting a draw that runs the cell* | *draw 32 did not measure it, 2026-11-28*: both =Rust tests= shards failed at or before step 23 (the areq2 cell is in step 25), so the second copy's fix is still unmeasured by CI. The cell has now run in one of the last four draws. The three cells that stopped draw 32 are each a test defect of their own, fixed in the same commit as this line -- see draw 32's section. /Previously:/ *draw 31's re-run, 2026-11-28*: the cell finally ran and failed at *5.824524404 s*, with the =serve_follower= fix already in the branch. It never ran that fix: =ah session view --server= attaches to the runner's session socket, served by a *second, independent copy of the same replay loop* in =ah-tui/src/record.rs=, which had the =try_recv= race verbatim and was missed. The cell's own artifact names that copy (=record.rs:9923=, =record.rs:10036=). Both views lost the flip this time -- 4.313 s and 5.244 s of daemon silence between the follower being wired and the grid being sized -- and the =ResizeSequencer= named in draw 29 as the likely mechanism *is* the mechanism, behaving as specified: it was handed the retained start, whose recorded =Resize= sits at the backlog tail. Ported the same wait into =record.rs=, made =FIRST_FRAME_GRACE= =pub= so the two loops share the number, and pinned it with =ah-tui='s =session_socket_tests::every_viewer_that_asks_the_session_socket_for_the_screen_is_started_from_it= (600-frame recording, =Resize= at the tail, 40 screen requests, each one's first =BacklogFloor= read off the wire). Also corrected =second_attach_first_paint.rs='s module comment, which still said the recorder side was "ruled out" while its own tests asserted the opposite. /Earlier, and still true of the first copy:/ the budget is reachable as written and must NOT be relaxed -- the cell's own warm view painted in *0.075 s* (draw 26) and *0.472 s* (draw 29) on the hosts said to be too slow for it, beside measured views of the same session in the same second taking 3.839 s and 12.293 s. The cause is a race in =serve_follower=, not a host and not the spec: the writer consulted the screen-request swap with =try_recv= before each replayed frame, so whether it pre-empted the replay depended on whether the reader future of the same task had been polled. =crates/ah-recorder/tests/second_attach_first_paint.rs= puts a number on it -- *19 of 40* followers that asked for the screen were started from the recording instead, 47%, in-process on an idle host, and 9 of 20 at a slow drain rate. Losing costs seconds because the recorded =Resize= sits at the backlog's TAIL once any earlier viewer has attached, so the grid cannot be sized until every byte of the recording has arrived: first paint growing with recording length, which AREQ2 forbids by name. Fixed by having the writer wait for the reader's first turn (=FIRST_FRAME_GRACE=, 100 ms, reachable only by a follower that says nothing); 0 of 40 and 0 of 20 after. Two readings of mine that this corrects are recorded in draw 29's section: it is not a first-versus-second asymmetry (every attach flips the same coin; I generalised from =n=2=), and the recorder side is not exonerated (I wrote that after two green runs; the next run disagreed) |
   | (2) | step 23's budget fragility, as a campaign of its own | later | recorded |
   | (3) | the areq3 trade-off, which has a veto point | spec | open |
   | (4) | whether commitlint should be enforced | operator | open |
@@ -4533,6 +4762,10 @@ itself proof that the config parses and the filterset compiles.
   | (30) | the linux test leg is a *coin flip between a host with room and a host without it*: gpu-server-001 had 185 GiB free at the moment gpu-server-002 had 19 GiB, and both carry the same =[self-hosted, linux, x64]= labels | operator | new, draw 31. Draw 30's leg landed on 001 and ran; draw 31's landed on 002 and refused. The single-job re-run was taken for this reason and did land on 001 -- *confirmed*: it had 185 GiB, the pre-flight passed, and the shard ran to the end, which is how draw 31 finally measured areq2 at all. The leg's outcome is therefore decided by dispatch, not by the branch: the same head failed at step 9 on one member and ran 22143 cells on the other, 6 hours apart. A floor the pool cannot meet on every member makes the gate's verdict depend on scheduling, which is why draws disagree with each other |
   | (31) | =repro exec= on the Windows runner prepares the dev environment and then *hangs*: =repro dev-env: ready in 1251.1s= and then no output for ~62 minutes to the 90-minute action bound, with the witness *stdout* at *0 bytes* and the extractor artifact empty (=bytes read: 0=, =repro debug artifact: error: truncated string=) | operator | new, and *not a blocker*: =test-rust-windows= (=ci.yml:2154=) is in no job's =needs=, so it never reaches the required =Rust tests= aggregate (=ci.yml:1406=). It has failed this way in every draw that reached a verdict since 2026-11-23 -- 25, 29, 30, 31, always the same step at the same bound -- so it is a standing defect in the Windows dev-environment path, filed here so it is not rediscovered as a phantom cause of the gate |
   | (32) | =Deploy Docs site= built cleanly and then =Deploy Docs site to Cloudflare Pages= ran 60 minutes to the job bound and was cancelled | operator | new, draw 31. Unrelated to draw 30's loss of the same context (the incus pool guard killing =yarn install= on another host), so this one required context has now been taken by two different infrastructure faults in two consecutive draws. Both cleared by single-job re-runs; neither is a verdict on the change. *Cleared on the first single-job re-run* (6 minutes), as draw 30's loss of the same context did: twice now this required context has been taken by infrastructure and recovered on one retry, so it is a flake in a service this branch does not own |
+  | (33) | =home-pc= has *16.2 TiB free on an empty =storage= pool* while its =rpool= is at *97 % (163 GiB free of 6.09 TiB)*, and the build caches are all on =rpool= (=rpool/nixos/var/lib= 2.11 TiB, =rpool/userdata/home/zahary= 3.19 TiB) | operator | new, 2026-11-28. Found while looking for a linux host on which to measure the areq2 cell end to end independently of CI's host lottery: I did not build there, because starting a tens-of-GiB debug build on a 97 %-full ZFS pool on the operator's own workstation is the same unilateral call I declined on =gpu-server-002=. The point is not a request for a cleanup: =storage= is 0 % used, so pointing the cargo-target root (or a dedicated build dataset) at it would give this host effectively unbounded build room and take =rpool= out of the danger band at the same time. Three fleet hosts are now near-full on the dataset that holds their build caches -- (29) =gpu-server-002= at 97 %, (24)/(18) m3, and this -- and this is the one where the free space already exists and is merely in the wrong pool |
+| (34) | =gpu-server-002= has crossed from *refusing* jobs to *breaking* them: a Nix collection removed store paths underneath an Attic push that was already running | operator | new, draw 32, and an escalation of (29). =Build package \vert{} x86_64-linux= *built successfully* and then lost the push three attempts out of three, with errors that name paths which stopped existing mid-flight -- =path '//nix/store/cr49r2n1y1pxmwcvgxcb24fd3if9xvk2-agentharborfs-fuse-0.1.0' does not exist= and =path '/nix/store/qqm9dg7n0ikag2qpdl8ds3rarii8aqsq-agent-harbor' is not valid=. A store path present when a push is planned and absent when the push reaches it is a collector running concurrently with the job, which is what a host does when it is out of room: the pool was at *6.76 GiB free (95 % / 99 %)* when sampled after the draw. This is the third distinct way the two gpu-servers' disks have taken a required context in four draws -- exit 78 at the pre-flight (draw 31), the incus pool guard (draws 28 and 32), and now a collection racing a cache push -- and the first that produces a red *after* the work succeeded. Note the asymmetry with its twin: =gpu-server-001= recovered to 45.2 GiB on its own in the same window, so (30)'s coin flip now decides whether a draw is merely slow or actively destroyed. Nothing was freed on either host |
+| (35) | =resolve_latest_codex_on_path='s last resort prefers =PATH= order, which hands the win to an install whose =--version= never answers | product, next promotion | new, draw 32, found while fixing the test that exposed it. When no candidate's version is known -- which happens the moment every candidate's bounded probe is abandoned, as it did on m3 -- =select_best_version_index= chooses nothing and the resolver falls through to =which= semantics, the first entry on =PATH=. If the hung install is first, it wins; the working one beside it is never preferred. That is the exact outcome the version-aware path exists to prevent, and the exact outcome its test's doc string forbids ("the candidate whose version is known is chosen"). Ranking "answered, but no parseable version" above "did not answer at all" would fix it. *I did not make that change*: it is product behaviour on a branch whose scope is already an open question with the operator, and the gate is cleared by the fixture fix instead. The test defect that exposed it (one of two stubs warmed up, a ~29x first-exec penalty on macOS) is fixed in this commit |
+| (36) | one flaky cell out of 22144 in step 23 hides every integration suite behind it, including the only cell that measures (1) | operator / repository | new, and it is what two of the last three draws actually cost. The linux shard runs step 23 (=Run library-unit tests=, 22144 cells) before step 24 and step 25 (=Run Linux ah-cli integration suites=), and a failing step aborts the job -- so *any* single red cell in step 23 means steps 24 and 25 do not run at all. Draw 30 lost the areq2 measurement that way, and draw 32 lost it again, each time to an unrelated one-cell failure. The cell that decides this campaign is therefore gated on 22144 unrelated cells all passing first. Two repository-side shapes would fix it and I can write either on request: run the integration suites in their own job (so the two verdicts are independent), or keep the order and let step 23's failure be recorded without aborting the job, with the aggregate still red. I have not chosen between them unprompted because both change what a red =Rust tests= means, which is the gate's semantics rather than its plumbing. Draw 32's own step list shows the workflow *already* makes this choice selectively, which is why the change is small: step 12 failed and skipped steps 13-18, yet steps 19-23 ran anyway, so some steps are guarded to survive an earlier failure and some are not. Steps 24 and 25 are in the second group -- both read =skipped= in that job. Related to (2), but distinct: (2) is about step 23's own budget, this is about everything downstream of it being invisible when it fails |
 
   Two findings of this campaign are deliberately left for their own work,
   with their evidence above: the ~70 sites that write per-test logs to
@@ -4582,12 +4815,45 @@ itself proof that the config parses and the filterset compiles.
   version of that sentence is that the defect was always there and three
   draws of host trouble kept it hidden.
 
+  Draw 32 then did the same thing again, one layer out. It carried the
+  second copy's fix and *did not measure it*: both shards failed at or
+  before step 23, so step 25 -- where the areq2 cell lives -- never ran.
+  The cell has now been executed in exactly one of the last four draws.
+
+  What stopped draw 32 is worth separating into its two halves, because
+  they want different things. Two of its three reds were the disk: the
+  incus pool guard took =Deploy Docs site= at 12.0 GiB against a 13 GiB
+  floor, and =Build package | x86_64-linux= *built successfully* and then
+  lost its Attic push to store paths being collected underneath it on a
+  host with 6.76 GiB free. That second one is new in kind -- item (34) --
+  and it is the first time this campaign has seen a required context go red
+  *after* the work it measures had succeeded.
+
+  The third red was three test cells, one per shard plus one in the
+  plugin-host step, none of which had failed in any of the 31 draws before
+  it and none of which is in a crate this branch has touched. That pattern
+  is not three regressions; it is one host condition surfacing three latent
+  defects. And all three turned out to be defects in the *tests*, each
+  nameable without guessing: a shim killed at a 300 ms limit before it
+  could record the payload the test then reads unconditionally; a fixture
+  that warms up one of its two stubs, leaving the other to pay macOS's
+  first-exec scan -- measured here at ~29x, 162 ms against 5.6 ms on an
+  *idle* m3 -- inside a 5 s probe budget, after which =PATH= order hands
+  the resolution to the candidate that is supposed to lose; and an
+  assertion whose entire diagnosis was written to a file on the runner that
+  CI never collects. All three are fixed in the commit that carries this
+  section, the third by making the failure carry its own evidence next
+  time.
+
   So where this stands now: the second copy is fixed and pinned by a test
-  against the real socket, every required context has been green in some
-  draw and nine of ten together in draws 29, 30 and 31's re-run, and what
-  remains between this branch and =dev= is one draw that gets as far as
-  step 25 on a host with disk. The capacity ask (23)/(24)/(26)/(29)/(30) is
-  still the operator's, and it is still the thing that decides how many
-  draws that takes -- draw 31 did not fail slowly, it failed before it
-  began, and its re-run only succeeded in measuring anything because it was
-  dispatched to the other host.
+  against the real socket but still unmeasured by CI, three further test
+  defects are fixed, every required context has been green in some draw and
+  nine of ten together in draws 29, 30 and 31's re-run, and what remains
+  between this branch and =dev= is one draw that gets as far as step 25 on
+  a host with disk. The capacity ask
+  (23)/(24)/(26)/(29)/(30)/(33)/(34) is still the operator's, and it is
+  still the thing that decides how many draws that takes. Four draws have
+  now been spent on it: 30 skipped the cell, 31 never started a test, 31's
+  re-run measured it and named the defect, and 32 was stopped by two disks
+  and three tests before it could check the fix. Not one of those four
+  draws disagreed with the change under test.
