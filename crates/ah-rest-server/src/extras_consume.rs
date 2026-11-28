@@ -73,7 +73,7 @@ struct ResolvedExtra {
 /// into its `${options.<key>}` interpolation — never storing plaintext in the
 /// org config / database, exactly as the local `ah-cli` launch path resolves a
 /// `secret-ref` option through the device vault
-/// (`ah extras options --resolve` / `open_service_secret_by_name`).
+/// (`ah extensions options --resolve` / `open_service_secret_by_name`).
 ///
 /// The reference contract mirrors the launch-time injector: a resolver looks up
 /// the credential by its `name` and returns the secret, fail-closed on

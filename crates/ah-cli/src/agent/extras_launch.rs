@@ -69,7 +69,7 @@ use crate::extras_resolve::{
 
 // The on-disk Extra store (the `ExtraStore` trait + `DirExtraStore`) and the
 // `name[@version]` identity helper now live in `ah_extras::store` so the launch
-// path, the `ah extras` CLI, and the REST server share one store contract.
+// path, the `ah extensions` CLI, and the REST server share one store contract.
 use ah_extras::floor::clamp_untrusted_enablement_keys;
 use ah_extras::store::ref_name;
 pub use ah_extras::store::{DirExtraStore, ExtraStore};
@@ -146,7 +146,7 @@ pub fn resolve_launch_extras(
     //    may carry an inline per-task option override
     //    (`name[@version][:key=value…]`, EX13); strip it to the bare
     //    `name[@version]` reference for set resolution. The option overrides
-    //    themselves layer at materialization (the `ah extras options` resolve
+    //    themselves layer at materialization (the `ah extensions options` resolve
     //    view demonstrates the full stored+per-task+defaults+secret-ref layering;
     //    threading them into the local-executor `translate` seam rides the same
     //    EX12 follow-up that rewires these array-model callers).
@@ -167,7 +167,7 @@ pub fn resolve_launch_extras(
         let dir = store.extra_dir(&name).ok_or_else(|| {
             anyhow!(
                 "refusing to launch: Extra '{reference}' is not available (no source directory \
-                 found); add it with `ah extras add --from <dir>` (fail-closed, no credentials \
+                 found); add it with `ah extensions add --from <dir>` (fail-closed, no credentials \
                  injected)"
             )
         })?;
@@ -410,7 +410,7 @@ pub fn resolve_launch_enablement(
         let dir = store.extra_dir(&name).ok_or_else(|| {
             anyhow!(
                 "refusing to launch: Extra '{reference}' is not available (no source directory \
-                 found); add it with `ah extras add --from <dir>` (fail-closed, no credentials \
+                 found); add it with `ah extensions add --from <dir>` (fail-closed, no credentials \
                  injected)"
             )
         })?;
@@ -4283,7 +4283,7 @@ command = "/usr/bin/tool"
 
     /// D4 full chain: a Marketplace-side revocation is enforced at LAUNCH after an
     /// install propagates it to the local launch revocation list — with no
-    /// separate `ah extras revoke`. Publish demo@1.0.0 + demo@2.0.0 to a hermetic
+    /// separate `ah extensions revoke`. Publish demo@1.0.0 + demo@2.0.0 to a hermetic
     /// registry, revoke the OLD demo@1.0.0 in the registry, then install the
     /// non-revoked demo@2.0.0 (a genuine install, not blocked by `fetch_verified`).
     /// The install propagates the registry's demo@1.0.0 revocation into the local
@@ -4356,7 +4356,7 @@ command = "/usr/bin/tool"
 
         // Launch check: a local store still holding the revoked demo@1.0.0 build is
         // REFUSED fail-closed by the propagated revocation — with no separate
-        // `ah extras revoke`. (The launch-time store is arranged to hold the 1.0.0
+        // `ah extensions revoke`. (The launch-time store is arranged to hold the 1.0.0
         // build: the real case this defends — a previously-installed compromised
         // version the Marketplace has since revoked.)
         let launch_store_root = temp.path().join("launch-store");

@@ -2,7 +2,7 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: Apache-2.0
  *
- * EX17 — the per-scope default editors (`GET/PUT /api/v1/extras/defaults`) and
+ * EX17 — the per-scope default editors (`GET/PUT /api/v1/extensions/defaults`) and
  * the general config reload (`POST /api/v1/config/reload`, marketplace subsystem)
  * round-trip through the REST client: reading a scope's enabled set + effective
  * union, writing add/remove with structured option overrides at a scope, and
@@ -59,7 +59,7 @@ describe('verify_extras_defaults_and_reload_round_trip', () => {
     expect(response.enabled[1]?.state).toBe('disabled');
     const [url, init] = fetchMock.mock.calls[0]!;
     expect(url).toBe(
-      'http://localhost:8080/api/v1/extras/defaults?scope=workspace&workspaceId=ws_01J9Z3K7Q8M2N4P6R8S0T2V4W6',
+      'http://localhost:8080/api/v1/extensions/defaults?scope=workspace&workspaceId=ws_01J9Z3K7Q8M2N4P6R8S0T2V4W6',
     );
     expect((init as RequestInit).method).toBeUndefined();
   });
@@ -83,7 +83,7 @@ describe('verify_extras_defaults_and_reload_round_trip', () => {
 
     expect(response).toEqual(body);
     const [url, init] = fetchMock.mock.calls[0]!;
-    expect(url).toBe('http://localhost:8080/api/v1/extras/defaults');
+    expect(url).toBe('http://localhost:8080/api/v1/extensions/defaults');
     expect((init as RequestInit).method).toBe('PUT');
     // The write carries the scope, the structured option override, and the removal.
     expect(JSON.parse((init as RequestInit).body as string)).toEqual(request);

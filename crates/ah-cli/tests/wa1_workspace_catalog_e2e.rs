@@ -1612,7 +1612,7 @@ fn workspace_with(files: &[(&str, &str)]) -> WorkspaceFixture {
 }
 
 /// Real server and CLI. A DB workspace value set through the configuration API
-/// (`PUT /api/v1/extras/defaults` at the workspace scope, keyed by the
+/// (`PUT /api/v1/extensions/defaults` at the workspace scope, keyed by the
 /// workspace's identity) appears in a session's resolved configuration
 /// (`GET /api/v1/sessions/{id}/configuration`, the resolution the server's
 /// Extensions consumption reads) and in `ah config --explain` with its

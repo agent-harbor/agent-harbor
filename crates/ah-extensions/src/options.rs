@@ -7,7 +7,7 @@
 //! per-task Extra addition that MAY carry an inline option-override map layered
 //! over the resolved scope options for that one task (EX12 override layering).
 //!
-//! It lives in `ah_extras` so the CLI launch path and the `ah extras options`
+//! It lives in `ah_extras` so the CLI launch path and the `ah extensions options`
 //! resolve view share one definition of the selector grammar; the REST server
 //! consumes the equivalent structured `ExtrasRequest.with` selector directly.
 

@@ -5,7 +5,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * Client-side Marketplace browser: fetches the published-Extra catalog from the
- * Agent Harbor REST server (`GET /api/v1/marketplace/extras`) and renders the
+ * Agent Harbor REST server (`GET /api/v1/marketplace/extensions`) and renders the
  * search box + capability-review catalog. This app is a static export, so the
  * data is fetched in the browser rather than server-side. The presentational
  * rendering lives in the framework-agnostic `MarketplaceCatalog` so it can be

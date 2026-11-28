@@ -93,7 +93,7 @@ impl ExtraDefaultsScope {
     }
 
     /// The shared REST-client scope enum (`org|team|workspace|repo`) this picker
-    /// tier maps to for the `GET`/`PUT /api/v1/extras/defaults` seam.
+    /// tier maps to for the `GET`/`PUT /api/v1/extensions/defaults` seam.
     pub fn to_rest(&self) -> ExtraOptionsScope {
         match self {
             ExtraDefaultsScope::Org => ExtraOptionsScope::Org,
@@ -379,7 +379,7 @@ impl ExtrasApi for ah_rest_client::RestClient {
     }
 }
 
-/// The structured add/remove edit set a `PUT /api/v1/extras/defaults` takes,
+/// The structured add/remove edit set a `PUT /api/v1/extensions/defaults` takes,
 /// reconstructed from the accumulated fragment-key projection. This is the Extras
 /// analog of `team_management::TeamIntent` — the discrete async action the loop
 /// drains and performs.

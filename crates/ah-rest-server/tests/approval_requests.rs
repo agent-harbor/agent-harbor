@@ -3674,7 +3674,7 @@ async fn org_set_history_keeps_earlier_versions() {
     }
 }
 
-/// `POST /api/v1/extras/publish` takes an Extension declaring site packs
+/// `POST /api/v1/extensions/publish` takes an Extension declaring site packs
 /// through the same gates: outward it is refused until reviewed and approved
 /// and the registry receives nothing; the generic publish never writes it.
 #[tokio::test]

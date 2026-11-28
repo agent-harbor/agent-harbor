@@ -27,7 +27,7 @@
 //! [`crate::Extra::is_privileged`]; this module consumes it through an injected
 //! classifier so it need not itself load Extras.
 //!
-//! Shared by the `ah extras` CLI, the launch path, and the REST server so the
+//! Shared by the `ah extensions` CLI, the launch path, and the REST server so the
 //! security-critical floor has one definition.
 //!
 //! See `specs/Extensions.md` §"Layering, Defaults & Per-Task Overrides" and
@@ -51,7 +51,7 @@ pub const EXTENSIONS_DEFAULT_KEY: &str = "extensions.default";
 /// and `--without` removal. Falls back to the trimmed raw string when the
 /// reference does not parse (so a malformed ref is still comparable).
 ///
-/// Shared with the `ah extras add/remove` array-aware config write so
+/// Shared with the `ah extensions add/remove` array-aware config write so
 /// dedup-by-name is one definition.
 pub fn ref_identity(reference: &str) -> String {
     match reference.parse::<ExtraRef>() {

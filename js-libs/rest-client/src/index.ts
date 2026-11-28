@@ -86,6 +86,7 @@ export type {
   ExtraCredentialInfo,
   ExtraInfo,
   ExtrasListResponse,
+  ExtensionListing,
   AddExtraRequest,
   ExtrasMutationResponse,
   ExtensionPartType,

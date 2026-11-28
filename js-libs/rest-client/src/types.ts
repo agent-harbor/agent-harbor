@@ -2829,7 +2829,7 @@ export interface PromptHistoryResponse {
 }
 
 // =============================================================================
-// Extras Management Types (EX5 — `/api/v1/extras`)
+// Extras Management Types (EX5 — `/api/v1/extensions`)
 // =============================================================================
 // These mirror the Rust contract types in
 // `crates/ah-rest-api-contract/src/types.rs` (camelCase serde). See
@@ -2864,7 +2864,7 @@ export interface ExtraCredentialInfo {
 }
 
 /**
- * An Extra's parsed manifest summary — the payload of `GET /api/v1/extras/{name}`.
+ * An Extra's parsed manifest summary — the payload of `GET /api/v1/extensions/{name}`.
  */
 export interface ExtraInfo {
   /** The Extra name. */
@@ -2887,10 +2887,30 @@ export interface ExtraInfo {
   plugins?: string[];
 }
 
+/** One offered Extension in `GET /api/v1/extensions` and its enablement. */
+export interface ExtensionListing {
+  name: string;
+  title?: string;
+  version?: string;
+  description?: string;
+  affectsSessions: boolean;
+  /** `enabled`, `disabled` (removed by an administrator), or `available`. */
+  state: 'enabled' | 'disabled' | 'available';
+  /** The scopes enabling it: `tenant`, `team`, and `host` for the server's own config. */
+  scopes?: string[];
+  options?: Record<string, unknown>;
+  disabledReason?: string;
+  remediation?: string;
+  remediationFile?: string;
+}
+
 /**
- * Response for `GET /api/v1/extras`: the effective default set + installed store.
+ * Response for `GET /api/v1/extensions` (no category): every offered Extension
+ * with its enablement, plus the server's effective default set and installed store.
  */
 export interface ExtrasListResponse {
+  /** Each offered Extension and each one the organization's configuration names. */
+  extensions?: ExtensionListing[];
   /** The effective layered default set (after the monotonic policy floor). */
   default: string[];
   /** Extra names installed in the local store. */
@@ -2900,7 +2920,7 @@ export interface ExtrasListResponse {
 }
 
 /**
- * Request for `POST /api/v1/extras` (add).
+ * Request for `POST /api/v1/extensions` (add).
  */
 export interface AddExtraRequest {
   /** The Extra reference to add: `name` (add) or `name[@version]` (install). */
@@ -3101,7 +3121,7 @@ export interface ExtraOptionSchema {
 export type ExtraOptionsScope = 'org' | 'team' | 'workspace' | 'repo';
 
 /**
- * Request body for `PUT /api/v1/extras/{name}/options` — persist the option map
+ * Request body for `PUT /api/v1/extensions/{name}/options` — persist the option map
  * at the chosen scope (writes `extensions.<name>.options.<key>` into the `extensions`
  * fragment). For a `secret-ref` option the value is the vault credential
  * reference (never a plaintext secret).
@@ -3114,7 +3134,7 @@ export interface SetExtraOptionsRequest {
 }
 
 /**
- * Response for `GET /api/v1/extras/{name}/options` — the Extra's options schema
+ * Response for `GET /api/v1/extensions/{name}/options` — the Extra's options schema
  * plus the stored value at each scope and the resolved effective map.
  */
 export interface ExtraOptionsResponse {
@@ -3131,7 +3151,7 @@ export interface ExtraOptionsResponse {
 // =============================================================================
 // Disabled-Extra state & remediation (EX16) — the removal → disabled fail-safe
 // =============================================================================
-// The `GET /api/v1/extras` enablement entry carries `state` plus, when disabled,
+// The `GET /api/v1/extensions` enablement entry carries `state` plus, when disabled,
 // the remediation the WebUI/TUI render as a disabled card. Mirrors the merged
 // `extensions.<name>.disabled` / `disabled-reason` / `remediation` /
 // `remediation-file` fragment keys (camelCase serde).
@@ -3140,7 +3160,7 @@ export interface ExtraOptionsResponse {
 export type ExtraEnablementState = 'enabled' | 'disabled';
 
 /**
- * One entry of the `GET /api/v1/extras` enablement list — the effective state of
+ * One entry of the `GET /api/v1/extensions` enablement list — the effective state of
  * an offered Extra for the caller's scopes. A `disabled` entry (an admin removal,
  * EX16) is never silently omitted; it carries the remediation to surface.
  */
@@ -3202,9 +3222,9 @@ export interface ExtrasRequest {
 }
 
 // =============================================================================
-// Marketplace catalog browse surface (D10) — `/api/v1/marketplace/extras`
+// Marketplace catalog browse surface (D10) — `/api/v1/marketplace/extensions`
 // =============================================================================
-// The registry-browse counterpart to the local-store `/api/v1/extras` surface.
+// The registry-browse counterpart to the local-store `/api/v1/extensions` surface.
 // Mirrors the Rust contract types `MarketplaceExtraSummary` /
 // `MarketplaceBrowseResponse` in
 // `crates/ah-rest-api-contract/src/types.rs` (camelCase serde).
@@ -3247,7 +3267,7 @@ export interface MarketplaceExtraSummary {
 }
 
 /**
- * Response for `GET /api/v1/marketplace/extras`: the registry that was browsed
+ * Response for `GET /api/v1/marketplace/extensions`: the registry that was browsed
  * plus the published-Extra catalog (already filtered by any `q` search term).
  */
 export interface MarketplaceBrowseResponse {
@@ -3258,7 +3278,7 @@ export interface MarketplaceBrowseResponse {
 }
 
 // =============================================================================
-// Per-scope default editors (EX17) — `GET/PUT /api/v1/extras/defaults`
+// Per-scope default editors (EX17) — `GET/PUT /api/v1/extensions/defaults`
 // =============================================================================
 // The per-scope enabled-set surface: read a scope's enabled Extras (with their
 // state + option overrides) and the computed effective UNION, and edit the set
@@ -3266,7 +3286,7 @@ export interface MarketplaceBrowseResponse {
 // keys of the `extensions` config fragment at that scope. Mirrors API.md §Extras.
 
 /**
- * Response for `GET /api/v1/extras/defaults?scope=…` — a scope's enabled set
+ * Response for `GET /api/v1/extensions/defaults?scope=…` — a scope's enabled set
  * (each entry carrying its `state` + option overrides, so a disabled Extra
  * surfaces its remediation card in the editor) plus the computed effective
  * UNION(org, team, workspace, repo) presented to the user.
@@ -3285,7 +3305,7 @@ export interface ExtraDefaultsResponse {
 }
 
 /**
- * Request body for `PUT /api/v1/extras/defaults` — add/remove Extras from a
+ * Request body for `PUT /api/v1/extensions/defaults` — add/remove Extras from a
  * scope's enabled set (removals win). Each `add` entry is the structured
  * {@link ExtrasWithEntry} (`{ name, version?, options? }`), so an add can carry
  * the per-scope `extensions.<name>.options.<key>` overrides in one write.

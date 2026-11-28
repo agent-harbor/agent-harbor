@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The per-scope Extras-defaults editor surface (EX17) —
-//! `GET/PUT /api/v1/extras/defaults`.
+//! `GET/PUT /api/v1/extensions/defaults`.
 //!
 //! This is the server side of the WebUI per-scope defaults editors + the launch
 //! dialog's offered-extras fetch. Both read/write the **EX11 `extras` named
@@ -47,7 +47,7 @@ use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::security_audit::SecurityAuditLogger;
 use crate::state::AppState;
 
-/// Query parameters for `GET /api/v1/extras/defaults`.
+/// Query parameters for `GET /api/v1/extensions/defaults`.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExtraDefaultsQuery {
@@ -249,14 +249,14 @@ async fn build_defaults_response(
     })
 }
 
-/// `GET /api/v1/extras/defaults?scope=org|team|workspace|repo[&workspaceId=…|&repoId=…]`
+/// `GET /api/v1/extensions/defaults?scope=org|team|workspace|repo[&workspaceId=…|&repoId=…]`
 ///
 /// Read a scope's enabled Extra set (each entry carrying its per-scope option
 /// overrides + EX16 disabled state) plus the computed effective UNION across
 /// scopes. Backed by the EX11 `extensions` config fragment.
 #[utoipa::path(
     get,
-    path = "/api/v1/extras/defaults",
+    path = "/api/v1/extensions/defaults",
     params(
         ("scope" = String, Query, description = "The scope to read: org | team | workspace | repo"),
         ("workspaceId" = Option<String>, Query, description = "The workspace identity (`ws_<ULID>`), when scope=workspace"),
@@ -285,7 +285,7 @@ pub async fn get_extra_defaults(
     Ok(Json(resp))
 }
 
-/// `PUT /api/v1/extras/defaults`
+/// `PUT /api/v1/extensions/defaults`
 ///
 /// Add/remove Extras from a scope's enabled set (removals win) — writing the
 /// `extensions.<name>.enabled` (+ `extensions.<name>.options.<key>`) keys of the EX11
@@ -296,7 +296,7 @@ pub async fn get_extra_defaults(
 /// unauthenticated) caller is refused with `403` and the denial is audit-logged.
 #[utoipa::path(
     put,
-    path = "/api/v1/extras/defaults",
+    path = "/api/v1/extensions/defaults",
     request_body = SetExtraDefaultsRequest,
     responses(
         (status = 200, description = "The updated scope set + effective union", body = ExtraDefaultsResponse),
@@ -320,7 +320,7 @@ pub async fn set_extra_defaults(
             .log_authz_failure(
                 "unknown",
                 subject,
-                "/api/v1/extras/defaults",
+                "/api/v1/extensions/defaults",
                 "extras.defaults.write",
                 "caller is not an administrator",
             )
@@ -403,4 +403,139 @@ pub async fn set_extra_defaults(
     )
     .await?;
     Ok(Json(resp))
+}
+
+/// `GET /api/v1/extensions` without a category: each offered Extension (the
+/// server's installed store and built-ins), and each one the organization's
+/// configuration names, with its enablement for the caller's organization and
+/// team (REST-Service/API.md § Extensions), plus the server's own effective
+/// default set and installed store.
+pub(crate) async fn extension_listing(
+    state: &AppState,
+    team_ctx: &TeamContext,
+) -> ServerResult<ah_rest_api_contract::ExtrasListResponse> {
+    use ah_extras::store::ExtensionStore as _;
+
+    let db: &Database = state.db.as_ref();
+    let org_id = team_ctx.org_id().as_str().to_string();
+    let team_key = team_ctx.team().map(|t| t.as_str().to_string());
+    let store = ConfigFragmentsStore::for_database(db);
+    let read = |scope: FragmentScope, key: String| {
+        let store = store.clone();
+        let org_id = org_id.clone();
+        async move {
+            store
+                .get_fragment(&org_id, scope, &key, FRAGMENT_NAME)
+                .await
+                .map_err(|err| {
+                    ServerError::Internal(format!("failed to read extensions fragment: {err}"))
+                })
+                .map(|fragment| {
+                    fragment.map(|f| f.document).unwrap_or_else(|| json!({ "extensions": {} }))
+                })
+        }
+    };
+    let org_doc = read(FragmentScope::Org, String::new()).await?;
+    let team_doc = match &team_key {
+        Some(team) => Some(read(FragmentScope::Team, team.clone()).await?),
+        None => None,
+    };
+    let selectors = DbLayerSelectors {
+        org_id: &org_id,
+        team_key: team_key.as_deref(),
+        workspace_key: None,
+        repo_key: None,
+    };
+    let resolved =
+        resolve_session_config(db, &selectors, &db_only_paths(), None)
+            .await
+            .map_err(|err| {
+                ServerError::Internal(format!("failed to resolve effective config: {err}"))
+            })?;
+    let effective: BTreeMap<String, ExtraEnablementEntry> = document_entries(&resolved.json)
+        .into_iter()
+        .map(|entry| (entry.name.clone(), entry))
+        .collect();
+    let enables =
+        |doc: &Value, name: &str| doc["extensions"][name]["enabled"].as_bool().unwrap_or(false);
+
+    let paths = super::extras::host_paths();
+    let provenance = config_core::load_all(&paths, None)
+        .map_err(|err| ServerError::Internal(format!("failed to load configuration: {err}")))?
+        .provenance;
+    let host = ah_extras::manage::effective_default(&provenance);
+    let installed = ah_extras::manage::installed_extras();
+
+    // The manifests: the installed store and the built-ins (blocking reads).
+    let manifests = tokio::task::spawn_blocking(|| {
+        let store = super::connector_catalog::served_extension_store();
+        let mut names: std::collections::BTreeSet<String> =
+            ah_extras::manage::installed_extras().into_iter().collect();
+        names.extend(store.builtins().entries().map(|entry| entry.name.clone()));
+        names
+            .into_iter()
+            .filter_map(|name| {
+                let dir = store.extension_dir(&name)?;
+                let extra = ah_extras::load_extra(&dir).ok()?;
+                Some((name, extra))
+            })
+            .collect::<BTreeMap<_, _>>()
+    })
+    .await
+    .map_err(|err| ServerError::Internal(format!("listing extensions failed: {err}")))?;
+
+    let mut names: std::collections::BTreeSet<String> = manifests.keys().cloned().collect();
+    names.extend(effective.keys().cloned());
+    let extensions = names
+        .into_iter()
+        .map(|name| {
+            let manifest = manifests.get(&name).map(|extra| &extra.manifest);
+            let entry = effective.get(&name);
+            let mut scopes = Vec::new();
+            if enables(&org_doc, &name) {
+                scopes.push("tenant".to_string());
+            }
+            if team_doc.as_ref().is_some_and(|doc| enables(doc, &name)) {
+                scopes.push("team".to_string());
+            }
+            let host_enabled = host.effective.contains(&name);
+            if host_enabled {
+                scopes.push("host".to_string());
+            }
+            let state = match entry.map(|entry| entry.state) {
+                Some(ExtraEnablementState::Disabled) => "disabled",
+                Some(ExtraEnablementState::Enabled) => "enabled",
+                None if host_enabled => "enabled",
+                None => "available",
+            };
+            ah_rest_api_contract::ExtensionListing {
+                title: manifest
+                    .and_then(|m| m.title.clone())
+                    .or_else(|| entry.and_then(|e| e.title.clone())),
+                version: manifest.map(|m| m.version.clone()),
+                description: manifest.map(|m| m.description.clone()),
+                affects_sessions: manifests
+                    .get(&name)
+                    .is_some_and(|extra| extra.manifest.affects_sessions()),
+                state: state.to_string(),
+                scopes,
+                options: entry
+                    .and_then(|entry| entry.options.clone())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(key, value)| (key, Value::String(value)))
+                    .collect(),
+                disabled_reason: entry.and_then(|e| e.disabled_reason.clone()),
+                remediation: entry.and_then(|e| e.remediation.clone()),
+                remediation_file: entry.and_then(|e| e.remediation_file.clone()),
+                name,
+            }
+        })
+        .collect();
+    Ok(ah_rest_api_contract::ExtrasListResponse {
+        extensions,
+        default: host.effective,
+        installed,
+        clamped: host.clamped,
+    })
 }

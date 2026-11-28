@@ -106,7 +106,7 @@ describe('verify_disabled_ui_plugin_renders_remediation_card', () => {
     const listBody = { extras: [ENABLED, DISABLED_SESSION, DISABLED_UI_PLUGIN] };
     const fetchMock = vi.fn(async () => jsonResponse(listBody));
 
-    const response = await (fetchMock as typeof fetch)('http://localhost:8080/api/v1/extras');
+    const response = await (fetchMock as typeof fetch)('http://localhost:8080/api/v1/extensions');
     const raw = (await response.json()) as { extras: ExtraEnablementEntry[] };
     const cards = raw.extras
       .map(buildDisabledCard)

@@ -221,7 +221,7 @@ The fix is **structural, not a convention a future test can forget to follow**, 
    `AH_HOME`, no `base_config_dir`) was supplied. This covers every caller shaped like that,
    independent of which one reaches it: today, three non-CLI call sites that construct
    `CredentialsConfig::default()` directly (the daemon's background vault-sync startup, `ah session
-cost`'s account-quota lookup, and `ah extras options --resolve`'s vault open).
+cost`'s account-quota lookup, and `ah extensions options --resolve`'s vault open).
 2. `ah-cli`'s `credentials_config_for` — the one function every real `ah credentials`/`ah accounts`
    invocation resolves its `CredentialsConfig` through — carries the same refusal at its own
    resolution point, because it always supplies a `base_config_dir` (derived from config-core's

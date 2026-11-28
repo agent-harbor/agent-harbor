@@ -1142,7 +1142,7 @@ function ActiveAgentsSettings() {
 /**
  * Extras settings panel (EX5 / D9).
  *
- * Views and edits the effective default Extras set via the `/api/v1/extras`
+ * Views and edits the effective default Extras set via the `/api/v1/extensions`
  * REST endpoints (list / add / remove). The `installed` and `clamped` diagnostics
  * from the list response are surfaced as badges so the operator can see which
  * defaults are backed by the local store and which the monotonic policy floor
@@ -1309,8 +1309,8 @@ function parseOptionsInput(raw: string): Record<string, string> {
  * Per-scope default editors (EX17 / EX16 disabled card).
  *
  * A scope picker (`org` / `team` / `workspace` / `repo`) selects the target; the
- * editor reads that scope's enabled set (`GET /api/v1/extras/defaults`) and edits
- * it (`PUT /api/v1/extras/defaults`), writing the `extensions.<name>.enabled` (and any
+ * editor reads that scope's enabled set (`GET /api/v1/extensions/defaults`) and edits
+ * it (`PUT /api/v1/extensions/defaults`), writing the `extensions.<name>.enabled` (and any
  * `extensions.<name>.options.<key>`) keys of the `extensions` fragment at that scope. A
  * disabled Extra in the set renders its EX16 remediation card in place of the row.
  * See `specs/Extras-Marketplace-WebUI.md` §"Per-Workspace / Per-Repository

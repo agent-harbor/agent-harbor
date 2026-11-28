@@ -6249,44 +6249,44 @@ export class ApiClient {
   }
 
   // ===========================================================================
-  // Extras Management (EX5 — `/api/v1/extras`)
+  // Extras Management (EX5 — `/api/v1/extensions`)
   // ===========================================================================
 
   /**
    * Lists the effective default Extra set plus the installed store.
    *
-   * Backed by `GET /api/v1/extras`. The `default` list is the layered set after
+   * Backed by `GET /api/v1/extensions`. The `default` list is the layered set after
    * the monotonic policy floor; `installed` is the local store; `clamped` names
    * privileged grants the policy floor clamped.
    *
    * @returns The effective default set and installed store
    */
   async listExtras(): Promise<ExtrasListResponse> {
-    return this.request('/extras');
+    return this.request('/extensions');
   }
 
   /**
    * Gets an Extra's parsed manifest summary (capability audit surface).
    *
-   * Backed by `GET /api/v1/extras/{name}`.
+   * Backed by `GET /api/v1/extensions/{name}`.
    *
    * @param name - The Extra name
    * @returns The Extra's manifest summary
    */
   async getExtra(name: string): Promise<ExtraInfo> {
-    return this.request(`/extras/${encodeURIComponent(name)}`);
+    return this.request(`/extensions/${encodeURIComponent(name)}`);
   }
 
   /**
    * Adds an Extra to the `[extensions] default` set at the chosen scope.
    *
-   * Backed by `POST /api/v1/extras`. The scope defaults to `user` server-side.
+   * Backed by `POST /api/v1/extensions`. The scope defaults to `user` server-side.
    *
    * @param request - The Extra reference plus optional scope/source
    * @returns The mutation result, including any policy-floor warning
    */
   async addExtra(request: AddExtraRequest): Promise<ExtrasMutationResponse> {
-    return this.request('/extras', {
+    return this.request('/extensions', {
       method: 'POST',
       body: JSON.stringify(request),
     });
@@ -6295,7 +6295,7 @@ export class ApiClient {
   /**
    * Removes an Extra from the `[extensions] default` set at the chosen scope.
    *
-   * Backed by `DELETE /api/v1/extras/{name}`. Pass `purge` to also delete the
+   * Backed by `DELETE /api/v1/extensions/{name}`. Pass `purge` to also delete the
    * Extra's files from the local store.
    *
    * @param name - The Extra name to remove
@@ -6310,7 +6310,7 @@ export class ApiClient {
     if (options?.scope) searchParams.set('scope', options.scope);
     if (options?.purge) searchParams.set('purge', 'true');
     const query = searchParams.toString();
-    return this.request(`/extras/${encodeURIComponent(name)}${query ? `?${query}` : ''}`, {
+    return this.request(`/extensions/${encodeURIComponent(name)}${query ? `?${query}` : ''}`, {
       method: 'DELETE',
     });
   }
@@ -6319,13 +6319,13 @@ export class ApiClient {
    * Gets an Extra's `[[options]]` schema plus stored + resolved option values
    * (EX13). The schema drives the settings + launch-options dialogs.
    *
-   * Backed by `GET /api/v1/extras/{name}/options`.
+   * Backed by `GET /api/v1/extensions/{name}/options`.
    *
    * @param name - The Extra name
    * @returns The options schema and stored/resolved values
    */
   async getExtraOptions(name: string): Promise<ExtraOptionsResponse> {
-    return this.request(`/extras/${encodeURIComponent(name)}/options`);
+    return this.request(`/extensions/${encodeURIComponent(name)}/options`);
   }
 
   /**
@@ -6334,7 +6334,7 @@ export class ApiClient {
    * `org`/`team`/`workspace`/`repo`. For a `secret-ref` option the value is the
    * vault credential reference — never a plaintext secret.
    *
-   * Backed by `PUT /api/v1/extras/{name}/options`.
+   * Backed by `PUT /api/v1/extensions/{name}/options`.
    *
    * @param name - The Extra name
    * @param request - The scope + option map to persist
@@ -6344,14 +6344,14 @@ export class ApiClient {
     name: string,
     request: SetExtraOptionsRequest,
   ): Promise<ExtraOptionsResponse> {
-    return this.request(`/extras/${encodeURIComponent(name)}/options`, {
+    return this.request(`/extensions/${encodeURIComponent(name)}/options`, {
       method: 'PUT',
       body: JSON.stringify(request),
     });
   }
 
   // ===========================================================================
-  // Per-scope default editors (EX17 — `/api/v1/extras/defaults`)
+  // Per-scope default editors (EX17 — `/api/v1/extensions/defaults`)
   // ===========================================================================
 
   /**
@@ -6359,7 +6359,7 @@ export class ApiClient {
    * overrides) plus the computed effective UNION set (EX17). The default editors
    * render this per scope, surfacing a disabled Extra's remediation card.
    *
-   * Backed by `GET /api/v1/extras/defaults?scope=…[&workspaceId=…|&repoId=…]`.
+   * Backed by `GET /api/v1/extensions/defaults?scope=…[&workspaceId=…|&repoId=…]`.
    *
    * @param scope - The scope to read (`org`/`team`/`workspace`/`repo`)
    * @param options - The `workspaceId`/`repoId` selector when the scope needs one
@@ -6373,7 +6373,7 @@ export class ApiClient {
     if (options?.workspaceId !== undefined)
       searchParams.set('workspaceId', String(options.workspaceId));
     if (options?.repoId !== undefined) searchParams.set('repoId', String(options.repoId));
-    return this.request(`/extras/defaults?${searchParams.toString()}`);
+    return this.request(`/extensions/defaults?${searchParams.toString()}`);
   }
 
   /**
@@ -6382,13 +6382,13 @@ export class ApiClient {
    * writing the `extensions.<name>.enabled` (and any `extensions.<name>.options.<key>`
    * overrides) keys of the `extensions` config fragment at the chosen scope.
    *
-   * Backed by `PUT /api/v1/extras/defaults`.
+   * Backed by `PUT /api/v1/extensions/defaults`.
    *
    * @param request - The scope + add/remove edit
    * @returns The updated scope set + effective union
    */
   async setExtraDefaults(request: SetExtraDefaultsRequest): Promise<ExtraDefaultsResponse> {
-    return this.request('/extras/defaults', {
+    return this.request('/extensions/defaults', {
       method: 'PUT',
       body: JSON.stringify(request),
     });
@@ -6418,14 +6418,14 @@ export class ApiClient {
   }
 
   // ===========================================================================
-  // Marketplace Catalog Browse (D10 — `/api/v1/marketplace/extras`)
+  // Marketplace Catalog Browse (D10 — `/api/v1/marketplace/extensions`)
   // ===========================================================================
 
   /**
    * Browses the Extras PUBLISHED in a Marketplace registry — the registry
    * catalog counterpart to {@link listExtras} (which lists the local store).
    *
-   * Backed by `GET /api/v1/marketplace/extras`. Each returned Extra carries its
+   * Backed by `GET /api/v1/marketplace/extensions`. Each returned Extra carries its
    * available versions, publisher id, and the latest version's declared
    * capability-audit surface (MCP hosts, credential scopes, plugins) so the
    * surface can be reviewed before install.
@@ -6443,7 +6443,7 @@ export class ApiClient {
     if (options?.registry) searchParams.set('registry', options.registry);
     if (options?.q) searchParams.set('q', options.q);
     const query = searchParams.toString();
-    return this.request(`/marketplace/extras${query ? `?${query}` : ''}`);
+    return this.request(`/marketplace/extensions${query ? `?${query}` : ''}`);
   }
 
   // ===========================================================================

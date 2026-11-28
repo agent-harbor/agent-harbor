@@ -2496,7 +2496,7 @@ test-group = 'acp-spawn-heavy'
 slow-timeout = { period = "120s", terminate-after = 6, grace-period = "20s" }
 
 [[profile.default.overrides]]
-# EX5b: `extras_cli_add_from_file` drives the REAL `ah extras add --from` CLI
+# EX5b: `extras_cli_add_from_file` drives the REAL `ah extensions add --from` CLI
 # and then the REAL `ah <agent>` binary end-to-end through the LLM API Proxy,
 # once per matrix cell (Codex / Claude Code / OpenCode) and TWICE per cell (the
 # active + `--without` launches) — same forking/time profile as the EX4b
@@ -2506,8 +2506,8 @@ test-group = 'acp-spawn-heavy'
 slow-timeout = { period = "120s", terminate-after = 6, grace-period = "20s" }
 
 [[profile.default.overrides]]
-# EX6b: `extras_marketplace_roundtrip` drives the REAL `ah extras publish` +
-# `ah extras install --marketplace` CLIs and then the REAL `ah <agent>` binary
+# EX6b: `extras_marketplace_roundtrip` drives the REAL `ah extensions publish` +
+# `ah extensions install --marketplace` CLIs and then the REAL `ah <agent>` binary
 # end-to-end through the LLM API Proxy, once per matrix cell (Codex / Claude
 # Code / OpenCode) and TWICE per cell (the active + `--without` launches) —
 # same forking/time profile as the EX4b flagship and EX5b, so it shares their

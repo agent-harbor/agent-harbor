@@ -5,7 +5,7 @@
 //! the legacy `extra.toml`, plus its payload) lives, and how a reference name
 //! resolves to its directory.
 //!
-//! Shared by the launch path, the `ah extras` CLI, and the REST server so the
+//! Shared by the launch path, the `ah extensions` CLI, and the REST server so the
 //! store contract has one definition.
 
 use std::path::PathBuf;

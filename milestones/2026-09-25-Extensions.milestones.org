@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Rename the internal Extra types (M3), then the CLI module (M4), the REST routes and org-store path (M5) and the shipped manifests (M7); the payload loader now reads extension.toml.
-  :last_updated: 2026-10-17
+  :next_steps: Done in M9g of 2026-11-04-Status-Row-And-Cost-Meter.milestones.org: the REST routes and the CLI alias (M4, M5). Next there: the internal Extra types, files and paths (M3), the CLI module (M4), the org-store path (M5), the UI text (M6).
+  :last_updated: 2026-11-28
   :current_milestone: M3
   :executive_summary: Comprehensive rebranding of Extras to Extensions across Agent Harbor (clean transition without backwards-compatibility requirements for extras). M1 and M2 are done: config reads only [extensions] and Extension loaders read extension.toml.
   :status: active
@@ -113,7 +113,7 @@
 *** Deliverables
     - [ ] In `crates/ah-cli/src/lib.rs`, declare `Extensions(extensions::ExtensionsArgs)`.
     - [ ] Rename `crates/ah-cli/src/extras.rs` (or `crates/ah-cli/src/extras/`) -> `src/extensions/` and update command text/help strings.
-    - [ ] Establish canonical CLI command `ah extensions` and remove legacy `ah extras` command. `ah extensions` is canonical; `extras` remains a visible alias and the module is still `src/extras/`.
+    - [X] Establish canonical CLI command `ah extensions` and remove legacy `ah extras` command. Done in milestone M9g of =2026-11-04-Status-Row-And-Cost-Meter.milestones.org= (2026-11-28): no =extras= alias is kept; the module is still =src/extras/= until that milestone's code rename.
     - [ ] Run CLI test suite.
 
 *** Verification
@@ -133,7 +133,7 @@
    :END:
 
 *** Deliverables
-    - [ ] Update route definitions in `crates/ah-rest-server` to `/api/v1/extensions` (including `/extras/defaults`, `/extras/:plugin/webhook`, and the plugin-host `/plugin/extras/install|disable` routes) and the `ah-rest-client` callers.
+    - [X] Update route definitions in `crates/ah-rest-server` to `/api/v1/extensions` (including `/extras/defaults`, `/extras/:plugin/webhook`, and the plugin-host `/plugin/extras/install|disable` routes) and the `ah-rest-client` callers. Done in M9g of =2026-11-04-Status-Row-And-Cost-Meter.milestones.org= (2026-11-28; the plugin-host routes were retired in its M9f). =GET /api/v1/extensions= serves the unfiltered listing; =GET /api/v1/marketplace/extras= stays only as an alias for the deployed website (REST-Service/API.md § Extensions).
     - [x] Update cache directory resolution to `~/.agent-harbor/extensions/`. `extras/` remains a legacy read fallback.
     - [ ] Rename the org marketplace store path `.ah/org/extras/` to `.ah/org/extensions/`.
     - [ ] Ensure request payloads use `extensions` fields.

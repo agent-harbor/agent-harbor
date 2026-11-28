@@ -14463,7 +14463,7 @@ impl AgentStartArgs {
     /// Directories searched for Extra source trees (`<root>/<name>/extra.toml`),
     /// rooted at the AH home's `extras/` directory (honoring `AH_HOME`).
     ///
-    /// Shares one definition with the `ah extras` CLI
+    /// Shares one definition with the `ah extensions` CLI
     /// ([`crate::extras::extras_store_roots`]) so the store contract does not
     /// diverge between the launch path and the management commands.
     pub(crate) fn extras_store_roots(&self) -> Vec<PathBuf> {

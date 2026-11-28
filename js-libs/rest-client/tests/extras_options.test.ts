@@ -169,7 +169,7 @@ describe('verify_options_schema_drives_form_and_validation', () => {
     expect(response).toEqual(responseBody);
     // Written via PUT to the per-Extra options endpoint, carrying scope + map.
     const [url, init] = fetchMock.mock.calls[0]!;
-    expect(url).toBe('http://localhost:8080/api/v1/extras/repo-stats/options');
+    expect(url).toBe('http://localhost:8080/api/v1/extensions/repo-stats/options');
     expect((init as RequestInit).method).toBe('PUT');
     expect(JSON.parse((init as RequestInit).body as string)).toEqual(request);
 

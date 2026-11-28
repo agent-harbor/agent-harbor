@@ -1026,7 +1026,7 @@
 
 ** M9g: Extras renamed Extensions in the routes, the CLI, the code and the specs
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M9f
    :executor: nixos-ci-bare-002 (status-bar-m9b@ah-status-row; locked steps on arch)
    :END:

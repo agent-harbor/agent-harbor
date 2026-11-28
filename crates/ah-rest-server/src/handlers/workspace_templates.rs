@@ -171,19 +171,22 @@ pub fn template_catalog(store: &InstalledWithBuiltins) -> WorkspaceTemplateCatal
 /// The categories `GET /api/v1/extensions` serves, for its `400` answers.
 const SERVED_CATEGORIES: &str = "workspace-template, saas-connector or department-preset";
 
-/// List the Extensions of one category: the Workspace Templates, or the
-/// Department Connector catalog; see the module documentation.
+/// List every offered Extension and its enablement, or the Extensions of one
+/// category: the Workspace Templates, or the Department Connector catalog; see
+/// the module documentation.
 #[utoipa::path(
     get,
     path = "/api/v1/extensions",
-    params(("category" = String, Query, description = "The Extension category: `workspace-template`, `saas-connector` or `department-preset`")),
+    params(("category" = Option<String>, Query, description = "The Extension category: `workspace-template`, `saas-connector` or `department-preset`; without it, every offered Extension")),
     responses(
-        (status = 200, description = "The installed and built-in Extensions of the category: a WorkspaceTemplateCatalogResponse for `workspace-template`, a ConnectorCatalogResponse for `saas-connector` and `department-preset`", body = ExtensionCategoryCatalogResponse),
-        (status = 400, description = "No category, or a category that is not served")
+        (status = 200, description = "Without a category, an ExtrasListResponse listing every offered Extension and its enablement; with one, the installed and built-in Extensions of the category: a WorkspaceTemplateCatalogResponse for `workspace-template`, a ConnectorCatalogResponse for `saas-connector` and `department-preset`", body = ExtensionCategoryCatalogResponse),
+        (status = 400, description = "A category that is not served")
     ),
     tag = "extras"
 )]
 pub async fn list_extensions(
+    axum::Extension(team_ctx): axum::Extension<ah_local_db::TeamContext>,
+    axum::extract::State(state): axum::extract::State<crate::state::AppState>,
     Query(query): Query<ExtensionsQuery>,
 ) -> ServerResult<Json<ExtensionCategoryCatalogResponse>> {
     let category = match query.category.as_deref() {
@@ -198,8 +201,8 @@ pub async fn list_extensions(
             )));
         }
         None => {
-            return Err(ServerError::BadRequest(format!(
-                "the category query parameter is required: the served categories are {SERVED_CATEGORIES}"
+            return Ok(Json(ExtensionCategoryCatalogResponse::Listing(
+                super::extras_defaults::extension_listing(&state, &team_ctx).await?,
             )));
         }
     };

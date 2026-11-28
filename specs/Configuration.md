@@ -193,7 +193,7 @@ checked by the name the loader reads it as (`general.multiplexer` is
 - `POST /api/onboard/select-tools` refuses a pinned selection with
   `409 Conflict` carrying the same message, and writes nothing.
 - `ah servers add|remove` refuse `servers.<name>`, `ah extensions
-add|remove` (alias `ah extras`) refuse `extensions.default`,
+add|remove` (alias `ah extensions`) refuse `extensions.default`,
   `ah extensions enable|disable` refuse `extensions.<NAME>.enabled` — a pin on
   the key, on `[extensions.<NAME>]` or on `[extensions]`, and `--clear` too
   (`Cannot delete …`) — and `ah workspace import-legacy-config` refuses an
@@ -460,7 +460,7 @@ publishes nothing. This applies to every writer of a configuration layer and
 the workspace file, at every scope: `ah config set` and `ah config --delete`,
 `ah servers add/remove`, onboarding, the TUI Settings dialog, `ah server
 remote-tasks`, the always-on voice toggle, `ah extensions enable/disable`, the
-Extras store (`ah extras add/remove/install`) and `ah workspace
+Extras store (`ah extensions add/remove/install`) and `ah workspace
 import-legacy-config`. (The `.ah-workspace` marker is a declaration written
 whole by `ah workspace create/enroll`, not a configuration layer.)
 
@@ -4203,7 +4203,7 @@ The viewer reads them from the user file only.
 
 - CLI flags override environment, which override repo-user, repo, user, then system scope.
 - On Windows, `~/.config` takes precedence over `%APPDATA%` only when both are present.
-- Every writer of a configuration file (`ah config set|delete`, `ah servers add|remove`, `ah onboard`, the TUI Settings Dialog, `ah extras`, …) writes atomically and **through symlinks**: when the file is a symlink (or a chain of them, as Home Manager produces), the final target is replaced and every link is kept. If the target is not writable — for example it resolves into the read-only `/nix/store` — the write fails with an error naming the link and its target; the link is never replaced by a regular file.
+- Every writer of a configuration file (`ah config set|delete`, `ah servers add|remove`, `ah onboard`, the TUI Settings Dialog, `ah extensions`, …) writes atomically and **through symlinks**: when the file is a symlink (or a chain of them, as Home Manager produces), the final target is replaced and every link is kept. If the target is not writable — for example it resolves into the read-only `/nix/store` — the write fails with an error naming the link and its target; the link is never replaced by a regular file.
 - The CLI can read, write, and explain config values via `ah config`.
 - Backend selection: if `remote-server` is set (by flag/env/config), AH uses the REST API; otherwise it uses the local SQLite database.
 - Repo detection: when `--repo` is not specified, AH walks parent directories to find a VCS root among supported systems; commands requiring a repo fail with a clear error when none is found. Repository configuration follows the same rule for every consumer — see [Repository discovery](#repository-discovery).

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! EX17 verification: the per-scope Extras-defaults editor surface
-//! (`GET/PUT /api/v1/extras/defaults`), backed by the EX11 `extras` config
+//! (`GET/PUT /api/v1/extensions/defaults`), backed by the EX11 `extras` config
 //! fragment.
 //!
 //! - `verify_extras_defaults_get_reads_fragment` seeds `extensions.<name>.enabled` /
@@ -98,11 +98,11 @@ async fn seed_fragment(
         .expect("seed extras fragment");
 }
 
-/// GET `/api/v1/extras/defaults` for a scope, returning the decoded response.
+/// GET `/api/v1/extensions/defaults` for a scope, returning the decoded response.
 async fn get_defaults(base_url: &str, query: &str) -> ExtraDefaultsResponse {
     let client = Client::new();
     let resp = client
-        .get(format!("{}/api/v1/extras/defaults?{}", base_url, query))
+        .get(format!("{}/api/v1/extensions/defaults?{}", base_url, query))
         .send()
         .await
         .expect("get defaults request");
@@ -110,11 +110,11 @@ async fn get_defaults(base_url: &str, query: &str) -> ExtraDefaultsResponse {
     resp.json().await.expect("get defaults json")
 }
 
-/// PUT `/api/v1/extras/defaults`, returning the decoded updated response.
+/// PUT `/api/v1/extensions/defaults`, returning the decoded updated response.
 async fn put_defaults(base_url: &str, body: &SetExtraDefaultsRequest) -> ExtraDefaultsResponse {
     let client = Client::new();
     let resp = client
-        .put(format!("{}/api/v1/extras/defaults", base_url))
+        .put(format!("{}/api/v1/extensions/defaults", base_url))
         .json(body)
         .send()
         .await
@@ -337,13 +337,13 @@ async fn verify_extras_defaults_workspace_scope_refuses_legacy_and_unknown_keys(
     for key in ["42", unknown] {
         let read = client
             .get(format!(
-                "{base_url}/api/v1/extras/defaults?scope=workspace&workspaceId={key}"
+                "{base_url}/api/v1/extensions/defaults?scope=workspace&workspaceId={key}"
             ))
             .send()
             .await
             .expect("get defaults request");
         let write = client
-            .put(format!("{base_url}/api/v1/extras/defaults"))
+            .put(format!("{base_url}/api/v1/extensions/defaults"))
             .json(&put(key))
             .send()
             .await

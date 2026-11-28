@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The Extras management service: pure, data-returning operations shared by the
-//! `ah extras` CLI and the REST surface (`/api/v1/extras`), so the two never
+//! `ah extensions` CLI and the REST surface (`/api/v1/extensions`), so the two never
 //! diverge.
 //!
 //! Nothing here prints; callers render the returned data (human text, `--json`,
@@ -311,7 +311,7 @@ impl TrustPolicy {
             UnsignedDisposition::Warn => Ok(Some(format!(
                 "Extra '{name}' is being installed from an UNSIGNED / untrusted source (no \
                  trust-anchored signature). Its declared capabilities are not vouched for by a \
-                 publisher key. Review `ah extras info {name}` before enabling it. \
+                 publisher key. Review `ah extensions info {name}` before enabling it. \
                  (`[extensions.trust] unsigned = \"refuse\"` to fail closed.)"
             ))),
             UnsignedDisposition::Refuse => bail!(
@@ -376,7 +376,7 @@ pub fn extra_info(name: &str) -> Result<ExtraInfoData> {
     let dir = store_dir_for(name).ok_or_else(|| {
         anyhow::anyhow!(
             "Extra '{name}' is not installed in the local store ({}); add it with \
-             `ah extras add {name} --from <path>`",
+             `ah extensions add {name} --from <path>`",
             extras_store_root().display()
         )
     })?;
@@ -608,7 +608,7 @@ pub fn add_extra(
             }
             None => bail!(
                 "Extra '{name}' is not installed in the local store; pass `--from <path>` to add \
-                 it from a local source, or `ah extras install {name}` (Marketplace — EX6)"
+                 it from a local source, or `ah extensions install {name}` (Marketplace — EX6)"
             ),
         };
         (privileged, None)
@@ -709,10 +709,10 @@ pub fn install_extra(
         // into the LOCAL launch revocation list (`$AH_HOME/extras/revocations.toml`,
         // the file `resolve_launch_extras` consults). A Marketplace publisher who
         // revokes a version is then refused at launch too, without a separate
-        // local `ah extras revoke`. Scoped to the installed name so an install of
+        // local `ah extensions revoke`. Scoped to the installed name so an install of
         // one Extra never imports revocations for unrelated Extras; de-duplicating
         // and non-clobbering so a re-install adds no duplicate and a local
-        // `ah extras revoke` entry always survives. `fetch_verified` already
+        // `ah extensions revoke` entry always survives. `fetch_verified` already
         // refused the *installed* version if it was revoked, so this carries the
         // registry's revocations for that name's OTHER (sibling) versions.
         let registry_revocations = registry.revocations().with_context(|| {
@@ -948,7 +948,7 @@ pub use installed_extras as list_installed_extensions;
 mod tests {
     use super::*;
 
-    /// Self-Hosted-Fleet M9: `ah extras add/remove` edit `[extensions] default`
+    /// Self-Hosted-Fleet M9: `ah extensions add/remove` edit `[extensions] default`
     /// as a format-preserving patch through the compare-and-swap writer.
     /// Comments and unrelated keys survive, and an edit made in an editor inside
     /// the race window is kept rather than overwritten.

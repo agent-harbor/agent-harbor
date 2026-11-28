@@ -174,7 +174,7 @@ async fn test_task_repository_reaches_session_configuration() {
 
     let client = Client::new();
     let response = client
-        .put(format!("{base_url}/api/v1/extras/defaults"))
+        .put(format!("{base_url}/api/v1/extensions/defaults"))
         .json(&SetExtraDefaultsRequest {
             scope: ExtraOptionsScope::Repo,
             workspace_id: None,

@@ -1,9 +1,9 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! EX13 verification for the `ah extras options` CLI surface.
+//! EX13 verification for the `ah extensions options` CLI surface.
 //!
-//! [`verify_cli_options_set_and_per_task_override`] drives the REAL `ah extras
+//! [`verify_cli_options_set_and_per_task_override`] drives the REAL `ah extensions
 //! options` binary end-to-end against an isolated `AH_HOME` + a test vault:
 //!
 //! - `--set key=value --scope org` writes the stored option into the EX11
@@ -66,7 +66,7 @@ default = "json"
     fs::write(dir.join("SKILL.md"), format!("# {name}\n\nA test skill.\n")).unwrap();
 }
 
-/// Run `ah extras ...` against an isolated `AH_HOME` and return
+/// Run `ah extensions ...` against an isolated `AH_HOME` and return
 /// `(success, stdout, stderr)`.
 fn run(ah_home: &Path, args: &[&str]) -> (bool, String, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_ah"))
@@ -134,7 +134,7 @@ fn verify_cli_options_set_and_per_task_override() {
     let (ok, _o, err) = run(
         &ah_home,
         &[
-            "extras",
+            "extensions",
             "options",
             "repo-stats",
             "--set",
@@ -149,7 +149,7 @@ fn verify_cli_options_set_and_per_task_override() {
     let (ok, _o, err) = run(
         &ah_home,
         &[
-            "extras",
+            "extensions",
             "options",
             "repo-stats",
             "--set",
@@ -169,7 +169,7 @@ fn verify_cli_options_set_and_per_task_override() {
     let (ok, _o, err) = run(
         &ah_home,
         &[
-            "extras",
+            "extensions",
             "options",
             "repo-stats",
             "--set",
@@ -198,7 +198,7 @@ fn verify_cli_options_set_and_per_task_override() {
 
     // 7. The resolve view fills the stored value + default, and shows the
     //    secret-ref as an UNRESOLVED reference (no --resolve).
-    let (ok, out, err) = run(&ah_home, &["extras", "--json", "options", "repo-stats"]);
+    let (ok, out, err) = run(&ah_home, &["extensions", "--json", "options", "repo-stats"]);
     assert!(ok, "options view should succeed; stderr: {err}");
     let view: Value = serde_json::from_str(&out).expect("options view emits JSON");
     let opts = &view["options"];
@@ -224,7 +224,7 @@ fn verify_cli_options_set_and_per_task_override() {
     //    credential value (in memory / on stdout only, never persisted).
     let (ok, out, err) = run(
         &ah_home,
-        &["extras", "--json", "options", "repo-stats", "--resolve"],
+        &["extensions", "--json", "options", "repo-stats", "--resolve"],
     );
     assert!(ok, "resolve view should succeed; stderr: {err}");
     let view: Value = serde_json::from_str(&out).expect("resolve view emits JSON");
@@ -239,7 +239,7 @@ fn verify_cli_options_set_and_per_task_override() {
     let (ok, out, err) = run(
         &ah_home,
         &[
-            "extras",
+            "extensions",
             "--json",
             "options",
             "repo-stats",
@@ -315,7 +315,7 @@ fn verify_cli_options_land_in_the_database_launches_read() {
         .env_remove("AH_DAEMON_DB_PATH")
         .env("AH_VAULT_PASSPHRASE", VAULT_PASSPHRASE)
         .args([
-            "extras",
+            "extensions",
             "options",
             "repo-stats",
             "--set",
@@ -349,7 +349,7 @@ fn verify_cli_options_land_in_the_database_launches_read() {
         .env("AH_DAEMON_DB_PATH", &elsewhere)
         .env("AH_VAULT_PASSPHRASE", VAULT_PASSPHRASE)
         .args([
-            "extras",
+            "extensions",
             "options",
             "repo-stats",
             "--set",

@@ -8395,7 +8395,8 @@ by an admin removal), surfaced here from the merged configuration.
   }
   ```
 
-  - `state` is `enabled` or `disabled`. A `disabled` entry carries
+  - `state` is `enabled`, `disabled`, or `available` (offered, enabled
+    nowhere). A `disabled` entry carries
     `disabledReason` plus the remediation pair — an inline `remediation` message
     string and/or a `remediationFile` file reference (an `ah-db://$org|$team/<name>`
     virtual file, an `ah-lib://<path>` asset, or a repo-relative path). The disabled
@@ -8406,9 +8407,13 @@ by an admin removal), surfaced here from the merged configuration.
     (`affectsSessions: false`) resolves per-`(tenant, workspace)` and is
     always-on for that workspace's surfaces.
 
-  _Implementation status (2026-11-05):_ the unfiltered listing above is **not
-  implemented yet**. Only the category-filtered form below is served; the
-  Extension store is currently exposed through `GET /api/v1/extras`.
+  - `scopes` names the scopes whose `extensions` fragment enables the
+    Extension for the caller (`tenant`, `team`), and `host` when the server's
+    own configuration does.
+  - The listing names every Extension the server offers (its installed store
+    and the built-ins) and every one the organization's configuration names.
+    The response also carries the server's own effective `default` set,
+    `installed` store and `clamped` diagnostics. Any authenticated caller.
 
 - `GET /api/v1/extensions?category=workspace-template` → the installed and
   built-in Workspace Templates ([Workspace Templates](../Workspace-Templates.md)),
@@ -8709,8 +8714,7 @@ allowed_egress_hosts` name, in the sealed list's order; a static
   effective default for a task is `UNION(tenant, workspace, repo)`.
   `workspaceId` is the workspace's `ws_<ULID>` catalog identity and must name a
   workspace of the caller's team (`404` otherwise): the DB workspace scope is
-  keyed by identity, never by the catalog's internal integer id. (The server
-  serves this pair as `/api/v1/extras/defaults` today.)
+  keyed by identity, never by the catalog's internal integer id.
 
 - `POST /api/v1/extensions/install/plan` → what installing an Extension would
   request, without installing it. Body `{ "name": "<name>[@<version>]",
@@ -8786,8 +8790,7 @@ partId, approved }] }`: each listed part's approval becomes exactly its
 /api/v1/extensions/publish` (gated by `publication.approve`) — add an unsigned
   local Extension to a scope's default set and publish one outward, as
   specified in EX5/EX6. An add-from-file records no approvals and stages no UI
-  plugin: only an install through `POST /api/v1/extensions/install` does. (The
-  server serves these as `/api/v1/extras` and `/api/v1/extras/publish` today.)
+  plugin: only an install through `POST /api/v1/extensions/install` does.
 
 Enablement/resolution response shape (as returned when a session is created or
 inspected):
@@ -8965,6 +8968,17 @@ refusal?, decidedBy?, outboundMessageId?, deliveredAt?, createdAt }` with
 - `GET /api/v1/marketplace/extensions` → browse the offered Marketplace catalog
   (signed registry + admin-managed offered set), each entry surfacing its
   declared capabilities and credential scopes (the audit surface).
+
+  _Aliases kept for deployed clients (manager, 2026-11-27):_ the old names of the
+  Extension routes are gone, with two exceptions, each kept only until its
+  client moves:
+  - `GET /api/v1/marketplace/extras` answers as `GET /api/v1/marketplace/extensions`
+    for the deployed agent-harbor.com website, whose marketplace browser calls
+    it (issues/2026-11-28-drop-the-marketplace-extras-alias-once-the-website-calls-the-extensions-route.org);
+  - `GET /api/v1/catalog/extras`, the paid-Extension SKU catalog the commercial
+    platform serves (the `platform` workspace), keeps its name for the deployed
+    platform clients
+    (issues/2026-11-28-rename-the-platform-catalog-extras-route-once-its-clients-move.org).
 
 The offered catalog is **refreshed by the general config reload** (below),
 not a marketplace-specific RPC.

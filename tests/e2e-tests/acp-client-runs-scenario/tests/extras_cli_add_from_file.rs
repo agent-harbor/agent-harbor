@@ -6,12 +6,12 @@
 //!
 //! This is the higher-layer companion to the EX4b flagship
 //! (`extras_live_launch.rs`). It proves that the user-facing management surface
-//! — the real `ah extras add <name> --from <dir>` CLI — shares the SAME
+//! — the real `ah extensions add <name> --from <dir>` CLI — shares the SAME
 //! integration-tested add-from-file → live-session path the flagship exercises.
 //!
 //! Where the flagship SEEDS the Extra by writing the store tree
 //! (`$AH_HOME/extensions/<name>/`) and the user-scope `[extensions] default` config
-//! DIRECTLY from the test, this e2e drives the **real `ah extras add <name>
+//! DIRECTLY from the test, this e2e drives the **real `ah extensions add <name>
 //! --from <src_dir>`** binary (the EX5a CLI over the shared `ah_extras::manage`
 //! service) to do BOTH: land the store tree AND append `<name>` to `[extensions]
 //! default`. It then launches a **real agent** through the LLM API Proxy and
@@ -24,7 +24,7 @@
 //!    store (a skill + the hermetic stdio fixture MCP `extras_fixture_mcp`
 //!    advertising `extras_fixture_probe` + a `figma-pat` credential injected as
 //!    env `FIGMA_API_KEY`).
-//! 2. The **real `ah extras add <name> --from <src_dir>`** CLI is driven as a
+//! 2. The **real `ah extensions add <name> --from <src_dir>`** CLI is driven as a
 //!    subprocess (same binary-resolution + env as the launch). Asserted: it
 //!    materialized the store tree at `$AH_HOME/extensions/<name>/extra.toml` (+ the
 //!    skill payload) AND appended `<name>` to the user-scope `[extensions] default`
@@ -197,7 +197,7 @@ fn init_git_workspace(workspace: &Path) -> Result<()> {
 }
 
 /// Write the figma-wireframing-style Extra SOURCE tree under `<parent>/<name>/`
-/// (a directory OUTSIDE the store — `ah extras add --from` copies it into the
+/// (a directory OUTSIDE the store — `ah extensions add --from` copies it into the
 /// store). Returns the source directory to pass to `--from`. The layout matches
 /// the flagship's on-disk store tree: an `extra.toml` (skill + hermetic stdio
 /// fixture MCP + `figma-pat` env credential) plus the skill payload. The MCP
@@ -286,7 +286,7 @@ fn read_user_default(ah_home: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Drive the REAL `ah extras add <EXTRA_NAME> --from <src_dir>` binary against
+/// Drive the REAL `ah extensions add <EXTRA_NAME> --from <src_dir>` binary against
 /// the isolated `AH_HOME` (same binary-resolution + env as the launch). This is
 /// the deliverable under test: the EX5a CLI over the shared `ah_extras::manage`
 /// service must land the store tree AND append to `[extensions] default`.
@@ -297,7 +297,7 @@ async fn drive_ah_extras_add(
     src_dir: &Path,
 ) -> Result<()> {
     let mut cmd = TokioCommand::new(ah_bin);
-    cmd.arg("extras")
+    cmd.arg("extensions")
         .arg("add")
         .arg(EXTRA_NAME)
         .arg("--from")
@@ -312,14 +312,14 @@ async fn drive_ah_extras_add(
         .kill_on_drop(true);
 
     let output = match tokio::time::timeout(Duration::from_secs(60), cmd.output()).await {
-        Ok(result) => result.context("run `ah extras add`")?,
-        Err(_) => bail!("`ah extras add` timed out after 60s"),
+        Ok(result) => result.context("run `ah extensions add`")?,
+        Err(_) => bail!("`ah extensions add` timed out after 60s"),
     };
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
     if !output.status.success() {
         bail!(
-            "`ah extras add {EXTRA_NAME} --from {}` failed with {:?}\n--- stdout ---\n{}\n--- \
+            "`ah extensions add {EXTRA_NAME} --from {}` failed with {:?}\n--- stdout ---\n{}\n--- \
              stderr ---\n{}",
             src_dir.display(),
             output.status.code(),
@@ -327,7 +327,7 @@ async fn drive_ah_extras_add(
             stderr
         );
     }
-    info!("EX5b `ah extras add` OK: {}", stdout.trim());
+    info!("EX5b `ah extensions add` OK: {}", stdout.trim());
     Ok(())
 }
 
@@ -552,7 +552,7 @@ fn provenance_lists_extra(home: &Path) -> Result<bool> {
     }
 }
 
-/// Run one matrix cell: drive the REAL `ah extras add --from` CLI to install the
+/// Run one matrix cell: drive the REAL `ah extensions add --from` CLI to install the
 /// figma-wireframing Extra, then a real `ah <agent>` launch of it through the
 /// proxy. Every cell asserts the CLI's add-from-file effect (store tree + config
 /// append) and the Tier-1 launch-machinery guarantees; the MCP/skill-capable
@@ -585,7 +585,7 @@ async fn run_cell(
     let src_dir = write_extra_source(&source_root, mcp_bin, &dump_path)?;
 
     // ==================================================================
-    // THE DELIVERABLE UNDER TEST: the real `ah extras add --from` CLI.
+    // THE DELIVERABLE UNDER TEST: the real `ah extensions add --from` CLI.
     // ==================================================================
     drive_ah_extras_add(ah_bin, &ah_home, root.path(), &src_dir).await?;
 
@@ -594,14 +594,14 @@ async fn run_cell(
     let stored = ah_home.join("extensions").join(EXTRA_NAME);
     if !stored.join("extra.toml").is_file() {
         bail!(
-            "{:?}: `ah extras add --from` did not land the store tree; expected {}",
+            "{:?}: `ah extensions add --from` did not land the store tree; expected {}",
             agent,
             stored.join("extra.toml").display()
         );
     }
     if !stored.join("skills").join(format!("{EXTRA_NAME}.md")).is_file() {
         bail!(
-            "{:?}: `ah extras add --from` did not copy the skill payload into the store (expected \
+            "{:?}: `ah extensions add --from` did not copy the skill payload into the store (expected \
              {})",
             agent,
             stored.join("skills").join(format!("{EXTRA_NAME}.md")).display()
@@ -611,13 +611,13 @@ async fn run_cell(
     let default = read_user_default(&ah_home);
     if !default.iter().any(|n| n == EXTRA_NAME) {
         bail!(
-            "{:?}: `ah extras add --from` did not append '{EXTRA_NAME}' to the user [extensions] default \
+            "{:?}: `ah extensions add --from` did not append '{EXTRA_NAME}' to the user [extensions] default \
              set (got {default:?})",
             agent
         );
     }
     info!(
-        "EX5b cell {:?}: `ah extras add --from` landed the store tree + appended to [extensions] \
+        "EX5b cell {:?}: `ah extensions add --from` landed the store tree + appended to [extensions] \
          default ({default:?})",
         agent
     );
@@ -887,10 +887,10 @@ fn ensure_non_vacuous(results: &MatrixTestResults) -> Result<()> {
 
 /// EX5b verification.
 ///
-/// Matrixed across agents. Every cell first drives the REAL `ah extras add
+/// Matrixed across agents. Every cell first drives the REAL `ah extensions add
 /// <name> --from <src_dir>` CLI (asserting it lands the store tree AND appends
 /// to `[extensions] default`), then asserts the same launch-machinery + model-facing
-/// guarantees as the EX4b flagship over the CLI-added Extra — proving `ah extras
+/// guarantees as the EX4b flagship over the CLI-added Extra — proving `ah extensions
 /// add --from` shares the integration-tested add-from-file → live-session path.
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_ah_extras_add_from_file_then_real_session_via_proxy() -> Result<()> {
@@ -901,7 +901,7 @@ async fn e2e_ah_extras_add_from_file_then_real_session_via_proxy() -> Result<()>
     let mcp_bin = workspace_binaries::resolve_or_build_binary("extras_fixture_mcp")
         .context("build extras_fixture_mcp")?;
     // The real `ah` binary, resolved/built up front (shared by every cell for
-    // both `ah extras add` and `ah <agent>`).
+    // both `ah extensions add` and `ah <agent>`).
     let ah_bin = workspace_binaries::resolve_or_build_binary("ah").context("build ah")?;
 
     let scenario_file = scenarios_dir().join("launcher").join("basic_launcher.yaml");

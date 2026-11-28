@@ -181,7 +181,7 @@ impl RevocationList {
     /// are folded into the LOCAL launch revocation list (the file
     /// [`crate::market::Registry::revocations`] / launch resolution consult), so
     /// a Marketplace-side revocation is refused at launch without a separate
-    /// local `ah extras revoke`. It is deliberately **scoped to `name`** (not the
+    /// local `ah extensions revoke`. It is deliberately **scoped to `name`** (not the
     /// whole registry) so an install of one Extra never imports revocations for
     /// unrelated Extras.
     ///
@@ -190,7 +190,7 @@ impl RevocationList {
     ///   match key `(name, version, content_hash)` is skipped, so re-installing
     ///   the same revoked version adds nothing (idempotent);
     /// - **non-clobbering** — existing local entries are never removed or
-    ///   rewritten, so a revocation added by `ah extras revoke` (or a prior
+    ///   rewritten, so a revocation added by `ah extensions revoke` (or a prior
     ///   propagation) always survives;
     /// - **write-only-on-change** — the file is left untouched when nothing new
     ///   is added, so a re-install performs no spurious write.
@@ -301,7 +301,7 @@ mod tests {
     fn merge_entries_for_name_scopes_dedups_and_preserves_local() {
         let tmp = tempfile::tempdir().unwrap();
 
-        // A pre-existing LOCAL revocation (e.g. via `ah extras revoke`) that the
+        // A pre-existing LOCAL revocation (e.g. via `ah extensions revoke`) that the
         // merge must never clobber.
         RevocationList::revoke_and_save(tmp.path(), "foo", "0.9.0", None, Some("local".into()))
             .unwrap();

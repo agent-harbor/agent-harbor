@@ -9,7 +9,7 @@
  * this static-export marketing app does not take a workspace dependency on the
  * client library (the `browseMarketplace` client method is exercised in the
  * rest-client Vitest suite); the browse page fetches the same
- * `GET /api/v1/marketplace/extras` endpoint directly.
+ * `GET /api/v1/marketplace/extensions` endpoint directly.
  */
 
 /** One MCP server an Extra contributes — the network-egress audit surface. */
@@ -43,7 +43,7 @@ export interface MarketplaceExtraSummary {
   plugins?: string[];
 }
 
-/** Response for `GET /api/v1/marketplace/extras`. */
+/** Response for `GET /api/v1/marketplace/extensions`. */
 export interface MarketplaceBrowseResponse {
   registry: string;
   extras?: MarketplaceExtraSummary[];

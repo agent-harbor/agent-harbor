@@ -1513,7 +1513,7 @@ history file held from the presence check to the history line, so two
 promotions of the same version racing each other write it once: the second
 finds the first one's artifact and adds no second record.
 
-`ah extensions site-pack promote <DIR>` (or `POST /api/v1/extras/publish`
+`ah extensions site-pack promote <DIR>` (or `POST /api/v1/extensions/publish`
 with `orgInternal`, which routes a site-pack Extension here) writes the set
 only when a person holding `org.change` approved each pack's exact version for
 that set: an approval request of step kind `site_pack_promotion`, category
@@ -1536,7 +1536,7 @@ person who may admit a pack's code to run is the one who may admit it to the
 set; no new category is added.
 
 **Publication to the Marketplace.** `ah extensions site-pack publish <DIR>
---marketplace <REGISTRY>` (or `POST /api/v1/extras/publish` with
+--marketplace <REGISTRY>` (or `POST /api/v1/extensions/publish` with
 `marketplace`) sends an Extension outward only when both hold:
 
 1. each pack's exact version was **reviewed**: the set holds these bytes and

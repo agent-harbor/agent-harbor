@@ -160,8 +160,9 @@ pub struct ConnectorCatalogResponse {
     pub problems: Vec<String>,
 }
 
-/// The answer of `GET /api/v1/extensions?category=…`: its shape is the
-/// requested category's. Serialized without a tag, so the document is exactly
+/// The answer of `GET /api/v1/extensions`: with `?category=…` its shape is the
+/// requested category's, and without one it is the listing of every offered
+/// Extension. Serialized without a tag, so the document is exactly
 /// the category's own response; a client knows which category it asked for
 /// and reads that type ([`WorkspaceTemplateCatalogResponse`] or
 /// [`ConnectorCatalogResponse`]), so this enum is not deserialized.
@@ -173,6 +174,8 @@ pub enum ExtensionCategoryCatalogResponse {
     WorkspaceTemplates(WorkspaceTemplateCatalogResponse),
     /// `category=saas-connector` or `category=department-preset`.
     Connectors(ConnectorCatalogResponse),
+    /// No `category`: every offered Extension and its enablement.
+    Listing(crate::types::ExtrasListResponse),
 }
 
 // ---------------------------------------------------------------------------

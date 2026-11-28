@@ -1,9 +1,9 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! EX5 verification for the `ah extras` CLI surface.
+//! EX5 verification for the `ah extensions` CLI surface.
 //!
-//! - [`verify_ah_extras_subcommands`] drives the REAL `ah extras
+//! - [`verify_ah_extras_subcommands`] drives the REAL `ah extensions
 //!   add/remove/list/info` binary end-to-end against an isolated `AH_HOME`,
 //!   asserting that `add --from` lands the store tree AND appends to the
 //!   `[extensions] default` set at the chosen scope, that `remove` removes it, that
@@ -104,7 +104,7 @@ fn test_active_proxy_strict_schema_and_inert_install() {
         let (ok, out, err) = run_extras(
             &ah_home,
             &[
-                "extras",
+                "extensions",
                 "install",
                 "proxy-cli",
                 "--marketplace",
@@ -115,7 +115,7 @@ fn test_active_proxy_strict_schema_and_inert_install() {
         writeln!(log, "install ok={ok}\nstdout={out}\nstderr={err}")?;
         assert!(ok);
         assert!(!marker.exists(), "install executed plugin");
-        let (ok, out, err) = run_extras(&ah_home, &["extras", "--json", "info", "proxy-cli"]);
+        let (ok, out, err) = run_extras(&ah_home, &["extensions", "--json", "info", "proxy-cli"]);
         writeln!(log, "info JSON ok={ok}\nstdout={out}\nstderr={err}")?;
         assert!(ok);
         let info: Value = serde_json::from_str(&out)?;
@@ -125,7 +125,7 @@ fn test_active_proxy_strict_schema_and_inert_install() {
         );
         assert_eq!(info["privileged"], true);
         assert_eq!(info["affects_sessions"], true);
-        let (ok, out, err) = run_extras(&ah_home, &["extras", "info", "proxy-cli"]);
+        let (ok, out, err) = run_extras(&ah_home, &["extensions", "info", "proxy-cli"]);
         writeln!(log, "info human ok={ok}\nstdout={out}\nstderr={err}")?;
         assert!(ok);
         assert!(out.contains("requests security-sensitive access"));
@@ -203,7 +203,7 @@ fn test_active_proxy_strict_schema_and_inert_install() {
                 // merely changing cwd does not populate repository-scope paths.
                 .arg("--repo")
                 .arg(&repo)
-                .args(["extras", "add", "proxy-cli", "--scope", "repo", "--yes"]),
+                .args(["extensions", "add", "proxy-cli", "--scope", "repo", "--yes"]),
             &decoy,
         ))
         .reliable_output()?;
@@ -232,7 +232,7 @@ fn test_active_proxy_strict_schema_and_inert_install() {
         let (ok, out, err) = run_extras(
             &ah_home,
             &[
-                "extras",
+                "extensions",
                 "install",
                 "observer-cli",
                 "--from",
@@ -242,7 +242,7 @@ fn test_active_proxy_strict_schema_and_inert_install() {
         );
         writeln!(log, "observer install ok={ok}\nstdout={out}\nstderr={err}")?;
         assert!(ok);
-        let (ok, out, err) = run_extras(&ah_home, &["extras", "info", "observer-cli"]);
+        let (ok, out, err) = run_extras(&ah_home, &["extensions", "info", "observer-cli"]);
         writeln!(log, "observer info ok={ok}\nstdout={out}\nstderr={err}")?;
         assert!(ok);
         assert!(out.contains("code-execution / response-inspection requests"));
@@ -284,7 +284,7 @@ fn test_active_proxy_strict_schema_and_inert_install() {
             let (ok, out, err) = run_extras(
                 &ah_home,
                 &[
-                    "extras",
+                    "extensions",
                     "install",
                     "proxy-cli",
                     "--from",
@@ -327,7 +327,7 @@ fn write_extra_source(parent: &Path, name: &str, version: &str) -> std::path::Pa
     dir
 }
 
-/// Run `ah extras ...` against an isolated `AH_HOME` and return
+/// Run `ah extensions ...` against an isolated `AH_HOME` and return
 /// `(success, stdout, stderr)`.
 fn run_extras(ah_home: &Path, args: &[&str]) -> (bool, String, String) {
     let output = scrub_git_environment(
@@ -371,7 +371,7 @@ fn verify_ah_extras_subcommands() {
     let (ok, _out, err) = run_extras(
         &ah_home,
         &[
-            "extras",
+            "extensions",
             "add",
             "my-extra",
             "--from",
@@ -403,7 +403,7 @@ fn verify_ah_extras_subcommands() {
     let (ok, _o, err) = run_extras(
         &ah_home,
         &[
-            "extras",
+            "extensions",
             "add",
             "other-extra",
             "--from",
@@ -421,7 +421,7 @@ fn verify_ah_extras_subcommands() {
     let (ok, _o, err) = run_extras(
         &ah_home,
         &[
-            "extras",
+            "extensions",
             "add",
             "my-extra",
             "--from",
@@ -437,7 +437,7 @@ fn verify_ah_extras_subcommands() {
     );
 
     // 4. `list --json` reports the effective default set + the installed store.
-    let (ok, out, err) = run_extras(&ah_home, &["extras", "--json", "list"]);
+    let (ok, out, err) = run_extras(&ah_home, &["extensions", "--json", "list"]);
     assert!(ok, "list should succeed; stderr: {err}");
     let list: Value = serde_json::from_str(&out).expect("list emits JSON");
     let default: Vec<String> = list["default"]
@@ -463,7 +463,7 @@ fn verify_ah_extras_subcommands() {
     );
 
     // 5. `info --json` reports the parsed manifest.
-    let (ok, out, err) = run_extras(&ah_home, &["extras", "--json", "info", "my-extra"]);
+    let (ok, out, err) = run_extras(&ah_home, &["extensions", "--json", "info", "my-extra"]);
     assert!(ok, "info should succeed; stderr: {err}");
     let info: Value = serde_json::from_str(&out).expect("info emits JSON");
     assert_eq!(info["name"], "my-extra");
@@ -485,7 +485,7 @@ fn verify_ah_extras_subcommands() {
     );
 
     // 6. `remove` drops the Extra from the default set.
-    let (ok, _o, err) = run_extras(&ah_home, &["extras", "remove", "my-extra"]);
+    let (ok, _o, err) = run_extras(&ah_home, &["extensions", "remove", "my-extra"]);
     assert!(ok, "remove should succeed; stderr: {err}");
     assert_eq!(
         read_user_default(&ah_home),
@@ -497,7 +497,7 @@ fn verify_ah_extras_subcommands() {
     let (ok, _o, err) = run_extras(
         &ah_home,
         &[
-            "extras",
+            "extensions",
             "install",
             "other-extra@2.0.0",
             "--from",
@@ -579,7 +579,7 @@ fn verify_launch_flags_override_after_merge() {
 
 /// D8: the FIRST-CLASS `figma-wireframing` Extra that `ah` ships in its
 /// standard library (`ah-lib/extensions/figma-wireframing/`) installs through the
-/// REAL `ah extras add --from` binary path — the same add-from-file primitive
+/// REAL `ah extensions add --from` binary path — the same add-from-file primitive
 /// the Marketplace install reduces to. This proves the shipped worked-example
 /// Extra (official Figma MCP + `figma-pat` credential + skill) genuinely
 /// replaces the hand-wired plaintext `.mcp.json` setup: it lands the store
@@ -603,7 +603,7 @@ fn verify_shipped_figma_wireframing_extra_installs_via_add_from() {
     let (ok, _out, err) = run_extras(
         &ah_home,
         &[
-            "extras",
+            "extensions",
             "add",
             "figma-wireframing",
             "--from",
@@ -642,7 +642,10 @@ fn verify_shipped_figma_wireframing_extra_installs_via_add_from() {
     // `info --json` reports the parsed manifest, including the figma MCP + the
     // figma-pat credential injected as env FIGMA_API_KEY (the capability-audit
     // surface EX7 exposes).
-    let (ok, out, err) = run_extras(&ah_home, &["extras", "--json", "info", "figma-wireframing"]);
+    let (ok, out, err) = run_extras(
+        &ah_home,
+        &["extensions", "--json", "info", "figma-wireframing"],
+    );
     assert!(ok, "info should succeed; stderr: {err}");
     let info: Value = serde_json::from_str(&out).expect("info emits JSON");
     assert_eq!(info["name"], "figma-wireframing");

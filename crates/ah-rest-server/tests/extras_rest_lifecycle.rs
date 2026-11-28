@@ -232,7 +232,7 @@ async fn extras_rest_lifecycle_covers_management_and_marketplace_routes() {
 
     let published: PublishExtraResponse = send_json(
         &mut log,
-        client.post(api("/extras/publish")).json(&json!({
+        client.post(api("/extensions/publish")).json(&json!({
             "path": source,
             "requester": "rest-test",
             "marketplace": registry,
@@ -249,7 +249,7 @@ async fn extras_rest_lifecycle_covers_management_and_marketplace_routes() {
     let catalog: MarketplaceBrowseResponse = send_json(
         &mut log,
         client
-            .get(api("/marketplace/extras"))
+            .get(api("/marketplace/extensions"))
             .query(&[("registry", registry.to_string_lossy().as_ref())]),
         StatusCode::OK,
     )
@@ -258,6 +258,24 @@ async fn extras_rest_lifecycle_covers_management_and_marketplace_routes() {
     assert_eq!(catalog.extras[0].name, "rest-fixture");
     assert!(catalog.extras[0].privileged && catalog.extras[0].affects_sessions);
     assert_eq!(catalog.extras[0].ui_plugins, ["ui-panel"]);
+    // The old browse path answers the same for the deployed website, the one
+    // client the alias is kept for.
+    let aliased: MarketplaceBrowseResponse = send_json(
+        &mut log,
+        client
+            .get(api("/marketplace/extras"))
+            .query(&[("registry", registry.to_string_lossy().as_ref())]),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(aliased, catalog);
+    // Every other old route is gone.
+    let gone = client.get(api("/extras")).send().await.unwrap().status();
+    assert_eq!(
+        gone,
+        StatusCode::NOT_FOUND,
+        "no alias is kept for /api/v1/extras"
+    );
     assert_eq!(
         catalog.extras[0].active_proxy_plugins[0].manifest,
         active_manifest
@@ -297,13 +315,24 @@ async fn extras_rest_lifecycle_covers_management_and_marketplace_routes() {
     assert_eq!(installed.default, vec!["rest-fixture"]);
 
     let list: ExtrasListResponse =
-        send_json(&mut log, client.get(api("/extras")), StatusCode::OK).await;
+        send_json(&mut log, client.get(api("/extensions")), StatusCode::OK).await;
     assert_eq!(list.default, vec!["rest-fixture"]);
     assert_eq!(list.installed, vec!["rest-fixture"]);
+    // The unfiltered listing names the installed Extension, enabled by the
+    // server's own default set.
+    let row = list
+        .extensions
+        .iter()
+        .find(|row| row.name == "rest-fixture")
+        .expect("the listing names the installed Extension");
+    assert_eq!(row.state, "enabled");
+    assert_eq!(row.scopes, ["host"]);
+    assert_eq!(row.version.as_deref(), Some("1.0.0"));
+    assert!(row.affects_sessions);
 
     let info: ExtraInfo = send_json(
         &mut log,
-        client.get(api("/extras/rest-fixture")),
+        client.get(api("/extensions/rest-fixture")),
         StatusCode::OK,
     )
     .await;
@@ -339,7 +368,7 @@ async fn extras_rest_lifecycle_covers_management_and_marketplace_routes() {
     let nested_before = std::fs::read(source.join("active/plugin.toml")).unwrap();
     std::fs::write(source.join("active/plugin.toml"), "unknown=true").unwrap();
     let response = client
-        .post(api("/extras"))
+        .post(api("/extensions"))
         .json(&json!({"name":"rest-fixture", "from":source}))
         .send()
         .await
@@ -360,7 +389,7 @@ async fn extras_rest_lifecycle_covers_management_and_marketplace_routes() {
 
     let removed: ExtrasMutationResponse = send_json(
         &mut log,
-        client.delete(api("/extras/rest-fixture")).query(&[("purge", "true")]),
+        client.delete(api("/extensions/rest-fixture")).query(&[("purge", "true")]),
         StatusCode::OK,
     )
     .await;
@@ -373,7 +402,7 @@ async fn extras_rest_lifecycle_covers_management_and_marketplace_routes() {
 
     let added: ExtrasMutationResponse = send_json(
         &mut log,
-        client.post(api("/extras")).json(&json!({
+        client.post(api("/extensions")).json(&json!({
             "name": "rest-fixture",
             "from": source,
         })),

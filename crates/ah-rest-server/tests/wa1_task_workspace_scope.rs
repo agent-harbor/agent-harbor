@@ -150,7 +150,7 @@ async fn create_workspace(base_url: &str, name: &str) -> Workspace {
 
 async fn enable_at_workspace(base_url: &str, workspace: &Workspace, extra: &str) {
     let response = Client::new()
-        .put(format!("{base_url}/api/v1/extras/defaults"))
+        .put(format!("{base_url}/api/v1/extensions/defaults"))
         .json(&SetExtraDefaultsRequest {
             scope: ExtraOptionsScope::Workspace,
             workspace_id: Some(workspace.id.clone()),

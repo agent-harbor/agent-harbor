@@ -9,8 +9,8 @@
  * part requests (`POST /api/v1/extensions/install/plan`) and shows the approval
  * screen, intent forms included; the approved install
  * (`POST /api/v1/extensions/install`) carries the approvals, a narrowed request
- * left out; then `PUT /api/v1/extras/defaults` records enablement and the
- * effective default set (`GET /api/v1/extras`) reflects it. An installed
+ * left out; then `PUT /api/v1/extensions/defaults` records enablement and the
+ * effective default set (`GET /api/v1/extensions`) reflects it. An installed
  * Extension's grants can be revoked one at a time. The catalog reflects a general
  * admin-gated config reload's `marketplace` subsystem (EX15).
  */
@@ -228,13 +228,13 @@ describe('verify_webui_marketplace_install_over_unified_model', () => {
         ],
       }),
     );
-    // … then PUT /api/v1/extras/defaults records enablement at the chosen scope.
+    // … then PUT /api/v1/extensions/defaults records enablement at the chosen scope.
     expect(setExtraDefaults).toHaveBeenCalledWith({
       scope: 'org',
       add: [{ name: 'figma-wireframing' }],
     });
 
-    // The install reflects in the effective default set (GET /api/v1/extras).
+    // The install reflects in the effective default set (GET /api/v1/extensions).
     await waitFor(() =>
       expect(screen.getByTestId('effective-set').textContent).toContain('figma-wireframing'),
     );

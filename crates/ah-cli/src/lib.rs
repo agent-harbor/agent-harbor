@@ -568,13 +568,10 @@ pub enum Commands {
     /// the credentials they require
     /// (`ah extensions list|info|add|remove|options|install|publish`).
     ///
-    /// `5ff13de22` rebranded the subsystem from "extras" to "extensions" —
-    /// the crate, the `[extensions]` config table and the
-    /// `$AH_HOME/extensions/` store all moved — and `specs/CLI/extensions.md`
-    /// documents the commands under the new name. The command keeps `extras`
-    /// as a visible alias so the older spelling, which appears in scripts and
-    /// in the `ah extras add` end-to-end tests, keeps working.
-    #[command(name = "extensions", visible_alias = "extras")]
+    /// "Extras" is the old name of the subsystem; `specs/CLI/extensions.md`
+    /// documents the commands under this one, and no `extras` alias is kept
+    /// (operator decision, 2026-11-27).
+    #[command(name = "extensions")]
     Extras(extras::ExtrasArgs),
     /// Browser profile management commands
     #[command(name = "browser-profiles")]

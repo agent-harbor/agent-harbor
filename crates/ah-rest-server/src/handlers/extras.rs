@@ -1,12 +1,12 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Extras management REST endpoints (`/api/v1/extras`) — the list/info/add/
+//! Extras management REST endpoints (`/api/v1/extensions`) — the list/info/add/
 //! remove/install/publish surface used by the CLI, GUI, and (later) the
 //! Marketplace. See `specs/Extras.md` §"REST surface".
 //!
 //! The handlers delegate to the SHARED service ([`ah_extras::manage`]) that the
-//! `ah extras` CLI uses, so the REST surface and the CLI never diverge:
+//! `ah extensions` CLI uses, so the REST surface and the CLI never diverge:
 //! `add --from` / `install --from` reduce to the add-from-file primitive
 //! ([`ah_extras::load_extra`]), edits land in the `[extensions] default` set at the
 //! chosen config scope, and the EX3 monotonic policy floor composes the
@@ -28,24 +28,14 @@ use ah_extras::manage::{self, ExtrasScope, PublishRequest, PublishTarget, TrustP
 use ah_extras::market::PublishedExtra;
 use ah_extras::{OrgContext, PublisherIdentity, Registry};
 use ah_rest_api_contract::{
-    AddExtraRequest, ExtraCredentialInfo, ExtraInfo, ExtraMcpServerInfo, ExtrasListResponse,
-    ExtrasMutationResponse, MarketplaceBrowseResponse, MarketplaceExtraSummary,
-    PublishExtraRequest, PublishExtraResponse,
+    AddExtraRequest, ExtraCredentialInfo, ExtraInfo, ExtraMcpServerInfo, ExtrasMutationResponse,
+    MarketplaceBrowseResponse, MarketplaceExtraSummary, PublishExtraRequest, PublishExtraResponse,
 };
 use config_core::paths::Paths;
-use config_core::provenance::Provenance;
 
 /// Resolve the host's config file paths (the layers `ah` itself merges).
 pub(crate) fn host_paths() -> Paths {
     config_core::paths::discover_paths(None)
-}
-
-/// Resolve the host's config provenance (the per-scope `[extensions] default`
-/// history the floor composes).
-fn host_provenance(paths: &Paths) -> ServerResult<Provenance> {
-    Ok(config_core::load_all(paths, None)
-        .map_err(|err| ServerError::Internal(format!("failed to load configuration: {err}")))?
-        .provenance)
 }
 
 /// Resolve the host's install-time trust policy from the merged
@@ -155,7 +145,7 @@ fn to_marketplace_summary(published: PublishedExtra) -> MarketplaceExtraSummary 
     }
 }
 
-/// Query parameters for `GET /api/v1/marketplace/extras`.
+/// Query parameters for `GET /api/v1/marketplace/extensions`.
 #[derive(Debug, Default, Deserialize)]
 pub struct MarketplaceBrowseQuery {
     /// The registry root to browse (an outward Marketplace mirror or a
@@ -168,14 +158,14 @@ pub struct MarketplaceBrowseQuery {
 }
 
 /// Browse the Extras PUBLISHED in a Marketplace registry — the registry-catalog
-/// counterpart to `GET /api/v1/extras` (which lists the local store). Enumerates
+/// counterpart to `GET /api/v1/extensions` (which lists the local store). Enumerates
 /// each published Extra with its versions, publisher id, and the latest
 /// version's declared-capability audit surface (MCP hosts, credential scopes,
 /// plugins) so the surface can be reviewed before install. Filters by `q`
 /// (matched against name + description) when provided.
 #[utoipa::path(
     get,
-    path = "/api/v1/marketplace/extras",
+    path = "/api/v1/marketplace/extensions",
     params(
         ("registry" = Option<String>, Query, description = "Registry root to browse; defaults to the workspace .ah/org/extras"),
         ("q" = Option<String>, Query, description = "Case-insensitive search over name + description")
@@ -222,33 +212,10 @@ pub async fn browse_marketplace(
     }))
 }
 
-/// List Extras: the effective default set (after the policy floor) and the
-/// Extra names installed in the local store.
-#[utoipa::path(
-    get,
-    path = "/api/v1/extras",
-    responses(
-        (status = 200, description = "The effective default set + installed store", body = ExtrasListResponse),
-        (status = 500, description = "Internal server error")
-    ),
-    tag = "extras"
-)]
-pub async fn list_extras() -> ServerResult<Json<ExtrasListResponse>> {
-    let paths = host_paths();
-    let provenance = host_provenance(&paths)?;
-    let set = manage::effective_default(&provenance);
-    let installed = manage::installed_extras();
-    Ok(Json(ExtrasListResponse {
-        default: set.effective,
-        installed,
-        clamped: set.clamped,
-    }))
-}
-
 /// Show an installed Extra's parsed manifest.
 #[utoipa::path(
     get,
-    path = "/api/v1/extras/{name}",
+    path = "/api/v1/extensions/{name}",
     params(("name" = String, Path, description = "The Extra name as stored in the local store")),
     responses(
         (status = 200, description = "The Extra manifest summary", body = ExtraInfo),
@@ -266,7 +233,7 @@ pub async fn get_extra(Path(name): Path<String>) -> ServerResult<Json<ExtraInfo>
 /// Marketplace install reduces to).
 #[utoipa::path(
     post,
-    path = "/api/v1/extras",
+    path = "/api/v1/extensions",
     request_body = AddExtraRequest,
     responses(
         (status = 200, description = "The Extra was added to the default set", body = ExtrasMutationResponse),
@@ -296,7 +263,7 @@ pub async fn add_extra(
     }))
 }
 
-/// Query parameters for `DELETE /api/v1/extras/{name}`.
+/// Query parameters for `DELETE /api/v1/extensions/{name}`.
 #[derive(Debug, Default, Deserialize)]
 pub struct RemoveExtraQuery {
     /// The config scope to edit (`user` | `repo` | `repo-user`); default `user`.
@@ -309,7 +276,7 @@ pub struct RemoveExtraQuery {
 /// Remove an Extra from the `[extensions] default` set at the chosen scope.
 #[utoipa::path(
     delete,
-    path = "/api/v1/extras/{name}",
+    path = "/api/v1/extensions/{name}",
     params(
         ("name" = String, Path, description = "The Extra name to remove"),
         ("scope" = Option<String>, Query, description = "Config scope: user (default), repo, repo-user"),
@@ -358,7 +325,7 @@ pub async fn remove_extra(
 /// `SITE_PACK_UNREVIEWED`); calling again after the approval publishes.
 #[utoipa::path(
     post,
-    path = "/api/v1/extras/publish",
+    path = "/api/v1/extensions/publish",
     request_body = PublishExtraRequest,
     responses(
         (status = 200, description = "The Extra was published", body = PublishExtraResponse),
@@ -429,7 +396,7 @@ pub async fn publish_extra(
     }))
 }
 
-/// The site-pack path of `POST /api/v1/extras/publish` (see
+/// The site-pack path of `POST /api/v1/extensions/publish` (see
 /// [`publish_extra`]): the gates of `handlers/site_pack_approvals.rs` over the
 /// server's database, with the caller as the requester.
 async fn publish_site_pack_extension(

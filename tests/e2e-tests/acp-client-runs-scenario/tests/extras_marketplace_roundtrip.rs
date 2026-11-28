@@ -12,10 +12,10 @@
 //! download-and-apply code, only a fetch→verify front-half in front of the EX0
 //! add-from-file primitive.
 //!
-//! Where EX5b drives `ah extras add <name> --from <dir>` to land the Extra, this
+//! Where EX5b drives `ah extensions add <name> --from <dir>` to land the Extra, this
 //! e2e drives the REAL Marketplace CLI end-to-end, per cell:
 //!
-//! 1. **Publish.** `ah extras publish <src_dir> --marketplace <registry_dir>
+//! 1. **Publish.** `ah extensions publish <src_dir> --marketplace <registry_dir>
 //!    --as <requester>` signs + versions + content-addresses the Extra and
 //!    writes it into a hermetic local registry `TempDir`. The workspace has no
 //!    `.ah/org/`, so the requester resolves to the spec's solo-developer context
@@ -23,7 +23,7 @@
 //!    authorized. Asserted: the signed, versioned artifact landed at
 //!    `<registry>/<name>/<version>/{extra.toml, skills/…, extra.sig,
 //!    publisher.toml}` plus the registry-root `publishers.toml` trust anchor.
-//! 2. **Install.** `ah extras install <name> --marketplace <registry_dir>`
+//! 2. **Install.** `ah extensions install <name> --marketplace <registry_dir>`
 //!    fetches the artifact into a temp dir, VERIFIES its ed25519 signature
 //!    against the registry trust anchor (recomputing the content hash from the
 //!    artifact bytes), and reduces to the add-from-file primitive — landing the
@@ -203,8 +203,8 @@ fn init_git_workspace(workspace: &Path) -> Result<()> {
 }
 
 /// Write the figma-wireframing-style Extra SOURCE tree under `<parent>/<name>/`
-/// (a directory OUTSIDE the store AND outside the registry — `ah extras publish`
-/// copies it into the registry, and `ah extras install` later fetches it back).
+/// (a directory OUTSIDE the store AND outside the registry — `ah extensions publish`
+/// copies it into the registry, and `ah extensions install` later fetches it back).
 /// Returns the source directory to pass to `publish`. The layout matches the
 /// flagship's on-disk store tree: an `extra.toml` (skill + hermetic stdio
 /// fixture MCP + `figma-pat` env credential) plus the skill payload. The MCP
@@ -293,7 +293,7 @@ fn read_user_default(ah_home: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Drive the REAL `ah extras publish <src_dir> --marketplace <registry_dir>
+/// Drive the REAL `ah extensions publish <src_dir> --marketplace <registry_dir>
 /// --as <PUBLISHER_ID>` binary (same binary-resolution + env as the launch),
 /// signing + versioning + content-addressing the Extra into the hermetic local
 /// registry. The subprocess cwd is a directory with NO `.ah/org/`, so the
@@ -308,7 +308,7 @@ async fn drive_ah_extras_publish(
     cwd: &Path,
 ) -> Result<()> {
     let mut cmd = TokioCommand::new(ah_bin);
-    cmd.arg("extras")
+    cmd.arg("extensions")
         .arg("publish")
         .arg(src_dir)
         .arg("--marketplace")
@@ -326,14 +326,14 @@ async fn drive_ah_extras_publish(
         .kill_on_drop(true);
 
     let output = match tokio::time::timeout(Duration::from_secs(60), cmd.output()).await {
-        Ok(result) => result.context("run `ah extras publish`")?,
-        Err(_) => bail!("`ah extras publish` timed out after 60s"),
+        Ok(result) => result.context("run `ah extensions publish`")?,
+        Err(_) => bail!("`ah extensions publish` timed out after 60s"),
     };
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
     if !output.status.success() {
         bail!(
-            "`ah extras publish {} --marketplace {}` failed with {:?}\n--- stdout ---\n{}\n--- \
+            "`ah extensions publish {} --marketplace {}` failed with {:?}\n--- stdout ---\n{}\n--- \
              stderr ---\n{}",
             src_dir.display(),
             registry_dir.display(),
@@ -342,11 +342,11 @@ async fn drive_ah_extras_publish(
             stderr
         );
     }
-    info!("EX6b `ah extras publish` OK: {}", stdout.trim());
+    info!("EX6b `ah extensions publish` OK: {}", stdout.trim());
     Ok(())
 }
 
-/// Drive the REAL `ah extras install <EXTRA_NAME> --marketplace <registry_dir>`
+/// Drive the REAL `ah extensions install <EXTRA_NAME> --marketplace <registry_dir>`
 /// binary against the isolated `AH_HOME` (same binary-resolution + env as the
 /// launch). This is the deliverable under test: fetch → verify signature →
 /// add-from-file, landing the store tree AND appending to `[extensions] default`.
@@ -357,7 +357,7 @@ async fn drive_ah_extras_install(
     registry_dir: &Path,
 ) -> Result<()> {
     let mut cmd = TokioCommand::new(ah_bin);
-    cmd.arg("extras")
+    cmd.arg("extensions")
         .arg("install")
         .arg(EXTRA_NAME)
         .arg("--marketplace")
@@ -372,14 +372,14 @@ async fn drive_ah_extras_install(
         .kill_on_drop(true);
 
     let output = match tokio::time::timeout(Duration::from_secs(60), cmd.output()).await {
-        Ok(result) => result.context("run `ah extras install`")?,
-        Err(_) => bail!("`ah extras install` timed out after 60s"),
+        Ok(result) => result.context("run `ah extensions install`")?,
+        Err(_) => bail!("`ah extensions install` timed out after 60s"),
     };
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
     if !output.status.success() {
         bail!(
-            "`ah extras install {EXTRA_NAME} --marketplace {}` failed with {:?}\n--- stdout ---\n{}\
+            "`ah extensions install {EXTRA_NAME} --marketplace {}` failed with {:?}\n--- stdout ---\n{}\
              \n--- stderr ---\n{}",
             registry_dir.display(),
             output.status.code(),
@@ -387,7 +387,7 @@ async fn drive_ah_extras_install(
             stderr
         );
     }
-    info!("EX6b `ah extras install` OK: {}", stdout.trim());
+    info!("EX6b `ah extensions install` OK: {}", stdout.trim());
     Ok(())
 }
 
@@ -621,7 +621,7 @@ fn assert_published_artifact(agent: AgentType, registry_dir: &Path) -> Result<()
         let p = artifact_dir.join(rel);
         if !p.is_file() {
             bail!(
-                "{:?}: `ah extras publish` did not write '{rel}' in the signed artifact (expected \
+                "{:?}: `ah extensions publish` did not write '{rel}' in the signed artifact (expected \
                  {})",
                 agent,
                 p.display()
@@ -638,7 +638,7 @@ fn assert_published_artifact(agent: AgentType, registry_dir: &Path) -> Result<()
     let publishers = registry_dir.join("publishers.toml");
     if !publishers.is_file() {
         bail!(
-            "{:?}: `ah extras publish` did not establish the registry trust anchor (expected {})",
+            "{:?}: `ah extensions publish` did not establish the registry trust anchor (expected {})",
             agent,
             publishers.display()
         );
@@ -670,7 +670,7 @@ fn assert_published_artifact(agent: AgentType, registry_dir: &Path) -> Result<()
 }
 
 /// Run one matrix cell: publish the figma-wireframing Extra into a hermetic
-/// local Marketplace registry, install it via the REAL `ah extras install
+/// local Marketplace registry, install it via the REAL `ah extensions install
 /// --marketplace` CLI (fetch → verify → add-from-file), then a real `ah <agent>`
 /// launch of it through the proxy. Every cell asserts the published artifact,
 /// the install's add-from-file effect (store tree + config append), and the
@@ -726,7 +726,7 @@ async fn run_cell(
     // ==================================================================
     // THE DELIVERABLE UNDER TEST, STEP 2: install fetches + VERIFIES the
     // signature + reduces to add-from-file. We drive the REAL
-    // `ah extras install --marketplace` CLI (NOT a direct `--from`), so a
+    // `ah extensions install --marketplace` CLI (NOT a direct `--from`), so a
     // populated store tree + config prove fetch+verify+add-from-file.
     // ==================================================================
     drive_ah_extras_install(ah_bin, &ah_home, root.path(), &registry_dir).await?;
@@ -736,14 +736,14 @@ async fn run_cell(
     let stored = ah_home.join("extensions").join(EXTRA_NAME);
     if !stored.join("extra.toml").is_file() {
         bail!(
-            "{:?}: `ah extras install --marketplace` did not land the store tree; expected {}",
+            "{:?}: `ah extensions install --marketplace` did not land the store tree; expected {}",
             agent,
             stored.join("extra.toml").display()
         );
     }
     if !stored.join("skills").join(format!("{EXTRA_NAME}.md")).is_file() {
         bail!(
-            "{:?}: `ah extras install --marketplace` did not stage the verified skill payload into \
+            "{:?}: `ah extensions install --marketplace` did not stage the verified skill payload into \
              the store (expected {})",
             agent,
             stored.join("skills").join(format!("{EXTRA_NAME}.md")).display()
@@ -753,13 +753,13 @@ async fn run_cell(
     let default = read_user_default(&ah_home);
     if !default.iter().any(|n| n == EXTRA_NAME) {
         bail!(
-            "{:?}: `ah extras install --marketplace` did not append '{EXTRA_NAME}' to the user \
+            "{:?}: `ah extensions install --marketplace` did not append '{EXTRA_NAME}' to the user \
              [extensions] default set (got {default:?})",
             agent
         );
     }
     info!(
-        "EX6b cell {:?}: `ah extras install --marketplace` fetched+verified+landed the store tree \
+        "EX6b cell {:?}: `ah extensions install --marketplace` fetched+verified+landed the store tree \
          + appended to [extensions] default ({default:?})",
         agent
     );
@@ -1031,9 +1031,9 @@ fn ensure_non_vacuous(results: &MatrixTestResults) -> Result<()> {
 /// EX6b verification.
 ///
 /// Matrixed across agents. Every cell first publishes a signed, versioned Extra
-/// into a hermetic local Marketplace registry via the REAL `ah extras publish
+/// into a hermetic local Marketplace registry via the REAL `ah extensions publish
 /// --marketplace` CLI (asserting the signed artifact landed), then installs it
-/// via the REAL `ah extras install --marketplace` CLI (fetch → verify signature
+/// via the REAL `ah extensions install --marketplace` CLI (fetch → verify signature
 /// → add-from-file, asserting it lands the store tree AND appends to `[extensions]
 /// default`), then asserts the same launch-machinery + model-facing guarantees
 /// as the EX4b flagship over the installed Extra — proving the Marketplace
@@ -1047,7 +1047,7 @@ async fn e2e_marketplace_install_roundtrip_via_proxy() -> Result<()> {
     let mcp_bin = workspace_binaries::resolve_or_build_binary("extras_fixture_mcp")
         .context("build extras_fixture_mcp")?;
     // The real `ah` binary, resolved/built up front (shared by every cell for
-    // `ah extras publish`, `ah extras install`, and `ah <agent>`).
+    // `ah extensions publish`, `ah extensions install`, and `ah <agent>`).
     let ah_bin = workspace_binaries::resolve_or_build_binary("ah").context("build ah")?;
 
     let scenario_file = scenarios_dir().join("launcher").join("basic_launcher.yaml");

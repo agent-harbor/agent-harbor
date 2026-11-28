@@ -770,7 +770,7 @@ pub struct UnresolvedJournal {
 ///
 /// A sweep is *complete* when nothing is left unresolved. An unresolved entry
 /// is never a silently dropped journal: it names the file, the Extra (when
-/// known) and the reason, so `ah extras doctor` can surface it.
+/// known) and the reason, so `ah extensions doctor` can surface it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RecoveryReport {
     /// Extras whose interrupted transaction reached a terminal state, in the

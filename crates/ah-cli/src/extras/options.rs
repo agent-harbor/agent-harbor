@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `ah extras options <NAME>` — the CLI surface of the EX13 schema-driven
+//! `ah extensions options <NAME>` — the CLI surface of the EX13 schema-driven
 //! options editor + the launch-options override view.
 //!
 //! - **`--set KEY=VALUE [--scope org|team|workspace|repo]`** edits the stored
@@ -35,7 +35,7 @@ use ah_local_db::{DEFAULT_TENANT_ID, Database};
 
 use crate::config::ConfigResult;
 
-/// The scope an `ah extras options --set` edit lands in (the EX11 database
+/// The scope an `ah extensions options --set` edit lands in (the EX11 database
 /// fragment tiers). Mirrors the WebUI/TUI scope picker.
 #[derive(Debug, Clone, Copy, ValueEnum, Default, PartialEq, Eq)]
 pub enum OptionsScopeArg {
@@ -116,7 +116,7 @@ pub struct OptionsArgs {
 }
 
 impl OptionsArgs {
-    /// Execute `ah extras options`.
+    /// Execute `ah extensions options`.
     pub async fn run(self, config: &ConfigResult, json_output: bool) -> Result<()> {
         use ah_extras::store::ExtensionStore as _;
         // Load the Extra manifest for the `[[options]]` schema (EX10) that drives
@@ -126,7 +126,7 @@ impl OptionsArgs {
         let dir = store.extension_dir(&self.name).ok_or_else(|| {
             anyhow::anyhow!(
                 "Extra '{}' is not installed in the local store; add it with \
-                 `ah extras add {} --from <path>`",
+                 `ah extensions add {} --from <path>`",
                 self.name,
                 self.name
             )

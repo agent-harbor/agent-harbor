@@ -4,7 +4,7 @@
  *
  * EX17 — the OSS Marketplace FRAMEWORK (browse / install / manage). This is the
  * always-rendered, OSS-available surface of the unified Extras model: it browses
- * the offered catalog (`GET /api/v1/marketplace/extras`), reloads it through the
+ * the offered catalog (`GET /api/v1/marketplace/extensions`), reloads it through the
  * admin-gated general config reload (`POST /api/v1/config/reload` with the
  * `marketplace` subsystem, EX15), and installs an Extension in-product over the
  * ONE install path: Install fetches what each part requests
@@ -13,7 +13,7 @@
  * (`POST /api/v1/extensions/install`) verifies the Extension, records its
  * install and the approvals in the organization's owner grants record and
  * stages its `[[ui_plugins]]` into the plugin host; then
- * `PUT /api/v1/extras/defaults` records enablement at the chosen scope. An
+ * `PUT /api/v1/extensions/defaults` records enablement at the chosen scope. An
  * installed Extension's Grants button opens the same screen over its grants
  * (`/api/v1/extensions/{name}/grants`): approve, deny, revoke one grant.
  *

@@ -85,7 +85,7 @@ const createFallbackDraft = (): DraftTask => ({
 });
 
 /**
- * Projects the effective enablement union (`GET /api/v1/extras/defaults`) into the
+ * Projects the effective enablement union (`GET /api/v1/extensions/defaults`) into the
  * session-affecting Extras the launch dialog offers as per-task toggles
  * (EX13/EX17). Only `affects_sessions = true` entries are eligible per-task — a
  * `[[ui_plugins]]`-only workspace surface is filtered out. Each offered Extra is

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! D10 verification: the Marketplace catalog BROWSE endpoint
-//! (`GET /api/v1/marketplace/extras`).
+//! (`GET /api/v1/marketplace/extensions`).
 //!
 //! Publishes a couple of signed Extras into a hermetic on-disk registry (mirror
 //! of the EX6 `marketplace` integration-test setup), spins up the mock REST
@@ -165,7 +165,7 @@ async fn browse_marketplace_lists_published_extras_with_capability_surface() {
     let (base_url, _handle) = spawn_mock_server().await;
     let client = Client::new();
     let url = format!(
-        "{}/api/v1/marketplace/extras?registry={}",
+        "{}/api/v1/marketplace/extensions?registry={}",
         base_url,
         urlencode(&market.to_string_lossy())
     );
@@ -233,7 +233,7 @@ async fn browse_marketplace_filters_by_search_term() {
     let (base_url, _handle) = spawn_mock_server().await;
     let client = Client::new();
     let url = format!(
-        "{}/api/v1/marketplace/extras?registry={}&q=FIGMA",
+        "{}/api/v1/marketplace/extensions?registry={}&q=FIGMA",
         base_url,
         urlencode(&market.to_string_lossy())
     );
@@ -261,7 +261,7 @@ async fn browse_marketplace_empty_registry_is_empty() {
     let (base_url, _handle) = spawn_mock_server().await;
     let client = Client::new();
     let url = format!(
-        "{}/api/v1/marketplace/extras?registry={}",
+        "{}/api/v1/marketplace/extensions?registry={}",
         base_url,
         urlencode(&empty.to_string_lossy())
     );

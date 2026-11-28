@@ -9,7 +9,7 @@
 //! This is the motivating worked example of the Extras initiative: the Figma
 //! wireframing setup (official Figma MCP + a `figma-pat` credential + the
 //! `figma-wireframing` skill) that once had to be hand-wired into `.mcp.json`
-//! now collapses into ONE shipped Extra declaration. The CLI `ah extras add
+//! now collapses into ONE shipped Extra declaration. The CLI `ah extensions add
 //! --from` half of the proof lives in `crates/ah-cli/tests`.
 
 use std::path::PathBuf;

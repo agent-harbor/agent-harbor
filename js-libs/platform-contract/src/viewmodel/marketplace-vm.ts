@@ -10,7 +10,7 @@
  * derived "Entitled" / "Purchase" / "Contact Sales" call-to-action, the paid
  * purchase action (a Stripe Checkout redirect via
  * `POST /api/v1/orgs/:org/extras/:sku/checkout`), and the published-registry
- * browse of free/community Extras (D10's `GET /api/v1/marketplace/extras`).
+ * browse of free/community Extras (D10's `GET /api/v1/marketplace/extensions`).
  *
  * The SolidJS component (`platform/src/marketplace/MarketplacePage.tsx`) threads
  * these pure functions through signals; the VM unit tests
@@ -120,7 +120,7 @@ export interface MarketplaceApi {
   getEntitlement(orgId: string, sku: string): Promise<EntitlementState>;
   /** Creates a Stripe Checkout session for a paid Extra (`POST /api/v1/orgs/:org/extras/:sku/checkout`). */
   createExtraCheckout(orgId: string, sku: string): Promise<CheckoutSession>;
-  /** Browses the published registry catalog (`GET /api/v1/marketplace/extras`, D10). */
+  /** Browses the published registry catalog (`GET /api/v1/marketplace/extensions`, D10). */
   browseMarketplace(options?: { registry?: string; q?: string }): Promise<MarketplaceBrowseResult>;
 }
 

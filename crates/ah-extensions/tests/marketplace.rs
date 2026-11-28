@@ -304,7 +304,7 @@ fn write_extra_versioned(dir: &Path, name: &str, version: &str) {
 /// (`$AH_HOME/extras/revocations.toml`, the file the launch path consults). A
 /// publisher-side revocation of a sibling version is thereby carried to the
 /// local list so it is enforced at launch — without a separate local
-/// `ah extras revoke`. Propagation is scoped to the installed name (unrelated
+/// `ah extensions revoke`. Propagation is scoped to the installed name (unrelated
 /// Extras are not imported), idempotent (re-install adds no duplicate), and
 /// non-clobbering (a pre-existing local revocation survives).
 #[test]
@@ -333,7 +333,7 @@ fn install_propagates_registry_revocations_to_local_list() {
     registry.revoke("demo", "1.0.0", None, Some("compromised".into())).unwrap();
     registry.revoke("other", "1.0.0", None, Some("unrelated".into())).unwrap();
 
-    // A pre-existing LOCAL revocation (e.g. an operator's `ah extras revoke`)
+    // A pre-existing LOCAL revocation (e.g. an operator's `ah extensions revoke`)
     // the propagation must never clobber.
     RevocationList::revoke_and_save(
         &ah_extensions::extras_store_root(),

@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `ah extras <SUBCOMMAND>` — manage Extras and the declared/default set.
+//! `ah extensions <SUBCOMMAND>` — manage Extras and the declared/default set.
 //!
 //! Thin argv + rendering layer over [`ah_extras::manage`], which holds the
 //! shared (CLI + REST) logic.
@@ -72,7 +72,7 @@ fn confirm_unsigned_install(
     }
 }
 
-/// `ah extras revoke <NAME@VERSION>` — record a revocation so the version is
+/// `ah extensions revoke <NAME@VERSION>` — record a revocation so the version is
 /// refused at install (registry `revocations.toml`) and at launch (the local
 /// store's `revocations.toml`).
 fn revoke(
@@ -85,7 +85,7 @@ fn revoke(
         .parse()
         .map_err(|err| anyhow::anyhow!("invalid Extra reference '{spec}': {err}"))?;
     let version = reference.version.clone().ok_or_else(|| {
-        anyhow::anyhow!("revoke requires a pinned version: `ah extras revoke <NAME@VERSION>`")
+        anyhow::anyhow!("revoke requires a pinned version: `ah extensions revoke <NAME@VERSION>`")
     })?;
     let dir = marketplace.map(PathBuf::from).unwrap_or_else(ah_extras::extras_store_root);
     let list = RevocationList::revoke_and_save(&dir, &reference.name, &version, None, reason)?;

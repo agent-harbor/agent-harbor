@@ -15,10 +15,10 @@
 //! ephemeral PostgreSQL of `scripts/with-ephemeral-postgres.sh`
 //! (`DATABASE_URL`, mandatory: its absence fails the test). A fixture practice
 //! Extension (`fixture-practice`) is installed through the server's
-//! `POST /api/v1/extras`; it owns a workspace-scope schedule (`digest`) and a
+//! `POST /api/v1/extensions`; it owns a workspace-scope schedule (`digest`) and a
 //! repository-scope schedule (`check`, guarded by `when`), both every
 //! `${options.interval}`. Its enablement and options are written the way an
-//! administrator writes them: `PUT /api/v1/extras/defaults` at the
+//! administrator writes them: `PUT /api/v1/extensions/defaults` at the
 //! workspace or repository scope, a committed `.agents/config.toml`, or a
 //! database configuration fragment the server reads on its next
 //! reconciliation (a pin, the admin disabled state, an edit made while the
@@ -315,14 +315,14 @@ impl Practice {
         root
     }
 
-    /// Write fixture `manifest` and install it through `POST /api/v1/extras`.
+    /// Write fixture `manifest` and install it through `POST /api/v1/extensions`.
     async fn install(&mut self, manifest: &Manifest<'_>) {
         let text = manifest.render(&self.env.reply_scenario(), &self.env.launch_dir());
         self.install_text(manifest.name, manifest.version, &text).await;
     }
 
     /// Install the Extension `name` whose `extension.toml` is `text` through
-    /// `POST /api/v1/extras`.
+    /// `POST /api/v1/extensions`.
     async fn install_text(&mut self, name: &str, version: &str, text: &str) {
         let dir = self.env.dir().join("sources").join(format!("{name}-{version}"));
         std::fs::create_dir_all(&dir).expect("extension source");
@@ -330,14 +330,14 @@ impl Practice {
         let (status, body) = self
             .call(
                 Method::POST,
-                "/extras",
+                "/extensions",
                 Some(&json!({ "name": name, "from": dir.display().to_string() })),
             )
             .await;
         assert_eq!(status, StatusCode::OK, "install {name}: {body}");
     }
 
-    /// `PUT /api/v1/extras/defaults` at `scope` (`workspace` or `repo`):
+    /// `PUT /api/v1/extensions/defaults` at `scope` (`workspace` or `repo`):
     /// enable `name` with `options`, or (`enable = false`) disable it.
     async fn set_enabled(
         &mut self,
@@ -358,7 +358,7 @@ impl Practice {
         } else {
             body["remove"] = json!([name]);
         }
-        let (status, answer) = self.call(Method::PUT, "/extras/defaults", Some(&body)).await;
+        let (status, answer) = self.call(Method::PUT, "/extensions/defaults", Some(&body)).await;
         assert_eq!(status, StatusCode::OK, "extras defaults: {answer}");
     }
 
@@ -687,11 +687,11 @@ fn e2e_practices_schedule_retired_on_uninstall_disable_state_and_update() {
         let task = p.wait_owned(FIXTURE, "digest", "the schedule", is_active).await;
         let id = task["id"].as_str().unwrap().to_string();
 
-        // 1. Uninstall (the server's `DELETE /api/v1/extras/{name}?purge`).
+        // 1. Uninstall (the server's `DELETE /api/v1/extensions/{name}?purge`).
         let (status, body) = p
             .call(
                 Method::DELETE,
-                &format!("/extras/{FIXTURE}?purge=true"),
+                &format!("/extensions/{FIXTURE}?purge=true"),
                 None,
             )
             .await;
@@ -1252,7 +1252,7 @@ fn e2e_practices_schedule_two_servers_no_duplicates() {
             .expect("manifest");
         let (status, body) = send(
             Method::POST,
-            &first.api("/extras"),
+            &first.api("/extensions"),
             Some(&json!({ "name": FIXTURE, "from": source.display().to_string() })),
         )
         .await;

@@ -474,6 +474,7 @@ fn test_extras_management_contract_types() {
         default: vec!["figma".into()],
         installed: vec!["figma".into(), "spec-review".into()],
         clamped: vec![],
+        ..Default::default()
     };
     let list_rt: ExtrasListResponse = serde_json::from_value(serde_json::to_value(&list).unwrap())
         .expect("round-trip ExtrasListResponse");

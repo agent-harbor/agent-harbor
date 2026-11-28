@@ -13,25 +13,25 @@ endpoints:
     scenarios: [complete-rest-health-readiness]
   - endpoint: GET /api/v1/openapi.json
     scenarios: [complete-rest-health-readiness]
-  - endpoint: GET /api/v1/extras
+  - endpoint: GET /api/v1/extensions
     scenarios: [extras_rest_lifecycle_covers_management_and_marketplace_routes]
-  - endpoint: POST /api/v1/extras
+  - endpoint: POST /api/v1/extensions
     scenarios: [extras_rest_lifecycle_covers_management_and_marketplace_routes]
-  - endpoint: GET /api/v1/extras/defaults
+  - endpoint: GET /api/v1/extensions/defaults
     scenarios: [verify_extras_defaults_get_reads_fragment]
-  - endpoint: PUT /api/v1/extras/defaults
+  - endpoint: PUT /api/v1/extensions/defaults
     scenarios: [verify_extras_defaults_put_writes_fragment]
-  - endpoint: POST /api/v1/extras/{param}/webhook
+  - endpoint: POST /api/v1/extensions/{param}/webhook
     scenarios: [verified_webhook_is_forwarded_unverified_is_not]
-  - endpoint: GET /api/v1/extras/{param}
+  - endpoint: GET /api/v1/extensions/{param}
     scenarios: [extras_rest_lifecycle_covers_management_and_marketplace_routes]
-  - endpoint: DELETE /api/v1/extras/{param}
+  - endpoint: DELETE /api/v1/extensions/{param}
     scenarios: [extras_rest_lifecycle_covers_management_and_marketplace_routes]
-  - endpoint: POST /api/v1/extras/install
+  - endpoint: POST /api/v1/extensions/install
     scenarios: [extras_rest_lifecycle_covers_management_and_marketplace_routes]
-  - endpoint: POST /api/v1/extras/publish
+  - endpoint: POST /api/v1/extensions/publish
     scenarios: [extras_rest_lifecycle_covers_management_and_marketplace_routes]
-  - endpoint: GET /api/v1/marketplace/extras
+  - endpoint: GET /api/v1/marketplace/extensions
     scenarios:
       [
         extras_rest_lifecycle_covers_management_and_marketplace_routes,

@@ -854,7 +854,7 @@ fn resolve_rest_context() -> Option<(ah_rest_client::RestClient, String)> {
 pub struct ExtrasContext {
     /// The async REST seam the Extras tab drives (get / set extra defaults).
     pub api: Arc<dyn ExtrasApi>,
-    /// The acting org id. The `/extras/defaults` endpoint derives the org from the
+    /// The acting org id. The `/extensions/defaults` endpoint derives the org from the
     /// authenticated context, so this is informational parity with `TeamContext`
     /// (and the anchor for a future finer scope key).
     pub org: String,

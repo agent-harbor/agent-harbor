@@ -722,14 +722,14 @@ impl RestClient {
     /// Read a scope's enabled Extra defaults (EX17): the enabled set AT the scope
     /// (each entry carrying its `extensions.<name>.options.<key>` overrides + the
     /// EX16 disabled state) plus the computed effective UNION across scopes.
-    /// Backs `GET /api/v1/extras/defaults`.
+    /// Backs `GET /api/v1/extensions/defaults`.
     pub async fn get_extra_defaults(
         &self,
         scope: ExtraOptionsScope,
         workspace_id: Option<&str>,
         repo_id: Option<i64>,
     ) -> RestClientResult<ExtraDefaultsResponse> {
-        let mut url = self.base_url.join("/api/v1/extras/defaults")?;
+        let mut url = self.base_url.join("/api/v1/extensions/defaults")?;
         {
             let mut qp = url.query_pairs_mut();
             qp.append_pair("scope", scope.as_str());
@@ -745,12 +745,12 @@ impl RestClient {
 
     /// Edit a scope's enabled Extra defaults (EX17): add/remove Extras (removals
     /// win) with optional per-scope option overrides, writing the `extras` config
-    /// fragment and returning the updated view. Backs `PUT /api/v1/extras/defaults`.
+    /// fragment and returning the updated view. Backs `PUT /api/v1/extensions/defaults`.
     pub async fn set_extra_defaults(
         &self,
         request: &SetExtraDefaultsRequest,
     ) -> RestClientResult<ExtraDefaultsResponse> {
-        self.put("/api/v1/extras/defaults", request).await
+        self.put("/api/v1/extensions/defaults", request).await
     }
 
     /// Get the deprecated task-level workspace diff.

@@ -5,8 +5,8 @@
  * Storybook stories for the per-scope Extras default editors (EX17 / EX16).
  *
  * `ExtrasDefaultEditors` (a panel of the Settings route) reads a scope's enabled
- * set (`GET /api/v1/extras/defaults?scope=…`) and edits it
- * (`PUT /api/v1/extras/defaults`) through the Settings page's services. These
+ * set (`GET /api/v1/extensions/defaults?scope=…`) and edits it
+ * (`PUT /api/v1/extensions/defaults`) through the Settings page's services. These
  * stories give it the stand-in (`stand-ins/settings.ts`), whose per-scope sets
  * the editors edit in memory, so the scope picker (`org` / `team` / `workspace`
  * / `repo`) switches the fetched set live, and a `state = disabled` entry renders

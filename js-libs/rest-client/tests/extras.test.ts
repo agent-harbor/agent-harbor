@@ -31,7 +31,7 @@ describe('test_rest_client_extras_management', () => {
 
     expect(response).toEqual(listResponse);
     expect(fetchMock).toHaveBeenCalledWith(
-      'http://localhost:8080/api/v1/extras',
+      'http://localhost:8080/api/v1/extensions',
       expect.objectContaining({ headers: expect.any(Object) }),
     );
     // A plain list is a GET (no explicit method override).
@@ -56,7 +56,7 @@ describe('test_rest_client_extras_management', () => {
 
     expect(response).toEqual(mutation);
     expect(fetchMock).toHaveBeenCalledWith(
-      'http://localhost:8080/api/v1/extras',
+      'http://localhost:8080/api/v1/extensions',
       expect.objectContaining({
         method: 'POST',
         body: JSON.stringify({ name: 'figma' }),
@@ -80,7 +80,7 @@ describe('test_rest_client_extras_management', () => {
 
     expect(response).toEqual(mutation);
     expect(fetchMock).toHaveBeenCalledWith(
-      'http://localhost:8080/api/v1/extras/figma?scope=repo&purge=true',
+      'http://localhost:8080/api/v1/extensions/figma?scope=repo&purge=true',
       expect.objectContaining({ method: 'DELETE' }),
     );
   });
@@ -100,7 +100,7 @@ describe('test_rest_client_extras_management', () => {
     await client.removeExtra('playwright');
 
     expect(fetchMock).toHaveBeenCalledWith(
-      'http://localhost:8080/api/v1/extras/playwright',
+      'http://localhost:8080/api/v1/extensions/playwright',
       expect.objectContaining({ method: 'DELETE' }),
     );
   });
@@ -124,7 +124,7 @@ describe('test_rest_client_extras_management', () => {
 
     expect(info.name).toBe('org/figma');
     expect(fetchMock).toHaveBeenCalledWith(
-      'http://localhost:8080/api/v1/extras/org%2Ffigma',
+      'http://localhost:8080/api/v1/extensions/org%2Ffigma',
       expect.objectContaining({ headers: expect.any(Object) }),
     );
   });
