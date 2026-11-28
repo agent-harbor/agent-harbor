@@ -49,6 +49,7 @@ TALKERS_BG = POC / "call-demo" / "talkers-bg.json"  # what call-demo/run.sh serv
 sys.path.insert(0, str(POC / "latency" / "tests"))
 from testlog import testlog  # noqa: E402,F401 - autouse: every test here writes its own log file
 IDS = ["infra#2492", "gpu-server-002", "x_text_decoding"]
+TERMS = ["Voice Channel", "Call Brief", "Urgent Call"]  # the brief writer's terms (Brief.terms)
 
 
 class PromptSTT:
@@ -66,12 +67,23 @@ class PromptSTT:
         pass
 
 
-def brief(kind, identifiers=(), summary_bg="Резюме на брифа."):
+def brief(kind, identifiers=(), summary_bg="Резюме на брифа.", terms=()):
     return Brief(kind=kind, title="Fixture title", situation="Fixture situation.",
                  questions=[{"question": "A or B?", "options": ["A", "B"], "recommendation": "B"}],
                  markdown="# Call brief: Fixture title\n", summary="Fixture summary.",
                  why_now="Fixture why now." if kind == "urgent" else None, identifiers=list(identifiers),
-                 summary_bg=summary_bg)
+                 summary_bg=summary_bg, terms=list(terms))
+
+
+def needs_whisper_vocabulary():
+    """Skip where the Whisper vocabulary is not installed (whisper_tokens.py; mlx-whisper is a
+    macOS-arm64 dependency): without it a Bulgarian call keeps the glossary prompt."""
+    import whisper_tokens
+
+    try:
+        whisper_tokens.counter()
+    except whisper_tokens.Unavailable as e:
+        pytest.skip(f"no Whisper vocabulary here: {e}")
 
 
 # -- the language profile -----------------------------------------------------------
@@ -192,6 +204,16 @@ def test_the_factory_builds_each_bulgarian_cascade(choice, model):
     assert call_server.cascade_talker(opts(), bare, brief("urgent")).stt_model == BG_STT_MODEL
 
 
+def test_a_bulgarian_cascade_leads_its_stt_prompt_with_the_briefs_terms():
+    # "BG", adopted 2026-11-28 by Zahary Karadjov: the brief's terms, then glossary names.
+    needs_whisper_vocabulary()
+    t = call_server.cascade_talker(opts(), tc.find(bg_choices(), "cascade-bg-piper"), brief("urgent", IDS, terms=TERMS))
+    assert t.stt_prompt == BULGARIAN.stt_prompt(IDS, TERMS) != BULGARIAN.stt_prompt(IDS)
+    assert t.stt_prompt.startswith("Voice Channel, Call Brief, Urgent Call, ")
+    english = call_server.cascade_talker(opts(), tc.find(bg_choices(), "cascade"), brief("urgent", IDS, terms=TERMS))
+    assert english.stt_prompt is None
+
+
 def test_the_english_cascade_choice_is_unchanged():
     t = call_server.cascade_talker(opts(), tc.find(bg_choices(), "cascade"), brief("urgent", IDS))
     assert (t.stt_language, t.stt_prompt, t.warm_text, t.tts_model, t.voice) == ("en", None, "Hello.", "kokoro",
@@ -237,10 +259,11 @@ async def test_the_english_cascade_is_unchanged():
 class Harness:
     """test_call_server.Harness with the factory recording its brief, and PromptSTT."""
 
-    def __init__(self, talker_server, stt_texts=(), script=None, **server_kw):
+    def __init__(self, talker_server, stt_texts=(), script=None, terms=(), **server_kw):
         self.talker_server, self.stt_texts, self.script = talker_server, list(stt_texts), script or {}
         self.asked, self.stts = [], []
-        self.call_server = CallServer(self.parts, lambda kind: brief(kind, IDS), log=lambda *_: None, **server_kw)
+        self.call_server = CallServer(self.parts, lambda kind: brief(kind, IDS, terms=terms), log=lambda *_: None,
+                                      **server_kw)
 
     async def parts(self, kind, b, choice):
         self.asked.append((choice, b.title))
@@ -291,6 +314,26 @@ async def test_a_bulgarian_call_runs_in_bulgarian():
             assert items[1] == ("text", "system", BULGARIAN.openings["urgent"])
             assert h.asked == [("cascade-bg-piper", "Fixture title")]
             assert h.stts[0].prompts == [BULGARIAN.stt_prompt(IDS)]  # the assistant's copy: ids + hint
+            await page.close()
+
+
+async def test_a_bulgarian_calls_stt_prompt_leads_with_the_briefs_terms():
+    needs_whisper_vocabulary()
+    async with Server("subset", canned="Здравей.") as talker:
+        talker.args.speed = 20.0
+        async with Harness(talker, stt_texts=["Добре, довиждане."], script={5: "start", 30: "end"},
+                           talkers=bg_choices(), terms=TERMS) as h:
+            page, _hello = await h.page()
+            await page.send_json({"type": "stage", "kind": "urgent", "delay_s": 0, "talker": "cascade-bg-piper"})
+            ring = await next_json(page, "ring")
+            await page.send_json({"type": "answer", "call_id": ring["call_id"]})
+            await next_json(page, "transcript")  # the opening
+            for _ in range(60):
+                await page.send_bytes(bytes(640))
+                await asyncio.sleep(0.01)
+            await next_json(page, "ended", timeout=20)
+            assert h.stts[0].prompts == [BULGARIAN.stt_prompt(IDS, TERMS)]  # the assistant's copy
+            assert h.stts[0].prompts[0].startswith("Voice Channel, Call Brief, Urgent Call, ")
             await page.close()
 
 
