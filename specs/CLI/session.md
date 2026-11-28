@@ -2384,9 +2384,13 @@ When branching or forking an `agent_native` session discovered via federated sea
 - **Non-Interactive Bypass**: For scripts and automation, `--no-snapshot-warning` or `--yes` (`-y`) acknowledges the warning without prompting.
 - **Child Session Behavior**: The child session imports the full conversation history from the native session up to the fork point. Subsequent operations in the child session are fully snapshotted with AgentHarborFS and recorded in AHR.
 
-`ah session attach <SESSION_ID>` and `ah session run <SESSION_ID> <PROCESS>` are
-local-only ideas tied to a terminal multiplexer or namespace launcher. They do
-not currently have REST endpoints or implemented top-level CLI commands.
+`ah session attach <SESSION_ID>` is an implemented top-level CLI command
+([ah session attach](#ah-session-attach)). It has no REST endpoint of its own: a
+session on another machine is attached over the session terminal stream,
+`WS /api/v1/sessions/{id}/terminal` (see "Remote sessions" above).
+`ah session run <SESSION_ID>` has no REST endpoint; its CLI command is
+implemented for a session on this machine only
+([ah session run](#ah-session-run)).
 
 ### ah session contract
 
