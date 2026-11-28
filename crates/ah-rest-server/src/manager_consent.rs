@@ -304,21 +304,6 @@ impl ManagerCredentials {
         self
     }
 
-    /// The Manager's installer for `tenant`: the user the launch was admitted
-    /// for, else the user recorded when the tenant first talked to its
-    /// Manager, else, on a single-user server, its owner. A multi-tenant
-    /// server with none has no one to name, and mints nothing.
-    fn installer(&self, tenant: &str, principal: Option<&str>) -> Option<String> {
-        principal
-            .filter(|user| !user.trim().is_empty())
-            .map(str::to_string)
-            .or_else(|| self.config.manager_tenants.installer_of(tenant))
-            .or_else(|| {
-                (self.config.deployment_mode != crate::config::DeploymentMode::MultiTenant)
-                    .then(|| LOCAL_OWNER_SUBJECT.to_string())
-            })
-    }
-
     /// The environment of Manager session `session_id` of `tenant`:
     /// [`MANAGER_JWT_ENV`] (a fresh credential naming the session, its `sub`
     /// the installer) and [`API_BASE_URL_ENV`]. `Err` is the reason there is
@@ -331,33 +316,69 @@ impl ManagerCredentials {
         tenant: &str,
         principal: Option<&str>,
     ) -> Result<Vec<(String, String)>, String> {
-        let Some(url) = self.api_base_url.clone() else {
+        let Some(url) = self.api_base_url.as_deref() else {
             return Err(
                 "this server knows no URL its sessions reach it by (it is bound to an \
                  ephemeral port and AH_SERVER_PORT is unset)"
                     .to_string(),
             );
         };
-        let installer = self
-            .installer(tenant, principal)
-            .ok_or_else(|| format!("organization {tenant} has no recorded installer to act as"))?;
-        let tenant_context = TenantContext::new(
-            ah_local_db::TenantId::new(tenant)
-                .map_err(|error| format!("organization {tenant} is not valid: {error}"))?,
-        );
-        let token = mint_manager_jwt_with(
-            &self.config,
-            &installer,
-            &tenant_context,
-            session_id,
-            self.ttl,
-        )
-        .map_err(|error| error.to_string())?;
-        Ok(vec![
-            (MANAGER_JWT_ENV.to_string(), token),
-            (API_BASE_URL_ENV.to_string(), url),
-        ])
+        manager_session_environment(&self.config, url, self.ttl, session_id, tenant, principal)
     }
+}
+
+/// The Manager's installer for `tenant` on the server configured by
+/// `config`: the user the launch was admitted for, else the user recorded
+/// when the tenant first talked to its Manager, else, on a single-user
+/// server, its owner. A multi-tenant server with none has no one to name,
+/// and mints nothing.
+fn manager_installer(
+    config: &ServerConfig,
+    tenant: &str,
+    principal: Option<&str>,
+) -> Option<String> {
+    principal
+        .filter(|user| !user.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| config.manager_tenants.installer_of(tenant))
+        .or_else(|| {
+            (config.deployment_mode != crate::config::DeploymentMode::MultiTenant)
+                .then(|| LOCAL_OWNER_SUBJECT.to_string())
+        })
+}
+
+/// The environment of Manager session `session_id` of `tenant`, whose
+/// launch was admitted for `principal`, on the server configured by
+/// `config`: [`MANAGER_JWT_ENV`] (a credential minted now, living `ttl`,
+/// naming the session, its `sub` the installer) and [`API_BASE_URL_ENV`]
+/// (`api_base_url`, the origin the session reaches this server by, without
+/// `/api/v1`). Both a local launch ([`ManagerCredentials::environment`]) and
+/// the dispatch of a session placed on a remote executor
+/// ([`crate::hosted_placement`]) build it here. `Err` is the reason there is
+/// none (no signing key, no installer, an invalid tenant).
+pub(crate) fn manager_session_environment(
+    config: &ServerConfig,
+    api_base_url: &str,
+    ttl: std::time::Duration,
+    session_id: &str,
+    tenant: &str,
+    principal: Option<&str>,
+) -> Result<Vec<(String, String)>, String> {
+    let installer = manager_installer(config, tenant, principal)
+        .ok_or_else(|| format!("organization {tenant} has no recorded installer to act as"))?;
+    let tenant_context = TenantContext::new(
+        ah_local_db::TenantId::new(tenant)
+            .map_err(|error| format!("organization {tenant} is not valid: {error}"))?,
+    );
+    let token = mint_manager_jwt_with(config, &installer, &tenant_context, session_id, ttl)
+        .map_err(|error| error.to_string())?;
+    Ok(vec![
+        (MANAGER_JWT_ENV.to_string(), token),
+        (
+            API_BASE_URL_ENV.to_string(),
+            api_base_url.trim_end_matches('/').to_string(),
+        ),
+    ])
 }
 
 /// The refusal a token that carries the Manager claim gets on the real-hosted

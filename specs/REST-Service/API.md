@@ -6503,7 +6503,13 @@ A Manager session receives the token in its environment (FM23 step 2): `AH_JWT` 
 `AH_API_BASE_URL` the server's origin (the CLI appends `/api/v1`). Its lifetime is that of the
 session's capability token, and each launch or relaunch of the session mints a new one (no live
 refresh: the running process's environment is fixed). The token is never part of a session's
-stored launch record, an event, an API answer or a log line. On a real-hosted server the platform
+stored launch record, an event, an API answer or a log line. A Manager session placed on an
+organization's executor (FM23 step 4b, approved 2026-11-28 by operator, relayed by fm-mgr) gets
+the same two variables from the hub, minted at each dispatch and carried in the `ExecuteAgent`
+request's `credential_env`: the placement's stored request never holds them, and the durable command
+carries only its single-use credential reference (the token sealed in the command's credential grant
+until the executor redeems it). There `AH_API_BASE_URL` is the deployment's canonical origin
+(`platform.canonical_origin`), the origin executors reach the hub by (approval: pending). On a real-hosted server the platform
 router (`/api/v1/user/me`, orgs, billing, vault, ...), which is merged outside the tenant
 middleware, answers `403` `a Manager token may not call the platform routes` to a token that
 carries the claim.

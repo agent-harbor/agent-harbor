@@ -1128,13 +1128,13 @@ _Serves: D1. Plan: FM22 in [Fleet-and-Campaign-Manager](../milestones/2026-10-28
 The Manager's tool for acting on the fleet is the CLI (D2). To start a worker it runs a command
 that exists today:
 
-| To                                                                     | Command                                                                                                            | Notes                                                     |
-| ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------- |
-| Start a worker session, agent chosen by configuration                  | `ah session new [PROMPT] [--agent TYPE] [--branch B] [--role R]` ([CLI/session.md](CLI/session.md#ah-session-new)) | `default-agents` decides when `--agent` is absent         |
-| Start a worker with a named agent                                      | `ah <agent> [PROMPT]` (`ah claude`, `ah codex`, …; [CLI/direct-launchers.md](CLI/direct-launchers.md))             |                                                           |
-| Submit a task to the server, for a repository, an executor, a delivery | `ah task create [--executor NAME] [--labels k=v] …` ([CLI/task.md](CLI/task.md#ah-task-create))                    | `--labels`; the other two take `--label k=v` (below)      |
-| Steer a consenting worker                                              | `ah session prompt`, `ah inbox answer`, `ah inbox approve`                                                         | consent-guarded; stopping a session is the operator's     |
-| Brief any session of the tenant                                        | `ah agent command message id:<SESSION_ID> --message TEXT`                                                          | no consent check: the session may ignore it (below)       |
+| To                                                                     | Command                                                                                                            | Notes                                                 |
+| ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------- |
+| Start a worker session, agent chosen by configuration                  | `ah session new [PROMPT] [--agent TYPE] [--branch B] [--role R]` ([CLI/session.md](CLI/session.md#ah-session-new)) | `default-agents` decides when `--agent` is absent     |
+| Start a worker with a named agent                                      | `ah <agent> [PROMPT]` (`ah claude`, `ah codex`, …; [CLI/direct-launchers.md](CLI/direct-launchers.md))             |                                                       |
+| Submit a task to the server, for a repository, an executor, a delivery | `ah task create [--executor NAME] [--labels k=v] …` ([CLI/task.md](CLI/task.md#ah-task-create))                    | `--labels`; the other two take `--label k=v` (below)  |
+| Steer a consenting worker                                              | `ah session prompt`, `ah inbox answer`, `ah inbox approve`                                                         | consent-guarded; stopping a session is the operator's |
+| Brief any session of the tenant                                        | `ah agent command message id:<SESSION_ID> --message TEXT`                                                          | no consent check: the session may ignore it (below)   |
 
 (Each is checked against the clap tree by `crates/ah-cli/tests/manager_prompt_commands.rs`.)
 
@@ -1185,9 +1185,31 @@ session's capability token (`AH_SESSION_TOKEN`), and every launch of the session
 restart included, mints a fresh one: a running process's environment cannot change, so there is no live
 refresh, and the lifetime is the one the session token has. A launch that cannot be given a usable
 credential (no URL a local session reaches the server by, no signing key, no installer) goes without
-`AH_JWT` and logs why; the token is never logged, recorded in a launch record or returned by the API. A
-Manager session placed on a remote executor is not given one yet (the executor builds its own
-environment and does not mint). The real-hosted platform routes refuse a token that carries the claim.
+`AH_JWT` and logs why; the token is never logged, recorded in a launch record or returned by the API. The
+real-hosted platform routes refuse a token that carries the claim.
+
+**A Manager session placed on a remote executor** (FM23 step 4b; approved 2026-11-28 by operator, relayed
+by fm-mgr). A remote executor holds no signing key and builds its agent's environment itself, so the hub
+mints the credential and sends it with the placement dispatch: each dispatch of a session placed on an
+organization's executor (`hosted_placement`) whose execution contract was admitted for the launch caller
+`manager` carries `AH_JWT` (minted by that dispatch, as above: the installer's owner JWT with
+`ah_manager_session` naming the session, the session capability token's lifetime) and `AH_API_BASE_URL` in
+the `ExecuteAgent` request's `credential_env`, which the executor puts in the agent's environment. No wire
+format changes. The token travels only in the dispatch: the placement's stored request
+(`hosted_executor_assignments.request_payload`) never holds it, and the durable command carries only the
+single-use credential reference of the existing credential grant (`specs/Durable-Execution-State-and-HA.md`
+§4), in which the token is sealed with the executor credential key no database holds until the executor
+redeems it, the grant deleted when the command finishes. A dispatch recovered after a hub restart mints a
+fresh one. Any other placed session gets neither variable. A dispatch that cannot carry one (no executor
+credential key, no signing key, no installer) goes without and logs why. A hub restarted before an owner has
+talked to its Manager again has no installer in memory, so a dispatch it recovers carries none. A resumed
+continuation (`ResumeAgent`) has no `credential_env` on the wire and gets none.
+
+`AH_API_BASE_URL` for a remote executor is the deployment's canonical origin (`platform.canonical_origin`,
+default `https://agent-harbor.com`), the origin the manager harness's `AH_SDK_BASE_URL` already uses
+(`executor_api_base_url`); a self-hosted fleet hub whose executors reach it elsewhere must set it.
+approval: pending (the URL choice was made by the implementer as the minimal one; the operator has not
+chosen how an executor reaches a self-hosted hub).
 
 **Briefing a session** (approved 2026-11-28 by operator, relayed by fm-mgr). The Manager may send
 any session of its tenant a message with `ah agent command message` (`POST /sessions/{id}/messages`),
