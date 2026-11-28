@@ -5,7 +5,7 @@
  * EX16 — a disabled `[[ui_plugins]]` Extra renders a disabled card showing the
  * remediation markdown instead of its live surface; the disabled state surfaces
  * as a badge in settings. Exercises the framework-agnostic disabled-card model
- * (`extras-disabled-card`) plus a round-trip of the enablement list through the
+ * (`extensions-disabled-card`) plus a round-trip of the enablement list through the
  * REST client.
  */
 
@@ -15,7 +15,7 @@ import {
   extraStateBadge,
   isDisabledExtra,
   remediationMarkdown,
-} from '../src/extras-disabled-card.js';
+} from '../src/extensions-disabled-card.js';
 import type { ExtensionEnablementEntry } from '../src/types.js';
 
 function jsonResponse(body: unknown): Response {

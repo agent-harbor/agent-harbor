@@ -882,7 +882,7 @@ fn render_active_agents_tab(
 /// Mirrors the WebUI per-scope Extras default editors: a scope picker
 /// (org|team|workspace|repo) over the selected scope's enabled set (with EX16
 /// disabled badges surfaced, never silently dropped) and the computed effective
-/// UNION shown read-only. Driven by the `extras_defaults` view-model wrapped in
+/// UNION shown read-only. Driven by the `extensions_defaults` view-model wrapped in
 /// `ExtensionsTabState`.
 fn render_extras_tab(
     frame: &mut Frame,
@@ -891,7 +891,7 @@ fn render_extras_tab(
     theme: &Theme,
     _hit_registry: &mut crate::view::HitTestRegistry<crate::view_model::MouseAction>,
 ) {
-    use crate::view_model::extras_defaults::ExtensionDefaultsScope;
+    use crate::view_model::extensions_defaults::ExtensionDefaultsScope;
 
     let extras = &settings_state.extras;
     let selected_scope = extras.editor.scope.unwrap_or(ExtensionDefaultsScope::Org);
@@ -982,7 +982,7 @@ fn render_extras_tab(
             lines.push(Line::from(row_spans));
 
             // EX16: a removed-from-catalog Extra surfaces its remediation.
-            if let crate::view_model::extras_defaults::ExtensionEntryState::Disabled {
+            if let crate::view_model::extensions_defaults::ExtensionEntryState::Disabled {
                 reason,
                 remediation,
             } = &entry.state

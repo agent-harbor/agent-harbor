@@ -644,8 +644,8 @@ pub struct CommonAgentFlags {
     /// `name[@version][:key=value[,key=value…]]` (the optional inline suffix sets
     /// per-task EX13 option overrides). Repeatable. Resolved AFTER the config
     /// layers merge by the EX12 enablement resolver
-    /// ([`crate::extras_resolve::resolve_enablement`], LIVE at launch via
-    /// [`crate::agent::extras_launch::resolve_launch_enablement`]): the effective
+    /// ([`crate::extensions_resolve::resolve_enablement`], LIVE at launch via
+    /// [`crate::agent::extensions_launch::resolve_launch_enablement`]): the effective
     /// session-affecting set = merged `extensions.<name>.enabled` union + `--with` /
     /// `--without` + disabled/entitlement clamps, mirroring `--auto-answer`. See
     /// `specs/Extras.md`.
@@ -3625,8 +3625,9 @@ mod tests {
         with: &[String],
         without: &[String],
     ) -> anyhow::Result<Vec<String>> {
-        let store = crate::agent::extras_launch::DirExtensionStore::new(vec![store.to_path_buf()]);
-        let launch = crate::agent::extras_launch::resolve_launch_enablement(
+        let store =
+            crate::agent::extensions_launch::DirExtensionStore::new(vec![store.to_path_buf()]);
+        let launch = crate::agent::extensions_launch::resolve_launch_enablement(
             &serde_json::json!({}),
             &[],
             &config_core::provenance::Provenance::default(),
@@ -3876,7 +3877,9 @@ mod tests {
         let flags = parse(&["--with", "needs-helper"]);
         let error = launch_extension_names(store, &flags.with_extras, &[]).unwrap_err();
         assert!(
-            error.downcast_ref::<crate::agent::extras_launch::FinalStepRefusal>().is_some(),
+            error
+                .downcast_ref::<crate::agent::extensions_launch::FinalStepRefusal>()
+                .is_some(),
             "{error:#}"
         );
     }

@@ -190,7 +190,7 @@ pub fn role_extension_set(
     extra_removals: &[String],
     store: &dyn ExtensionStore,
 ) -> ah_extensions::role::ResolvedRoleExtensions {
-    let configured = ah_extensions::role::configured_role_extras(config)
+    let configured = ah_extensions::role::configured_role_extensions(config)
         .remove(role)
         .unwrap_or_default();
     let mut additions = configured.additions();

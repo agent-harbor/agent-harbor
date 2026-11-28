@@ -15,7 +15,7 @@
 //!   when its content address differs (`Registry::publish`), so a file changed
 //!   after the approval check is never promoted or published.
 //! - [`OrgSitePackSet`]: the organization's set, the signed, versioned
-//!   registry at `.ah/org/extras/` (`<root>/<extension>/<version>/`, each
+//!   registry at `.ah/org/extensions/` (`<root>/<extension>/<version>/`, each
 //!   version immutable) plus, per Extension, the append-only version history
 //!   `<root>/<extension>/site-pack-history.jsonl`: one
 //!   [`SitePackVersionRecord`] per promoted pack version, naming its hash, the
@@ -47,7 +47,7 @@ use crate::site_pack::{SitePack, site_pack_hash};
 pub const SITE_PACK_HISTORY_FILE: &str = "site-pack-history.jsonl";
 
 /// The organization's set, relative to the workspace root.
-pub const ORG_SET_DIR: &str = ".ah/org/extras";
+pub const ORG_SET_DIR: &str = ".ah/org/extensions";
 
 /// The most bytes a history file may hold before it is refused as damaged.
 const MAX_HISTORY_BYTES: u64 = 16 * 1024 * 1024;
@@ -248,12 +248,12 @@ pub struct OrgSitePackSet {
 }
 
 impl OrgSitePackSet {
-    /// The set rooted at `root` (normally `<workspace>/.ah/org/extras`).
+    /// The set rooted at `root` (normally `<workspace>/.ah/org/extensions`).
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
     }
 
-    /// The set of the workspace at `repo_root`: `<repo_root>/.ah/org/extras`,
+    /// The set of the workspace at `repo_root`: `<repo_root>/.ah/org/extensions`,
     /// the same directory `ah extensions install --marketplace` reads.
     pub fn for_workspace(repo_root: &Path) -> Self {
         Self::new(repo_root.join(ORG_SET_DIR))

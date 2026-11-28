@@ -86,10 +86,10 @@
     - [x] Rename directory `crates/ah-extras` -> `crates/ah-extensions`.
     - [x] Update crate `name = "ah-extensions"` in `crates/ah-extensions/Cargo.toml` and root `Cargo.toml` workspace members and dependencies.
     - [X] Rename internal types (`ExtraManifest` -> `ExtensionManifest`, `ExtraId` -> `ExtensionId`, `RoleExtras` -> `RoleExtensions`, etc.). Done in M9g of =2026-11-04-Status-Row-And-Cost-Meter.milestones.org= (2026-11-28): every =Extension*= alias became the definition and the =Extra*= name is gone, =Extra= is =Extension=, the REST contract's and the JS client's =Extra*= types are =Extension*=, and the =ah_extras= crate alias is gone. The paid-Extension SKU types of the platform catalog keep their names with its route (REST-Service/API.md § Extensions).
-    - [ ] Rename `extras_*` source and test files across `ah-agents`, `ah-cli`, `ah-extensions`, `ah-rest-server`, `ah-tui`, `js-libs/rest-client`, `webui` and `tests/e2e-tests/acp-client-runs-scenario`, and the `bin/install-extras` and `common-materialize-extras` helpers.
+    - [X] Rename `extras_*` source and test files across `ah-agents`, `ah-cli`, `ah-extensions`, `ah-rest-server`, `ah-tui`, `js-libs/rest-client`, `webui` and `tests/e2e-tests/acp-client-runs-scenario`, and the `bin/install-extras` and `common-materialize-extras` helpers. Done in M9g of =2026-11-04-Status-Row-And-Cost-Meter.milestones.org= (2026-11-28). =bin/install-extras= is not renamed: it installs environment extras (nix, direnv), not Extensions.
     - [ ] Rename the `[[review_agents]]` `extras` field (`RoleExtras.extras`) to `extensions`, as `specs/Extensions.md` §"Per-Role & Sub-Agent Extensions" specifies; `.agents/config.toml` still spells it `extras`.
-    - [ ] Rename the session provenance file `<home>/.ah/extras/effective-set.json` (written in `crates/ah-cli/src/agent/start.rs`) to `.ah/extensions/`, together with the `ExtrasProvenance` type and the `ah::agent::extras` log target.
-    - [ ] Fix stale `crates/ah-extras/...` file citations in `milestones/Active-Proxy-Campaign.plan.org`.
+    - [X] Rename the session provenance file `<home>/.ah/extras/effective-set.json` (written in `crates/ah-cli/src/agent/start.rs`) to `.ah/extensions/`, together with the `ExtrasProvenance` type and the `ah::agent::extras` log target. Done in M9g of =2026-11-04-Status-Row-And-Cost-Meter.milestones.org= (2026-11-28).
+    - [X] Fix stale `crates/ah-extras/...` file citations in `milestones/Active-Proxy-Campaign.plan.org`. Done in M9g of =2026-11-04-Status-Row-And-Cost-Meter.milestones.org= (2026-11-28).
     - [X] Update consuming crates (`ah-cli`, `ah-agents`, `ah-rest-server`, and integration tests). Done with the type rename above.
     - [ ] Verify crate compilation and all unit/integration tests pass.
 
@@ -111,8 +111,8 @@
    :END:
 
 *** Deliverables
-    - [ ] In `crates/ah-cli/src/lib.rs`, declare `Extensions(extensions::ExtensionsArgs)`.
-    - [ ] Rename `crates/ah-cli/src/extras.rs` (or `crates/ah-cli/src/extras/`) -> `src/extensions/` and update command text/help strings.
+    - [X] In `crates/ah-cli/src/lib.rs`, declare `Extensions(extensions::ExtensionsArgs)`. Done in M9g of =2026-11-04-Status-Row-And-Cost-Meter.milestones.org= (2026-11-28).
+    - [X] Rename `crates/ah-cli/src/extras.rs` (or `crates/ah-cli/src/extras/`) -> `src/extensions/` and update command text/help strings. Done in M9g of =2026-11-04-Status-Row-And-Cost-Meter.milestones.org= (2026-11-28). Help text says Extensions with the UI text (M6).
     - [X] Establish canonical CLI command `ah extensions` and remove legacy `ah extras` command. Done in milestone M9g of =2026-11-04-Status-Row-And-Cost-Meter.milestones.org= (2026-11-28): no =extras= alias is kept; the module is still =src/extras/= until that milestone's code rename.
     - [ ] Run CLI test suite.
 
@@ -135,7 +135,7 @@
 *** Deliverables
     - [X] Update route definitions in `crates/ah-rest-server` to `/api/v1/extensions` (including `/extras/defaults`, `/extras/:plugin/webhook`, and the plugin-host `/plugin/extras/install|disable` routes) and the `ah-rest-client` callers. Done in M9g of =2026-11-04-Status-Row-And-Cost-Meter.milestones.org= (2026-11-28; the plugin-host routes were retired in its M9f). =GET /api/v1/extensions= serves the unfiltered listing; =GET /api/v1/marketplace/extras= stays only as an alias for the deployed website (REST-Service/API.md § Extensions).
     - [x] Update cache directory resolution to `~/.agent-harbor/extensions/`. `extras/` remains a legacy read fallback.
-    - [ ] Rename the org marketplace store path `.ah/org/extras/` to `.ah/org/extensions/`.
+    - [X] Rename the org marketplace store path `.ah/org/extras/` to `.ah/org/extensions/`. Done in M9g of =2026-11-04-Status-Row-And-Cost-Meter.milestones.org= (2026-11-28).
     - [ ] Ensure request payloads use `extensions` fields.
     - [ ] Run REST server test suite.
 

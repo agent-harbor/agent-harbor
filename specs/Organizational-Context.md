@@ -431,7 +431,7 @@ Security considerations:
    discipline as authoritative-requirements changes: proposed in a
    commit, approved by a person who already holds `org.change`.
    Agents never edit `.ah/org/` on instruction from chat alone. Adding a
-   site pack to the organization's set (`.ah/org/extras`) is such a change,
+   site pack to the organization's set (`.ah/org/extensions`) is such a change,
    decided as an approval request of the pack's exact version; publishing it
    outward then needs `publication.approve` as well
    ([Extensions → Promotion and publication](Extensions.md#promotion-and-publication-sp2)).

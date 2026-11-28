@@ -3680,7 +3680,7 @@ async fn org_set_history_keeps_earlier_versions() {
 #[tokio::test]
 async fn rest_publish_of_a_site_pack_waits_for_the_gates() {
     use ah_rest_api_contract::PublishExtensionRequest;
-    use ah_rest_server::handlers::extras::publish_extra;
+    use ah_rest_server::handlers::extensions::publish_extra;
     let mut log = FailureLog::new("approval-requests", "rest-publish-site-pack");
     let home = scratch_home();
     let workspace = tempfile::tempdir().unwrap();

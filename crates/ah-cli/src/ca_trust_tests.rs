@@ -246,7 +246,7 @@ async fn attach_tunnel_websocket_trusts_the_catalog_ca() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn platform_entitlement_lookup_trusts_the_catalog_ca() {
-    use crate::agent::extras_entitlement::PlatformEntitlementSource;
+    use crate::agent::extensions_entitlement::PlatformEntitlementSource;
     use ah_rest_client::trust::test_tls::assert_trusts_catalog_ca;
     assert_trusts_catalog_ca("{}", |url| async move {
         // ureq is blocking: keep it off the runtime that drives the server.

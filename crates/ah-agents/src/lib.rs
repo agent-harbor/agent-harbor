@@ -160,10 +160,8 @@ pub mod agent_process_group;
 pub mod command_trace_bridge;
 pub mod credential_acquisition;
 pub mod credentials;
-pub mod extras_fixture;
-pub mod extras_translate;
-pub use extras_fixture as extensions_fixture;
-pub use extras_translate as extensions_translate;
+pub mod extensions_fixture;
+pub mod extensions_translate;
 pub mod fake_agent_cli;
 /// An agent `exec`ed by a launcher re-run inside a branch view dies with the
 /// launcher.
@@ -334,7 +332,7 @@ pub use traits::{
 };
 
 // Re-export the Extras per-agent translation layer (EX2)
-pub use extras_translate::{
+pub use extensions_translate::{
     ArtifactKind, ExtensionPayload, ExtensionPieceKind, MaterializedArtifact, McpDelivery,
     PlannedCredential, PlannedPlugin, TranslationError, TranslationOutcome, UnsupportedPiece,
     UnsupportedReason, apply_to_launch_config, launch_mcp_delivery, materialize, teardown,

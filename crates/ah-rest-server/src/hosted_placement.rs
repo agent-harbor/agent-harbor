@@ -1440,7 +1440,8 @@ async fn placement_prompt(
                 workspace_uid,
                 repo_key: placement.repo_id.map(|id| id.to_string()),
             };
-            let entitlement = crate::extras_entitlement::platform_entitlement_source(&state.config);
+            let entitlement =
+                crate::extensions_entitlement::platform_entitlement_source(&state.config);
             crate::session_prompt::placement_prompt_snapshot(
                 state.db.as_ref(),
                 &org_id,

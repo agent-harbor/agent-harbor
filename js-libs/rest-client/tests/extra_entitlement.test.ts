@@ -92,7 +92,7 @@ describe('test_rest_client_extra_entitlement', () => {
     );
   });
 
-  it('creates an Extra checkout via POST /orgs/:org/extras/:sku/checkout (cookie session, no body)', async () => {
+  it('creates an Extra checkout via POST /orgs/:org/extensions/:sku/checkout (cookie session, no body)', async () => {
     const session: CheckoutSessionResponse = {
       url: 'https://checkout.stripe.test/extra-figma-pro',
       sessionId: 'cs_test_1',

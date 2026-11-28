@@ -43,7 +43,7 @@
 //! (`.claude/.credentials.json`, the file `ah agent start` projects into a
 //! VM it launches for its own operator), an `ANTHROPIC_API_KEY` in the
 //! daemon's environment, and the Extras entitlement token
-//! (`AH_PLATFORM_TOKEN`, `ah_cli::agent::extras_entitlement`). Each holds a
+//! (`AH_PLATFORM_TOKEN`, `ah_cli::agent::extensions_entitlement`). Each holds a
 //! distinct marker. The process environment is set once, before any runtime
 //! starts, and every test in this binary sets the same values.
 //!

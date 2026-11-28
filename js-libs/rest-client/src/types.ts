@@ -3394,7 +3394,7 @@ export interface ConfigReloadResponse {
 
 // =============================================================================
 // Per-Extra SKU catalog + entitlement surface (PM1) — `/api/v1/catalog/extras`,
-// `/api/v1/orgs/:org/entitlements/:sku`, `/api/v1/orgs/:org/extras/:sku/checkout`
+// `/api/v1/orgs/:org/entitlements/:sku`, `/api/v1/orgs/:org/extensions/:sku/checkout`
 // =============================================================================
 // Mirror the Rust `ExtraSku` (`ah-platform-api/src/extra_catalog.rs`) and
 // `EntitlementCheck` (`ah-platform-api/src/entitlements.rs`), both camelCase

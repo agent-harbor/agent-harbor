@@ -172,8 +172,10 @@ impl AgentStartArgs {
             })
             .unwrap_or_default();
 
-        let store =
-            crate::extras_resolve::resolution_store_over(&config, self.extensions_store_roots());
+        let store = crate::extensions_resolve::resolution_store_over(
+            &config,
+            self.extensions_store_roots(),
+        );
         let (role_additions, role_removals) = self.role_selections(role)?;
         let role_set = role_extension_set(
             role,
@@ -193,7 +195,7 @@ impl AgentStartArgs {
             );
         }
 
-        let describe_scope = crate::extras_resolve::scope_describer(&config);
+        let describe_scope = crate::extensions_resolve::scope_describer(&config);
         let per_task = per_task_options(&self.with_extras);
         let origin = |name: &str| {
             ah_extensions::enablement::describe_enablement_origin(

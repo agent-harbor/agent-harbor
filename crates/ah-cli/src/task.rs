@@ -1187,7 +1187,7 @@ impl TaskCreateArgs {
     /// `options`). `None` without `--with`, so a task with no Extension
     /// request sends exactly what it sent before. The server expands a
     /// connector or preset and fails closed on an unknown name
-    /// ([`crate::extras_resolve::expand_with_references`] semantics).
+    /// ([`crate::extensions_resolve::expand_with_references`] semantics).
     ///
     /// An entry that does not parse is passed through verbatim for the server
     /// to refuse rather than dropped; [`Self::validate_with_extras`] has
@@ -1242,12 +1242,12 @@ impl TaskCreateArgs {
                 }
             }
             TaskExecutionRoute::Local => {
-                let store = crate::extras_resolve::resolution_store_in(
+                let store = crate::extensions_resolve::resolution_store_in(
                     resolved_json,
                     provenance,
                     ah_extensions::store::extensions_store_roots(),
                 );
-                crate::extras_resolve::expand_with_flags(&self.with_extras, &store)?;
+                crate::extensions_resolve::expand_with_flags(&self.with_extras, &store)?;
             }
         }
         Ok(())

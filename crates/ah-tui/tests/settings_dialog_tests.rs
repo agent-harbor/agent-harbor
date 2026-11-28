@@ -2860,7 +2860,7 @@ fn verify_tui_extras_settings_tab_in_cycle() {
     use ah_tui::view::Theme;
     use ah_tui::view::dialogs::render_settings_dialog;
     use ah_tui::view_model::MouseAction;
-    use ah_tui::view_model::extras_defaults::{
+    use ah_tui::view_model::extensions_defaults::{
         ExtensionDefaultEntry, ExtensionDefaultsScope, ExtensionEntryState,
         ExtensionsDefaultEditorState,
     };
@@ -3445,7 +3445,7 @@ use ah_rest_api_contract::{
     ExtensionDefaultsResponse, ExtensionEnablementEntry, ExtensionEnablementState,
     ExtensionsWithEntry,
 };
-use ah_tui::view_model::extras_defaults::{
+use ah_tui::view_model::extensions_defaults::{
     EXTRAS_UNAVAILABLE_NOTICE, ExtensionDefaultsScope, ExtensionsApi, ExtensionsApiError,
 };
 

@@ -1127,7 +1127,7 @@ impl AgentSoftware {
     /// [`credential_switching_capability`]: AgentSoftware::credential_switching_capability
     pub fn extra_translation_capability(&self) -> ExtensionTranslationCapability {
         // The four agents in the Extras.md per-agent translation table have a
-        // materializer implemented in `ah_agents::extras_translate`; their
+        // materializer implemented in `ah_agents::extensions_translate`; their
         // skill facet tracks the real `AgentExecutor::supports_skills()`
         // reality (Claude/Codex/Cursor write skill dirs; Goose has no skill
         // surface). Agents without a verified translator surface are honestly

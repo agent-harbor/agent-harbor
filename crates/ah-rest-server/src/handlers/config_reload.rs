@@ -71,7 +71,7 @@ pub(crate) fn principal_is_admin(principal: &AuthenticatedTenantPrincipal) -> bo
 
 /// Resolve the signed Marketplace registry directory the reload re-scans:
 /// `AH_EXTRAS_MARKETPLACE` when set (the server's `--marketplace <DIR>`), else
-/// the workspace's org-internal `.ah/org/extras` set relative to the server's
+/// the workspace's org-internal `.ah/org/extensions` set relative to the server's
 /// working directory (the same default the browse endpoint uses).
 fn marketplace_registry_dir() -> ServerResult<PathBuf> {
     if let Some(dir) = std::env::var_os("AH_EXTRAS_MARKETPLACE") {
@@ -79,7 +79,7 @@ fn marketplace_registry_dir() -> ServerResult<PathBuf> {
     }
     let cwd = std::env::current_dir()
         .map_err(|err| ServerError::Internal(format!("failed to resolve workspace root: {err}")))?;
-    Ok(cwd.join(".ah/org/extras"))
+    Ok(cwd.join(".ah/org/extensions"))
 }
 
 /// The `servers` subsystem's reload: re-read the `[servers.<name>]` catalog from

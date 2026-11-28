@@ -71,7 +71,7 @@ fn scratch_paths(root: &Path) -> Paths {
 
 /// Publishing an Extra outward requires `publication.approve`: an unauthorized
 /// publish is denied (specific error) and audit-logged with requester + role;
-/// org-internal publish to `.ah/org/extras` works WITHOUT the grant; and an
+/// org-internal publish to `.ah/org/extensions` works WITHOUT the grant; and an
 /// authorized outward publish succeeds, signs a verifiable artifact, while a
 /// tampered artifact fails verification.
 #[test]
@@ -133,7 +133,7 @@ fn verify_marketplace_publish_requires_publication_approve() {
     let internal = manage::publish_extra(
         PublishRequest {
             path: &src,
-            registry_root: &org_root.join(".ah/org/extras"),
+            registry_root: &org_root.join(".ah/org/extensions"),
             target: PublishTarget::OrgInternal,
             requester: "sam", // contributor — no grant, but org-internal is ungated
             org: &org,
@@ -144,7 +144,7 @@ fn verify_marketplace_publish_requires_publication_approve() {
     .expect("org-internal publish must succeed without publication.approve");
 
     assert_eq!(internal.target, "org-internal");
-    let versioned = org_root.join(".ah/org/extras/figma-wireframing/1.0.0/extra.toml");
+    let versioned = org_root.join(".ah/org/extensions/figma-wireframing/1.0.0/extra.toml");
     assert!(
         versioned.is_file(),
         "org-internal publish lands a versioned tree"

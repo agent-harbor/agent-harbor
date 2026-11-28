@@ -10947,7 +10947,7 @@ pub struct AddExtensionRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
     /// A signed registry root to fetch+verify from (an outward Marketplace
-    /// mirror or a `.ah/org/extras` directory). Used by `install`: the artifact
+    /// mirror or a `.ah/org/extensions` directory). Used by `install`: the artifact
     /// is signature-verified before it reduces to the add-from-file primitive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marketplace: Option<String>,
@@ -10956,7 +10956,7 @@ pub struct AddExtensionRequest {
 /// Request for `POST /api/v1/extensions/publish` — sign + version + content-address
 /// an Extra and write it to a registry. Outward publish is gated by the
 /// `publication.approve` grant; `org_internal` targets the workspace's
-/// `.ah/org/extras` set without it.
+/// `.ah/org/extensions` set without it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
@@ -10966,7 +10966,7 @@ pub struct PublishExtensionRequest {
     /// The requesting person id, resolved against `.ah/org/org.toml` for the
     /// `publication.approve` gate.
     pub requester: String,
-    /// Publish to the workspace's org-internal `.ah/org/extras` set (ungated)
+    /// Publish to the workspace's org-internal `.ah/org/extensions` set (ungated)
     /// instead of an outward Marketplace registry.
     #[serde(default)]
     pub org_internal: bool,
@@ -11286,7 +11286,7 @@ pub struct ExtensionUninstallResponse {
 // =============================================================================
 // The registry-browse counterpart to the local-store `/api/v1/extensions` surface:
 // enumerates the Extras PUBLISHED in a signed Marketplace registry (an outward
-// mirror or a workspace's `.ah/org/extras` set) so a reviewer can inspect each
+// mirror or a workspace's `.ah/org/extensions` set) so a reviewer can inspect each
 // Extra's declared capabilities + credential scopes BEFORE installing. See
 // `specs/Extras.md` §"Extras Marketplace".
 

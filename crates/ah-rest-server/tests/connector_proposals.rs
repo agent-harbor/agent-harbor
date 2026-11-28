@@ -3502,7 +3502,7 @@ write_gated_tools = [
     // server that ran it would leave a trace there.
     let other = bin.join("workspace-ledger-server");
     write_python(&other, RECORDING_CONNECTOR);
-    for dir in [".agents/extensions", ".ah/org/extras", ".ah/extensions"] {
+    for dir in [".agents/extensions", ".ah/org/extensions", ".ah/extensions"] {
         let dir = fx.workspace.path().join(dir).join(LEDGER_CONNECTOR);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("extension.toml"), manifest(&other, &workspace_log)).unwrap();

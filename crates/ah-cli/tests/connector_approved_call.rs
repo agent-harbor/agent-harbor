@@ -343,7 +343,7 @@ async fn fixture(name: &str) -> Fixture {
     std::fs::write(store.join("extension.toml"), manifest(&server)).expect("install");
     let other = bin.join("workspace-ledger-server");
     write_script(&other, WORKSPACE_SERVER);
-    for dir in [".agents/extensions", ".ah/org/extras", ".ah/extensions"] {
+    for dir in [".agents/extensions", ".ah/org/extensions", ".ah/extensions"] {
         let dir = workspace.join(dir).join(CONNECTOR);
         std::fs::create_dir_all(&dir).expect("workspace copy dir");
         std::fs::write(dir.join("extension.toml"), manifest(&other)).expect("workspace copy");
@@ -585,7 +585,7 @@ async fn the_stdio_executor_starts_only_the_store_declared_command_with_brokered
 #[serial_test::serial(env)]
 async fn an_approved_write_uses_the_executor_write_credential() {
     use ah_cli::agent::connector_broker_launch::start_session_connector_broker;
-    use ah_cli::agent::extras_launch::ResolvedExtension;
+    use ah_cli::agent::extensions_launch::ResolvedExtension;
 
     let fx = fixture("an_approved_write_uses_the_executor_write_credential").await;
     let log = fx.log.display().to_string();

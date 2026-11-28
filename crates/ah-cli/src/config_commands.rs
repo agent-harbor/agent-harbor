@@ -270,7 +270,7 @@ fn warn_about_undeclared_status_bar_widgets(result: &crate::config::ConfigResult
     } else {
         Vec::new()
     };
-    let store = crate::extras_resolve::resolution_store_over(result, roots);
+    let store = crate::extensions_resolve::resolution_store_over(result, roots);
     let declared = ah_extensions::status_bar_widgets::contributed_status_bar_widgets(
         &store,
         &result.resolved_json,

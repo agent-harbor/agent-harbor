@@ -122,7 +122,7 @@ pub struct ReviewAgent {
     /// flattened onto the entry so they read as top-level `[[review_agents]]`
     /// fields.
     #[serde(flatten)]
-    pub role_extras: RoleExtensions,
+    pub role_extensions: RoleExtensions,
 }
 
 /// An Extra named for a role that is INELIGIBLE because it is not
@@ -255,18 +255,18 @@ pub fn review_agents_from_json(json: &serde_json::Value) -> Vec<ReviewAgent> {
 /// top; the server and prompt assembly use the configuration alone. One
 /// definition, so a role's set cannot differ between the launch that
 /// materializes its Extensions and the assembly that writes its prompt.
-pub fn configured_role_extras(
+pub fn configured_role_extensions(
     json: &serde_json::Value,
 ) -> std::collections::BTreeMap<String, RoleExtensions> {
     let mut roles = session_loop_roles_from_json(json);
     for reviewer in review_agents_from_json(json) {
-        if reviewer.role_extras.is_empty() {
+        if reviewer.role_extensions.is_empty() {
             continue;
         }
         let entry = roles.entry(reviewer.name.clone()).or_default();
-        entry.extras.extend(reviewer.role_extras.extras.iter().cloned());
-        entry.with.extend(reviewer.role_extras.with.iter().cloned());
-        entry.without.extend(reviewer.role_extras.without.iter().cloned());
+        entry.extras.extend(reviewer.role_extensions.extras.iter().cloned());
+        entry.with.extend(reviewer.role_extensions.with.iter().cloned());
+        entry.without.extend(reviewer.role_extensions.without.iter().cloned());
     }
     roles
 }
@@ -357,7 +357,7 @@ mod tests {
     }
 
     #[test]
-    fn role_extras_additions_dedup_by_name() {
+    fn role_extensions_additions_dedup_by_name() {
         let role = RoleExtensions {
             extras: v(&["a@1.0.0", "b"]),
             with: v(&["a@2.0.0", "c"]), // a is a dup by name — first wins

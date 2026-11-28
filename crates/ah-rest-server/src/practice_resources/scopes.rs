@@ -313,7 +313,7 @@ fn resolve_scope_blocking(
                 options
                     .iter()
                     .filter_map(|(key, value)| {
-                        crate::extras_consume::json_scalar_to_string(value)
+                        crate::extensions_consume::json_scalar_to_string(value)
                             .map(|text| (key.clone(), text))
                     })
                     .collect()

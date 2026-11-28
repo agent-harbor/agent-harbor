@@ -1471,11 +1471,11 @@ written. An Extension with several packs needs each pack's approval; one
 request per pack.
 
 **Promotion to the organization's set.** The organization's set is the
-signed, versioned registry at `<workspace>/.ah/org/extras` that
-`ah extensions install --marketplace .ah/org/extras` already reads:
+signed, versioned registry at `<workspace>/.ah/org/extensions` that
+`ah extensions install --marketplace .ah/org/extensions` already reads:
 
 ```text
-.ah/org/extras/
+.ah/org/extensions/
 ├── publishers.toml                       # trust anchor (Registry)
 └── <extension>/
     ├── <version>/                        # one immutable artifact per version
@@ -1576,7 +1576,7 @@ approval only adds the local decision; no second history line is written).
 
 **What the gates do not cover.** The gates are the paths Agent Harbor
 offers. `.ah/org/` is a directory in the organization's repository, so a
-commit that writes `.ah/org/extras` by hand, or an org sync pulling one, is an
+commit that writes `.ah/org/extensions` by hand, or an org sync pulling one, is an
 `org.change` edit governed by the review of that commit
 ([Organizational-Context → Gated org changes](Organizational-Context.md)),
 not by these approval requests; such a version has no line in

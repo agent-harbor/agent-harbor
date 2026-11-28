@@ -996,8 +996,8 @@ export {
   isDisabledExtra,
   remediationMarkdown,
   buildDisabledCard,
-} from './extras-disabled-card.js';
-export type { ExtensionStateBadge, DisabledExtensionCard } from './extras-disabled-card.js';
+} from './extensions-disabled-card.js';
+export type { ExtensionStateBadge, DisabledExtensionCard } from './extensions-disabled-card.js';
 
 // EX13 — the schema-driven options form model (settings + launch dialogs)
 export {
@@ -1005,12 +1005,12 @@ export {
   validateExtensionOptions,
   isOptionsValid,
   resolveEffectiveOptions,
-} from './extras-options-form.js';
+} from './extensions-options-form.js';
 export type {
   OptionControlKind,
   OptionFormField,
   OptionValidationErrors,
-} from './extras-options-form.js';
+} from './extensions-options-form.js';
 
 // The disclaimer every derived mockup carries (Design-First M4)
 export { DERIVED_MOCKUP_DISCLAIMER } from './types.js';

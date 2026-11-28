@@ -6,7 +6,7 @@
 //! (`specs/Extras.md` §"Extras Marketplace").
 //!
 //! A *registry* is a filesystem root (an outward Marketplace mirror, or a
-//! workspace's org-internal `.ah/org/extras/` set) laid out as:
+//! workspace's org-internal `.ah/org/extensions/` set) laid out as:
 //!
 //! ```text
 //! <root>/
@@ -474,7 +474,7 @@ pub struct PublishedArtifact {
 }
 
 /// A filesystem Extras registry rooted at `root` (an outward Marketplace mirror
-/// or a workspace's `.ah/org/extras/`).
+/// or a workspace's `.ah/org/extensions/`).
 pub struct Registry {
     root: PathBuf,
 }
@@ -485,9 +485,9 @@ impl Registry {
         Self { root: root.into() }
     }
 
-    /// The org-internal registry for a workspace: `<repo_root>/.ah/org/extras`.
+    /// The org-internal registry for a workspace: `<repo_root>/.ah/org/extensions`.
     pub fn org_internal(repo_root: &Path) -> Self {
-        Self::new(repo_root.join(".ah/org/extras"))
+        Self::new(repo_root.join(".ah/org/extensions"))
     }
 
     /// The artifact directory `<root>/<name>/<version>`.

@@ -646,7 +646,7 @@ pub fn remove_extra(
 /// 1. `from` — a local source directory (the EX5 path); `install` reduces to the
 ///    same add-from-file primitive as `add --from`.
 /// 2. `marketplace` — a signed registry root (an outward Marketplace mirror or a
-///    workspace's `.ah/org/extras`): the artifact is fetched into a temp dir and
+///    workspace's `.ah/org/extensions`): the artifact is fetched into a temp dir and
 ///    its Ed25519 signature verified against the registry trust anchor *before*
 ///    it reduces to add-from-file. No separate download-and-apply code.
 /// 3. neither — an error explaining how to supply a source.
@@ -752,7 +752,7 @@ pub fn install_extra(
 pub enum PublishTarget {
     /// The outward Extras Marketplace — gated by `publication.approve`.
     Outward,
-    /// The org-internal `.ah/org/extras` set — no outward grant required
+    /// The org-internal `.ah/org/extensions` set — no outward grant required
     /// (per the spec, editing `.ah/org/` is `org.change`, not
     /// `publication.approve`).
     OrgInternal,
@@ -805,7 +805,7 @@ pub struct PublishRequest<'a> {
     /// The Extra source directory to publish.
     pub path: &'a Path,
     /// The registry root to publish into (a Marketplace mirror dir for
-    /// `Outward`, or a `.ah/org/extras` dir for `OrgInternal`).
+    /// `Outward`, or a `.ah/org/extensions` dir for `OrgInternal`).
     pub registry_root: &'a Path,
     /// Whether this is an outward (gated) or org-internal (ungated) publish.
     pub target: PublishTarget,

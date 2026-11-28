@@ -1395,7 +1395,7 @@ impl Server {
             .route(
                 "/extensions",
                 get(handlers::workspace_templates::list_extensions)
-                    .post(handlers::extras::add_extra),
+                    .post(handlers::extensions::add_extra),
             )
             // Department SaaS Connectors M6, operator decision R: each declared
             // credential's state in the device vault, never a secret.
@@ -1434,9 +1434,12 @@ impl Server {
             // Extension management (EX5): info, remove, publish.
             .route(
                 "/extensions/:name",
-                get(handlers::extras::get_extra).delete(handlers::extras::remove_extra),
+                get(handlers::extensions::get_extra).delete(handlers::extensions::remove_extra),
             )
-            .route("/extensions/publish", post(handlers::extras::publish_extra))
+            .route(
+                "/extensions/publish",
+                post(handlers::extensions::publish_extra),
+            )
             // Per-scope Extension-default editors (EX17): read/write a scope's
             // enabled Extension set + option overrides in the EX11 `extensions`
             // config fragment. Backs the WebUI defaults editors + the launch
@@ -1444,8 +1447,8 @@ impl Server {
             // admin-gated.
             .route(
                 "/extensions/defaults",
-                get(handlers::extras_defaults::get_extra_defaults)
-                    .put(handlers::extras_defaults::set_extra_defaults),
+                get(handlers::extensions_defaults::get_extra_defaults)
+                    .put(handlers::extensions_defaults::set_extra_defaults),
             )
             // Plugin Framework (EXPERIMENTAL): the signature-verified inbound
             // webhook route for the `webhook` capability. Inert unless
@@ -1472,7 +1475,7 @@ impl Server {
             // published Extensions + their declared-capability audit surface.
             .route(
                 "/marketplace/extensions",
-                get(handlers::extras::browse_marketplace),
+                get(handlers::extensions::browse_marketplace),
             )
             // The old name of the browse route, kept only for the deployed
             // agent-harbor.com website, which calls it until it is redeployed
@@ -1480,7 +1483,7 @@ impl Server {
             // marketplace-extras-alias-once-the-website-calls-the-extensions-route.org).
             .route(
                 "/marketplace/extras",
-                get(handlers::extras::browse_marketplace),
+                get(handlers::extensions::browse_marketplace),
             )
             // Local credentials REST API (Credential-Automation M12) — the
             // vault-holding daemon surfaces per-executor credential

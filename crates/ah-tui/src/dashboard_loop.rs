@@ -29,7 +29,7 @@ use crate::{
     },
     view_model::{
         MouseAction, Msg as ViewModelMsg, ViewModel,
-        extras_defaults::{ExtensionsApi, extras_refresh, perform_extras_edits},
+        extensions_defaults::{ExtensionsApi, extras_refresh, perform_extras_edits},
         input::InputState,
         settings_dialog::{SettingsDialogState, SettingsTab},
         team_management::{TeamApi, perform_team_intent, teams_refresh},

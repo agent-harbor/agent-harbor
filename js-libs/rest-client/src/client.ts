@@ -6433,7 +6433,7 @@ export class ApiClient {
    * surface can be reviewed before install.
    *
    * @param options - Optional `registry` root to browse (defaults to the
-   *   server's workspace `.ah/org/extras`) and a `q` search term matched against
+   *   server's workspace `.ah/org/extensions`) and a `q` search term matched against
    *   each Extra's name + description.
    * @returns The published-Extra catalog for the browsed registry
    */
@@ -6484,7 +6484,7 @@ export class ApiClient {
 
   /**
    * Creates a Stripe Checkout session for purchasing a paid Extra. Backed by
-   * `POST /api/v1/orgs/:org/extras/:sku/checkout` (cookie-session + CSRF;
+   * `POST /api/v1/orgs/:org/extensions/:sku/checkout` (cookie-session + CSRF;
    * requires `ManageBilling`). The caller redirects the browser to the returned
    * URL; on completion the platform reconciles the per-SKU entitlement via the
    * signed-projection inbox (a client can never self-assign an entitlement).

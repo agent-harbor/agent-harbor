@@ -36,7 +36,7 @@ pub enum InstallSource {
     /// registry trust anchor before it landed in the store
     /// ([`crate::market::Registry::fetch_verified`]).
     Marketplace,
-    /// Fetched + verified from an org-internal `.ah/org/extras` registry.
+    /// Fetched + verified from an org-internal `.ah/org/extensions` registry.
     /// Reserved: the current install path drives both outward-Marketplace and
     /// org-internal registries through the same `--marketplace` verified fetch
     /// and records [`InstallSource::Marketplace`]; this variant is the on-disk

@@ -42,7 +42,7 @@ use ah_vault::Vault;
 use anyhow::{Context, Result};
 use llm_api_proxy::connector_broker::{ConnectorBrokerConfig, ConnectorEgressBroker, RelayHandle};
 
-use crate::agent::extras_launch::{
+use crate::agent::extensions_launch::{
     ConnectorBrokerAccess, ResolvedExtension, is_credentialed_connector,
 };
 use crate::credentials::service_credentials::broker_bridge::{
@@ -100,13 +100,13 @@ impl Drop for SessionConnectorBroker {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => tracing::warn!(
-                target: "ah::agent::extras",
+                target: "ah::agent::extensions",
                 dir = %self.ca_dir.display(),
                 error = %error,
                 "Failed to remove the connector broker's CA directory"
             ),
         }
-        tracing::info!(target: "ah::agent::extras", port = self.port, "Connector egress broker stopped");
+        tracing::info!(target: "ah::agent::extensions", port = self.port, "Connector egress broker stopped");
     }
 }
 
@@ -155,7 +155,7 @@ pub async fn start_session_connector_broker(
 ///
 /// The shared core of the session's broker
 /// ([`start_session_connector_broker`]) and the broker the approved-call
-/// executor starts for one call (`crate::extras::connector_call`, Department
+/// executor starts for one call (`crate::extensions::connector_call`, Department
 /// SaaS Connectors M7e), which differ only in which credentials they bind: a
 /// session's `[[credentials]]`, or a connector's `[[executor_credentials]]`.
 /// A credential that cannot be bound, or a broker that cannot start, is an
@@ -188,14 +188,14 @@ pub async fn start_connector_broker(
     let task = tokio::spawn(async move {
         if let Err(error) = broker.run().await {
             tracing::warn!(
-                target: "ah::agent::extras",
+                target: "ah::agent::extensions",
                 error = %format!("{error:#}"),
                 "The connector egress broker stopped serving"
             );
         }
     });
     tracing::info!(
-        target: "ah::agent::extras",
+        target: "ah::agent::extensions",
         port = addr.port(),
         connectors = ?connectors,
         bindings = specs.len(),

@@ -214,7 +214,7 @@ impl PracticeResources {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .unwrap_or_else(|| {
-                crate::extras_entitlement::platform_entitlement_source(&state.config)
+                crate::extensions_entitlement::platform_entitlement_source(&state.config)
             })
     }
 

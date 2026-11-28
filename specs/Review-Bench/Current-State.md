@@ -45,7 +45,7 @@ or CLI spec changed in between.
   `prompt_file`, `trigger` and per-role `extensions`, and are parsed into
   `ReviewAgent` (`crates/ah-extensions/src/role.rs`). Today only their
   `extensions` are consumed, by the launcher's role-extras resolution
-  (`crates/ah-cli/src/role_extras.rs`). `ah review` does not read the other
+  (`crates/ah-cli/src/role_extensions.rs`). `ah review` does not read the other
   fields: it neither adds such a role to a run nor honours its `model`.
   In-place review runs reviewers one after another, so each sees earlier
   fixes. Isolated review runs them concurrently, capped by `--jobs`. There is

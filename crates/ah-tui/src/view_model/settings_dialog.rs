@@ -116,7 +116,7 @@ pub enum SettingsTab {
     /// Active agents and models selection
     ActiveAgents,
     /// Per-scope Extras default-set editor (EX17): the TUI mirror of the WebUI
-    /// per-scope Extras default editors, driven by the `extras_defaults`
+    /// per-scope Extras default editors, driven by the `extensions_defaults`
     /// view-model (scope picker + enabled set + disabled badges).
     Extras,
     /// Commercial team-management surface (Org-Team OT7): the TUI mirror of the
@@ -548,7 +548,7 @@ impl ActiveAgentsTabState {
 #[derive(Debug, Clone, Default)]
 pub struct ExtensionsTabState {
     /// The per-scope default editor view-model (scope + entries + effective set).
-    pub editor: crate::view_model::extras_defaults::ExtensionsDefaultEditorState,
+    pub editor: crate::view_model::extensions_defaults::ExtensionsDefaultEditorState,
     /// Currently selected row within the enabled-set list.
     pub selected_row: usize,
     /// Extras the user turned OFF for the selected scope (overlay over the loaded
@@ -595,7 +595,7 @@ impl ExtensionsTabState {
         self.pending_edits.clear();
         self.pending_removes.clear();
         self.notice =
-            Some(crate::view_model::extras_defaults::EXTRAS_UNAVAILABLE_NOTICE.to_string());
+            Some(crate::view_model::extensions_defaults::EXTRAS_UNAVAILABLE_NOTICE.to_string());
     }
 
     /// Replace the enabled set + effective union from a fresh server read, mapping
@@ -604,10 +604,10 @@ impl ExtensionsTabState {
     /// `TeamsTabState::apply_teams`.
     pub fn apply_defaults(
         &mut self,
-        scope: crate::view_model::extras_defaults::ExtensionDefaultsScope,
+        scope: crate::view_model::extensions_defaults::ExtensionDefaultsScope,
         resp: ah_rest_api_contract::ExtensionDefaultsResponse,
     ) {
-        use crate::view_model::extras_defaults::entry_from_rest;
+        use crate::view_model::extensions_defaults::entry_from_rest;
 
         self.editor.scope = Some(scope);
         self.editor.entries = resp.enabled.into_iter().map(entry_from_rest).collect();
@@ -622,16 +622,16 @@ impl ExtensionsTabState {
     }
 
     /// Drain the accumulated fragment-key edits into the structured
-    /// [`ExtensionsEdits`](crate::view_model::extras_defaults::ExtensionsEdits) a PUT takes,
+    /// [`ExtensionsEdits`](crate::view_model::extensions_defaults::ExtensionsEdits) a PUT takes,
     /// returning `None` when nothing is pending. Mirrors the Teams tab's
     /// `take_pending_team_intent` drain.
     pub fn take_pending_intent(
         &mut self,
-    ) -> Option<crate::view_model::extras_defaults::ExtensionsEdits> {
+    ) -> Option<crate::view_model::extensions_defaults::ExtensionsEdits> {
         if !self.has_pending() {
             return None;
         }
-        let intent = crate::view_model::extras_defaults::pending_edits_to_intent(
+        let intent = crate::view_model::extensions_defaults::pending_edits_to_intent(
             &self.pending_edits,
             &self.pending_removes,
         );
@@ -647,7 +647,7 @@ impl ExtensionsTabState {
     /// The currently selected entry, if any.
     pub fn selected_entry(
         &self,
-    ) -> Option<&crate::view_model::extras_defaults::ExtensionDefaultEntry> {
+    ) -> Option<&crate::view_model::extensions_defaults::ExtensionDefaultEntry> {
         self.editor.entries.get(self.selected_row)
     }
 
@@ -683,7 +683,9 @@ impl ExtensionsTabState {
     ///
     /// Returns true when a toggle was applied.
     pub fn toggle_selected(&mut self) -> bool {
-        use crate::view_model::extras_defaults::{fragment_edits_for_add, fragment_key_for_remove};
+        use crate::view_model::extensions_defaults::{
+            fragment_edits_for_add, fragment_key_for_remove,
+        };
 
         let Some(entry) = self.editor.entries.get(self.selected_row) else {
             return false;
@@ -2220,7 +2222,7 @@ impl SettingsDialogState {
     /// Handle key events in the Extras default-set editor tab (EX17).
     ///
     /// - `Left`/`h`, `Right`/`l`: cycle the scope picker (org → team → workspace →
-    ///   repo, wrapping), mirroring the `extras_defaults` view-model.
+    ///   repo, wrapping), mirroring the `extensions_defaults` view-model.
     /// - `Up`/`k`, `Down`/`j`: move the enabled-set row cursor.
     /// - `Space`: toggle the selected Extra's enablement for the scope, recording
     ///   the `extensions.<name>.enabled` (+ `extensions.<name>.options.<key>`) fragment-key
@@ -2326,12 +2328,12 @@ impl SettingsDialogState {
     }
 
     /// Take the pending Extras-tab edit set, if any (EX17). The TUI loop drains this
-    /// each turn and persists it via `extras_defaults::perform_extras_edits`. Mirrors
+    /// each turn and persists it via `extensions_defaults::perform_extras_edits`. Mirrors
     /// `take_pending_team_intent`; here the fragment-key projection accumulated on
     /// `self.extras` is drained into the structured PUT edit set.
     pub fn take_pending_extras_intent(
         &mut self,
-    ) -> Option<crate::view_model::extras_defaults::ExtensionsEdits> {
+    ) -> Option<crate::view_model::extensions_defaults::ExtensionsEdits> {
         self.extras.take_pending_intent()
     }
 

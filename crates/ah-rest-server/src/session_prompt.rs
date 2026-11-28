@@ -58,7 +58,7 @@ use ah_rest_api_contract::{ExtensionsRequest, Session};
 use ah_workflows::prompt_program::PromptProgramRuntime;
 use anyhow::Context as _;
 
-use crate::extras_consume::PromptTaskSet;
+use crate::extensions_consume::PromptTaskSet;
 
 /// The file name a session's snapshot is handed to its launcher under.
 pub(crate) const PROMPT_SNAPSHOT_FILE_NAME: &str = "prompt-snapshot.json";
@@ -297,7 +297,7 @@ async fn resolve_session_prompt(
         },
         None => {
             let extension_store = extension_store();
-            let task = crate::extras_consume::resolve_prompt_task_set(
+            let task = crate::extensions_consume::resolve_prompt_task_set(
                 db,
                 &scope,
                 extras_request,

@@ -1593,7 +1593,7 @@ fn write_new_private_file(path: &Path, bytes: &[u8], what: &str) -> Result<()> {
 const EXTENSION_MCP_CONFIG_FILE_NAME: &str = "extension-mcp.json";
 
 /// Write the MCP servers a session's Extensions deliver through its launch
-/// (Claude Code; [`crate::extras_consume::ConsumedExtensions::launch_mcp_servers`])
+/// (Claude Code; [`crate::extensions_consume::ConsumedExtensions::launch_mcp_servers`])
 /// into an owner-only file in the session's private directory, for
 /// `ah agent start --mcp-config`. The launcher merges it into the session's own
 /// `--mcp-config` under the agent's home, so the servers reach the agent
@@ -2657,7 +2657,7 @@ pub struct TaskExecutor {
     /// The paid-Extra entitlement source consulted when materializing a task's
     /// structured `ExtensionsRequest` server-side (EX9). Production wires the real
     /// platform HTTP client
-    /// ([`crate::extras_entitlement::PlatformEntitlementSource`]) via
+    /// ([`crate::extensions_entitlement::PlatformEntitlementSource`]) via
     /// [`Self::with_entitlement_source`]; the default is the fail-closed empty
     /// in-memory source, so a paid Extra is refused unless a real source is
     /// injected — never an always-allow. Free Extras never consult it.
@@ -3434,7 +3434,7 @@ impl TaskExecutor {
 
     /// Inject the paid-Extra entitlement source consulted during server-side
     /// Extras materialization (EX9). Production wires the real platform HTTP
-    /// client ([`crate::extras_entitlement::PlatformEntitlementSource`]); the
+    /// client ([`crate::extensions_entitlement::PlatformEntitlementSource`]); the
     /// default is the fail-closed empty in-memory source.
     pub fn with_entitlement_source(
         mut self,
@@ -5711,7 +5711,7 @@ impl TaskExecutor {
     /// a credential, before its workspace is provisioned and before its launch
     /// is routed (local, a remote REST executor or a delegated VM). No route
     /// from this server hands the patterns to the session's LLM proxy
-    /// ([`crate::extras_consume::SERVER_LAUNCH_UNSHIELDED_WHY`]), and no broker
+    /// ([`crate::extensions_consume::SERVER_LAUNCH_UNSHIELDED_WHY`]), and no broker
     /// may hold a third-party session's connector credential until M8. A
     /// session whose task named no Extensions is not consumed and so not
     /// checked.
@@ -5725,7 +5725,7 @@ impl TaskExecutor {
             return Ok(());
         };
         let scope = self.extras_config_scope(session_id, internal_session).await;
-        crate::extras_consume::refuse_unlaunchable_connector_set(
+        crate::extensions_consume::refuse_unlaunchable_connector_set(
             &self.db,
             &scope,
             &request,
@@ -5741,7 +5741,7 @@ impl TaskExecutor {
 
     /// EX13/EX14: consume a session's structured `ExtensionsRequest` into the
     /// provisioned workspace, reusing the shared server consumption seam
-    /// ([`crate::extras_consume::consume_task_extras`]).
+    /// ([`crate::extensions_consume::consume_task_extras`]).
     ///
     /// Fail-closed: an Extension set the final enablement-resolution step
     /// refuses (`specs/Extensions.md` §"Slots"; Enabled-Practices EP1), or one
@@ -5755,7 +5755,7 @@ impl TaskExecutor {
     /// caller to pass as `--mcp-config`
     /// ([`session_extension_mcp_config`]), and the directories of the set's
     /// credentialed connectors, which the launcher brokers
-    /// ([`crate::extras_consume::ConsumedExtensions::brokered_connectors`]).
+    /// ([`crate::extensions_consume::ConsumedExtensions::brokered_connectors`]).
     async fn consume_task_extras(
         &self,
         session_id: &str,
@@ -5780,7 +5780,7 @@ impl TaskExecutor {
         // reference is left in place (never a plaintext secret) and resolution is
         // deferred to launch-time credential injection on the executor host,
         // where the daemon-synced team vault lives. See `SecretRefResolver`.
-        match crate::extras_consume::consume_task_extras_with_builtins(
+        match crate::extensions_consume::consume_task_extras_with_builtins(
             &self.db,
             &scope,
             request,

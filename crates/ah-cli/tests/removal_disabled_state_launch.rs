@@ -12,13 +12,13 @@
 //! share) over a merged `extensions` fragment produced by the EX16 removal → disabled
 //! transition (org sets + pins `disabled`, retaining `enabled`), then threads the
 //! resulting per-task session set through the CLI's real per-role launch glue
-//! (`ah_cli::role_extras::resolve_launch_role_extras`) to prove the disabled Extra
+//! (`ah_cli::role_extensions::resolve_launch_role_extensions`) to prove the disabled Extra
 //! is not injected via the role fan-out either.
 
 use std::collections::BTreeMap;
 
-use ah_cli::role_extras::{
-    collect_role_extras, resolve_launch_role_extras, review_agents_from_json,
+use ah_cli::role_extensions::{
+    collect_role_extensions, resolve_launch_role_extensions, review_agents_from_json,
     session_loop_roles_from_json,
 };
 use ah_extensions::enablement::{ExtensionFacts, resolve_enablement};
@@ -137,11 +137,11 @@ fn verify_disabled_session_extra_not_injected() {
     });
     let session_loop_roles = session_loop_roles_from_json(&config_json);
     let review_agents = review_agents_from_json(&config_json);
-    let roles = collect_role_extras(&session_loop_roles, &review_agents, &[], &[]).unwrap();
+    let roles = collect_role_extensions(&session_loop_roles, &review_agents, &[], &[]).unwrap();
 
     let role_facts = |name: &str| classify(name);
     let per_role: BTreeMap<_, _> =
-        resolve_launch_role_extras(&roles, &out.session_extras, role_facts);
+        resolve_launch_role_extensions(&roles, &out.session_extras, role_facts);
     for (role, resolved_role) in &per_role {
         assert!(
             !resolved_role.effective.iter().any(|n| n == DISABLED),

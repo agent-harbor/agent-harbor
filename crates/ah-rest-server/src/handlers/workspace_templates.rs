@@ -202,7 +202,7 @@ pub async fn list_extensions(
         }
         None => {
             return Ok(Json(ExtensionCategoryCatalogResponse::Listing(
-                super::extras_defaults::extension_listing(&state, &team_ctx).await?,
+                super::extensions_defaults::extension_listing(&state, &team_ctx).await?,
             )));
         }
     };
