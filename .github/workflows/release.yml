@@ -1630,9 +1630,9 @@ jobs:
       # v0.6.17 dry run (41732659870) in "Set up the Reprobuild dev
       # environment". The `runner` context that names the parent directory is
       # not available in a job `env:`, so export the absolute path here. The
-      # sibling does not exist yet (setup-dev-env clones it), so this joins
-      # the path instead of resolving it; the junction step below re-exports
-      # the resolved path once it does. tests/workflow_reprobuild_paths_contract.py
+      # sibling does not exist yet (it is checked out below, at the pinned
+      # engine's commit), so this joins the path instead of resolving it; the
+      # junction step below re-exports the resolved path once it does. tests/workflow_reprobuild_paths_contract.py
       # keeps a `..` out of every REPROBUILD_* value.
       - name: Export the reprobuild sibling path
         shell: pwsh
@@ -1642,27 +1642,63 @@ jobs:
           Write-Host "REPROBUILD_REPO_ROOT=$reproRoot"
           "REPROBUILD_REPO_ROOT=$reproRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      # Pin the repro CLI release in BOTH places that install one. The pin
-      # below is for the standalone installer; `setup-dev-env` runs a nested
-      # `setup-reprobuild` of its own, whose `repro-version` input defaults to
-      # "latest" and which the action documents as not deferring to a CLI
-      # already on PATH -- so a pin it is not given is installed and then
-      # overwritten. For what that cost, see the long note on the same pair in
-      # ci.yml's `test-rust-windows`, which also has the version window: every
-      # release from v0.2.3 to v0.2.10 carries `EnvelopeVersion = 20`, the
-      # version the llm-agent catalog's fingerprints were computed at, and
-      # v0.2.10 is the newest of them.
+      # Both installers in this job install the organisation's Reprobuild pin,
+      # `pins/reprobuild.json` in metacraft-github-actions, read from the
+      # action commit each `uses:` names. Neither is given a version or a
+      # revision, and both name the same commit, so they install the same
+      # engine: `setup-dev-env` runs a nested `setup-reprobuild` of its own
+      # that does not defer to a CLI already on PATH. For why the job must not
+      # mix two engines, see the note on the same pair in ci.yml's
+      # `test-rust-windows`. This step runs first only so that the reprobuild
+      # sibling can be checked out at the engine's commit before
+      # `setup-dev-env` compiles `repro.nim`.
       - name: Install the pinned repro CLI
-        uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@32f11f839677dc3052b7c47c19896fb74173c322
+        id: pinned-repro
+        uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@648b34cb917967a71048b7486f5f1ed0a2726dd6 # dev, 2026-11-27 (metacraft-github-actions#151)
         with:
-          repro-version: v0.2.10
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
+      # `repro.nim` and the build below compile against the libs of the
+      # reprobuild sibling (`../reprobuild`, REPROBUILD_REPO_ROOT and
+      # REPROBUILD_SOURCE_ROOT). Those libs must be the commit the installed
+      # engine was built from, because an interface fingerprint is hashed at
+      # the engine's EnvelopeVersion. So the sibling is not declared in
+      # `.github/sibling-repos` with a revision of its own; it is checked out
+      # here at the commit the installer reports for the pin.
+      - name: Check out the reprobuild sibling at the pinned commit
+        shell: pwsh
+        env:
+          REPRO_COMMIT: ${{ steps.pinned-repro.outputs.commit }}
+          REPRO_ORIGIN: ${{ steps.pinned-repro.outputs.origin }}
+        run: |
+          if ($env:REPRO_ORIGIN -ne 'pin') {
+            Write-Host "::error::setup-reprobuild installed an override ('$($env:REPRO_ORIGIN)'), not the Reprobuild pin; this workflow passes no version or revision."
+            exit 1
+          }
+          if ($env:REPRO_COMMIT -notmatch '^[0-9a-f]{40}$') {
+            Write-Host "::error::setup-reprobuild reported no full commit for the pinned engine ('$($env:REPRO_COMMIT)')."
+            exit 1
+          }
+          $dir = Join-Path (Split-Path -Parent $env:GITHUB_WORKSPACE) 'reprobuild'
+          if (-not (Test-Path -LiteralPath (Join-Path $dir '.git'))) {
+            git init --quiet $dir
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+          git -C $dir fetch --quiet --depth 1 https://github.com/metacraft-labs/reprobuild.git $env:REPRO_COMMIT
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error::Cannot fetch reprobuild $($env:REPRO_COMMIT) into $dir."; exit 1 }
+          git -C $dir -c advice.detachedHead=false checkout --quiet --force --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $head = (git -C $dir rev-parse HEAD).Trim()
+          if ($head -ne $env:REPRO_COMMIT) {
+            Write-Host "::error::The reprobuild sibling is at $head, not the pinned $($env:REPRO_COMMIT)."
+            exit 1
+          }
+          Write-Host "reprobuild sibling: $dir at $head"
+
       - name: Set up the Reprobuild dev environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@ee79cca5405fdbb689c5f03343b4425fe0fc0bef # dev, 2026-11-24 (metacraft-github-actions#137)
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@648b34cb917967a71048b7486f5f1ed0a2726dd6 # dev, 2026-11-27 (metacraft-github-actions#151)
         with:
           env-flavor: reprobuild
-          repro-version: v0.2.10
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Ensure sibling repos are junctioned to parent directory
@@ -1892,27 +1928,63 @@ jobs:
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
         run: bash scripts/windows-signing-gate.sh
 
-      # Pin the repro CLI release in BOTH places that install one. The pin
-      # below is for the standalone installer; `setup-dev-env` runs a nested
-      # `setup-reprobuild` of its own, whose `repro-version` input defaults to
-      # "latest" and which the action documents as not deferring to a CLI
-      # already on PATH -- so a pin it is not given is installed and then
-      # overwritten. For what that cost, see the long note on the same pair in
-      # ci.yml's `test-rust-windows`, which also has the version window: every
-      # release from v0.2.3 to v0.2.10 carries `EnvelopeVersion = 20`, the
-      # version the llm-agent catalog's fingerprints were computed at, and
-      # v0.2.10 is the newest of them.
+      # Both installers in this job install the organisation's Reprobuild pin,
+      # `pins/reprobuild.json` in metacraft-github-actions, read from the
+      # action commit each `uses:` names. Neither is given a version or a
+      # revision, and both name the same commit, so they install the same
+      # engine: `setup-dev-env` runs a nested `setup-reprobuild` of its own
+      # that does not defer to a CLI already on PATH. For why the job must not
+      # mix two engines, see the note on the same pair in ci.yml's
+      # `test-rust-windows`. This step runs first only so that the reprobuild
+      # sibling can be checked out at the engine's commit before
+      # `setup-dev-env` compiles `repro.nim`.
       - name: Install the pinned repro CLI
-        uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@32f11f839677dc3052b7c47c19896fb74173c322
+        id: pinned-repro
+        uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@648b34cb917967a71048b7486f5f1ed0a2726dd6 # dev, 2026-11-27 (metacraft-github-actions#151)
         with:
-          repro-version: v0.2.10
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
+      # `repro.nim` and the build below compile against the libs of the
+      # reprobuild sibling (`../reprobuild`, REPROBUILD_REPO_ROOT and
+      # REPROBUILD_SOURCE_ROOT). Those libs must be the commit the installed
+      # engine was built from, because an interface fingerprint is hashed at
+      # the engine's EnvelopeVersion. So the sibling is not declared in
+      # `.github/sibling-repos` with a revision of its own; it is checked out
+      # here at the commit the installer reports for the pin.
+      - name: Check out the reprobuild sibling at the pinned commit
+        shell: pwsh
+        env:
+          REPRO_COMMIT: ${{ steps.pinned-repro.outputs.commit }}
+          REPRO_ORIGIN: ${{ steps.pinned-repro.outputs.origin }}
+        run: |
+          if ($env:REPRO_ORIGIN -ne 'pin') {
+            Write-Host "::error::setup-reprobuild installed an override ('$($env:REPRO_ORIGIN)'), not the Reprobuild pin; this workflow passes no version or revision."
+            exit 1
+          }
+          if ($env:REPRO_COMMIT -notmatch '^[0-9a-f]{40}$') {
+            Write-Host "::error::setup-reprobuild reported no full commit for the pinned engine ('$($env:REPRO_COMMIT)')."
+            exit 1
+          }
+          $dir = Join-Path (Split-Path -Parent $env:GITHUB_WORKSPACE) 'reprobuild'
+          if (-not (Test-Path -LiteralPath (Join-Path $dir '.git'))) {
+            git init --quiet $dir
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+          git -C $dir fetch --quiet --depth 1 https://github.com/metacraft-labs/reprobuild.git $env:REPRO_COMMIT
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error::Cannot fetch reprobuild $($env:REPRO_COMMIT) into $dir."; exit 1 }
+          git -C $dir -c advice.detachedHead=false checkout --quiet --force --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $head = (git -C $dir rev-parse HEAD).Trim()
+          if ($head -ne $env:REPRO_COMMIT) {
+            Write-Host "::error::The reprobuild sibling is at $head, not the pinned $($env:REPRO_COMMIT)."
+            exit 1
+          }
+          Write-Host "reprobuild sibling: $dir at $head"
+
       - name: Set up the Reprobuild dev environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@ee79cca5405fdbb689c5f03343b4425fe0fc0bef # dev, 2026-11-24 (metacraft-github-actions#137)
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@648b34cb917967a71048b7486f5f1ed0a2726dd6 # dev, 2026-11-27 (metacraft-github-actions#151)
         with:
           env-flavor: reprobuild
-          repro-version: v0.2.10
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Ensure sibling repos are junctioned to parent directory
