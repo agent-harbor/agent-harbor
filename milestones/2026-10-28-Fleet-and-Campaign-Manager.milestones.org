@@ -945,6 +945,16 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       summary: Existing proposed recommendation: add =ah agent monitor --until-event=, a background command that blocks until the next admitted event or batch, prints it and exits, re-armed by the proxy on its completion notice, as the fallback for agents with a notifying background command but no stream watcher. Out of FM2 (operator, 2026-11-27): it stays pending, and no FM2 deliverable depends on it.
       commits: 81c20331c6
       approval: pending
+    - spec: specs/Agent-Notification-Channel.md
+      sections: Keeping the monitor armed: proxy re-arm after expiry (the "Pending operator approval (FM2 slice S2, 2026-11-28)" list)
+      summary: How the implementation reads points the approved re-arm text leaves open: the current watch is the latest synthesized tool use, ended by claude-code 2.1.300's expiry notice or a notice naming its task or tool use with an ending status; a persistent watch is re-armed only when its task completed or failed; nothing is re-armed while the session's own monitor has a fresh heartbeat; a stale presence record keys one re-arm per dead monitor and a withdrawn one keys none; a failed 30-second presence check turns the stale-presence key off until the next notice or until a monitor records presence again. Two open questions: no re-arm when the daemon database cannot be read (no =--since= position), and the launch's exact allow rule does not admit the re-arm's =--since= command outside bypass mode.
+      commits: 3ffc7bd076
+      approval: pending
+    - spec: specs/Configuration.md
+      sections: =[notifications]= Section (the "Pending operator approval (FM2 slice S2, 2026-11-28)" paragraph)
+      summary: =ah agent start= resolves =monitor-rearm-min-interval= and =monitor-rearm-max= through the file layers only (no flag or environment variable) and hands them to the proxy in the bootstrap spec; =monitor-rearm-max= accepts a TOML integer or a string of digits; a malformed value is reported naming its key and keeps that key's default (unlike =slow-threshold=, whose malformed value is reported against its layer rather than replaced); =0= is honoured for both, a maximum of =0= turning re-arm off; the root =notifications= key also admits =ah task='s scalar toggle, which leaves both keys at their defaults.
+      commits: 3ffc7bd076
+      approval: pending
 
 *** Deliverables
     - [X] Scoped seed assembly in =crates/ah-manager-agent=: a seed scope (new, in =seed.rs=) that =build_seed= and =ManagerContextSource::spawn= (=spawn.rs=) take. The fleet scope holds every entry. A focused scope is a plan slug and a set of governed repository names, and admits an entry with =:SCOPE: fleet=, a =:CAMPAIGN:= equal to the slug, or a =:REPOS:= that names a governed repository exactly. Entries are classified with =ah_domain_types::manager_journal::validate_journal_entry=. The filter applies to the committed journal before =plan_journal=; Workspace Index and Behavior File deltas are never filtered. Spawns of one scope share a prefix (=FM-AREQ23=; § The seed, "Scoped seeds"; Implementation Notes, "Approved basis").
