@@ -64,6 +64,11 @@ if grep -q '{{' "$tmp/brief.md"; then
   exit 2
 fi
 
+# Launch through Agent Harbor (the `ai` default), which rotates accounts. FLEET_AI_FLAGS=--no-ah
+# starts the agent directly with the host's default login, which hit its usage limit on
+# 2026-11-28 ("limit resets 7am"), so it is not a fallback. When the hub does not answer (it
+# did not on 2026-11-28, macbook-2012:39030) the launch fails after four tries: leave the batch
+# pending and launch it again later.
 fleet-campaign launch "$host" "$window" "/home/zahary/$dest" claude \
   --prompt-file "$tmp/brief.md" --manager spec-review
 echo "launched $window@spec-review on $host (batch $src, $n_clusters clusters)"
