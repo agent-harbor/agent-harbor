@@ -1081,6 +1081,19 @@ pub async fn awaits_input_of(
                 .await
         }
     };
+    awaits_from(state, session_id, record.as_ref(), status)
+}
+
+/// Whether `session_id`, with status `status`, waits for input, from its
+/// wait row `record` (`None`: it has none, so it doesn't). A row whose status
+/// drifted from `status` is re-projected in memory with it, and caught up in
+/// the background ([`catch_up_coalesced`]).
+pub(crate) fn awaits_from(
+    state: &crate::state::AppState,
+    session_id: &str,
+    record: Option<&ah_local_db::SessionWaitStateRecord>,
+    status: SessionStatus,
+) -> bool {
     let Some(record) = record else {
         return false;
     };
@@ -1088,15 +1101,77 @@ pub async fn awaits_input_of(
         return record.needs_input;
     }
     catch_up_coalesced(state, session_id);
-    match WaitStateRow::from_record(&record) {
+    match WaitStateRow::from_record(record) {
         Ok(row) => match set_status(row, status) {
             Some(row) => row.waiting.is_some(),
-            None => waiting_of(&record).is_some(),
+            None => waiting_of(record).is_some(),
         },
         // A fold this build cannot read: the row as it is stored.
         Err(_) => record.needs_input,
     }
 }
+
+/// A session's card row in organization `org_id`
+/// ([`SessionWaitStateStore::card_rows`], HHP-M6): its status, organization,
+/// team, wait row and stored usage fold, in one read on the read pool,
+/// coalesced with the other reads that arrive at once. With `memo`, the row
+/// is kept for the rest of the request ([`ah_hub_metrics::context`]), so the
+/// by-id route's checks and the card's first read share one read. A
+/// stream's later reads pass `false`: they must see the row as it is then.
+/// `Some(None)`: the session has no row; `None`: the read failed.
+pub(crate) async fn card_row_of(
+    state: &crate::state::AppState,
+    org_id: &str,
+    session_id: &str,
+    memo: bool,
+) -> Option<Option<std::sync::Arc<ah_local_db::SessionCardRow>>> {
+    type Row = Option<std::sync::Arc<ah_local_db::SessionCardRow>>;
+    let key = format!("card_row:{org_id}:{session_id}");
+    let context = memo.then(ah_hub_metrics::context::current).flatten();
+    if let Some(known) = context.as_ref().and_then(|context| context.memo::<Row>(&key)) {
+        return Some((*known).clone());
+    }
+    let scope = {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        database_scope(state).hash(&mut hasher);
+        org_id.hash(&mut hasher);
+        hasher.finish() as usize
+    };
+    let db = std::sync::Arc::clone(&state.db);
+    let org = org_id.to_string();
+    let row = CARD_ROWS
+        .load(scope, session_id, move |ids| {
+            Box::pin(async move {
+                match SessionWaitStateStore::card_rows(&db, &org, &ids).await {
+                    Ok(rows) => {
+                        let mut found = ids
+                            .iter()
+                            .map(|id| (id.clone(), None))
+                            .collect::<std::collections::HashMap<String, Row>>();
+                        for row in rows {
+                            found.insert(row.session_id.clone(), Some(std::sync::Arc::new(row)));
+                        }
+                        Some(found)
+                    }
+                    Err(error) => {
+                        tracing::warn!("reading the sessions' card rows failed: {error:#}");
+                        None
+                    }
+                }
+            })
+        })
+        .await?;
+    if let Some(context) = context {
+        context.remember(&key, std::sync::Arc::new(row.clone()));
+    }
+    Some(row)
+}
+
+/// The card-row reads, coalesced ([`card_row_of`]).
+static CARD_ROWS: std::sync::LazyLock<
+    crate::coalesce::Coalescer<Option<std::sync::Arc<ah_local_db::SessionCardRow>>>,
+> = std::sync::LazyLock::new(Default::default);
 
 /// How long after the roster's seed its startup facts are trusted
 /// ([`take_startup_facts`]): the restart's reconnect batch arrives within it.

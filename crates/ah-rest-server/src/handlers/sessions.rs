@@ -279,6 +279,19 @@ pub(crate) async fn caller_may_address_session(
         crate::roster::session_for(&topics, session_id, tenant_ctx.org_id().as_str(), None)?;
         crate::roster::team_of(&topics, session_id)
     });
+    // HHP-M6: a row the roster does not hold, read once on the read pool
+    // with its team (memoized for the request); a row with no organization,
+    // or none at all, asks the store.
+    let held = match held {
+        Some(team) => Some(team),
+        None => {
+            let org = tenant_ctx.org_id().as_ref();
+            match crate::wait_state::card_row_of(state, org, session_id, true).await {
+                Some(Some(row)) if row.org_id.as_deref() == Some(org) => Some(row.team_id.clone()),
+                _ => None,
+            }
+        }
+    };
     let scope = match held {
         Some(team) => Some(team),
         None => state
@@ -8300,6 +8313,18 @@ pub(crate) async fn require_tenant_session_row(
     // read; anything else asks the store, its legacy-material probe included.
     if roster_holds_tenant_row(state, tenant_ctx, session_id) {
         return Ok(());
+    }
+    // HHP-M6: a row the roster does not hold, read once on the read pool
+    // (memoized for the request, so its card reads it no more).
+    let org = tenant_ctx.org_id().as_ref();
+    if let Some(Some(row)) = crate::wait_state::card_row_of(state, org, session_id, true).await {
+        if crate::models::org_matches_tenant(
+            row.org_id.as_deref(),
+            org,
+            allow_unscoped_sessions(state),
+        ) {
+            return Ok(());
+        }
     }
     let found = state
         .session_store

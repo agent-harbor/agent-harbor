@@ -129,15 +129,67 @@ fn facts_reader(
             if !has_row {
                 return None;
             }
-            match tenant_session_row_view(&state, &tenant_ctx, &session_id).await {
-                Ok(Some(session)) => Some(CardFacts {
-                    awaits_input: session.activity.awaiting_input,
-                    status: Some(session.status),
-                }),
-                Ok(None) | Err(_) => None,
+            // HHP-M6: one read on the read pool (the row as it is now: no
+            // memo, a stream reads again on each change); the store's row
+            // view only when that read fails.
+            match card_facts_of(&state, &tenant_ctx, &session_id, false).await {
+                Some(facts) => facts.map(|(facts, _)| facts),
+                None => match tenant_session_row_view(&state, &tenant_ctx, &session_id).await {
+                    Ok(Some(session)) => Some(CardFacts {
+                        awaits_input: session.activity.awaiting_input,
+                        status: Some(session.status),
+                    }),
+                    Ok(None) | Err(_) => None,
+                },
             }
         })
     })
+}
+
+/// A topic-less card's facts and cost from its card row
+/// ([`crate::wait_state::card_row_of`], HHP-M6): one read on the read pool,
+/// memoized for the request with `memo`. `Some(None)`: the tenant has no
+/// row for the session; `None`: the read failed (the caller reads the
+/// store instead).
+async fn card_facts_of(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    memo: bool,
+) -> Option<Option<(CardFacts, Option<ah_rest_api_contract::SessionListCost>)>> {
+    let org = tenant_ctx.org_id().as_ref();
+    let row = crate::wait_state::card_row_of(state, org, session_id, memo).await?;
+    let Some(row) = row.filter(|row| {
+        crate::models::org_matches_tenant(
+            row.org_id.as_deref(),
+            org,
+            crate::handlers::sessions::allow_unscoped_sessions(state),
+        )
+    }) else {
+        return Some(None);
+    };
+    let status = ah_rest_api_contract::SessionStatus::from_wire_str(&row.status);
+    let awaits_input = match &status {
+        Some(status) => {
+            crate::wait_state::awaits_from(state, session_id, row.wait.as_ref(), status.clone())
+        }
+        None => row.wait.as_ref().is_some_and(|wait| wait.needs_input),
+    };
+    let cost = crate::recording_summaries::card_cost_of(
+        state,
+        session_id,
+        Some(crate::recording_summaries::fold_list_cost(
+            row.usage_fold.as_deref(),
+        )),
+    )
+    .await;
+    Some(Some((
+        CardFacts {
+            awaits_input,
+            status,
+        },
+        cost,
+    )))
 }
 
 /// A `level=card` stream read from what the hub keeps current, with no
@@ -240,8 +292,15 @@ async fn row_card(
     show_real_cost: bool,
     topics: std::sync::Arc<crate::active_session::ActiveSessions>,
 ) -> Option<CardStreamer> {
-    let facts = facts_reader(state, tenant_ctx, session_id, true)().await?;
-    let cost = crate::recording_summaries::card_cost_of(state, session_id, None).await;
+    // HHP-M6: the first read shares the request's card row (the checks
+    // before it read it already); the store only when that read fails.
+    let (facts, cost) = match card_facts_of(state, tenant_ctx, session_id, true).await {
+        Some(found) => found?,
+        None => (
+            facts_reader(state, tenant_ctx, session_id, true)().await?,
+            crate::recording_summaries::card_cost_of(state, session_id, None).await,
+        ),
+    };
     let ended = facts.status.as_ref().is_some_and(|status| status.is_terminal());
     if ended {
         let card = ah_rest_api_contract::SessionWatchCard {
@@ -1071,6 +1130,176 @@ mod facts_tests {
             "a session the roster does not hold waits for the store"
         );
         drop(held);
+    }
+
+    /// A hub state on a file database (its read pool apart from its main
+    /// pool) holding an ENDED session the roster does not hold.
+    async fn ended_session_state(
+        dir: &std::path::Path,
+        session_id: &str,
+    ) -> crate::state::AppState {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies");
+        let mut state = deps.into_state();
+        let url = format!("sqlite:{}", dir.join("hub.sqlite").display());
+        state.db = Arc::new(
+            ah_local_db::Database::open(&url, &Default::default())
+                .await
+                .expect("a file database"),
+        );
+        state.session_store = Arc::new(crate::models::DatabaseSessionStore::new(Arc::clone(
+            &state.db,
+        )));
+        ah_local_db::test_insert_minimal_session_row(
+            state.db.pool(),
+            session_id,
+            ah_local_db::DEFAULT_TENANT_ID,
+        )
+        .await
+        .expect("a session row");
+        sqlx::query("UPDATE sessions SET status = 'completed' WHERE id = ?")
+            .bind(session_id)
+            .execute(state.db.pool())
+            .await
+            .expect("ended");
+        state
+    }
+
+    async fn hold_all(pool: &sqlx::AnyPool) -> Vec<sqlx::pool::PoolConnection<sqlx::Any>> {
+        let mut held = Vec::new();
+        for _ in 0..pool.options().get_max_connections() {
+            held.push(pool.acquire().await.expect("a connection"));
+        }
+        held
+    }
+
+    /// HHP-M6 (b1): a card of a session the roster does not hold (an ended
+    /// one) and the by-id route's checks before it read the session's card
+    /// row on the READ pool: with every main connection held, the row check,
+    /// the team scope, the path reference and the card's facts all answer at
+    /// once. The revert check: with the read pool held too, the card waits,
+    /// so it reads the read pool, not memory.
+    ///
+    /// @tag ah-rest-server
+    /// @tag performance
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_topic_less_card_reads_only_the_read_pool() {
+        use tower::ServiceExt as _;
+        let tmp = tempfile::tempdir().expect("a temporary directory");
+        let id = "hhp-m6-ended-card";
+        let state = ended_session_state(tmp.path(), id).await;
+        let tenant = TenantContext::default();
+        let bound = std::time::Duration::from_millis(100);
+        let _main = hold_all(state.db.pool()).await;
+
+        tokio::time::timeout(
+            bound,
+            crate::handlers::sessions::require_tenant_session_row(&state, &tenant, id),
+        )
+        .await
+        .expect("the row check, off the main pool")
+        .expect("its row");
+        let principal = AuthenticatedTenantPrincipal {
+            user_id: None,
+            role: None,
+        };
+        let allowed = tokio::time::timeout(
+            bound,
+            crate::handlers::sessions::caller_may_address_session(
+                &state,
+                &ah_local_db::TeamContext::new(TenantContext::default(), None),
+                &principal,
+                &crate::middleware::tenant::RequestPrincipal(None),
+                id,
+            ),
+        )
+        .await
+        .expect("the scope, off the main pool")
+        .expect("an answer");
+        assert!(allowed, "an org-level session of the caller's organization");
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/sessions/:id/watch",
+                axum::routing::get(|Path(id): Path<String>| async move { id }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                crate::session_handles::resolve_session_path_reference,
+            ));
+        let response = tokio::time::timeout(
+            bound,
+            app.oneshot(
+                axum::http::Request::get(format!("/api/v1/sessions/{id}/watch"))
+                    .body(axum::body::Body::empty())
+                    .expect("a request"),
+            ),
+        )
+        .await
+        .expect("the path reference, off the main pool")
+        .expect("a response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let (facts, _cost) = tokio::time::timeout(bound, card_facts_of(&state, &tenant, id, false))
+            .await
+            .expect("the card's facts, off the main pool")
+            .expect("read")
+            .expect("its row");
+        assert_eq!(facts.status, Some(SessionStatus::Completed));
+        assert!(!facts.awaits_input);
+
+        let _read = hold_all(state.db.read_pool()).await;
+        assert!(
+            tokio::time::timeout(bound, card_facts_of(&state, &tenant, id, false))
+                .await
+                .is_err(),
+            "a card read with the read pool held waits: it reads it"
+        );
+    }
+
+    /// HHP-M6 (b1): within one request, the card row is read once: the
+    /// second memoized read answers from the request's memo with the read
+    /// pool held.
+    ///
+    /// @tag ah-rest-server
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_requests_steps_share_one_card_row_read() {
+        let tmp = tempfile::tempdir().expect("a temporary directory");
+        let id = "hhp-m6-memo-card";
+        let state = ended_session_state(tmp.path(), id).await;
+        let context = ah_hub_metrics::TaskContext::new("request_api", "GET /test");
+        let org = ah_local_db::DEFAULT_TENANT_ID.to_string();
+        let first = ah_hub_metrics::Instrumented::new(
+            {
+                let state = state.clone();
+                let org = org.clone();
+                async move { crate::wait_state::card_row_of(&state, &org, id, true).await }
+            },
+            Arc::clone(&context),
+            "handler",
+        )
+        .await;
+        assert!(matches!(first, Some(Some(_))), "the row");
+        let _read = hold_all(state.db.read_pool()).await;
+        let again = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            ah_hub_metrics::Instrumented::new(
+                {
+                    let state = state.clone();
+                    let org = org.clone();
+                    async move { crate::wait_state::card_row_of(&state, &org, id, true).await }
+                },
+                Arc::clone(&context),
+                "handler",
+            ),
+        )
+        .await
+        .expect("from the request's memo, no read");
+        assert!(matches!(again, Some(Some(_))), "the same row");
     }
 
     #[tokio::test]
