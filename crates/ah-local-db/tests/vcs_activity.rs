@@ -1,9 +1,10 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! VAM-M1: the VCS activity metrics commit cache and last report
-//! (`specs/VCS-Activity-Metrics.md` § "Computation and cost"; migration
-//! `20261126001300_vcs_activity_metrics`).
+//! VAM-M1 and VAM-M3: the VCS activity metrics commit cache, last report and
+//! author registry (`specs/VCS-Activity-Metrics.md` § "Computation and cost"
+//! and § "The registry"; migrations `20261126001300_vcs_activity_metrics` and
+//! `20261127000100_vcs_activity_authors`).
 //!
 //! # Mocks
 //!
@@ -18,6 +19,7 @@ mod test_log;
 
 use ah_local_db::{
     Database, PoolConfig, PostgresConfig, SslMode, VcsActivityCommit, VcsActivityStore,
+    VcsAuthorFeatureRecord, VcsAuthorRecord, VcsAuthorStore,
 };
 use test_log::TestLog;
 
@@ -58,6 +60,8 @@ fn commit(org: &str, id: char, author_date: i64, reached: i64) -> VcsActivityCom
         skipped: None,
         cached_at: reached,
         last_reached_at: reached,
+        signing_key_kind: (id == 'a').then(|| "ssh_key".to_string()),
+        signing_key: (id == 'a').then(|| format!("SHA256:{}", "k".repeat(43))),
     }
 }
 
@@ -101,6 +105,79 @@ async fn exercise(log: &mut TestLog, db: &Database) {
         store.report().await.expect("report"),
         Some((now + 1, report))
     );
+}
+
+/// The registry's stored sources: authors upserted (the first creation time
+/// kept), a feature linked, moved to another author and unlinked, and a
+/// stored row outside the spec's kinds and sources refused by the schema.
+async fn exercise_registry(db: &Database) {
+    let store = VcsAuthorStore::new(db.pool());
+    let run = uuid::Uuid::new_v4().simple().to_string();
+    let alice = format!("alice-{}", &run[..8]);
+    let bob = format!("bob-{}", &run[..8]);
+    let author = |key: &str, name: Option<&str>, at: i64| VcsAuthorRecord {
+        author_key: key.to_string(),
+        display_name: name.map(str::to_string),
+        source: "cli".into(),
+        created_at: at,
+    };
+    store.upsert_author(&author(&alice, Some("Alice"), 10)).await.expect("add");
+    store.upsert_author(&author(&alice, None, 20)).await.expect("again");
+    store.upsert_author(&author(&bob, None, 30)).await.expect("add bob");
+    let authors = store.authors().await.expect("authors");
+    let stored = authors.iter().find(|a| a.author_key == alice).expect("alice");
+    assert_eq!(stored, &author(&alice, Some("Alice"), 10));
+
+    let email = format!("{run}@example.com");
+    let feature = |owner: &str| VcsAuthorFeatureRecord {
+        kind: "email".into(),
+        value: email.clone(),
+        author_key: owner.to_string(),
+        source: "cli".into(),
+        observed_at: 40,
+        display: None,
+    };
+    assert_eq!(store.link(&feature(&alice)).await.expect("link"), None);
+    assert_eq!(store.link(&feature(&alice)).await.expect("relink"), None);
+    assert_eq!(
+        store.link(&feature(&bob)).await.expect("move"),
+        Some(alice.clone())
+    );
+    let features = store.features().await.expect("features");
+    let owners: Vec<&str> = features
+        .iter()
+        .filter(|f| f.value == email)
+        .map(|f| f.author_key.as_str())
+        .collect();
+    assert_eq!(owners, vec![bob.as_str()]);
+    assert_eq!(
+        store.unlink("email", &email).await.expect("unlink"),
+        Some(bob.clone())
+    );
+    assert_eq!(store.unlink("email", &email).await.expect("again"), None);
+
+    let mut bad = feature(&alice);
+    bad.kind = "name".into();
+    assert!(
+        store.link(&bad).await.is_err(),
+        "an unknown kind is refused"
+    );
+    let mut bad = feature(&alice);
+    bad.source = "guess".into();
+    assert!(
+        store.link(&bad).await.is_err(),
+        "an unknown source is refused"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vam_author_registry_on_both_backends() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sqlite = Database::open_sqlite_path(&dir.path().join("db.sqlite"), &PoolConfig::default())
+        .await
+        .expect("sqlite");
+    exercise_registry(&sqlite).await;
+    exercise_registry(&open_postgres().await).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

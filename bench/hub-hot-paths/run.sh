@@ -22,6 +22,11 @@
 # skips the mint. (--data-credential, the former opt-in, is accepted and does
 # nothing.) The token is never printed.
 #
+# When the hub binary supports --metrics-listen (HHP-M1), the hub serves its
+# metrics on a second loopback port, and their final state is saved next to
+# the report as <work>/metrics-<timestamp>.txt, so a slow run can be explained
+# afterwards (job durations, topic counters, pool waits).
+#
 # --hub-cpus / --loadgen-cpus pin each process to a CPU list (taskset -c),
 # e.g. --hub-cpus 0-3 for a macbook-2012-class hub and --loadgen-cpus 8-15,
 # so the load generator does not compete with the hub it measures.
@@ -119,6 +124,15 @@ if [[ -z $port ]]; then
 fi
 base_url="http://127.0.0.1:$port"
 
+# The metrics listener, when this hub binary has one.
+metrics_args=()
+metrics_url=""
+if "$ah_bin" server start --help 2>/dev/null | grep -q -- '--metrics-listen'; then
+  metrics_port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+  metrics_args=(--metrics-listen "127.0.0.1:$metrics_port")
+  metrics_url="http://127.0.0.1:$metrics_port/metrics"
+fi
+
 # taskset prefixes, empty when no CPU list is given.
 hub_pin=()
 loadgen_pin=()
@@ -161,6 +175,7 @@ env -i \
   --recordings-dir "$work/recordings" \
   --fs-snapshots disable \
   --idle-timeout 0 \
+  "${metrics_args[@]}" \
   >"$work/hub.stdout.log" 2>"$work/hub.stderr.log" &
 hub_pid=$!
 echo "hub pid $hub_pid at $base_url, data in $work" >&2
@@ -206,4 +221,11 @@ if [[ $data_credential -eq 1 ]]; then
   unset token
 fi
 AH_LOADGEN_DATA_AUTHORIZATION="$data_authorization" \
-  "${loadgen_pin[@]}" "$loadgen_bin" --base-url "$base_url" --hub-pid "$hub_pid" --report "$report" "${loadgen_args[@]}"
+  "${loadgen_pin[@]}" "$loadgen_bin" --base-url "$base_url" --hub-pid "$hub_pid" --report "$report" "${loadgen_args[@]}" ||
+  loadgen_status=$?
+loadgen_status=${loadgen_status:-0}
+if [[ -n $metrics_url ]]; then
+  curl -fsS -o "${report%.json}.metrics.txt" "$metrics_url" 2>/dev/null ||
+    echo "metrics: could not read $metrics_url" >&2
+fi
+exit $loadgen_status

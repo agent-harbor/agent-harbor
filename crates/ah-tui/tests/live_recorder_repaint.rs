@@ -995,119 +995,6 @@ fn the_pane_shows_the_agent_screen_after_a_stale_resize_from_a_stalled_loop() {
 /// Feed `bytes` into an ephemeral real `tmux` pane of `cols`x`rows` (with
 /// `stty -opost` so raw `\n` is not translated) and return its visible rows
 /// trimmed of trailing spaces, or `None` if `tmux` is not installed.
-#[cfg(unix)]
-fn render_in_real_tmux(cols: u16, rows: u16, bytes: &[u8]) -> Option<Vec<String>> {
-    use ah_process_output::ReliableOutput as _;
-    use std::process::{Command, Stdio};
-
-    if Command::new("tmux")
-        .arg("-V")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| !s.success())
-        .unwrap_or(true)
-    {
-        return None;
-    }
-
-    let tmp = tempfile::Builder::new()
-        .prefix("ahtt")
-        .tempdir_in("/tmp")
-        .expect("tmux tempdir");
-    let socket = format!("ahtt-{}-0-repaint", std::process::id());
-    let stream_path = tmp.path().join("stream.bin");
-    std::fs::write(&stream_path, bytes).expect("write tmux probe stream");
-
-    let tmux_cmd = |tmpdir: &std::path::Path, sock: &str| {
-        let mut cmd = Command::new("tmux");
-        cmd.env("TMUX_TMPDIR", tmpdir).env_remove("TMUX").env_remove("TMUX_PANE").args([
-            "-L",
-            sock,
-            "-f",
-            "/dev/null",
-        ]);
-        cmd
-    };
-
-    struct TmuxServerGuard {
-        tmpdir: std::path::PathBuf,
-        socket: String,
-    }
-    impl Drop for TmuxServerGuard {
-        fn drop(&mut self) {
-            let _ = Command::new("tmux")
-                .env("TMUX_TMPDIR", &self.tmpdir)
-                .env_remove("TMUX")
-                .env_remove("TMUX_PANE")
-                .args(["-L", &self.socket, "-f", "/dev/null", "kill-server"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-    }
-
-    let guard = TmuxServerGuard {
-        tmpdir: tmp.path().to_path_buf(),
-        socket: socket.clone(),
-    };
-
-    let marker = format!("__AH_DONE_{}__", std::process::id());
-    let shell_cmd = format!(
-        "stty -opost; cat '{}'; TMUX= TMUX_PANE= TMUX_TMPDIR='{}' tmux -L '{}' wait-for -S '{}'; sleep 30",
-        stream_path.display(),
-        guard.tmpdir.display(),
-        guard.socket,
-        marker,
-    );
-    let watchdog = format!(
-        r#"exec sh -c 'while kill -0 "$1" 2>/dev/null; do sleep 1; done; tmux -S "$2" kill-server 2>/dev/null || kill "$3"' ahtt-watchdog {} '#{{socket_path}}' '#{{pid}}'"#,
-        std::process::id()
-    );
-    let status = tmux_cmd(&guard.tmpdir, &guard.socket)
-        .args([
-            "new-session",
-            "-d",
-            "-x",
-            &cols.to_string(),
-            "-y",
-            &rows.to_string(),
-            &shell_cmd,
-            ";",
-            "run-shell",
-            "-b",
-            &watchdog,
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .expect("spawn ephemeral tmux");
-    assert!(status.success(), "ephemeral tmux new-session failed");
-
-    let wait = tmux_cmd(&guard.tmpdir, &guard.socket)
-        .args(["wait-for", &marker])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .expect("wait for tmux render");
-    assert!(wait.success(), "tmux wait-for failed");
-
-    let output = tmux_cmd(&guard.tmpdir, &guard.socket)
-        .args(["capture-pane", "-p", "-t", "0:0"])
-        .reliable_output()
-        .expect("tmux capture-pane");
-    assert!(output.status.success(), "tmux capture-pane failed");
-
-    let captured = String::from_utf8_lossy(&output.stdout);
-    let mut lines: Vec<String> = captured
-        .lines()
-        .take(usize::from(rows))
-        .map(|l| l.trim_end().to_string())
-        .collect();
-    lines.resize(usize::from(rows), String::new());
-    Some(lines)
-}
-
 /// The live viewer must agree with a real terminal (and exact ECMA-48
 /// expectations) when an agent like `agy` emits `HPA` (`CSI Ps \``), `REP`
 /// (`CSI Ps b`), and `CBT` (`CSI Ps Z`) during startup and differential
@@ -1164,16 +1051,40 @@ fn the_pane_matches_a_real_terminal_on_cbt_hpa_and_rep_repaints() {
     );
 
     #[cfg(unix)]
-    {
+    if tui_testing::tmux_oracle::tmux_available() {
         let mut full = Vec::new();
         full.extend_from_slice(frame1.as_bytes());
         full.extend_from_slice(frame2.as_bytes());
-        if let Some(tmux_rows) = render_in_real_tmux(COLS, ROWS - 1, &full) {
-            rig.log.line(format!("== real tmux rows ==\n{tmux_rows:#?}"));
-            assert_eq!(
-                pane, tmux_rows,
-                "live viewer outer pane must match real tmux screen on HPA/REP/CBT stream"
-            );
-        }
+        let tmux_snap = tui_testing::tmux_oracle::replay_bytes_in_tmux(COLS, ROWS - 1, &full)
+            .expect("replay HPA/REP/CBT stream in real tmux");
+        rig.log.line(format!("== real tmux rows ==\n{:#?}", tmux_snap.rows));
+        tui_testing::tmux_oracle::assert_screen_rows_match(
+            "live_viewer",
+            &pane,
+            "tmux",
+            &tmux_snap.rows,
+        )
+        .expect("live viewer outer pane must match real tmux screen on HPA/REP/CBT stream");
     }
+}
+
+/// A narrow cell holding a base glyph plus VARIATION SELECTOR-15 (`U+FE0E`,
+/// text presentation — emitted by Qwen CLI headings like `◆\u{fe0e}`) or a
+/// combining diacritical mark must keep its selector in the live viewer rather
+/// than stripping it to the bare base codepoint.
+#[test]
+fn the_viewer_preserves_vs15_text_presentation_selector_in_narrow_cells() {
+    let mut rig = Rig::new(
+        "the_viewer_preserves_vs15_text_presentation_selector_in_narrow_cells",
+        COLS,
+        ROWS,
+        100_000,
+    );
+    let stream = "\x1b[H  \u{25c6}\u{fe0e} Terminal Parity Check\r\n  cafe\u{0301}";
+    rig.agent_writes(stream.as_bytes());
+    rig.frame();
+
+    let pane = rig.outer_rows();
+    assert_eq!(pane[0], "  \u{25c6}\u{fe0e} Terminal Parity Check");
+    assert_eq!(pane[1], "  cafe\u{0301}");
 }

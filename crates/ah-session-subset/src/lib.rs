@@ -8,14 +8,17 @@
 //! session subsets" is the normative text. In short:
 //!
 //! 1. A **baseline** is a prepared (materialized and built) workspace,
-//!    captured immutably by a copy-on-write provider
-//!    ([`provider::CowProvider`]; so far only ZFS through the snapshots
-//!    daemon) and recorded with its descriptor's cache key
+//!    captured immutably with `ah snapshot create` (by the provider the
+//!    shared selection picks for its root) and recorded with its
+//!    descriptor's cache key
 //!    ([`ah_domain_types::workspace_starting_point`]).
-//! 2. A **session instance** is a copy-on-write clone of the baseline, so the
-//!    warm build outputs of every repository are present at their original
-//!    paths. Each repository outside the session's selection is renamed into
-//!    `<session-root>/.ah-parked/<repo-id>`, one `rename(2)` each.
+//! 2. A **session instance** is a branch of the baseline's snapshot
+//!    (`ah branch create --from-snapshot`), so the warm build outputs of every
+//!    repository are present at their original paths. Inside the branch
+//!    (`ah branch exec`), each repository outside the session's selection is
+//!    renamed into `<session-root>/.ah-parked/<repo-id>`, one `rename(2)`
+//!    each ([`finish`]). The store composes these operations through
+//!    [`ops::SubsetOperations`]; it has no provider code of its own.
 //! 3. The parking directory is one of the session sandbox's hidden paths; on a
 //!    hosted executor the hidden paths also cover the baseline, the
 //!    provider's private copies and the excluded repositories' shared Git
@@ -23,29 +26,30 @@
 //! 4. The layout is verified and the instance **published** before the
 //!    session's first sandboxed command can start
 //!    ([`view::PublishedSessionSubset`] is the only way to that command). A
-//!    crash before publication leaves an unpublished instance that cleanup
-//!    discards; the next attempt clones the baseline again
-//!    ([`abort_points`]).
+//!    crash before publication leaves an unpublished instance whose branch
+//!    cleanup deletes (`ah branch delete`); the next attempt branches the
+//!    baseline again ([`abort_points`]).
 //!
-//! Without a copy-on-write provider, preparation materializes only the
-//! selected closure into a fresh directory and reports the slower path.
+//! When no copy-on-write provider serves the baseline's root, preparation
+//! materializes only the selected closure into a fresh directory and reports
+//! the slower path with the reason.
 //!
 //! A view may also hold only a path subset of one selected repository
 //! ([`focus`]): a coherent sparse working tree, focus-only (NSP6).
 
 pub mod abort_points;
+pub mod finish;
 pub mod focus;
 pub mod isolation;
 pub mod layout;
-pub mod provider;
+pub mod ops;
 pub mod view;
 
+pub use finish::{CacheDelivery, FinishSubsetPlan, FinishSubsetReport, finish_subset};
 pub use focus::{FOCUS_PARKING_DIR, ViewPathFocus};
 pub use isolation::{ExecutorPlacement, SelectionIsolation, decide_selection_isolation};
 pub use layout::{RepositoryLayout, TenantClonesCache, classify_repository};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use provider::ZfsDaemonProvider;
-pub use provider::{ClonedInstance, CowProvider};
+pub use ops::{Capture, CreatedBranch, FinishTarget, SubsetOperations};
 pub use view::{
     BaselineRecord, BuiltBaseline, CleanupReport, ClosureMaterializer, InstancePhase,
     InstanceRecord, PreparationPath, PublishedSessionSubset, SessionSubsetRequest,
@@ -95,8 +99,8 @@ pub enum SessionSubsetError {
     /// No baseline has this id.
     #[error("no baseline {0}")]
     UnknownBaseline(String),
-    /// The copy-on-write provider failed.
-    #[error("copy-on-write provider: {0}")]
+    /// A snapshot or branch operation failed.
+    #[error("snapshot or branch operation: {0}")]
     Provider(String),
     /// The prepared instance does not have the layout its record promises.
     #[error("session subset verification failed: {0}")]

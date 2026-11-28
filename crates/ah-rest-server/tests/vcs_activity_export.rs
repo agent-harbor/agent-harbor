@@ -525,9 +525,19 @@ async fn vam_otlp_series_match_the_local_report() {
     assert_eq!(
         fixed(
             "ah.vcs.activity.info",
-            &[("counting_rules", "1"), ("file_type_map", "1")]
+            &[
+                (
+                    "counting_rules",
+                    &ah_vcs_activity::COUNTING_RULES_VERSION.to_string()
+                ),
+                ("file_type_map", "1")
+            ]
         ),
         Some(1.0)
+    );
+    assert_eq!(
+        fixed("ah.vcs.activity.identity_conflicts", &[]),
+        Some(shown["identity_conflicts"].as_u64().expect("conflicts") as f64)
     );
     assert_eq!(
         fixed("ah.vcs.activity.last_pass_timestamp", &[]),

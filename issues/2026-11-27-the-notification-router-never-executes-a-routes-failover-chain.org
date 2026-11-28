@@ -1,0 +1,41 @@
+#+TITLE: The notification router never executes a route's failover chain
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: agent-harbor agents 2e926a3cec, by reading the code
+  :area: crates/ah-notification-routing (router, reaper)
+  :related: [[file:../specs/Notification-Routing.md][Notification-Routing.md]] § Route Data Model (=FailoverChain=), § Verification Points item 8; [[file:../specs/Voice-Channel.md][Voice-Channel.md]] § Urgent Calls → How the call reaches the user (step 3); [[file:../milestones/Notification-Routing.milestones.org][Notification-Routing.milestones.org]] A.1-A.7 (completed)
+  :END:
+
+* Observed
+
+  =FailoverChain= (=crates/ah-notification-routing/src/model.rs:694-702=) is stored and
+  served: it round-trips through =store.rs= and =postgres_routes.rs= and the routes CRUD
+  REST. Nothing reads it when a notification is delivered. No code outside the model, the
+  stores and a serde test refers to =failover=, =next_route_id= or =max_escalations=
+  (=grep -rn= over =crates/ah-notification-routing/src= and =crates/ah-rest-server/src=).
+  The router has no timer that fires the next route when a response-required delivery is
+  not answered within =timeout_secs=, and the TTL reaper (=reaper.rs=) only expires
+  notifications.
+
+  No milestone in the plan delivers failover execution: A.6 built the response state
+  machine and retraction, and its deliverables do not mention failover. Verification
+  Point 8 has no test.
+
+* Expected
+
+  Notification-Routing.md § Route Data Model: "If no response within =timeout_secs=,
+  deliver to the next sink", up to =max_escalations=; § Verification Points 8: "Failover:
+  when a sink doesn't ack a response-required notification within
+  =failover.timeout_secs=, the next sink is tried, up to =max_escalations=." The built-in
+  2FA and =UrgentCall= routes depend on it, and Voice-Channel.md's escalation step
+  ("if it is unanswered after =ring_timeout_s=, the route's failover chain moves to the
+  next sink") cannot happen without it.
+
+* Suggested direction
+
+  Execute failover in the router, persisted so that a restart resumes pending
+  escalations (Verification Point 13). Proposed as part of a new Notification-Routing
+  milestone A.10 (notif-routing@voice-mgr, notif-routing-question-1).
