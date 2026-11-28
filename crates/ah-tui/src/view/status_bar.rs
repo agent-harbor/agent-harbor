@@ -462,8 +462,10 @@ impl StatusTemplateState {
     }
 
     /// Show `notice` from a contributed widget (an intent its Extension may
-    /// not send, INT-AREQ7) in the relay notice's place for
-    /// [`TEMPLATE_NOTICE_DURATION`] from `now`; a later notice replaces it.
+    /// not send, INT-AREQ7), or a workspace tool's report that it is not
+    /// configured or did not open (`specs/TUI-PRD.md` TWT-AREQ2), in the
+    /// relay notice's place for [`TEMPLATE_NOTICE_DURATION`] from `now`; a
+    /// later notice replaces it.
     pub fn announce_widget(&self, notice: String, now: std::time::Instant) {
         *self.widget_notice.borrow_mut() = Some((notice, now));
     }
