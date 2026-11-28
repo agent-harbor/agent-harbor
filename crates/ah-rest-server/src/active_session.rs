@@ -1145,6 +1145,11 @@ pub struct ActiveSessions {
     /// The roster's own state (HHP-M3, [`crate::roster`]): whether its
     /// startup seed completed.
     pub roster: crate::roster::RosterState,
+    /// Bumped whenever a topic is entered ([`Self::get_or_enter`] creates
+    /// one): a reader waiting for a session's topic to exist wakes on it
+    /// instead of polling (HHP-M6, a watch card opened before its session
+    /// has a topic).
+    entered: tokio::sync::watch::Sender<u64>,
 }
 
 impl ActiveSessions {
@@ -1153,6 +1158,7 @@ impl ActiveSessions {
             topics: DashMap::new(),
             config,
             roster: Default::default(),
+            entered: Default::default(),
         }
     }
 
@@ -1175,11 +1181,23 @@ impl ActiveSessions {
         if let Some(topic) = self.get(session_id) {
             return topic;
         }
+        let mut created = false;
         let entry = self.topics.entry(Arc::from(session_id)).or_insert_with(|| {
+            created = true;
             let (meta, next_seq) = init();
             Arc::new(ActiveSession::new(meta, next_seq, self.config))
         });
-        Arc::clone(entry.value())
+        let topic = Arc::clone(entry.value());
+        drop(entry);
+        if created {
+            self.entered.send_modify(|count| *count = count.wrapping_add(1));
+        }
+        topic
+    }
+
+    /// A receiver told each time a topic is entered (any session's).
+    pub fn watch_entered(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.entered.subscribe()
     }
 
     /// Remove a topic now (the session was deleted). Its subscribers see the

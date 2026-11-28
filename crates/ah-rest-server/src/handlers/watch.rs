@@ -230,9 +230,9 @@ async fn topic_card(
 /// ([`facts_reader`]) and its usage fold
 /// ([`crate::recording_summaries::usage_fold_of`]), the card figures a
 /// folding stream would compute, with no history read. An ended session's
-/// card is final. An active one's is read again every
-/// [`crate::usage_summary::SUMMARY_INTERVAL`] (row reads only) until its
-/// topic exists, then follows the topic as [`topic_card`] does.
+/// card is final. An active one's is read again from its row on a poll that
+/// backs off from 2 s to 30 s, and at once when its topic is entered, then
+/// follows the topic as [`topic_card`] does ([`row_card_changes`]).
 async fn row_card(
     state: &AppState,
     tenant_ctx: &TenantContext,
@@ -257,44 +257,12 @@ async fn row_card(
         });
         return Some(CardStreamer::new(session_id, show_real_cost, reader, None));
     }
-    // Woken every interval until the topic exists, then by its metadata.
-    enum Wake {
-        Polling,
-        Topic(
-            tokio_stream::wrappers::WatchStream<
-                std::sync::Arc<crate::active_session::ActiveSessionMeta>,
-            >,
-            u64,
-        ),
-    }
-    let wake_topics = std::sync::Arc::clone(&topics);
-    let wake_id = session_id.to_string();
-    let changes: CardChanges = stream::unfold(Wake::Polling, move |wake| {
-        let topics = std::sync::Arc::clone(&wake_topics);
-        let id = wake_id.clone();
-        async move {
-            match wake {
-                Wake::Polling => {
-                    tokio::time::sleep(crate::usage_summary::SUMMARY_INTERVAL).await;
-                    let next = match topics.get(&id) {
-                        Some(topic) => Wake::Topic(
-                            tokio_stream::wrappers::WatchStream::from_changes(topic.watch_meta()),
-                            topic.meta().roster.generation,
-                        ),
-                        None => Wake::Polling,
-                    };
-                    Some((true, next))
-                }
-                Wake::Topic(mut metas, generation) => {
-                    let meta = metas.next().await?;
-                    let fed = meta.roster.generation != generation;
-                    let generation = meta.roster.generation;
-                    Some((fed, Wake::Topic(metas, generation)))
-                }
-            }
-        }
-    })
-    .boxed();
+    let seen = std::sync::Arc::new(RowPollSeen::default());
+    let changes = row_card_changes(
+        std::sync::Arc::clone(&topics),
+        session_id.to_string(),
+        std::sync::Arc::clone(&seen),
+    );
     let state = state.clone();
     let tenant_ctx = tenant_ctx.clone();
     let id = session_id.to_string();
@@ -304,8 +272,11 @@ async fn row_card(
         cost,
     }));
     let awaits_input = std::sync::Arc::new(std::sync::Mutex::new(false));
+    let last_read = std::sync::Arc::new(std::sync::Mutex::new(None));
     let reader: CardReader = Box::new(move |wait| {
         let opened = first.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let seen = std::sync::Arc::clone(&seen);
+        let last_read = std::sync::Arc::clone(&last_read);
         let state = state.clone();
         let tenant_ctx = tenant_ctx.clone();
         let topics = std::sync::Arc::clone(&topics);
@@ -336,6 +307,10 @@ async fn row_card(
                 },
             };
             *awaits_input.lock().unwrap_or_else(|p| p.into_inner()) = card.awaits_input;
+            seen.read(
+                &card,
+                &mut last_read.lock().unwrap_or_else(|p| p.into_inner()),
+            );
             card
         })
     });
@@ -345,6 +320,124 @@ async fn row_card(
         reader,
         Some(changes),
     ))
+}
+
+/// The first wait of a topic-less card's row poll ([`row_card_changes`]),
+/// and the one after a read that moved the card.
+const ROW_POLL_FIRST: std::time::Duration = crate::usage_summary::SUMMARY_INTERVAL;
+/// The longest wait of a topic-less card's row poll: each read that moved
+/// nothing doubles the wait up to it.
+const ROW_POLL_LONGEST: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What a topic-less card's reads saw, for its wake ([`row_card_changes`]).
+#[derive(Debug, Default)]
+struct RowPollSeen {
+    /// A read moved the card since the poll last looked.
+    moved: std::sync::atomic::AtomicBool,
+    /// A read saw a terminal status: the figures are final.
+    ended: std::sync::atomic::AtomicBool,
+}
+
+impl RowPollSeen {
+    /// Notes the card a read returned, against the one read before it.
+    fn read(
+        &self,
+        card: &ah_rest_api_contract::SessionWatchCard,
+        last: &mut Option<ah_rest_api_contract::SessionWatchCard>,
+    ) {
+        use std::sync::atomic::Ordering;
+        if last.as_ref().is_some_and(|last| last != card) {
+            self.moved.store(true, Ordering::Relaxed);
+        }
+        if card.status.as_ref().is_some_and(|status| status.is_terminal()) {
+            self.ended.store(true, Ordering::Relaxed);
+        }
+        *last = Some(card.clone());
+    }
+}
+
+/// When a topic-less card ([`row_card`]) reads again (HHP-M6):
+/// - at once when its session's topic is entered: [`ActiveSessions`]' entry
+///   signal wakes it, with one map lookup per topic entered (any session's),
+///   and from then on on the topic's metadata, as [`topic_card`] follows it;
+/// - until then, its row on a poll that backs off: [`ROW_POLL_FIRST`],
+///   doubling after each read that moved nothing up to [`ROW_POLL_LONGEST`],
+///   and back to the first after a read that moved the card. A session
+///   whose topic is never entered (its recorder is gone, but its row says
+///   active) costs one row read per 30 s, not per 2 s;
+/// - never again once a read saw a terminal status: the stream ends.
+///
+/// [`ActiveSessions`]: crate::active_session::ActiveSessions
+fn row_card_changes(
+    topics: std::sync::Arc<crate::active_session::ActiveSessions>,
+    session_id: String,
+    seen: std::sync::Arc<RowPollSeen>,
+) -> CardChanges {
+    use std::sync::atomic::Ordering;
+    enum Wake {
+        Polling(tokio::sync::watch::Receiver<u64>, std::time::Duration),
+        Topic(
+            tokio_stream::wrappers::WatchStream<
+                std::sync::Arc<crate::active_session::ActiveSessionMeta>,
+            >,
+            u64,
+        ),
+    }
+    let follow = |topic: std::sync::Arc<crate::active_session::ActiveSession>| {
+        Wake::Topic(
+            tokio_stream::wrappers::WatchStream::from_changes(topic.watch_meta()),
+            topic.meta().roster.generation,
+        )
+    };
+    let start = Wake::Polling(topics.watch_entered(), ROW_POLL_FIRST);
+    stream::unfold(start, move |wake| {
+        let topics = std::sync::Arc::clone(&topics);
+        let seen = std::sync::Arc::clone(&seen);
+        let id = session_id.clone();
+        async move {
+            match wake {
+                Wake::Polling(mut entered, wait) => {
+                    if seen.ended.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    if let Some(topic) = topics.get(&id) {
+                        return Some((true, follow(topic)));
+                    }
+                    let wait = if seen.moved.swap(false, Ordering::Relaxed) {
+                        ROW_POLL_FIRST
+                    } else {
+                        wait
+                    };
+                    let due = tokio::time::Instant::now() + wait;
+                    let mut listening = true;
+                    loop {
+                        tokio::select! {
+                            () = tokio::time::sleep_until(due) => break,
+                            entry = entered.changed(), if listening => {
+                                if entry.is_err() {
+                                    listening = false;
+                                } else if let Some(topic) = topics.get(&id) {
+                                    return Some((true, follow(topic)));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(topic) = topics.get(&id) {
+                        return Some((true, follow(topic)));
+                    }
+                    let next = (wait * 2).min(ROW_POLL_LONGEST);
+                    Some((true, Wake::Polling(entered, next)))
+                }
+                Wake::Topic(mut metas, generation) => {
+                    let meta = metas.next().await?;
+                    let fed = meta.roster.generation != generation;
+                    let generation = meta.roster.generation;
+                    Some((fed, Wake::Topic(metas, generation)))
+                }
+            }
+        }
+    })
+    .boxed()
 }
 
 /// The card of `topic`'s session now: its status from the topic (with the
@@ -513,6 +606,112 @@ pub async fn watch_session(
 #[cfg(test)]
 mod facts_tests {
     use std::sync::Arc;
+
+    /// HHP-M6: a topic-less card's row poll backs off from 2 s to 30 s, goes
+    /// back to 2 s after a read that moved the card, is not woken by another
+    /// session's topic, wakes at once when its own topic is entered and then
+    /// follows the topic; once a read saw a terminal status, it ends.
+    ///
+    /// @tag ah-rest-server
+    /// @tag performance
+    /// @tag unit
+    #[tokio::test(start_paused = true)]
+    #[serial_test::parallel(env)]
+    async fn a_topic_less_cards_poll_backs_off_and_wakes_when_its_topic_is_entered() {
+        use futures::StreamExt as _;
+        use std::time::Duration;
+        use tokio::time::Instant;
+        let topics = Arc::new(crate::active_session::ActiveSessions::new(
+            Default::default(),
+        ));
+        let seen = Arc::new(super::RowPollSeen::default());
+        let mut changes = super::row_card_changes(
+            Arc::clone(&topics),
+            "hhp-m6-poll".to_string(),
+            Arc::clone(&seen),
+        );
+        let card = |awaits_input| ah_rest_api_contract::SessionWatchCard {
+            status: Some(ah_rest_api_contract::SessionStatus::Running),
+            awaits_input,
+            cost: None,
+        };
+        let mut last = None;
+        seen.read(&card(false), &mut last);
+        let mut waits = Vec::new();
+        for _ in 0..6 {
+            let at = Instant::now();
+            assert_eq!(changes.next().await, Some(true));
+            waits.push(at.elapsed().as_secs());
+            seen.read(&card(false), &mut last);
+        }
+        assert_eq!(waits, [2, 4, 8, 16, 30, 30], "the poll backs off to 30 s");
+
+        seen.read(&card(true), &mut last);
+        let at = Instant::now();
+        assert_eq!(changes.next().await, Some(true));
+        assert_eq!(
+            at.elapsed().as_secs(),
+            2,
+            "a read that moved the card resets the poll"
+        );
+
+        let session = |id| {
+            crate::active_session::tests::session(id, ah_rest_api_contract::SessionStatus::Running)
+        };
+        let at = Instant::now();
+        let next = changes.next();
+        tokio::pin!(next);
+        tokio::select! {
+            _ = &mut next => panic!("woken before its wait"),
+            () = tokio::time::sleep(Duration::from_millis(500)) => {}
+        }
+        topics.get_or_enter("hhp-m6-other", || {
+            (
+                crate::active_session::ActiveSessionMeta::new(session("hhp-m6-other")),
+                0,
+            )
+        });
+        tokio::select! {
+            _ = &mut next => panic!("woken by another session's topic"),
+            () = tokio::time::sleep(Duration::from_millis(500)) => {}
+        }
+        let topic = topics.get_or_enter("hhp-m6-poll", || {
+            (
+                crate::active_session::ActiveSessionMeta::new(session("hhp-m6-poll")),
+                0,
+            )
+        });
+        assert_eq!(next.await, Some(true));
+        assert_eq!(
+            at.elapsed(),
+            Duration::from_secs(1),
+            "woken at once by its own topic"
+        );
+
+        topic.update_meta(|meta| meta.roster.generation += 1);
+        assert_eq!(
+            changes.next().await,
+            Some(true),
+            "then it follows the topic"
+        );
+
+        let ended = Arc::new(super::RowPollSeen::default());
+        let mut changes = super::row_card_changes(
+            Arc::clone(&topics),
+            "hhp-m6-ended".to_string(),
+            Arc::clone(&ended),
+        );
+        assert_eq!(changes.next().await, Some(true));
+        let mut last = None;
+        ended.read(
+            &ah_rest_api_contract::SessionWatchCard {
+                status: Some(ah_rest_api_contract::SessionStatus::Completed),
+                ..card(false)
+            },
+            &mut last,
+        );
+        assert_eq!(changes.next().await, None, "a terminal read ends the poll");
+    }
 
     /// HHP-M4 F8.1: a card read never walks the process table, even when the
     /// table is too old for a reader that needs a current one (none was
