@@ -4797,17 +4797,43 @@ mod tests {
         second.shutdown().await.ok();
         drop(second);
         server.await.unwrap();
-        tokio::time::sleep(Duration::from_millis(40)).await;
 
+        // CAREFUL: this used to sleep a fixed 40ms here and then read the
+        // recording once. `Stopped` is written by the disconnect-grace task,
+        // 10ms after the LAST connection closes, so reading at a fixed
+        // deadline is a bet on the host scheduling that task promptly. On
+        // 2026-11-28's `Rust tests | x86_64-linux` (draw 30, CI run
+        // 46100235274, job 140854879902 -- gpu-server-001 carrying all 22143
+        // library-unit cells) it did not, and the test read
+        // `[Running, Running]` and failed an assertion about reconciliation
+        // on what was really a scheduling delay.
+        //
+        // Waiting for the status the reconciliation owes is host-independent:
+        // a faster host simply leaves the loop sooner, and a reconciliation
+        // that never happens still fails the assertion below, now with the
+        // wait made explicit rather than hidden in a sleep.
         let path = events_ahr_path(tmp.path(), "sess-overlap");
-        let events = reconstruct_session_events(&path).unwrap();
-        let statuses = events
-            .iter()
-            .filter_map(|event| match event {
-                SessionEvent::Status(status) => Some(status.status.clone()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+        let statuses_now = || {
+            reconstruct_session_events(&path)
+                .map(|events| {
+                    events
+                        .iter()
+                        .filter_map(|event| match event {
+                            SessionEvent::Status(status) => Some(status.status.clone()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let statuses = loop {
+            let statuses = statuses_now();
+            if statuses.len() >= 3 || std::time::Instant::now() >= deadline {
+                break statuses;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
         assert_eq!(
             statuses,
             vec![

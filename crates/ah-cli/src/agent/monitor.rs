@@ -2605,11 +2605,18 @@ mod tests {
     }
 
     /// While a live session's delivery records stay unconfirmed, the monitor
-    /// says so at `warn` repeatedly — not only on the first failure — and
-    /// otherwise logs each retry at `debug`.
+    /// says so at `warn` once per warning interval — not only on the first
+    /// failure — and logs the retries in between at `debug`, numbering every
+    /// attempt exactly once either way.
     ///
-    /// Fails if a persistent failure is warned about only once (the rest at
-    /// `debug`), or if every retry is a warning.
+    /// Fails if the first failure is silent, if an attempt is logged twice,
+    /// silently or out of sequence, if the monitor writes any of the session's
+    /// events while unconfirmed, or if an attempt whose interval has passed is
+    /// logged quietly instead of warned about.
+    ///
+    /// It asserts nothing about HOW MANY warnings a wall-clock window holds:
+    /// that is a function of what one refused endpoint exchange costs on the
+    /// host, not of the throttle. See the `CAREFUL` notes in the body.
     ///
     /// The log is captured by a thread-scoped subscriber, and `tracing`
     /// caches whether a callsite is enabled across every subscriber in the
@@ -2705,10 +2712,31 @@ mod tests {
             })
             .count();
         assert!(
-            warnings >= 2,
-            "a persistent failure is warned about more than once ({warnings} warnings, {retries} quiet retries):\n{log}"
+            warnings >= 1,
+            "the first unconfirmed record is warned about rather than logged quietly \
+             ({warnings} warnings, {retries} quiet retries):\n{log}"
         );
-        // CAREFUL: this used to assert `retries > warnings`, which is a claim
+        // CAREFUL: this used to assert `warnings >= 2` as well, which is the
+        // same density claim in a second disguise: two warnings inside a
+        // 3500ms window with a 1s interval require attempts to keep arriving
+        // at least every second. On 2026-11-28's `Rust tests | x86_64-linux`
+        // (draw 30, CI run 46100235274, job 140854879902 -- gpu-server-001
+        // carrying all 22143 library-unit cells) attempt 6 landed 1412ms in
+        // and attempt 7 never completed inside the bound, so the run held 1
+        // warning and 5 quiet retries and the test failed on `1 >= 2`.
+        // Nothing was wrong with the monitor.
+        //
+        // The first failure warning above IS deterministic: `unconfirmed`
+        // takes `last_warning == None` as due, so attempt 1 always warns.
+        // That a PERSISTENT failure is warned about again once the interval
+        // has passed is pinned twice over without any clock assumption: on a
+        // synthetic clock by `a_run_of_unconfirmed_records_is_warned_about_once_per_interval`
+        // (Warn at 0, Retry through 59, Warn again at 60), and on the live
+        // path by the zero-interval run at the end of this test, where every
+        // attempt's interval has passed by construction and so none of them
+        // may be quiet.
+        //
+        // It also used to assert `retries > warnings`, which is a claim
         // about the attempt *density*, not about the throttle. `poll_interval`
         // here is 1ms, so the cadence is whatever one refused endpoint
         // exchange costs on the host: on an idle machine that is hundreds of
@@ -2759,6 +2787,72 @@ mod tests {
             logged,
             (1..=u32::try_from(logged.len()).expect("attempts fit a u32")).collect::<Vec<_>>(),
             "each attempt is logged exactly once, at warning or at debug ({warnings} warnings, {retries} quiet retries):\n{log}"
+        );
+
+        // A persistent failure keeps being warned about, not warned about
+        // once: with the interval at zero every attempt's interval has
+        // already passed, so the live path must warn on every one of them and
+        // leave none quiet. This holds whether the host manages one attempt
+        // or hundreds inside the bound -- a monitor that warned only on the
+        // first failure and dropped the rest to `debug` fails it with a
+        // single quiet retry.
+        //
+        // The bound matches the run above deliberately: `warnings >= 1` below
+        // needs ONE attempt to complete inside it, and the same starved host
+        // that broke the old `>= 2` still finished its first attempt in
+        // 670ms. `retries == 0` needs no attempt at all -- a host too slow for
+        // even one leaves it vacuously true rather than wrongly red.
+        let always = UnconfirmedRecordPolicy {
+            grace_after_end: Duration::from_secs(30),
+            warning_interval: Duration::ZERO,
+        };
+        let captured = CapturedLog::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(captured.clone())
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let (streamed, out) = fixture
+            .stream(
+                &[SessionLifecycle::Live],
+                &always,
+                Duration::from_millis(3500),
+            )
+            .await;
+        drop(guard);
+        assert!(
+            streamed.is_err(),
+            "a live session's monitor keeps asking: {streamed:?}"
+        );
+        assert!(
+            out.is_empty(),
+            "the monitor wrote {:?}",
+            String::from_utf8_lossy(&out)
+        );
+        let log =
+            String::from_utf8(captured.0.lock().expect("captured log").clone()).expect("utf-8");
+        let warnings = log
+            .lines()
+            .filter(|line| {
+                line.contains("WARN") && line.contains("the delivery record is not confirmed")
+            })
+            .count();
+        let retries = log
+            .lines()
+            .filter(|line| {
+                line.contains("DEBUG") && line.contains("the delivery record was not confirmed")
+            })
+            .count();
+        assert!(
+            warnings >= 1,
+            "an unconfirmed record is reported at all ({warnings} warnings, {retries} quiet \
+             retries):\n{log}"
+        );
+        assert_eq!(
+            retries, 0,
+            "with the warning interval at zero every attempt is due a warning, so none may be \
+             logged quietly ({warnings} warnings, {retries} quiet retries):\n{log}"
         );
     }
 

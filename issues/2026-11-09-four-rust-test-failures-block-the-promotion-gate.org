@@ -4036,6 +4036,139 @@ itself proof that the config parses and the filterset compiles.
    transport-agnostic (it serves any =AsyncRead + AsyncWrite=, including a
    =tokio::io::duplex= pair).
 
+* Draw 30 (=50038c5840=): nine of ten, and the cell the fix was for never ran
+
+  The recorder fix went up with the areq2 regression test beside it, and the
+  draw came back nine of ten -- the same score as draw 29, but for a reason
+  worth separating from it: =Rust tests= is red on *two cells that are not
+  areq2*, and because they are in an earlier step, *the areq2 cell did not
+  run at all*.
+
+  | required context                    | draw 30                                  |
+  |-------------------------------------+------------------------------------------|
+  | =Build devshell \vert{} aarch64-darwin= | SUCCESS                              |
+  | =Build devshell \vert{} x86_64-linux=   | SUCCESS                              |
+  | =Build package \vert{} aarch64-darwin=  | SUCCESS                              |
+  | =Build package \vert{} x86_64-linux=    | SUCCESS                              |
+  | =Deploy Docs site / deploy-site=    | SUCCESS after a single-job re-run        |
+  | =Deploy WebUI / deploy-site=        | SUCCESS                                  |
+  | =Deploy Website / deploy-site=      | SUCCESS                                  |
+  | =lint=                              | SUCCESS                                  |
+  | =webui=                             | SUCCESS                                  |
+  | =Rust tests=                        | *FAILURE*, two library-unit cells        |
+
+  =head=50038c5840 mergeable=MERGEABLE status=BLOCKED=, 232 minutes end to
+  end -- an hour faster than draw 29.
+
+** The step order hid the measurement I was waiting for
+
+   =Rust tests \vert{} x86_64-linux= (job 140854879902, gpu-server-001) failed
+   at step 23, =Run library-unit tests (shard 1/1)=: 22143 cells run, 22141
+   passed, *2 failed*. Steps 24 and 25 -- =Run session inspection HTTP
+   regressions= and *=Run Linux ah-cli integration suites=* -- were therefore
+   =skipped=, and =recorder_daemon_channel='s
+   =tmux_areq2_view_first_content_under_1s_private_tmux= lives in step 25.
+
+   So draw 30 says nothing at all about the fix in it. The =ah-recorder=
+   race is closed as far as m3 can show (0 of 40 and 0 of 20 followers
+   started from the recording, against 19 of 40 and 9 of 20 before), but CI
+   has still never run the cell that measures the requirement with the fix
+   in place. That verification moves to the next draw.
+
+   This is worth stating as a property of the gate rather than an accident:
+   *one failing library-unit cell costs the whole shard its integration
+   suites*, and the integration suites are where the areq2 requirement is
+   measured. Any flake anywhere in 22143 cells hides it.
+
+** The two cells, and why neither is the recorder fix
+
+   Both are timing assertions on a host carrying the whole 22143-cell suite,
+   and both predate this branch. =ah-recorder='s =serve_follower= is not on
+   either path.
+
+*** =ah-server recorder::tests::overlapping_recorder_connections_are_reconciled_after_latest_disconnect=
+
+    #+begin_example
+    assertion `left == right` failed: overlapping connections for one session
+    must be marked stopped after the latest live connection closes
+      left: [Running, Running]
+     right: [Running, Running, Stopped]
+    #+end_example
+
+    The =Stopped= status is written by the disconnect-grace task, 10 ms after
+    the last connection closes. The test closed the second connection,
+    =await='ed the server, slept *40 ms*, and read the recording once. The
+    status had not been written yet -- the left side is two entries, not three
+    with a wrong one, so nothing was reconciled incorrectly; the read was
+    early. The test came in with =63da2a7bfe= ("fix(platform): Harden review
+    sessions and tenant isolation"), long before this branch, and it touches
+    =RecordingAggregator::handle_connection= only.
+
+    Fixed by waiting for the status the reconciliation owes instead of
+    sleeping a guess: poll the recording until a third status appears, with a
+    30 s deadline. A faster host leaves the loop sooner; a reconciliation that
+    never happens still fails, with the wait now explicit rather than hidden
+    in a =sleep=.
+
+*** =ah-cli agent::monitor::tests::a_live_monitor_keeps_warning_while_its_records_stay_unconfirmed=
+
+    This is the same test draw 23 already corrected once. Its =retries >
+    warnings= assertion was removed then, as a claim about attempt *density*
+    rather than about the throttle, and the comment recording that is still
+    in the body. *The assertion beside it, =warnings >= 2=, is the same claim
+    in a second disguise* and it is what failed now:
+
+    #+begin_example
+    a persistent failure is warned about more than once (1 warnings, 5 quiet retries)
+    #+end_example
+
+    Two warnings inside the fixture's 3500 ms window, at a 1 s warning
+    interval, require attempts to keep arriving at least once a second. The
+    captured log shows attempt 1 warned at =06:29:39.670=, attempts 2-6 quiet
+    through =06:29:40.416= -- and then nothing for the remaining ~2.1 s of the
+    bound, because attempt 7 never completed. One warning, five quiet
+    retries, policy behaving exactly as specified.
+
+    What the assertion was reaching for is pinned twice over without a clock
+    assumption, and the test now says so in both places:
+
+    - the first failure always warns, because =unconfirmed= treats
+      =last_warning == None= as due -- kept, as =warnings >= 1=;
+    - that a *persistent* failure is warned about *again* once the interval
+      has passed is proven on a synthetic clock by
+      =a_run_of_unconfirmed_records_is_warned_about_once_per_interval= (Warn
+      at 0, Retry through 59, Warn again at 60 with =attempts=61=), and now
+      on the live path too by a second run of the fixture with
+      =warning_interval: Duration::ZERO=, where every attempt's interval has
+      passed by construction and so *none of them may be quiet*:
+      =retries == 0=. A monitor that warned once and dropped the rest to
+      =debug= fails that with a single quiet retry, on any host.
+
+    The zero-interval run needs one attempt to complete for its =warnings >=
+    1=, and the starved host above still finished its first in 670 ms;
+    =retries == 0= needs no attempt at all, so a host too slow for even one
+    leaves it vacuously true rather than wrongly red.
+
+    Checked that the new assertion is an assertion and not a decoration, by
+    giving that second run a *1 s* interval instead of zero: it fails, with
+    =4 warnings, 127 quiet retries=. So it does separate the throttled path
+    from the always-warn one. The same probe measures how host-dependent the
+    assertion I removed was: *131 attempts* inside the 3500 ms window on m3
+    against *6* on gpu-server-001 carrying the suite -- a factor of 22, for
+    a test that was asked to conclude something about a 1 s interval from
+    that window.
+
+** =Deploy Docs site= was the incus guard again, not the change
+
+   Item (15) fired for the third draw, this time on one context alone: exit
+   143 twenty-nine minutes into =yarn install='s fetch step, at 7.4 GiB free
+   against a floor of 8 GiB, with the guard's own message saying "This is an
+   infrastructure failure, not a verdict on the change: re-run the job."
+   Sampled 40 minutes later the dataset had 84.4 GiB free, so again the
+   squeeze was concurrent writers and the host recovered by killing the
+   draw's largest one. Checked *before* re-running rather than after, and the
+   single-job re-run on attempt 2 went green without disturbing its siblings.
+
 * The open questions of this campaign, and who can answer each
 
   Everything below needs a decision or an action *outside* this repository.
@@ -4056,7 +4189,7 @@ itself proof that the config parses and the filterset compiles.
   | (11) | the platform sha1 control, which cannot land in this promotion | next promotion | patch kept above |
   | (12) | the windows shard's verdict-less four-hour cancellations | operator | open |
   | (14) | m3's disk, largely answered by (18) | operator | recurring: five authorised cargo-target sweeps so far; on 21 Nov the host was at 99 % and the commit for draw 21 was refused by the clippy hook's own 42 GiB guard, which took a 99.6 GiB =cargo clean= of this worktree's target dir to clear |
-  | (15) | the incus pool guard's 16 GiB floor, now on three hosts with three floors | operator | open, and in draw 28 it took three of the ten required contexts at once: =nixos-ci-bare-002= killed =Build devshell \vert{} x86_64-linux=, =Deploy WebUI= and =Deploy Website= (plus two TypeScript legs) as "the largest writer on the pool" at 6.5-14.2 GiB free against per-job floors of 9-21 GiB, all while fetching from =cache.nixos.org=. The pool was at 90 % capacity with 81 % fragmentation; the dataset was back to 34.9 GiB free once the draw had been killed. The guard is doing exactly what it says, so the ask is the pool, not the floor |
+  | (15) | the incus pool guard's 16 GiB floor, now on three hosts with three floors | operator | open, and in draw 28 it took three of the ten required contexts at once: =nixos-ci-bare-002= killed =Build devshell \vert{} x86_64-linux=, =Deploy WebUI= and =Deploy Website= (plus two TypeScript legs) as "the largest writer on the pool" at 6.5-14.2 GiB free against per-job floors of 9-21 GiB, all while fetching from =cache.nixos.org=. The pool was at 90 % capacity with 81 % fragmentation; the dataset was back to 34.9 GiB free once the draw had been killed. The guard is doing exactly what it says, so the ask is the pool, not the floor. It fired again in draw 30, on =Deploy Docs site / deploy-site= alone (job 140840779088, exit 143 29 minutes into =yarn install='s fetch step), at 7.4 GiB free against a floor of 8 GiB. Sampled 40 minutes later the dataset had 84.4 GiB free, so again the squeeze was concurrent writers and again the host recovered by killing the draw's largest one; the single-job re-run is what clears it |
   | (20) | the fleet-wide Attic cache timeout that dominated draw 17 | operator | open |
   | (21) | =/proc= and the memory cap differ between the two bare linux pools | operator | recorded, and in draw 28 blocking: =nixos-ci-bare-001= OOM-killed =Deploy Docs site / deploy-site= -- a required context -- and =Sandbox isolation \vert{} x86_64-linux= at its 12 GiB cap, both inside =Setup Nix= at =Start Attic watch-store=, which is a fetch rather than a build and has no =--max-jobs= to lower |
   | (16) | the cold-store deploy shell (a flake-rate item) | operator | open |
