@@ -2324,6 +2324,8 @@
     "pflash",
     "pgbackrest",
     "PGBACKREST",
+    "pgpassfile",
+    "PGPASSFILE",
     "pgbouncer",
     "pgcrypto",
     "pgdata",

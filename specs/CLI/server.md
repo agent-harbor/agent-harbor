@@ -308,7 +308,7 @@ OPTIONS (REST listener — SC2)
                               NOT written. Intended for test/dev
                               configurations only.
 
-OPTIONS (REST TLS and first-start init; proposed 2026-11-29, M7, approval: pending)
+OPTIONS (REST TLS and first-start init; M7, approved 2026-11-29 by operator (relayed by fm-mgr))
   --rest-tls-dir <DIR>        Serve the REST/SSE listener over HTTPS from
                               `<DIR>/server-chain.crt` and `<DIR>/server.key`,
                               the files `ah server tls-internal` writes (a
@@ -331,27 +331,31 @@ OPTIONS (REST TLS and first-start init; proposed 2026-11-29, M7, approval: pendi
                               key and every session would cross the network in
                               clear text. The appliance binds loopback behind
                               nginx and is unaffected.
-  --first-start-init          Before it listens, and only when
-                              `AH_HUB_STATE_DIR` names the state directory and
-                              the hub has not been claimed, run the
+  (first-start init, no flag)  When `AH_HUB_STATE_DIR` names the state
+                              directory and the hub has not been claimed
+                              (no `bootstrap/redeemed.marker`, no owner key),
+                              `ah server start` runs the
                               `ah server bootstrap-token --init` step in
-                              process (the same code path as
-                              `ah-hub-first-boot.service`), and, with
-                              `--rest-tls-dir` naming an empty directory,
-                              first create the internal CA and the server
-                              certificate as `ah server tls-internal` does,
-                              for `127.0.0.1`, `localhost` and the addresses
-                              in `AH_TLS_SANS` (an empty `AH_TLS_SANS` on a
-                              non-loopback bind refuses the start). The token
-                              carries the `_fp_` pin of `<DIR>/root-ca.crt`
-                              when that file exists, none for a mounted
-                              certificate without a root. The plaintext goes
-                              to `AH_BOOTSTRAP_RUNTIME_DIR` (tmpfs), never to
-                              the data volume. Honors AH_HUB_FIRST_START_INIT=1.
-                              A failure of the step stops the start: the hub
-                              never listens unclaimed without a token pending.
-                              A claimed hub, or a pending token whose plaintext
-                              exists, is left unchanged (idempotent).
+                              process before it listens: the same code path as
+                              `ah-hub-first-boot.service`. With
+                              `--rest-tls-dir` naming a directory that holds
+                              no certificate it first creates the internal CA
+                              and the server certificate as
+                              `ah server tls-internal` does, for `127.0.0.1`,
+                              `localhost` and the addresses in `AH_TLS_SANS`
+                              (an empty `AH_TLS_SANS` on a non-loopback bind
+                              refuses the start). The token carries the `_fp_`
+                              pin of `<DIR>/root-ca.crt` when that file
+                              exists, none for a mounted certificate without a
+                              root. The plaintext goes to
+                              `AH_BOOTSTRAP_RUNTIME_DIR` (tmpfs), never to the
+                              data volume. A failure of the step stops the
+                              start: the hub never listens unclaimed without a
+                              token pending. A claimed hub, or a pending token
+                              whose plaintext exists, is left unchanged
+                              (idempotent), so on the appliance, whose
+                              first-boot unit has already run the step, the
+                              hub's own run changes nothing.
 
 OPTIONS (fleet QUIC service)
   --fleet-listen <ADDR>       Address (host:port) to bind the fleet QUIC
@@ -947,11 +951,11 @@ OPTIONS
   command before anything is written, rather than issuing a token the operator
   believes is pinned.
 
-### ah server healthcheck (hidden; proposed 2026-11-29, M7, approval: pending)
+### ah server healthcheck (hidden; M7, approved 2026-11-29 by operator (relayed by fm-mgr))
 
 ```text
 ah server healthcheck [--url <URL>] [--tls-dir <DIR>] [--server-name <NAME>]
-                      [--state-dir <PATH>] [--timeout <SECONDS>]
+                      [--timeout <SECONDS>]
 ```
 
 The probe of the hub's container image (`HEALTHCHECK`), which has neither a shell
@@ -961,19 +965,20 @@ and prints one line naming the reason (refused connection, timeout, certificate,
 status) and nothing else, never a token or a key. It is hidden from `--help`.
 
 - `--url <URL>`: The listener to probe. Default: the hub's own address, from
-  `AH_REST_HOST` and `AH_REST_PORT`, else from the `server.pid` file in the state
-  directory, with the scheme `https` when `--tls-dir` (default
-  `$AH_REST_TLS_DIR`) is set.
+  `AH_REST_HOST` (an unspecified address is probed on loopback) and
+  `AH_REST_PORT`, with the scheme `https` when `--tls-dir` (default
+  `$AH_REST_TLS_DIR`) is set. With neither a URL nor a port it fails, naming
+  both.
 - `--tls-dir <DIR>`: Verify the certificate fully (chain, validity, name) with
   `<DIR>/root-ca.crt` as the only trust anchor, so the system's roots play no
   part. Without `root-ca.crt` (a mounted certificate) the system's roots are
   used.
 - `--server-name <NAME>`: Verify the certificate for NAME, connecting to the
-  local listener. For a mounted certificate that does not cover `127.0.0.1`.
-- `--state-dir <PATH>`: Default `$AH_HUB_STATE_DIR`, else `/var/lib/ah`.
+  address in the URL (which must be an address). For a mounted certificate that
+  does not cover `127.0.0.1`.
 - `--timeout <SECONDS>`: Default 5.
 
-It never skips verification. The certificates `--first-start-init` creates cover
+It never skips verification. The certificates the first-start init creates cover
 `127.0.0.1` and `localhost`, so the default probe validates in full.
 
 ### ah server tls-internal
