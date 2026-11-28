@@ -54,3 +54,11 @@ Given in answer to four questions; the table rows above are not rewritten (this 
 | D10/D14 | "Are you sure about this? I think I've seen ah ask doing proper attachments ... we need proper 'attach-through-the-webui' support for sending zips indeed. If the code works, I do approve it"                 | Conditional approval of native upload for `ah ask`: the condition (the code works against the real services) is NOT yet met, only offline fixtures passed. The amendment stays `Proposed` and unlanded until a live run shows it works; then the operator confirms. The 13 questions remain recorded.                                             |
 
 Correction to the manager's earlier statement that `ah ask` "only concatenates attached files". More exactly (`experiment/service-limits.md` section 2.1): `-f/--file` concatenates text, and any prompt over 12,000 characters is then sent as ONE attachment, a pasted-text chip on ChatGPT and a generated `review.md` upload on Gemini. So large single-blob attachments work today; separate files and zips do not.
+
+## D17 Gemini memory stays on (operator, 2026-11-28)
+
+The operator waived the protocol's rule 2 ("Gemini memory off, then the `PR-M-GM` marker test"): "We don't need to turn off Gemini's memory. I'll clean up later if necessary." The browser profiles on m4 already hold valid Gemini logins.
+
+- Effect: `experiment/gemini-isolation.txt` records `memory-setting: on (operator-waived)`; `run_cell.py` accepts that and needs no marker fields (120 tests, mutation-checked).
+- Cost the operator accepted: with memory on, an earlier review or a planted defect could colour a later Gemini answer, so Gemini cells are less independent than ChatGPT cells. Every scored Gemini cell carries this confounder note, and a Gemini-versus-ChatGPT comparison is read with it.
+- `PR-M-GM` is optional now. It can still run, only to measure carry-over; its result is not a precondition.

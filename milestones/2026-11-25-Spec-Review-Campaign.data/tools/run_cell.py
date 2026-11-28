@@ -580,8 +580,17 @@ def gemini_isolation_problems(root: Path) -> list[str]:
         if sep and not line.lstrip().startswith("#"):
             fields[k.strip().lower()] = v.strip()
     bad = []
-    if not fields.get("memory-setting", "").lower().startswith("off"):
-        bad.append("gemini-isolation.txt: `memory-setting: off ...` (operator-attested) missing")
+    setting = fields.get("memory-setting", "").lower()
+    if setting.startswith("on (operator-waived"):
+        # Decision D17 (operator, 2026-11-28): Gemini memory may stay on. The record then
+        # states the waiver and a date; the marker test cannot pass with memory on, so none
+        # of its fields is required or trusted. Answers are scored with this confounder noted.
+        if not fields.get("date"):
+            bad.append("gemini-isolation.txt: `date:` missing")
+        return bad
+    if not setting.startswith("off"):
+        bad.append("gemini-isolation.txt: `memory-setting: off ...` (operator-attested) "
+                   "or `on (operator-waived)` missing")
     if not fields.get("date"):
         bad.append("gemini-isolation.txt: `date:` missing")
     if fields.get("marker-test", "").lower() != "pass":

@@ -518,6 +518,22 @@ class GeminiPrecondition(Base):
             self.isolation(**{field: None})
             self.assertTrue(self.refused("RQ-P-GM-r1"), field)
 
+    def test_operator_waiver_runs_without_a_marker_test(self):
+        # The operator may keep Gemini memory on (decision D17): the record then says so
+        # and needs only a date. No marker fields are required, and none are trusted.
+        (self.root / "gemini-isolation.txt").write_text(
+            "memory-setting: on (operator-waived)\ndate: 2026-11-28\n")
+        self.scenario_set({"answer": GOOD_ANSWER})
+        self.run_it("RQ-P-GM-r1")
+        self.assertEqual(self.check("RQ-P-GM-r1")["verdict"], "ok")
+
+    def test_malformed_waiver_refuses(self):
+        for text in ("memory-setting: on\ndate: 2026-11-28\n",          # no waiver wording
+                     "memory-setting: on (operator-waived)\n",             # no date
+                     "memory-setting: on (waived)\ndate: 2026-11-28\n"):  # wrong wording
+            (self.root / "gemini-isolation.txt").write_text(text)
+            self.assertTrue(self.refused("RQ-P-GM-r1"), text)
+
     def test_failed_or_leaking_marker_test_refuses(self):
         self.isolation(**{"marker-test": "fail"})
         self.assertTrue(self.refused("RQ-P-GM-r1"))
