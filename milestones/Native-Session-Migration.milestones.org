@@ -51,7 +51,9 @@ Handed over: the MEM4 regression and the MEM8 respawn (AH-IDLE-CPU,
 after reruns on its fixes.
 
 Assigned by the campaign manager on 2026-11-27, outside R1-R8:
-- [[file:../issues/2026-11-25-a-daemon-endpoint-created-after-a-linux-sandbox-starts-is-visible-to-it.org][A daemon endpoint created after a Linux sandbox starts is visible to it]]:
+- A daemon endpoint created after a Linux sandbox starts is visible to it
+  (=issues/2026-11-25-a-daemon-endpoint-created-after-a-linux-sandbox-starts-is-visible-to-it.org=,
+  deleted by its fix):
   fixed here as the interim milestone M6;
 - [[file:../issues/2026-11-25-test-processes-load-the-hosts-managed-configuration-layer-and-enroll-with-its-real-servers.org][Test processes load the host's managed configuration layer]]:
   the launcher crate is fixed and guarded; the other harnesses are being
@@ -1628,7 +1630,8 @@ format). The =AH_HOME= exposure fix of 2026-11-25 hides the daemon's
 each entry that exists when the sandbox starts. A mount can only cover an
 existing path, so a daemon that starts, or restarts and re-binds, during a
 session leaves its endpoints visible
-([[file:../issues/2026-11-25-a-daemon-endpoint-created-after-a-linux-sandbox-starts-is-visible-to-it.org][issue]]).
+(issue =2026-11-25-a-daemon-endpoint-created-after-a-linux-sandbox-starts-is-visible-to-it.org=,
+deleted by the fix).
 A pathname Unix socket accepts =connect(2)= through a read-only mount, so
 every state root the workload can see counts.
 

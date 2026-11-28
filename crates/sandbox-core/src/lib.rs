@@ -16,6 +16,12 @@ pub mod session;
 #[cfg(test)]
 mod tests;
 
+// The scratch user environment of every test that launches a full sandbox,
+// shared with the integration tests under `tests/`.
+#[cfg(test)]
+#[path = "../tests/support/scratch_user_env.rs"]
+mod scratch_user_env;
+
 pub use namespaces::{NamespaceConfig, NamespaceManager};
 pub use process::{
     AgentHarborFsOverlayConfig, MountNamespaceScope, PinnedDirectory, ProcessConfig,
