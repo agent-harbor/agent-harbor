@@ -192,25 +192,41 @@ whose sets also differ per command.
     remains the transparent **SNI-inspecting proxy** in the netns, which closes the residual
     (DNS-based filtering does not verify the TLS SNI actually sent).
     _(Proposed, Department SaaS Connectors M8, agent-proposed 2026-11-28,
-    `approval: pending`; not in effect. Operator decision of 2026-11-27 (relayed by
+    `approval: pending`; not in effect. Operator decisions of 2026-11-27 (relayed by
     fm-mgr): "a second outbound port in the third-party profile for the connector
-    listener".)_ The Linux realization grants a confined process exactly one outbound TCP
-    connect port today, the provider credential broker's (`ProfileRequest::broker_tcp_port`
-    in `sandbox-third-party-profile`; `None` grants none). Under the proposal it grants
-    **at most two**: the provider broker's port and, only when the session has a brokered
-    department SaaS connector, the listener port of the connector broker service. Both
-    are listeners of the broker service account; no other port, host or address becomes
-    reachable, and a session with no brokered connector gets exactly
-    today's single port. The conformance probe proves the same denials with both ports
-    granted, and that a connect to any third port is refused. The connector listener's
-    own rules (frozen bindings, the destination lock, one session's placeholders only)
-    are in
+    listener"; and of 2026-11-28 (relayed by fm-mgr): the widened profile is a new
+    version with its own conformance artifact, and `_v1` stays as it is.)_ The Linux
+    realization grants a confined process exactly one outbound TCP connect port today,
+    the provider credential broker's (`ProfileRequest::broker_tcp_port` in
+    `sandbox-third-party-profile`; `None` grants none). That stays
+    `third_party_native_minimal_v1`, unchanged. The proposal adds a second named,
+    versioned profile, **`third_party_native_minimal_v2`**: every requirement of this
+    list, plus exactly one more outbound TCP connect port, the listener of the
+    connector broker service. Both ports are listeners of the broker service account;
+    no other port, host or address becomes reachable. `_v2` has its own conformance
+    artifact (`"profile_name": "third_party_native_minimal_v2"`), whose probe proves the
+    same denials with both ports granted and that a connect to any third port is
+    refused. The grant router chooses between the two:
+    - it selects `_v2` for a session, or an approved connector call, that has at least
+      one brokered department SaaS connector binding, and `_v1` for every other
+      third-party grant; the selection follows the launch's binding set, not
+      configuration;
+    - its exact match on `profile_name` (condition 2 of the gate below) means a `_v1`
+      artifact never satisfies a `_v2` selection and a `_v2` artifact never satisfies a
+      `_v1` one; a session that needs `_v2` on a host without a passing, matching `_v2`
+      artifact falls back to a stronger executor or is refused, and is never run under
+      `_v1` with its connectors dropped;
+    - `[sandbox-conformance.profile-aliases]` maps a generic kind to a `_v1` version
+      only; nothing in configuration selects `_v2`.
+
+    The connector listener's own rules (frozen bindings, the destination lock, one
+    session's placeholders only) are in
     [Third-Party-Web-Integration.md → Department SaaS connector hosts through the out-of-uid broker](../platform/specs/Third-Party-Web-Integration.md#department-saas-connector-hosts-through-the-out-of-uid-broker-proposed),
-    rule 7, which is the governing text and is pending with this note. Keeping the name
-    `third_party_native_minimal_v1` for the widened profile is a drafter's proposal awaiting
-    the operator's ruling, not part of the operator's decision: the profile is named and
-    versioned and the grant router matches its conformance artifact by exact name, so the
-    alternative is a `third_party_native_minimal_v2` with its own conformance artifact.
+    rule 7, which is the governing text and is pending with this note. Once approved,
+    this list's opening sentence (the **only** profile a third-party BYOS grant may use)
+    names both profiles, `_v2` only under the router's rule above, and the gate's
+    sentence on generic aliases keeps naming `_v1`.
+
   - **No inherited credentials or ambient authority**; **no cross-process reach** — no
     `ptrace`, no shared PID/IPC/mount namespace with host or broker, no host clipboard,
     keychain/keyring, ssh-agent socket, or host D-Bus.

@@ -1771,7 +1771,9 @@ These are recorded in the milestone file.
 
 > **Status:** ☐ Proposed, agent-proposed 2026-11-27 and revised 2026-11-28 to
 > the operator's answers to its nine open questions (operator, 2026-11-27
-> (relayed by fm-mgr)), `approval: pending` (M8 Spec Changes). Nothing here is
+> (relayed by fm-mgr)) and to the operator's rulings on the four points that
+> revision left open (operator, 2026-11-28 (relayed by fm-mgr)),
+> `approval: pending` (M8 Spec Changes). Nothing here is
 > in effect or built. The governing text is the platform's
 > [Third-Party-Web-Integration.md → Department SaaS connector hosts through the out-of-uid broker](../platform/specs/Third-Party-Web-Integration.md#department-saas-connector-hosts-through-the-out-of-uid-broker-proposed),
 > which only a human can approve and which lands through the platform
@@ -1841,19 +1843,21 @@ decision C. Once approved, the proposal makes these changes:
    credential's DEK is wrapped to it alone. It checks both before it binds and
    before each re-seal, and `VaultTokenService`, a member's client and
    `ah credentials share` refuse to load, refresh or share a credential held
-   by a broker identity other than themselves. _(Drafter's proposal, awaiting
-   the operator's ruling: the operator decided that the broker is the only
-   holder; wrapping the DEK to the service alone, which withdraws the
-   members' own decrypt access, is this draft's way of realizing it.)_
-5. **The sandbox's second port.** `third_party_native_minimal_v1` grants the
-   connector listener's port beside the provider broker's, only when the
-   session has a brokered connector
+   by a broker identity other than themselves. Wrapping the DEK to the
+   service alone withdraws the members' own decrypt access to that
+   credential; they use it only through the service (operator, 2026-11-28
+   (relayed by fm-mgr)).
+5. **The sandbox's second port.** A new profile,
+   `third_party_native_minimal_v2`, with its own conformance artifact, grants
+   the connector listener's port beside the provider broker's;
+   `third_party_native_minimal_v1` keeps its one port (operator, 2026-11-28
+   (relayed by fm-mgr)). The grant router selects `_v2` only for a session
+   or approved call with a brokered connector binding, and `_v1` otherwise;
+   a session that needs `_v2` on a host without a passing `_v2` artifact
+   falls back to a stronger executor or is refused, never run under `_v1`
    ([Sandbox-Profiles.md → Named, versioned confinement profiles](Sandbox-Profiles.md#named-versioned-confinement-profiles),
    pending with this proposal). The connector's server receives
-   `HTTPS_PROXY` and the CA as with the launcher broker. _(Drafter's
-   proposal, awaiting the operator's ruling: the profile keeps its `_v1`
-   name after it gains the port, instead of becoming a new version with its
-   own conformance artifact.)_
+   `HTTPS_PROXY` and the CA as with the launcher broker.
 6. **Approved calls.** For a session under a third-party grant, the
    approved-call executor binds through the service too. The REST server's
    plan (`ApprovedCallPlan`, from `stdio_target` and `plan_approved_call`)
@@ -1871,10 +1875,18 @@ decision C. Once approved, the proposal makes these changes:
    to such a tool is a cross-boundary flow: its effective capability-policy
    effect is `approval` (held through `POST /api/v1/proposals`) or `denied`,
    never `unattended`, whatever the preset says for trusted-local sessions.
-   _(Drafter's proposal, awaiting the operator's ruling, since the operator
-   decided only the direction from the site into a connector: its results,
-   SaaS data that could reach the site, take the platform's `cross-service`
-   egress class.)_
+   The reverse direction, SaaS data from a connector's results reaching the
+   site, gets no egress class or rule of its own (operator, 2026-11-28
+   (relayed by fm-mgr)): "How could we possibly enforce this? ... the user
+   will be easily able to circumvent that by adding alternative tools to
+   their agent workspace". The hold guards against a flow nobody chose, the agent moving
+   the site's data into a SaaS account under the site's prompt; it is not a
+   control against the first-party user, who approves held calls and can copy
+   the data by hand. A process in the confinement that reaches the connector
+   listener directly also bypasses it, within the session's frozen hosts
+   (platform rule 10, "What the hold protects"; whether such a session binds
+   its `[[credentials]]` at all is still open there, awaiting the
+   operator's ruling).
 8. **Lifting the refusals, on all launch paths.** The F3 refusal
    (`refuse_credentialed_connectors_in_third_party_session`) is lifted for a
    launch only when all of these hold: the service has an isolation witness;
@@ -1891,14 +1903,22 @@ decision C. Once approved, the proposal makes these changes:
    refusal and no broker today, so M8 adds the binding specs to its request
    and the same setup there, and in the approved-call executor (item 6); no
    new launch path is added. A cloud VM image launch refuses a task that
-   requests Extensions. A remote REST hand-off, `ah agent start --executor`
-   and a hosted placement drop the Extension selection today, so no
-   connector runs on them
-   (`issues/2026-11-28-remote-hand-offs-and-hosted-placement-drop-a-tasks-extension-selection.org`);
-   once the selection is delivered, M8's setup at the two points applies to
-   them. _(Drafter's
-   proposal, awaiting the operator's ruling: delivering it is that issue's
-   fix, not M8's.)_
+   requests Extensions. Three hand-offs drop the Extension selection today
+   (`issues/2026-11-28-remote-hand-offs-and-hosted-placement-drop-a-tasks-extension-selection.org`),
+   and M8 fixes them (operator, 2026-11-28 (relayed by fm-mgr)): the remote
+   REST hand-off (`dispatch_remote_rest_task`, reached by the VM and
+   devcontainer image launchers, through
+   `remote_rest_create_task_request_for_session`) and
+   `ah agent start --executor` (`build_direct_remote_task_request`) send the
+   selection as the target's `extras` instead of `extras: None`, and a hosted
+   placement sends an Extension bundle the executor daemon installs, instead
+   of using the selection only for `placement_prompt_snapshot`. A hand-off
+   that cannot deliver the selection refuses the task before its agent
+   starts, naming it, as
+   [REST API → A task's Extensions are delivered or the task is refused](REST-Service/API.md)
+   and [`--with` Selection](#--with-selection) item 2 require. Once
+   delivered, the selection reaches one of the two points, where M8's setup
+   applies.
    Decision C's refusal where nothing brokers
    (`ConnectorCredentialDelivery::Cleartext`) is lifted at each point once it
    runs the service; a REST role set, which nothing launches, keeps it. A
@@ -1913,11 +1933,12 @@ routed through the service, not refused (item 6); consent that lists and marks
 (item 7); all launch paths (item 8); query strings settled by the destination
 lock (item 2); and a shared service, per tenant where the tenant has its own
 AgentHarborOS instance (item 1). The platform text records each with the rule
-it governs. The four points marked as drafter's proposals above (the
-cross-service egress class of results in item 7, the withdrawal of the
-members' decrypt access in item 4, the profile's `_v1` name in item 5 and
-the scoping of the dropped selection in item 8) go beyond those answers and
-await the operator's ruling.
+it governs. The operator then ruled on the four points that revision had
+left open (operator, 2026-11-28 (relayed by fm-mgr)): the reverse direction
+of consent is not adopted (item 7); sole holding withdraws the members'
+decrypt access (item 4); the widened profile is
+`third_party_native_minimal_v2`, and `_v1` keeps one port (item 5); and
+delivering the dropped Extension selection is M8's work (item 8).
 
 ### Outbound Secret Shielding for Department Data
 
@@ -3846,11 +3867,14 @@ the built-ins) and the same expansion
    connector hosts from the tenant vault, a `third_party_no_store` launch
    whose conditions in
    [The out-of-uid broker for connector hosts](#the-out-of-uid-broker-for-connector-hosts-proposed-m8)
-   item 8 hold materializes its connectors as above, on whichever launch path
-   delivers its selection, with the placeholders substituted by that service instead of the
+   item 8 hold materializes its connectors as above, on every launch path,
+   with the placeholders substituted by that service instead of the
    launcher's broker, and with the connectors' tools marked cross-service
-   (item 7). A launch that does not meet them is still refused before
-   anything is materialized.)_
+   (item 7). M8 also makes every hand-off that starts the session elsewhere
+   deliver the selection or refuse the task (item 8), so the selection is
+   never dropped on the way, for a connector or any other Extension. A
+   launch that does not meet them is still refused before anything is
+   materialized.)_
 
 The four finance connectors (M4), the four marketing and CRM connectors
 (M5) and the three legal and knowledge connectors (M6) are packaged as
