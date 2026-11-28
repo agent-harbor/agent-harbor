@@ -104,6 +104,7 @@ fn recording(status: SessionStatus, status_at: chrono::DateTime<Utc>) -> Arc<Ros
     Arc::new(RosterRecording {
         summary: summary(status, status_at),
         modified_ms: Utc::now().timestamp_millis(),
+        list_cost: None,
     })
 }
 

@@ -115,6 +115,10 @@ pub(crate) struct RosterRecording {
     /// under an active status filter only while this is within
     /// `ACTIVE_LEGACY_RECORDING_SCAN_WINDOW`, as the store path lists it.
     pub(crate) modified_ms: i64,
+    /// The list cost of the row's stored usage fold
+    /// ([`crate::recording_summaries::row_list_cost`]): what a watch card
+    /// shows when the maintainer holds no ledger of the session (HHP-M6).
+    pub(crate) list_cost: Option<ah_rest_api_contract::SessionListCost>,
 }
 
 impl RosterRecording {
@@ -124,6 +128,7 @@ impl RosterRecording {
         Some(Self {
             summary: crate::recording_summaries::listed_summary_of(row)?,
             modified_ms: row.recording_modified_ms,
+            list_cost: crate::recording_summaries::row_list_cost(row),
         })
     }
 }

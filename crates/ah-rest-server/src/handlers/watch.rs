@@ -241,9 +241,7 @@ async fn row_card(
     topics: std::sync::Arc<crate::active_session::ActiveSessions>,
 ) -> Option<CardStreamer> {
     let facts = facts_reader(state, tenant_ctx, session_id, true)().await?;
-    let cost = crate::recording_summaries::usage_fold_of(state, session_id)
-        .await
-        .list_cost(false);
+    let cost = crate::recording_summaries::card_cost_of(state, session_id, None).await;
     let ended = facts.status.as_ref().is_some_and(|status| status.is_terminal());
     if ended {
         let card = ah_rest_api_contract::SessionWatchCard {
@@ -299,9 +297,12 @@ async fn row_card(
                         ah_rest_api_contract::SessionWatchCard {
                             status: facts.status,
                             awaits_input: facts.awaits_input,
-                            cost: crate::recording_summaries::usage_fold_of(&state, &session_id)
-                                .await
-                                .list_cost(false),
+                            cost: crate::recording_summaries::card_cost_of(
+                                &state,
+                                &session_id,
+                                None,
+                            )
+                            .await,
                         }
                     }
                 },
@@ -471,9 +472,12 @@ async fn read_topic_card(
     ah_rest_api_contract::SessionWatchCard {
         status: Some(session.status),
         awaits_input,
-        cost: crate::recording_summaries::usage_fold_of(state, session_id)
-            .await
-            .list_cost(false),
+        cost: crate::recording_summaries::card_cost_of(
+            state,
+            session_id,
+            meta.roster.recording.as_ref().map(|recording| recording.list_cost.clone()),
+        )
+        .await,
     }
 }
 

@@ -2062,6 +2062,45 @@ pub(crate) async fn usage_fold_of(state: &AppState, session_id: &str) -> UsageFo
     .unwrap_or_default()
 }
 
+/// The list cost `row`'s stored usage fold shows (its totals, at the row's
+/// position or behind it, as [`list_costs`] shows them); `None` without a
+/// fold or a usage source.
+pub(crate) fn row_list_cost(
+    row: &RecordingSummaryRecord,
+) -> Option<ah_rest_api_contract::SessionListCost> {
+    let stored: StoredUsageFold = serde_json::from_str(row.usage_fold.as_deref()?).ok()?;
+    UsageFoldState {
+        totals: stored.totals,
+        recent: VecDeque::new(),
+    }
+    .list_cost(false)
+}
+
+/// A watch card's cost (HHP-M6), with no pooled read when the hub holds it:
+/// the maintainer's ledger when it holds the session's; else `known`, the
+/// cost of the roster's recording summary (folded from the same row, kept
+/// current by each fold); else the row's stored fold, one read on the read
+/// pool. A card shows the totals only, so the usage window is never read
+/// ([`usage_fold_of`] reads both, on the main pool).
+pub(crate) async fn card_cost_of(
+    state: &AppState,
+    session_id: &str,
+    known: Option<Option<ah_rest_api_contract::SessionListCost>>,
+) -> Option<ah_rest_api_contract::SessionListCost> {
+    let maintainer = state
+        .ahr_event_writers
+        .as_ref()
+        .and_then(|registry| registry.recording_summaries());
+    if let Some(ledger) = maintainer.and_then(|maintainer| maintainer.usage_ledger(session_id)) {
+        return ledger.state.list_cost(false);
+    }
+    if let Some(cost) = known {
+        return cost;
+    }
+    let row = RecordingSummaries::get(state.db.read_pool(), session_id).await.ok().flatten()?;
+    row_list_cost(&row)
+}
+
 /// The summaries the session list shows of the recordings of `session_ids`
 /// that have a listable row, read from their rows alone.
 pub(crate) async fn listed_summaries(
@@ -2426,6 +2465,32 @@ mod tests {
             "resumed from the row, not filled from the start: {:?}",
             fill.order
         );
+    }
+
+    /// HHP-M6: a card's cost without a pooled read. The row's stored fold
+    /// gives the cost the whole history gives, and the roster's recording
+    /// summary of that row carries the same cost, so a card of a folded
+    /// session takes it from memory.
+    #[tokio::test]
+    async fn the_roster_recording_carries_the_rows_list_cost() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, maintainer, registry) = maintained(tmp.path()).await;
+        let events = [
+            ah_rest_api_contract::SessionEvent::status(SessionStatus::Running, 1_000),
+            usage("req_a", "local-proxy", 1_000, 2),
+            usage("req_b", "transcript", 2_000, 3),
+        ];
+        for (index, event) in (0_u32..).zip(&events) {
+            registry.write_event("sess", event, index).expect("write event");
+        }
+        registry.flush_session("sess");
+        maintainer.settle().await;
+        let row = RecordingSummaries::get(db.pool(), "sess").await.expect("read").expect("row");
+        let cost = summary_list_cost(&events);
+        assert!(cost.is_some(), "a usage source");
+        assert_eq!(row_list_cost(&row), cost, "the row's stored fold");
+        let recording = crate::roster::RosterRecording::of_row(&row).expect("listable");
+        assert_eq!(recording.list_cost, cost, "the roster's recording summary");
     }
 
     fn record(registry: &ahr_events::AhrEventWriterRegistry, session_id: &str, count: u32) {
