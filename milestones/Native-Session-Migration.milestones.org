@@ -2,10 +2,10 @@
 
 * Document
 :PROPERTIES:
-:next_steps: M6 (interim, assigned 2026-11-27): hide a daemon endpoint created after a Linux sandbox starts. Then land the managed-configuration isolation of the remaining test harnesses. M0–M5 are complete; the remaining work Native-Session-Migration.md names elsewhere (more install targets than Claude Code, more live-state extractors than AntiGravity) is outside R1–R8
-:last_updated: 2026-11-27
+:next_steps: Land the managed-configuration isolation of the remaining test harnesses (assigned 2026-11-27). M0–M6 are complete (M6, the interim Linux late-endpoint fix, landed 2026-11-28 in =7494772871f=); the remaining work Native-Session-Migration.md names elsewhere (more install targets than Claude Code, more live-state extractors than AntiGravity) is outside R1–R8
+:last_updated: 2026-11-28
 :current_milestone: M6
-:executive_summary: Complete (M0–M5). agy references resolve to transcript_full.jsonl; ID and cwd come from the source; ah session migrate installs into $CLAUDE_CONFIG_DIR/projects/<slug>/<id>.jsonl stamped with the installed claude --version, reports live state (running crons re-armed through a prompt appended to the resume command and written to --rearm-prompt-file; one-shot waits and background commands dropped), warns when the agy source is still live, and with --verify has the installed claude resume the exact bytes first (temporary store, loopback model endpoint, history checked from the request claude builds). An E2E test resumes a migrated session in the real claude against the scenario mock LLM. User guide: docs/guides/migrating-sessions.md.
+:executive_summary: Complete (M0–M6; M6 is the interim Linux fix for a daemon endpoint created after a sandbox starts, which now hides each state root whole). agy references resolve to transcript_full.jsonl; ID and cwd come from the source; ah session migrate installs into $CLAUDE_CONFIG_DIR/projects/<slug>/<id>.jsonl stamped with the installed claude --version, reports live state (running crons re-armed through a prompt appended to the resume command and written to --rearm-prompt-file; one-shot waits and background commands dropped), warns when the agy source is still live, and with --verify has the installed claude resume the exact bytes first (temporary store, loopback model endpoint, history checked from the request claude builds). An E2E test resumes a migrated session in the real claude against the scenario mock LLM. User guide: docs/guides/migrating-sessions.md.
 :END:
 
 Executor table (old-school tmux fleet campaign, one driver session):
@@ -54,7 +54,7 @@ Assigned by the campaign manager on 2026-11-27, outside R1-R8:
 - A daemon endpoint created after a Linux sandbox starts is visible to it
   (=issues/2026-11-25-a-daemon-endpoint-created-after-a-linux-sandbox-starts-is-visible-to-it.org=,
   deleted by its fix):
-  fixed here as the interim milestone M6;
+  fixed here as the interim milestone M6 (=7494772871f=, 2026-11-28);
 - [[file:../issues/2026-11-25-test-processes-load-the-hosts-managed-configuration-layer-and-enroll-with-its-real-servers.org][Test processes load the host's managed configuration layer]]:
   the launcher crate is fixed and guarded; the other harnesses are being
   finished here.
@@ -67,7 +67,16 @@ under =recording-issues.md=:
   [[https://github.com/agent-harbor/agent-harbor-pm/blob/latest/issues/2026-10-23-the-remote-matrix-codex-decisiveness-cell-intermittently-writes-no-marker-in-a-full-run.md][codex decisiveness]] and
   [[https://github.com/agent-harbor/agent-harbor-pm/blob/latest/issues/2026-10-23-the-remote-matrix-qwen-native-tui-cell-intermittently-exits-1-in-a-full-ah-cli-run.md][qwen native TUI]] (the Goose part closed), owned by the SSH-Remote-Sessions plan;
 - [[https://github.com/agent-harbor/agent-harbor-pm/blob/latest/issues/2026-11-25-a-command-relay-keeper-with-no-child-outlived-its-test-by-two-days-and-ignored-sigterm.md][A command-relay keeper outlived its test and ignored SIGTERM]],
-  owned by the Agent-Anti-Halting plan (the relay and keeper).
+  owned by the Agent-Anti-Halting plan (the relay and keeper);
+- found during M6 (2026-11-28), owned by the Auto-Daemonization spec:
+  [[https://github.com/agent-harbor/agent-harbor-pm/blob/latest/issues/2026-11-28-a-daemon-whose-socket-path-is-too-long-reports-that-another-process-is-serving-it.md][A daemon whose socket path is too long reports that another process is serving it]];
+- left uncovered by M6 (2026-11-28), owned by the Linux sandboxing and SDS1 owners:
+  [[https://github.com/agent-harbor/agent-harbor-pm/blob/latest/issues/2026-11-28-a-linux-sandbox-does-not-hide-daemon-endpoints-that-an-override-moves-out-of-the-state-roots.md][A Linux sandbox does not hide daemon endpoints that an override moves out of the state roots]].
+
+Fixed here for its owner (2026-11-28, the nsp campaign agreeing):
+[[https://github.com/agent-harbor/agent-harbor-pm/blob/latest/issues/2026-11-28-the-wa3b-subsets-e2e-fails-clippy-on-macos-so-every-commit-touching-ah-cli-there-is-refused.md][the WA3b subsets e2e fails clippy on macOS]],
+which refused the M6 commit; its three Linux-only items are gated to Linux
+in =a02ab309246=.
 
 * Introduction
 :PROPERTIES:
@@ -1618,7 +1627,7 @@ pinned) and seven =ah-agents= doctests that no longer compiled.
 
 ** M6: A daemon endpoint created after a Linux sandbox starts stays hidden (interim)
 :PROPERTIES:
-:status: in_progress
+:status: completed
 :depends_on: M5
 :complexity: medium
 :assigned: 2026-11-27, by the campaign manager (operator decision on the residual issues)
@@ -1636,21 +1645,80 @@ A pathname Unix socket accepts =connect(2)= through a read-only mount, so
 every state root the workload can see counts.
 
 *** Deliverables
-- [ ] A failing test first. It starts a real Linux sandbox over a visible
+- [x] A failing test first. It starts a real Linux sandbox over a visible
   state root and creates the endpoint from outside while the sandbox runs:
   a first bind, and a restart that unlinks and re-binds. It asserts that
   the workload can neither connect to the socket nor read =server.pid=. A
   positive control, a socket at a path the sandbox does not hide created
   the same way, shows the probe is not vacuous.
-- [ ] The fix in sandbox-core, with the direction chosen and justified
+- [x] The fix in sandbox-core, with the direction chosen and justified
   from what a workload uses inside each state root.
-- [ ] The spec text (=specs/Sandboxing/Local-Sandboxing-on-Linux.md= §5.2
+- [x] The spec text (=specs/Sandboxing/Local-Sandboxing-on-Linux.md= §5.2
   and §5.4.1 "Not covered", and =specs/Sensitive-Data-Sources.md= if it is
   affected), approved by the campaign manager before it lands.
-- [ ] An independent review of the change.
-- [ ] The issue deleted in the fixing commit.
+- [x] An independent review of the change.
+- [x] The issue deleted in the fixing commit.
+
+Landed in =7494772871f= (2026-11-28), after the test-only =a02ab309246=
+that unblocked its macOS commit hook. The direction: each state root is
+hidden whole behind an empty tmpfs, and only what the launch hands the
+workload inside one is carried across. Hiding each entry, as before, can
+cover only what exists at launch, and a restarting daemon's unlink or
+rename detaches a cover made over an entry. The spec text was approved by
+the campaign manager on 2026-11-28. The independent review found no
+blocker and two major findings: a symlinked root, and a daemon directory
+outside every root. Both are fixed, test first, as are its minor
+findings, except a handed socket not named =task-manager.sock=, which is
+documented under "Not covered". The full-sandbox tests now run in a
+scratch =HOME=, so a test launch creates no state root in the host's real
+home.
 
 *** Verification
-Linux runs on =nixos-ci-bare-003=. Evidence is recorded here when the
-tests pass: the failing run before the fix, the passing run after it, and
-the whole =sandbox-core= package.
+Linux runs on =nixos-ci-bare-003=, 2026-11-28, on =a6fef0a1e5e= with the
+change applied (the files were byte-identical to the commit). Logs are in
+=~/ah-nsm-linux/lateep-20261127-172623/=.
+
+- test_name: test_sandbox_hides_daemon_endpoints_bound_after_it_starts, test_sandbox_hides_a_root_whose_transition_socket_it_carries, test_sandbox_hides_state_roots_absent_at_launch, test_sandbox_hides_a_symlinked_state_root_whole_and_carries_resolved_grants, test_sandbox_keeps_a_daemon_directory_outside_the_state_roots_visible
+  file: crates/sandbox-core/src/tests.rs
+  description: A real Linux sandbox over a visible state root. An endpoint is bound from outside after the sandbox starts, first and after a restart that unlinks and re-binds, and =server.pid= is rewritten; a root absent at launch is created first; the transition socket is carried alone; a root reached through a symlink is covered at its target with its grants carried; a daemon directory outside every root keeps its ordinary files readable. The workload can neither connect to the late sockets nor read the rewritten PID file.
+  status: passing 2026-11-28 (=rv-sc-green.log=, =hm-green-sc.log=); each failed without the change it tests (=prefix.log=, =prefix2.log=, =rv-red.log=: late endpoints connectable, the rewritten PID file readable, resolved grants hidden)
+  vacuity_guard: Host-side connects to the same sockets succeed, a socket beside the root stays reachable, and the carried task-manager socket connects from inside
+  negative_control: The red runs above, with the fix reverted
+  allowed_mocks: None; real sandbox, real sockets, real files
+- test_name: whole_root_hiding_is_blocked_only_by_the_listed_cases, resolved_follows_links_and_keeps_missing_paths, the_linux_roots_to_hide_include_the_socket_fallback_and_the_daemon_dir, ensure_state_roots_exist_skips_roots_it_may_not_create, a_daemon_directory_is_found_at_or_directly_below_a_path
+  file: crates/sandbox-core/src/process/fs_policy.rs, crates/ah-domain-types/src/agent_harbor_state.rs
+  description: The root selection, the blocker, symlink resolution, the creation skips (another user's location, an unwritable one) and the carried-daemon-directory warning
+  status: passing 2026-11-28 (=rv-sc-green.log=, =rv-dt-green.log=); failing without the fix (=rv-red.log=)
+- test_name: every_integration_test_that_launches_a_sandbox_runs_in_a_scratch_home, every_sandboxed_run_creates_its_agent_harbor_directories_in_the_fixture, every_fixture_command_points_the_user_directories_into_the_fixture
+  file: crates/sandbox-core/src/tests.rs, crates/ah-cli/tests/sandbox_repository_boundary.rs, tests/e2e-tests/launcher-commands/tests/launcher_acp_recorded_route.rs
+  description: No full-sandbox test resolves a state root or a protected configuration path in the test host's real home; in sandbox-core's unit tests a =#[cfg(test)]= check in =ProcessManager::launch= enforces it for every launch
+  status: passing 2026-11-28 (=hm-green-sc.log=, =hm-green-cli.log=, =hm2-e2e.log=); failing before the harness change (=hm-red-sc.log=: 28 failures naming the real home; =hm-red-cli.log=, =hm-red-launcher.log=)
+- test_name: test_a_sandboxed_launch_cannot_reach_the_endpoints_of_a_visible_ah_home_daemon
+  file: tests/e2e-tests/launcher-commands/tests/launcher_acp_recorded_route.rs
+  description: A real =ah agent start= in a sandbox under a real =AH_HOME= daemon cannot reach its control or ACP socket or read its PID file, and its own task-manager socket works
+  status: passing 2026-11-28 through =scripts/run-test-suite.sh= (=hm2-e2e.log=, 2 run, 2 passed; =rv-e2e.log=). A run without the suite script's temp root fails at the mock agent's scenario file under =/tmp/nix-shell.*=, which the sandbox's private =/tmp= hides (=hm-green-launcher.log=); it needs a checkout path short enough for =sun_path= (the test says so)
+
+Packages:
+- =sandbox-core=: 186 run, 186 passed, 1 skipped (=hm-green-sc.log=).
+- =ah-domain-types=: 418 run, 417 passed. The one failure,
+  =default_model_ids_have_one_source_of_truth=, flags model names in
+  =ah-llm-cost= (untouched here); it is
+  =issues/2026-11-17-the-account-limits-plan-worth-code-trips-the-model-defaults-single-source-guard.org=
+  (=rv-dt-green.log=).
+- clippy, =sandbox-core= and =ah-domain-types= with =--all-targets -D
+  warnings=, and the two changed test targets: exit 0 (=rv-clippy2.log=,
+  =hm-clippy-sc.log=, =hm-clippy-tests.log=).
+- =ah-cli --test sandbox_repository_boundary=: 31 run, 25 passed
+  (=hm-green-cli.log=). The six failures fail on the unmodified base too,
+  run the same way on the same host (=base-six.log= on =a6fef0a1e5e= in
+  =~/ah-nsm-linux/b1128=, =chg-six.log= with the change):
+  - five need this checkout's snapshot daemon, which is not running on the
+    host (=w6f_zfs_whole_workspace_is_writable=,
+    =w6f_inherited_branch_cli_preserves_launch_cwd=,
+    =w6g_member_create_exec_static_workspace_commits=,
+    =w6g_member_created_branch_static_workspace_commits=,
+    =w6h_saved_branch_survives_source_changes=), the same message on both;
+  - =e2e_sandboxed_agent_reaches_granted_source_only_through_daemon=: with
+    the change, the GUI listener answers 503 on the host. On the base it
+    answered 503 on 2026-11-27 (=baseline.log=) and timed out on 2026-11-28
+    (=base-six.log=).
