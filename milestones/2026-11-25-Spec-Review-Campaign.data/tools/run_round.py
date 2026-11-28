@@ -106,6 +106,7 @@ class Round:
     timeout: int = 5400
     incognito: bool = True
     max_attempts: int = 2
+    grace: int = 300                # wall-clock seconds beyond --timeout before ah is killed
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def answer_path(self, cluster: str) -> Path:
@@ -136,10 +137,21 @@ class Round:
                           timeout=self.timeout, incognito=self.incognito)
         (c / "answers" / "raw").mkdir(parents=True, exist_ok=True)
         t0 = time.time()
-        proc = subprocess.run(argv, capture_output=True, text=True, check=False)
+        # `ah ask --timeout` does not bound a review that is blocked outside the page, such as a
+        # macOS Keychain prompt (observed 2026-11-28: three reviews ran past their limit), so
+        # the driver enforces its own wall-clock limit and kills the process.
+        try:
+            proc = subprocess.run(argv, capture_output=True, text=True, check=False,
+                                  timeout=self.timeout + self.grace)
+            out, err, code, timed_out = proc.stdout, proc.stderr, proc.returncode, False
+        except subprocess.TimeoutExpired as exc:
+            def text(b):
+                return b.decode("utf-8", "replace") if isinstance(b, bytes) else (b or "")
+            out, err, code, timed_out = text(exc.stdout), text(exc.stderr), -9, True
         (c / "answers" / "raw" / f"{cluster}.attempt{attempt}.ahlog").write_text(
-            proc.stderr, encoding="utf-8")
-        verdict = classify(proc.returncode, proc.stdout, proc.stderr)
+            err, encoding="utf-8")
+        verdict = "failed:timeout" if timed_out else classify(code, out, err)
+        proc = subprocess.CompletedProcess(argv, code, out, err)
         if verdict == "ok":
             self.answer_path(cluster).write_text(proc.stdout, encoding="utf-8")
         else:  # keep what came back for the friction log, never as the answer
@@ -173,8 +185,8 @@ class Round:
             while streak < 2:
                 with cond:
                     job = take(profile)
-                    while job is None and (running > 0 and items):
-                        cond.wait(timeout=1.0)  # another worker may still requeue work for us
+                    while job is None and running > 0:
+                        cond.wait(timeout=1.0)  # a running attempt may still requeue work for us
                         job = take(profile)
                     if job is None:
                         return
@@ -197,7 +209,9 @@ class Round:
                         items.append((cl, attempt + 1, banned | {profile}))
                     cond.notify_all()
                 log(f"{cl} [{profile}] attempt {attempt}: {verdict}")
-                streak = 0 if verdict == "ok" else streak + 1
+                # A timeout means the profile is stuck (prompt, login, hang), not that the
+                # review was hard: pause it at once instead of letting it hang a second time.
+                streak = 0 if verdict == "ok" else (2 if verdict == "failed:timeout" else streak + 1)
             log(f"profile {profile} paused after {streak} failures in a row")
             with cond:
                 cond.notify_all()

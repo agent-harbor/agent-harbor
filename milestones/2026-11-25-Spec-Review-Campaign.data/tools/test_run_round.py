@@ -104,6 +104,22 @@ class RunRound(unittest.TestCase):
             log = (tmp / "submission-log.tsv").read_text()
             self.assertIn("failed:limit", log)
 
+    def test_hung_ah_is_killed_at_the_wall_clock_and_its_profile_paused(self):
+        # `ah ask --timeout` did not stop a review blocked on a Keychain prompt (observed
+        # 2026-11-28), so the driver has its own limit: timeout + grace seconds.
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            body = f'case "$*" in *hung*) sleep 30;; *) echo \'{GOOD}\';; esac\n'
+            ah, ok = make_root(tmp, ["a", "b"], body)
+            r = rr.Round(tmp, str(ah), ["hung", "good"], ["a", "b"], ok, timeout=0, grace=1)
+            t0 = __import__("time").time()
+            res = r.run(log=lambda *_: None)
+            self.assertLess(__import__("time").time() - t0, 20)  # not 30 s of sleeping
+            self.assertEqual(res, {"a": "ok", "b": "ok"})        # the good profile took both
+            log = (tmp / "submission-log.tsv").read_text()
+            self.assertIn("failed:timeout", log)
+            self.assertEqual(log.count("\thung\t"), 1)          # paused after the first timeout
+
     def test_budget_caps_submissions_and_missing_approval_refuses(self):
         with tempfile.TemporaryDirectory() as t:
             tmp = Path(t)
