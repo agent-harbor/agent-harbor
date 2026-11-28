@@ -2649,11 +2649,12 @@ task operations). _(Amended in M3: decision A.)_
 > envelopes per capability and grants to people (§ Who may decide); the
 > ancestor walk of the Google Docs folder condition (§ The manifest rule);
 > the batched upload of the call log; and the M4 items of open questions 8
-> and 9. The operator's answers of 2026-11-28 to open questions 15 to 17 are
+> and 9. The operator's answers of 2026-11-28 to open questions 15 to 18 are
 > folded in too (operator, 2026-11-28 (relayed by fm-mgr)), and nothing they
 > add is built either: the connector and tool levels of the write
-> capabilities, a person's own spend envelope, and the session a plain
-> launch obtains from the daemon. The code still differs from this text in
+> capabilities, a person's own spend envelope, the session a plain launch
+> obtains from the daemon, and the upgrade's fill of `admitted`. No open
+> question remains. The code still differs from this text in
 > three ways: slices 1 to 5 resolve each call with the capability its
 > manifest names (a read's family capability, a write's rule capability or
 > the `escalate` capability selected), not with its tool capability; slice
@@ -3081,6 +3082,20 @@ shown. A later write changes it only when it names it, as with every field
 (APR-AREQ11). A write that names a capability the set does not have is refused
 with `400`. The WebUI shows, on the set's row, the members not admitted, with
 an "Admit" action that writes `admitted`.
+
+**Entries written before `admitted` existed** (operator, 2026-11-28 (relayed
+by fm-mgr), open question 18, option (a)). Slice 2's policy routes already
+accept an entry keyed by a family or a write capability, which are now
+capability sets, and such an entry carries no `admitted`. The first time a
+server with capability sets starts, it fills each such entry's `admitted`
+with its set's operations' capabilities at that moment, less those excluded,
+so the entry keeps deciding what it decided before:
+`"cms.draft.create" = "unattended"` still lets every draft run without a
+person. It does so once per entry, in one new revision of each workspace
+policy it changes, which the audit trail records as the upgrade's change with
+no person and with the capabilities it admitted. A member that joins a set
+after the fill is not admitted, as for any entry. The organization cap takes
+no `admitted`, so the fill does not touch it.
 
 **How a set's entry applies.** For an operation whose capability is L, in
 context X, APR-AREQ7's rule 1 takes its entry from L and the sets that contain
@@ -4018,7 +4033,11 @@ Verification includes:
 - a launch of any connector without a session id obtains a session from the
   daemon and passes it to the gateway; with no daemon answering, or a daemon
   error, it is refused, naming the connector, and starts nothing;
-- a gateway without `--session` is refused, and nothing is forwarded.
+- a gateway without `--session` is refused, and nothing is forwarded;
+- a workspace policy whose `"cms.draft.create" = "unattended"` entry was
+  written before `admitted` existed still lets each existing draft tool run
+  without a person after the first start, the audit trail records the fill
+  once, and a draft tool added afterwards is not admitted.
 
 **M4 (finance).**
 
@@ -4150,20 +4169,12 @@ it.
     daemon, and is refused only when no daemon answers or the daemon
     registers none. § Every connector call has a session.
 
-**Open.** None is chosen.
+18. Set entries written before `admitted` existed: (a), the upgrade fills
+    each one's `admitted` with its set's current members; operator,
+    2026-11-28 (relayed by fm-mgr). § Capability sets, "Entries written
+    before `admitted` existed".
 
-18. **Set entries written before `admitted` exists.** Slice 2's policy routes
-    already accept an entry keyed by a family or a write capability, which
-    are now capability sets. Such an entry, written before this change,
-    carries no `admitted`, and § Capability sets fills `admitted` only when
-    an entry is created. An entry that admits none of its members can
-    tighten them but loosen none (step 3), so the entry
-    `"cms.draft.create" = "unattended"` would hold every draft again.
-    Options:
-    - (a) the change fills each such entry's `admitted` with its set's
-      members at that moment, so it decides what it decided before;
-    - (b) such an entry admits nothing until a person admits its members on
-      the set's row, so each loosening it wrote waits for that person.
+**Open.** None.
 
 ### Inconsistencies found in the existing specs and manifests
 
