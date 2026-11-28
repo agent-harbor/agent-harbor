@@ -340,6 +340,53 @@ fn a_priority_change_reaches_the_row() {
     assert!(topics.get("none").is_none());
 }
 
+/// HHP-M6: `session_for` answers a stream open's row check from the roster:
+/// only once seeded, only a held stored row, by the store's scope rule.
+#[test]
+fn session_for_answers_a_held_row_in_scope_once_seeded() {
+    let topics = ActiveSessions::default();
+    let org = ah_local_db::DEFAULT_TENANT_ID;
+    session_written(
+        &topics,
+        &session("a", SessionStatus::Running),
+        &Some(Some("t1".into())),
+        ManagerWrite::Unknown,
+    );
+    assert!(
+        session_for(&topics, "a", org, None, true).is_none(),
+        "not seeded yet"
+    );
+    topics.roster.begin_seeding();
+    topics.roster.end_seeding(true);
+    assert!(
+        session_for(&topics, "a", org, None, true).is_some(),
+        "org-wide"
+    );
+    assert!(
+        session_for(&topics, "a", org, Some("t1"), true).is_some(),
+        "its team"
+    );
+    assert!(
+        session_for(&topics, "a", org, Some("t2"), true).is_none(),
+        "another team's"
+    );
+    assert!(
+        session_for(
+            &topics,
+            "a",
+            "11111111-1111-1111-1111-111111111111",
+            None,
+            true
+        )
+        .is_none(),
+        "another organization's"
+    );
+    assert!(
+        session_for(&topics, "missing", org, None, true).is_none(),
+        "not held"
+    );
+}
+
 #[test]
 fn scope_follows_the_store_rules() {
     let row = session("s", SessionStatus::Running);

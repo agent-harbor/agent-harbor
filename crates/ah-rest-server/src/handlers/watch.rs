@@ -540,7 +540,24 @@ pub async fn watch_session(
             ));
         }
     };
-    let access = authorize(&state, &tenant_ctx, &session_id, &query, &extensions).await?;
+    // A card the roster answers for is authorized with no read; the folding
+    // stream below asks the store for the rest of its access.
+    let held_access = (level == WATCH_LEVEL_CARD)
+        .then(|| {
+            crate::handlers::usage_summary::card_access_held(
+                &state,
+                &tenant_ctx,
+                &session_id,
+                &query,
+                &extensions,
+            )
+        })
+        .flatten();
+    let held = held_access.is_some();
+    let access = match held_access {
+        Some(access) => access,
+        None => authorize(&state, &tenant_ctx, &session_id, &query, &extensions).await?,
+    };
     let credential = credential_digest(&headers, &tenant_ctx, &extensions);
     let permit: WatchPermit = match state.watch_limits.acquire(credential, &session_id) {
         Ok(permit) => permit,
@@ -562,6 +579,12 @@ pub async fn watch_session(
         }
     }
 
+    // The folding stream needs the whole access (the launcher's pin).
+    let access = if held {
+        authorize(&state, &tenant_ctx, &session_id, &query, &extensions).await?
+    } else {
+        access
+    };
     // Subscribe before reading the history, as the usage-summary stream does, so
     // nothing published in between is lost.
     let live = if access.has_row {
@@ -787,6 +810,87 @@ mod facts_tests {
     /// @tag ah-rest-server
     /// @tag performance
     /// @tag unit
+    /// HHP-M6, the restart batch: a stream open for a session the seeded
+    /// roster holds takes no pooled connection for its row check or a card's
+    /// access, so with every main connection held both answer at once.
+    /// Negative control: a session the roster does not hold waits for the
+    /// store.
+    ///
+    /// @tag ah-rest-server
+    /// @tag performance
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_held_session_is_authorized_with_every_main_connection_held() {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies");
+        let mut state = deps.into_state();
+        state.session_store = Arc::new(crate::models::DatabaseSessionStore::new(Arc::clone(
+            &state.db,
+        )));
+        let tenant = TenantContext::default();
+        crate::roster::seed(&state).await;
+        let topics = state.session_store.active_sessions().expect("topics");
+        assert!(topics.roster.is_seeded(), "the roster is seeded");
+        let held_id = "hhp-m6-held-session";
+        let mut held_row = crate::active_session::tests::session(held_id, SessionStatus::Running);
+        held_row.org_id = Some(ah_local_db::DEFAULT_TENANT_ID.to_string());
+        crate::roster::session_written(
+            &topics,
+            &held_row,
+            &Some(None),
+            crate::roster::ManagerWrite::Unknown,
+        );
+        let other_id = "hhp-m6-store-only-session";
+        ah_local_db::test_insert_minimal_session_row(
+            state.db.pool(),
+            other_id,
+            ah_local_db::DEFAULT_TENANT_ID,
+        )
+        .await
+        .expect("a session row");
+
+        let pool = state.db.pool().clone();
+        let mut held = Vec::new();
+        for _ in 0..pool.options().get_max_connections() {
+            held.push(pool.acquire().await.expect("a connection"));
+        }
+        let at_once = std::time::Duration::from_millis(50);
+        tokio::time::timeout(
+            at_once,
+            crate::handlers::sessions::require_tenant_session_row(&state, &tenant, held_id),
+        )
+        .await
+        .expect("answered with no connection")
+        .expect("the held row");
+        assert!(
+            crate::handlers::usage_summary::card_access_held(
+                &state,
+                &tenant,
+                held_id,
+                &HashMap::new(),
+                &axum::http::Extensions::new(),
+            )
+            .is_some_and(|access| access.has_row),
+            "a card's access from the roster"
+        );
+        assert!(
+            tokio::time::timeout(
+                at_once,
+                crate::handlers::sessions::require_tenant_session_row(&state, &tenant, other_id),
+            )
+            .await
+            .is_err(),
+            "a session the roster does not hold waits for the store"
+        );
+        drop(held);
+        crate::handlers::sessions::require_tenant_session_row(&state, &tenant, other_id)
+            .await
+            .expect("the store has its row");
+    }
+
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn watch_card_tick_loads_no_history() {

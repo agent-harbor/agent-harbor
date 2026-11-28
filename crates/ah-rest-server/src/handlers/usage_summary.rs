@@ -69,6 +69,35 @@ pub(crate) struct UsageAccess {
     pub(crate) announced: bool,
 }
 
+/// A watch card's access when the roster answers for it (HHP-M6, no read):
+/// the session's row is held in the tenant's scope, and no remote proxy
+/// holds or bound its usage, so [`authorize`]'s launcher pin would serve
+/// the card nothing. `None`: ask [`authorize`]. A card that then needs the
+/// folding stream (`crate::handlers::watch`) asks [`authorize`] for it.
+pub(crate) fn card_access_held(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    query: &HashMap<String, String>,
+    extensions: &axum::http::Extensions,
+) -> Option<UsageAccess> {
+    if !matches!(viewer_scope_redacts(query), RedactionPolicy::None) || query.contains_key("st") {
+        return None;
+    }
+    if request_extensions_admit_proxy_usage_only(extensions)
+        || state.proxy_usage.owner_of(tenant_ctx.org_id().as_str(), session_id).is_some()
+    {
+        return None;
+    }
+    crate::handlers::sessions::roster_holds_tenant_row(state, tenant_ctx, session_id).then_some(
+        UsageAccess {
+            has_row: true,
+            pinned: None,
+            announced: false,
+        },
+    )
+}
+
 /// The caller's access to `session_id`'s usage records, or `404`.
 pub(crate) async fn authorize(
     state: &AppState,
@@ -114,7 +143,8 @@ pub(crate) async fn authorize(
     // alone, whoever the binding was made for before the row existed. A
     // session the store reports but the database holds no launcher for (a
     // legacy recording) is pinned to its bound owner when that is the caller.
-    let pinned = match session_launcher_in_org(state, org.as_str(), session_id).await? {
+    let launcher = session_launcher_in_org(state, org.as_str(), session_id).await?;
+    let pinned = match launcher {
         Some(launcher) => Some(launcher),
         None => binding
             .as_ref()

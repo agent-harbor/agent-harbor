@@ -8286,6 +8286,11 @@ pub(crate) async fn require_tenant_session_row(
     tenant_ctx: &TenantContext,
     session_id: &str,
 ) -> ServerResult<()> {
+    // HHP-M6: a row the roster holds in the tenant's scope answers with no
+    // read; anything else asks the store, its legacy-material probe included.
+    if roster_holds_tenant_row(state, tenant_ctx, session_id) {
+        return Ok(());
+    }
     let found = state
         .session_store
         .get_session_for_tenant(
@@ -8300,6 +8305,25 @@ pub(crate) async fn require_tenant_session_row(
     } else {
         Err(ServerError::SessionNotFound(session_id.to_string()))
     }
+}
+
+/// Whether the roster holds `session_id`'s stored row in the tenant's scope
+/// ([`crate::roster::session_for`], the store's tenant rule).
+pub(crate) fn roster_holds_tenant_row(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> bool {
+    state.session_store.active_sessions().is_some_and(|topics| {
+        crate::roster::session_for(
+            &topics,
+            session_id,
+            &tenant_id_string(tenant_ctx),
+            None,
+            allow_unscoped_sessions(state),
+        )
+        .is_some()
+    })
 }
 
 /// `session_id`'s row as the tenant's store holds it, with the activity its
