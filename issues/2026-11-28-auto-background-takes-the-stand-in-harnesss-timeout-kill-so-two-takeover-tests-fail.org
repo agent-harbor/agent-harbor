@@ -1,0 +1,132 @@
+#+TITLE: auto_background takes over the stand-in harness's timeout-kill command, so two takeover tests fail
+
+* Issue
+  :PROPERTIES:
+  :status: filed, unowned
+  :recorded: 2026-11-28
+  :observed_in: agent-harbor halt-discovery =1c40b9ffd5=; gpu-server-001 (NixOS)
+  :area: crates/ah-cli/tests/live_anti_halting_record.rs, crates/ah-cli/tests/background_proc_cli.rs
+  :END:
+
+* Observed
+
+  With the =/bin/bash= harness fix in place, the four takeover shapes pass and
+  two further tests get far enough to fail on something else:
+
+  | test                                                      | result                      |
+  |-----------------------------------------------------------+-----------------------------|
+  | =test_a_relayed_sessions_ordinary_commands_are_unchanged=   | FAIL =live_anti_halting_record.rs:2796= |
+  | =test_ah_agent_background_cli_commands_interact_with_backgrounded_process= | FAIL =background_proc_cli.rs:265= |
+
+  Both expect a command the stand-in harness kills on its own timeout:
+
+  #+begin_src rust
+  // live_anti_halting_record.rs:2794
+  // The harness's timeout kill still kills the command and its tree.
+  let timed_out = calls.get("timed_out").expect("the timed-out call");
+  assert!(timed_out.killed, "{}", diagnostics(&log));
+  #+end_src
+
+  and get =killed: false= with the tool call's exit code =119=:
+
+  #+begin_example
+  "timed_out": ToolCallProbe {
+      code: Some(119),
+      text: "[AH-ANTI-HALT] Command detached - still running, not a failure
+             COMMAND: /nix/store/...-bash-5.3p9/bin/bash -c -l 'eval ...sleep 100000...'
+             ...
+             Exit code: 119 (detached - still running, not a failure; do not re-run)",
+      killed: false,
+  }
+  #+end_example
+
+  =background_proc_cli.rs:265= is the same thing one layer up:
+  =left: Some(119)=, =right: Some(130)= -- "the call reports the synthetic exit
+  code".
+
+* Root cause
+
+  Agent Harbor takes the command over before the harness's timeout can kill
+  it. From the test's own session log:
+
+  #+begin_example
+  ah_cli::live_anti_halting: stalls in the session's commands are delivered per
+    [anti_halting.process_timeouts]  session_id="ses_background_proc_cli"
+    mode=auto_background  agent_capability=claude_code reported no version, and
+    its Monitor stream-watching tool is verified only for 2.1.140..=2.1.312, so
+    it is treated as blocked by a foreground command
+
+  ah_cli::live_anti_halting: a hung foreground command of this session can be
+    taken over (auto_background): its commands run under ah-command-relay
+
+  ah_agents::...::live_anti_halting: took the hung foreground command over
+    (auto_background); the agent's tool call returned exit 119 with the
+    [AH-ANTI-HALT] block, and Agent Harbor now owns its tree
+    session_id=ses_background_proc_cli
+  #+end_example
+
+  The chain is:
+
+  1. the stand-in harness reports *no* agent version;
+  2. the capability check verifies the Monitor stream-watching tool only for
+     =2.1.140..=2.1.312=, so "no version" is treated conservatively as *blocked
+     by a foreground command*;
+  3. =[anti_halting.process_timeouts] mode = "auto_background"= therefore
+     applies, and the deliberately-hung =sleep 100000= is taken over;
+  4. the tool call returns =119= with the =[AH-ANTI-HALT]= block instead of the
+     harness's own kill, so =killed= is false and the synthetic exit code never
+     appears.
+
+  So the product does exactly what auto_background promises. The two tests were
+  written expecting the harness to own the timeout kill, and those two
+  expectations now disagree.
+
+** Not the session's command-trace shim
+
+  The obvious first guess is contamination from the developer's own session,
+  which sets =LD_PRELOAD=libah_command_trace_shim.so= and detaches long
+  commands with the same exit =119= and the same =[AH-ANTI-HALT]= banner. It is
+  not that: re-running both tests with =LD_PRELOAD= unset fails identically,
+  and the takeover is logged against the *test's* session ids
+  (=ses_relayed_session_transparency=, =ses_background_proc_cli=), not the
+  developer's.
+
+** Why this appears only now
+
+  Both tests previously died in the generated harness, which spawned
+  =/bin/bash= -- absent on NixOS -- long before any command ran
+  (=issues/2026-11-26-the-stand-in-agent-harness-spawns-bin-bash-...=). With
+  the shell resolved per host they reach their probes, and this surfaces. It is
+  not caused by that fix: the harness now spawns the resolved
+  =/nix/store/...-bash-5.3p9/bin/bash= and works.
+
+* Expected
+
+  Undecided, and deliberately so -- this is a question about what the product
+  should do, not a defect with one obvious repair:
+
+  - If auto_background taking a hung foreground command is correct even when
+    the harness has its own timeout, then both assertions are stale and should
+    expect =119= and the =[AH-ANTI-HALT]= block.
+  - If a command the harness is about to kill should be left alone, the
+    takeover needs to not engage for it.
+  - Or the stand-in harness should report a version inside the verified range,
+    so the capability check does not fall back to "blocked" and these shapes
+    test the path they were written for. This looks cheapest, and would leave
+    the auto_background path to be tested deliberately rather than by accident.
+
+* Impact
+
+  Two assertions the liveness-probe fix (=4132383dea=) re-armed are still
+  unexercised: =background_proc_cli.rs:377= and =:390=. They were vacuous
+  before that fix and are real now, but the test dies at =:265= -- earlier than
+  before, for a new reason -- so whether they hold is still unknown. The pair
+  in =live_anti_halting_record.rs= *is* now exercised and holds: it lives in
+  =records_a_takeover(fixture, shape)=, which all four passing shape tests run
+  through.
+
+* Related
+
+  - =issues/2026-11-26-the-stand-in-agent-harness-spawns-bin-bash-so-three-of-the-four-takeover-shapes-cannot-run-on-nixos.org=
+  - =issues/2026-11-25-a-taken-over-commands-kept-tree-does-not-survive-the-relays-exit-on-gpu-server-001.org=
+    -- the liveness-probe fix whose re-armed assertions this blocks.

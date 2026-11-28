@@ -158,6 +158,59 @@
   script capped at 1200 s, and on a cold target it exceeds the cap and exits
   105 (=SETUP TMT build-workspace-bin-llm-api-proxy=) with no test having run.
 
+* Verification
+
+  The six tests from =Observed=, re-run on gpu-server-001 (NixOS) against the
+  fixed tree. From the =halt-discovery= branch tip =1c40b9ffd5=, not a landed
+  commit: the landing queue has landed nothing since 2026-11-27T13:07Z
+  (=issues/2026-11-27-the-landing-queues-memory-cap-oom-kills-every-gate-so-nothing-lands.org=).
+
+  | test                                                                      | before      | after           |
+  |---------------------------------------------------------------------------+-------------+-----------------|
+  | =test_a_claude_code_bash_tool_call_is_released_by_the_takeover=             | FAIL ENOENT | PASS            |
+  | =test_a_codex_unified_exec_call_is_released_by_the_takeover=                | FAIL ENOENT | PASS            |
+  | =test_a_gemini_cli_child_process_call_is_released_by_the_takeover=          | FAIL ENOENT | PASS            |
+  | =test_an_opencode_shell_call_is_released_by_the_takeover=                   | PASS        | PASS            |
+  | =test_a_relayed_sessions_ordinary_commands_are_unchanged=                   | FAIL ENOENT | FAIL, new cause |
+  | =test_ah_agent_background_cli_commands_interact_with_backgrounded_process=  | FAIL ENOENT | FAIL, new cause |
+
+  All four takeover shapes pass. The three that were dark on every NixOS host
+  now run.
+
+  The two remaining failures are *not* this fix: both reach their probes and
+  then fail because Agent Harbor's =auto_background= takes the harness's
+  timeout-kill command over and returns exit =119=, filed as
+  =issues/2026-11-28-auto-background-takes-the-stand-in-harnesss-timeout-kill-so-two-takeover-tests-fail.org=.
+  Re-running them with =LD_PRELOAD= unset fails identically, so it is not the
+  developer session's command-trace shim either.
+
+  The three guards pass on both hosts they have been run on; see =The guard=.
+
+** The four re-armed assertions, two of four confirmed
+
+  =4132383dea= made four vacuous assertions real, and this issue said they
+  would be first exercised once the harness could run. Now:
+
+  - =live_anti_halting_record.rs= -- *exercised, and they hold.* Both sites
+    live in =records_a_takeover(fixture, shape)=, the helper all four shape
+    tests call, so each passing shape ran them.
+  - =background_proc_cli.rs:377= and =:390= -- *still unexercised.* That test
+    now dies at =:265= on the =auto_background= exit code, earlier than the
+    assertions, so whether they hold remains unknown.
+
+** Running one of these tests
+
+  Bind each invocation to one test binary:
+  =just test-rust-package ah-cli -E 'binary_id(=ah-cli::<target>) and test(=<name>)'=.
+  =ah-cli= has 478 test targets and nextest builds a package's targets before
+  it filters, which the repo now refuses outright
+  (=scripts/focused_test_targets.py=). Passing =--test <target>= instead does
+  *not* work through =just=, which takes it as its own option and forwards only
+  the name filter, so the refusal stands. The helper binaries must also be
+  pre-built unbounded first (=just build-rust-test-binaries=): inside nextest
+  that same build is a setup script capped at 1200 s and exits 105 on a cold
+  target.
+
 * Not fixed here
 
   =live_anti_halting_record.rs= also runs =/bin/bash=, =/bin/zsh= and
