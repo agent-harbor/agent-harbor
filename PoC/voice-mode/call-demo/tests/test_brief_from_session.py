@@ -295,3 +295,20 @@ def test_the_glossary_terms_the_brief_uses_reach_the_plain_words_writer(tmp_path
     assert "Manager Agent" in written.summary
     # The summary writer gets them too (question 17, B): the talker speaks its words.
     assert "Manager Agent" in sent[2]["messages"][0]["content"].split("=== CALL BRIEF ===")[0]
+    # The brief's term list (VUC's BG STT prompt, agreed 2026-11-28): the same terms, kept.
+    assert written.terms == ["Manager Agent"]
+
+
+def test_a_written_brief_is_saved_with_its_terms_privately(tmp_path):
+    """brief.md, summary.txt and terms.json (the glossary terms the brief uses, for
+    the call's Bulgarian STT prompt), each 0600."""
+    import stat
+
+    written = bfs.Written(markdown="# Call brief: x\n", summary="This call is about x.", tokens=5,
+                          within_limit=True, terms=["Manager Agent", "Session Status"])
+    bfs.save(tmp_path, written)
+    assert (tmp_path / "brief.md").read_text() == "# Call brief: x\n"
+    assert (tmp_path / "summary.txt").read_text() == "This call is about x."
+    assert json.loads((tmp_path / "terms.json").read_text()) == ["Manager Agent", "Session Status"]
+    for name in ("brief.md", "summary.txt", "terms.json"):
+        assert stat.S_IMODE((tmp_path / name).stat().st_mode) == 0o600

@@ -28,7 +28,7 @@ then writes the brief and the talker summary with the model
         --workspace '~/ah/llm-ha' [--question HA-Q1] [--kind call_request] --out OUT_DIR
     brief_from_session.py ... --situation-only     # the record alone, no model
 
-OUT_DIR gets situation.json, brief.md and summary.txt (0600). Nothing is
+OUT_DIR gets situation.json, brief.md, summary.txt and terms.json (0600). Nothing is
 sent to the session; what the operator decides on the call is relayed, if
 he confirms it afterwards, by the session's own manager.
 """
@@ -301,6 +301,10 @@ class Written:
     summary: str  # the talker summary, led by the plain words
     tokens: int  # the talker item's tokens
     within_limit: bool
+    # The glossary terms the brief uses (glossary.used_in), each once, in glossary
+    # order: the writers were told to keep them, and the call's Bulgarian STT prompt
+    # leads with them (terms.json; VUC, agreed 2026-11-28).
+    terms: list[str] = field(default_factory=list)
 
 
 def glossary_terms(root: Path) -> list[str]:
@@ -334,7 +338,15 @@ def write(client, record: dict, kind: str, count, terms=()) -> Written:
     used = glossary.used_in(list(terms), markdown)
     markdown = pl.with_plain(markdown, writer.write_plain(client, markdown, brief, terms=used))
     summary, tokens, within, _attempts, _ = writer.write_summary(client, markdown, kind, count, terms=used)
-    return Written(markdown=markdown, summary=summary, tokens=tokens, within_limit=within)
+    return Written(markdown=markdown, summary=summary, tokens=tokens, within_limit=within, terms=used)
+
+
+def save(out: Path, written: Written):
+    """A written brief's files in `out`, each 0600: brief.md, summary.txt and
+    terms.json (a JSON list; ../conductor/call_server.py's dir_brief_provider reads them)."""
+    _write_private(out / "brief.md", written.markdown)
+    _write_private(out / "summary.txt", written.summary)
+    _write_private(out / "terms.json", json.dumps(written.terms, ensure_ascii=False))
 
 
 def _write_private(path: Path, text: str):
@@ -385,9 +397,8 @@ def main(argv=None) -> int:
 
         terms += [t for t in glossary.terms(Path(path).read_text(encoding="utf-8")) if t not in terms]
     written = write(client, record, opts.kind, TalkerTokenizer().talker_item_tokens, terms=terms)
-    _write_private(out / "brief.md", written.markdown)
-    _write_private(out / "summary.txt", written.summary)
-    print(f"brief.md, summary.txt ({written.tokens} talker tokens"
+    save(out, written)
+    print(f"brief.md, summary.txt, terms.json ({written.tokens} talker tokens"
           f"{'' if written.within_limit else ', OVER the limit'}) in {out}")
     return 0 if written.within_limit else 2
 

@@ -19,6 +19,7 @@ import time
 import contextlib
 import io
 
+import pytest
 from aiohttp import ClientSession, WSMsgType
 from aiohttp.test_utils import TestServer
 
@@ -544,6 +545,7 @@ def test_vuc_d1_the_server_serves_the_demo_brief():
         assert b.markdown == demo_brief.markdown(kind)
         assert b.summary == demo_brief.talker_summary(kind)
         assert b.identifiers == list(demo_brief.IDENTIFIERS)
+        assert b.terms == list(demo_brief.TERMS)
         assert (b.why_now is not None) == (kind == "urgent")
         assert "`" not in b.situation
         assert b.questions[0]["recommendation"] == demo_brief.QUESTIONS[0].recommendation
@@ -578,6 +580,26 @@ def test_a_brief_written_from_a_session_is_served_from_its_directory(tmp_path):
     assert "HA-Q1" in b.identifiers and b.why_now is None
     urgent = dir_brief_provider(tmp_path)("urgent")
     assert urgent.why_now  # an urgent call always says why now
+    # An older brief has no terms.json: no terms, so the call keeps the glossary STT prompt.
+    assert b.terms == []
+    (tmp_path / "terms.json").write_text(_json.dumps(["Manager Agent", "Session Status"]))
+    assert dir_brief_provider(tmp_path)("call_request").terms == ["Manager Agent", "Session Status"]
+
+
+def test_a_malformed_terms_file_is_refused(tmp_path):
+    """terms.json is a list of strings (brief_from_session.save); anything else is a
+    broken brief directory, reported rather than half-used."""
+    import json as _json
+
+    from call_server import dir_brief_provider
+
+    (tmp_path / "brief.md").write_text("# Call brief: x\n\n## Situation\n\ny\n")
+    (tmp_path / "summary.txt").write_text("This call is about x.")
+    (tmp_path / "situation.json").write_text(_json.dumps({"id": "x", "input": {}}))
+    for bad in ('{"terms": []}', '["ok", 3]', "not json"):
+        (tmp_path / "terms.json").write_text(bad)
+        with pytest.raises(ValueError, match="terms.json"):
+            dir_brief_provider(tmp_path)
 
 
 async def test_vuc_d1_the_talker_is_chosen_per_call_and_the_record_is_written(tmp_path):

@@ -155,6 +155,11 @@ class Brief:
     summary: str
     why_now: str | None = None
     identifiers: list = field(default_factory=list)  # the STT prompt for the call
+    # The project's glossary terms the brief uses, each once, in glossary order: the
+    # terms its writer was told to keep (call-demo/brief_from_session.py, terms.json).
+    # The Bulgarian STT prompt leads with them (VUC, approved 2026-11-28); none keeps
+    # the glossary prompt.
+    terms: list = field(default_factory=list)
     summary_bg: str | None = None  # the summary in Bulgarian, for a Bulgarian talker (summary_for)
 
 
@@ -944,7 +949,7 @@ def demo_brief_provider(call_demo_dir):
         why_now = f"{b.why_now.text} {b.why_now.cost_of_waiting}" if b.why_now else None
         return Brief(kind=kind, title=b.title, situation=b.situation.replace("`", ""), questions=questions,
                      markdown=demo_brief.markdown(kind), summary=demo_brief.talker_summary(kind),
-                     why_now=why_now, identifiers=list(demo_brief.IDENTIFIERS),
+                     why_now=why_now, identifiers=list(demo_brief.IDENTIFIERS), terms=list(demo_brief.TERMS),
                      summary_bg=demo_brief.talker_summary_bg(kind))
 
     return provide
@@ -952,13 +957,15 @@ def demo_brief_provider(call_demo_dir):
 
 def dir_brief_provider(brief_dir):
     """A brief written into a directory by ../call-demo/brief_from_session.py:
-    situation.json (the writer's record), brief.md and summary.txt."""
+    situation.json (the writer's record), brief.md, summary.txt and terms.json
+    (a brief written before terms.json has no terms)."""
     import re
 
     brief_dir = Path(brief_dir)
     record = json.loads((brief_dir / "situation.json").read_text())
     markdown = (brief_dir / "brief.md").read_text()
     summary = (brief_dir / "summary.txt").read_text().strip()
+    terms = _brief_terms(brief_dir / "terms.json")
     inp = record.get("input") or {}
 
     def section(title):
@@ -980,9 +987,27 @@ def dir_brief_provider(brief_dir):
                                              "until you answer it.")
         return Brief(kind=kind, title=record.get("title") or record.get("id", "call"),
                      situation=section("Situation") or inp.get("what_happened", ""), questions=questions,
-                     markdown=markdown, summary=summary, why_now=why_now, identifiers=list(dict.fromkeys(ids)))
+                     markdown=markdown, summary=summary, why_now=why_now, identifiers=list(dict.fromkeys(ids)),
+                     terms=list(terms))
 
     return provide
+
+
+def _brief_terms(path) -> list[str]:
+    """A brief directory's terms.json: a JSON list of strings, or [] when it has none.
+    A malformed one is a broken brief directory, so it raises ValueError rather than
+    giving the call a partial list."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return []
+    try:
+        terms = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"{path}: terms.json is not JSON ({e})") from e
+    if not isinstance(terms, list) or not all(isinstance(t, str) for t in terms):
+        raise ValueError(f"{path}: terms.json must be a JSON list of strings")
+    return terms
 
 
 def dirs_items_provider(brief_dirs):
@@ -1108,7 +1133,7 @@ def main(argv=None):
     ap.add_argument("--talkers", help="a JSON file of more talker choices (talker_choices.py); the built-in "
                                       "cascade and minicpm are always offered unless a file entry replaces them")
     ap.add_argument("--brief-dir", help="stage calls from a brief written by ../call-demo/brief_from_session.py "
-                                        "(situation.json, brief.md, summary.txt) instead of the demo brief")
+                                        "(situation.json, brief.md, summary.txt, terms.json) instead of the demo brief")
     ap.add_argument("--brief-dirs", help="an inbox call over several such briefs (comma-separated directories): "
                                          "each staged call goes through all of them, in the arm and order staged")
     ap.add_argument("--call-demo-dir", default=str(here.parent / "call-demo"))

@@ -180,7 +180,9 @@ Nothing is ever typed into or sent to the session.
      --snapshot snap/agent-harbor --repo agent-harbor --revision SHA --branch BRANCH --taken-at TIME \
      --workspace WS --out brief-session/
    ```
-   It writes `situation.json`, `brief.md` and `summary.txt` (0600).
+   It writes `situation.json`, `brief.md`, `summary.txt` and `terms.json` (0600):
+   `terms.json` lists the glossary terms the brief uses, which lead a Bulgarian
+   call's STT prompt.
 4. **The thinking assistant** reads the snapshot (copied with rsync to
    `~/call-demo.noindex/`), never the live checkout: step 3's command with
    `--cwd ~/call-demo.noindex/<snapshot>` and `--brief .../brief-session/brief.md`.
