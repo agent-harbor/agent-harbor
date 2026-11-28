@@ -40,14 +40,27 @@ fn history_of(events: Vec<SessionEvent>) -> (HistoryReader, Arc<AtomicUsize>) {
 
 /// A history reader serving `events` at their ids, counting its reads.
 fn history_with_ids(events: Vec<(EventId, SessionEvent)>) -> (HistoryReader, Arc<AtomicUsize>) {
-    let reads = Arc::new(AtomicUsize::new(0));
-    let counted = Arc::clone(&reads);
-    let reader: HistoryReader = Arc::new(move |_, _| {
-        counted.fetch_add(1, Ordering::SeqCst);
-        let events = events.clone();
-        Box::pin(async move { Some(events) })
-    });
+    let (reader, reads, _) = counted_history(events);
     (reader, reads)
+}
+
+/// A history reader serving `events` at their ids a page at a time, as a
+/// source that reads ranges does: it counts its reads and the events it
+/// read (HHP-M6).
+fn counted_history(
+    events: Vec<(EventId, SessionEvent)>,
+) -> (HistoryReader, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let decoded = Arc::new(AtomicUsize::new(0));
+    let (counted_reads, counted_events) = (Arc::clone(&reads), Arc::clone(&decoded));
+    let events = Arc::new(events);
+    let reader: HistoryReader = Arc::new(move |_, _, range| {
+        counted_reads.fetch_add(1, Ordering::SeqCst);
+        let page = page_of(&events, range);
+        counted_events.fetch_add(page.events.len(), Ordering::SeqCst);
+        Box::pin(async move { Some(page) })
+    });
+    (reader, reads, decoded)
 }
 
 /// A position reader that places nothing (the tests that do not switch).
@@ -382,6 +395,98 @@ fn the_kinds_are_the_wire_type_names() {
     }
 }
 
+/// A topic entered after a restart: it knows the session's next seq
+/// (10,001) and holds no event, so its ring covers no cursor.
+fn cold_topic_of_10k() -> (Arc<ActiveSession>, Vec<(EventId, SessionEvent)>) {
+    let topic = Arc::new(ActiveSession::new(
+        ActiveSessionMeta::new(session("s10k", SessionStatus::Running)),
+        10_001,
+        ActiveSessionConfig::default(),
+    ));
+    let history = (1..=10_000).map(|n| (EventId::from(n), log(n))).collect();
+    (topic, history)
+}
+
+/// HHP-M6: a reconnect to a cold ring with its cursor at 9,900 of a 10,000
+/// event session reads the 100 events after its cursor, not the session,
+/// and hands over to live events with no gap and no duplicate.
+///
+/// @tag ah-rest-server
+/// @tag performance
+/// @tag unit
+#[tokio::test]
+async fn a_cursor_reconnect_to_a_cold_ring_reads_only_the_events_after_it() {
+    let (topic, events) = cold_topic_of_10k();
+    let (history, _, decoded) = counted_history(events);
+    let mut resumed = follow(&topic, &history, cursor(Some(9_900), None)).await;
+    assert_eq!(ids(&mut resumed, 100).await, strings(9_901..=10_000));
+    topic.publish_as(10_001, log(10_001), 1);
+    assert_eq!(ids(&mut resumed, 1).await, strings([10_001]));
+    assert_eq!(
+        decoded.load(Ordering::SeqCst),
+        100,
+        "the events after the cursor, not the history"
+    );
+}
+
+/// HHP-M6: a follow from the start of a cold 10,000-event session still
+/// replays all of it, in pages: its first frame costs one page, each page is
+/// read when the one before was taken, every event is read once, and the
+/// handover to live events has no gap and no duplicate.
+///
+/// @tag ah-rest-server
+/// @tag performance
+/// @tag unit
+#[tokio::test]
+async fn a_follow_from_the_start_replays_the_session_in_pages() {
+    let (topic, events) = cold_topic_of_10k();
+    let (history, reads, decoded) = counted_history(events);
+    let mut replay = follow(&topic, &history, cursor(None, None)).await;
+    assert_eq!(ids(&mut replay, 1).await, strings([1]));
+    assert!(
+        decoded.load(Ordering::SeqCst) <= HISTORY_PAGE,
+        "the first frame costs one page, not {} events",
+        decoded.load(Ordering::SeqCst)
+    );
+    assert_eq!(ids(&mut replay, 9_999).await, strings(2..=10_000));
+    topic.publish_as(10_001, log(10_001), 1);
+    assert_eq!(ids(&mut replay, 1).await, strings([10_001]));
+    assert_eq!(
+        decoded.load(Ordering::SeqCst),
+        10_000,
+        "every event read once"
+    );
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        10_000_usize.div_ceil(HISTORY_PAGE)
+    );
+}
+
+/// The pages of a history: in order, at most `limit` each, bounded by
+/// `through`, with `more` until the range's last.
+#[test]
+fn a_history_page_holds_the_range_in_order_and_says_whether_more_follow() {
+    let history: Vec<_> = (1..=10).map(|n| (EventId::from(n), log(n))).collect();
+    let page = |after: Option<u64>, through: Option<u64>, limit| {
+        let page = page_of(
+            &history,
+            HistoryRange {
+                after: after.map(EventId::from),
+                through: through.map(EventId::from),
+                limit,
+            },
+        );
+        let ids: Vec<u64> = page.events.iter().map(|(id, _)| id.seq).collect();
+        (ids, page.more)
+    };
+    assert_eq!(page(None, None, 4), (vec![1, 2, 3, 4], true));
+    assert_eq!(page(Some(4), None, 4), (vec![5, 6, 7, 8], true));
+    assert_eq!(page(Some(8), None, 4), (vec![9, 10], false));
+    assert_eq!(page(Some(2), Some(6), 4), (vec![3, 4, 5, 6], false));
+    assert_eq!(page(Some(2), Some(7), 4), (vec![3, 4, 5, 6], true));
+    assert_eq!(page(Some(10), None, 4), (vec![], false));
+}
+
 #[tokio::test]
 async fn a_history_the_topic_cannot_number_turns_the_topic_history_only() {
     // A recorded session entered by its first follower: its history holds
@@ -392,7 +497,7 @@ async fn a_history_the_topic_cannot_number_turns_the_topic_history_only() {
         ActiveSessionConfig::default(),
     ));
     recorded.fix_numbering(Numbering::Store);
-    let unnumbered: HistoryReader = Arc::new(|_, _| Box::pin(async { None }));
+    let unnumbered: HistoryReader = Arc::new(|_, _, _| Box::pin(async { None }));
     assert!(
         follow_topic(
             Arc::clone(&recorded),
