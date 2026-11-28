@@ -86,6 +86,15 @@ class Parse(unittest.TestCase):
         self.assertEqual(len(fs), 2)  # the inner "1. a numbered step" is not a finding
         self.assertIn("a numbered step", fs[1]["fields"]["Problem"])
 
+    def test_severity_word_followed_by_a_qualifier_still_counts(self):
+        # Seen 2026-11-28: "HIGH \u2014 conditional cloud-deployment blocker / `A.md` \u00a75.2 / t".
+        for head, want in (("HIGH \u2014 conditional blocker / `A.md` / t", "HIGH"),
+                           ("MEDIUM, narrow / `A.md` / t", "MEDIUM"),
+                           ("CRITICAL: bad / `A.md` / t", "CRITICAL"),
+                           ("HIGHLY odd / `A.md` / t", "UNKNOWN")):
+            fs = ef.parse_answer(f"### 1. {head}\n\n**Problem:** x\n")
+            self.assertEqual(fs[0]["severity"], want, head)
+
     def test_empty_answer_has_no_findings(self):
         self.assertEqual(ef.parse_answer(""), [])
 

@@ -57,8 +57,10 @@ def parse_answer(text: str) -> list[dict]:
 
 
 def _new_finding(n: int, head: str) -> dict:
-    first = head.split("/", 1)[0].strip().upper()
-    severity = first if first in SEVERITIES else "UNKNOWN"
+    # The severity is the leading word; a qualifier may follow it ("HIGH \u2014 conditional ..."),
+    # but "HIGHLY" is not "HIGH".
+    m = re.match(r"(CRITICAL|HIGH|MEDIUM|LOW)\b", head.strip().upper())
+    severity = m.group(1) if m else "UNKNOWN"
     docs = re.findall(r"`([^`]+\.[A-Za-z0-9]+)`", head)
     title = head.rsplit("/", 1)[-1].strip()
     return {"n": n, "severity": severity, "docs": docs, "title": title, "heading": head,
