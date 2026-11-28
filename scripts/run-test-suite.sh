@@ -78,6 +78,10 @@
 #                           (exported as AH_LOG_FILE; default: `ah-logs/
 #                           agent-harbor.log` in the per-run temp root). An
 #                           inherited AH_LOG_FILE is never kept.
+#   AH_MANAGED_CONFIG       Exported, when unset, to `no-managed-config.toml`
+#                           in the per-run temp root, a file that does not
+#                           exist, so no test loads the host's managed
+#                           configuration layer. A caller's value is kept.
 #   AH_TEST_MIN_FREE_DISK_GB
 #                           Minimum free space, in GiB, required on the volumes
 #                           holding the Cargo target directory and the test temp
@@ -187,6 +191,7 @@ _inherited_daemon_control_sock="${AH_DAEMON_CONTROL_SOCK:-}"
 _inherited_webui_pid_file="${AH_WEBUI_PID_FILE:-}"
 _inherited_socket_dir="${AH_SOCKET_DIR:-}"
 _inherited_chroot_staging="${AH_SANDBOX_CHROOT_STAGING:-}"
+_inherited_managed_config="${AH_MANAGED_CONFIG:-}"
 
 # ── Ambient Agent Harbor identity the suite must not inherit ─────────────
 # Two classes of `AH_*` variable reach a developer's shell without naming the
@@ -770,6 +775,23 @@ if [[ -n "${_wt_root:-}" ]]; then
   export XDG_CACHE_HOME="${AH_TEST_XDG_CACHE_HOME:-$AH_TEST_TMPDIR/xdg-cache}"
   export XDG_DATA_HOME="${AH_TEST_XDG_DATA_HOME:-$AH_TEST_TMPDIR/xdg-data}"
   export XDG_STATE_HOME="${AH_TEST_XDG_STATE_HOME:-$AH_TEST_TMPDIR/xdg-state}"
+  # The managed configuration layer (specs/Configuration.md § "The managed
+  # layer"), which neither `AH_HOME` nor `HOME` moves either: with
+  # `AH_MANAGED_CONFIG` unset, every `ah` a test starts loads the host's
+  # per-account file beside the system file (`/etc/agent-harbor/users/
+  # <account>.toml`). A NixOS fleet host's file declares a real server with an
+  # API key and `enroll = true`, and test daemons signed in to it and asked to
+  # enroll. A named file that does not exist is no layer and no error, so the
+  # run names one in its own temp root that nothing creates. A value the
+  # caller set is kept (a test that wants a managed layer names its own file
+  # on the child it starts); one an enclosing run exported is replaced, like
+  # the paths above. A test of the default per-account derivation unsets the
+  # variable itself and points the system file into a temporary tree.
+  if [[ -z "${AH_MANAGED_CONFIG:-}" ||
+    (-n "$_inherited_suite_run_id" && -n "$_inherited_test_tmpdir" &&
+    "$_inherited_managed_config" == "$_inherited_test_tmpdir/no-managed-config.toml") ]]; then
+    export AH_MANAGED_CONFIG="$AH_TEST_TMPDIR/no-managed-config.toml"
+  fi
   # Windows keeps per-user state under `%LOCALAPPDATA%` and `%APPDATA%`, which
   # `AH_HOME` and the XDG variables do not move: the shared AgentHarborFS mount
   # (`%LOCALAPPDATA%\AgentHarbor\agentharborfs`, served by a host that outlives
@@ -843,6 +865,7 @@ if [[ -n "${_wt_root:-}" ]]; then
   echo "XDG_CACHE_HOME=$XDG_CACHE_HOME"
   echo "XDG_DATA_HOME=$XDG_DATA_HOME"
   echo "XDG_STATE_HOME=$XDG_STATE_HOME"
+  echo "AH_MANAGED_CONFIG=$AH_MANAGED_CONFIG"
   if ((_is_windows)); then
     echo "LOCALAPPDATA=$LOCALAPPDATA"
     echo "APPDATA=$APPDATA"
