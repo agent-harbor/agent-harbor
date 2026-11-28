@@ -1438,3 +1438,48 @@
    naming the same fingerprint. Nobody has yet established which envelope
    version the catalog is published at, nor which =repro= builds can read it;
    that measurement is the next step and was deliberately not attempted here.
+
+* 2026-11-27/28: the dev environment no longer materializes within 75 minutes at all
+
+** Measured
+   - =windows-update-tests.yml= run 46052446933, job "Windows updater | MSI
+     update end to end" (BPP-M2u), setup-dev-env@ee79cca, repro v0.2.10,
+     =[self-hosted, windows, x64]=. Everything before the witness took 9
+     minutes (sibling clones 6.2 min, the repro CLI 2.3 min). The step
+     "Verify Reprobuild development-environment execution" (the =repro exec=
+     witness, which materializes the whole =repro.nim= dev env) started at
+     20:06:30 and printed nothing until the step's 75-minute limit cancelled
+     it at 21:12:32: more than 66 minutes of silent materialization, against
+     the 22 to 45 minutes measured above in October.
+   - =ci.yml= run 46100235274 (promotion branch agents-to-dev-2026-10-29):
+     "Rust tests | windows-x64" ended at its 90-minute limit and "Build
+     Electron Windows packages" at 75, both inside the same step.
+   - In the same run, the job "Windows updater | verdict parity", which
+     installs no dev env, finished in 29 minutes.
+
+** Why it is not worked around in BPP-M2u
+   The e2e job needs only Rust, Node, Python and electron-builder's own WiX,
+   so it could run without the dev env, as the verdict-parity job does. But
+   policies/ci-shared-dev-env.md (metacraft-dev-guidelines, the "Hard rule"
+   and § Forbidden patterns 3) forbids a CI job from installing its own
+   toolchain: CI only materializes the dev env. The verdict-parity job's
+   rustup step is the same violation, copied from
+   =reproos-provider-windows.yml=, and should go through the dev env too once
+   it materializes in time. No timeout was raised.
+
+** Where the fix lives, and the owner
+   The cause is the one this file named on 2026-10-10: every ephemeral Windows
+   runner materializes the dev env from nothing, because nothing is
+   substituted. setup-dev-env runs substitute-only from
+   =repro-cache.metacraft-labs.com= by default (action.yml, "Configure
+   reprobuild binary-cache publishing"), but the cache has no Windows
+   records to serve: =cache-substitution-windows= has never passed, and its
+   blockers are open in
+   [[file:../milestones/Reprobuild-Dev-Environment.milestones.org][Reprobuild Dev Environment]]
+   M8, Outstanding Tasks (the =REPRO_PUBLISH_KEY=/=REPRO_PUBLISH_CERT=
+   secrets, a published release, and the =node-build= strong-key
+   disagreement). Owner: the Reprobuild Dev Environment plan (M8), with
+   metacraft-github-actions' setup-dev-env for the tool-store cache input
+   proposed above. Until then no Windows job that uses the dev env reaches
+   its test step, BPP-M2u's =windows_msi_update_e2e= included (it passes
+   13 of 13 cases when run by hand on win-ci-bare-001).
