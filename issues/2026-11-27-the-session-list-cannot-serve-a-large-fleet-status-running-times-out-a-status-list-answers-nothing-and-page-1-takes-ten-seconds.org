@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open -- measured on one daemon; root causes not determined
+  :status: in_progress -- defect 2 fixed (9f4a65e490); defects 1 and 3 do not reproduce on current agents with local data; total is unstable
   :recorded: 2026-11-27
   :observed_in: home-pc, the per-user daemon (ah 0.6.17-dev, release channel), about 25,000 sessions; measured by ctf-live via the ctf-proto manager (Note 401)
   :area: crates/ah-rest-server/src/handlers/sessions.rs (list handler, =recent_events=), crates/ah-rest-server/src/services.rs (=list_sessions=), the session store's =list_sessions= filter
@@ -75,3 +75,40 @@
   not ended, so it shows only the newest page; long-running sessions older
   than that page, the ones an operator most wants to open, are missing
   from its list until this is fixed.
+
+* Measured on current agents (FES-M2 driver, 2026-11-29; manager Note 581)
+
+  A consistent copy of home-pc's daemon data, taken with SQLite's online
+  backup API, plus its recordings (463 session rows, about 5,400 legacy
+  recordings, 4.2 GB) was served by an isolated daemon built from current
+  =agents= (ed335158fe tree): loopback only, its own empty home, no server
+  catalog, so no fleet sessions were merged. The copy was deleted after the
+  measurement. One request at a time, cold then warm:
+
+  | Request                     | Cold   | Warm   | Answer             |
+  |-----------------------------+--------+--------+--------------------|
+  | =?perPage=50&page=1=        | 0.22 s | 0.09 s | =total= 463        |
+  | =?perPage=200&page=1=       | 0.32 s | 0.31 s | =total= 888        |
+  | =?perPage=200&page=20=      | 0.46 s | 0.46 s | 0 items, =total= 1088 |
+  | =?status=running=           | 0.03 s | 0.04 s | 40                 |
+  | =?status=completed=         | 0.38 s | 0.38 s | 195                |
+  | =?status=running,queued=    | 0.03 s | 0.03 s | 40                 |
+  | =?status=bogus=             | 0.01 s | 0.00 s | 400                |
+
+  - *Defect 1* (=status=running= hangs) does not reproduce. Current code
+    answers active-status lists from the roster of active sessions (HHP-M3,
+    b44489f034, 2026-11-26), which the measured release 0.6.17 build of
+    2026-11-25 predates.
+  - *Defect 2* (a status list answers nothing) is fixed by 9f4a65e490: a
+    list matches any of its statuses, and an unknown status answers =400=.
+  - *Defect 3* (page 1 takes ten seconds) does not reproduce with local
+    data: page 1 answers in a fraction of a second. The 25,000-session lists
+    were measured on daemons that merge a hub's fleet sessions into the list
+    (=append_fleet_sessions=). This copy had no fleet, so a slow page 1 there
+    may come from the merge, or from the old build. Re-measure on a current
+    daemon with its fleet before closing.
+  - *New: =total= is not stable.* The same unfiltered list reports =total=
+    463 at =perPage=50=, 888 at =perPage=200=, and 1088 when asked for page
+    20, which then returns no items. Legacy recordings look to be counted
+    only as far as each request's prefix reads, so a client cannot trust
+    =total= to size the list or to find the last page.
