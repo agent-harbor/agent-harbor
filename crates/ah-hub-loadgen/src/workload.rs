@@ -655,6 +655,14 @@ pub fn effective_wrappers(hub: &Hub, args: &Args) -> (usize, usize) {
 }
 
 /// Run the workload: warm up, then measure for the configured duration.
+/// Whether a run measures from its clients' very first requests: with no
+/// warm-up, the measuring window opens before any client task is spawned, so
+/// the startup batch (every client opening at once) is always measured.
+/// With a warm-up, it opens after the warm-up, as before.
+fn measures_from_the_first_request(warmup_secs: u64) -> bool {
+    warmup_secs == 0
+}
+
 pub async fn run(hub: Arc<Hub>, plan: Plan, args: &Args) -> Result<Outcome> {
     let recorder = Arc::new(Recorder::default());
     let stop = Arc::new(AtomicBool::new(false));
@@ -679,6 +687,19 @@ pub async fn run(hub: Arc<Hub>, plan: Plan, args: &Args) -> Result<Outcome> {
         // Seeding wrote at most this many frames per session.
         0
     };
+
+    // With no warm-up (the restart-shaped runs), the window opens BEFORE any
+    // client task is spawned. The clients' first requests (every card,
+    // follower and poller opening at once, as every WebUI reconnects after a
+    // production restart) are the number those runs exist to measure.
+    // Opening it after the spawns, as a warm-up run does, made their
+    // inclusion a scheduling race: a run whose startup batch called
+    // `begin()` first measured only the later reopens and looked fast.
+    let early = measures_from_the_first_request(args.warmup_secs).then(|| {
+        let proc_start = args.hub_pid.and_then(proc_sample::sample);
+        recorder.open_window();
+        (proc_start, Instant::now())
+    });
 
     // Ingest: Poisson batches at the aggregate rate.
     let per_session_rate = args.ingest_bytes_per_sec as f64 / appending.len() as f64;
@@ -986,11 +1007,19 @@ pub async fn run(hub: Arc<Hub>, plan: Plan, args: &Args) -> Result<Outcome> {
         });
     }
 
-    crate::progress(&format!("warming up for {} s", args.warmup_secs));
-    tokio::time::sleep(Duration::from_secs(args.warmup_secs)).await;
-    let proc_start = args.hub_pid.and_then(proc_sample::sample);
-    recorder.open_window();
-    let started = Instant::now();
+    let (proc_start, started) = match early {
+        Some(opened) => {
+            crate::progress("warming up for 0 s (measuring from the clients' first requests)");
+            opened
+        }
+        None => {
+            crate::progress(&format!("warming up for {} s", args.warmup_secs));
+            tokio::time::sleep(Duration::from_secs(args.warmup_secs)).await;
+            let proc_start = args.hub_pid.and_then(proc_sample::sample);
+            recorder.open_window();
+            (proc_start, Instant::now())
+        }
+    };
     crate::progress(&format!("measuring for {} s", args.duration_secs));
     let mut max_rss_kb = proc_start.map(|s| s.rss_kb).unwrap_or(0);
     while started.elapsed() < Duration::from_secs(args.duration_secs) {
@@ -1389,6 +1418,30 @@ fn markers(event: &[u8]) -> Vec<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_without_warm_up_measures_from_the_first_request() {
+        assert!(measures_from_the_first_request(0));
+        assert!(!measures_from_the_first_request(30));
+    }
+
+    /// The race the restart runs had: a request begun before the window
+    /// opens is not measured. So with no warm-up the window must already be
+    /// open when the clients start, or their startup batch drops out.
+    #[test]
+    fn a_request_begun_before_the_window_opens_is_not_measured() {
+        let recorder = Recorder::default();
+        let early = recorder.begin(target::WATCH_FIRST_FRAME);
+        recorder.open_window();
+        let late = recorder.begin(target::WATCH_FIRST_FRAME);
+        recorder.finish(early, true);
+        recorder.finish(late, true);
+        let samples = recorder.samples.lock().expect("samples lock");
+        assert_eq!(
+            samples.get(target::WATCH_FIRST_FRAME).map(Vec::len),
+            Some(1)
+        );
+    }
 
     #[test]
     fn a_timed_out_request_is_timed_and_counted_apart_from_errors() {
