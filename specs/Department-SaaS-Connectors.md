@@ -2268,7 +2268,7 @@ the WebUI's credentials prove the local owner, below). It is specified and
 built so that the proposal path and the grantee resolver cannot disagree about
 who a principal is once a proposal-serving server authenticates principals.
 _(Amended in M7b, decision J (a), approved 2026-11-27 by operator, relayed by
-fm-mgr; this text is agent-proposed, approval pending.)_
+fm-mgr; this text approved 2026-11-28 by operator, relayed by fm-mgr.)_
 
 **The WebUI decides as the local owner.** On a single-user server the
 person's GUI token is a second proof of the local owner, beside the approver
