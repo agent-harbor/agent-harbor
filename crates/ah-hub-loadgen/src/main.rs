@@ -156,11 +156,26 @@ pub struct Args {
     /// only, each `event_idx` equal to its frame sequence, gapless. That is
     /// production's shape. `in-vm` interleaves PTY data records with the agent
     /// events in one frame sequence, as an in-VM session's recording does, so
-    /// the agent events' `event_idx` skip numbers. `in-vm` stays the default
-    /// until the CI gate's baseline is re-recorded with `daemon`: changing the
-    /// default changes the gate's workload.
-    #[arg(long, value_enum, default_value_t = UploadShape::InVm)]
+    /// the agent events' `event_idx` skip numbers. `daemon` is the default
+    /// since the CI gate stored its first baseline with it (2026-11-26); the
+    /// report's workload records the shape, and the gate compares only runs
+    /// of the same workload.
+    #[arg(long, value_enum, default_value_t = UploadShape::Daemon)]
     pub upload_shape: UploadShape,
+
+    /// When the wrappers poll `GET /account-limits`, which matters most in
+    /// the restart-shaped scenario (no warm-up, a fresh hub). `spread` (the
+    /// default, unchanged since R4) staggers the first polls evenly over
+    /// 30 s, then polls every 30 s. `burst` is production's client before
+    /// RA-M11: every wrapper polls within the first second after the hub
+    /// comes up, then every 30 s, with no backoff on errors (the post-restart
+    /// herd). `ra-m11` is RA-M11's client herd control: the first poll after
+    /// U[0, 30 s], then U[24, 36 s] after a success, and after a 5xx, 429,
+    /// timeout or connect error max(U[24, 36], Retry-After + U[0, step]) with
+    /// the step 30, 60, 120 s (reset by a success); after another 4xx
+    /// max(U[24, 36], Retry-After). Retry-After is capped at 600 s.
+    #[arg(long, value_enum, default_value_t = WrapperHerd::Spread)]
+    pub wrapper_herd: WrapperHerd,
 
     /// Prefix of the seeded session ids, so a seeded hub can be reused.
     #[arg(long, default_value = "hpb")]
@@ -234,6 +249,29 @@ async fn main() -> Result<()> {
 /// stderr is its progress log; it has no tracing subscriber of its own.
 pub fn progress(line: &str) {
     let _ = writeln!(std::io::stderr().lock(), "{line}");
+}
+
+/// See [`Args::wrapper_herd`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum WrapperHerd {
+    /// First polls staggered evenly over 30 s, then every 30 s.
+    Spread,
+    /// Every first poll within 1 s, then every 30 s, no backoff.
+    Burst,
+    /// RA-M11's jitter and backoff.
+    #[value(name = "ra-m11")]
+    RaM11,
+}
+
+impl WrapperHerd {
+    /// The name the CLI and the report use.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Spread => "spread",
+            Self::Burst => "burst",
+            Self::RaM11 => "ra-m11",
+        }
+    }
 }
 
 /// See [`Args::upload_shape`].

@@ -4114,7 +4114,15 @@ fn check_release_workflow() {
         "read-only token"
     );
     // The live (non-comment) text: comments name some of the banned words.
-    let live: Vec<&str> = text.lines().filter(|l| !l.trim_start().starts_with('#')).collect();
+    // The attach job (decision H, approved 2026-11-26 by operator, relayed by
+    // fm-mgr) is the one job allowed to write a release; everything before it is
+    // held to "nothing writes anything" and the job itself is pinned below.
+    let (before_attach, attach_text) = text
+        .split_once("\n  attach-release-checksums:")
+        .expect("the attach job is the last job of the workflow");
+    let live_all: Vec<&str> = text.lines().filter(|l| !l.trim_start().starts_with('#')).collect();
+    let live: Vec<&str> =
+        before_attach.lines().filter(|l| !l.trim_start().starts_with('#')).collect();
     for banned in [
         "id-token",
         "gh release",
@@ -4125,8 +4133,7 @@ fn check_release_workflow() {
         "az ",
         "hcloud ",
         "packer build",
-        // Nothing may write a GitHub Release: the SHA256SUMS are a workflow
-        // artifact of the tag run (spec question H, reading (a)).
+        // Nothing but the attach job may write a GitHub Release.
         "softprops",
         "create-release",
         "upload-release-asset",
@@ -4194,9 +4201,9 @@ fn check_release_workflow() {
         found
     }
     assert_eq!(
-        secrets_in(&live.join("\n")),
+        secrets_in(&live_all.join("\n")),
         allowed_secrets,
-        "the workflow's secrets are exactly the allow-list"
+        "the workflow's secrets are exactly the allow-list (the attach job holds none)"
     );
     assert!(
         !live.iter().any(|l| l.contains("secrets[")
@@ -4215,6 +4222,7 @@ fn check_release_workflow() {
         BTreeSet::from([
             "artifacts".to_string(),
             "image-plan".to_string(),
+            "attach-release-checksums".to_string(),
             "oss-hub-images".to_string(),
             "release-ref-check".to_string()
         ])
@@ -4222,7 +4230,7 @@ fn check_release_workflow() {
     for (name, job) in jobs {
         let name = str_of(name);
         let job_text = serde_yaml::to_string(job).unwrap();
-        if name != "oss-hub-images" {
+        if name != "oss-hub-images" && name != "attach-release-checksums" {
             assert!(
                 secrets_in(&job_text).is_empty(),
                 "{name} references a secret"
@@ -4236,6 +4244,95 @@ fn check_release_workflow() {
             );
             assert!(job["timeout-minutes"].as_u64().unwrap() <= 10);
             assert!(job.get("permissions").is_none());
+        }
+    }
+    // THE ATTACH JOB (decision H): the only writer of a release. It holds
+    // `contents: write` and nothing else: no secret (so no attic token and no
+    // provider credential), no checkout, no build; it runs on release-tag
+    // pushes only, after the two jobs whose artifacts it uploads, and it only
+    // ever uploads (never creates, edits or deletes a release or an asset).
+    let attach = &jobs["attach-release-checksums"];
+    let perms = attach["permissions"]
+        .as_mapping()
+        .expect("the attach job sets its own permissions");
+    assert_eq!(
+        perms.len(),
+        1,
+        "the attach job has exactly one permission: {perms:?}"
+    );
+    assert_eq!(str_of(&attach["permissions"]["contents"]), "write");
+    assert!(
+        secrets_in(&serde_yaml::to_string(attach).unwrap()).is_empty()
+            && !attach_text.contains("secrets."),
+        "the attach job references no secret"
+    );
+    let attach_live: Vec<&str> =
+        attach_text.lines().filter(|l| !l.trim_start().starts_with('#')).collect();
+    for banned in [
+        "ATTIC",
+        "CI_TOKEN_PROVIDER",
+        "actions/checkout",
+        "create-github-app-token",
+        "nix ",
+        "AWS_",
+        "AZURE_",
+        "GOOGLE_",
+        "HCLOUD",
+        "HETZNER_",
+        "DIGITALOCEAN_",
+        "OCI_",
+        "MARKETPLACE",
+        "gh release create",
+        "gh release edit",
+        "gh release delete",
+        "gh release delete-asset",
+        "gh api",
+        "git push",
+        "softprops",
+        "action-gh-release",
+        "id-token",
+        "write-all",
+    ] {
+        assert!(
+            !attach_live.iter().any(|l| l.contains(banned)),
+            "the attach job contains {banned:?}"
+        );
+    }
+    assert!(
+        attach_live.iter().any(|l| l.contains("gh release upload")),
+        "the attach job uploads with `gh release upload`"
+    );
+    assert_eq!(
+        str_of(&attach["env"]["GH_TOKEN"]),
+        "${{ github.token }}",
+        "the upload authenticates with the run's own token, narrowed by the job's permissions"
+    );
+    let attach_cond = str_of(&attach["if"]);
+    assert!(
+        attach_cond.contains("github.event_name == 'push'")
+            && attach_cond.contains("startsWith(github.ref, 'refs/tags/v')")
+            && !attach_cond.contains("||"),
+        "the attach job runs on release-tag pushes only: {attach_cond}"
+    );
+    let needs: BTreeSet<String> =
+        attach["needs"].as_sequence().unwrap().iter().map(str_of).collect();
+    assert_eq!(
+        needs,
+        BTreeSet::from(["artifacts".to_string(), "oss-hub-images".to_string()])
+    );
+    let attach_runs_on: Vec<String> =
+        attach["runs-on"].as_sequence().unwrap().iter().map(str_of).collect();
+    assert_eq!(attach_runs_on, ["self-hosted", "linux", "x64"]);
+    assert!(attach["timeout-minutes"].as_u64().unwrap() <= 30);
+    // The image job stays on the read-only allow-list (checked below), and no
+    // other job may carry a write permission.
+    for (name, job) in jobs {
+        if str_of(name) != "attach-release-checksums" {
+            assert!(
+                !serde_yaml::to_string(job).unwrap().contains("write"),
+                "{} names a write permission",
+                str_of(name)
+            );
         }
     }
     // THE IMAGE JOB (spec: Release Pipeline & Documentation, amended

@@ -239,27 +239,38 @@ impl StartedUnit {
     /// `Result`, `ExecMainStatus`), for the error that reports a daemon that
     /// died; empty once the manager has collected the unit.
     pub fn end_state(&self) -> String {
-        use ah_process_output::ReliableOutput as _;
-        let output = std::process::Command::new("systemctl")
-            .args([
-                "--user",
-                "show",
-                "--property=ActiveState",
-                "--property=Result",
-                "--property=ExecMainStatus",
-            ])
-            .arg(format!("{}.service", self.unit))
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .reliable_output();
-        match output {
-            Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .collect::<Vec<_>>()
-                .join(" "),
-            _ => String::new(),
+        // `systemctl --user` is the Linux user manager, and `ah-process-output`
+        // is a Unix-only dependency of this crate (Cargo.toml): the module is
+        // built on every platform, so the call is Unix-only too, and elsewhere
+        // there is no unit to ask (release dry run 45768959783, Windows x64).
+        #[cfg(unix)]
+        {
+            use ah_process_output::ReliableOutput as _;
+            let output = std::process::Command::new("systemctl")
+                .args([
+                    "--user",
+                    "show",
+                    "--property=ActiveState",
+                    "--property=Result",
+                    "--property=ExecMainStatus",
+                ])
+                .arg(format!("{}.service", self.unit))
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .reliable_output();
+            match output {
+                Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                _ => String::new(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            String::new()
         }
     }
 }

@@ -1,0 +1,86 @@
+{
+  "_comment": "Cross-surface parity fixture for the prevented-halts metric (specs/Prevented-Halts-Metric.md PHM-AREQ1). WRITTEN BY crates/ah-tui/tests/prevented_halts_published.rs (test_prevented_halts_tui_and_webui_show_the_same_count_for_one_recorded_session); READ BY that test and by webui/app/src/viewmodel/__tests__/prevented-halts-cross-surface-parity.test.ts. Regenerate with AH_UPDATE_PREVENTED_HALTS_FIXTURE=1 on the Rust test; do not hand-edit.",
+  "publication": {
+    "count": 5,
+    "timestamp": 20,
+    "type": "prevented_halts"
+  },
+  "recordedEvents": [
+    {
+      "accountRotatedTo": "acct-b",
+      "provider": "anthropic",
+      "timestamp": 10,
+      "triggerStatus": 401,
+      "type": "proxy_credential_rotated",
+      "upstreamRequestId": "req-1"
+    },
+    {
+      "accountRotatedTo": "acct-b",
+      "provider": "anthropic",
+      "timestamp": 11,
+      "triggerStatus": 401,
+      "type": "proxy_credential_rotated",
+      "upstreamRequestId": "req-1"
+    },
+    {
+      "attempts": 1,
+      "cumulativeWaitMs": 1000,
+      "timestamp": 12,
+      "type": "proxy_rate_limit_absorbed",
+      "upstreamRequestId": "req-2"
+    },
+    {
+      "attempts": 2,
+      "cumulativeWaitMs": 2000,
+      "timestamp": 13,
+      "type": "proxy_rate_limit_absorbed",
+      "upstreamRequestId": "req-2"
+    },
+    {
+      "campaignId": "camp-1",
+      "restartSeq": 1,
+      "timestamp": 14,
+      "type": "dispatcher_restarted"
+    },
+    {
+      "campaignId": "camp-1",
+      "restartSeq": 1,
+      "timestamp": 15,
+      "type": "dispatcher_restarted"
+    },
+    {
+      "interventionId": "iv-1",
+      "stallType": "interactive",
+      "timestamp": 16,
+      "type": "anti_halting_resume_confirmed"
+    },
+    {
+      "interventionId": "iv-1",
+      "stallType": "interactive",
+      "timestamp": 17,
+      "type": "anti_halting_resume_confirmed"
+    },
+    {
+      "deliverer": "manager",
+      "timestamp": 18,
+      "type": "session_resumed"
+    },
+    {
+      "deliverer": "manager",
+      "timestamp": 18,
+      "type": "session_resumed"
+    },
+    {
+      "deliverer": "human",
+      "timestamp": 19,
+      "type": "session_resumed"
+    },
+    {
+      "status": "running",
+      "timestamp": 20,
+      "type": "status"
+    }
+  ],
+  "sessionId": "sess-parity-1",
+  "tuiHaltsLabel": "5 halts prevented"
+}

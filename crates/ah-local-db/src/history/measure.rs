@@ -634,6 +634,10 @@ async fn measure_postgres(
         "REINDEX TABLE history_index_words",
         "VACUUM ANALYZE conversations",
         "VACUUM ANALYZE history_index_words",
+        // The segment rows' statistics, which the planner of the bounded
+        // candidate lookup reads (`pg_session_index::recent_candidates`), as
+        // autovacuum keeps them on a server.
+        "VACUUM ANALYZE history_index_segments",
     ] {
         sqlx::query(statement).execute(&mut *conn).await?;
     }

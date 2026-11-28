@@ -1178,12 +1178,12 @@ enum Commands {
         /// `AH_ACCOUNT_LIMITS_INGEST_URL` and `AH_ACCOUNT_LIMITS_INGEST_TOKEN`
         /// (never from the command line) and removed from the agent's
         /// environment. Requires `--account-limits-device-id` and
-        /// `--account-limits-agent`; excludes `--account-limits-database`.
+        /// `--account-limits-agent`. With `--account-limits-database` as well (a
+        /// launch on the host whose daemon answers), the observations go through
+        /// the ingest route and the database is only read, through one
+        /// read-only connection.
         /// Without the two variables nothing is recorded.
-        #[arg(
-            long = "account-limits-ingest",
-            conflicts_with = "account_limits_database"
-        )]
+        #[arg(long = "account-limits-ingest")]
         account_limits_ingest: bool,
 
         /// Collection mode for `AGENT` (`claude`, `codex` or `gemini`;
@@ -2199,14 +2199,11 @@ fn run_cold_cache_ledger_report(
     json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use llm_api_proxy::cold_cache_loss::{
-        COLD_CACHE_LEDGER_FILE, CacheLifetimeTable, REPORT_LOOKBACK_TURNS, TURN_CLASSES,
-        report_ledger,
+        CacheLifetimeTable, REPORT_LOOKBACK_TURNS, TURN_CLASSES, report_state_dir,
     };
-    let path = state_dir.join(COLD_CACHE_LEDGER_FILE);
-    let file = std::fs::File::open(&path)
-        .map_err(|error| format!("open the cold-cache ledger {}: {error}", path.display()))?;
-    let report = report_ledger(std::io::BufReader::new(file), CacheLifetimeTable::default())
-        .map_err(|error| format!("cold-cache ledger {}: {error:#}", path.display()))?;
+    let path = state_dir;
+    let report = report_state_dir(state_dir, CacheLifetimeTable::default())
+        .map_err(|error| format!("cold-cache ledger in {}: {error:#}", state_dir.display()))?;
     // The report is the command's output, not a log line: it is written to
     // stdout through `std::io::Write` (specs/Logging-Guidelines.md, "A failed
     // write to stdout or stderr is not a panic").
@@ -2219,10 +2216,13 @@ fn run_cold_cache_ledger_report(
         let count = |counts: &std::collections::BTreeMap<&str, u64>, class: &str| {
             counts.get(class).copied().unwrap_or_default()
         };
-        writeln!(text, "ledger: {}", path.display())?;
+        writeln!(text, "state directory: {}", path.display())?;
+        if let Some(last) = report.checkpoint_last_seq {
+            writeln!(text, "checkpoint: entries up to {last}")?;
+        }
         writeln!(
             text,
-            "entries: {}  sessions: {}",
+            "entries on disk: {}  sessions: {}",
             report.entries, report.sessions
         )?;
         writeln!(text, "turns by class:")?;
@@ -3054,8 +3054,8 @@ fn build_account_limit_recorder_with_env(
     Box<dyn std::error::Error>,
 > {
     use llm_api_proxy::account_limits::{
-        AccountLimitRecorder, AccountLimitSink, DaemonDatabaseSink, INGEST_BUFFER_CAPACITY,
-        IngestBufferSink,
+        AccountLimitRecorder, AccountLimitSink, DaemonDatabaseSink, DaemonIngestSink,
+        INGEST_BUFFER_CAPACITY, IngestBufferSink,
     };
     let invalid = |message: String| -> Box<dyn std::error::Error> {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, message).into()
@@ -3076,46 +3076,63 @@ fn build_account_limit_recorder_with_env(
             ));
         }
     };
-    if args.account_limits_database.is_some() && args.account_limits_ingest {
-        return Err(invalid(
-            "--account-limits-database and --account-limits-ingest exclude each other".to_string(),
-        ));
-    }
     let agent: ah_domain_types::AgentSoftware = agent
         .parse()
         .map_err(|_| invalid(format!("unknown --account-limits-agent '{agent}'")))?;
     if device_id.trim().is_empty() {
         return Err(invalid("--account-limits-device-id is empty".to_string()));
     }
-    let sink: std::sync::Arc<dyn AccountLimitSink> = match &args.account_limits_database {
-        Some(database) => std::sync::Arc::new(DaemonDatabaseSink::new(
+    // The ingest coordinates of a launch whose daemon answered (the session
+    // listener's URL and the token), when this wrapper was given an ingest sink
+    // and they are usable.
+    let ingest = if args.account_limits_ingest {
+        let url = env(ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_URL_ENV);
+        let token = env(ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_TOKEN_ENV);
+        match (url, token) {
+            (Some(url), Some(token)) => {
+                match IngestBufferSink::new(&url, token, INGEST_BUFFER_CAPACITY) {
+                    Ok(sink) => Some(sink),
+                    Err(error) => {
+                        tracing::debug!(
+                            error = %format!("{error:#}"),
+                            "account limits: the ingest coordinates are unusable"
+                        );
+                        None
+                    }
+                }
+            }
+            _ => {
+                tracing::debug!(
+                    "account limits: --account-limits-ingest without the session listener's \
+                     coordinates in the environment"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let sink: std::sync::Arc<dyn AccountLimitSink> = match (&args.account_limits_database, ingest) {
+        // RA-M1b S3: a launch on the host whose daemon answered. The daemon
+        // commits the observations; the proxy only reads the cached windows,
+        // through one read-only connection.
+        (Some(database), Some(ingest)) => std::sync::Arc::new(DaemonIngestSink::new(
+            ingest,
             database.clone(),
             ah_local_db::DEFAULT_TENANT_ID.to_string(),
         )),
-        None => {
-            // Sink (b): a launch whose sandbox reaches no session listener
-            // hands over no coordinates, and the session simply records
-            // nothing; the agent's launch never fails over it.
-            let url = env(ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_URL_ENV);
-            let token = env(ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_TOKEN_ENV);
-            let (Some(url), Some(token)) = (url, token) else {
-                tracing::debug!(
-                    "account limits: --account-limits-ingest without the session listener's \
-                     coordinates in the environment; recording nothing"
-                );
-                return Ok(None);
-            };
-            match IngestBufferSink::new(&url, token, INGEST_BUFFER_CAPACITY) {
-                Ok(sink) => std::sync::Arc::new(sink),
-                Err(error) => {
-                    tracing::debug!(
-                        error = %format!("{error:#}"),
-                        "account limits: the ingest coordinates are unusable; recording nothing"
-                    );
-                    return Ok(None);
-                }
-            }
-        }
+        // Sink (a): the daemon database, written directly. The launch gave no
+        // ingest coordinates (no daemon answered, or an old one), or they are
+        // unusable.
+        (Some(database), None) => std::sync::Arc::new(DaemonDatabaseSink::new(
+            database.clone(),
+            ah_local_db::DEFAULT_TENANT_ID.to_string(),
+        )),
+        // Sink (b): a launch whose sandbox reaches no session listener hands
+        // over no coordinates, and the session simply records nothing; the
+        // agent's launch never fails over it.
+        (None, Some(ingest)) => std::sync::Arc::new(ingest),
+        (None, None) => return Ok(None),
     };
     let recorder = AccountLimitRecorder::new(sink, agent, device_id.trim().to_string());
     // AL22: a wrapper on the host (sink (a)) reports breakage over the
@@ -4605,9 +4622,10 @@ async fn run_raw_tls_mitm_launch(
     // termination signals are passed on, the agent dies with this process,
     // and the exit code is the agent's (`ah_proc_contain::forward_signals`).
     // The command supervisor's tree-wide stop, which the agent is sent too,
-    // is not passed on: on macOS the launcher names that supervisor in
-    // `AH_TREE_SIGNAL_SENDER`, which this process reads and the agent, whose
-    // own launches run under no such supervisor, does not inherit.
+    // is not passed on: on macOS the launcher names that supervisor's record
+    // of its tree-wide stops in `AH_TREE_STOP_RECORD`, which this process
+    // reads and the agent, whose own launches run under no such supervisor,
+    // does not inherit.
     // The agent draws on the terminal this process shares with it: while it
     // runs, nothing of this process's goes to stderr (its log is a file,
     // `LogDestination`; ah-logging's own notices and a panic's message wait).
@@ -4615,10 +4633,10 @@ async fn run_raw_tls_mitm_launch(
     // notices kept until then go to the log file instead; a stop it outlives
     // leaves them for stderr (`llm_api_proxy::terminal_reservation`).
     // The supervisor this process runs under is not the agent's: it reads
-    // the name, the agent does not inherit it (see
-    // `ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV`).
+    // the record's name, the agent does not inherit it (see
+    // `ah_proc_contain::tree_stops::TREE_STOP_RECORD_ENV`).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    child.env_remove(ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV);
+    child.env_remove(ah_proc_contain::tree_stops::TREE_STOP_RECORD_ENV);
     let stderr_reservation = inherit_child_stdio.then(ah_logging::reserve_stderr);
     spawn_test_panic_trigger();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -6823,7 +6841,59 @@ fn build_amp_scenario_roles(
     };
 
     let Some(role_configs) = scenario.server.as_ref().and_then(|s| s.roles.as_ref()) else {
-        return Vec::new();
+        // Role-less pure-text scenarios (no tool calls, e.g. screen-parity
+        // markdown rendering scenarios) synthesize one default role from the
+        // untagged `llmResponse` turns so Amp renders the scripted assistant
+        // text instead of falling back to the tool-only default.
+        let has_tools = scenario.timeline.iter().any(|t| {
+            matches!(
+                &t.event,
+                TimelineEvent::AgentToolUse { .. } | TimelineEvent::AgentEdits { .. }
+            ) || matches!(
+                &t.event,
+                TimelineEvent::LlmResponse { llm_response, .. }
+                    if llm_response.iter().any(|el| matches!(
+                        el,
+                        ResponseElement::AgentToolUse { .. } | ResponseElement::AgentEdits { .. }
+                    ))
+            )
+        });
+        if has_tools {
+            return Vec::new();
+        }
+        let mut turns = Vec::new();
+        for tagged in &scenario.timeline {
+            if let TimelineEvent::LlmResponse { llm_response, .. } = &tagged.event {
+                let mut text = String::new();
+                for element in llm_response {
+                    if let ResponseElement::Assistant { assistant } = element {
+                        for step in assistant {
+                            if let ContentBlock::Text(chunk) = &step.content {
+                                if !text.is_empty() && !text.ends_with('\n') {
+                                    text.push('\n');
+                                }
+                                text.push_str(chunk);
+                            }
+                        }
+                    }
+                }
+                if !text.is_empty() {
+                    turns.push(AmpScenarioTurn {
+                        tools: Vec::new(),
+                        text,
+                    });
+                }
+            }
+        }
+        if turns.is_empty() {
+            return Vec::new();
+        }
+        return vec![AmpScenarioRole {
+            name: "default".to_string(),
+            prompt_contains: Vec::new(),
+            prompt_excludes: Vec::new(),
+            turns,
+        }];
     };
 
     let profiles = match &workspace_root {
@@ -13580,6 +13650,9 @@ timeline:
                 .expect("an unusable URL is no recording")
                 .is_none()
         );
+        // RA-M1b S3: both options name a launch on the host whose daemon
+        // answered. The observations go through the ingest route and the
+        // database is only read.
         assert!(
             Cli::try_parse_from([
                 "llm-api-proxy",
@@ -13595,9 +13668,26 @@ timeline:
                 "--",
                 "true",
             ])
-            .is_err(),
-            "the two sinks exclude each other"
+            .is_ok(),
+            "a host launch hands over the ingest route and the database to read"
         );
+        let host = AccountCacheCliArgs {
+            account_limits_database: Some(std::path::PathBuf::from("/tmp/daemon.sqlite")),
+            ..args.clone()
+        };
+        let routed = build_account_limit_recorder_with_env(&host, coordinates)
+            .expect("the host recorder builds")
+            .expect("a recorder");
+        let rendered = format!("{routed:?}");
+        assert!(rendered.contains("DaemonIngestSink"), "{rendered}");
+        assert!(!rendered.contains("invented-ingest-token"), "{rendered}");
+        // The fallback: no usable coordinates (no daemon answered at launch),
+        // so the proxy writes the database itself, as before.
+        let direct = build_account_limit_recorder_with_env(&host, |_| None)
+            .expect("the host recorder builds")
+            .expect("a recorder");
+        let rendered = format!("{direct:?}");
+        assert!(rendered.contains("DaemonDatabaseSink"), "{rendered}");
         assert!(
             build_account_limit_recorder_with_env(
                 &AccountCacheCliArgs {

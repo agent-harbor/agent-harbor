@@ -1,7 +1,7 @@
 ---
 title: Voice Channel
 status: Draft
-last_updated: 2026-11-26
+last_updated: 2026-11-27
 ---
 
 # Voice Channel
@@ -26,13 +26,15 @@ _Summary, Goals and Non-Goals: re-scoped to prepared calls, approved 2026-11-21 
 ## Non-Goals
 
 - Voice input outside a call (dictation, review narration, voice memos): see the voice-input specs named in the Summary and each surface's PRD.
-- Calls that open the microphone without the user answering. An urgent call rings; it never listens before the user answers.
-- Building a general-purpose voice assistant. Voice is a channel to Agent Harbor, not a standalone product.
-- Speaker identification or multi-speaker diarization (single-user assumption).
-  Verifying that the speaker is the one enrolled user
-  ([Voice enrollment](Voice-Activation.md#voice-enrollment)) is not speaker identification and is
-  in scope (MN-Q12, approved 2026-11-03 by Zahary Karadjov).
+- Calls that open the microphone without the user answering or asking. An urgent call rings; it never listens before the user answers. A voice app's `call` opens after the user's own verified trigger, which is the user asking ([Voice Apps](Voice-Apps.md)).
+- A built-in general-purpose voice assistant. What a voice session can do comes from the voice apps the user installs and the workspaces and tools they are given ([Voice Apps](Voice-Apps.md)); Agent Harbor ships the channel, not the assistant.
+- Multi-speaker diarization within a call. A call has one user. Telling enrolled household
+  members apart to gate a voice app's trigger is in scope
+  ([Voice Apps → Speaker Gating](Voice-Apps.md#speaker-gating)); it is a signal, never
+  authentication.
 - Voice-controlled IDE operations (voice is for communication, not for controlling the editor).
+
+_Non-Goals 2, 3 and 4 amended for voice apps, approved 2026-11-27 by Zahary Karadjov (voice-apps question 2, D5 and D6; relayed by voice-mgr)._
 
 ## Architecture
 
@@ -249,6 +251,22 @@ transport-neutral: adapters push WAV chunks into the session and consume
 adapters, and the desktop always-on listener should be thin bridges around this
 session rather than separate voice pipelines.
 
+**The call engine of the product's calls.** A call answered on the WebUI, the
+Agent Harbor app or the launcher runs on the **call engine**: the conductor of
+the voice prototypes, with the live talker and the thinking assistant
+(`PoC/voice-mode/conductor`, `talker`, `brain`), the pipeline the operator's
+calls were taken on. The hub reaches it at `[voice.call] engine_url`, one
+WebSocket per call. It asks the engine to prepare the call with its brief when
+the call starts ringing, relays the call's audio between the surface and the
+engine after the answer, and turns the engine's events into the call's event
+stream ([REST-Service/API.md](REST-Service/API.md#voice-input-tts-and-calls)).
+The surfaces never reach the engine directly. Converging the engine with
+`VoiceCallSession` (the Rust call core) is later work, and does not change the
+hub's routes. _Operator's blessing of 2026-11-27: "My experience with the voice
+calls so far is good enough, so I can officially bless them for inclusion in
+the product"; the engine: approved 2026-11-27 by Zahary Karadjov (call-surfaces
+question 1, D2; relayed by voice-mgr)._
+
 The REST server now exposes an HTTP chunk bridge for this contract:
 
 - `POST /api/v1/voice/calls` opens a persistent call session. The request selects
@@ -391,8 +409,18 @@ The prompt must contain:
     think it failed on the clippy step, but let me check." It hands the question on all the
     same, and if the finding differs it corrects itself: "I checked: it was the test step,
     not clippy."
-  - **When the brief gives no evidence**, only an acknowledgement: "Let me check that;
-    I'll come back to you."
+  - **When the brief gives no evidence**, only an acknowledgement in the caller's own voice: "Let me
+    check." or "Let me think about this." The call is one mind to the user: the live responder never
+    mentions a thinking assistant, another agent or handing a question on, and it tells a finding as
+    its own.
+
+  An acknowledgement that promises a check ("let me check", "let me think about this", "I'll come
+  back to you") is a promise the call keeps. The thinking assistant answers every such turn: with
+  what it found, or that it found nothing. When nothing comes back for it (no answer, no tool that
+  can find it, or a failure), the live responder says so in the same voice, for example "I couldn't
+  find that just now; let me come back to it after the call", and the question is recorded as open
+  in the call's verdict (How it ends). The implementation must test, on the staged call's fixtures,
+  that a promised check that finds nothing is followed up in speech and listed as open. _Approved 2026-11-26 by Zahary Karadjov (call-demo question 8, A, S3 (ii); relayed by voice-mgr)._
 
   When the brief's **Not known** names the question, saying so and handing it on ("That isn't
   known yet; let me check") is the tentative answer. It may add the brief's related Facts, marked
@@ -441,11 +469,19 @@ The prompt must contain:
 - A decision contract: when the user decides one of the brief's questions, or
   anything that changes work, the live responder asks for the read-back and
   records the decision only after the user's OK.
-- The live responder speaks first when the call opens. For an urgent call, the
-  first reply states why now in one sentence, in plain words, from the brief's **Why now**, and
-  offers to decline ("If this can wait, say later"). For an accepted call
-  request, it states the brief's Situation in one sentence, in plain words, and asks the first of
-  its Questions in plain words. Neither names an identifier. _Approved 2026-11-26 by Zahary Karadjov (call-demo question 5, S3 (iii); relayed by voice-mgr)._
+- The live responder speaks first, within about a second of the user answering or accepting, without
+  waiting for the user to speak. The first reply has this shape, in plain words and naming no
+  identifier:
+  1. who is calling and what about, from the brief's **In plain words** (or its Situation), with no
+     question in it;
+  2. why it matters: for an urgent call, why it cannot wait, from **Why now**;
+  3. the brief's first question;
+  4. for an urgent call, the offer to decline: "If this can wait, say later."
+
+  Speech from the user before the first reply has been heard, such as a "hello", does not cut it.
+  The user's words are answered after it. The implementation records the time from the answer to
+  the first audible sound of the reply, and tests on the staged call's fixtures that the opening
+  names its subject before it asks. _Approved 2026-11-26 by Zahary Karadjov (call-demo question 8, A2, S3 (iii); relayed by voice-mgr)._
 
 _The snapshot and delegation items: from the voice prototypes' findings (SP3 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov. The call brief, the decision contract and the urgent-call reply: approved 2026-11-21 by Zahary Karadjov. The responder speaking first, and the accepted call request's first reply: approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr, VUC-D1 G1)._
 
@@ -485,7 +521,11 @@ decision and why it matters rather than the identifiers behind it. It names a pu
 number, a commit hash or revision, a file name or path, a task, milestone or question id, a
 configuration key or a host name only when the user asked for that identifier. The live responder
 tells a finding as its own: the call is one mind to the user, and speech never refers to a thinking
-assistant or any other agent. The page may show each request to the assistant and its outcome as it
+assistant or any other agent. A voice app may declare characters
+([Voice Apps → Characters](Voice-Apps.md#characters)): each talker segment is then tagged with one
+character and spoken in its voice. The characters are voices of that one mind, and none of them
+refers to a thinking assistant or any agent either (approved 2026-11-27 by Zahary Karadjov,
+voice-apps question 2; relayed by voice-mgr). The page may show each request to the assistant and its outcome as it
 happens (asked, then a finding, nothing to add, or a failure, with how long it took). _Approved 2026-11-26 by Zahary Karadjov (call-demo question 5, S4; relayed by voice-mgr)._
 
 Assistants run as agent sessions that Agent Harbor starts through its ACP
@@ -624,6 +664,17 @@ The WebUI must expose:
   from background assistant findings.
 - Consent prompts for mutating interventions and for using page/channel/desktop
   context outside read-only summaries.
+- One ring per user, on every open tab and device, ended everywhere by the
+  first answer, decline, "Later" or "Text me instead"
+  ([WebUI-PRD.md → WCALL-AREQ2](WebUI-PRD.md#wcall-areq2-one-ring-per-user-the-first-answer-stops-it-everywhere-statusproposed)).
+- The verdict review after a call: Confirm, Edit or Discard; nothing is
+  relayed before Confirm
+  ([WebUI-PRD.md → WCALL-AREQ5](WebUI-PRD.md#wcall-areq5-after-the-call-the-verdict-is-reviewed-statusproposed)).
+- The inbox voice mode's toggle, "Inbox by voice", which starts and ends it
+  ([WebUI-PRD.md → WCALL-AREQ6](WebUI-PRD.md#wcall-areq6-inbox-by-voice-turns-the-inbox-voice-mode-on-and-off-statusproposed)).
+
+_The last three items: approved 2026-11-27 by Zahary Karadjov (call-surfaces
+question 1; relayed by voice-mgr)._
 
 Browser microphone capture must use secure contexts and explicit user
 permission as required by `getUserMedia`
@@ -862,6 +913,51 @@ call. The WebUI's call history lists urgent calls apart from call requests, with
 The defaults are in [Configuration](#configuration) (2 per hour, 4 per day, a 240-minute cooldown,
 a 45-second ring). The defaults are initial values, to be tuned from the call records.
 
+## The Inbox Voice Mode
+
+The user may enter an **inbox voice mode** on any voice surface, for example on a phone with
+headphones while away from a screen. While the mode is on, the Manager takes the user through
+pending inbox items one at a time, by inbox priority
+([Inbox Prioritization](Inbox-Prioritization.md)): for each, it states the item in plain words, discusses
+it, and asks for the decision. The user may skip an item, go back, or end at any time; turning the
+mode off ends it at once, mid-item included. Nothing else turns an inbox item into a call: no
+session or manager starts one on its own.
+
+**Briefs.** Each item's brief is written by the Manager the way it processes any inbox item, by an
+event fork seeded from its journal ([Manager Agent → FM-AREQ25](Manager-Agent.md)), into the
+template of [The call brief](#the-call-brief), plain words first. The brief for the next item is
+prepared while the current one is discussed, so moving on does not wait for it. A brief states
+when its snapshot of the item was taken; an item whose question or state changed since then is
+re-briefed before it is discussed.
+
+**The thinking assistant** for an item reads the item's session workspace from a read-only
+snapshot taken for the call, never the live workspace: no write access, no git operation or build,
+and none of the session's processes.
+
+**After the mode ends.** Each item's verdict (How it ends) is kept. Nothing is written to the
+Manager journal and nothing is relayed while the mode is on. After it ends, the user confirms
+the verdicts (all at once or one by one), and only then does the Manager relay each confirmed
+decision to its session through the session's owning manager, as an ordinary answer to its
+question, and journal it.
+
+**Between items** (the working design): each item gets a fresh live-responder conversation and a
+fresh thinking-assistant session. The new item opens with a short "so far" summary (the items done,
+their decisions, the open ones), so the call goes on rather than restarting; the thinking assistant
+may read the earlier items' full transcripts on demand but is not primed with them; and the next
+item's context (its brief and the summary) is prefilled while the current one is discussed.
+
+**Open question:** one long call through all the items against this reset per item. One long call is
+continuous but keeps earlier items in context, where their facts can leak into later answers. The
+reset keeps each item's facts apart at the cost of a seam. An experiment settles it: the same three
+real waiting items, with their managers' agreement, run both ways in random order, first on fixtures
+and then with the user, measuring cross-item leaks (facts of another item stated in this one), the
+seam (from the last word of one item to the first word of the next) and the user's 1-5 rating.
+
+**The phone surface:** the first one is the hub's WebUI on the phone, over the hub's HTTPS. No other
+spec covers a phone voice surface yet (an open issue).
+
+_Approved 2026-11-26 by Zahary Karadjov (call-demo question 8, B; relayed by voice-mgr)._
+
 ## Configuration
 
 ```toml
@@ -879,6 +975,7 @@ ring_timeout_s = 45                   # initial value; to be tuned from the call
 max_per_hour = 2                      # initial value
 max_per_day = 4                       # initial value
 cooldown_after_decline_min = 240      # initial value; Critical overrides
+engine_url = ""                       # the call engine's WebSocket, e.g. "ws://127.0.0.1:8790/engine"; empty: calls cannot be answered here
 ```
 
 Transcription and correction settings are in

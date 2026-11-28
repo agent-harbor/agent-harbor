@@ -40,4 +40,14 @@ for protocol in project-materializer.v1 cache-backend.v1; do
   done
 done
 
+# The fleet balance fixture snapshots are shared by the Rust contract test
+# (`crates/ah-rest-api-contract/tests/fleet_balance_fixtures.rs`, which also
+# checks the balance model's arithmetic) and the tray popup's Slint screenshot
+# tests; each one is a complete `GET /api/v1/fleet/balance` body.
+for fixture in fixtures/fleet-balance/snapshots/*.json; do
+  echo "Validating $fixture"
+  $AJV validate --spec=draft2020 --strict=false \
+    -s specs/Schemas/fleet-balance-snapshot.v1.schema.json -d "$fixture"
+done
+
 echo All schemas valid.

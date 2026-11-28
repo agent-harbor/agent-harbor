@@ -1,6 +1,6 @@
 # Latency bench for the talker + brain conductor
 
-<!-- cspell:ignore afconvert bargein deepdml nosmart utilisation memorystatus noloop minicpm mdworker utts minimised swapfile -->
+<!-- cspell:ignore afconvert bargein deepdml nosmart utilisation memorystatus noloop minicpm mdworker utts minimised swapfile cpushares -->
 
 `bench.py` runs the conductor (`../conductor`) in file mode over a matrix of
 named presets, `--repeat N` times each, keeps every run's JSON latency report
@@ -26,7 +26,12 @@ python3 check_results.py results/<stem>.json      # check an export: every case 
 python3 check_results.py results/<stem>.json --local --host-mode m1-mini --repeat 3   # a `local` preset export
 ./run.sh brain --repeat 3 --stamp <stamp> --export results/<date>-<host>-brain   # brain first useful event
 python3 check_brain_results.py results/<date>-<host>-brain.json                  # check that export
+python3 talker_cpushares_ab.py --export results/<date>-gpu2-talker-cpushares-ab --prereg-commit <sha>  # talker CPU-weight A/B (needs websockets)
+python3 check_talker_ab_results.py results/<date>-gpu2-talker-cpushares-ab.json   # check that export
 ```
+
+The talker CPU-weight A/B of 2026-11-26 is in
+[results/2026-11-26-gpu2-talker-cpushares-ab.md](results/2026-11-26-gpu2-talker-cpushares-ab.md).
 
 Exit status: 0 when every case has an accepted run, 2 when another bench
 holds this host's lock, 3 when the hosts stayed busy past `--idle-wait`

@@ -1,0 +1,46 @@
+#+TITLE: Notification Routing relies on a PresenceTracker that only a test-harness item plans
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: agent-harbor agents 2e926a3cec, by reading the specs and the code
+  :area: specs/Notification-Routing.md; crates/ah-notification-routing (builtin.rs, resolver.rs); tests/unified-e2e
+  :related: [[file:../specs/Notification-Routing.md][Notification-Routing.md]] § Non-Goals, § Relationship to Existing Systems, § Presence-Aware Resolution, § Verification Points 5-6; [[file:../milestones/CLI-Feature-Implementation.milestones.org][CLI-Feature-Implementation.milestones.org]] M28; [[file:../specs/Voice-Channel.md][Voice-Channel.md]] § Urgent Calls
+  :END:
+
+* Observed
+
+  - Notification-Routing.md § Non-Goals says the router consumes the =PresenceTracker=
+    "from CLI-Feature-Implementation.milestones.org M28/M29" and does not replace it.
+    M28 is the unified-E2E *test harness*: its =PresenceTracker= deliverable ("processes
+    =presenceChange= events, updates ChannelRouter active channel") is unchecked, and the
+    only code is a 58-line test helper, =tests/unified-e2e/src/presence_tracker.rs=, used
+    by no product crate. No product =PresenceTracker= exists, and no plan builds one.
+  - The =PresenceAware= sink is not built. =builtin.rs= (top docs and =:83-85=, =:109=)
+    substitutes =WebUiInbox= for it in the Critical, 2FA/CAPTCHA/login-expired and
+    =UrgentCall= routes.
+  - =MatchFilter::presence_state= never matches (=resolver.rs:260-269=, "deferred — A.3
+    doesn't ship a presence tracker").
+  - The only signals of where the user is are per-session and feed nothing in routing:
+    the WebUI and TUI viewing heartbeat (=PUT /api/v1/sessions/{id}/viewing=, a 60 s
+    in-memory lease keyed by session), the terminal =viewer= frame's =active= flag, the
+    TUI dashboard lease, and =chat_user_bindings.last_seen_at= (written on inbound chat
+    messages, =channel_inbound.rs:1101=, read by no routing code).
+
+* Expected
+
+  Notification-Routing.md § Presence-Aware Resolution and Verification Points 5-6: the
+  =PresenceAware= sink delivers to the channel the user is active on per the
+  =PresenceTracker=, and falls back per =fallback_sinks= when the user is idle. The
+  Voice Channel's urgent call rings "through the presence-aware sink, to the surface where
+  the user is active" (Voice-Channel.md § Urgent Calls). Neither is possible while the
+  tracker's owner is a test-harness deliverable.
+
+* Suggested direction
+
+  Make Notification Routing own the product =PresenceTracker= (a spec amendment to
+  § Non-Goals and § Relationship to Existing Systems), feed it from the client signals
+  above, and build the =PresenceAware= sink on it. Proposed as Notification-Routing A.10
+  (notif-routing@voice-mgr, notif-routing-question-1), coordinated with UI-Broker M1 and
+  FES-M5, which plan presence ingestion and front-end presence.

@@ -411,6 +411,8 @@ fn test_a_replan_inside_the_reach_margin_keeps_the_judged_deadline() {
         status: ah_rest_api_contract::SessionStatus::Running,
         warmth: Some(warmth(state)),
         manager_role: None,
+        server: None,
+        manager: None,
     };
     let mut entry = Tracked::new(
         item(WarmthState::Warm),
@@ -514,5 +516,62 @@ fn test_a_resumed_timer_keeps_what_it_evaluated_and_how_long_it_was_held() {
         resumed.plan(&schedule(), None),
         None,
         "a delivered item plans nothing"
+    );
+}
+
+/// The scheduler claims under a key that names its server
+/// (`specs/Manager-Agent.md` § The evaluation scheduler, "The claimant names
+/// its server"): on the wire `evaluation-scheduler:<server>`, which reads back
+/// as the same key, and two servers' keys differ, even two servers started
+/// on one host (a hub and a daemon). A Manager session's hold, whose
+/// claimant is the session's own id, keeps working beside it: the session
+/// holds its items against the scheduler, and may claim them itself.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[test]
+fn the_scheduler_claimant_names_its_server_and_a_session_hold_still_works() {
+    let claimant = SchedulerClaimant::for_server("01JSERVERINSTANCE");
+    assert_eq!(claimant.wire(), "evaluation-scheduler:01JSERVERINSTANCE");
+    assert_eq!(claimant.to_string(), claimant.wire());
+    assert_eq!(claimant.server(), "01JSERVERINSTANCE");
+    assert_eq!(
+        SchedulerClaimant::parse("evaluation-scheduler:01JSERVERINSTANCE"),
+        Some(claimant.clone())
+    );
+    assert_eq!(SchedulerClaimant::parse("evaluation-scheduler"), None);
+    assert_eq!(SchedulerClaimant::parse("evaluation-scheduler:"), None);
+    assert_eq!(SchedulerClaimant::parse("campaign-manager"), None);
+    let hub = SchedulerClaimant::for_this_server();
+    let daemon = SchedulerClaimant::for_this_server();
+    assert_ne!(
+        hub.wire(),
+        daemon.wire(),
+        "two servers on one host claim under different keys"
+    );
+    assert_eq!(SchedulerClaimant::parse(&hub.wire()), Some(hub.clone()));
+
+    let claims = crate::inbox_claims::InboxClaims::default();
+    const NOW: u64 = ENTERED;
+    let item = format!("spawned@{NOW}");
+    claims
+        .hold_session("spawned", "spawned", NOW)
+        .expect("the session holds itself");
+    let refused = claims.claim(&item, &hub.wire(), NOW + 1).expect_err("held by the session");
+    assert_eq!(refused.claimant, "spawned");
+    assert!(
+        claims.claim(&item, "spawned", NOW + 1).is_ok(),
+        "the session may claim its item"
+    );
+    assert!(claims.release(&item, "spawned"));
+    assert!(claims.release_session("spawned", "spawned"));
+    assert!(
+        claims.claim(&item, &hub.wire(), NOW + 2).is_ok(),
+        "released, the scheduler may claim it"
+    );
+    assert!(
+        claims.claim(&item, &daemon.wire(), NOW + 3).is_err(),
+        "and the other server may not"
     );
 }

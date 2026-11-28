@@ -2745,6 +2745,16 @@ class UnitFileTests(unittest.TestCase):
             "app_key": None,
         })
 
+    def test_land_queue_service_caps_the_gate_s_memory(self) -> None:
+        """nixos-ci-bare-004 (31 GB) ran out of memory on 2026-11-27 at 11:44 with
+        the service at 11.7 GB: no limit, CARGO_BUILD_JOBS=32."""
+
+        unit = read_unit(self.SERVICE)
+        self.assertEqual(unit_setting(unit, "Service", "MemoryHigh"), ["10G"])
+        self.assertEqual(unit_setting(unit, "Service", "MemoryMax"), ["14G"])
+        self.assertEqual(unit_setting(unit, "Service", "MemorySwapMax"), ["0"])
+        self.assertIn("CARGO_BUILD_JOBS=8", unit_setting(unit, "Service", "Environment"))
+
     def test_the_template_keeps_land_queue_service_s_service_semantics(self) -> None:
         service, template = read_unit(self.SERVICE), read_unit(self.TEMPLATE)
         for section, key in (

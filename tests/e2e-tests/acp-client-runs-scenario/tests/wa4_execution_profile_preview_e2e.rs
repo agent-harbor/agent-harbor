@@ -590,6 +590,7 @@ async fn scenario(
             allow_desktop_sharing: false,
             parent_session_id: Some(parent_session),
             priority: None,
+            origin_front_end: None,
             sub_session_supervisor: None,
             allowed_tools: None,
             sandbox_ro_paths: Vec::new(),

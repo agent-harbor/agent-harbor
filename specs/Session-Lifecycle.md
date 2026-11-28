@@ -5,6 +5,7 @@ last_updated: 2026-09-23
 ---
 
 <!-- cspell:words ICRNL -->
+<!-- cspell:ignore federeted -->
 
 # Session Lifecycle and the Session Abstraction
 
@@ -301,6 +302,13 @@ Unix milliseconds so question and resume events within one second retain their o
 > OPERATOR DIRECTION (2026-11-26, Note 349): FES-AREQ9 and FES-AREQ10
 > approved; `session_removed` is emitted at server deletion; `manager` is its
 > own `originFrontEnd` value.
+>
+> OPERATOR DIRECTION (2026-11-27, Note 373, relayed by the manager): the
+> local ah daemon is the default AH server of a front-end, and it must be
+> "properly federeted. If it isn't, I would consider this a bug". Fleet
+> sessions, direct sessions, `originFrontEnd` and `session_removed` reach a
+> front-end through the daemon's federated fleet index, not only through the
+> hub.
 
 ### FES-AREQ9: Every session appears live to every front-end, direct sessions included
 
@@ -352,6 +360,50 @@ and in every `lifecycle` frame of `GET /api/v1/session-lifecycle/events`
 ([REST-Service/API.md § Session Lifecycle Feed](REST-Service/API.md#session-lifecycle-feed-federated-remote-daemon-m2)).
 A session recorded before the field existed reads `unknown`; a front-end shows
 no label for it rather than guessing. Serves: FES-AREQ10.
+
+_Amendment (FES-M2, proposed by the FES-M2 driver 2026-11-26, awaiting the
+operator's approval):_ how a session learns its origin.
+
+- **Spelling.** A built-in value as above, or an extension's front-end id: 1
+  to 64 lower-case ASCII letters, digits, `-`, `_` or `.`, starting with a
+  letter or a digit. A built-in name always means the built-in front-end. A
+  request naming a malformed value is refused; a stored value that
+  does not parse reads `unknown`.
+- **Who names it.** The request that creates the session: `originFrontEnd` on
+  `POST /api/v1/tasks`, `POST /api/v1/sessions` and `PUT
+/api/v1/sessions/{id}/direct` (only the first registration's is kept). A
+  request naming none records the origin of the session `parentSessionId`
+  names (a child, branch, fork or continuation records its parent's), else
+  `unknown`. The WebUI's client names `webui`, the TUI `tui`, and the
+  sessions the Manager host launches `manager`.
+- **The launchers.** An `ah` launcher (`ah <agent>`, `ah session new`, `ah
+task`, `ah exec`) records the value of `AH_ORIGIN_FRONT_END`, else `cli`,
+  and sends it with the session's direct registrations. `ai --ah-lite` sets
+  `AH_ORIGIN_FRONT_END=ah-lite`. The launcher takes the variable out of its
+  agent's environment, so a session the agent starts records `cli`, not the
+  front-end that started the agent. The exception is `manager`, which stays:
+  the server puts it in the agent environment of a session the Manager host
+  launched, and `ah manager run` and the Manager's ACP host set it, so every
+  worker a Manager starts, with any launcher, records `manager`.
+- **The launcher app.** The `ah-background` launcher (Slint) names
+  `ah-background`, in the extension-id form, rather than a new built-in value.
+  This is a provisional manager decision (Note 368, 2026-11-26, under
+  ACI-AREQ4), awaiting the operator's approval.
+
+**Through the local daemon.** A front-end usually follows the daemon on its
+own machine, which follows its connected servers' sessions in its federated
+index and lists them in its `GET /api/v1/sessions` beside its own. Its
+`GET /api/v1/session-lifecycle/events` carries them too: the daemon records
+each change of its index in its own journal (`session_created` when a session
+first appears, a status change or `session_completed` after, `session_removed`
+when the index drops it and no other catalog name still lists it, the
+difference after a server's sessions are rebuilt from its list), each frame
+with the session's `originFrontEnd` as its server reported it. A session the
+daemon holds itself is announced once, by its own store, even when it comes
+back through a server (a direct session the daemon registered with a hub).
+Relayed sessions are org-level, as the merged list shows them. Serves:
+FES-AREQ9, FES-AREQ10, and the operator direction of 2026-11-27.
+_Proposed by the FES-M2 driver 2026-11-27, awaiting the operator's approval._
 
 **Decisions (operator, 2026-11-26).**
 

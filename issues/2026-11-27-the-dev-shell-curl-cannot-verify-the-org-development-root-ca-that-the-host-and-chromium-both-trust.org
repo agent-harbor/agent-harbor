@@ -1,0 +1,78 @@
+#+TITLE: The dev shell's curl cannot verify the org development root CA that the host and Chromium both trust
+
+| | |
+|---|---|
+| Status | open |
+| Recorded | 2026-11-27 |
+| Observed in | agent-harbor @ =111766c3= (branch =agents=), Nix dev shell on the NixOS workstation =gpu-server-002= (x86_64-linux) |
+| Area | the dev shell's TLS trust store — =flake.nix='s =devShell= and whatever supplies =SSL_CERT_FILE= / =NIX_SSL_CERT_FILE= inside it |
+
+* Observed
+
+The same request succeeds from the host shell and fails inside the dev shell.
+
+Host shell, against the workspace's development TLS edge
+(=infra='s =edge= activity, =127.0.0.1:8443=, serving the
+=agent-harbor.test= leaf from =/etc/mcl-dev-certs=):
+
+#+begin_src sh
+$ curl -sS --noproxy '*' --resolve embed.agent-harbor.test:8443:127.0.0.1 \
+    -o /dev/null -w '%{http_code} ssl_verify=%{ssl_verify_result}\n' \
+    https://embed.agent-harbor.test:8443/tp/ide-codetracer/embed
+200 ssl_verify=0
+#+end_src
+
+The identical command inside =nix develop=:
+
+#+begin_src text
+curl: (60) SSL certificate problem: OpenSSL verify result:
+      self-signed certificate in certificate chain (19)
+curl failed to verify the legitimacy of the server and therefore could not
+establish a secure connection to it.
+#+end_src
+
+Six probes were run (the three third-party origins' surfaces plus the relay
+path on each of the three hostnames); all six fail inside the shell and all six
+answer with =ssl_verify=0= outside it.
+
+* Why it is the trust store and not the certificate
+
+The leaf is correct and the chain is complete — the host's curl, and Chromium
+launched from inside the dev shell, both verify it. =NixOS='s
+=security.pki.certificateFiles= (set by
+=infra/services/dev-certificates/default.nix=) installs
+=/etc/mcl-dev-certs/root-ca.crt= into the system bundle, which is what both of
+those read. The dev shell evidently points curl at a Nix-provided bundle that
+does not carry the extra anchor.
+
+Note the asymmetry that makes this easy to miss: **Chromium inside the dev
+shell is unaffected**, because it has no per-launch trust API and uses the
+host's store. So a browser test passes in the very shell where =curl= against
+the same URL fails, and the natural conclusion — "the certificate is wrong" —
+is exactly backwards.
+
+* Why it matters
+
+Anything in-shell that speaks TLS to a =.test= origin this workspace serves
+cannot verify it, so the available workarounds are =-k= and
+=SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt=. The first is the one a
+hurried reader will reach for, and it silently removes the property several
+suites exist to assert. =infra='s own integration test
+(=tests/integration-real/dev-edge-routes-what-it-declares.sh=) makes a point of
+asking over real TLS with no =-k=; a recipe in this repository that probed the
+same edge from inside this shell could not.
+
+* Not established
+
+- Which variable or package is responsible. =SSL_CERT_FILE= and
+  =NIX_SSL_CERT_FILE= inside the shell were not captured at the time; the next
+  person should print both and compare with the host's.
+- Whether other TLS clients in the shell (=python -m ssl=, =node=, =cargo=
+  fetching over HTTPS) are affected. Only =curl= was measured.
+- Whether this is new. No earlier measurement exists.
+
+* How it was found
+
+While implementing TPWI M30's browser row
+(=webui/e2e-tests/tpwi-m30/…=), corroborating the browser's result with =curl=
+from inside the same dev shell that had just run the browser successfully.

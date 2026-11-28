@@ -35,6 +35,29 @@ function setup() {
 }
 
 describe('createCallDemoPageVM', () => {
+  it('offers the inbox call only when the server has several briefs, and stages it with the arm', () => {
+    const { vm, client, emit } = setup();
+    expect(vm.itemsAvailable()).toBe(0);
+    emit({ type: 'hello', kinds: ['urgent', 'call_request'], items: 3, arms: ['reset', 'long'] });
+    expect(vm.itemsAvailable()).toBe(3);
+    expect(vm.arm()).toBe('reset');
+    vm.setArm('long');
+    vm.stage();
+    expect(client.stage).toHaveBeenCalledWith({
+      kind: 'urgent',
+      delaySeconds: 0,
+      talker: 'minicpm',
+      arm: 'long',
+    });
+  });
+
+  it('shows which item of the inbox call is being discussed', () => {
+    const { vm, emit } = setup();
+    expect(vm.item()).toBeNull();
+    emit({ type: 'item', n: 2, of: 3, title: 'Compiler ticks' });
+    expect(vm.item()).toEqual({ n: 2, of: 3, title: 'Compiler ticks' });
+  });
+
   it('stages with the chosen kind, delay and talker', () => {
     const { vm, client } = setup();
     vm.setKind('call_request');
@@ -111,6 +134,44 @@ describe('createCallDemoPageVM', () => {
     expect(vm.pagesOpen()).toBe(2);
     emit({ type: 'pages', count: 1 });
     expect(vm.pagesOpen()).toBe(1);
+  });
+
+  it('shows the call being prepared, so an early answer is not a surprise', () => {
+    const { vm, emit } = setup();
+    expect(vm.warming()).toBeNull();
+    emit({ type: 'warming', state: 'preparing', talker: 'cascade' });
+    expect(vm.warming()).toEqual({ state: 'preparing', talker: 'cascade' });
+    emit({ type: 'warming', state: 'ready', talker: 'cascade', secs: 26.4 });
+    expect(vm.warming()).toEqual({ state: 'ready', talker: 'cascade', secs: 26.4 });
+  });
+
+  it('offers the talkers the server is configured with, and labels the one in the call', () => {
+    const { vm, emit } = setup();
+    expect(vm.talkers().map(t => t.id)).toEqual(['minicpm', 'cascade']);
+    emit({
+      type: 'hello',
+      kinds: ['urgent', 'call_request'],
+      talkers: [
+        { id: 'minicpm', label: 'MiniCPM-o speech-to-speech' },
+        { id: 'cascade', label: 'Cascaded (Whisper → Qwen → Kokoro)' },
+        { id: 'cascade-bg-piper', label: 'Cascade (bg, Piper)' },
+      ],
+    });
+    expect(vm.talkers().map(t => t.label)).toContain('Cascade (bg, Piper)');
+    vm.setTalker('cascade-bg-piper');
+    expect(vm.talker()).toBe('cascade-bg-piper');
+    emit({
+      type: 'ring',
+      call_id: 'b',
+      kind: 'urgent',
+      talker: 'cascade-bg-piper',
+      talker_label: 'Cascade (bg, Piper)',
+      title: 'T',
+      situation: 'S',
+      questions: [],
+      brief: 'B',
+    });
+    expect(vm.talkerLabel()).toBe('Cascade (bg, Piper)');
   });
 
   it('a new ring starts a clean call view', () => {

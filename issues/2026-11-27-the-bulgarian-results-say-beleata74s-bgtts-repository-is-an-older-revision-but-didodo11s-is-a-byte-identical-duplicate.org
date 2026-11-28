@@ -1,0 +1,30 @@
+#+TITLE: The Bulgarian results say beleata74's BgTTS repository is an older revision, but didodo11's is a byte-identical duplicate
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: agent-harbor =agents=, =PoC/voice-mode/bulgarian/tts.py= line 113; =PoC/voice-mode/bulgarian/results/2026-11-26-bulgarian.md= line 69
+  :area: PoC/voice-mode/bulgarian/
+  :END:
+
+* Observed
+
+  The Bulgarian test pinned =didodo11/BgTTS-38M-V2= and recorded that the
+  model card's author's repository, =beleata74/BgTTS-38M-V2=, "is an older
+  revision". The bgcascade track compared them file by file: =didodo11= is a
+  Hugging Face duplicate of =beleata74= at revision
+  =3f6ca06b3ca78352eb00d8e96349c0bedaa3d2f1=, byte-identical in every file.
+  The author's repository is the authoritative one.
+
+* Expected
+
+  The provenance note in =tts.py= and the results record states the
+  duplicate relation, and later work pins =beleata74/BgTTS-38M-V2@3f6ca06b3ca7=
+  (as =PoC/voice-mode/bg-tts/pins.py= on =vuc-bgcascade= does). The results'
+  figures are unaffected: the files are identical.
+
+* Evidence
+
+  - =PoC/voice-mode/bg-tts/pins.py= and its README on =vuc-bgcascade= (the
+    per-file sha256 comparison).

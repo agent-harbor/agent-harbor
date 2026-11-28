@@ -562,7 +562,96 @@
       shutdown, and join all platform sweepers while preserving any primary
       serving/startup error.
     - [X] Align the current product Nix release source with the current
-      reviewed platform commit =ff3ae0f1355fb13dd2e2cba66180a658a0da167b=.
+      reviewed platform commit =c450b395a6f863e5c8dd5e13b144bdc08aa147c4=.
+      (2026-11-27, later the same day: the gitlink moves to =c450b395=, the
+      M30 verification-row unit on top of =9b3590d7=. It adds the two new
+      ah-platform-api test binaries that close M30's origin-constant and
+      platform-origin rows and the plan's reconciliation of them; no library,
+      migration or schema change, so the product's Nix release source moves
+      only because the gitlink does.)
+      (2026-11-27: the gitlink moves to =34727d0=, the M30 D5 landing on top
+      of =703a4728=.  It adds =2b7a6682=, which gives
+      =ah-platform-dev-serve= its first =[[bin]]= — the TPWI local-lane
+      binary M30 D5's served stack needs — plus the M30 ledger tick and one
+      filed issue; =bde2cb44=, the merge that carried =899c8e7b= (issue
+      documents only); and =34727d0e=, which records D5's real-nginx routing
+      evidence in the same ledger entry.  **The gitlink HAD to move for this
+      unit**, which is why this record does: measured at =703a4728=, the
+      dev-serve crate declares **0** =[[bin]]= and has no =src/bin/=, so the
+      parent's committed =just start-tpwi-local-lane= recipe could not build
+      anything at the old pin.  The range is published on platform =agents=
+      (=34727d0e= == its =origin/agents=, both pushes reporting
+      =repro check: OK= under reprobuild 0.2.36, checkout clean), so this
+      records an existing revision rather than publishing a new one.  **One honest qualification on the
+      word "reviewed" above:** this range was written and measured by the same
+      agent session that moves the pin, and has had no independent review.
+      What is measured is =just test-platform-package ah-platform-dev-serve=
+      at **141 tests run, 141 passed, 0 skipped** (138 at the old pin plus the
+      lane's three, each selected by name with a zero-select control) and the
+      lane's two build arms and smoke check, all recorded in
+      =platform/specs/Third-Party-Web-Integration.part8-M30.milestones.org=
+      D5.  **That qualification STANDS and is narrowed rather than removed,
+      2026-11-27.** The session that dispatched M30 D6 read the range
+      =703a4728..34727d0e= and records what it checked: that
+      =platform/crates/ah-platform-dev-serve/src/bin/tpwi-local-lane.rs='s two
+      refusals are deliberately **not** =#[cfg]= gates, so
+      =cargo build --workspace= type-checks the file in both feature
+      configurations and §8.3's textual guard scanner is not defeated by a
+      branch the compiler never sees; that the binary refuses at **runtime**
+      with exit 1 unless it was built =--features dev-origin-retarget=
+      (=main= returns =ExitCode::FAILURE= on the =Err= arm, and
+      =serving_origins= is where both refusals are produced); that the refusal
+      text is a single constant, =REFUSAL_WITHOUT_RETARGET=, so it cannot drift
+      from what asserts it; that a non-=.test= origin is refused by a second
+      guard that does not depend on the feature's spelling at all, so nothing
+      can satisfy both guards while naming a production origin; and that the
+      three listeners compose every router the crate has — 7 merged into
+      =authorization_server_router=, 6 + the WebSocket upgrade into
+      =relay_router_with_socket=, and 1 in =callback_router=, summing to the
+      **15** modules that export =pub fn router= — so no surface is composed
+      into nothing, which is the defect D2b existed to fix.
+      **Two of the five claims this review was handed were INACCURATE and are
+      corrected above rather than repeated.** (a) The refusal constant is
+      matched by =assert_eq!(refusal, REFUSAL_WITHOUT_RETARGET)= in the crate's
+      own unit arm =t_a_default_build_refuses_to_serve=, **not** by
+      =scripts/tpwi-local-lane-smoke.sh=, which carries no occurrence of the
+      refusal text at all; what the smoke check asserts is the =.test= property
+      read off the RUNNING lane's =serving= log lines, a different and
+      complementary instrument. (b) The arithmetic is not "7 + (6 + the embed
+      document) + 1": the embed document is one OF the six =relay_router=
+      merges, and the seventh relay router is the upgrade.
+      **This does NOT upgrade "reviewed" to an approval.** An
+      agent reviewing another agent's range is not independent human review,
+      and this workspace's own rule is that a status reading "approved" must
+      name the person who approved it.  No person has reviewed this range: it
+      is now two agent sessions rather than one, and still zero humans.
+      **The pin moved PAST the reviewed range on 2026-11-27, and this record
+      says so rather than letting the identity imply otherwise.** The entry now
+      names =ad3f71b8=, two commits beyond the =703a4728..34727d0e= the review
+      above covered: =ec512a1c= (the three dev-serve state constructors take a
+      =Clock= instead of freezing one) and =ad3f71b8= (D6's tick and its
+      verification ledger). Those two were written and measured by ONE session
+      and have had no second reading, agent or human, so the qualification
+      above applies to them more strongly rather than less. The pin had to move
+      regardless of review state: the parent pinned =34727d0e= while the
+      submodule checkout stood at =ad3f71b8=, and
+      =scripts/hooks/clippy-push-gate.py= reports that a working tree differing
+      from HEAD makes it lint the WHOLE workspace and RECORD NO PASS — which on
+      a loaded host is the ~56-minute gate this campaign repeatedly lost the
+      =agents= race to. Pinning what is checked out is what lets the gate lint
+      narrowly and record a pass; leaving the two apart cost an hour per push
+      and recorded nothing.
+      The lock, the three contract oracles and this record move with it.)
+      (2026-11-26: the gitlink moves to =703a472=, the M30 D2b landing on top
+      of =ff3ae0f1=, which mounts every third-party contract row on its own
+      origin's entry point (=37b843b8=) and then widens platform's own test
+      gate (=703a4728=) from 1300 tests across 73 binaries to 1872 across 149
+      -- the same set the parent's =just test-platform= already runs, measured
+      green at 1872 passed, 0 skipped.  The other two commits in the range,
+      =1eacb318= and =4948edb5=, are issue documents only.  Every commit in
+      the range is already published on platform =agents=, so this records an
+      existing revision rather than publishing a new one.  The lock, the three
+      contract oracles and this record move with it.)
       (2026-11-08: the gitlink moves to =0c42ff5=, platform#62, which makes the
       hosted org-context posture accept the managed-PostgreSQL crypto shape --
       a privileged SECURITY DEFINER wrapper over a pgcrypto kept in a separate
@@ -833,7 +922,7 @@
       The product
       =flake.lock= and the committed superproject gitlink record that exact
       revision; the
-      reviewed platform lock NAR =sha256-RQt557ktN4SEOhM94dF1YzzTXJrq/M3GQC6AbCcdIp8== with lastModified =1795604379=.
+      reviewed platform lock NAR =sha256-cdEjz2wcLvBBNyF+0zvJ9oxcWjg0dgh2yoQ7nnIu8+Q== with lastModified =1795800715=.
       Actual GitHub-type Nix fetchTree and an independent NAR hash
       agree on this exact landed revision (458-byte
       =D:/ah/repro-support/ex18e-github-pin-land21-4ba59157-20260918.log=).

@@ -461,7 +461,7 @@ workspace configuration, with an opaque `ws_<ULID>` identity that stays stable
 across moves and project selections. Add a standard project-materializer CLI
 protocol with Reprobuild and plain Git adapters; cloning and preparation become
 explicit operations. See [Workspace Repositories](Workspace-Repositories.md) for
-source selection, configuration precedence, protocol, and session views.
+source selection, configuration precedence, protocol, and session subsets.
 
 Parts of this document describe behaviour that was specified but never
 implemented, and the proposal replaces them; see

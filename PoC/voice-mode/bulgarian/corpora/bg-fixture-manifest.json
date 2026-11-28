@@ -1,0 +1,1583 @@
+{
+ "schema": "voice-poc.bulgarian.fixture.v1",
+ "macos": "26.5.1 (25F80)",
+ "render": [
+  "say -v <voice> -o <id>.aiff <spoken>",
+  "afconvert -f WAVE -d LEI16@16000 -c 1 <id>.aiff <id>-<voice>.wav"
+ ],
+ "wav_dir": "/Users/zahary/vuc-work.noindex/bg/wavs",
+ "wav_dir_note": "the bg track writes only under ~/vuc-work.noindex/bg/ (its brief); VUC_BG_WAVS moves the WAVs",
+ "counts": {
+  "mono": 30,
+  "mix": 40,
+  "en": 10
+ },
+ "inflected_count": 15,
+ "secondary_set": "en-samantha",
+ "bg_hint": "Говорим на български, а имената от кода пишем на латиница.",
+ "groups": {
+  "ledger-sync": {
+   "material": [
+    "Call brief: session fix-ledger-sync is waiting for your decision",
+    "Repo: agent-harbor  Branch: fix/ledger-sync-retry",
+    "Failing test: test_ledger_replay_after_crash in crates/ah-ledger/tests/replay.rs",
+    "Option A: raise MAX_REPLAY_BATCH to 512",
+    "Option B: keep LedgerWriter single-threaded and retry",
+    "Asked by: Manager  Urgency: normal"
+   ],
+   "prompts": {
+    "none": null,
+    "ids": "fix-ledger-sync, agent-harbor, fix/ledger-sync-retry, test_ledger_replay_after_crash, crates/ah-ledger/tests/replay.rs, MAX_REPLAY_BATCH, LedgerWriter, single-threaded, Option, Call, brief, session, waiting, decision, Repo, Branch, Failing, test, keep, retry, Asked, Manager, Urgency, normal",
+    "ids+bg": "fix-ledger-sync, agent-harbor, fix/ledger-sync-retry, test_ledger_replay_after_crash, crates/ah-ledger/tests/replay.rs, MAX_REPLAY_BATCH, LedgerWriter, single-threaded, Option, Call, brief, session, waiting, decision, Repo, Branch, Failing, test, keep, retry, Asked, Manager, Urgency, normal. Говорим на български, а имената от кода пишем на латиница."
+   }
+  },
+  "webui-e2e": {
+   "material": [
+    "Call brief: session webui-e2e-flake needs a choice",
+    "Repo: agent-harbor  Branch: agents  CI job: webui-playwright",
+    "Failing: webui/tests/voice-panel.spec.ts (3 of 10 runs)",
+    "Suspect: useVoiceSession reconnects before waitForReadBack resolves",
+    "Option A: set PLAYWRIGHT_RETRIES=2  Option B: fix waitForReadBack"
+   ],
+   "prompts": {
+    "none": null,
+    "ids": "waitForReadBack, webui-e2e-flake, agent-harbor, webui-playwright, webui/tests/voice-panel.spec.ts, useVoiceSession, PLAYWRIGHT_RETRIES, Option, Call, brief, session, needs, choice, Repo, Branch, agents, job, Failing, runs, Suspect, reconnects, before, resolves, fix",
+    "ids+bg": "waitForReadBack, webui-e2e-flake, agent-harbor, webui-playwright, webui/tests/voice-panel.spec.ts, useVoiceSession, PLAYWRIGHT_RETRIES, Option, Call, brief, session, needs, choice, Repo, Branch, agents, job, Failing, runs, Suspect, reconnects, before, resolves, fix. Говорим на български, а имената от кода пишем на латиница."
+   }
+  },
+  "disk-guard": {
+   "material": [
+    "Call brief: session cargo-disk-guard is blocked",
+    "Host: m4  Free: 38 GiB, below CARGO_MIN_FREE_GIB=42",
+    "Target: ~/ah/voice-campaign/agent-harbor/target (61 GiB)",
+    "Option A: cargo clean -p ah-cli  Option B: move CARGO_TARGET_DIR to the external disk",
+    "Also blocked: voice-campaign landing"
+   ],
+   "prompts": {
+    "none": null,
+    "ids": "GiB, cargo-disk-guard, CARGO_MIN_FREE_GIB, ah/voice-campaign/agent-harbor/target, ah-cli, CARGO_TARGET_DIR, voice-campaign, blocked, Option, Call, brief, session, Host, Free, below, Target, cargo, clean, move, external, disk, Also, landing",
+    "ids+bg": "GiB, cargo-disk-guard, CARGO_MIN_FREE_GIB, ah/voice-campaign/agent-harbor/target, ah-cli, CARGO_TARGET_DIR, voice-campaign, blocked, Option, Call, brief, session, Host, Free, below, Target, cargo, clean, move, external, disk, Also, landing. Говорим на български, а имената от кода пишем на латиница."
+   }
+  },
+  "landing-queue": {
+   "material": [
+    "Call brief: landing-queue needs a decision on PR 2214",
+    "Branch: agents-to-dev-2026-11-20 into dev",
+    "Required checks: prek-all green, nix-flake-check running, lint-specs red",
+    "lint-specs: broken anchor in specs/Voice-Channel.md",
+    "Option A: merge dev into the branch and rerun  Option B: wait"
+   ],
+   "prompts": {
+    "none": null,
+    "ids": "lint-specs, landing-queue, agents-to-dev-2026-11-20, prek-all, nix-flake-check, specs/Voice-Channel.md, into, dev, Option, Call, brief, needs, decision, Branch, Required, checks, green, running, red, broken, anchor, merge, branch, rerun, wait",
+    "ids+bg": "lint-specs, landing-queue, agents-to-dev-2026-11-20, prek-all, nix-flake-check, specs/Voice-Channel.md, into, dev, Option, Call, brief, needs, decision, Branch, Required, checks, green, running, red, broken, anchor, merge, branch, rerun, wait. Говорим на български, а имената от кода пишем на латиница."
+   }
+  },
+  "talker-oom": {
+   "material": [
+    "Call brief: voice-talker ran out of GPU memory twice",
+    "Host: gpu-server-002  Service: voice-talker  Model: MiniCPM-o",
+    "Crash in chunked_generate at MAX_CONTEXT_TOKENS=8192",
+    "oom_recovery replayed the context both times",
+    "Option A: lower MAX_CONTEXT_TOKENS to 4096  Option B: keep it and rely on oom_recovery"
+   ],
+   "prompts": {
+    "none": null,
+    "ids": "voice-talker, MAX_CONTEXT_TOKENS, oom_recovery, GPU, gpu-server-002, MiniCPM-o, chunked_generate, Option, Call, brief, ran, memory, twice, Host, Service, Model, Crash, replayed, context, both, times, lower, keep, rely",
+    "ids+bg": "voice-talker, MAX_CONTEXT_TOKENS, oom_recovery, GPU, gpu-server-002, MiniCPM-o, chunked_generate, Option, Call, brief, ran, memory, twice, Host, Service, Model, Crash, replayed, context, both, times, lower, keep, rely. Говорим на български, а имената от кода пишем на латиница."
+   }
+  },
+  "spec-review": {
+   "material": [
+    "Call brief: spec review of specs/Voice-Read-Back.md",
+    "Open question 1: end_silence_ms default 2000",
+    "Open question 2: confirm_words = ok, yes, correct, send it",
+    "Open question 3: low_confidence_asks during calls",
+    "Plan: milestones/2026-11-21-Voice-Use-Cases.milestones.org"
+   ],
+   "prompts": {
+    "none": null,
+    "ids": "specs/Voice-Read-Back.md, question, end_silence_ms, confirm_words, low_confidence_asks, milestones/2026-11-21-Voice-Use-Cases.milestones.org, Call, brief, spec, review, default, yes, correct, send, during, calls, Plan",
+    "ids+bg": "specs/Voice-Read-Back.md, question, end_silence_ms, confirm_words, low_confidence_asks, milestones/2026-11-21-Voice-Use-Cases.milestones.org, Call, brief, spec, review, default, yes, correct, send, during, calls, Plan. Говорим на български, а имената от кода пишем на латиница."
+   }
+  },
+  "runner-fleet": {
+   "material": [
+    "Call brief: windows-build queued for 40 minutes",
+    "Runner: nixos-ci-bare-004  Label: self-hosted windows",
+    "RunQuota holds the second Windows slot for another job",
+    "Option A: cancel  Option B: move the job to macos-arm64",
+    "Runbook: Ephemeral-Runner-Fleet.runbook.md"
+   ],
+   "prompts": {
+    "none": null,
+    "ids": "windows-build, nixos-ci-bare-004, self-hosted, RunQuota, macos-arm64, Ephemeral-Runner-Fleet.runbook.md, job, Option, Call, brief, queued, minutes, Runner, Label, windows, holds, second, Windows, slot, another, cancel, move, Runbook",
+    "ids+bg": "windows-build, nixos-ci-bare-004, self-hosted, RunQuota, macos-arm64, Ephemeral-Runner-Fleet.runbook.md, job, Option, Call, brief, queued, minutes, Runner, Label, windows, holds, second, Windows, slot, another, cancel, move, Runbook. Говорим на български, а имената от кода пишем на латиница."
+   }
+  },
+  "release": {
+   "material": [
+    "Call brief: release v0.9.3 is ready except one check",
+    "Workflow: .github/workflows/release.yml  Job: publish_linux_tarballs",
+    "Artifact: ah-linux-arm64.tar.gz lacks the release-channel binary",
+    "Option A: tag v0.9.3 now  Option B: require arm64 in release.yml first"
+   ],
+   "prompts": {
+    "none": null,
+    "ids": "v0.9.3, github/workflows/release.yml, publish_linux_tarballs, ah-linux-arm64.tar.gz, release-channel, arm64, release.yml, Option, Call, brief, release, ready, one, check, Workflow, Job, Artifact, lacks, binary, tag, now, require, first",
+    "ids+bg": "v0.9.3, github/workflows/release.yml, publish_linux_tarballs, ah-linux-arm64.tar.gz, release-channel, arm64, release.yml, Option, Call, brief, release, ready, one, check, Workflow, Job, Artifact, lacks, binary, tag, now, require, first. Говорим на български, а имената от кода пишем на латиница."
+   }
+  },
+  "semantic-index": {
+   "material": [
+    "Call brief: the Semantic Index rebuild takes 9 minutes",
+    "Crate: ah-semantic-index  Store: index.sqlite with sqlite-vec",
+    "rebuild_vocabulary runs on every commit; FTS5 and BM25 as the fallback",
+    "Option A: rebuild only on merge  Option B: keep it per commit"
+   ],
+   "prompts": {
+    "none": null,
+    "ids": "ah-semantic-index, index.sqlite, sqlite-vec, rebuild_vocabulary, FTS5, BM25, rebuild, commit, Option, Call, brief, Semantic, Index, takes, minutes, Store, runs, every, fallback, only, merge, keep, per",
+    "ids+bg": "ah-semantic-index, index.sqlite, sqlite-vec, rebuild_vocabulary, FTS5, BM25, rebuild, commit, Option, Call, brief, Semantic, Index, takes, minutes, Store, runs, every, fallback, only, merge, keep, per. Говорим на български, а имената от кода пишем на латиница."
+   }
+  },
+  "acp-bridge": {
+   "material": [
+    "Call brief: the ACP bridge drops tool updates",
+    "Crate: ah-acp-bridge  File: src/acp_bridge.rs",
+    "AcpSession ignores session/update notifications with tool_call_update",
+    "Option A: forward them  Option B: keep the AcpBridgeConfig default and log them"
+   ],
+   "prompts": {
+    "none": null,
+    "ids": "ACP, ah-acp-bridge, src/acp_bridge.rs, AcpSession, session/update, tool_call_update, AcpBridgeConfig, Option, them, Call, brief, bridge, drops, tool, updates, ignores, notifications, forward, keep, default, log",
+    "ids+bg": "ACP, ah-acp-bridge, src/acp_bridge.rs, AcpSession, session/update, tool_call_update, AcpBridgeConfig, Option, them, Call, brief, bridge, drops, tool, updates, ignores, notifications, forward, keep, default, log. Говорим на български, а имената от кода пишем на латиница."
+   }
+  }
+ },
+ "count": 90,
+ "corpus_sha256": "591ed0e483f44da0e90cac5fa2d70e05a25942c00614cb9707c408a11fcfd232",
+ "items": [
+  {
+   "id": "bm01",
+   "set": "mono",
+   "group": "ledger-sync",
+   "voice": "Daria",
+   "ref": "Пусни тестовете отново и ми кажи кои паднаха.",
+   "spoken": "Пусни тестовете отново и ми кажи кои паднаха.",
+   "identifiers": [],
+   "inflected": [],
+   "wav": "bm01-Daria.wav",
+   "sha256": "7c06b9633040fa5dcc72c4c30d8c7c7ae34d340595f5064606605cbc3f844343",
+   "bytes": 92848,
+   "audio_secs": 2.773
+  },
+  {
+   "id": "bm02",
+   "set": "mono",
+   "group": "ledger-sync",
+   "voice": "Daria",
+   "ref": "Сесията чака решението ти от сутринта.",
+   "spoken": "Сесията чака решението ти от сутринта.",
+   "identifiers": [],
+   "inflected": [],
+   "wav": "bm02-Daria.wav",
+   "sha256": "d6b0083fbb7f5c31c05bb1d49883b17172d96cc4f473b81eecb9ed4e5f6b4858",
+   "bytes": 83262,
+   "audio_secs": 2.474
+  },
+  {
+   "id": "bm03",
+   "set": "mono",
+   "group": "ledger-sync",
+   "voice": "Daria",
+   "ref": "Не променяй нищо, докато не прегледам грешката.",
+   "spoken": "Не променяй нищо, докато не прегледам грешката.",
+   "identifiers": [],
+   "inflected": [],
+   "wav": "bm03-Daria.wav",
+   "sha256": "82a375bd652b9bc334d8ee5baf0fb1571ba0ef6f234f3b9a93915b938b72aedb",
+   "bytes": 102022,
+   "audio_secs": 3.06
+  },
+  {
+   "id": "mx01",
+   "set": "mix",
+   "group": "ledger-sync",
+   "voice": "Daria",
+   "ref": "Избери втория вариант и остави LedgerWriter еднонишков.",
+   "spoken": "Избери втория вариант и остави Ledger Writer еднонишков.",
+   "identifiers": [
+    "LedgerWriter"
+   ],
+   "inflected": [],
+   "wav": "mx01-Daria.wav",
+   "sha256": "cc7cc1f6e2ac0e4d16b428efe7f1d105d4c6e69c3eb9a80d49ee86ad24866713",
+   "bytes": 109468,
+   "audio_secs": 3.293
+  },
+  {
+   "id": "mx02",
+   "set": "mix",
+   "group": "ledger-sync",
+   "voice": "Daria",
+   "ref": "Първо пусни пак test_ledger_replay_after_crash.",
+   "spoken": "Първо пусни пак test ledger replay after crash.",
+   "identifiers": [
+    "test_ledger_replay_after_crash"
+   ],
+   "inflected": [],
+   "wav": "mx02-Daria.wav",
+   "sha256": "bee28c43940a4cd0c8962bae350d9e60ff0504978655b772df40a33faf58385d",
+   "bytes": 91716,
+   "audio_secs": 2.738
+  },
+  {
+   "id": "mx03",
+   "set": "mix",
+   "group": "ledger-sync",
+   "voice": "Daria",
+   "ref": "Не вдигай MAX_REPLAY_BATCH-а още.",
+   "spoken": "Не вдигай max replay batch-а още.",
+   "identifiers": [
+    "MAX_REPLAY_BATCH"
+   ],
+   "inflected": [
+    "MAX_REPLAY_BATCH-а"
+   ],
+   "wav": "mx03-Daria.wav",
+   "sha256": "de44d3c74f5da020d95c7d557307ebe2f86639e8ed17e37aee242e474271f59d",
+   "bytes": 71558,
+   "audio_secs": 2.108
+  },
+  {
+   "id": "mx04",
+   "set": "mix",
+   "group": "ledger-sync",
+   "voice": "Daria",
+   "ref": "Push-ни fix/ledger-sync-retry, когато мине.",
+   "spoken": "Push-ни fix slash ledger sync retry, когато мине.",
+   "identifiers": [
+    "fix/ledger-sync-retry"
+   ],
+   "inflected": [
+    "Push-ни"
+   ],
+   "wav": "mx04-Daria.wav",
+   "sha256": "436b27d3f6397bf078649ec78942502dc179fdc4f18435b6fd4d2512db1f7223",
+   "bytes": 100634,
+   "audio_secs": 3.017
+  },
+  {
+   "id": "en01",
+   "set": "en",
+   "group": "ledger-sync",
+   "voice": "Daria",
+   "ref": "Pick the second option and keep LedgerWriter single-threaded.",
+   "spoken": "Pick the second option and keep Ledger Writer single threaded.",
+   "identifiers": [
+    "LedgerWriter"
+   ],
+   "inflected": [],
+   "wav": "en01-Daria.wav",
+   "sha256": "bebe3f946b8ae84c8afc2312b4829406930480530fe8e559b0478baa40e92897",
+   "bytes": 116608,
+   "audio_secs": 3.516
+  },
+  {
+   "id": "bm04",
+   "set": "mono",
+   "group": "webui-e2e",
+   "voice": "Daria",
+   "ref": "Тестът пада понякога, но не винаги.",
+   "spoken": "Тестът пада понякога, но не винаги.",
+   "identifiers": [],
+   "inflected": [],
+   "wav": "bm04-Daria.wav",
+   "sha256": "418d682f66e981f0b297de2ab0f834ae93357882df6bf0743fcacd88de32e5e9",
+   "bytes": 79272,
+   "audio_secs": 2.349
+  },
+  {
+   "id": "bm05",
+   "set": "mono",
+   "group": "webui-e2e",
+   "voice": "Daria",
+   "ref": "Изглежда, че връзката се прекъсва твърде рано.",
+   "spoken": "Изглежда, че връзката се прекъсва твърде рано.",
+   "identifiers": [],
+   "inflected": [],
+   "wav": "bm05-Daria.wav",
+   "sha256": "07172094dc38ef4c842ede8e8411cb59e3000ed27f282ef4ea4bb00bfcaff34a",
+   "bytes": 95736,
+   "audio_secs": 2.864
+  },
+  {
+   "id": "bm06",
+   "set": "mono",
+   "group": "webui-e2e",
+   "voice": "Daria",
+   "ref": "Искам да видя целия изход от последното пускане.",
+   "spoken": "Искам да видя целия изход от последното пускане.",
+   "identifiers": [],
+   "inflected": [],
+   "wav": "bm06-Daria.wav",
+   "sha256": "cfc6dd4971fe7d9440b4a760d3e7280bd30e52c1bf9d34c434d86398d2cf23e7",
+   "bytes": 94982,
+   "audio_secs": 2.84
+  },
+  {
+   "id": "mx05",
+   "set": "mix",
+   "group": "webui-e2e",
+   "voice": "Daria",
+   "ref": "Не добавяй PLAYWRIGHT_RETRIES, оправи waitForReadBack.",
+   "spoken": "Не добавяй playwright retries, оправи wait for read back.",
+   "identifiers": [
+    "PLAYWRIGHT_RETRIES",
+    "waitForReadBack"
+   ],
+   "inflected": [],
+   "wav": "mx05-Daria.wav",
+   "sha256": "631fe77081608da57a6c5dc6163fe2c4a42517b9aa1a44a737e55630edef0ae8",
+   "bytes": 113540,
+   "audio_secs": 3.42
+  },
+  {
+   "id": "mx06",
+   "set": "mix",
+   "group": "webui-e2e",
+   "voice": "Daria",
+   "ref": "Само voice-panel.spec.ts ли се проваля?",
+   "spoken": "Само voice panel dot spec dot ts ли се проваля?",
+   "identifiers": [
+    "voice-panel.spec.ts"
+   ],
+   "inflected": [],
+   "wav": "mx06-Daria.wav",
+   "sha256": "d6515a71992b3bfa52fc36077d2b0332a78f55d941ffca1f06d238ae669b5b5e",
+   "bytes": 104068,
+   "audio_secs": 3.124
+  },
+  {
+   "id": "mx07",
+   "set": "mix",
+   "group": "webui-e2e",
+   "voice": "Daria",
+   "ref": "Провери дали useVoiceSession-ът се свързва два пъти.",
+   "spoken": "Провери дали use Voice Session-ът се свързва два пъти.",
+   "identifiers": [
+    "useVoiceSession"
+   ],
+   "inflected": [
+    "useVoiceSession-ът"
+   ],
+   "wav": "mx07-Daria.wav",
+   "sha256": "ea576fcb1eed4cb788c093c397e56406c0ec951b4275bb6b8b4dbe50c94bd2d0",
+   "bytes": 94716,
+   "audio_secs": 2.832
+  },
+  {
+   "id": "mx08",
+   "set": "mix",
+   "group": "webui-e2e",
+   "voice": "Daria",
+   "ref": "Rerun-ни webui-playwright на agents.",
+   "spoken": "Rerun-ни webui playwright на agents.",
+   "identifiers": [
+    "webui-playwright",
+    "agents"
+   ],
+   "inflected": [
+    "Rerun-ни"
+   ],
+   "wav": "mx08-Daria.wav",
+   "sha256": "2d2cb740641f7af4fc38d8c79ad323dadd1ac8a4cb1abf7cca269d4f14a4265d",
+   "bytes": 66430,
+   "audio_secs": 1.948
+  },
+  {
+   "id": "en02",
+   "set": "en",
+   "group": "webui-e2e",
+   "voice": "Daria",
+   "ref": "Don't add PLAYWRIGHT_RETRIES, fix waitForReadBack.",
+   "spoken": "Don't add playwright retries, fix wait for read back.",
+   "identifiers": [
+    "PLAYWRIGHT_RETRIES",
+    "waitForReadBack"
+   ],
+   "inflected": [],
+   "wav": "en02-Daria.wav",
+   "sha256": "388d4adccdecdd2e1dc923676d24bcca5c51029a198037a9fc2eb66b9ebaa72b",
+   "bytes": 108356,
+   "audio_secs": 3.258
+  },
+  {
+   "id": "bm07",
+   "set": "mono",
+   "group": "disk-guard",
+   "voice": "Daria",
+   "ref": "Дискът почти се напълни, изчисти старите файлове.",
+   "spoken": "Дискът почти се напълни, изчисти старите файлове.",
+   "identifiers": [],
+   "inflected": [],
+   "wav": "bm07-Daria.wav",
+   "sha256": "ccc16d88a7b92639687b77a4253836d7c816563916de1b1935514ea9c68d8cf8",
+   "bytes": 110586,
+   "audio_secs": 3.328
+  },
+  {
+   "id": "bm08",
+   "set": "mono",
+   "group": "disk-guard",
+   "voice": "Daria",
+   "ref": "Колко свободно място остана на външния диск?",
+   "spoken": "Колко свободно място остана на външния диск?",
+   "identifiers": [],
+   "inflected": [],
+   "wav": "bm08-Daria.wav",
+   "sha256": "46ec1606cb7c392b8303a1118701ca70b84485700a3f71e421d0c4090873caec",
+   "bytes": 89212,
+   "audio_secs": 2.66
+  },
+  {
+   "id": "bm09",
+   "set": "mono",
+   "group": "disk-guard",
+   "voice": "Daria",
+   "ref": "Спри компилацията, докато не освободим място.",
+   "spoken": "Спри компилацията, докато не освободим място.",
+   "identifiers": [],
+   "inflected": [],
+   "wav": "bm09-Daria.wav",
+   "sha256": "099fef261469316f3f308afbe83087b324738f9e31bcb0e22ffbe7cc411ab9b2",
+   "bytes": 104438,
+   "audio_secs": 3.136
+  },
+  {
+   "id": "mx09",
+   "set": "mix",
+   "group": "disk-guard",
+   "voice": "Daria",
+   "ref": "Пусни cargo clean само за ah-cli.",
+   "spoken": "Пусни cargo clean само за ah cli.",
+   "identifiers": [
+    "ah-cli"
+   ],
+   "inflected": [],
+   "wav": "mx09-Daria.wav",
+   "sha256": "c6d2222ca30c5b718657c7b4b72a582d3d301467c74a900cdfc1e1676ae6e199",
+   "bytes": 66842,
+   "audio_secs": 1.961
+  },
+  {
+   "id": "mx10",
+   "set": "mix",
+   "group": "disk-guard",
+   "voice": "Daria",
+   "ref": "Насочи CARGO_TARGET_DIR към външния диск.",
+   "spoken": "Насочи cargo target dir към външния диск.",
+   "identifiers": [
+    "CARGO_TARGET_DIR"
+   ],
+   "inflected": [],
+   "wav": "mx10-Daria.wav",
+   "sha256": "f61108acd0ef406b48a4381ee82edf6660ad3599149a967f4e4224e8b7b7d1ef",
+   "bytes": 91248,
+   "audio_secs": 2.724
+  },
+  {
+   "id": "mx11",
+   "set": "mix",
+   "group": "disk-guard",
+   "voice": "Daria",
+   "ref": "Остави CARGO_MIN_FREE_GIB-а както е.",
+   "spoken": "Остави cargo min free gib-а както е.",
+   "identifiers": [
+    "CARGO_MIN_FREE_GIB"
+   ],
+   "inflected": [
+    "CARGO_MIN_FREE_GIB-а"
+   ],
+   "wav": "mx11-Daria.wav",
+   "sha256": "427d5b9a326dd29b28376c33f7a0633aa0db85b23d2c0a45e4c2c8a32ad96380",
+   "bytes": 75682,
+   "audio_secs": 2.237
+  },
+  {
+   "id": "mx12",
+   "set": "mix",
+   "group": "disk-guard",
+   "voice": "Daria",
+   "ref": "Блокира ли guard-ът и voice-campaign?",
+   "spoken": "Блокира ли guard-ът и voice campaign?",
+   "identifiers": [
+    "voice-campaign"
+   ],
+   "inflected": [
+    "guard-ът"
+   ],
+   "wav": "mx12-Daria.wav",
+   "sha256": "6c3e2bd7c9509d71e9198b33b36499fdd5101d824d849e1f3fefaee29e230e41",
+   "bytes": 71938,
+   "audio_secs": 2.12
+  },
+  {
+   "id": "en03",
+   "set": "en",
+   "group": "disk-guard",
+   "voice": "Daria",
+   "ref": "Point CARGO_TARGET_DIR at the external disk.",
+   "spoken": "Point cargo target dir at the external disk.",
+   "identifiers": [
+    "CARGO_TARGET_DIR"
+   ],
+   "inflected": [],
+   "wav": "en03-Daria.wav",
+   "sha256": "42972cf06af118b14b88c790df2ac0746debb30320bd1b09459558bdab712314",
+   "bytes": 94318,
+   "audio_secs": 2.819
+  },
+  {
+   "id": "bm10",
+   "set": "mono",
+   "group": "landing-queue",
+   "voice": "Daria",
+   "ref": "Опашката за сливане пак е спряла.",
+   "spoken": "Опашката за сливане пак е спряла.",
+   "identifiers": [],
+   "inflected": [],
+   "wav": "bm10-Daria.wav",
+   "sha256": "47de453c3c521312b666be3b744dbbf8975e0d771b562fadb3befefc04df807b",
+   "bytes": 69364,
+   "audio_secs": 2.04
+  },
+  {
+   "id": "bm11",
+   "set": "mono",
+   "group": "landing-queue",
+   "voice": "Daria",
+   "ref": "Изчакай всички проверки да минат, преди да сливаш.",
+   "spoken": "Изчакай всички проверки да минат, преди да сливаш.",
+   "identifiers": [],
+   "inflected": [],
+   "wav": "bm11-Daria.wav",
+   "sha256": "57e5e7b6a20e706c1e455dd60b23898b0e6c029ca84c0760fdd6258caf3242fd",
+   "bytes": 104638,
+   "audio_secs": 3.142
+  },
+  {
+   "id": "bm12",
+   "set": "mono",
+   "group": "landing-queue",
+   "voice": "Daria",
+   "ref": "Кой е последният зелен резултат от днес?",
+   "spoken": "Кой е последният зелен резултат от днес?",
+   "identifiers": [],
+   "inflected": [],
+   "wav": "bm12-Daria.wav",
+   "sha256": "ad5efbfa14eeb632e9453297d131fd7f3dea6e883d874e41ecaf25229e7a7d9f",
+   "bytes": 78438,
+   "audio_secs": 2.323
+  },
+  {
+   "id": "mx13",
+   "set": "mix",
+   "group": "landing-queue",
+   "voice": "Daria",
+   "ref": "Защо lint-specs е червен?",
+   "spoken": "Защо lint specs е червен?",
+   "identifiers": [
+    "lint-specs"
+   ],
+   "inflected": [],
+   "wav": "mx13-Daria.wav",
+   "sha256": "e5ed3e4789b72451b0d106283d8827ef4f1c036c9dfba35f9cd3912937752a21",
+   "bytes": 58972,
+   "audio_secs": 1.715
+  },
+  {
+   "id": "mx14",
+   "set": "mix",
+   "group": "landing-queue",
+   "voice": "Daria",
+   "ref": "Изчакай nix-flake-check, преди да сливаш.",
+   "spoken": "Изчакай nix flake check, преди да сливаш.",
+   "identifiers": [
+    "nix-flake-check"
+   ],
+   "inflected": [],
+   "wav": "mx14-Daria.wav",
+   "sha256": "1656051c0a73c3fa71485d9bcd0262c101e9c484536e6df0d03197818ed40428",
+   "bytes": 92014,
+   "audio_secs": 2.747
+  },
+  {
+   "id": "mx15",
+   "set": "mix",
+   "group": "landing-queue",
+   "voice": "Daria",
+   "ref": "Merge-ни dev в клона и пусни отново prek-all.",
+   "spoken": "Merge-ни dev в клона и пусни отново prek all.",
+   "identifiers": [
+    "dev",
+    "prek-all"
+   ],
+   "inflected": [
+    "Merge-ни"
+   ],
+   "wav": "mx15-Daria.wav",
+   "sha256": "26182728cda0a108f6ed0475b3914bccba6780803ec8a8cebb58089e36e81d8f",
+   "bytes": 87920,
+   "audio_secs": 2.619
+  },
+  {
+   "id": "mx16",
+   "set": "mix",
+   "group": "landing-queue",
+   "voice": "Daria",
+   "ref": "Счупената котва е в specs/Voice-Channel.md, commit-ни поправката.",
+   "spoken": "Счупената котва е в specs slash Voice Channel dot md, commit-ни поправката.",
+   "identifiers": [
+    "specs/Voice-Channel.md"
+   ],
+   "inflected": [
+    "commit-ни"
+   ],
+   "wav": "mx16-Daria.wav",
+   "sha256": "e7666076753e0e266fb9ba6970b63ba249da28fbe02d9ad5ce8e11771b28b4a0",
+   "bytes": 157194,
+   "audio_secs": 4.784
+  },
+  {
+   "id": "en04",
+   "set": "en",
+   "group": "landing-queue",
+   "voice": "Daria",
+   "ref": "Why is lint-specs red?",
+   "spoken": "Why is lint specs red?",
+   "identifiers": [
+    "lint-specs"
+   ],
+   "inflected": [],
+   "wav": "en04-Daria.wav",
+   "sha256": "1b5d340ab3638cf8f17e87f19fa2c3b07bb0e69ce5b61cc413aa452b1087d0c8",
+   "bytes": 84948,
+   "audio_secs": 2.527
+  },
+  {
+   "id": "bm13",
+   "set": "mono",
+   "group": "talker-oom",
+   "voice": "Daria",
+   "ref": "Гласовият модел остана без памет два пъти тази нощ.",
+   "spoken": "Гласовият модел остана без памет два пъти тази нощ.",
+   "identifiers": [],
+   "inflected": [],
+   "wav": "bm13-Daria.wav",
+   "sha256": "4c8a44d545167f38a915ea07ec44e6b0d0a80dbf6fcddb5f580d349876ea6cb4",
+   "bytes": 106500,
+   "audio_secs": 3.2
+  },
+  {
+   "id": "bm14",
+   "set": "mono",
+   "group": "talker-oom",
+   "voice": "Daria",
+   "ref": "Намали контекста и опитай пак.",
+   "spoken": "Намали контекста и опитай пак.",
+   "identifiers": [],
+   "inflected": [],
+   "wav": "bm14-Daria.wav",
+   "sha256": "39b199286bf731b415b4759f8bd551fe9b59da2615cd521673ee25cfb28d4dac",
+   "bytes": 67100,
+   "audio_secs": 1.969
+  },
+  {
+   "id": "bm15",
+   "set": "mono",
+   "group": "talker-oom",
+   "voice": "Daria",
+   "ref": "Не рестартирай нищо, докато не погледна логовете.",
+   "spoken": "Не рестартирай нищо, докато не погледна логовете.",
+   "identifiers": [],
+   "inflected": [],
+   "wav": "bm15-Daria.wav",
+   "sha256": "e73485cc8404c1a3b9a662a0fe8809e2693c2b80cdd9b66c7a01a0d2c3e623c7",
+   "bytes": 101650,
+   "audio_secs": 3.049
+  },
+  {
+   "id": "mx17",
+   "set": "mix",
+   "group": "talker-oom",
+   "voice": "Daria",
+   "ref": "Намали MAX_CONTEXT_TOKENS наполовина.",
+   "spoken": "Намали max context tokens наполовина.",
+   "identifiers": [
+    "MAX_CONTEXT_TOKENS"
+   ],
+   "inflected": [],
+   "wav": "mx17-Daria.wav",
+   "sha256": "ce915eb66c831eb878c3a9fa30eea228441e47ea3940c33cdec3454642bafd02",
+   "bytes": 82704,
+   "audio_secs": 2.457
+  },
+  {
+   "id": "mx18",
+   "set": "mix",
+   "group": "talker-oom",
+   "voice": "Daria",
+   "ref": "Остави oom_recovery включен и записвай повторенията.",
+   "spoken": "Остави oom recovery включен и записвай повторенията.",
+   "identifiers": [
+    "oom_recovery"
+   ],
+   "inflected": [],
+   "wav": "mx18-Daria.wav",
+   "sha256": "e079a73d4a4b59318563000a26b5e178ab4d1ccf0672633de876083c1fb200d2",
+   "bytes": 104660,
+   "audio_secs": 3.143
+  },
+  {
+   "id": "mx19",
+   "set": "mix",
+   "group": "talker-oom",
+   "voice": "Daria",
+   "ref": "Дали chunked_generate-ът се срина?",
+   "spoken": "Дали chunked generate-ът се срина?",
+   "identifiers": [
+    "chunked_generate"
+   ],
+   "inflected": [
+    "chunked_generate-ът"
+   ],
+   "wav": "mx19-Daria.wav",
+   "sha256": "2f5d348001a05451e0cb5dfd3d186b0f97d1c5f7121a0b21b360348353b4e565",
+   "bytes": 68606,
+   "audio_secs": 2.016
+  },
+  {
+   "id": "mx20",
+   "set": "mix",
+   "group": "talker-oom",
+   "voice": "Daria",
+   "ref": "Не рестартирай voice-talker-а, докато не погледна.",
+   "spoken": "Не рестартирай voice talker-а, докато не погледна.",
+   "identifiers": [
+    "voice-talker"
+   ],
+   "inflected": [
+    "voice-talker-а"
+   ],
+   "wav": "mx20-Daria.wav",
+   "sha256": "21a109f2ec955ad8ba0216af82d76945864611ef3f80a880a7dfd52faef05fe0",
+   "bytes": 99050,
+   "audio_secs": 2.967
+  },
+  {
+   "id": "en05",
+   "set": "en",
+   "group": "talker-oom",
+   "voice": "Daria",
+   "ref": "Keep oom_recovery on and log the replays.",
+   "spoken": "Keep oom recovery on and log the replays.",
+   "identifiers": [
+    "oom_recovery"
+   ],
+   "inflected": [],
+   "wav": "en05-Daria.wav",
+   "sha256": "386f1e7b86fa6867b0eccc3ecee4f85ffe464d2c8ed037372ea1cdd87a97d729",
+   "bytes": 76952,
+   "audio_secs": 2.277
+  },
+  {
+   "id": "bm16",
+   "set": "mono",
+   "group": "spec-review",
+   "voice": "Daria",
+   "ref": "Прочети спецификацията и ми кажи какво липсва.",
+   "spoken": "Прочети спецификацията и ми кажи какво липсва.",
+   "identifiers": [],
+   "inflected": [],
+   "wav": "bm16-Daria.wav",
+   "sha256": "85bf40902b6d1d03422fa198d4af1ca6e72ec738a5a56ed7d8126d9e004b2f09",
+   "bytes": 95458,
+   "audio_secs": 2.855
+  },
+  {
+   "id": "bm17",
+   "set": "mono",
+   "group": "spec-review",
+   "voice": "Daria",
+   "ref": "Третият въпрос още е отворен.",
+   "spoken": "Третият въпрос още е отворен.",
+   "identifiers": [],
+   "inflected": [],
+   "wav": "bm17-Daria.wav",
+   "sha256": "8549db0b069ca3ea788ca30d371ef06e24878a10a46d04b477722775351cd64c",
+   "bytes": 59952,
+   "audio_secs": 1.746
+  },
+  {
+   "id": "bm18",
+   "set": "mono",
+   "group": "spec-review",
+   "voice": "Daria",
+   "ref": "Да го обсъдим утре сутринта.",
+   "spoken": "Да го обсъдим утре сутринта.",
+   "identifiers": [],
+   "inflected": [],
+   "wav": "bm18-Daria.wav",
+   "sha256": "c2cf1a0485d4570f45c29118c93401a0f617172c93442ac6c249d497737e7645",
+   "bytes": 58948,
+   "audio_secs": 1.714
+  },
+  {
+   "id": "mx21",
+   "set": "mix",
+   "group": "spec-review",
+   "voice": "Daria",
+   "ref": "Засега остави end_silence_ms без промяна.",
+   "spoken": "Засега остави end silence ms без промяна.",
+   "identifiers": [
+    "end_silence_ms"
+   ],
+   "inflected": [],
+   "wav": "mx21-Daria.wav",
+   "sha256": "cfb4e5669ca70f85eb2aa1a37984ec7ca752340160ba0dd4dd0f70855dea89dc",
+   "bytes": 92410,
+   "audio_secs": 2.76
+  },
+  {
+   "id": "mx22",
+   "set": "mix",
+   "group": "spec-review",
+   "voice": "Daria",
+   "ref": "Добави „давай“ към confirm_words.",
+   "spoken": "Добави давай към confirm words.",
+   "identifiers": [
+    "confirm_words"
+   ],
+   "inflected": [],
+   "wav": "mx22-Daria.wav",
+   "sha256": "1fb3c4d917da59275cff02bbfaccd2a6feaeb7e174d48173a995f55eab302079",
+   "bytes": 63028,
+   "audio_secs": 1.842
+  },
+  {
+   "id": "mx23",
+   "set": "mix",
+   "group": "spec-review",
+   "voice": "Daria",
+   "ref": "Изключи low_confidence_asks по време на разговор.",
+   "spoken": "Изключи low confidence asks по време на разговор.",
+   "identifiers": [
+    "low_confidence_asks"
+   ],
+   "inflected": [],
+   "wav": "mx23-Daria.wav",
+   "sha256": "f6b31c7460dea16ffe1d33adbec1982ac1fd4684be6f85dd7fede2239d16c96c",
+   "bytes": 95756,
+   "audio_secs": 2.864
+  },
+  {
+   "id": "mx24",
+   "set": "mix",
+   "group": "spec-review",
+   "voice": "Daria",
+   "ref": "Link-ни Voice-Read-Back.md от плана.",
+   "spoken": "Link-ни Voice Read Back dot md от плана.",
+   "identifiers": [
+    "Voice-Read-Back.md"
+   ],
+   "inflected": [
+    "Link-ни"
+   ],
+   "wav": "mx24-Daria.wav",
+   "sha256": "6c401e212392577f3f3b37702c1b576076db4fa0a29fd9bb7dc18793f4c1d350",
+   "bytes": 83104,
+   "audio_secs": 2.469
+  },
+  {
+   "id": "en06",
+   "set": "en",
+   "group": "spec-review",
+   "voice": "Daria",
+   "ref": "Turn low_confidence_asks off during a call.",
+   "spoken": "Turn low confidence asks off during a call.",
+   "identifiers": [
+    "low_confidence_asks"
+   ],
+   "inflected": [],
+   "wav": "en06-Daria.wav",
+   "sha256": "36187cde4d32d0ae0b34483d56fc31a45d210803b3f60aa63b9a757d4ef1590b",
+   "bytes": 90812,
+   "audio_secs": 2.71
+  },
+  {
+   "id": "bm19",
+   "set": "mono",
+   "group": "runner-fleet",
+   "voice": "Daria",
+   "ref": "Задачата чака в опашката вече почти час.",
+   "spoken": "Задачата чака в опашката вече почти час.",
+   "identifiers": [],
+   "inflected": [],
+   "wav": "bm19-Daria.wav",
+   "sha256": "c532ff92be07928ab249da15716161e75a95cea8f1d54cbba5d126f93abce8da",
+   "bytes": 92408,
+   "audio_secs": 2.76
+  },
+  {
+   "id": "bm20",
+   "set": "mono",
+   "group": "runner-fleet",
+   "voice": "Daria",
+   "ref": "Откажи я, ако не тръгне скоро.",
+   "spoken": "Откажи я, ако не тръгне скоро.",
+   "identifiers": [],
+   "inflected": [],
+   "wav": "bm20-Daria.wav",
+   "sha256": "175d2c876029bc53f2f2ad6b653acd34d74f301b41e128cdffde08671f7cf973",
+   "bytes": 68256,
+   "audio_secs": 2.005
+  },
+  {
+   "id": "bm21",
+   "set": "mono",
+   "group": "runner-fleet",
+   "voice": "Daria",
+   "ref": "Провери дали някой друг заема машината.",
+   "spoken": "Провери дали някой друг заема машината.",
+   "identifiers": [],
+   "inflected": [],
+   "wav": "bm21-Daria.wav",
+   "sha256": "f12129ad154e2fc8ef107053c884b6c7960f372a149bb57ba0e97fa4e0c6945d",
+   "bytes": 74654,
+   "audio_secs": 2.205
+  },
+  {
+   "id": "mx25",
+   "set": "mix",
+   "group": "runner-fleet",
+   "voice": "Daria",
+   "ref": "Спри windows-build на nixos-ci-bare-004.",
+   "spoken": "Спри windows build на nixos ci bare 004.",
+   "identifiers": [
+    "windows-build",
+    "nixos-ci-bare-004"
+   ],
+   "inflected": [],
+   "wav": "mx25-Daria.wav",
+   "sha256": "f5b4099ffb71e06a8f06cd9071fd35444b88c5f98e168684bd886035d287c8e4",
+   "bytes": 136018,
+   "audio_secs": 4.123
+  },
+  {
+   "id": "mx26",
+   "set": "mix",
+   "group": "runner-fleet",
+   "voice": "Daria",
+   "ref": "RunQuota-та ли държи слота?",
+   "spoken": "Run Quota-та ли държи слота?",
+   "identifiers": [
+    "RunQuota"
+   ],
+   "inflected": [
+    "RunQuota-та"
+   ],
+   "wav": "mx26-Daria.wav",
+   "sha256": "8151811bb011390d2a4a15ad12c3425232c432a398e08482cde33f444994fbc9",
+   "bytes": 60484,
+   "audio_secs": 1.762
+  },
+  {
+   "id": "mx27",
+   "set": "mix",
+   "group": "runner-fleet",
+   "voice": "Daria",
+   "ref": "Премести задачата на macos-arm64, ако чака.",
+   "spoken": "Премести задачата на macos arm64, ако чака.",
+   "identifiers": [
+    "macos-arm64"
+   ],
+   "inflected": [],
+   "wav": "mx27-Daria.wav",
+   "sha256": "509c98bb595b63824878a19e328012585fd42caecf39a8f7b6b24ef094c0942a",
+   "bytes": 122580,
+   "audio_secs": 3.703
+  },
+  {
+   "id": "mx28",
+   "set": "mix",
+   "group": "runner-fleet",
+   "voice": "Daria",
+   "ref": "Първо прочети Ephemeral-Runner-Fleet.runbook.md.",
+   "spoken": "Първо прочети Ephemeral Runner Fleet dot runbook dot md.",
+   "identifiers": [
+    "Ephemeral-Runner-Fleet.runbook.md"
+   ],
+   "inflected": [],
+   "wav": "mx28-Daria.wav",
+   "sha256": "cbe32154c9d568c17303e591dec714ded40704b016fee52e2d59f0831c799c37",
+   "bytes": 103606,
+   "audio_secs": 3.11
+  },
+  {
+   "id": "en07",
+   "set": "en",
+   "group": "runner-fleet",
+   "voice": "Daria",
+   "ref": "Move the job to macos-arm64 if it waits.",
+   "spoken": "Move the job to macos arm64 if it waits.",
+   "identifiers": [
+    "macos-arm64"
+   ],
+   "inflected": [],
+   "wav": "en07-Daria.wav",
+   "sha256": "ae7167ee742c3d51b60099171c599c01297064e4d1c9d4c431a67387d4328726",
+   "bytes": 119868,
+   "audio_secs": 3.618
+  },
+  {
+   "id": "bm22",
+   "set": "mono",
+   "group": "release",
+   "voice": "Daria",
+   "ref": "Изданието е готово освен една проверка.",
+   "spoken": "Изданието е готово освен една проверка.",
+   "identifiers": [],
+   "inflected": [],
+   "wav": "bm22-Daria.wav",
+   "sha256": "52cd2ee3ed1819e0ad2d6d6d71b2ecdb56db018c3d2549f15f33c36c1411ac1b",
+   "bytes": 79782,
+   "audio_secs": 2.365
+  },
+  {
+   "id": "bm23",
+   "set": "mono",
+   "group": "release",
+   "voice": "Daria",
+   "ref": "Не пускай нищо публично, преди да съм потвърдил.",
+   "spoken": "Не пускай нищо публично, преди да съм потвърдил.",
+   "identifiers": [],
+   "inflected": [],
+   "wav": "bm23-Daria.wav",
+   "sha256": "05628e430d545c2a846b087ea0394cc482a5fad6033229dee5f5f2ccf160c6ec",
+   "bytes": 99794,
+   "audio_secs": 2.991
+  },
+  {
+   "id": "bm24",
+   "set": "mono",
+   "group": "release",
+   "voice": "Daria",
+   "ref": "Кой отговаря за подписването на пакетите?",
+   "spoken": "Кой отговаря за подписването на пакетите?",
+   "identifiers": [],
+   "inflected": [],
+   "wav": "bm24-Daria.wav",
+   "sha256": "89bf573302a78524e1fb738918f2eb4cff60c1f2da1b912895fe14890d60fc58",
+   "bytes": 81038,
+   "audio_secs": 2.404
+  },
+  {
+   "id": "mx29",
+   "set": "mix",
+   "group": "release",
+   "voice": "Daria",
+   "ref": "Сложи таг v0.9.3 след проверката.",
+   "spoken": "Сложи таг v0.9.3 след проверката.",
+   "identifiers": [
+    "v0.9.3"
+   ],
+   "inflected": [],
+   "wav": "mx29-Daria.wav",
+   "sha256": "c272bd766db55166920bd07b1da3c4c365114eadf15367f1ad2792631b1b40e9",
+   "bytes": 107782,
+   "audio_secs": 3.24
+  },
+  {
+   "id": "mx30",
+   "set": "mix",
+   "group": "release",
+   "voice": "Daria",
+   "ref": "Има ли ah-linux-arm64.tar.gz двоичния файл за release-channel?",
+   "spoken": "Има ли ah linux arm64 dot tar dot gz двоичния файл за release channel?",
+   "identifiers": [
+    "ah-linux-arm64.tar.gz",
+    "release-channel"
+   ],
+   "inflected": [],
+   "wav": "mx30-Daria.wav",
+   "sha256": "51b5599a2aa62e7bd24568ad506c0ef8e2922ae564a2a93b8f09fdd6b0a5b4e7",
+   "bytes": 163714,
+   "audio_secs": 4.988
+  },
+  {
+   "id": "mx31",
+   "set": "mix",
+   "group": "release",
+   "voice": "Daria",
+   "ref": "Edit-ни release.yml да изисква arm64.",
+   "spoken": "Edit-ни release dot yml да изисква arm64.",
+   "identifiers": [
+    "release.yml"
+   ],
+   "inflected": [
+    "Edit-ни"
+   ],
+   "wav": "mx31-Daria.wav",
+   "sha256": "9783415d953faf83b3c500c7f94005f8fd49537af36426d10f37cfc893366ffe",
+   "bytes": 105420,
+   "audio_secs": 3.166
+  },
+  {
+   "id": "mx32",
+   "set": "mix",
+   "group": "release",
+   "voice": "Daria",
+   "ref": "Кой поддържа publish_linux_tarballs?",
+   "spoken": "Кой поддържа publish linux tarballs?",
+   "identifiers": [
+    "publish_linux_tarballs"
+   ],
+   "inflected": [],
+   "wav": "mx32-Daria.wav",
+   "sha256": "ec7f3fc74cd71bf491f2f0d25c260cfc5a7107e6137bd8fc1e3518882358def2",
+   "bytes": 72494,
+   "audio_secs": 2.137
+  },
+  {
+   "id": "en08",
+   "set": "en",
+   "group": "release",
+   "voice": "Daria",
+   "ref": "Who maintains publish_linux_tarballs?",
+   "spoken": "Who maintains publish linux tarballs?",
+   "identifiers": [
+    "publish_linux_tarballs"
+   ],
+   "inflected": [],
+   "wav": "en08-Daria.wav",
+   "sha256": "1fb28bd7aefee812c4bca497dc5a07addc5588e03f3d5b314ada04007e05b034",
+   "bytes": 74818,
+   "audio_secs": 2.21
+  },
+  {
+   "id": "bm25",
+   "set": "mono",
+   "group": "semantic-index",
+   "voice": "Daria",
+   "ref": "Преизграждането на индекса отнема твърде много време.",
+   "spoken": "Преизграждането на индекса отнема твърде много време.",
+   "identifiers": [],
+   "inflected": [],
+   "wav": "bm25-Daria.wav",
+   "sha256": "642932eda1234fb12e10a50199ee01b69266b48b8f1eff932774f32bd25eada6",
+   "bytes": 102146,
+   "audio_secs": 3.064
+  },
+  {
+   "id": "bm26",
+   "set": "mono",
+   "group": "semantic-index",
+   "voice": "Daria",
+   "ref": "Нека го правим само при сливане, а не при всяко подаване.",
+   "spoken": "Нека го правим само при сливане, а не при всяко подаване.",
+   "identifiers": [],
+   "inflected": [],
+   "wav": "bm26-Daria.wav",
+   "sha256": "3413944d47fc14264dfe3a8ff15be305d91af0dedd446193561d6c89317039dc",
+   "bytes": 120228,
+   "audio_secs": 3.629
+  },
+  {
+   "id": "bm27",
+   "set": "mono",
+   "group": "semantic-index",
+   "voice": "Daria",
+   "ref": "Запази старото поведение като резервен вариант.",
+   "spoken": "Запази старото поведение като резервен вариант.",
+   "identifiers": [],
+   "inflected": [],
+   "wav": "bm27-Daria.wav",
+   "sha256": "3bb92fdb4ee43ad38c1114fdfe204128db77e8d3259095dd8e3447c16367fa73",
+   "bytes": 93896,
+   "audio_secs": 2.806
+  },
+  {
+   "id": "mx33",
+   "set": "mix",
+   "group": "semantic-index",
+   "voice": "Daria",
+   "ref": "Пускай rebuild_vocabulary само при сливане.",
+   "spoken": "Пускай rebuild vocabulary само при сливане.",
+   "identifiers": [
+    "rebuild_vocabulary"
+   ],
+   "inflected": [],
+   "wav": "mx33-Daria.wav",
+   "sha256": "1fe2177c581d7233e67d3072609ff80ef31a65d9bd38a0130069432362d2eb43",
+   "bytes": 82800,
+   "audio_secs": 2.459
+  },
+  {
+   "id": "mx34",
+   "set": "mix",
+   "group": "semantic-index",
+   "voice": "Daria",
+   "ref": "Запази BM25 като резерва, когато липсва sqlite-vec.",
+   "spoken": "Запази BM25 като резерва, когато липсва sqlite vec.",
+   "identifiers": [
+    "BM25",
+    "sqlite-vec"
+   ],
+   "inflected": [],
+   "wav": "mx34-Daria.wav",
+   "sha256": "0536bb19e1430d314f822776f69e4056b9b5b68df4af83aa881062e7693312b2",
+   "bytes": 137008,
+   "audio_secs": 4.154
+  },
+  {
+   "id": "mx35",
+   "set": "mix",
+   "group": "semantic-index",
+   "voice": "Daria",
+   "ref": "Включва ли ah-semantic-index-ът FTS5?",
+   "spoken": "Включва ли ah semantic index-ът FTS5?",
+   "identifiers": [
+    "ah-semantic-index",
+    "FTS5"
+   ],
+   "inflected": [
+    "ah-semantic-index-ът"
+   ],
+   "wav": "mx35-Daria.wav",
+   "sha256": "785a711f39e92d696ce792a6da8c7bea44b481870ee741cd3d831ca15597d418",
+   "bytes": 92910,
+   "audio_secs": 2.775
+  },
+  {
+   "id": "mx36",
+   "set": "mix",
+   "group": "semantic-index",
+   "voice": "Daria",
+   "ref": "Сложи таблицата с речника в index.sqlite.",
+   "spoken": "Сложи таблицата с речника в index dot sqlite.",
+   "identifiers": [
+    "index.sqlite"
+   ],
+   "inflected": [],
+   "wav": "mx36-Daria.wav",
+   "sha256": "c5d00a9d3336aefc4ab34247ddcc707e0f6cf56d53f0dda214b956fad365baa2",
+   "bytes": 96266,
+   "audio_secs": 2.88
+  },
+  {
+   "id": "en09",
+   "set": "en",
+   "group": "semantic-index",
+   "voice": "Daria",
+   "ref": "Run rebuild_vocabulary only on merge.",
+   "spoken": "Run rebuild vocabulary only on merge.",
+   "identifiers": [
+    "rebuild_vocabulary"
+   ],
+   "inflected": [],
+   "wav": "en09-Daria.wav",
+   "sha256": "7681e739a7e3b6e40b9d86b369f8f66de127cd235ab7e656df6320377e58e4ea",
+   "bytes": 77946,
+   "audio_secs": 2.308
+  },
+  {
+   "id": "bm28",
+   "set": "mono",
+   "group": "acp-bridge",
+   "voice": "Daria",
+   "ref": "Мостът губи част от съобщенията.",
+   "spoken": "Мостът губи част от съобщенията.",
+   "identifiers": [],
+   "inflected": [],
+   "wav": "bm28-Daria.wav",
+   "sha256": "dca29ed0c1066f6900336b8df5ef0bdc886dfc941d6a79a2c2a55a58cf8c19d6",
+   "bytes": 72686,
+   "audio_secs": 2.143
+  },
+  {
+   "id": "bm29",
+   "set": "mono",
+   "group": "acp-bridge",
+   "voice": "Daria",
+   "ref": "Препращай ги, вместо да ги пренебрегваш.",
+   "spoken": "Препращай ги, вместо да ги пренебрегваш.",
+   "identifiers": [],
+   "inflected": [],
+   "wav": "bm29-Daria.wav",
+   "sha256": "d73af087150b5d399021d4679dc3aa8a5e4fc208391db682ac74688e354f629a",
+   "bytes": 86370,
+   "audio_secs": 2.571
+  },
+  {
+   "id": "bm30",
+   "set": "mono",
+   "group": "acp-bridge",
+   "voice": "Daria",
+   "ref": "Отвори файла там, където започва ръкостискането.",
+   "spoken": "Отвори файла там, където започва ръкостискането.",
+   "identifiers": [],
+   "inflected": [],
+   "wav": "bm30-Daria.wav",
+   "sha256": "6a9a7338b34f2ae55f3c4ec2e53aa2fa59b8dacfa218423c76518b3636c8ba2b",
+   "bytes": 103174,
+   "audio_secs": 3.096
+  },
+  {
+   "id": "mx37",
+   "set": "mix",
+   "group": "acp-bridge",
+   "voice": "Daria",
+   "ref": "Препращай session/update към AcpSession.",
+   "spoken": "Препращай session slash update към Acp Session.",
+   "identifiers": [
+    "session/update",
+    "AcpSession"
+   ],
+   "inflected": [],
+   "wav": "mx37-Daria.wav",
+   "sha256": "4364cf9f39a03a455303a311445784fdb1d265850cfd1da2c5f01b5723c63322",
+   "bytes": 88400,
+   "audio_secs": 2.635
+  },
+  {
+   "id": "mx38",
+   "set": "mix",
+   "group": "acp-bridge",
+   "voice": "Daria",
+   "ref": "Губи ли ah-acp-bridge tool_call_update?",
+   "spoken": "Губи ли ah acp bridge tool call update?",
+   "identifiers": [
+    "ah-acp-bridge",
+    "tool_call_update"
+   ],
+   "inflected": [],
+   "wav": "mx38-Daria.wav",
+   "sha256": "944deceead0f21a99f55ebc146972026a10672d6f7a6f8268125bd837b8257b1",
+   "bytes": 74550,
+   "audio_secs": 2.202
+  },
+  {
+   "id": "mx39",
+   "set": "mix",
+   "group": "acp-bridge",
+   "voice": "Daria",
+   "ref": "Остави AcpBridgeConfig по подразбиране.",
+   "spoken": "Остави Acp Bridge Config по подразбиране.",
+   "identifiers": [
+    "AcpBridgeConfig"
+   ],
+   "inflected": [],
+   "wav": "mx39-Daria.wav",
+   "sha256": "c7d55d566a70f6ab9b64c08d2b50437fd1f3b362e675c04470bc75f1a0305646",
+   "bytes": 83856,
+   "audio_secs": 2.493
+  },
+  {
+   "id": "mx40",
+   "set": "mix",
+   "group": "acp-bridge",
+   "voice": "Daria",
+   "ref": "Отвори acp_bridge.rs-а при ръкостискането.",
+   "spoken": "Отвори acp bridge dot rs-а при ръкостискането.",
+   "identifiers": [
+    "acp_bridge.rs"
+   ],
+   "inflected": [
+    "acp_bridge.rs-а"
+   ],
+   "wav": "mx40-Daria.wav",
+   "sha256": "caa819c6fe108b3ca3b28793a023e5f7ea17e04ac239f28d17786c4e90817ec5",
+   "bytes": 89800,
+   "audio_secs": 2.678
+  },
+  {
+   "id": "en10",
+   "set": "en",
+   "group": "acp-bridge",
+   "voice": "Daria",
+   "ref": "Keep the AcpBridgeConfig default.",
+   "spoken": "Keep the Acp Bridge Config default.",
+   "identifiers": [
+    "AcpBridgeConfig"
+   ],
+   "inflected": [],
+   "wav": "en10-Daria.wav",
+   "sha256": "121efde77514f1a46a3a43edef93bb3697c8cc318bee21f4c829882b4b380ea0",
+   "bytes": 66178,
+   "audio_secs": 1.94
+  },
+  {
+   "id": "es01",
+   "set": "en-samantha",
+   "group": "ledger-sync",
+   "voice": "Samantha",
+   "ref": "Pick the second option and keep LedgerWriter single-threaded.",
+   "spoken": "Pick the second option and keep Ledger Writer single threaded.",
+   "identifiers": [
+    "LedgerWriter"
+   ],
+   "inflected": [],
+   "wav": "es01-Samantha.wav",
+   "sha256": "ea6036f1586ea28000f4bf5870a4f3be969e9edf8106f7c4108bcab3b41408a9",
+   "bytes": 103200,
+   "audio_secs": 3.097
+  },
+  {
+   "id": "es02",
+   "set": "en-samantha",
+   "group": "webui-e2e",
+   "voice": "Samantha",
+   "ref": "Don't add PLAYWRIGHT_RETRIES, fix waitForReadBack.",
+   "spoken": "Don't add playwright retries, fix wait for read back.",
+   "identifiers": [
+    "PLAYWRIGHT_RETRIES",
+    "waitForReadBack"
+   ],
+   "inflected": [],
+   "wav": "es02-Samantha.wav",
+   "sha256": "7d3f2c4308c7cfd8575b3a22c23542ff0604df4ff9decf9470000af52710cd22",
+   "bytes": 104596,
+   "audio_secs": 3.141
+  },
+  {
+   "id": "es03",
+   "set": "en-samantha",
+   "group": "disk-guard",
+   "voice": "Samantha",
+   "ref": "Point CARGO_TARGET_DIR at the external disk.",
+   "spoken": "Point cargo target dir at the external disk.",
+   "identifiers": [
+    "CARGO_TARGET_DIR"
+   ],
+   "inflected": [],
+   "wav": "es03-Samantha.wav",
+   "sha256": "6a905a0a856f9868d9392b4053d716927b2edc144034c77076cdc0be766d5fc6",
+   "bytes": 86140,
+   "audio_secs": 2.564
+  },
+  {
+   "id": "es04",
+   "set": "en-samantha",
+   "group": "landing-queue",
+   "voice": "Samantha",
+   "ref": "Why is lint-specs red?",
+   "spoken": "Why is lint specs red?",
+   "identifiers": [
+    "lint-specs"
+   ],
+   "inflected": [],
+   "wav": "es04-Samantha.wav",
+   "sha256": "9179e24322f189543b85fed9b8dde1636f163d8b68ca4237844fe40c39fa54b2",
+   "bytes": 46520,
+   "audio_secs": 1.326
+  },
+  {
+   "id": "es05",
+   "set": "en-samantha",
+   "group": "talker-oom",
+   "voice": "Samantha",
+   "ref": "Keep oom_recovery on and log the replays.",
+   "spoken": "Keep oom recovery on and log the replays.",
+   "identifiers": [
+    "oom_recovery"
+   ],
+   "inflected": [],
+   "wav": "es05-Samantha.wav",
+   "sha256": "e1744729aaa432afd762b8a77b1e268cdb86f148f4c76cfd9b29d38a7a6bf1ac",
+   "bytes": 77224,
+   "audio_secs": 2.285
+  },
+  {
+   "id": "es06",
+   "set": "en-samantha",
+   "group": "spec-review",
+   "voice": "Samantha",
+   "ref": "Turn low_confidence_asks off during a call.",
+   "spoken": "Turn low confidence asks off during a call.",
+   "identifiers": [
+    "low_confidence_asks"
+   ],
+   "inflected": [],
+   "wav": "es06-Samantha.wav",
+   "sha256": "3b17f09ab16111a7f9abfad79355be0b4fe8605321183260d5bc7f5d18086fa0",
+   "bytes": 85460,
+   "audio_secs": 2.543
+  },
+  {
+   "id": "es07",
+   "set": "en-samantha",
+   "group": "runner-fleet",
+   "voice": "Samantha",
+   "ref": "Move the job to macos-arm64 if it waits.",
+   "spoken": "Move the job to macos arm64 if it waits.",
+   "identifiers": [
+    "macos-arm64"
+   ],
+   "inflected": [],
+   "wav": "es07-Samantha.wav",
+   "sha256": "68617173259b52d5ccd0cfe335c2c23fd0199b7d13258fbb7f4f09e7a28ddf08",
+   "bytes": 108258,
+   "audio_secs": 3.255
+  },
+  {
+   "id": "es08",
+   "set": "en-samantha",
+   "group": "release",
+   "voice": "Samantha",
+   "ref": "Who maintains publish_linux_tarballs?",
+   "spoken": "Who maintains publish linux tarballs?",
+   "identifiers": [
+    "publish_linux_tarballs"
+   ],
+   "inflected": [],
+   "wav": "es08-Samantha.wav",
+   "sha256": "73a69cdd6122c16d6d54f62627420895a221b1be821d879d16b955f06f996468",
+   "bytes": 77510,
+   "audio_secs": 2.294
+  },
+  {
+   "id": "es09",
+   "set": "en-samantha",
+   "group": "semantic-index",
+   "voice": "Samantha",
+   "ref": "Run rebuild_vocabulary only on merge.",
+   "spoken": "Run rebuild vocabulary only on merge.",
+   "identifiers": [
+    "rebuild_vocabulary"
+   ],
+   "inflected": [],
+   "wav": "es09-Samantha.wav",
+   "sha256": "5bec79c84f2bfc9aa6ee7802d78fdaea7addf55625596225a91a2061db4ca3e3",
+   "bytes": 79370,
+   "audio_secs": 2.352
+  },
+  {
+   "id": "es10",
+   "set": "en-samantha",
+   "group": "acp-bridge",
+   "voice": "Samantha",
+   "ref": "Keep the AcpBridgeConfig default.",
+   "spoken": "Keep the Acp Bridge Config default.",
+   "identifiers": [
+    "AcpBridgeConfig"
+   ],
+   "inflected": [],
+   "wav": "es10-Samantha.wav",
+   "sha256": "60cf521f180c421cbcbebccd5b86839dd0ee64434729024b2101c4bf09246cd0",
+   "bytes": 66820,
+   "audio_secs": 1.96
+  }
+ ]
+}

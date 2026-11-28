@@ -23,7 +23,7 @@ Every authoritative requirement in `specs/Manager-Agent.md` (`FM-AREQ1` through 
 
 - `FM0`: Specification & Prompt Alignment (`FM-AREQ1`..`FM-AREQ31`, Three-Part Manager Context, Fork-to-Distill, Executive Reviews, Competitive Matrix)
 - `FM1`: Workspace Index, Org-Mode Manager Journal Linter & Config (`FM-AREQ12`, `FM-AREQ15`)
-- `FM2`: File-Group Delta Watchers, `--seed-from` Cross-Agent Context Cloning & Notification Routing (`FM-AREQ8`, `FM-AREQ12`)
+- `FM2`: Scoped Manager Seeds (`FM-AREQ23`); `--until-event` and the proxy re-arm (`FM-AREQ14`) wait for spec approval (re-planned 2026-11-27)
 - `FM3`: Two-Tier Persistent Manager (`@fleet-manager` & `@<plan-slug>`), 4-Stage Initiative Pipeline, Cross-Campaign Conflict Detection, Operational Problem Solving & Reorganization (`FM-AREQ1`, `FM-AREQ2`, `FM-AREQ3`, `FM-AREQ4`, `FM-AREQ5`, `FM-AREQ14`, `FM-AREQ19`, `FM-AREQ27`, `FM-AREQ31`)
 - `FM4`: Fork-from-Main-Manager Execution (`--loop smart`), Gate-Then-Nudge Journal Exit Contract & Pre-Teardown Experience Preservation (`FM-AREQ12`, `FM-AREQ13`)
 - `FM5`: `Fork-to-Distill` Operator Statement Capture & Post-Hoc Review Sidebar (`FM-AREQ7`, `FM-AREQ11`, `FM-AREQ12`, `FM-AREQ13`)
@@ -54,7 +54,7 @@ Execution follows the operator's schedule below. The =:depends_on:= properties a
 | Wave | Milestone(s) | Scope |
 |------+--------------+-------|
 | Wave 1 | `FM1` | Consume verified `FM1P`; finish Workspace Index, declarative Org schemas, journal lint, and configuration integration. |
-| Wave 2 | `FM2` | File-group delta watchers, cross-agent context seeding, and notification routing after `FM1`. |
+| Wave 2 | `FM2` | Scoped Manager seeds after `FM1` (re-planned 2026-11-27). |
 | Wave 3 | `FM3` | Two-tier persistent Manager and initiative coordination after `FM2`. |
 | Wave 4 | `FM4` ∥ `FM6` ∥ `FM8` ∥ `FM11` | Execution forks, autonomy, capacity signals, and variants/intake once each milestone's dependencies are complete. |
 | Wave 5 | `FM5` ∥ `FM7` ∥ `FM9` | Distillation, session review/rewind, and inbox/navigation once each milestone's dependencies are complete. |
@@ -87,7 +87,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 - [X] FM0: Specification and Prompt Alignment for Fleet & Campaign Manager
 - [X] FM1P: oq Consumer Compatibility and Display Projections
 - [ ] FM1: Workspace Index, Declarative Org-Mode Manager Journal Schema Enforcer & Config
-- [ ] FM2: File-Group Delta Watchers, Cross-Agent Context Cloning & Notification Routing
+- [ ] FM2: Scoped Manager Seeds
 - [ ] FM3: Two-Tier Persistent Manager, Initiative Pipeline, Conflict Detection & Reorganization
 - [ ] FM4: Fork-from-Main-Manager Execution (--loop smart) & Pre-Teardown Experience Preservation
 - [ ] FM5: Fork-to-Distill Operator Statement Capture & Post-Hoc Review Sidebar
@@ -105,7 +105,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 - [ ] FM17: Manager Conversations: Start, Settle, Hide, Summarize
 - [ ] FM18: WebUI Home: the Task-Details Shell as the Conversation Page, the Tree Sidebar and the Dashboard Page
 - [ ] FM19: TUI Home Parity
-- [ ] FM20: The Seed's Scripted Tool-Call Turns in the Proxy's Feed Stage
+- [X] FM20: The Seed's Scripted Tool-Call Turns in the Proxy's Feed Stage
 - [ ] FM22: The Manager on Any Server, Placed Like Any Session (Bridge Manager BRM1)
 - [ ] FM23: A Manager Starts Workers with the Ordinary CLI and Labels Them with Their Conversation (Bridge Manager BRM2)
 - [ ] FM25: The Manager Sees and Answers Fleet Sessions Through the Substrate (Bridge Manager BRM8)
@@ -894,82 +894,119 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - =crates/ah-cli/tests/spec_bootstrap_and_journal_lint.rs= — Real-CLI bootstrap-index and journal/milestone lint coverage
     - =crates/ah-cli/tests/workflow_engine.rs= — =/spec bootstrap-index= router and loop coverage
 
-** FM2: File-Group Delta Watchers, Cross-Agent Context Cloning & Notification Routing
+** FM2: Scoped Manager Seeds
    :PROPERTIES:
    :status: planned
    :depends_on: FM1
-   :complexity: large
+   :complexity: medium
    :END:
 
-   /Superseded in part (operator decision, 2026-11-13; =specs/Manager-Agent.md= =FM-AREQ23=, =FM-AREQ25=): there is no long-lived Manager session to deliver file-group deltas into; a new entry or edit reaches the next spawn's seed (§ The seed). Re-plan against the spawn model before starting. Generalized (operator, 2026-11-18; =FM-AREQ25=): an event is processed by an event fork whose lifetime is set by =manager-event-forking-ttl= and =manager-max-tokens-in-fork=; TTL 0, the default, is one fresh fork per event, so "spawns" above reads "is processed by an event fork" (=FM14=)./
+   /Superseded in part (operator decision, 2026-11-13; =specs/Manager-Agent.md= =FM-AREQ23=, =FM-AREQ25=): there is no long-lived Manager session to deliver file-group deltas into; a new entry or edit reaches the next spawn's seed (§ The seed). Re-plan against the spawn model before starting. Generalized (operator, 2026-11-18; =FM-AREQ25=): an event is processed by an event fork whose lifetime is set by =manager-event-forking-ttl= and =manager-max-tokens-in-fork=; TTL 0, the default, is one fresh fork per event, so "spawns" above reads "is processed by an event fork" (=FM14=). Re-planned on 2026-11-27 (Implementation Notes)./
 
-   Implement the Three-Part Manager Context file watchers and startup hash reconciliation (`manager_journal.entry`, `workspace_index.delta`, `manager_behavior.delta`), extend `ah agent monitor` with `--until-event` and `--scope <all|fleet|campaign:<slug>|repo:<name>>` across both SQLite and the sandbox drain socket, add turn-boundary re-arming in `llm-api-proxy`, and implement cross-agent `--seed-from <session-id|@alias>` context cloning (`FM-AREQ8`, `FM-AREQ12`).
+   Give a focused campaign manager a scoped seed (=specs/Manager-Agent.md= =FM-AREQ23=, § The seed, "Scoped seeds"): the fleet manager's seed holds every journal entry, a focused manager's (=@<plan-slug>=) holds only the entries of its campaign, its governed repositories and the fleet, and spawns of one scope share a prefix. Two monitor items that are not Manager-specific stay here, blocked until their spec text is approved: =ah agent monitor --until-event= and the proxy's re-arm of an expired monitor (=FM-AREQ14=).
+
+*** Implementation Notes (re-plan, 2026-11-27)
+    - Why. FM2 was planned on 2026-10-28 for a long-lived Manager session fed live deltas. The operator retired that session on 2026-11-13 (=FM-AREQ23=, =FM-AREQ25=), and on 2026-11-18 made each event an event fork seeded from the journal (=FM14=). This re-plan keeps only what the spawn and event-fork model still needs from FM2, and names the owner of the rest. It writes no product code.
+    - Start. FM2 started on 2026-11-27, with this re-plan, while two of FM1's release items were still open: publishing the oq release, which needs the operator's release secrets, and the Windows oq package (FM1's =repro.nim= row). fm-mgr judged that neither affects FM2's code. FM2's =:depends_on: FM1= stays, so the implementation still waits for FM1 to complete.
+    - Approved basis. The active deliverable rests on =FM-AREQ23= and § The seed, "Scoped seeds", in =specs/Manager-Agent.md=. =5a40a92b80e= wrote the filter as =ah agent monitor --scope campaign:<plan-slug>,repo:<governed-repos>,fleet= (approved 2026-10-28 by operator, relayed by fm-mgr, with FM0's Manager-Agent.md record). =ee80b7bafe= (2026-11-13) restated it for the seed while recording that day's operator decision; that wording has no Spec Changes record of its own. FM2 changes neither, so neither is a Spec Changes record here.
+    - Original deliverable 1 (three file-group producers, a 200 ms =notify= watcher, SQLite hash and mtime reconciliation at startup, the =manager_journal.entry=, =workspace_index.delta= and =manager_behavior.delta= events): superseded. =FM-AREQ23= says an entry or edit "reaches the Manager in the seed of the next session spawned after it", and =FM-AREQ25='s "A fork whose journal has moved on takes no further event" (operator, 2026-11-19) says "Nothing delivers the missed entries to a live fork; the fresh seed is the only way a fork learns them." Its purpose is met by the seed assembly in =crates/ah-manager-agent= (=seed.rs=, =seed_source.rs=, first landed in =c61bd38251= on 2026-11-14), which reads the workspace root repository's history on every spawn, so an edit made while nothing ran is in the next seed with no reconciliation step. Its tests: =appending_an_item_changes_no_byte_before_it=, =between_restarts_each_seed_extends_the_previous_one= and =uncommitted_work_is_rendered_apart_from_the_seed= (=crates/ah-manager-agent/src/seed_tests.rs=), =as_the_repository_grows_each_seed_starts_with_the_one_before= (=crates/ah-manager-agent/tests/seed_source.rs=). A live fork that missed an entry is retired by =FM14= (=manager_event_fork_retires_when_journal_moves_on=, =crates/ah-rest-server/tests/manager_event_fork_lifetime.rs=). FM21's seeded launch reads the journal through the same =read_seed_source= (=journal_window= in =crates/ah-cli/src/manager_seed_assembly.rs=).
+    - Original deliverable 2, =--scope=: kept as the scoped seed (Deliverables). The filter is the one =ah agent monitor --scope campaign:<plan-slug>,repo:<governed-repos>,fleet= applied, now applied when the seed is assembled. =--until-event=: kept, blocked. Its only spec text is the recommendation under "Open question — a blocking wait instead of a watch" in =specs/Agent-Notification-Channel.md=, which is not approved.
+    - Original deliverable 3, proxy re-arm: kept, blocked, and no longer a need of the event forks. An event fork arms no watches (=specs/Manager-Agent.md= § The seed script, =watches=); the operator's conversation fork does, and today the model re-arms them at the expiry notice. =FM-AREQ14= (approved) wants Agent Harbor to re-arm them. Its mechanism, "Keeping the monitor armed: proxy re-arm after expiry" in =specs/Agent-Notification-Channel.md=, is still "Proposed (2026-10-23)". It keys the re-arm on the end-of-watch notice or a stale presence record. The original deliverable keyed it on a completed =--until-event= result, which is the open question's variant. The =[notifications] monitor-rearm-min-interval= and =monitor-rearm-max= keys it needs are not in =specs/Configuration.md=.
+    - Original deliverable 4, =--seed-from=: handed off. Seeding a session from another session of the same agent is EP11's (=2026-10-06-Enabled-Practices.milestones.org=, deliverable "Seeding", test =e2e_persistent_seed_from_session=), governed by =specs/Persistent-Agents.md= § Seeding a session and =specs/CLI/session.md= (=ah session new --seed-from=). Translating history from one agent to another is Agent Session Supervision's (=specs/Agent-Session-Supervision.md= § 7, the =AgentSessionWriter= registry, =ah session-file convert=, =AhrImportCapability= and its lossy-conversion policy; =Agent-Session-Supervision.milestones.org= M2 completed, M3 in progress). A translator in =crates/ah-agents/src/agent_fork/cross_agent.rs= would be a second converter, which that plan forbids. The original deliverable also contradicted the spec: § Seeding a session says the seeded session's first request is a cache write, not =prompt_cache_preserved: true=, and the command is =ah session new --seed-from=, not =ah task --seed-from=.
+    - Citations corrected. The original plan cited =FM-AREQ8= and =FM-AREQ12=, which are now "Drafted and automatic answers" and "The inbox is navigation"; the requirements FM2 serves are =FM-AREQ23= and, for the re-arm, =FM-AREQ14=. =specs/Session-Forking.md= does not exist. =specs/Agent-Notification-Channel.md= has no "Single-Turn Wake Mode" or "Manager Context File-Group Producers" section; the producers' text is the section marked "Superseded for the Manager".
+    - Design choices for the scoped seed, each checked against the approved text:
+      - Open, needs an operator decision: the window and rolling restart of =plan_journal= are computed over the scoped journal, so another scope's entries do not reset a scope's prefix. No approved text says which journal the window counts. The trigger in § Zero-Compaction Rolling Session Restart, "A spawn whose seed's journal part (parts 5 and 6 …) would exceed =manager-journal-window-tokens=", reads as the scoped part, but it is itself "☐ Proposed, for the operator". Added to Spec Changes record 1.
+      - Open, needs an operator decision: the uncommitted entries of part 7 are filtered by the same scope. =FM-AREQ23= says scoped seeds let focused managers "see only the Manager Journal entries relevant to their campaign or repositories", which favours filtering, but § The seed scopes "the seed", and part 7 is "after the seed and outside the shared prefix". Added to Spec Changes record 1.
+      - Settled by =FM-AREQ25= (=specs/Manager-Agent.md=, "A fork whose journal has moved on takes no further event", operator, 2026-11-19): "When any other fork has appended a journal entry since a live fork's seed, that fork is retired after its current event". The rule names no scope, and § Event forks and their lifetime repeats it as "no other fork has appended an entry since its seed". So =ManagerSpawn::entries= keeps listing every entry read, FM14's check is unchanged, and an out-of-scope entry retires a live focused fork. Exempting out-of-scope entries would be a spec change.
+    - Wiring a scope to a campaign manager's role (its plan slug and governed repositories) is FM3's, and is not done here. So is scoping FM21's =journal_window=, the seeded launch's journal step, which renders entries itself and does not go through =build_seed=.
 
 *** Spec Changes
-    - =specs/Agent-Notification-Channel.md= (`§Manager Context File-Group Producers`, `§Single-Turn Wake Mode`)
-    - =specs/Manager-Agent.md= (`FM-AREQ8`, `FM-AREQ12`, `§Keeping the Cached Prefix Fresh via ah agent monitor`)
-    - =specs/Session-Forking.md= (`§Cross-Agent Context Cloning (--seed-from)`)
+    - spec: specs/Manager-Agent.md
+      sections: The seed: fixed order, append-only (Scoped seeds, "What a focused scope admits")
+      summary: Proposed: a scope filters entries only, deltas reach every seed; a focused scope admits =:SCOPE: fleet=, its =:CAMPAIGN:= and =:REPOS:= naming a governed repository by exact name; the same filter applies to part 7's uncommitted entries; the rolling restart's window counts the scoped journal part; an entry whose drawer fails the journal schema is kept in every scoped seed and reported by =ah lint=, an exception to "holds only" in the approved text.
+      commits: 3d34b9e535
+      approval: pending
+    - spec: specs/Agent-Notification-Channel.md
+      sections: Keeping the monitor armed: proxy re-arm after expiry
+      summary: Existing proposed text (2026-10-23): the proxy re-arms an ended or dead monitor watch at a turn start, keyed on the end-of-watch notice or a stale presence record, with =--since= the last delivered event, at most one re-arm per ended watch, bounded by =[notifications] monitor-rearm-min-interval= (5 minutes) and =monitor-rearm-max= (200). Both keys still need adding to =specs/Configuration.md=.
+      commits: 81c20331c6
+      approval: pending
+    - spec: specs/Agent-Notification-Channel.md
+      sections: Keeping the monitor armed: proxy re-arm after expiry (Open question — a blocking wait instead of a watch)
+      summary: Existing proposed recommendation: add =ah agent monitor --until-event=, a background command that blocks until the next admitted event or batch, prints it and exits, re-armed by the proxy on its completion notice, as the fallback for agents with a notifying background command but no stream watcher.
+      commits: 81c20331c6
+      approval: pending
 
 *** Deliverables
-    - [ ] Extend `crates/ah-notification-routing/src/agent_admission.rs` (`AdmissionClass::MessagesAddressedToThisAgent` or dedicated `AdmissionClass::ManagerArtifactDeltas`, updating `registration_admits_exactly_the_spec_classes_and_kinds`) and `crates/ah-notification-routing/src/agent_session_producers.rs` with three producers backed by both a debounced (200 ms) `notify` watcher in the host session supervisor AND persisted per-file content hashes/mtimes in SQLite (so file edits that occur between single-turn `ah agent monitor --until-event` invocations are reconciled immediately on startup):
-      - `ManagerJournalEntryProducer`: watches `<manager-journal-dir>/`, validates new/updated `.org` files via `ah_domain_types::manager_journal::validate_journal_entry`, and emits `manager_journal.entry` carrying `:SCOPE:`, `:CAMPAIGN:`, `:REPOS:`, `:REFS:`, and the entry body.
-      - `WorkspaceIndexDeltaProducer`: watches `<workspace-index-path>` and emits `workspace_index.delta` with a compact unified diff.
-      - `ManagerBehaviorDeltaProducer`: watches `AGENTS.md`, `.ah/manager/`, and `.ah/autonomy.md` and emits `manager_behavior.delta`.
-    - [ ] Extend `crates/ah-cli/src/agent/monitor.rs` and `crates/ah-notification-routing/src/drain_endpoint.rs` (`DrainOp::Read`) with:
-      - `--until-event`: blocks until at least one matching event arrives (or returns immediately if unread events since `--since <cursor>` already exist), prints the batch + `cursor: <seq>`, and exits `0`.
-      - `--scope <selector>`: accepts `all` (for `@fleet-manager`, matching all scopes) or comma-separated selectors `fleet`, `campaign:<plan-slug>`, `repo:<repo-name>` (for `@<plan-slug>`, matching `:SCOPE: fleet`, `:CAMPAIGN: <plan-slug>`, or `:REPOS:` intersecting `<repo-name>`). Works identically over direct SQLite (`open_session_pool`) and the sandbox Unix drain socket (`run_through_endpoint`).
-    - [ ] Extend `MonitorBootstrapSpec` in `crates/ah-domain-types/src/monitor_bootstrap.rs` and `MonitorBootstrap` in `crates/llm-api-proxy/src/monitor_bootstrap.rs` with `MonitorRearmPolicy` (`min_interval`, `max_rearms`, `until_event_cursor`): re-inject `toolu_agentharbor_monitor_rearm_<n>` on subsequent proxy requests **only** when the transcript's last `ah agent monitor --until-event` `tool_use` already has its matching `tool_result` and no tool call is in flight.
-    - [ ] Implement `--seed-from <session-id|@alias>` across `crates/ah-cli/src/common_agent_flags.rs`, `crates/ah-agents/src/agent_fork/mod.rs`, and `crates/ah-core/src/session_forker.rs`:
-      - Same-agent, same-model: native transcript fork preserving the upstream prompt cache (`prompt_cache_preserved = true`).
-      - Different agent or model: translate the source session's canonical `SessionEvent` timeline into the target agent's native session format (`crates/ah-agents/src/agent_fork/cross_agent.rs` (new)) and emit a `SessionSeeded` event with `source_session_id`, `source_agent`, `target_agent`, and `prompt_cache_preserved: false`.
+    - [ ] Scoped seed assembly in =crates/ah-manager-agent=: a seed scope (new, in =seed.rs=) that =build_seed= and =ManagerContextSource::spawn= (=spawn.rs=) take. The fleet scope holds every entry. A focused scope is a plan slug and a set of governed repository names, and admits an entry with =:SCOPE: fleet=, a =:CAMPAIGN:= equal to the slug, or a =:REPOS:= that names a governed repository exactly. Entries are classified with =ah_domain_types::manager_journal::validate_journal_entry=. The filter applies to the committed journal before =plan_journal=; Workspace Index and Behavior File deltas are never filtered. Spawns of one scope share a prefix (=FM-AREQ23=; § The seed, "Scoped seeds"; Implementation Notes, "Approved basis").
+      - [ ] The choices only Spec Changes record 1 proposes: the uncommitted entries of part 7 filtered by the same scope; =plan_journal='s window and rolling restart computed over the scoped journal; an entry whose drawer fails the journal schema kept in every scope. Blocked until Spec Changes record 1 is approved.
+    - [ ] =ah agent monitor --until-event=, over direct SQLite and the sandbox drain socket (=crates/ah-cli/src/agent/monitor.rs=, =DrainOp::Read= in =crates/ah-notification-routing/src/drain_endpoint.rs=): block until the next admitted event or batch, print it, and exit. Blocked until Spec Changes record 3 is approved. Not Manager-specific; fm-mgr may move it to an Agent Notification Channel milestone.
+    - [ ] Proxy re-arm of an expired monitor (=FM-AREQ14=), in =crates/llm-api-proxy/src/monitor_bootstrap.rs= and =crates/ah-domain-types/src/monitor_bootstrap.rs=, as "Keeping the monitor armed" specifies, and the two =[notifications]= keys in =specs/Configuration.md= and =crates/config-core=. Blocked until Spec Changes record 2 is approved. Not Manager-specific; fm-mgr may move it to an Agent Notification Channel milestone.
+    - /Superseded (2026-11-13; =FM-AREQ23=, =FM-AREQ25=):/ the three file-group producers with a =notify= watcher and SQLite reconciliation at startup. The seed assembly and FM14's retirement of a fork whose journal moved on deliver their purpose (Implementation Notes).
+    - /Handed off (2026-11-27):/ =--seed-from=. Same-agent seeding is EP11's (=2026-10-06-Enabled-Practices.milestones.org=); cross-agent history translation is Agent Session Supervision's (=Agent-Session-Supervision.milestones.org=, =AhrImportCapability=). Implementation Notes has the detail.
 
 *** Verification
-    - test_name: test_file_group_producers_and_startup_hash_reconciliation
-      file: crates/ah-notification-routing/src/agent_session_producers.rs
-      description: Unit test verifying that creating a valid `.ah/manager-journal/2026/10/2026-10-28T12-00-00Z-m1.org` emits `manager_journal.entry`, modifying `.ah/workspace-index.md` emits `workspace_index.delta`, and modifying a file while the watcher is stopped still emits the delta event on startup hash reconciliation.
+    - test_name: a_scoped_seed_holds_its_campaign_its_repos_and_fleet_entries
+      file: crates/ah-manager-agent/src/seed_tests.rs
+      description: A journal with entries for =:SCOPE: fleet=, campaign =auth=, campaign =billing=, =:REPOS: api= and =:REPOS: webui=, and one index delta. The seed of the focused scope (=auth=, governed repository =api=) holds the fleet, =auth= and =api= entries in journal order, and the delta, and nothing of =billing= or =webui=.
       status: pending
-      falsifying_mutation: Skipping startup hash comparison against SQLite state drops edits made while `--until-event` was exited
-      negative_control: Writing an invalid `.org` file without `:REFS:` emits a lint warning and does NOT emit `manager_journal.entry`
-    - test_name: test_monitor_until_event_and_scope_filtering_sqlite_and_drain_socket
-      file: crates/ah-cli/src/agent/monitor.rs
-      description: Integration test verifying `ah agent monitor --until-event --scope campaign:auth,repo:api,fleet` receives `fleet`, `campaign:auth`, and `repo:api` entries while filtering out `campaign:billing` and `repo:webui` entries across both direct SQLite and Unix drain-socket paths, whereas `--scope all` receives all entries.
+      vacuity_guard: Asserts each admitted entry's text is present and the exact count of entries rendered
+      negative_control: The =campaign:billing= and =repo:webui= entries are absent, and a =:REPOS: api-gateway= entry is absent (no prefix match)
+      falsifying_mutation: Admitting every entry, or matching =:REPOS:= by prefix, fails the absence assertions
+    - test_name: the_fleet_scope_holds_every_entry
+      file: crates/ah-manager-agent/src/seed_tests.rs
+      description: On the same journal, the fleet scope's seed is byte-identical to the seed built with no scope.
       status: pending
-      vacuity_guard: Asserts exact event count and cursor advancement on both transport paths
-    - test_name: test_monitor_bootstrap_rearms_only_after_completed_until_event_tool_result
-      file: crates/llm-api-proxy/src/monitor_bootstrap.rs
-      description: Unit test verifying `MonitorBootstrap` re-arms `toolu_agentharbor_monitor_rearm_1` after the previous `--until-event` tool_use has a matching tool_result, respects `min_interval` and `max_rearms`, and does NOT inject mid-turn while another tool call is pending.
+      falsifying_mutation: Applying any focused filter to the fleet scope drops an entry and breaks byte identity
+    - test_name: spawns_of_one_scope_share_a_prefix
+      file: crates/ah-manager-agent/src/seed_tests.rs
+      description: Appending an entry of another campaign leaves the focused scope's seed byte-identical; appending one of its own campaign extends it, starting with the previous seed byte for byte.
       status: pending
-      negative_control: A request carrying an unresolved tool_use or within min_interval receives zero synthetic monitor tool calls
-    - test_name: test_cross_agent_seed_from_timeline_translation
-      file: crates/ah-agents/src/agent_fork/cross_agent.rs
-      description: Unit test verifying a multi-turn Claude session timeline is translated into Codex and Gemini native session formats with system context, tool summaries, and assistant turns preserved.
+      vacuity_guard: The second append does change the seed (its length grows)
+      falsifying_mutation: Admitting the other campaign's entry into the focused seed breaks the byte identity; once Spec Changes record 1 is approved, computing the window over the unscoped journal, with a window the other campaign's entry crosses, restarts the focused prefix and fails the shared-prefix assertion
+    - test_name: a_scoped_seed_from_history_grows_only_with_its_own_entries
+      file: crates/ah-manager-agent/tests/seed_source.rs
+      description: In a real git repository, commits add fleet, =auth= and =billing= entries in turn. Each successive =auth=-scoped seed read with =read_seed_source= starts with the one before; a =billing= commit leaves it unchanged.
       status: pending
-      falsifying_mutation: Dropping tool-result turns from the translator fails the turn-count and content assertions
-    - test_name: e2e_seed_from_same_and_cross_agent
-      file: tests/e2e-tests/acp-client-runs-scenario/tests/agent_fork.rs
-      description: Higher-layer E2E test extending `tests/e2e-tests/acp-client-runs-scenario/tests/agent_fork.rs` verifying `ah task --seed-from <id>` clones context both within the same agent (`prompt_cache_preserved: true`) and across different agent types (`prompt_cache_preserved: false`).
+      negative_control: The fleet-scoped seed of the same history grows at every commit
+    - test_name: an_entry_the_schema_refuses_is_kept_in_every_scope
+      file: crates/ah-manager-agent/src/seed_tests.rs
+      description: Blocked on Spec Changes record 1. An entry with no =:SCOPE:= (refused by the journal schema) is in the seed of every focused scope and of the fleet scope.
       status: pending
-      allowed_mocks: LLM API Proxy scenario mock for the LLM only
+      falsifying_mutation: Dropping an entry the schema refuses fails the presence assertion
+    - test_name: monitor_until_event_returns_the_next_batch_over_sqlite_and_the_drain_socket
+      file: crates/ah-cli/tests/agent_monitor.rs
+      description: Blocked on Spec Changes record 3. =ah agent monitor --until-event= started with nothing pending blocks, prints the next admitted event when it arrives, and exits 0; with events already pending after =--since= it prints them and exits at once. Both over direct SQLite and over the drain socket.
+      status: pending
+      vacuity_guard: Asserts the exact events printed and the exit code on both transports
+      negative_control: An event not admitted for the session does not end the wait
+    - test_name: proxy_rearms_an_ended_watch_at_a_turn_start_within_its_bounds
+      file: crates/llm-api-proxy/tests/monitor_bootstrap.rs
+      description: Blocked on Spec Changes record 2. After the end-of-watch notice for a =toolu_agentharbor_monitor_= watch, or a stale presence record, the next request that starts a turn gets a synthetic =toolu_agentharbor_monitor_rearm_<n>= call with =--since= the last delivered event; no second re-arm within =monitor-rearm-min-interval= and none past =monitor-rearm-max=.
+      status: pending
+      negative_control: A request that continues a tool loop (its last user turn carries another =tool_result=) gets no synthetic call, and the re-arm waits for the next turn start
+    - Superseded: =test_file_group_producers_and_startup_hash_reconciliation= (=crates/ah-notification-routing/src/agent_session_producers.rs=), with original deliverable 1. The seed assembly's tests and FM14's =manager_event_fork_retires_when_journal_moves_on= cover its purpose (Implementation Notes).
+    - Replaced: =test_monitor_until_event_and_scope_filtering_sqlite_and_drain_socket=. Its scope half is now the scoped-seed tests above; its =--until-event= half is =monitor_until_event_returns_the_next_batch_over_sqlite_and_the_drain_socket=.
+    - Replaced: =test_monitor_bootstrap_rearms_only_after_completed_until_event_tool_result=, by =proxy_rearms_an_ended_watch_at_a_turn_start_within_its_bounds=, which keys the re-arm as the spec text does.
+    - Handed off: =test_cross_agent_seed_from_timeline_translation= (to Agent Session Supervision, whose M2 tests cover conversion through =AhrImportCapability=) and =e2e_seed_from_same_and_cross_agent= (same-agent seeding to EP11's =e2e_persistent_seed_from_session=).
 
 *** Modules to Study & Entry Points
-    - =crates/ah-notification-routing/src/agent_admission.rs= & =agent_session_producers.rs= — Notification admission classes and producers
-    - =crates/ah-notification-routing/src/drain_endpoint.rs= — Sandbox Unix socket drain endpoint
-    - =crates/ah-cli/src/agent/monitor.rs= — `ah agent monitor` CLI
-    - =crates/ah-domain-types/src/monitor_bootstrap.rs= & =crates/llm-api-proxy/src/monitor_bootstrap.rs= — Proxy monitor bootstrap and re-arming
-    - =crates/ah-agents/src/agent_fork/mod.rs= & =crates/ah-core/src/session_forker.rs= — Session forking and seeding
+    - =crates/ah-manager-agent/src/seed.rs= — =SeedSource=, =JournalItem=, =plan_journal=, =build_seed=, =render_uncommitted=: the seed in its fixed order and the rolling restart
+    - =crates/ah-manager-agent/src/seed_source.rs= — =read_seed_source=: the journal read from the workspace root repository's history
+    - =crates/ah-manager-agent/src/spawn.rs= — =ManagerContextSource::spawn=, =ManagerSpawn::entries=: where a spawn gets its seed
+    - =crates/ah-domain-types/src/manager_journal.rs= — =validate_journal_entry=, =ManagerJournalEntry= (=scope=, =campaign=, =repos=)
+    - =crates/ah-cli/src/agent/monitor.rs= and =crates/ah-notification-routing/src/drain_endpoint.rs= — =ah agent monitor= over SQLite and the drain socket (blocked items)
+    - =crates/llm-api-proxy/src/monitor_bootstrap.rs= — the first-response monitor bootstrap the re-arm extends (blocked item)
 
 *** Key Source Files
-    - =crates/ah-notification-routing/src/agent_admission.rs=
-    - =crates/ah-notification-routing/src/agent_session_producers.rs=
-    - =crates/ah-notification-routing/src/drain_endpoint.rs=
+    - =crates/ah-manager-agent/src/seed.rs=
+    - =crates/ah-manager-agent/src/spawn.rs=
+    - =crates/ah-manager-agent/src/seed_tests.rs=
+    - =crates/ah-manager-agent/tests/seed_source.rs=
     - =crates/ah-cli/src/agent/monitor.rs=
+    - =crates/ah-notification-routing/src/drain_endpoint.rs=
     - =crates/ah-domain-types/src/monitor_bootstrap.rs=
     - =crates/llm-api-proxy/src/monitor_bootstrap.rs=
-    - =crates/ah-cli/src/common_agent_flags.rs=
-    - =crates/ah-agents/src/agent_fork/mod.rs=
-    - =crates/ah-agents/src/agent_fork/cross_agent.rs= (new)
-    - =crates/ah-core/src/session_forker.rs=
-    - =tests/e2e-tests/acp-client-runs-scenario/tests/agent_fork.rs=
 
 ** FM3: Two-Tier Persistent Manager, Initiative Pipeline, Conflict Detection & Reorganization
    :PROPERTIES:
@@ -1525,6 +1562,8 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 
    Implement `--shared-context-fork` Variant Sweeps for `ah review` and `ah implement` (`FM-AREQ9`), multi-agent/model task variants (`ah task --variants <N> --agent <a1,a2> --model <m1,m2>`, `FM-AREQ10`), Day-1 Engineering Starter Packs (`ah-lib/templates/starter-packs/`, `FM-AREQ26`), `ah connect <service>` (`FM-AREQ27`), and GitHub/Linear issue assignment, label triggers, and progress write-back (`FM-AREQ28`).
 
+   Note (2026-11-27, FM2 re-plan): the =seedFrom= / =--seed-from= this milestone's =--shared-context-fork= relies on is no longer FM2's. Same-agent seeding is EP11's (=2026-10-06-Enabled-Practices.milestones.org=, =ah session new --seed-from=); seeding across agents or models goes through Agent Session Supervision's =AhrImportCapability= (=Agent-Session-Supervision.milestones.org=). =:depends_on: FM2= no longer brings it, so the =--shared-context-fork= rows also wait for EP11's "Seeding" deliverable.
+
 *** Spec Changes
     - =specs/CLI/review.md= (`--shared-context-fork` in `COMMON REVIEW OPTIONS` and `ah review milestone`)
     - =specs/Manager-Agent.md= (`FM-AREQ9`, `FM-AREQ10`, `FM-AREQ26`, `FM-AREQ27`, `FM-AREQ28`)
@@ -1609,6 +1648,8 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
    :END:
 
    /Superseded in part (operator decision, 2026-11-13; =specs/Manager-Agent.md= =FM-AREQ23=, =FM-AREQ25=): probes 2 and 3 assume forks of a warm canonical Manager and monitor deltas into it. Under the spawn model the simulator and scenario mode prove only the seed logic, on the captured requests and never on cache-read tokens; the provider's cache is proven by the real-mode probe and by the live per-spawn Manager cache-hit ratio from the proxy usage feed (§ Verifying the cached prefix). Re-plan against the spawn model before starting. Generalized (operator, 2026-11-18; =FM-AREQ25=): an event is processed by an event fork whose lifetime is set by =manager-event-forking-ttl= and =manager-max-tokens-in-fork=; TTL 0, the default, is one fresh fork per event, so "spawns" above reads "is processed by an event fork" (=FM14=)./
+
+   Note (2026-11-27, FM2 re-plan): probe 2's =--seed-from= path is EP11's now (=2026-10-06-Enabled-Practices.milestones.org=), and probe 3's =--until-event= turn and =workspace_index.delta= event are not built by FM2: the deltas are superseded by the seed, and =--until-event= waits for spec approval (FM2, Spec Changes record 3).
 
    Build a repeatable, dual-mode empirical prompt-cache validation harness (`scripts/probe_prompt_cache_expectations.py` and `just probe-prompt-cache-expectations`, following `scripts/probe_account_cache_affinity.py`) that runs deterministically against `llm-api-proxy`'s virtual-clock cache simulator in CI (`--mode simulator`) and can be re-run on demand or on a periodic schedule with real provider accounts (`--mode real --confirm-real-spend`) to verify that upstream LLM caching behaviors across all surfaces in `crates/ah-llm-cost/data/cache-surfaces.toml` still match our architectural expectations (`FM-AREQ8`, `FM-AREQ9`, `FM-AREQ12`).
 
@@ -1739,7 +1780,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 
 ** FM15: The AREQ Ledger
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: FM1
    :complexity: large
    :END:
@@ -1755,29 +1796,31 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - =specs/Agent-Memory.md= (`§Expertise`), =ah-lib/roles/README.md= (`§Who maintains the spec files`)
 
 *** Deliverables
-    - [ ] AREQ discovery over every workspace repository on its agentic mainline and the active branches (`:landing_branch:` of the milestones files; the schema gains the property), proposed cards included; the card parser shared with =crates/ah-rest-server/src/review_record.rs=. The `.ah/areqs/` record store that ux-ledger built is removed (operator, 2026-11-19; confirmed 2026-11-24 for conversation-proposed AREQs: they are cards in the governing spec file with the existing `[status:proposed]` marker).
-    - [ ] Provenance and approver marks (`[origin:…]`, `[approved-by:…]`, `Overridden:`), read and shown; the approval policy (`[areq-ledger] approval` and its overrides, trusted scopes only); `--approved-by-policy`.
-    - [ ] `GET /api/v1/active-branches` (with `/api/v1/initiatives` as a deprecated alias).
-    - [ ] Stage computation (the table of FM-AREQ42) from status tags, milestones files, review records and branch/tag reachability; the stuck flag; the undelivered inventory.
-    - [ ] Recomputation from scratch on start, on a timer and on push or record events, with an equality test between the two.
-    - [ ] `GET /api/v1/areqs` (filters by stage, repo, branch, conversation; `undelivered`, `stuck`, `approvedByPolicy`), `POST /api/v1/areqs/{key}/approve|reject`, `PATCH /api/v1/areqs/{key}` (edit), as REST-Service/API.md § AREQ Ledger specifies them. Approve records the approval at once and the AREQ enters the undelivered inventory; its in-place status flip lands later through the landing queue (repositories with `agents`) or as a pull request to `latest` (spec repositories), never by a direct commit.
-    - [ ] `ah agent areq propose|track|withdraw|list|show`.
-    - [ ] Prompt guidance for the spec-maintaining roles only (`ah-lib/agents/Manager-Agent.md`, `manager/Distill-Operator-Message.md`, `ah-lib/roles/reviewer/`): propose under the approval policy reading `.ah/memory/expertise.md`, record approvers and overrides, track, withdraw, raise a stuck AREQ. The implementation, planning, research, auditor and supervisor prompts gain nothing.
+    - [X] AREQ discovery over every workspace repository on its agentic mainline and the active branches (`:landing_branch:` of the milestones files; the schema gains the property), proposed cards included; the card parser shared with =crates/ah-rest-server/src/review_record.rs=. The `.ah/areqs/` record store that ux-ledger built is removed (operator, 2026-11-19; confirmed 2026-11-24 for conversation-proposed AREQs: they are cards in the governing spec file with the existing `[status:proposed]` marker). (landed 2ce74a0845, 3ef68ce0a0: active branches from `:landing_branch:`, `<repo>:<ID>@<branch>` keys, cards on `areq/<kind>-<id>` write branches; live-session branches have a reader hook but are not fed from the session registry yet)
+    - [ ] Provenance and approver marks (`[origin:…]`, `[approved-by:…]`, `Overridden:`), read and shown; the approval policy (`[areq-ledger] approval` and its overrides, trusted scopes only); `--approved-by-policy`. (marks, `[areq-ledger] approval` and `--approved-by-policy` landed in e7f455590a, 3ef68ce0a0; not yet: `[[areq-ledger.approval-override]]` per repository or spec path)
+    - [X] `GET /api/v1/active-branches` (with `/api/v1/initiatives` as a deprecated alias). (landed 2ce74a0845)
+    - [X] Stage computation (the table of FM-AREQ42) from status tags, milestones files, review records and branch/tag reachability; the stuck flag; the undelivered inventory. (landed; `reviewed` from `:review: passed` in 2ce74a0845)
+    - [ ] Recomputation from scratch on start, on a timer and on push or record events, with an equality test between the two. (on start, on the `refresh-interval` timer and after every write, with the equality test, landed; not yet: recomputing on a push)
+    - [X] `GET /api/v1/areqs` (filters by stage, repo, branch, conversation; `undelivered`, `stuck`, `approvedByPolicy`), `POST /api/v1/areqs/{key}/approve|reject`, `PATCH /api/v1/areqs/{key}` (edit), as REST-Service/API.md § AREQ Ledger specifies them. Approve records the approval at once and the AREQ enters the undelivered inventory; its in-place status flip lands later through the landing queue (repositories with `agents`) or as a pull request to `latest` (spec repositories), never by a direct commit. (landed; writes are card edits on `areq/*` branches since 3ef68ce0a0)
+    - [X] `ah agent areq propose|track|withdraw|list|show`. (landed; `track` writes Manager Journal entries since c153e6dc50)
+    - [X] Prompt guidance for the spec-maintaining roles only (`ah-lib/agents/Manager-Agent.md`, `manager/Distill-Operator-Message.md`, `ah-lib/roles/reviewer/`): propose under the approval policy reading `.ah/memory/expertise.md`, record approvers and overrides, track, withdraw, raise a stuck AREQ. The implementation, planning, research, auditor and supervisor prompts gain nothing. (landed c4c0b2d5a8)
 
 *** Verification
     - test_name: areq_ledger_rebuild_equals_incremental
       file: crates/ah-areq-ledger/tests/level_triggered.rs
       description: A fixture workspace of two repositories (one with `latest`, one with `agents`), an active branch declared by two milestones files, milestones and tags; the ledger kept current through events equals a from-scratch rebuild, and dropping every event still converges at the periodic recomputation.
-      status: pending
+      status: passed
       falsifying_mutation: Updating a stage only from the push event, without recomputation, fails the dropped-event case.
     - test_name: areq_ledger_lifecycle_stages
       file: crates/ah-areq-ledger/tests/lifecycle.rs
       description: One AREQ walks proposed, approved, planned, implemented, reviewed, merged into agents, landed on mainline and shipped as the fixture's files, review records, branches and tags change; rejected, superseded and withdrawn are terminal.
-      status: pending
+      status: passed
+      note: `reviewed` and active-branch stages are exercised in `crates/ah-areq-ledger/tests/active_branches.rs`
     - test_name: ah_agent_areq_propose_appears_globally
       file: crates/ah-cli/tests/agent_areq.rs
       description: `ah agent areq propose` in a Manager fork writes a `[status:proposed]` card into the spec file on the agentic mainline and, once pushed, it is in `GET /api/v1/areqs?stage=proposed` and another session's review record; under `manual`, `--status approved` is refused; outside a Manager session the command is refused with exit 2.
       status: pending
+      note: not written yet; `crates/ah-areq-ledger/tests/writes.rs` and `crates/ah-rest-server/tests/areq_ledger_rest.rs` cover the proposal reaching the ledger before it lands
       negative_control: `ah agent areq list` outside a Manager session succeeds read-only.
 
 ** FM16: The Changes Sidebar: Requirements Tab, Scopes, Edit, Approve and Comment
@@ -1817,7 +1860,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 
 ** FM17: Manager Conversations: Start, Settle, Hide, Summarize
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: FM14
    :external_prereqs: 2026-10-14-Inbox-Prioritization.milestones.org#M6, 2026-10-14-Inbox-Prioritization.milestones.org#M15
    :complexity: medium
@@ -1832,25 +1875,28 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - =specs/Configuration.md= (`§[manager] Section`: conversation keys)
 
 *** Deliverables
-    - [ ] The registry (`GET /api/v1/manager/conversations`, state, origin, split-from, turns with their forks) in the server's database.
-    - [ ] `ah agent conversation start|reply|settle|reopen|list|history|current`.
-    - [ ] `manager/Conversation-Kickoff.md` and `manager/Summarize-Conversation.md`, and the shared prompt's instructions on starting, splitting and settling.
-    - [ ] Hide after `manager.conversation-hide-settled-after` (3 days); hiding only, still searchable and reopenable; summary on expiry when `manager.conversation-summarize-on-expiry` (default off); settle and unsettle from the conversation's menu.
+    - [X] The registry (`GET /api/v1/manager/conversations`, state, origin, split-from, turns with their forks) in the server's database. (landed ef17577f39; kept as JSON files beside the server database, ux-ledger Q6)
+    - [X] `ah agent conversation start|reply|settle|reopen|list|history|current`. (`current` landed bec6a1bbf3)
+    - [X] `manager/Conversation-Kickoff.md` and `manager/Summarize-Conversation.md`, and the shared prompt's instructions on starting, splitting and settling. (Summarize-Conversation landed 7f2e49f99e)
+    - [ ] Hide after `manager.conversation-hide-settled-after` (3 days); hiding only, still searchable and reopenable; summary on expiry when `manager.conversation-summarize-on-expiry` (default off); settle and unsettle from the conversation's menu. (hiding and the summary knob landed, 7f2e49f99e; the conversation menu is the WebUI's, FM18)
 
 *** Verification
     - test_name: manager_conversation_kickoff_names_conversation_and_history
       file: crates/ah-rest-server/tests/manager_conversations.rs
       description: A message in a conversation whose fork has retired starts a fresh fork from the latest journal whose kick-off prompt names the conversation, its last turns and the history command.
       status: pending
+      note: the kick-off is covered by `the_kickoff_lists_the_conversations_areqs_with_their_stages` and the rendering tests in `crates/ah-rest-server/src/manager_conversation_reply.rs`; this named test is not written yet
       allowed_mocks: LLM API Proxy scenario mock for the LLM only
     - test_name: manager_conversation_settle_sinks_hides_and_reopens
       file: crates/ah-rest-server/tests/manager_conversations.rs
       description: Settling sorts a conversation below the active ones; after the hide delay it leaves the list but not the history; a new message reopens it; settle is refused while a proposed AREQ belongs to it.
-      status: pending
+      status: passed
+      note: in `crates/ah-rest-server/src/manager_conversations.rs` (module tests)
     - test_name: manager_conversation_summary_on_expiry_knob
       file: crates/ah-rest-server/tests/manager_conversations.rs
       description: With the knob on, hiding writes a summary and a journal entry pointing to it; with it off, nothing is written.
-      status: pending
+      status: passed
+      note: in `crates/ah-rest-server/src/manager_conversation_summary.rs` (module tests)
       allowed_mocks: LLM API Proxy scenario mock for the LLM only
 
 *** Manager Acts (fm-mgr task 2026-11-24)
@@ -1921,7 +1967,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 
 ** FM20: The Seed's Scripted Tool-Call Turns in the Proxy's Feed Stage
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :executor: mgr-seed-proxy@agent-upgrades (high-mem-server)
    :depends_on: FM21
    :external_prereqs: dotfiles milestones/2026-11-24-Bridge-Manager.milestones.org#BRM5a
@@ -1931,29 +1977,49 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
    The seeded start, the proxy's side (operator, 2026-11-24; =specs/Manager-Agent.md= =FM-AREQ36=, =specs/Active-Proxy.md= § Journal-feed turns). Today the feed stage (=crates/llm-api-proxy/src/manager_feed.rs=) answers every turn of a baseline with the fixed reply. A baseline launched with a **seed script** is instead answered with the script's assistant turns, which carry Claude Code tool calls the real agent executes, one turn per request, until the script's hand-off turn; from then on the baseline is an ordinary one (its turns get the fixed reply), and its forks, the operator's conversation and every event fork, are forwarded upstream. The script format is defined by FM21 (the seeded launch, =mgr-seed-launch=; =ah_domain_types::manager_seed=), agreed 2026-11-24. The bridge plan is dotfiles =docs/manager-bridge.md= § 2.2 (BRM5a).
 
 *** Spec Changes
-    - =specs/Active-Proxy.md= (§ Journal-feed turns: the seed script, the step rule, failure and hand-off, the ledger records)
-    - =specs/Manager-Agent.md= (=FM-AREQ36= § The seeded start: a pointer to the proxy's rules)
+    - spec: specs/Active-Proxy.md
+      sections: Journal-feed turns (The seed script (the seeded start): its opening statement)
+      summary: A Manager baseline may carry a seed script; the proxy answers its turns with the script's assistant turns, whose tool calls the real agent executes, then with a hand-off turn; the baseline itself is never forwarded, and its forks, the operator's conversation and each event's evaluation, are. This restates the operator's decision of 2026-11-24 (the seeded launch, a proxy-scripted seed with real tool calls, forks at events).
+      commits: 85c20fb079 e2edbd5286
+      approval: approved 2026-11-24 by operator (relayed by agent-upgrades)
+    - spec: specs/Active-Proxy.md
+      sections: Journal-feed turns (The seed script (the seeded start): its rules)
+      summary: Proposed, beyond the 2026-11-24 decision: the script only on role baseline, a launch failing on an invalid script or one over 64 KiB; the step read from the request (positional ids =toolu_ahseed_<step>_<call>=, a retry gets the same turn, a request offering no tools gets the fixed reply); a failure on an error, a missing result, a tool not offered or an interrupted turn, answered once and then refused with =400=; the hand-off and failure kept in =state_dir=, an unreadable state counting as failed; the fed blocks set at the hand-off; the ledger records =manager_seed_turn=, =manager_seed_handoff=, =manager_seed_failed=; seed turns never warmed; =watches= refused.
+      commits: 85c20fb079 e2edbd5286
+      approval: pending
+    - spec: specs/Manager-Agent.md
+      sections: The seed script (Which request gets which step; Failure; What the launcher reads)
+      summary: Proposed, beyond the 2026-11-24 decision: the proxy's step and failure rules as the launcher sees them (the step read from the request, a failed S refused with =400= and never fed or forked, S forked only after =manager_seed_handoff=). Written by FM21 (mgr-seed-launch), which FM20 implements; FM20 made no commit to this spec.
+      commits: 3d8f72959e
+      approval: pending
 
 *** Deliverables
-    - [ ] The feed spec carries the seed script inline (fleet mode included); a spec with a script that does not parse or validate fails the launch.
-    - [ ] Scripted turns on the Anthropic Messages wire, streamed and not: text, then =tool_use= blocks with ids derived from their position (=toolu_ahseed_<step>_<call>=), so one script gives byte-identical turns; =stop_reason: tool_use=, zero usage, a =msg_agentharbor_seed_= id.
-    - [ ] The step is read from the request, never from a counter: the first main-loop turn gets step 1, and a turn whose last user message answers step k's calls gets step k+1, so a retried request gets the same answer. A step whose tool the request does not offer fails the seed.
-    - [ ] A step fails when any of its calls' results is an error or missing: the stage records it, never plays further steps, and refuses the baseline's later turns, so a session that believes something false is never handed off.
-    - [ ] The hand-off: after the last step's results, the script's text-only hand-off turn (=end_turn=) closes the tool loop; later baseline turns get the fixed reply, and the cache record's fed blocks are set to the seeded history.
-    - [ ] The script's =watches= are refused in v1 (a fork's watch is the monitor bootstrap's); playing a list as each fork's first turn is a follow-up if BRM10's watch set needs more than one reader.
-    - [ ] Ledger records in =synthesized-turns.jsonl=: =manager_seed_turn=, =manager_seed_handoff=, =manager_seed_failed= (conversation, step, call, tool, a bounded error text, never file contents or credentials); the launcher waits on them.
+    - [X] The feed spec carries the seed script inline (fleet mode included); a spec with a script that does not parse or validate fails the launch. Shown in local mode; fleet mode is a follow-up (Follow-ups 1).
+    - [X] Scripted turns on the Anthropic Messages wire, streamed and not: text, then =tool_use= blocks with ids derived from their position (=toolu_ahseed_<step>_<call>=), so one script gives byte-identical turns; =stop_reason: tool_use=, zero usage, a =msg_agentharbor_seed_= id.
+    - [X] The step is read from the request, never from a counter: the first main-loop turn gets step 1, and a turn whose last user message answers step k's calls gets step k+1, so a retried request gets the same answer. A step whose tool the request does not offer fails the seed.
+    - [X] A step fails when any of its calls' results is an error or missing: the stage records it, never plays further steps, and refuses the baseline's later turns, so a session that believes something false is never handed off.
+    - [X] The hand-off: after the last step's results, the script's text-only hand-off turn (=end_turn=) closes the tool loop; later baseline turns get the fixed reply, and the cache record's fed blocks are set to the seeded history.
+    - [X] The script's =watches= are refused in v1 (a fork's watch is the monitor bootstrap's); playing a list as each fork's first turn is a follow-up if BRM10's watch set needs more than one reader.
+    - [X] Ledger records in =synthesized-turns.jsonl=: =manager_seed_turn=, =manager_seed_handoff=, =manager_seed_failed= (conversation, step, call, tool, a bounded error text, never file contents or credentials); the launcher waits on them.
 
 *** Verification
     - test_name: e2e_claude_code_seed_reads_current_bytes_and_hands_off
       file: tests/e2e-tests/acp-client-runs-scenario/tests/manager_fork.rs
       description: The real Claude Code through =ah claude --manager-feed= with a seed script: a scripted Read of a file the test rewrote just before the launch puts the new bytes in the session (its transcript's tool_result holds them, and nothing of S reached the mock); a fork of S then sends its first turn upstream, and its Edit of that file applies to the file on disk.
-      status: pending
+      status: passing
       allowed_mocks: LLM API Proxy scenario mock for the LLM only
       negative_control: The same seed whose Read names a missing file records manager_seed_failed, forwards nothing and refuses the next turn
     - test_name: seed script stage unit tests
       file: crates/llm-api-proxy/src/manager_seed_tests.rs
       description: Step selection from the request (first turn, step k results, retries, side requests), failure on an error or missing result or an absent tool or an interruption, hand-off then the fixed reply, strict id parsing, wire bytes stable and the stream reassembling to the JSON turn.
-      status: pending
+      status: passing
+
+*** Hand-off (2026-11-26)
+    Landed on =agents= as b1366a7c72 (branch =mgr-seed-proxy= at ffff6a4118); the plan section as f1d3fbea1c. The stage is =llm_api_proxy::manager_seed= (step rule, wire form, kept state, ledger records), entered from =FeedStage::seed_answer= in =apply_manager_feed_stage= (=mitm.rs=). The launcher contract is in =specs/Active-Proxy.md= § Journal-feed turns: the script rides the baseline's spec only; fork S only after =manager_seed_handoff=; after =manager_seed_failed= every S turn is refused with =400= (not =409=, which the Anthropic SDK retries). Open: playing =watches= (refused in v1); fleet mode (Follow-ups 1); a ledger write failure is refused with =500=, which Claude Code retries, as it does the stage's existing feed refusals.
+
+*** Follow-ups
+    Found by fm-mgr's audit of FM20 (2026-11-27).
+    1. Not yet shown: a seed script in a fleet-mode baseline's feed spec. Fleet mode carries the same =ManagerFeedSpec=, but no test launches a seeded baseline through the fleet path and checks that it plays and hands off.
 
 ** FM21: The Seeded Launch: ah manager tui --workspace, Seed Assembly, Hand-off, Forks in the Launch Environment
    :PROPERTIES:
@@ -2006,6 +2072,11 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       summary: The =manager.executor= key (=--manager-executor=, =AH_MANAGER_EXECUTOR=) names the executor an unpinned Manager runs on; absent, the standard selection decides.
       commits: pending
       approval: approved 2026-11-24 by operator (relayed by fm-mgr)
+    - spec: specs/REST-Service/API.md
+      sections: Who may decide, and the session listener
+      summary: A Manager session is recognized by its execution contract's launch caller kind (=manager=), checked on every Manager route, not by the =ah.manager.role= label; on a multi-tenant hub the Manager routes admit the session token for the session's own tenant and team, and the four AREQ ledger reads are refused until FM25 (the ledger is not tenant-scoped). Records the decision of the issue =2026-11-26-a-manager-fork-cannot-reply-on-a-hosted-hub-and-the-manager-marker-is-spoofable.org=, option 1.
+      commits: pending
+      approval: approved 2026-11-26 by operator (relayed by fm-mgr)
 
 *** Deliverables
     - [X] The multi-tenant bail removed from =manager_fresh_spawn.rs= (=install=, the =DeploymentMode::MultiTenant= refusal): a multi-tenant server, PostgreSQL-backed included, installs the Manager.
@@ -2046,10 +2117,38 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       allowed_mocks: LLM API Proxy scenario mock for the LLM only; a three-executor in-process fleet
       note: it builds the production request (=manager_task_request=) and submits it, minus the =managerFeed= setting, to the hub, so it covers the request's executor label and the hub's placement for a pinned launch on the hub's own executor; fork launches by the local launcher (which renders =managerFeed=) are FM21's tests. A pinned launch is local by design (Follow-ups 1).
 
+    - test_name: a_manager_on_a_hosted_hub_can_reply
+      file: crates/ah-rest-server/tests/manager_fork_reply.rs
+      description: On the hosted PostgreSQL hub a tenant's operator starts a conversation, the tenant's Manager session (launched by the server, so its contract's caller kind is =manager=) posts a reply with its session capability token, and the operator reads it as a Manager turn whose fork is the token's session, not the body's.
+      status: passed 2026-11-26
+      allowed_mocks: the executors are a database fleet nothing claims work from (no agent runs)
+      falsifying_mutation: taking the tenant from the default context instead of the session's makes it fail (checked 2026-11-26).
+    - test_name: a_manager_session_of_tenant_a_cannot_read_tenant_b
+      file: crates/ah-rest-server/tests/manager_fork_reply.rs
+      description: A Manager session of tenant A starts a conversation and posts a Manager turn in A's conversation, and gets 404 on every conversation route for tenant B's conversation and does not list it; B's conversation gains no Manager turn.
+      status: passed 2026-11-26
+      negative_control: A's own conversation is listed, readable and written by the same token.
+      falsifying_mutation: taking the tenant from the default context makes it fail (checked 2026-11-26).
+    - test_name: a_worker_carrying_the_manager_label_is_refused
+      file: crates/ah-rest-server/tests/manager_fork_reply.rs
+      description: A worker whose task carries =ah.manager.role= but whose contract caller kind is not =manager= gets 403 on every Manager route (conversations, turns, settle, reopen, =/areqs=, =/areqs/{key}=, =/active-branches=, =/initiatives=), on the hosted hub and on a single-user hub.
+      status: passed 2026-11-26
+      negative_control: the Manager session's own token reads its conversation on both hubs.
+      falsifying_mutation: recognizing a Manager by its label instead of its contract makes it fail (checked 2026-11-26).
+    - test_name: the_ledger_routes_are_refused_to_a_session_on_a_multi_tenant_hub
+      file: crates/ah-rest-server/tests/manager_fork_reply.rs
+      description: On the hosted hub a Manager session token gets 403 naming FM25 on the four ledger routes; on a single-user hub the same token is not refused.
+      status: passed 2026-11-26
+      falsifying_mutation: admitting the ledger routes on a multi-tenant hub makes it fail (checked 2026-11-26).
+    - test_name: a_single_user_manager_session_still_replies
+      file: crates/ah-rest-server/tests/manager_fork_reply.rs
+      description: A single-user hub's Manager session still posts a reply as the Manager, with its fork taken from the token.
+      status: passed 2026-11-26
+
 *** Follow-ups
     Found by FM22 (c) (2026-11-25).
     1. Open item, not a defect (mgr-seed-launch, FM21, answer of 2026-11-25). Intended for now: a seeded Manager is started by =ah manager tui= on the machine whose daemon hosts it; S's Claude Code transcript lives in that machine's working directory, so every fork of S runs there, through that daemon's own launcher, the one that renders =managerFeed= (=executor::manager_feed_cli_args=). =pinnedExecutor= names that daemon's own executor, never an enrolled one. =validate_manager_feed='s refusal on an enrolled executor STAYS: a remote executor would launch the agent without the feed stage. Remote delivery through the gateway's =ExecuteAgent= is NOT planned in FM21; it is needed only if a Manager is hosted on one server (e.g. the PostgreSQL hub, BRM1) while its seeded baseline lives on another machine, and then it is FM22's (placement and gateway: =hosted_placement.rs=, the =ExecuteAgent= request, the remote launcher), with FM21's two conditions: the env carried stays exactly =launchConfig.env= (named variables only; operator-env never travels) and the remote launcher renders the feed stage or refuses.
-    2. On a hosted multi-tenant hub a Manager fork cannot use its session capability token (=data_auth.rs=, the multi-tenant branch answers 401 for a local session or UI token), and would post with its owner's credential as an operator-authored turn. Researched 2026-11-26, not built: the gate cannot simply be widened, because the Manager marker is spoofable and most of these routes have no Manager check; the options and the decision needed are in =issues/2026-11-26-a-manager-fork-cannot-reply-on-a-hosted-hub-and-the-manager-marker-is-spoofable.org= (operator decision pending).
+    2. Done (2026-11-26; decision approved 2026-11-26 by operator, relayed by fm-mgr: option 1 of =issues/2026-11-26-a-manager-fork-cannot-reply-on-a-hosted-hub-and-the-manager-marker-is-spoofable.org=). A Manager session is the one whose execution contract's caller kind is =manager= (=data_auth::manager_session=), checked in the route layer on every Manager route; a hosted hub admits its token for the session's own tenant and team (no user, no organization role), and the =ah.manager.role= label is no longer trusted. A worker carrying the label is refused =403= on every route, single-user included. The four ledger routes (=/areqs=, =/areqs/{key}=, =/active-branches=, =/initiatives=) stay refused to a session token on a multi-tenant hub until FM25 (the ledger is not tenant-scoped). Evidence: the tests =a_manager_on_a_hosted_hub_can_reply=, =a_manager_session_of_tenant_a_cannot_read_tenant_b=, =a_worker_carrying_the_manager_label_is_refused=, =the_ledger_routes_are_refused_to_a_session_on_a_multi_tenant_hub= and =a_single_user_manager_session_still_replies= in =crates/ah-rest-server/tests/manager_fork_reply.rs= (Verification below).
     3. The AREQ ledger is global, and the evaluation scheduler and the inbox run only for the default tenant: another tenant's Manager answers conversations but does not evaluate its own inbox. This belongs to FM25.
 
 ** FM23: A Manager Starts Workers with the Ordinary CLI and Labels Them with Their Conversation (Bridge Manager BRM2)
@@ -2069,6 +2168,26 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       commits: pending
       approval: approved 2026-11-24 by operator (relayed by fm-mgr)
     - spec: specs/Manager-Agent.md
+      sections: FM-AREQ52 (the token and the session's consent)
+      summary: B38: the Manager's credential is an owner Bearer JWT of its installer, minted by the server with a Manager-session claim (=ah_manager_session=); the server enforces the target session's consent (its =manager= block) for any caller whose token carries the claim, on the ordinary routes that act on a session; the token is owner-wide in its tenant until scoped JWTs land, and B39 (the configured sandbox profile) is what keeps other processes from reading it.
+      commits: pending
+      approval: approved 2026-11-26 by operator (relayed by fm-mgr)
+    - spec: specs/REST-Service/API.md
+      sections: A Manager's credential and the session's consent
+      summary: The Manager-session claim, and the server-side consent rule on prompt, input, question answers (session and task scoped) and permission decisions: the claimed session must be a Manager session of the caller's organization (=403= otherwise), the target must consent (=403= naming consent; no block, no act, =continue= included); a token without the claim is unchanged; owner-wide in the tenant until scoped JWTs land (=issues/2026-11-26-scoped-jwts-an-optional-scope-claim-enforced-deny-by-default.org=).
+      commits: pending
+      approval: approved 2026-11-26 by operator (relayed by fm-mgr)
+    - spec: specs/REST-Service/API.md
+      sections: A Manager's credential and the session's consent (the allowlist)
+      summary: Step 1b, proposed by the driver and told to fm-mgr, NOT approved by the operator: a request authenticated by a token that carries the Manager claim may call only an explicit allowlist (=manager_consent::MANAGER_TOKEN_ALLOWLIST=: reads for =ah session list=, =ah agent status=, tasks, the inbox, executors; =POST /tasks= and =POST /sessions=; the Manager conversation routes; the seven consent-guarded acts) and every other route answers =403= =a Manager token may not call this route=, WebSocket terminal and pty and every secret-bearing read included. A token without the claim is unchanged. The interim, Manager-only application of C (B38 "A now, C later"), keyed on the signed claim; general scoped JWTs stay the later issue.
+      commits: pending
+      approval: pending
+    - spec: specs/Manager-Agent.md
+      sections: FM-AREQ52 (the token's reach)
+      summary: Step 1b, same status as the entry above: the Manager's token is owner-scoped in its tenant but may call only the allowlisted routes (a one-paragraph change to the FM-AREQ52 text step 1 added).
+      commits: pending
+      approval: pending
+    - spec: specs/Manager-Agent.md
       sections: FM-AREQ53; Manager Conversations
       summary: Proposed (gap 2): a worker started from a conversation carries =ah.conversation=<id>=, and its ended turn becomes a turn in that conversation so the Manager learns the result.
       commits: pending
@@ -2085,19 +2204,143 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       approval: pending
 
 *** Deliverables
-    - [ ] The Manager session's env carries the server and a credential the ordinary CLI accepts (=AH_REMOTE_SERVER= or =AH_REST_BASE_URL=, and =AH_API_KEY=, =AH_JWT= or =AH_BEARER=), scoped to its owner and tenant, through =push_session_capability_env= and the launch-configuration env seam; no Manager-only route or token.
+    - [ ] The Manager session's env carries the server and a credential the ordinary CLI accepts (=AH_REMOTE_SERVER= or =AH_REST_BASE_URL=, and =AH_API_KEY=, =AH_JWT= or =AH_BEARER=), scoped to its owner and tenant, through =push_session_capability_env= and the launch-configuration env seam; no Manager-only route, and the token differs from an owner token only by the server-set =ah_manager_session= claim (step 1).
     - [ ] The Manager's sandbox profile lets it run =ah= and the shell it needs (FM17 Manager Acts item 6, posture).
     - [ ] The Manager prompts (=ah-lib/agents/Manager-Agent.md=, =manager/Conversation-Kickoff.md=) name =ah session new=, =ah <agent>= and =ah task create= (and =ah session prompt= / =ah session stop=) and the label convention; =manager_prompt_commands.rs= keeps checking them against the clap tree.
     - [ ] The label: a worker started from a conversation carries =ah.conversation=<id>=. =ah task create --labels= takes it today; for =ah session new= and =ah <agent>= the FM23 worker-to-conversation spec decides (a =--label k=v= flag, or the daemon applying it from the session env) and the prompts promise only what it says.
+    - [X] Step 1 of 3 (2026-11-26; B38 and the server-side consent rule, approved 2026-11-26 by operator, relayed by fm-mgr): the Manager-session claim =ah_manager_session= on the JWT (=auth::KeyBoundClaims=, read by =AuthConfig::manager_session_claim= only from a token that validated, exposed to handlers as =manager_consent::ManagerCaller=), the server-side minting function =manager_consent::mint_manager_jwt=, and the consent check =manager_consent::enforce_manager_consent= (one function, an =ActKind= enum) on prompt, typed input, question answers (session and task scoped) and permission decisions (the agent permission route and the sudo and domain approval gates). Not covered, reported in the review of 2026-11-26: =POST /sessions/{id}/messages=, the =/terminal= and =/pty= sockets, suggestion approval, session stop/pause/resume/delete/branch, =/approval-requests/{id}/decision=, =/areqs/{key}/approve|reject= and the endpoint-approval gate; an owner-wide Manager token still reaches them until scoped JWTs land. Tests in =crates/ah-rest-server/tests/manager_consent_routes.rs= (Verification below). Not done, steps 2-3: minting at spawn and the env (the Manager session does not get this token yet), and the =ah inbox answer|approve= routes (they call the same check).
+    - [X] Step 1b of 3 (2026-11-27; proposed by the driver and told to fm-mgr, NOT approved by the operator; the interim, Manager-only application of C under B38 "A now, C later"): a request authenticated by a token that carries the Manager claim is deny by default. =manager_consent::manager_token_may_call(method, path)= (pure, default false) is checked in =tenant_middleware= right where =ManagerCaller= is set, before any handler, so a route added later is refused until it is listed in =MANAGER_TOKEN_ALLOWLIST= (each entry documented). It closes the bypass the step 1 review found (=/messages=, =/terminal=, =/pty=, suggestions, stop/pause/resume/delete/branch/switch-os/model/continuations, shares and participants, =/approval-requests/{id}/decision=, =/areqs/{key}/approve|reject=, conversation dispatches, proposals, inbox claim, endpoint approvals) and every secret-bearing read, without wrapping each route. On a multi-tenant hub the AREQ ledger reads stay refused as in B40. A token without the claim is unchanged. A JSON answer to a Manager token has =apiKey=/=api_key= fields scrubbed (=manager_consent::redact_manager_response=; the review found =GET /sessions= and =GET /sessions/{id}= returned a launch's LLM provider key). Not covered, reported: =GET /executors/{id}/features= (needed by =ah <agent> --account --executor=) is not allowlisted; =ah task create= and =ah agent status= do not read =AH_API_BASE_URL=/=AH_JWT= (a separate step); =POST /sessions= and =POST /tasks= let the Manager launch a worker with its own consent block and sandbox choice. =ah inbox answer|approve= (step 3) are added to the allowlist with their routes, not before. Tests in =crates/ah-rest-server/tests/manager_token_scope.rs= (Verification below).
+    - [X] Step 2 of 3 (2026-11-27; B38, approved 2026-11-26 by operator, relayed by fm-mgr): minting at spawn. A session whose execution contract was admitted for the launch caller =manager= gets =AH_JWT= (a Bearer JWT minted by the server: =sub= the installer, =org_id= the Manager's tenant, claim =ah_manager_session= naming the session, roles =owner=) and =AH_API_BASE_URL= (the server's origin, as the CLI appends =/api/v1=) in its launch environment, after the session capability variables (=TaskExecutor::push_manager_credential_env=, called where =push_session_capability_env= is, at the first launch and at the relaunch). The executor holds no =jwt_secret=: =SessionCapabilities= carries a =manager_consent::ManagerCredentials= the server builds from its configuration (=for_session_tokens=). Installer: the launch's admitting principal, else the first OWNER who talked to the tenant's Manager (a member with any other role is never recorded: the token carries =roles: [owner]=, so recording a member would escalate it), recorded by the conversation create and post-turn handlers into =ManagerTenantSlots= (new; in memory like the slots) before the Manager's session launches, else on a single-user server the local owner subject =owner=; a multi-tenant server with none mints nothing. URL: the one the executor already uses for sessions on its host (=sdk_base_url_for_config=: =AH_SERVER_PORT=, else the configured bind port); a server on an ephemeral port has none and then no credential is minted (fail closed, logged without the token). TTL: =SdkTokenIssuer::session_capability_ttl= (the session token's, 30 days by default). Refresh: there is no live channel into a running process's environment (=AH_SESSION_TOKEN= has none either), so the token lives as long as the session token and every launch or relaunch mints a fresh one; documented in =specs/Manager-Agent.md= FM-AREQ52. The token is never logged, recorded or returned (tests below). The real-hosted platform router (=cell.router=) now refuses the claim explicitly (=refuse_manager_token_on_platform_router=). NOT covered, reported: a Manager session placed on a REMOTE executor (the hosted hub places every session on one) gets no =AH_JWT=: that executor assembles its own environment and holds no signing key, so carrying a hub-minted token over the placement dispatch is a decision and a change of its own; the CLI honoring =AH_API_BASE_URL= / =AH_JWT= (=ah task create=, =ah agent status=) is step 2b.
     - [ ] Proposed, not started until approved: a worker's ended turn becomes a turn in its conversation (=FM-AREQ53=), and =ah inbox answer|route|approve= (=FM-AREQ54=).
 
 *** Verification
     - test_name: the_manager_session_env_carries_credentials_the_ordinary_cli_accepts
       file: crates/ah-rest-server/tests/manager_session_env.rs
-      description: A Manager session's launch environment, for a plain and a launch-configuration Manager, holds the server variable and one CLI credential variable, and the credential is its owner's and tenant's; no variable is set by a Manager-only route.
-      status: pending
-      allowed_mocks: LLM API Proxy scenario mock for the LLM only
-      negative_control: a non-Manager session's env is built by the same function and differs only in its role.
+      description: A Manager session launched through the production path (a conversation turn: =FreshSpawnHost=, =create_task_from_body=, =TaskLaunchOrigin= caller =manager=) on a single-user hub with REST authentication and on an in-process multi-tenant hub gets, from a real =TaskExecutor= reading the session's stored contract, =AH_JWT= and =AH_API_BASE_URL=. The token verifies against the hub's =jwt_secret=; as a Bearer, =GET /sessions= answers 200 and a deny-listed route (=/sessions/{id}/logs=) answers 403 with the Manager refusal; its =ah_manager_session= is that session, =sub= the installer (the owner on single-user, the tenant's first owner who talked to the Manager on multi-tenant), =org_id= the tenant, =exp= the session token's lifetime; =AH_API_BASE_URL= is the hub's origin.
+      status: passed 2026-11-27
+      allowed_mocks: =TestTaskController= runs no agent and builds no environment, so the env is read from a real executor over the hub's database; no LLM involved
+      negative_control: =an_ordinary_session_gets_no_jwt=; the same executor for a worker.
+      falsifying_mutation: minting without the claim turns it red (checked 2026-11-27). Not tested: a Manager launched with a launch-configuration (=managerFeed.launchConfig=) env; the credential is pushed after that seam, by the same function.
+    - test_name: a_member_who_talks_to_the_manager_does_not_become_its_installer
+      file: crates/ah-rest-server/tests/manager_session_env.rs
+      description: On a multi-tenant hub, members with the operator and user roles who talk to the Manager first are not recorded as its installer, and the Manager session gets no credential; an owner who talks later becomes the installer (the token's =sub=), and a member who talks after that does not displace it.
+      status: passed 2026-11-27
+      allowed_mocks: =TestTaskController=; a real executor reads the env
+      falsifying_mutation: recording the installer whatever the role turns the first check red.
+    - test_name: an_ordinary_session_gets_no_jwt
+      file: crates/ah-rest-server/tests/manager_session_env.rs
+      description: On a multi-tenant hub whose Manager is installed (so a mint for the worker would succeed), an ordinary worker session's launch environment holds neither =AH_JWT= nor =AH_API_BASE_URL=.
+      status: passed 2026-11-27
+      allowed_mocks: =TestTaskController=; a real executor reads the env
+      falsifying_mutation: minting for every session turns it red (checked 2026-11-27).
+    - test_name: the_token_is_not_recorded_or_logged
+      file: crates/ah-rest-server/tests/manager_session_env.rs
+      description: After the token is minted and used, its text and its payload are in no row of the hub's database (task, session, contract, event and every other table), in no answer of =GET /sessions=, =/sessions/{id}=, =/sessions/{id}/logs= and =/tasks= (as the Manager and as the installer), and in no log line captured at trace level; the capture is shown to work (it holds the mint line, without the token).
+      status: passed 2026-11-27
+      allowed_mocks: =TestTaskController=; a real executor builds the env
+      falsifying_mutation: logging the token turns it red (checked 2026-11-27). The event stream (SSE) is not read; events are covered by the database scan.
+    - test_name: a_relaunch_mints_a_fresh_token_of_the_session_tokens_lifetime
+      file: crates/ah-rest-server/tests/manager_session_env.rs
+      description: Two launches of the same Manager session (a relaunch) each get a token that validates; the second expires later than the first and names the same session; the lifetime equals the session capability token's (=SdkTokenIssuer::session_capability_ttl=). The design has no live refresh into a running process; the refresh is the relaunch.
+      status: passed 2026-11-27
+      allowed_mocks: =TestTaskController=; a real executor builds the env
+      falsifying_mutation: not run (a cached first token would turn the later-expiry check red; the 60 s validation leeway means expiry itself is not exercised).
+    - test_name: no_credential_is_minted_when_it_could_not_be_used
+      file: crates/ah-rest-server/tests/manager_session_env.rs
+      description: With no URL a local session reaches the server by (ephemeral port), or on a multi-tenant hub with no recorded installer, a Manager session's launch gets no =AH_JWT= and no =AH_API_BASE_URL=; with both, the same session gets them.
+      status: passed 2026-11-27
+      allowed_mocks: =TestTaskController=; a real executor builds the env
+      falsifying_mutation: not run.
+    - test_name: the_hosted_platform_router_refuses_a_manager_token
+      file: crates/ah-rest-server/tests/manager_session_env.rs
+      description: On the production hosted server over the ephemeral PostgreSQL (=scripts/with-ephemeral-postgres.sh=), a token carrying the Manager claim, signed with the hosted issuer and audience, gets 403 naming the Manager on =/api/v1/user/me= and =/api/v1/catalog/extras= (the latter answered 200 to it before), and the tenant's own bearer is not refused as a Manager's.
+      status: passed 2026-11-27
+      allowed_mocks: the real hosted fixture; no mocks
+      falsifying_mutation: dropping the refusal turns it red (checked 2026-11-27: =/user/me= answers 401 by accident and =/catalog/extras= 200).
+    - test_name: a_manager_jwt_is_refused_on_a_session_without_auto_answer
+      file: crates/ah-rest-server/tests/manager_consent_routes.rs
+      description: A token minted by =mint_manager_jwt_with= for a real Manager session (execution contract caller kind =manager=) gets =403= naming consent on prompt, typed input, a question answer (session and task scoped) and a permission decision, against a target with no =manager= block and against one whose block is =none=; a bare continue-type prompt included.
+      status: passed 2026-11-26
+      allowed_mocks: the in-process multi-tenant hub with a Manager configured; no agent runs (the task controller is a test double); the Manager's token is minted with the production minting function
+      falsifying_mutation: dropping the consent check turns it red, and so does treating a missing block as consenting to continue (both checked 2026-11-26).
+    - test_name: a_manager_jwt_acts_only_within_the_targets_consent
+      file: crates/ah-rest-server/tests/manager_consent_routes.rs
+      description: A target that consents to =questions= takes a Manager question answer and refuses a permission decision with =403=; =permissions= is the converse; =all= allows every route; a prompt is allowed once the session consented to anything.
+      status: passed 2026-11-26
+      allowed_mocks: the in-process multi-tenant hub with a Manager configured; no agent runs (the task controller is a test double); the Manager's token is minted with the production minting function
+      falsifying_mutation: dropping the consent check turns it red (checked 2026-11-26).
+    - test_name: the_installers_ordinary_jwt_is_unchanged
+      file: crates/ah-rest-server/tests/manager_consent_routes.rs
+      description: The same routes with the tenant bearer (no claim) succeed against a target with no block, and a Manager-session name smuggled in the body or in a header does not make the request a Manager's.
+      status: passed 2026-11-26
+      allowed_mocks: the in-process multi-tenant hub with a Manager configured; no agent runs (the task controller is a test double); the Manager's token is minted with the production minting function
+      falsifying_mutation: taking the Manager from a request header instead of the signed claim turns it red (checked 2026-11-26).
+    - test_name: a_claim_naming_a_worker_or_another_tenants_manager_is_refused
+      file: crates/ah-rest-server/tests/manager_consent_routes.rs
+      description: A claim naming an ordinary worker session, a missing session, or another tenant's Manager session gets =403= on every route even against a target that consents to =all=; the tenant's own Manager is the control and succeeds.
+      status: passed 2026-11-26
+      allowed_mocks: the in-process multi-tenant hub with a Manager configured; no agent runs (the task controller is a test double); the Manager's token is minted with the production minting function
+      falsifying_mutation: taking the Manager from a header instead of the signed claim turns it red (checked 2026-11-26).
+    - test_name: a_manager_cannot_reach_another_tenants_session
+      file: crates/ah-rest-server/tests/manager_consent_routes.rs
+      description: A Manager token of tenant A acting on tenant B's session gets =404= on prompt, input and permission, as the routes answer any caller.
+      status: passed 2026-11-26
+      allowed_mocks: the in-process multi-tenant hub with a Manager configured; no agent runs (the task controller is a test double); the Manager's token is minted with the production minting function
+      falsifying_mutation: none: it pins the routes' existing tenant answer under the claim; it passed before the check existed.
+    - test_name: a_forged_claim_is_rejected
+      file: crates/ah-rest-server/tests/manager_consent_routes.rs
+      description: A token that carries the claim but was signed with another key, is unsigned (=alg: none=), is expired, or has its claim altered after signing gets =401= as any bad JWT; the genuine token is the control.
+      status: passed 2026-11-26
+      allowed_mocks: the in-process multi-tenant hub with a Manager configured; no agent runs (the task controller is a test double); the Manager's token is minted with the production minting function
+      falsifying_mutation: none of the code added here can turn it red: the existing signature validation in the tenant middleware answers first (a mutation of that validation would). It pins that the claim is never read from a token that did not validate; =AuthConfig::manager_session_claim= validates again before it reads.
+    - test_name: a_manager_jwt_cannot_decide_sudo_or_domain_gates_without_consent
+      file: crates/ah-rest-server/tests/manager_consent_routes.rs
+      description: A Manager token gets =403= naming consent on the sudo and domain approval decisions against a target with no block, =none= or only =questions=, and passes the guard (the unknown request id answers =404=) against =permissions= or =all=; the installer's token is never refused.
+      status: passed 2026-11-26
+      allowed_mocks: the in-process multi-tenant hub with a Manager configured; no agent runs (the task controller is a test double)
+      falsifying_mutation: mounting the unguarded sudo handler turns it red; dropping the consent check turns it red (both checked 2026-11-26 in review).
+    - test_name: the_consent_rule_pins_the_managers_own_boundary
+      file: crates/ah-rest-server/tests/manager_consent_routes.rs
+      description: For every auto-answer category set the server's rule answers as =ah_manager_agent= =consent_boundary_from_categories= does (=questions=, =permissions=, =all=, =feedback=, =product-decisions=, =safety-prompts=, =none=), except that a missing block, an empty set and =none= consent to nothing, =continue= included.
+      status: passed 2026-11-26
+      allowed_mocks: the in-process multi-tenant hub with a Manager configured; no agent runs (the task controller is a test double); the Manager's token is minted with the production minting function
+      falsifying_mutation: treating a missing block as consenting to continue turns it red (checked 2026-11-26).
+    - test_name: a_manager_token_is_refused_on_every_session_acting_route_outside_the_allowlist
+      file: crates/ah-rest-server/tests/manager_token_scope.rs
+      description: A token minted by =mint_manager_jwt_with= gets =403= =a Manager token may not call this route= on 29 routes that act on a session or decide without the consent check (messages, the terminal and pty sockets, suggestion approval, stop, pause, resume, delete, branch, switch-os, model, continuations, shares, participants, endpoint approvals, approval-request decisions, AREQ approve and reject, conversation dispatches, proposals, inbox claim, task stop and delete); the installer's ordinary token on the same table is never refused by this rule.
+      status: passed 2026-11-27
+      allowed_mocks: the in-process multi-tenant hub with a Manager configured; no agent runs (the task controller is a test double)
+      falsifying_mutation: allowing everything, adding =/sessions/:id/messages= to the allowlist, and applying the rule to every token (the installer half) each turn it red (checked 2026-11-27).
+    - test_name: a_manager_token_can_use_what_the_ordinary_cli_needs
+      file: crates/ah-rest-server/tests/manager_token_scope.rs
+      description: With the Manager's token, listing sessions, reading one and its info, listing tasks, one task, the inbox, executors and the Manager's conversations answer 2xx, =POST /tasks= creates a task and a conversation can be started; none is refused by the rule.
+      status: passed 2026-11-27
+      allowed_mocks: the in-process multi-tenant hub with a Manager configured; no agent runs
+      falsifying_mutation: making =manager_token_may_call= always false turns it red (checked by the reviewer 2026-11-27; the implementer had not run it).
+    - test_name: secret_bearing_reads_are_refused_for_the_manager_token
+      file: crates/ah-rest-server/tests/manager_token_scope.rs
+      description: GET of credentials (list, one, browser session, 2FA), LLM proxy tokens and registration, vault objects and enrollments, connector credential status, login enrollment, step-up and a workspace's configuration get =403= with the Manager's token and reach their handler for the installer.
+      status: passed 2026-11-27
+      allowed_mocks: the in-process multi-tenant hub with a Manager configured
+      falsifying_mutation: the allow-all mutation (the function returns true) turns it red (checked 2026-11-27); allowing every GET specifically was not run.
+    - test_name: a_route_added_to_the_router_is_denied_until_allowlisted
+      file: crates/ah-rest-server/tests/manager_token_scope.rs
+      description: Pure-function tests: unknown routes, other methods, malformed paths (empty segments, trailing slash, extra segments, outside =/api/v1=), the sockets and secret reads are denied; the allowlist equals a pinned list; every entry is a route literal of =server.rs= and is allowed by the function, HEAD following GET. The router exposes no route table, so the staleness check reads =server.rs=.
+      status: passed 2026-11-27
+      allowed_mocks: none
+      falsifying_mutation: defaulting the function to true turns it red (checked 2026-11-27).
+    - test_name: odd_spellings_of_a_path_do_not_widen_the_allowlist
+      file: crates/ah-rest-server/tests/manager_token_scope.rs
+      description: Pure-function test: case changes, percent-encoded segments, dot segments, a trailing slash, a semicolon parameter, extra segments and other methods on an allowed path are all denied.
+      status: passed 2026-11-27
+      allowed_mocks: none
+      falsifying_mutation: none run; it is a regression pin for the whole-segment matching of =pattern_matches=.
+    - test_name: the_allowed_reads_do_not_return_a_launch_credential
+      file: crates/ah-rest-server/tests/manager_token_scope.rs
+      description: A task launched with an LLM provider key (=llmProvider.apiKey=): the allowed reads (sessions list, one session, info, events history, tasks, the inbox) answer the Manager's token with the key scrubbed. Found by the reviewer: =GET /sessions= and =GET /sessions/{id}= returned the key before =manager_consent::redact_manager_response= (JSON bodies of a Manager-token request have =apiKey= and =api_key= replaced).
+      status: passed 2026-11-27
+      allowed_mocks: the in-process multi-tenant hub with a Manager configured; no agent runs
+      falsifying_mutation: the test was red before the scrubbing existed (2026-11-27); disabling the scrubbing again is checked by the reviewer (2026-11-27).
     - test_name: ah_session_new_and_ah_task_create_work_from_inside_a_manager_session
       file: crates/ah-cli/tests/manager_session_starts_worker.rs
       description: With the env a Manager session is given, run against a harness server, =ah task create= submits a task and =ah session new --detach= starts a session, each listed afterwards under the Manager's owner; the session listener's earlier 403 on =POST /api/v1/tasks= is not the path used.
@@ -2185,25 +2428,52 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 
 *** Spec Changes
     - =specs/Manager-Agent.md= (approval: pending): FM-AREQ2 "Wherever the
-      sessions run" and § The evaluation scheduler (which Manager evaluates a
-      fleet item, its claim on the owning server, the per-server claimant,
-      delivery to the owning server).
-    - =specs/Inbox-Prioritization.md= § A fleet's inbox through the local
-      daemon: the item's owning server, request id and manager block; local
-      sessions are not repeated from the hub.
-    - =specs/REST-Service/API.md=: the Manager-decision route, the fleet route
-      of Send Prompt, the daemon-channel request kind.
+      sessions run" and § The evaluation scheduler, "Sessions on other
+      servers" (which Manager evaluates a fleet item, its claim on the owning
+      server, the per-server claimant, what the owner supplies, delivery to
+      the owning server, consent), with the "Which boundary", "Delivering to
+      the same wait" and "Its claim" bullets of "How it is built". S1b
+      (approval: pending) adds, under "Sessions on other servers": the claim
+      on another server as a lease (renewed, lapsing on its own; what a
+      degraded server's kept claim means), the claimant as a server instance
+      id (not the device id), who may claim and deliver on another server
+      (a server's fleet-connection credential; agent and UI credentials
+      refused; what a hub's relay forwards to the origin), one item id on
+      every server, and two schedulers on one item.
+    - =specs/Inbox-Prioritization.md= (approval: pending) § A fleet's inbox
+      through the local daemon: the item's owning server, request id, manager
+      block and manager role; local sessions are not repeated from the hub;
+      the scheduler reads the merged inbox; a degraded server's items keep
+      their claims. S1b: the item id's start is the origin's; a degraded
+      server's kept claim is the scheduler's record, not a claim past its
+      =expiresAt=.
+    - =specs/REST-Service/API.md= (approval: pending): § Deliver a Manager
+      decision (new), the inbox item's new fields, § Claim an inbox item (the
+      owning server, the per-server claimant, the relay to a direct session's
+      origin), the fleet route of § Send Prompt to Existing Session, and the
+      daemon-channel request kinds =managerDecision=, =claimItem= and
+      =releaseClaim=. S1b: § Claim an inbox item gains the lease, the
+      instance-id claimant, the origin's item ids and "Who may claim" (with
+      an open choice for the operator: any REST credential that sees the
+      item, or a credential only a server holds); § Deliver a Manager
+      decision gains "Who may call", the relay's caller identity and "Two
+      schedulers, one answer"; the =managerDecision=, =claimItem= and
+      =releaseClaim= kinds say whom the origin answers them for.
 
 *** Deliverables
-    - [ ] S1 Spec changes above, approval pending; fm-mgr told.
-    - [ ] S2 The scheduler reads the merged fleet inbox: items carry their
+    - [X] S1 Spec changes above, approval pending; fm-mgr told.
+    - [X] S1b Spec follow-up, approval pending: authorization of the claim
+      and decision routes across servers (agent-upgrades' review), the claim
+      as a lease, the server-instance claimant, item identity, and the race
+      of two schedulers on one item.
+    - [X] S2 The scheduler reads the merged fleet inbox: items carry their
       owning server, request id and manager block; the server's own sessions
       win over the hub's copy; a degraded server's items keep their claims;
       history, consent, timing and =still_waiting= of a remote item come from
       its owner; the claim is taken on the owning server; the claimant is a
       per-server key (a struct, extendable to a tenant), and
       =InboxClaims::hold_session= with the session as claimant keeps working.
-    - [ ] S3 Delivery through the substrate: =POST
+    - [X] S3 Delivery through the substrate: =POST
       /api/v1/sessions/{id}/manager-decision= on the owner checks the claim,
       re-checks the wait and the session's own consent, and delivers; for a
       direct session the hub relays it down the daemon channel to its origin;
@@ -2213,37 +2483,115 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       does not assume the Manager session runs on the scheduler's host. The
       evaluation runs where the Manager runs (a seeded Manager's forks stay on
       its pinned executor); only the decision crosses the substrate, and the
-      owner never re-runs the Manager.
+      owner never re-runs the Manager. The route and the relay refuse a
+      session capability token, an SDK token and a UI credential. When two
+      schedulers (a daemon's and the hub's) race for one item, one claim
+      succeeds, the loser's decision is refused =409 claim_not_held=, and the
+      session gets one answer
+      (=e2e_two_schedulers_race_for_one_item_and_the_session_gets_one_answer=);
+      an item the owner delivered a decision for is not answered again
+      while it stays listed (=409 no_longer_waiting=,
+      =e2e_a_second_scheduler_cannot_answer_an_item_already_delivered=).
+    - [X] S3b The claim relay (moved forward from S5, 2026-11-26): a claim
+      on a direct session's item, its renewal and its release, posted to
+      the hub, are relayed down the origin's reverse stream (=claimItem=,
+      =releaseClaim=) and taken in the origin's own claims, the origin's
+      answer relayed unchanged; the hub keeps no claim of its own for the
+      item, and answers =503 origin_unreachable= / =origin_no_answer= when
+      the origin cannot be reached. The origin takes a relayed claim only
+      for a session it sends that hub. The hub's own scheduler claims a
+      direct session's item at its origin the same way and delivers its
+      decision there, so the hub's and the origin's schedulers never both
+      decide; a daemon's scheduler claiming the item on the hub holds it at
+      the origin, whose check of the relayed decision then finds the claim
+      held.
     - [ ] S4 The process e2e, a real hub and two daemons: B runs a
       deterministic agent that asks a question in its TUI with consent; the
       Manager's scheduler on A answers; B's PTY receives the answer. A session
       without consent is left to the operator. Needs FM24 on agents.
     - [ ] S5 The hub variant: the Manager on the hub answers B's directly
-      started, streamed-up session; a claim on a direct session's item is
-      taken at its origin, so the hub's and B's schedulers never both decide.
+      started, streamed-up session, as a process e2e (the claim relay it
+      needs is S3b).
 
 *** Verification
     - test_name: e2e_a_daemons_scheduler_claims_a_hub_item_on_the_hub
       file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
       description: S2. A scheduler on server A, whose fleet upstream is server B, evaluates B's waiting item from A's merged inbox, takes the claim on B under A's claimant, and reads B's history and manager block.
-      status: pending
+      status: passing
       allowed_mocks: ScriptedManagerLlm for the Manager's LLM; in-process RestHarness servers
       negative_control: an item B holds claimed by another claimant is passed over; A's own session is not evaluated twice.
     - test_name: e2e_a_daemons_manager_answers_a_native_question_of_a_fleet_session
       file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
       description: S3. A's scheduler answers B's native-TUI question; B's task controller receives the ManagerQuestionAnswer frame and the item leaves B's inbox.
-      status: pending
+      status: passing
       allowed_mocks: ScriptedManagerLlm; TestTaskController for B's recorder
       negative_control: the owner refuses a decision whose claim it does not hold, and defers one its session did not consent to.
+    - test_name: e2e_two_schedulers_race_for_one_item_and_the_session_gets_one_answer
+      file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
+      description: S3. Two schedulers (a daemon's and the hub's) evaluate one waiting item of the hub; only one claim on it succeeds; the session's task controller receives exactly one ManagerQuestionAnswer.
+      status: passing
+      allowed_mocks: ScriptedManagerLlm for both Managers; TestTaskController for the owner's recorder; in-process RestHarness servers
+      negative_control: the loser's decision is refused with 409 claim_not_held
+    - test_name: e2e_a_second_scheduler_cannot_answer_an_item_already_delivered
+      file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
+      description: S3. After the owner delivered a daemon scheduler's answer to a native-TUI question, and before the recorder reports the session resumed (the item still listed, its claim released), a second scheduler claims the item; its decision, under the wait's operation id, its own or none, is refused 409 no_longer_waiting, and the session's task controller receives exactly one ManagerQuestionAnswer.
+      status: passing
+      allowed_mocks: ScriptedManagerLlm for the daemon's Manager; TestTaskController for the owner's recorder; in-process RestHarness servers
+      negative_control: the red run on the S3 tree delivered the second decision (200 delivered)
     - test_name: a_prompt_to_a_fleet_session_reaches_its_server
       file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
       description: S3. POST /sessions/{id}/prompt on a daemon for a session on another server reaches that server.
-      status: pending
+      status: passing
       allowed_mocks: in-process RestHarness servers
     - test_name: a_manager_decision_down_the_reverse_stream_is_delivered_only_for_a_session_sent_there
       file: crates/ah-server/tests/direct_upstream_m20.rs
       description: S3. The origin delivers a relayed Manager decision for a session it registered with the hub, and refuses one for a session it did not.
-      status: pending
+      status: passing
+    - test_name: the_manager_decision_route_refuses_an_agent_session_token
+      file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
+      description: S3. An agent session's capability token is refused 403 on POST /api/v1/sessions/{id}/manager-decision, though the claim is held; the same decision from a REST caller is delivered. The UI and SDK credentials are refused by the same check (handlers::manager_decision unit test agent_and_ui_credentials_are_refused_and_rest_credentials_are_not).
+      status: passing
+      allowed_mocks: TestTaskController for the owner's recorder; in-process RestHarness server
+    - test_name: the_manager_decision_route_refuses_ui_and_sdk_credentials
+      file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
+      description: S3. An AhUiToken, the WebUI's session cookie and a valid SDK token are each refused 403 on POST /api/v1/sessions/{id}/manager-decision, though the claim is held, and nothing is delivered; the same decision from a REST caller is delivered.
+      status: passing
+      allowed_mocks: TestTaskController for the owner's recorder; in-process RestHarness server
+      negative_control: with the handler's caller check skipped (review mutation), the UI token's decision was delivered (200 delivered); the data-access layer refuses only the session token on this route
+    - test_name: e2e_a_decision_refused_claim_not_held_is_retried_not_counted_delivered
+      file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
+      description: S3. The daemon's claim on the hub is taken by another claimant between its check before delivery and the delivery (the test's fleet connection does that once); the hub refuses 409 claim_not_held and delivers nothing; the daemon's scheduler does not count it delivered and evaluates the item again no sooner than EVALUATION_RETRY, and that decision is delivered once.
+      status: passing
+      allowed_mocks: ScriptedManagerLlm; TestTaskController for the hub's recorder; in-process RestHarness servers; the test's FleetUpstream stand-in injects the claim takeover
+      negative_control: with the scheduler mapping claim_not_held to Delivered (review mutation), the Manager was never asked again
+    - test_name: the_hub_claims_a_direct_sessions_item_at_its_origin
+      file: crates/ah-server/tests/direct_upstream_m20.rs
+      description: S3b. A claim posted to a real hub for an item of a direct session is taken in the origin daemon's own InboxClaims (AppStateLocalSessions over the origin's REST state, the real DirectUpstream reverse stream); a second claimant gets the origin's 409 naming the holder; a renewal moves the origin's expiresAt; a release is relayed and frees only the named claimant's claim; the hub keeps no claim; with the reverse stream down a claim, a renewal and a release are answered 503 origin_unreachable and nothing changes at the origin.
+      status: passing
+      allowed_mocks: TestTaskController for the origin's recorder; in-process servers built from the production dependencies
+      negative_control: the red run on the S3 tree took the claim on the hub (the origin held none); review mutations: the hub claiming locally instead of relaying, the hub keeping a claim beside the relayed one, and the origin ending every claimant's claim on a release each fail it
+    - test_name: a_claim_down_the_reverse_stream_is_taken_only_for_a_session_sent_there
+      file: crates/ah-server/tests/direct_upstream_m20.rs
+      description: S3b. The hub lists a second waiting session under the origin's device, uploaded by an isolated daemon of that machine that holds no reverse stream; a claim and a release the hub relays for it are answered 404 session_not_found and the origin's claims do not change, though the origin's own inbox lists the item; the session sent there is claimed.
+      status: passing
+      allowed_mocks: TestTaskController for the origin's recorder
+      negative_control: the red run on the S3 tree answered the claim 200 (taken on the hub); review mutation: the origin skipping its sent_to check fails it
+    - test_name: e2e_a_daemons_manager_answers_a_direct_session_through_the_hub
+      file: crates/ah-server/tests/direct_upstream_m20.rs
+      description: S3b. A's scheduler, whose fleet is the hub over the daemon's connection pool (UpstreamBroker), evaluates an item of B's direct session listed on the hub from B's upload; its claim on the hub is held at B (none on the hub); its Manager's decision goes to the hub and down B's reverse stream; B's recorder receives the answer exactly once, nothing is delivered on the hub or A, B's claim is released, and the scripted Manager is asked once over more than 60 s of simulated time.
+      status: passing
+      allowed_mocks: ScriptedManagerLlm behind a gate for A's Manager; TestTaskController for the recorders; one ManualWarmthClock for the three servers
+      negative_control: the red run on the S3 tree held no claim at B while A's Manager decided (the claim was taken on the hub); review mutations: the hub claiming locally instead of relaying, or keeping a claim beside the relayed one, each fail it
+    - test_name: e2e_the_hubs_manager_answers_a_direct_session_at_its_origin
+      file: crates/ah-server/tests/direct_upstream_m20.rs
+      description: S3b. The hub's own scheduler claims its direct session's item at B and delivers its decision down B's reverse stream; B's recorder receives the answer exactly once, the hub holds no claim and delivers nothing itself, and the Manager is asked once over more than 60 s of simulated time.
+      status: passing
+      allowed_mocks: ScriptedManagerLlm behind a gate for the hub's Manager; TestTaskController for the recorders
+      negative_control: the red run on the S3 tree held no claim at B while the hub's Manager decided (the scheduler claimed on the hub); review mutations: the scheduler treating the direct session as its own (claiming on the hub), or also claiming on the hub beside the origin, each fail it
+    - test_name: the_claim_requests_round_trip_with_the_spec_field_names
+      file: crates/ah-rest-server/src/daemon_channel.rs
+      description: S3b. The claimItem and releaseClaim request kinds serialize with the spec's field names, round-trip, name their session and get the short claim answer timeout.
+      status: passing
     - test_name: a_manager_on_one_daemon_answers_a_native_question_on_another_through_the_hub
       file: crates/ah-cli/tests/fleet_manager_substrate_fm25.rs
       description: S4. Real ah server hub, daemons A and B; B's consenting direct session asks a question in its TUI; A's Manager answers; B's agent receives the answer keystrokes.
@@ -2262,6 +2610,194 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - crates/ah-rest-server/src/fleet_upstream.rs, crates/ah-server/src/fleet_tasks.rs - the fleet upstream and its connection-pool implementation
     - crates/ah-rest-server/src/daemon_channel.rs, crates/ah-server/src/direct_upstream.rs - the hub-to-origin relay
     - crates/ah-rest-server/src/session_delivery.rs - delivering a decision
+
+*** Implementation Details
+    - S2 (2026-11-24, mgr-substrate): the scheduler reads
+      =inbox::scheduler_inbox_items= (this server's default inbox plus each
+      connected server's =FleetUpstream::inbox=, 5 s each). Items carry
+      =server= and the session's =manager= block (=WaitingItem=); the wire
+      =InboxItem= gained =requestId=, =manager= and =managerRole=, filled by
+      =wire_item= (the blocks read in one batched
+      =SessionStore::manager_requests= per organization, so the 5k-session
+      inbox read stays in its budget). A fleet item whose session this server
+      holds (=existing_session_ids_for_team=) is dropped, in the merged HTTP
+      inbox too; an id already listed is kept once (local first, servers by
+      name).
+      A degraded server's items keep their timer, claim and record, and are
+      not fired until it is read again; after a restart, a record of a
+      non-local session is kept while any server is degraded. The daemon
+      re-reads its fleet every 15 s.
+    - For a remote item the claim is taken on the owner
+      (=FleetUpstream::claim_item=, =release_item_claim=; the rest client's
+      =claim_inbox_item= treats =409= as =InboxClaimOutcome::Held=). It is a
+      lease: renewed halfway to each lapse while the Manager decides, and
+      asked for again just before delivery; the wait for the Manager is this
+      server's own =manager.claim-lifetime=. History is the owner's
+      =events/history= (=session_history=), consent and timing are
+      =item.manager=, =still_waiting= reads the owner's inbox (id, kind,
+      =requestId=). The Manager turn is admitted against this server's caps.
+      Only this scheduler's own claim is released on the owner.
+    - Claimant: =SchedulerClaimant= (a struct naming the server; a tenant
+      can be added as a further segment), wire =evaluation-scheduler:<id>=.
+      The id is a fresh UUID per server process, not the host device id,
+      which a hub and a daemon on one host under one user share. The spec
+      said "device id"; S1b amends it to "server instance id".
+    - Delivery to a remote owner was S3: in S2 a decided remote item ended
+      as =EvaluationOutcome::RemoteDeliveryUnavailable= (nothing delivered,
+      the point used up as for a deferral), never delivered locally. S3
+      replaced it with the delivery below.
+    - S3 (2026-11-25, mgr-substrate): =POST
+      /api/v1/sessions/{id}/manager-decision= (=handlers::manager_decision=;
+      contract =ah_rest_api_contract::manager_decision=:
+      =ManagerDecisionDelivery=, =ManagerDecisionAction= (the Manager's
+      =ManagerAction= wire form, mirrored because the contract crate cannot
+      depend on =ah-manager-agent=), =ManagerDecisionDeliveryResponse=,
+      =ManagerDecisionRefusal=). The route refuses an agent credential and a
+      UI credential (=data_auth::presents_ui_credential=) with =403=, checks
+      the body (=400=) and the session (=404=), and relays a direct
+      session's decision down its origin's reverse stream
+      (=DaemonChannelRequest::ManagerDecision=,
+      =DaemonChannels::request_manager_decision=), relaying the origin's
+      status and body, or =503 origin_unreachable= / =origin_no_answer=
+      with the operation id. Otherwise (and on the origin,
+      =manager_decision_here=, which never relays) the owner checks, in
+      order: an operation id already delivered answers as it did and
+      delivers nothing (=inbox_claims::DeliveredDecisions=, in memory like
+      the claims: a restart ends the claims, so a retry after one is refused
+      =claim_not_held=), while one in delivery, or reused for another item,
+      is a plain =409=; an item already answered (below) is =409
+      no_longer_waiting=; the claim is held by =claimant= (=409
+      claim_not_held=, the live claim named); the caller's inbox lists the
+      item with the same id, session, kind and =requestId= and a status that
+      does not end the wait (=409 no_longer_waiting=); the session's own
+      stored =manager= block, through =consent_boundary_from_categories=,
+      =for_gate= and =deadline_step=, permits the action (=200 deferred
+      not_consented=; a non-answer for a session held on its question is
+      =deferred held_on_question=). Then it rebuilds the =DecisionPoint=
+      from its own item and calls =session_delivery::deliver_manager_decision=.
+      It never runs the Manager.
+    - An item already answered (follow-up, 2026-11-25): a native-TUI
+      question's wait ends only when the recorder reports the session
+      resumed, so after a delivery the item stays listed with its claim
+      released, and a second scheduler could claim it and have a second
+      decision delivered. =DeliveredDecisions= (kept inside =InboxClaims=,
+      =InboxClaims::decisions=) records each item it delivered to by item
+      id and =requestId=: =begin= answers =Answered= for any further
+      decision, whatever its operation id or claimant (a retry under the
+      same operation id answers as it did only for the claimant that sent
+      it; the wait's own operation id is the same for every scheduler), and
+      =ItemInFlight= while another delivery to the item runs. The owner's
+      own scheduler records its local deliveries there too and does not
+      evaluate an answered item. The record goes when the item leaves the
+      inbox (=InboxClaims::end=, or a decision that finds it unlisted), the
+      newest 4096 kept. Red: =e2e_a_second_scheduler_cannot_answer_an_item_already_delivered=
+      got =200 delivered= for the second scheduler's decision. Review fix
+      (2026-11-25): a decision refused =no_longer_waiting= clears the record
+      only when no item of that id is listed any more; one naming another
+      request of a listed item had cleared it, and a following decision for
+      the parked request was delivered a second time (the same test, its
+      "another request" step).
+    - Stack (follow-up, 2026-11-25): S3 pushed 14 =ah-rest-server= tests
+      that passed on HEAD on the 2 MiB debug test thread over it (e.g.
+      =badge_forge_webhook test_forge_webhook_confirms_ah_attributed_pr_and_drops_external_prs=
+      needed between 2093056 and 2099200 bytes, by a =RUST_MIN_STACK=
+      bisection). Under gdb the overflow is in =Server::build_app='s
+      =Router::layer= (the class of issue 2026-11-21): each unoptimized
+      =Layer::layer= frame (about 59 KiB, a dozen deep) holds the middleware
+      stack by value, which holds =AppState= and its =ServerConfig= several
+      times over, so a field added to =ServerConfig= grows the stack by its
+      size times every copy, and =build_app='s own 417 KiB frame of route
+      builder temporaries sits under it. S3 had added
+      =ServerConfig::manager_decisions=: it now lives behind =InboxClaims='s
+      one =Arc= (=InboxClaims::decisions=), so =ServerConfig= is HEAD's size
+      again (each layer frame shrank 80 bytes); that alone left
+      =chat_matrix_thread_fetch= about 1 KiB over. The routes are now
+      assembled out of line (=Server::build_routes=, =#[inline(never)]=),
+      so their frame is gone before the router is layered: the two tests
+      now need 1824 and 1832 KiB, and all 14 pass on the default stack.
+    - On the origin, =direct_upstream.rs= answers =managerDecision= only for a
+      session it sends that server (=sent_to=, as =prompt=; =404
+      session_not_found= otherwise) through =LocalSessions::manager_decision=.
+    - =FleetUpstream= gained =deliver_manager_decision= and =prompt_session=,
+      implemented by =UpstreamBroker= over the pooled =fleet_client= and the
+      rest client's new =deliver_manager_decision= (=200= and =409= are
+      answers, =ManagerDecisionAnswer=) and existing =prompt_session=.
+    - The scheduler sends a decided remote item's action to the owner
+      (=ManagerItemEvaluator::deliver_on=, replacing
+      =RemoteDeliveryUnavailable=): =delivered= is =Delivered=, =deferred= is
+      =Deferred=, a =409= or an unreachable owner is =NotEvaluated= (retried
+      no sooner than =EVALUATION_RETRY=). Its operation id is the wait's own
+      (a UUIDv5 of the item id, kind and request id), so a decision sent
+      again for one wait after a lost answer is delivered at most once. Only
+      the decision is sent; nothing assumes where the Manager session ran.
+    - A daemon's =POST /sessions/{id}/prompt= for a session it does not hold
+      but its fleet index lists goes to that server's prompt route
+      (=FleetUpstream::prompt_session=), after the body is checked; the
+      server's answer, or refusal, is relayed.
+    - Until S3b (below), a scheduler's claim on a direct session's item was
+      taken on the hub, while the origin checks its own claims: such a
+      relayed decision was refused =claim_not_held= by the origin, and the
+      scheduler retried the item every =EVALUATION_RETRY=, asking its
+      Manager again each time.
+    - S3b (2026-11-26, mgr-substrate; the claim relay, moved forward from
+      S5): =DaemonChannelRequest::ClaimItem= / =ReleaseClaim= (=sessionId=,
+      =itemId=, =claimant=; the route takes no other lease field, the lease
+      is the origin's own =manager.claim-lifetime=), sent by
+      =DaemonChannels::request_claim_item= / =request_release_claim= with
+      the short =DAEMON_CLAIM_ANSWER_TIMEOUT= (4 s, under the scheduler's
+      5 s claim timeout). On the hub, =handlers::inbox::claim_inbox_item= and
+      =release_inbox_item_claim= find the waiting item's session in the
+      caller's inbox (the hub authorizes the caller before it relays); for a
+      direct session they relay and answer the origin's status and body
+      unchanged (=204= as =204=), or =503 origin_unreachable= /
+      =origin_no_answer=; the hub's own =InboxClaims= is not touched. On the
+      origin, =direct_upstream.rs= answers both kinds only for a session it
+      sends that server (=sent_to=, through =prompt_for_server=; =404
+      session_not_found= otherwise), through =LocalSessions::claim_item= /
+      =release_claim=, which =AppStateLocalSessions= serves with
+      =handlers::inbox::claim_inbox_item_here= /
+      =release_inbox_item_claim_here=: the local route's semantics (lease,
+      renewal by the same claimant, =409= with the holder, release only of
+      the named claimant's claim) on the origin's own claims, for an item of
+      that session waiting in its inbox, never relayed again. The evaluation
+      scheduler resolves where an item is claimed (=RemoteSite=: a connected
+      server, or, for a session in this server's direct-session table, its
+      origin) and claims, renews, re-checks before delivery, releases and
+      delivers there; for an origin through the daemon channel
+      (=claimItem=, =releaseClaim=, =managerDecision=), its history, consent
+      and wait still read from this server's uploaded copy. So the hub's own
+      scheduler claims a direct session's item at its origin, and a
+      daemon's scheduler claiming the item on the hub holds it at the
+      origin, where its relayed decision now finds the claim held. Red run:
+      behavioural, the four ah-server tests on the S3 tree (the claim was
+      taken on the hub, the origin held none; the not-sent session's claim
+      answered =200=). Spec precision (approval pending, 2026-11-26):
+      a renewal or release the hub cannot relay is answered =503= and
+      changes nothing at the origin, where the claim lapses on its own; a
+      relayed request without an answer is =503 origin_no_answer=; the hub's
+      own scheduler claims at the origin too.
+    - Tests: =fleet_manager_substrate_rest.rs= (the native question answered
+      across servers, the owner's claim, wait and consent refusals, the
+      at-most-once retry, the agent token refused, the fleet prompt, the
+      two-scheduler race), =direct_upstream_m20.rs= (the relay only for a
+      session sent there), the daemon-channel and contract round trips and
+      =handlers::manager_decision= unit tests. Red run: behavioural (the
+      route answered =404=, the scheduler delivered nothing, the daemon's
+      prompt answered =404=, the origin did not answer).
+    - Item identity: a direct session's item id on the hub is the origin's
+      (=wait_state_ingest.rs::a_direct_sessions_item_id_on_the_hub_is_its_origins=);
+      the fold takes the event's own timestamp, so nothing needed fixing.
+    - Tests: =fleet_manager_substrate_rest.rs= (the claim on the hub, the
+      item the hub holds claimed and the daemon's own session, the lease
+      renewal, a claim taken over (only its own released), a degraded
+      hub), =inbox_fleet_merge_rest.rs::e2e_daemon_inbox_serves_its_own_direct_session_once=,
+      and the =inbox_tests.rs= / =evaluation_scheduler_tests.rs= unit tests.
+      The red run was compile-level; the review turned each of these
+      falsifying mutations red: claiming locally, dropping the local-wins
+      filter (and the id dedupe), the HTTP merge's filter, releasing another
+      claimant's claim (route and scheduler), consent or history from the
+      local row, no renewal, evaluating a degraded server's item, delivering
+      a remote decision locally.
 
 ** FM26: The Conversation Router, "Send to … Instead" and the Start Page Setting
    :PROPERTIES:

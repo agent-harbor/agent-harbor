@@ -15,6 +15,7 @@ is played and no microphone is opened.
 """
 
 import asyncio
+import time
 import contextlib
 import io
 
@@ -228,6 +229,27 @@ async def test_vuc_d1_the_opening_is_timed_from_the_answer_even_while_warming_fi
             await page.close()
 
 
+async def test_vuc_d1_every_page_sees_the_call_being_prepared():
+    # The operator's plan for the next window: a cold-start guard, with the warming
+    # state shown on the page, so an answer before the call is ready is not a surprise.
+    async with Server("subset") as talker:
+        async with Harness(talker) as h:
+            original = h.parts
+
+            async def slow(kind, b, choice):
+                await asyncio.sleep(0.3)
+                return await original(kind, b, choice)
+
+            h.call_server.parts_factory = slow
+            page = await h.page()
+            await page.send_json({"type": "stage", "kind": "urgent"})
+            first = await next_json(page, "warming")
+            assert first["state"] == "preparing" and first["talker"] == "minicpm"
+            ready = await next_json(page, "warming")
+            assert ready["state"] == "ready" and ready["secs"] >= 0.25
+            await page.close()
+
+
 async def test_vuc_d1_a_declined_ring_releases_the_warmed_talker():
     async with Server("subset") as talker, Harness(talker) as h:
         page = await h.page()
@@ -383,6 +405,55 @@ async def test_vuc_d1_a_call_without_a_brain_has_no_verdict(tmp_path):
             call_id = await answered_call_ended(h)
             await wait_for(lambda: (tmp_path / "rec" / call_id / "call.json").exists(), "call.json")
             assert not (tmp_path / "rec" / call_id / "verdict.md").exists()
+
+
+async def test_vuc_d1_the_model_is_kept_warm_while_a_page_is_open():
+    # Window 3b, call 1: the cascade's model on gpu-server-001 had gone cold (26 s to
+    # warm), and the operator answered before it was ready. While a page is open, the
+    # server keeps it warm: at once, then every keep_warm_every seconds; not without a page.
+    calls = []
+
+    async def keep_warm():
+        calls.append(time.monotonic())
+
+    async with Server("subset") as talker, Harness(talker, keep_warm=keep_warm, keep_warm_every=0.1) as h:
+        await asyncio.sleep(0.15)
+        assert calls == []
+        page = await h.page()
+        await asyncio.sleep(0.35)
+        assert 3 <= len(calls) <= 6
+        await page.close()
+        await asyncio.sleep(0.15)
+        n = len(calls)
+        await asyncio.sleep(0.3)
+        assert len(calls) == n
+
+
+async def test_the_page_is_offered_the_configured_talkers_and_may_stage_any_of_them(tmp_path):
+    # VMP's Bulgarian cascades (2026-11-27): the page offers whatever talkers the
+    # server is configured with, and the parts factory gets the chosen id.
+    import json as _json
+
+    from talker_choices import load_choices
+
+    path = tmp_path / "talkers.json"
+    path.write_text(_json.dumps([{"id": "cascade-bg-piper", "label": "Cascade (bg, Piper)", "kind": "cascade"}]))
+    async with Server("subset") as talker, Harness(talker, talkers=load_choices(path)) as h:
+        page = await h.http.ws_connect(h.server.make_url("/call-demo/ws"))
+        hello = await page.receive_json(timeout=5)
+        assert hello["talkers"] == [{"id": "minicpm", "label": "MiniCPM-o speech-to-speech"},
+                                    {"id": "cascade", "label": "Cascaded (Whisper → Qwen → Kokoro)"},
+                                    {"id": "cascade-bg-piper", "label": "Cascade (bg, Piper)"}]
+        await page.send_json({"type": "stage", "kind": "urgent", "talker": "cascade-bg-bgtts"})
+        assert "talker must be one of" in (await next_json(page, "error"))["message"]
+        await page.send_json({"type": "stage", "kind": "urgent", "talker": "cascade-bg-piper"})
+        ring = await next_json(page, "ring")
+        assert ring["talker"] == "cascade-bg-piper" and ring["talker_label"] == "Cascade (bg, Piper)"
+        await page.send_json({"type": "answer", "call_id": ring["call_id"]})
+        await next_json(page, "state")
+        assert h.talkers_asked == ["cascade-bg-piper"]
+        await page.send_json({"type": "hangup"})
+        await page.close()
 
 
 async def test_vuc_d1_page_gone_ends_the_call_and_frees_the_talker():
