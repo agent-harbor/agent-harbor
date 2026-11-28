@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: fixed (2026-11-28; the first suggested direction, an inline trap; the remaining exposure under "Fix" stays open)
+  :status: fixed (2026-11-28; the first suggested direction, an inline trap, then the rest of the macOS signal path as traps too; Linux's =getpid=, =fstat= and =clock_gettime= stay libc calls)
   :recorded: 2026-11-28
   :observed_in: m4 (macOS 26.5.1, arm64), sessions launched by ah 0.6.17 (=/nix/store/sjci4qnl7hcabnk18svzxdk53z7ncn0k-agent-harbor-cli-0.6.17=), with =libah_command_trace_shim.dylib= and reprobuild 0.2.35's =librepro_monitor_shim.dylib= both loaded in one bash; the code path was read at agents @ 5b9246cdf
   :area: =crates/ah-command-trace-shim/src/signal_safe.rs= (=raw_write=, =write_frame=); =crates/ah-command-trace-shim/src/posix.rs= (=my_waitpid= → =queue_command_end= → =flush_pending_ends_signal_safe= → =drain_pending_ends=)
@@ -124,13 +124,31 @@
     =libc::write= reaches the other library's hook; with =<shim>:<other>= it
     reaches the real one. The test runs both orders.
 
-  Remaining exposure, not changed here: the signal path still calls
-  =getpid=, =fstat= (=CommandTraceClient::owns_connection= →
-  =descriptor_identity=), =clock_gettime= (=signal_safe::now_ns=) and
-  =__error= through their symbols, so a library that interposes one of
-  those with a lock would deadlock the same way. reprobuild's monitor shim
-  is known to hook =read=, =write= and =close=; whether it hooks any of
-  these was not checked (its source is not in this workspace).
+  The rest of the signal path, in a follow-up change: after the =write=
+  fix it still called =getpid=, =fstat= (=CommandTraceClient::owns_connection=
+  → =descriptor_identity=), =clock_gettime= (=signal_safe::now_ns=) and
+  =__error= (=errno=) through their symbols, so a library that interposes
+  one of those behind a lock would deadlock the same way. (reprobuild's
+  monitor shim is known to hook =read=, =write= and =close=; whether it
+  hooks these was not checked, its source is not in this workspace.) On
+  macOS each is now a trap through one helper, =signal_safe::trap::call3=,
+  that returns =Ok(value)= or =Err(errno)= from the carry flag:
+
+  - =signal_safe::getpid= (=SYS_getpid= 20), used by the wait, =_exit= and
+    =close= hooks' signal-safe paths;
+  - =signal_safe::descriptor_identity= (=SYS_fstat64= 339), passed to the
+    new =CommandTraceClient::owns_connection_identified_by=, which is
+    =owns_connection= with the identity supplied by the caller;
+  - =signal_safe::now_ns= (=SYS_gettimeofday= 116, with the kernel filling
+    the =timeval=): microsecond resolution on macOS, and start and end
+    times both come from it;
+  - =errno=: =raw_write= returns =Result<usize, i32>=, =write_frame= no
+    longer saves and restores =errno=, and =ErrnoGuard= saves nothing on
+    macOS, since nothing on the path changes =errno= and reading it is a
+    call to =__error=.
+
+  On Linux these stay libc calls (=LD_PRELOAD= can interpose them too); the
+  Linux =write= was already =syscall(SYS_write)=.
 
 * Tests
 
@@ -149,5 +167,12 @@
     fails with exit 94, report =control=0 foreign=1 unarmed=3=: the shim's
     =CommandEnd= write entered the library's hook. With the fix both orders
     pass.
+  - The same test's probe also interposes =getpid=, =fstat=,
+    =clock_gettime= and =gettimeofday= and counts the calls the handler
+    makes to them (exit 95). On the code with only the =write= fix, the
+    =<shim>:<library>= order failed with =getpid=2 fstat=1 clock_gettime=1=;
+    with the follow-up both orders pass. Unit tests in =signal_safe.rs=
+    check each trap against its libc call, and that a failed =raw_write=
+    returns =EBADF= and leaves =errno= alone.
   - This test counts entries instead of reproducing the deadlock with a
     held mutex, so a regression shows as a failure, not as a hang.

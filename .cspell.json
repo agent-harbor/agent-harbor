@@ -1231,6 +1231,7 @@
     "getsockname",
     "getsockopt",
     "gettime",
+    "gettimeofday",
     "getuid",
     "getxattr",
     "GFIBH",
