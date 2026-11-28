@@ -43,3 +43,28 @@
     a record of the queue's own lease. =land-status= keeps only the current
     lease, so the time the old heartbeat went stale is not recoverable
     from this checkout.
+
+* Again on 2026-11-27/28, and no alert (note of 2026-11-28)
+
+  - The gate host, =nixos-ci-bare-004=, wedged again: ssh hangs before
+    authentication (campaign manager's report). =land_queue.py status= at
+    2026-11-28T10:27Z: service =running since 2026-11-27T20:19:56Z=,
+    =heartbeat 847 min ago: STALE, the queue may be down=, depth 34 ready
+    candidates (measured 2026-11-27T20:20:06Z). Last landing:
+    =vuc-plan-d2@8d1ee6326d93= as =a3e76ee6a60b= at 2026-11-27T13:07:28Z.
+  - Pushes of registered branches kept succeeding and enqueuing in silence.
+    Session-migration pushed =9791b1d12dd= and =576e0053433= during the
+    outage, and nothing on the push path said the lease was stale.
+  - Nothing raised an alert. The stale heartbeat showed only to whoever ran
+    =land-status=: session-migration saw it that way, and its campaign
+    manager reported the outage to agent-upgrades and main-manager by
+    hand.
+  - =agents-landing-queue.md= §3.3 has the watchdog restart the service on
+    a stale heartbeat, and a standby instance take over a stale lease. A
+    wedged host defeats the watchdog, and no standby instance is deployed,
+    so the queue's one host is a single point of failure.
+
+  Expected, in addition to the above: a stale heartbeat (older than the
+  longest step timeout plus a margin) raises an alert to the queue's owner
+  and to main-manager, and a standby gate host takes the lease, as the
+  policy already describes.
