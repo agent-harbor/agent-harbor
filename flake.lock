@@ -1378,11 +1378,11 @@
     },
     "metacraft-github-actions": {
       "locked": {
-        "lastModified": 1795635657,
-        "narHash": "sha256-sU2YUNKEwnNhFe7+PKWC11HuOXay7muGnQfxRautXeo=",
+        "lastModified": 1795796605,
+        "narHash": "sha256-u63XVlVobdS13H7N8LoYnwg+Wfa6Rl/zAlo9U2SSdy8=",
         "owner": "metacraft-labs",
         "repo": "metacraft-github-actions",
-        "rev": "186926e295d5aa74020e547ec9b9062d6ce9f5fb",
+        "rev": "648b34cb917967a71048b7486f5f1ed0a2726dd6",
         "type": "github"
       },
       "original": {
@@ -2338,11 +2338,11 @@
     "platform": {
       "flake": false,
       "locked": {
-        "lastModified": 1795775408,
-        "narHash": "sha256-Vd2a9mCXmN6D/vkpyzPHXQwyO7vsTGTExVysMeUGDRs=",
+        "lastModified": 1795800715,
+        "narHash": "sha256-cdEjz2wcLvBBNyF+0zvJ9oxcWjg0dgh2yoQ7nnIu8+Q=",
         "owner": "agent-harbor",
         "repo": "platform",
-        "rev": "ad3f71b8d4f9bc1b5a14d2cc88c2cf00f992ba6a",
+        "rev": "c450b395a6f863e5c8dd5e13b144bdc08aa147c4",
         "type": "github"
       },
       "original": {
