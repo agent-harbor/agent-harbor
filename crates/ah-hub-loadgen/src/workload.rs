@@ -655,6 +655,21 @@ pub fn effective_wrappers(hub: &Hub, args: &Args) -> (usize, usize) {
 }
 
 /// Run the workload: warm up, then measure for the configured duration.
+/// The session WebUI client `client`'s `card`-th watch card watches. The
+/// last `--watch-ended-cards` of a client's cards watch ended (historical)
+/// sessions, the others active ones, each spread over its set by the card's
+/// global index. With no historical sessions in the plan, every card watches
+/// an active one.
+fn watched_session<'a>(plan: &'a Plan, args: &Args, client: usize, card: usize) -> &'a SessionSpec {
+    let index = client * args.watch_cards + card;
+    let ended = args.watch_ended_cards.min(args.watch_cards);
+    if card >= args.watch_cards - ended && !plan.historical.is_empty() {
+        &plan.historical[index % plan.historical.len()]
+    } else {
+        &plan.active[index % plan.active.len()]
+    }
+}
+
 /// Whether a run measures from its clients' very first requests: with no
 /// warm-up, the measuring window opens before any client task is spawned, so
 /// the startup batch (every client opening at once) is always measured.
@@ -842,7 +857,7 @@ pub async fn run(hub: Arc<Hub>, plan: Plan, args: &Args) -> Result<Outcome> {
             jitter,
         );
         for k in 0..args.watch_cards {
-            let session = plan.active[(c * args.watch_cards + k) % plan.active.len()].id.clone();
+            let session = watched_session(&plan, args, c, k).id.clone();
             let (hub, recorder, stop) =
                 (Arc::clone(&hub), Arc::clone(&recorder), Arc::clone(&stop));
             let mut rng = Prng::fork(args.rng_seed, 40_000 + (c * args.watch_cards + k) as u64);
@@ -1418,6 +1433,54 @@ fn markers(event: &[u8]) -> Vec<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn args_with(extra: &[&str]) -> Args {
+        let mut argv = vec!["ah-hub-loadgen", "--base-url", "http://127.0.0.1:1"];
+        argv.extend_from_slice(extra);
+        <Args as clap::Parser>::parse_from(argv)
+    }
+
+    #[test]
+    fn by_default_every_watch_card_watches_an_active_session() {
+        let args = args_with(&[]);
+        let plan = Plan::new(&args);
+        for client in 0..args.webui_clients {
+            for card in 0..args.watch_cards {
+                let session = watched_session(&plan, &args, client, card);
+                assert!(plan.active.iter().any(|s| s.id == session.id));
+            }
+        }
+    }
+
+    #[test]
+    fn watch_ended_cards_points_each_clients_last_cards_at_ended_sessions() {
+        let args = args_with(&["--watch-ended-cards", "1"]);
+        let plan = Plan::new(&args);
+        let mut ended = 0;
+        for client in 0..args.webui_clients {
+            for card in 0..args.watch_cards {
+                let session = watched_session(&plan, &args, client, card);
+                let is_ended = plan.historical.iter().any(|s| s.id == session.id);
+                assert_eq!(
+                    is_ended,
+                    card == args.watch_cards - 1,
+                    "client {client} card {card}"
+                );
+                ended += usize::from(is_ended);
+            }
+        }
+        assert_eq!(ended, args.webui_clients);
+    }
+
+    #[test]
+    fn watch_ended_cards_beyond_the_card_count_makes_every_card_ended() {
+        let args = args_with(&["--watch-cards", "2", "--watch-ended-cards", "5"]);
+        let plan = Plan::new(&args);
+        for card in 0..2 {
+            let session = watched_session(&plan, &args, 0, card);
+            assert!(plan.historical.iter().any(|s| s.id == session.id));
+        }
+    }
 
     #[test]
     fn a_run_without_warm_up_measures_from_the_first_request() {
