@@ -172,7 +172,7 @@
   | =test_a_gemini_cli_child_process_call_is_released_by_the_takeover=          | FAIL ENOENT | PASS            |
   | =test_an_opencode_shell_call_is_released_by_the_takeover=                   | PASS        | PASS            |
   | =test_a_relayed_sessions_ordinary_commands_are_unchanged=                   | FAIL ENOENT | FAIL, new cause |
-  | =test_ah_agent_background_cli_commands_interact_with_backgrounded_process=  | FAIL ENOENT | FAIL, new cause |
+  | =test_ah_agent_background_cli_commands_interact_with_backgrounded_process=  | FAIL ENOENT | PASS, after a stale exit code was corrected |
 
   All four takeover shapes pass. The three that were dark on every NixOS host
   now run.
@@ -186,17 +186,26 @@
 
   The three guards pass on both hosts they have been run on; see =The guard=.
 
-** The four re-armed assertions, two of four confirmed
+** The four re-armed assertions, all four confirmed
 
   =4132383dea= made four vacuous assertions real, and this issue said they
-  would be first exercised once the harness could run. Now:
+  would be first exercised once the harness could run. They are, and they hold:
 
-  - =live_anti_halting_record.rs= -- *exercised, and they hold.* Both sites
-    live in =records_a_takeover(fixture, shape)=, the helper all four shape
-    tests call, so each passing shape ran them.
-  - =background_proc_cli.rs:377= and =:390= -- *still unexercised.* That test
-    now dies at =:265= on the =auto_background= exit code, earlier than the
-    assertions, so whether they hold remains unknown.
+  - =live_anti_halting_record.rs= -- both sites live in
+    =records_a_takeover(fixture, shape)=, the helper all four shape tests call,
+    so each passing shape ran them.
+  - =background_proc_cli.rs:377= and =:390= -- reached once a *stale* expectation
+    at =:265= was corrected. That test expected the taken-over tool call to
+    report =130=; =200c8c33db= made it =119= on 2026-11-25 and the assertion was
+    never updated, because this harness defect had been killing the test before
+    it got there. With =119= the test passes end to end, so =ah agent kill=
+    terminating the command and the recording ending with the harness both
+    hold. See
+    =issues/2026-11-28-auto-background-takes-the-stand-in-harnesss-timeout-kill-so-two-takeover-tests-fail.org=.
+
+  =test_a_relayed_sessions_ordinary_commands_are_unchanged= remains red on a
+  separate, open question recorded in that issue: =auto_background= takes the
+  harness's timeout-kill command, so =timed_out.killed= is false at =:2796=.
 
 ** Running one of these tests
 
