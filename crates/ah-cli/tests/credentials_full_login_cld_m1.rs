@@ -393,6 +393,14 @@ async fn full_login_from_vault_runs_cloud_api() {
     let output = run(env.mint(&mock, &[])).await;
     let text = all_output(&output);
     assert!(output.status.success(), "mint failed: {text}");
+    // Review finding 1 of PR 713: the consent browser spoke DevTools over a
+    // pipe and opened no TCP port (Chromium writes DevToolsActivePort only
+    // for a port).
+    #[cfg(unix)]
+    assert!(
+        !tree_has_file(&env.profiles.path().join(PROFILE), "DevToolsActivePort"),
+        "the consent browser opened a DevTools port"
+    );
 
     let report = mock.state.claude_oauth_report();
     assert_eq!(report.consent_pages, 1, "{report:?}");
@@ -640,7 +648,11 @@ async fn full_login_mint_fails_closed_without_storing_anything() {
             "{case}: expected {expected}: {text}"
         );
         assert!(!env.key_file().exists(), "{case}: nothing may be stored");
-        assert!(!text.contains("sk-ant-"), "{case}: a token leaked: {text}");
+        // The output is not printed: it is what may hold the token.
+        assert!(
+            !text.contains("sk-ant-"),
+            "{case}: a token leaked into the output"
+        );
         assert!(
             !env.profiles.path().join(PROFILE).join(".ah-browser.lock").exists(),
             "{case}: the profile lock is released"
@@ -881,4 +893,17 @@ async fn expired_session_relogs_through_email_channel() {
     assert!(answer["relogin"].is_null());
     assert!(!text.contains(&oauth_str(&held, "refreshToken")) && !text.contains("sk-ant-"));
     assert_eq!(mock.state.claude_oauth_report().consent_pages, 2);
+}
+
+/// Whether a file named `name` is anywhere under `dir`.
+#[cfg(unix)]
+fn tree_has_file(dir: &std::path::Path, name: &str) -> bool {
+    std::fs::read_dir(dir).into_iter().flatten().flatten().any(|entry| {
+        let path = entry.path();
+        if path.is_dir() {
+            tree_has_file(&path, name)
+        } else {
+            entry.file_name() == name
+        }
+    })
 }

@@ -263,9 +263,24 @@ pub async fn run_relogin_command(
     credentials_config: &CredentialsConfig,
     account: &str,
     args: ReloginArgs,
+    reset_backoff: bool,
     json: bool,
 ) -> Result<()> {
     let (_, request, mut driver) = plan_relogin(config, credentials_config, account, &args).await?;
+    if reset_backoff {
+        let registry = AccountRegistry::new(credentials_config.clone());
+        registry.load().await?;
+        let held = registry
+            .find_account(account)
+            .await
+            .filter(|a| a.agent == AgentSoftware::Claude)
+            .ok_or_else(|| {
+                anyhow!("no Claude account '{account}' in the local credential registry")
+            })?;
+        ah_credentials::claude_full_relogin::reset_relogin_backoff(credentials_config, &held)
+            .await
+            .map_err(|e| anyhow!("{e} [{}]", e.code()))?;
+    }
     let report = relogin(credentials_config, account, &mut driver, &request)
         .await
         .map_err(|e| relogin_failure(&e))?;
@@ -286,7 +301,9 @@ pub struct MaterializeArgs {
     /// default `~/.claude`).
     #[arg(long, value_name = "DIR")]
     pub claude_config_dir: PathBuf,
-    /// Refresh first when the access token expires within this many minutes.
+    /// Refresh first when the access token expires within this many minutes
+    /// (at least 10: a smaller value is raised, so Claude Code never reaches
+    /// its own five-minute refresh with the placeholder during a launch).
     #[arg(long, default_value_t = DEFAULT_LAUNCH_MARGIN.as_secs() / 60,
           value_parser = clap::value_parser!(u64).range(0..=24 * 60))]
     pub margin_minutes: u64,

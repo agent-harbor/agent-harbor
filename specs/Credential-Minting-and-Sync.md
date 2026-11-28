@@ -270,9 +270,9 @@ configuration directory ever holds the refresh token:
    step 1 (RFC 6749 §10.12); anything else is refused and the run fails `UnexpectedRedirect`. The
    code never appears in a log, an error or a report.
 4. Exchange the code over the back channel (never from the browser), with the endpoint fixed by
-   the flag or environment (`AH_CLAUDE_OAUTH_TOKEN_URL`, default above; `https`, or `http` on
-   loopback only; redirects not followed), then fetch the profile the same way
-   (`AH_CLAUDE_OAUTH_PROFILE_URL`).
+   the flag or environment (`AH_CLAUDE_OAUTH_TOKEN_URL`, default above; an override must be on a
+   loopback address, because the held refresh sends the refresh token to the same host; redirects
+   not followed), then fetch the profile the same way (`AH_CLAUDE_OAUTH_PROFILE_URL`).
 5. **Account check.** When the registry account already exists, or `--expect-account-fingerprint`
    is given, the profile's account must be that account (compared by SHA-256 fingerprint of the
    account uuid); a mismatch is `WrongAccount` and nothing is stored. This stops a profile that is
@@ -295,15 +295,28 @@ refresh with its single-flight, lock and write-ahead journal; no second refreshe
 `~/.claude`:
 
 1. Under the held-login lock, refresh when the access token expires within the launch margin
-   (default 30 minutes), through the held refresh.
+   (default 30 minutes, at least 10), through the held refresh. Claude Code refreshes on its own
+   when `expiresAt` is at most five minutes away, so the floor gives every launch at least five
+   minutes before it would present the placeholder, and a token still within those five minutes
+   after its refresh is refused. A launch is a short process (`claude --cloud`, `--teleport`, one
+   `ah cloud` call); each launch materializes again, and a long-lived Claude Code process on a
+   materialized login is not supported.
 2. Write `<dir>/.credentials.json` (mode `0600`, directory `0700`) into the account's own
    `CLAUDE_CONFIG_DIR` with the current `accessToken` and `expiresAt`, the scopes and plan fields,
    and the placeholder refresh token `ah-vault-managed`; seed `hasCompletedOnboarding` in the
    directory's `.claude.json`. The child environment drops `ANTHROPIC_API_KEY`,
    `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_OAUTH_REFRESH_TOKEN`,
-   `CLAUDE_CODE_OAUTH_SCOPES`, `CLAUDE_CODE_OAUTH_CLIENT_ID` and `CLAUDE_CODE_CUSTOM_OAUTH_URL`.
+   `CLAUDE_CODE_OAUTH_SCOPES`, `CLAUDE_CODE_OAUTH_CLIENT_ID`, `CLAUDE_CODE_CUSTOM_OAUTH_URL`,
+   `CLAUDE_SECURESTORAGE_CONFIG_DIR` (another login store: an account mix-up) and
+   `ANTHROPIC_BASE_URL` (another host would receive the full-scope access token). A
+   `.credentials.json` already in the directory whose refresh token is not the placeholder is a
+   second holder (someone ran `/login` there): the launch fails `foreign-login` before any
+   refresh, and the file is left for the operator. On macOS Claude Code reads the Keychain before
+   the file; materialization is specified for Linux launch hosts.
 3. The Claude Code process therefore can never rotate the login: if it tries to refresh, the
-   provider refuses the placeholder and only that process fails. The vault stays the single holder
+   provider refuses the placeholder and only that process fails. What Claude Code does after that
+   refusal (clear the file, prompt for `/login`) is unverified and is a step of the live run; the
+   `foreign-login` check above catches a `/login` answered in the directory. The vault stays the single holder
    (Q10). Rejected: handing the CLI the real refresh token (the env route above or a copied
    `.credentials.json`), because the CLI's own refresh would rotate the token outside the lock and
    journal and leave two holders.
@@ -330,12 +343,31 @@ the login is replaced, `ah_credentials::claude_full_relogin::relogin` (`ah crede
    (`still-signed-out`) rather than loop;
 3. stores the result as a re-authentication (above).
 
+**Re-login limits.** A re-login that keeps failing must not loop against claude.ai or the mail
+channel. One re-login of an account runs at a time: it holds the account's re-login lock
+(`.claude.relogin.lock` beside the credential file) for the whole sequence, and a launcher that
+waited on it re-reads the recorded failure and only materializes when the other one replaced the
+login, so two launchers never mint two token families. Each account's attempt record
+(`.claude.relogin.json`, mode `0600`, counts and times only) keeps the consecutive failed
+re-logins and the email sign-ins of the last 24 hours. After a failed attempt the next one waits
+15 minutes, doubling per further failure up to 24 hours (`relogin-backoff`); at most three login
+mails are requested per account in any 24 hours (`relogin-mail-cap`, counted before the request,
+so a crash still counts). A refusal before the browser opens, and the cap itself, are not failed
+attempts; a success clears the failures. `ah credentials relogin --reset-backoff` is the
+operator's override of the wait, not of the cap; `materialize` has no such option.
+
 The two browser steps run one at a time over the same managed profile, each taking and releasing
 its profile lock: the CDP consent transport of the mint, and the headed email-login window. A
 re-login runs only on the login's holder (`not-held` elsewhere). A launch without `--relogin`
 never opens a browser: it fails with the refresh failure's code and names `ah credentials
 relogin`. `materialize` refuses the default `~/.claude` (and `HOME` itself) as the target
 directory (CLD-AREQ6).
+
+A refusal of the host as an untrusted device (`untrusted_device`, `no_device_proof`) is not an
+expired login and starts no re-login: the exchange, the profile and the held refresh report
+`trusted-device-required` (held code `remote_proxy_held_credential_trusted_device_required`) and
+the stored login is kept. Agent Harbor enrolls no trusted device ([Claude-Code-Web.md § Passkeys
+and trusted devices](3rd-Party-Agents/Claude-Code-Web.md#passkeys-and-trusted-devices)).
 
 A human check on the sign-in page pauses through the step-up pause of the email-login driver and
 surfaces a fleet-attention item; nothing else asks the operator. The run never prints the address,

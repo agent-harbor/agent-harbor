@@ -383,6 +383,11 @@ pub enum CredentialCommands {
         /// The re-login's options (boxed: they make the variant large).
         #[command(flatten)]
         args: Box<crate::credentials::full_login::ReloginArgs>,
+        /// Clear the wait after failed re-logins first (the operator's
+        /// override; the daily login-mail cap still applies). Not offered by
+        /// `materialize`, so a launcher never resets it.
+        #[arg(long)]
+        reset_backoff: bool,
     },
     /// Write a held Claude full login into the account's own Claude Code
     /// configuration directory for one launch (the access token and a
@@ -1722,12 +1727,17 @@ impl CredentialsArgs {
                     .await
                 }
             },
-            CredentialCommands::Relogin { account, args } => {
+            CredentialCommands::Relogin {
+                account,
+                args,
+                reset_backoff,
+            } => {
                 crate::credentials::full_login::run_relogin_command(
                     config,
                     &credentials_config,
                     &account,
                     *args,
+                    reset_backoff,
                     self.json,
                 )
                 .await

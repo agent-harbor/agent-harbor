@@ -1009,15 +1009,9 @@ async fn run_full_login_mint(
     .map_err(|e| anyhow::anyhow!("{e} [{}]", e.code()))?;
     if let crate::credentials::cdp_consent::ProfileSource::Managed(name) = &cdp.source {
         // The re-login signs this profile in again; the account names it.
-        let mut registry = load_registry(config).await.context("load the credential registry")?;
-        if let Some(entry) = registry
-            .accounts
-            .iter_mut()
-            .find(|entry| entry.name == held.name && entry.agent == held.agent)
-        {
-            entry.browser_profile = Some(name.clone());
-        }
-        save_registry(config, &registry).await.context("save the credential registry")?;
+        ah_credentials::storage::record_browser_profile(config, &held.name, &held.agent, name)
+            .await
+            .context("record the browser profile in the credential registry")?;
     }
     let vault_note = match outcome {
         StoreOutcome::NewCustody => {

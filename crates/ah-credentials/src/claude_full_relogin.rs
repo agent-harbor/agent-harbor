@@ -39,16 +39,22 @@
 //! Nothing here logs or returns a token, a code, the account's address or a
 //! uuid; accounts are reported by the short fingerprint of their uuid.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 
 use crate::claude_full_login::{
     FullLoginError, FullLoginRequest, Materialized, MintedFullLogin, StoreOutcome, materialize,
     recorded_account_fingerprint, short_fingerprint, store_full_login, valid_fingerprint_prefix,
 };
 use crate::config::CredentialsConfig;
-use crate::held::{RefreshEndpoints, this_host_device_id};
-use crate::storage::{load_registry, read_account_credentials};
+use crate::held::{HeldFailure, RefreshEndpoints, this_host_device_id};
+use crate::storage::{
+    CredentialFileLock, atomic_write_private_file, credential_file_path, load_registry,
+    lock_credential_file, read_account_credentials,
+};
 use crate::types::{Account, AgentSoftware};
 
 /// What the email sign-in step found.
@@ -100,6 +106,29 @@ pub enum ReloginError {
          it signed out; nothing was stored"
     )]
     StillSignedOut,
+    /// An earlier re-login of this account failed recently; the next one
+    /// waits ([`relogin_backoff`]) so a failing re-login cannot hammer
+    /// claude.ai or the mail channel.
+    #[error(
+        "a re-login of this account failed {failures} time(s) in a row; the next attempt is \
+         allowed after {until} (`ah credentials relogin --reset-backoff` clears it)"
+    )]
+    Backoff {
+        /// Consecutive failed re-logins.
+        failures: u32,
+        /// When the next attempt is allowed.
+        until: DateTime<Utc>,
+    },
+    /// The account's email sign-ins reached [`MAX_EMAIL_SIGN_INS_PER_DAY`] in
+    /// the last 24 hours; no further login mail is requested.
+    #[error(
+        "{MAX_EMAIL_SIGN_INS_PER_DAY} email sign-ins of this account in the last 24 hours; no \
+         further login mail is requested before {until}"
+    )]
+    MailCap {
+        /// When the oldest counted sign-in leaves the window.
+        until: DateTime<Utc>,
+    },
 }
 
 impl ReloginError {
@@ -109,8 +138,113 @@ impl ReloginError {
             Self::FullLogin(error) => error.code().to_string(),
             Self::SignIn(failure) => format!("sign-in-{}", failure.code),
             Self::StillSignedOut => "still-signed-out".to_string(),
+            Self::Backoff { .. } => "relogin-backoff".to_string(),
+            Self::MailCap { .. } => "relogin-mail-cap".to_string(),
         }
     }
+}
+
+/// The wait after the first failed re-login; it doubles with each further
+/// consecutive failure up to [`RELOGIN_BACKOFF_MAX`].
+pub const RELOGIN_BACKOFF_BASE: Duration = Duration::from_secs(15 * 60);
+/// The longest wait between failed re-logins.
+pub const RELOGIN_BACKOFF_MAX: Duration = Duration::from_secs(24 * 3600);
+/// The most email sign-ins (login mails requested) per account in any 24
+/// hours.
+pub const MAX_EMAIL_SIGN_INS_PER_DAY: usize = 3;
+
+/// The wait after `failures` consecutive failed re-logins (zero for none).
+pub fn relogin_backoff(failures: u32) -> Duration {
+    if failures == 0 {
+        return Duration::ZERO;
+    }
+    let factor = 1u32.checked_shl(failures - 1).unwrap_or(u32::MAX);
+    RELOGIN_BACKOFF_BASE.saturating_mul(factor).min(RELOGIN_BACKOFF_MAX)
+}
+
+/// The persisted attempt record of one account's re-logins, beside its
+/// credential file (`.claude.relogin.json`, mode `0600`). It holds no
+/// secret: counts and times only.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReloginAttempts {
+    /// Consecutive failed re-logins (reset by a success).
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    /// When the last failed re-login ended.
+    #[serde(default)]
+    pub last_failure_at: Option<DateTime<Utc>>,
+    /// When each email sign-in of the last 24 hours was requested.
+    #[serde(default)]
+    pub email_sign_ins: Vec<DateTime<Utc>>,
+}
+
+fn relogin_state_base(
+    config: &CredentialsConfig,
+    account: &Account,
+) -> Result<PathBuf, FullLoginError> {
+    let key_file = credential_file_path(config, &account.name, &account.agent, false)
+        .map_err(FullLoginError::store)?;
+    let dir = key_file
+        .parent()
+        .ok_or_else(|| FullLoginError::Store("the credential file has no directory".into()))?;
+    Ok(dir.join(format!("{}.relogin", account.agent.cli_arg())))
+}
+
+/// The path of `account`'s [`ReloginAttempts`].
+pub fn relogin_attempts_path(
+    config: &CredentialsConfig,
+    account: &Account,
+) -> Result<PathBuf, FullLoginError> {
+    let base = relogin_state_base(config, account)?;
+    let name = base.file_name().and_then(|n| n.to_str()).unwrap_or("claude.relogin");
+    Ok(base.with_file_name(format!(".{name}.json")))
+}
+
+/// Read `account`'s attempt record; a missing or unreadable one is empty (a
+/// torn write must not block re-login forever).
+pub async fn read_relogin_attempts(
+    config: &CredentialsConfig,
+    account: &Account,
+) -> ReloginAttempts {
+    let Ok(path) = relogin_attempts_path(config, account) else {
+        return ReloginAttempts::default();
+    };
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        Err(_) => ReloginAttempts::default(),
+    }
+}
+
+async fn write_relogin_attempts(
+    config: &CredentialsConfig,
+    account: &Account,
+    attempts: &ReloginAttempts,
+) -> Result<(), FullLoginError> {
+    let path = relogin_attempts_path(config, account)?;
+    let bytes = serde_json::to_vec(attempts).map_err(FullLoginError::store)?;
+    atomic_write_private_file(&path, &bytes).await.map_err(FullLoginError::store)
+}
+
+/// Clear `account`'s backoff (the operator's `--reset-backoff`); the email
+/// sign-ins of the last 24 hours still count toward the cap.
+pub async fn reset_relogin_backoff(
+    config: &CredentialsConfig,
+    account: &Account,
+) -> Result<(), FullLoginError> {
+    let mut attempts = read_relogin_attempts(config, account).await;
+    attempts.consecutive_failures = 0;
+    attempts.last_failure_at = None;
+    write_relogin_attempts(config, account, &attempts).await
+}
+
+/// The lock one account's whole re-login holds (mint, email sign-in, mint,
+/// store), so two launchers never interleave or mint two token families.
+async fn lock_relogin(
+    config: &CredentialsConfig,
+    account: &Account,
+) -> Result<CredentialFileLock, FullLoginError> {
+    let base = relogin_state_base(config, account)?;
+    lock_credential_file(&base).await.map_err(FullLoginError::store)
 }
 
 /// What a re-login did.
@@ -128,9 +262,16 @@ pub struct ReloginReport {
     pub scopes: Vec<String>,
 }
 
-/// Whether `error` is a held login that only a new login can repair.
+/// Whether `error` is a held login that only a new login can repair. A
+/// trusted-device refusal is permanent but is not one: a new login on the
+/// same untrusted host is refused the same way.
 pub fn needs_relogin(error: &FullLoginError) -> bool {
-    matches!(error, FullLoginError::Refresh(failure) if failure.is_permanent())
+    matches!(
+        error,
+        FullLoginError::Refresh(failure)
+            if failure.is_permanent()
+                && !matches!(failure, HeldFailure::TrustedDeviceRequired { .. })
+    )
 }
 
 /// The account a re-login must mint for: the fingerprint the stored login
@@ -174,12 +315,28 @@ async fn expected_account(
 /// `driver` (module documentation). `request` carries the endpoints and the
 /// listener timeout; its `expected_account` is the operator's assertion,
 /// used only when the stored login records no account.
+///
+/// One re-login of an account runs at a time (a lock held for the whole
+/// sequence). After a failed one the next waits [`relogin_backoff`], and at
+/// most [`MAX_EMAIL_SIGN_INS_PER_DAY`] login mails are requested in any 24
+/// hours, so a re-login that keeps failing cannot loop against claude.ai or
+/// the mail channel.
 pub async fn relogin(
     config: &CredentialsConfig,
     account_name: &str,
     driver: &mut dyn ReloginDriver,
     request: &FullLoginRequest,
 ) -> Result<ReloginReport, ReloginError> {
+    let entry = held_entry(config, account_name).await?;
+    let _lock = lock_relogin(config, &entry).await?;
+    relogin_locked(config, &entry, driver, request).await
+}
+
+/// The registry entry of `account_name`, held by this host.
+async fn held_entry(
+    config: &CredentialsConfig,
+    account_name: &str,
+) -> Result<Account, ReloginError> {
     let device = this_host_device_id(config).ok_or(FullLoginError::NoVaultDevice)?;
     let registry = load_registry(config).await.map_err(|e| FullLoginError::Store(e.to_string()))?;
     let entry = registry
@@ -192,12 +349,76 @@ pub async fn relogin(
         ))
         .into());
     }
+    Ok(entry)
+}
+
+/// [`relogin`] with the account's re-login lock held: the backoff gate, the
+/// steps, and the attempt record.
+async fn relogin_locked(
+    config: &CredentialsConfig,
+    entry: &Account,
+    driver: &mut dyn ReloginDriver,
+    request: &FullLoginRequest,
+) -> Result<ReloginReport, ReloginError> {
+    let mut attempts = read_relogin_attempts(config, entry).await;
+    if let Some(last) = attempts.last_failure_at {
+        let wait = chrono::Duration::from_std(relogin_backoff(attempts.consecutive_failures))
+            .unwrap_or(chrono::Duration::MAX);
+        let until = last.checked_add_signed(wait).unwrap_or(DateTime::<Utc>::MAX_UTC);
+        if Utc::now() < until {
+            return Err(ReloginError::Backoff {
+                failures: attempts.consecutive_failures,
+                until,
+            });
+        }
+    }
+    let mut contacted = false;
+    let result = relogin_steps(
+        config,
+        entry,
+        driver,
+        request,
+        &mut attempts,
+        &mut contacted,
+    )
+    .await;
+    match &result {
+        Ok(_) => {
+            attempts.consecutive_failures = 0;
+            attempts.last_failure_at = None;
+        }
+        // A refusal before the browser opened (custody, the account
+        // assertion) contacted nothing, and the mail cap requested nothing:
+        // neither is a failed attempt.
+        Err(ReloginError::MailCap { .. }) => {}
+        Err(_) if !contacted => {}
+        Err(_) => {
+            attempts.consecutive_failures = attempts.consecutive_failures.saturating_add(1);
+            attempts.last_failure_at = Some(Utc::now());
+        }
+    }
+    if let Err(error) = write_relogin_attempts(config, entry, &attempts).await {
+        tracing::warn!(account = %entry.name, error = %error, "cannot record the re-login attempt");
+    }
+    result
+}
+
+async fn relogin_steps(
+    config: &CredentialsConfig,
+    entry: &Account,
+    driver: &mut dyn ReloginDriver,
+    request: &FullLoginRequest,
+    attempts: &mut ReloginAttempts,
+    contacted: &mut bool,
+) -> Result<ReloginReport, ReloginError> {
+    let account_name = entry.name.as_str();
     let (expected, asserted) =
-        expected_account(config, &entry, request.expected_account.as_deref()).await?;
+        expected_account(config, entry, request.expected_account.as_deref()).await?;
     let mut request = request.clone();
     request.expected_account = Some(expected);
 
     let mut signed_in_by_email = false;
+    *contacted = true;
     let minted = match driver.mint(&request).await {
         Ok(minted) => minted,
         Err(FullLoginError::NotSignedIn(_)) => {
@@ -205,6 +426,18 @@ pub async fn relogin(
                 account = %account_name,
                 "the managed profile is signed out of Claude; signing in through the email channel"
             );
+            let now = Utc::now();
+            let day = chrono::Duration::hours(24);
+            attempts.email_sign_ins.retain(|at| *at > now - day && *at <= now);
+            if attempts.email_sign_ins.len() >= MAX_EMAIL_SIGN_INS_PER_DAY {
+                let oldest = attempts.email_sign_ins.iter().min().copied().unwrap_or(now);
+                return Err(ReloginError::MailCap {
+                    until: oldest + day,
+                });
+            }
+            // Recorded before the request, so a crash during it still counts.
+            attempts.email_sign_ins.push(now);
+            write_relogin_attempts(config, entry, attempts).await?;
             match driver.sign_in().await.map_err(ReloginError::SignIn)? {
                 SignInOutcome::SignedIn => signed_in_by_email = true,
                 // The consent page and the sign-in page disagree: minting
@@ -260,9 +493,17 @@ pub async fn materialize_or_relogin(
                     "the held Claude full login needs a new login; re-logging in"
                 );
             }
-            let report = relogin(config, &account.name, driver, request).await?;
+            let entry = held_entry(config, &account.name).await?;
+            let lock = lock_relogin(config, &entry).await?;
+            // Another launcher may have re-logged in while this one waited.
+            let report = if crate::held::recorded_failure_on_disk(config, &entry).await.is_some() {
+                Some(relogin_locked(config, &entry, driver, request).await?)
+            } else {
+                None
+            };
+            drop(lock);
             let materialized = materialize(config, account, dir, margin, endpoints).await?;
-            Ok((materialized, Some(report)))
+            Ok((materialized, report))
         }
         Err(error) => Err(error.into()),
     }

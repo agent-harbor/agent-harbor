@@ -171,8 +171,9 @@ FULL-LOGIN CONSENT MINT (claude; Cloud Sessions CLD-M1)
                                 the same host, so an override must end with /v1/oauth/token.
   --profile-url <URL>           The profile endpoint (env: AH_CLAUDE_OAUTH_PROFILE_URL; default
                                 https://api.anthropic.com/api/oauth/profile).
-                                The three endpoints are https, or http on a loopback address only;
-                                redirects are never followed. They are test and diagnostic knobs.
+                                An override of any of the three must be on a loopback address
+                                (http or https): the token host receives the held refresh token.
+                                Redirects are never followed. They are test and diagnostic knobs.
 
   Failures store nothing and name a code in brackets: `not-signed-in` (the profile is signed
   out; the re-login answers it), `unexpected-page`, `consent-refused`, `unexpected-redirect`
@@ -187,7 +188,8 @@ FULL-LOGIN RE-LOGIN AND LAUNCH MATERIALIZATION (claude; Cloud Sessions CLD-M1)
   ah credentials relogin <ACCOUNT> [--browser-profile <NAME>] [--account-email <ADDR>]
                       [--channel auto|login-mailbox|imap-read] [--window-seconds <N>] [--attempts <N>]
                       [--step-up-timeout-seconds <N>] [--expect-account-fingerprint <HEX>]
-                      [--browser-bin <PATH>] [--headless] [--page-timeout <SECS>] [--json]
+                      [--browser-bin <PATH>] [--headless] [--page-timeout <SECS>]
+                      [--reset-backoff] [--json]
   ah credentials materialize <ACCOUNT> --claude-config-dir <DIR> [--margin-minutes <N>]
                       [--relogin [relogin options]] [--json]
 
@@ -202,13 +204,21 @@ FULL-LOGIN RE-LOGIN AND LAUNCH MATERIALIZATION (claude; Cloud Sessions CLD-M1)
                                 stored login records (--expect-account-fingerprint only when it
                                 records none). The result is stored as a re-authentication. No
                                 TOTP seed or password is used; a human check pauses for the
-                                operator in the window.
+                                operator in the window. One re-login of an account runs at a time;
+                                after a failed one the next waits 15 minutes, doubling to 24 hours
+                                (`relogin-backoff`), and at most 3 login mails are requested per
+                                account in any 24 hours (`relogin-mail-cap`).
+  --reset-backoff               (relogin only) Clear the wait after failed re-logins first; the
+                                mail cap still applies.
   materialize                   Write the held login for one launch into the account's own Claude
                                 Code configuration directory: `<DIR>/.credentials.json` (0600,
                                 directory 0700) with the current access token and the placeholder
                                 refresh token `ah-vault-managed`, refreshing first under the held
                                 lock when the access token expires within --margin-minutes
-                                (default 30). The default `~/.claude` (and HOME itself) is refused.
+                                (default 30, at least 10). The default `~/.claude` (and HOME
+                                itself) is refused, and so is a directory whose .credentials.json
+                                holds a real refresh token (`foreign-login`; nothing is
+                                overwritten).
                                 stdout names the variables the launcher removes from the child
                                 environment; no token is printed.
   --relogin                     When the held login is dead (`needs_login` or reuse detected),
@@ -219,7 +229,9 @@ FULL-LOGIN RE-LOGIN AND LAUNCH MATERIALIZATION (claude; Cloud Sessions CLD-M1)
   refresh failed; `ah credentials relogin` repairs a dead login), `not-held`, `sign-in-<code>`
   (the email driver's code: `sign-in-no-login-mail`, `sign-in-human-check-timeout`, ...) and
   `still-signed-out` (the email driver found the profile signed in but the authorize page still
-  shows it signed out; nothing is retried or stored).
+  shows it signed out; nothing is retried or stored), `relogin-backoff`, `relogin-mail-cap`,
+  `foreign-login` and `trusted-device-required` (the host is refused as an untrusted device: not
+  an expired login, and no re-login is attempted).
   See [Credential-Minting-and-Sync.md § Full-Login Consent Mint and Custody](../Credential-Minting-and-Sync.md#full-login-consent-mint-and-custody-cld-m1).
 ```
 

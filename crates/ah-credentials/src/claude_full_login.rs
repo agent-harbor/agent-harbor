@@ -79,11 +79,11 @@ pub const FULL_LOGIN_SCOPES: &str = "org:create_api_key user:profile user:infere
 /// The scopes a grant must hold to run Claude Code's cloud sessions.
 pub const REQUIRED_SCOPES: [&str; 2] = ["user:profile", "user:sessions:claude_code"];
 
-/// Overrides the authorize endpoint (`https`, or `http` on loopback).
+/// Overrides the authorize endpoint (a loopback address only).
 pub const AUTHORIZE_URL_ENV: &str = "AH_CLAUDE_OAUTH_AUTHORIZE_URL";
-/// Overrides the token endpoint (`https`, or `http` on loopback).
+/// Overrides the token endpoint (a loopback address only).
 pub const TOKEN_URL_ENV: &str = "AH_CLAUDE_OAUTH_TOKEN_URL";
-/// Overrides the profile endpoint (`https`, or `http` on loopback).
+/// Overrides the profile endpoint (a loopback address only).
 pub const PROFILE_URL_ENV: &str = "AH_CLAUDE_OAUTH_PROFILE_URL";
 
 /// The refresh token a materialized `.credentials.json` carries. The provider
@@ -92,9 +92,17 @@ pub const REFRESH_TOKEN_PLACEHOLDER: &str = "ah-vault-managed";
 /// The default launch margin: an access token expiring sooner is refreshed
 /// before it is materialized.
 pub const DEFAULT_LAUNCH_MARGIN: Duration = Duration::from_secs(30 * 60);
+/// Claude Code refreshes its login when `expiresAt` is at most this far away
+/// (Claude-Code.md § Refresh, "Trigger"), which with a materialized login
+/// means presenting [`REFRESH_TOKEN_PLACEHOLDER`].
+pub const CLAUDE_REFRESH_TRIGGER: Duration = Duration::from_secs(5 * 60);
+/// The smallest launch margin: a smaller one is raised to it, so a launch
+/// has at least five minutes before Claude Code would try to refresh.
+pub const MIN_LAUNCH_MARGIN: Duration = Duration::from_secs(10 * 60);
 /// The variables a launcher removes from the Claude Code child environment, so
-/// that nothing shadows or replaces the materialized login.
-pub const CHILD_ENV_REMOVALS: [&str; 7] = [
+/// that nothing shadows or replaces the materialized login, reads another
+/// login store, or sends the access token to another host.
+pub const CHILD_ENV_REMOVALS: [&str; 9] = [
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "CLAUDE_CODE_OAUTH_TOKEN",
@@ -102,6 +110,8 @@ pub const CHILD_ENV_REMOVALS: [&str; 7] = [
     "CLAUDE_CODE_OAUTH_SCOPES",
     "CLAUDE_CODE_OAUTH_CLIENT_ID",
     "CLAUDE_CODE_CUSTOM_OAUTH_URL",
+    "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+    "ANTHROPIC_BASE_URL",
 ];
 /// The top-level key of a stored full login that records which account it
 /// belongs to (SHA-256 of the account and organization uuids, never the
@@ -166,6 +176,14 @@ pub enum FullLoginError {
     /// The profile request failed.
     #[error("the profile request failed: {0}")]
     ProfileFailed(String),
+    /// Claude refused this host as an untrusted device (`untrusted_device`,
+    /// `no_device_proof`). Not an expired login: a new login does not repair
+    /// it, and Agent Harbor enrolls no trusted device.
+    #[error(
+        "Claude refused this host as an untrusted device ({0}); this is not an expired login, \
+         and a new login does not repair it"
+    )]
+    TrustedDeviceRequired(String),
     /// The login belongs to another account than the one expected.
     #[error(
         "the browser profile is signed in to another Claude account ({found}, expected {expected}); nothing was stored"
@@ -192,6 +210,14 @@ pub enum FullLoginError {
     /// The held refresh failed.
     #[error("the held login's refresh failed: {} ({})", .0.code(), .0.reason())]
     Refresh(HeldFailure),
+    /// The launch directory already holds a Claude login with a real refresh
+    /// token (someone ran `/login` there): a second holder of the account.
+    /// It is not overwritten, so the operator sees it.
+    #[error(
+        "{0} holds a Claude login that the vault does not hold (a `/login` in that directory?); \
+         nothing was overwritten. Log that login out or remove the file, then materialize again"
+    )]
+    ForeignLogin(String),
 }
 
 impl FullLoginError {
@@ -210,15 +236,17 @@ impl FullLoginError {
             Self::MalformedAnswer(_) => "malformed-answer",
             Self::InsufficientScope(_) => "insufficient-scope",
             Self::ProfileFailed(_) => "profile-failed",
+            Self::TrustedDeviceRequired(_) => "trusted-device-required",
             Self::WrongAccount { .. } => "wrong-account",
             Self::NotHeld(_) => "not-held",
             Self::NoVaultDevice => "no-vault-device",
             Self::Store(_) => "store",
             Self::Refresh(_) => "refresh",
+            Self::ForeignLogin(_) => "foreign-login",
         }
     }
 
-    fn store(error: impl std::fmt::Display) -> Self {
+    pub(crate) fn store(error: impl std::fmt::Display) -> Self {
         Self::Store(error.to_string())
     }
 }
@@ -353,9 +381,20 @@ fn endpoint(label: &str, value: &str) -> Result<Url, FullLoginError> {
             "{label} must name a host and no user"
         )));
     }
-    if !crate::cdp_mint::probe_target_allowed(&url) {
+    // Loopback only: the overrides exist for simulated providers, and the
+    // token endpoint receives the held refresh token on every refresh, so a
+    // stray variable (a repository's `.envrc`) must not send it to another
+    // host. Claude Code pins its own OAuth hosts the same way.
+    let loopback = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        None => false,
+    };
+    if !loopback || !matches!(url.scheme(), "http" | "https") {
         return Err(FullLoginError::Config(format!(
-            "{label} must be https, or http on a loopback address"
+            "{label} must be an http or https URL on a loopback address; the production \
+             endpoints are not overridden"
         )));
     }
     Ok(url)
@@ -371,8 +410,8 @@ impl FullLoginEndpoints {
         }
     }
 
-    /// The production endpoints with the given overrides. Each must be
-    /// `https`, or `http` on a loopback address.
+    /// The production endpoints with the given overrides. Each must be on a
+    /// loopback address (`http` or `https`).
     pub fn with_overrides(
         authorize: Option<&str>,
         token: Option<&str>,
@@ -453,10 +492,52 @@ impl FullLoginEndpoints {
 // The loopback listener
 // ---------------------------------------------------------------------------
 
-/// The loopback listener of one mint: `127.0.0.1` on an ephemeral port.
+/// The loopback listener of one mint: `127.0.0.1` on an ephemeral port, and
+/// `[::1]` on the same port where the host has IPv6 loopback. The redirect
+/// URI says `localhost`, which a browser may resolve to `::1` first: holding
+/// both means no other local user can bind the other family's port and
+/// receive the redirect.
 pub struct CallbackListener {
     listener: TcpListener,
+    listener_v6: Option<TcpListener>,
     port: u16,
+}
+
+/// The most loopback connections read at once; more are closed unread.
+const MAX_PENDING_CONNECTIONS: usize = 16;
+/// How many ports are tried for a port free on both loopback families.
+const BIND_ATTEMPTS: usize = 16;
+
+/// Accept on `listener`, or never when there is none.
+async fn accept_on(
+    listener: Option<&TcpListener>,
+) -> std::io::Result<(TcpStream, std::net::SocketAddr)> {
+    match listener {
+        Some(listener) => listener.accept().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Whether a request is for the callback at all. Anything else (a favicon,
+/// a probe, another local user's junk) is answered `404` and ignored, so it
+/// cannot end the mint; only a `/callback` decides it.
+fn is_callback_request(method: &str, target: &str) -> bool {
+    method == "GET"
+        && Url::parse("http://localhost/")
+            .and_then(|base| base.join(target))
+            .is_ok_and(|url| url.path() == "/callback")
+}
+
+/// Answer an ignored request `404` and close it.
+async fn refuse_request(mut stream: TcpStream) {
+    let body = "Not found.";
+    let response = format!(
+        "HTTP/1.1 404 Not Found\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: \
+         {}\r\ncache-control: no-store\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.shutdown().await;
 }
 
 /// The first request line of one loopback connection.
@@ -548,16 +629,51 @@ fn check_callback(
 }
 
 impl CallbackListener {
-    /// Bind `127.0.0.1` on an ephemeral port.
+    /// Bind `127.0.0.1` on an ephemeral port, and `[::1]` on the same port.
+    /// A port already taken on `[::1]` (possibly by another local user) is
+    /// given up for another; a host without IPv6 loopback gets `127.0.0.1`
+    /// alone.
     pub async fn bind() -> Result<Self, FullLoginError> {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.map_err(|e| {
-            FullLoginError::Store(format!("cannot bind the loopback listener: {e}"))
-        })?;
-        let port = listener
-            .local_addr()
-            .map_err(|e| FullLoginError::Store(format!("cannot read the listener's port: {e}")))?
-            .port();
-        Ok(Self { listener, port })
+        Self::bind_with(|port| async move { TcpListener::bind(("::1", port)).await }).await
+    }
+
+    async fn bind_with<F, Fut>(bind_v6: F) -> Result<Self, FullLoginError>
+    where
+        F: Fn(u16) -> Fut,
+        Fut: std::future::Future<Output = std::io::Result<TcpListener>>,
+    {
+        for _ in 0..BIND_ATTEMPTS {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.map_err(|e| {
+                FullLoginError::Store(format!("cannot bind the loopback listener: {e}"))
+            })?;
+            let port = listener
+                .local_addr()
+                .map_err(|e| {
+                    FullLoginError::Store(format!("cannot read the listener's port: {e}"))
+                })?
+                .port();
+            match bind_v6(port).await {
+                Ok(listener_v6) => {
+                    return Ok(Self {
+                        listener,
+                        listener_v6: Some(listener_v6),
+                        port,
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+                // No IPv6 loopback on this host: nobody can bind it either.
+                Err(_) => {
+                    return Ok(Self {
+                        listener,
+                        listener_v6: None,
+                        port,
+                    });
+                }
+            }
+        }
+        Err(FullLoginError::Store(
+            "no loopback port is free on both 127.0.0.1 and [::1]".into(),
+        ))
     }
 
     /// The port.
@@ -570,10 +686,12 @@ impl CallbackListener {
         format!("http://localhost:{}/callback", self.port)
     }
 
-    /// Accept exactly one request: the `/callback` with `state` yields its
-    /// code; anything else fails the mint ([`FullLoginError::UnexpectedRedirect`]).
-    /// `arrived` is set once the request is decided. The listener is closed
-    /// before the answer is written, so no second request is ever accepted.
+    /// Accept exactly one `/callback` request: with `state` it yields its
+    /// code; with another state, or no code, it fails the mint
+    /// ([`FullLoginError::UnexpectedRedirect`]). Requests for other paths are
+    /// answered `404` and ignored. `arrived` is set once the callback is
+    /// decided. The listeners are closed before the answer is written, so no
+    /// second callback is ever accepted.
     pub async fn accept_one(
         self,
         state: &str,
@@ -586,12 +704,28 @@ impl CallbackListener {
             tokio::select! {
                 accepted = self.listener.accept() => {
                     if let Ok((stream, _)) = accepted {
-                        pending.spawn(read_request(stream));
+                        if pending.len() < MAX_PENDING_CONNECTIONS {
+                            pending.spawn(read_request(stream));
+                        }
+                    }
+                }
+                accepted = accept_on(self.listener_v6.as_ref()) => {
+                    if let Ok((stream, _)) = accepted {
+                        if pending.len() < MAX_PENDING_CONNECTIONS {
+                            pending.spawn(read_request(stream));
+                        }
                     }
                 }
                 Some(done) = pending.join_next(), if !pending.is_empty() => {
-                    if let Ok(Some(request)) = done {
-                        break request;
+                    if let Ok(Some(mut request)) = done {
+                        if is_callback_request(&request.method, &request.target) {
+                            break request;
+                        }
+                        request.target.zeroize();
+                        pending.spawn(async move {
+                            refuse_request(request.stream).await;
+                            None
+                        });
                     }
                 }
                 () = tokio::time::sleep_until(deadline) => {
@@ -601,6 +735,7 @@ impl CallbackListener {
             }
         };
         drop(self.listener);
+        drop(self.listener_v6);
         pending.abort_all();
         let outcome = check_callback(&received.method, &received.target, state);
         let mut target = received.target;
@@ -908,7 +1043,7 @@ impl ConsentTransport for CdpConsentTransport {
     ) -> Result<(), FullLoginError> {
         let browser = LaunchedBrowser::launch(&self.launch).await?;
         let outcome: Result<(), FullLoginError> = async {
-            let mut cdp = Cdp::connect(&browser.ws_url).await?;
+            let mut cdp = browser.devtools().await?;
             let (target_id, session) = crate::cdp_mint::attach_first_page(&mut cdp).await?;
             let result = self.drive_page(&mut cdp, &session, authorize_url, redirected).await;
             let _ = cdp.call("Target.closeTarget", json!({ "targetId": target_id }), None).await;
@@ -1026,6 +1161,9 @@ async fn exchange_code(
             .to_vec(),
     );
     if !(200..300).contains(&status) {
+        if let Some(refusal) = crate::claude::trusted_device_refusal(&answer) {
+            return Err(FullLoginError::TrustedDeviceRequired(refusal.to_string()));
+        }
         return Err(FullLoginError::ExchangeFailed(format!(
             "the token endpoint answered HTTP {status}{}",
             error_label(&answer)
@@ -1080,6 +1218,9 @@ async fn fetch_profile(
         .await
         .map_err(|_| FullLoginError::ProfileFailed("the answer was cut off".into()))?;
     if !(200..300).contains(&status) {
+        if let Some(refusal) = crate::claude::trusted_device_refusal(&body) {
+            return Err(FullLoginError::TrustedDeviceRequired(refusal.to_string()));
+        }
         return Err(FullLoginError::ProfileFailed(format!(
             "the profile endpoint answered HTTP {status}{}",
             error_label(&body)
@@ -1484,6 +1625,31 @@ fn launch_credentials(stored: &Value) -> Result<Value, FullLoginError> {
     Ok(json!({ "claudeAiOauth": out }))
 }
 
+/// Refuse a `.credentials.json` whose refresh token is a real one, not
+/// [`REFRESH_TOKEN_PLACEHOLDER`]. A missing file, one without a refresh
+/// token, or one that does not parse (a crashed write) is replaced.
+async fn refuse_foreign_login(path: &Path) -> Result<(), FullLoginError> {
+    let bytes = match tokio::fs::read(path).await {
+        Ok(bytes) => Zeroizing::new(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(FullLoginError::store(e)),
+    };
+    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+        return Ok(());
+    };
+    // Zeroized on drop.
+    let value = SecretPayload::new(value);
+    let foreign = value
+        .expose()
+        .pointer("/claudeAiOauth/refreshToken")
+        .and_then(Value::as_str)
+        .is_some_and(|token| !token.is_empty() && token != REFRESH_TOKEN_PLACEHOLDER);
+    if foreign {
+        return Err(FullLoginError::ForeignLogin(path.display().to_string()));
+    }
+    Ok(())
+}
+
 /// Seed `hasCompletedOnboarding` in `<dir>/.claude.json`, keeping its other
 /// fields. A file that is not a JSON object is left alone and refused.
 async fn seed_state_file(dir: &Path) -> Result<(), FullLoginError> {
@@ -1544,6 +1710,11 @@ pub async fn materialize(
     }
 
     let lock = lock_account_credentials(config, &entry).await.map_err(FullLoginError::store)?;
+    // Again under the lock: a launcher that waited on it must not present a
+    // token the one before it saw refused (or reported reused).
+    if let Some(failure) = crate::held::recorded_failure_on_disk(config, &entry).await {
+        return Err(FullLoginError::Refresh(failure));
+    }
     let stored = SecretPayload::new(
         read_account_credentials(config, &entry, None)
             .await
@@ -1558,8 +1729,14 @@ pub async fn materialize(
             entry.name
         )));
     }
-    // A margin too large to subtract makes every token due (never a panic).
-    let margin = chrono::Duration::from_std(margin).unwrap_or(chrono::Duration::MAX);
+    // Below the floor, Claude Code would refresh with the placeholder during
+    // the launch. A margin too large to subtract makes every token due (never
+    // a panic).
+    let margin =
+        chrono::Duration::from_std(margin.max(MIN_LAUNCH_MARGIN)).unwrap_or(chrono::Duration::MAX);
+    // Checked before any refresh, so a refused launch spends no rotation.
+    let credentials_file = dir.join(CREDENTIALS_FILE);
+    refuse_foreign_login(&credentials_file).await?;
     let due = crate::claude::access_expires_at_of(stored.expose()).is_none_or(|expires| {
         expires
             .checked_sub_signed(margin)
@@ -1582,11 +1759,14 @@ pub async fn materialize(
     } else {
         (stored, false)
     };
+    let trigger = chrono::Duration::from_std(CLAUDE_REFRESH_TRIGGER).expect("five minutes");
     let expires_at = crate::claude::access_expires_at_of(current.expose())
-        .filter(|expires| *expires > Utc::now())
+        .filter(|expires| *expires > Utc::now() + trigger)
         .ok_or_else(|| {
             FullLoginError::Store(
-                "the held login's access token is expired after its refresh".into(),
+                "the held login's access token expires within Claude Code's refresh window \
+                 after its refresh"
+                    .into(),
             )
         })?;
 
@@ -1594,7 +1774,6 @@ pub async fn materialize(
     let mut credentials = launch_credentials(current.expose())?;
     let bytes = Zeroizing::new(serde_json::to_vec(&credentials).map_err(FullLoginError::store)?);
     zeroize_value(&mut credentials);
-    let credentials_file = dir.join(CREDENTIALS_FILE);
     atomic_write_private_file(&credentials_file, &bytes)
         .await
         .map_err(FullLoginError::store)?;

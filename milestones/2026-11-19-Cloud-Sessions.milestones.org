@@ -39,7 +39,7 @@
     - [ ] Verify with a throwaway =CLAUDE_CONFIG_DIR= whether =CLAUDE_CODE_OAUTH_REFRESH_TOKEN= plus the full scope list gives a working =claude --cloud= and =GET /v1/code/sessions= login (CLD-AREQ6). Record the answer in Claude-Code-Web.md.
     - [X] Extend the CDP consent mint to the full-login scopes (=claude auth login=) through an AH-managed browser profile; store the refresh token in the vault; refresh under the held-login lock and journal. (=ah credentials mint --full-login=, =ah credentials materialize=; hermetic; the live claude.ai pages are an operator-observed step.)
     - [X] Email magic-link re-login through the dedicated AH Gmail channel, sender-scoped, on expiry. (=ah credentials relogin=, =materialize --relogin=; hermetic; the live run is an operator-observed step.)
-    - [X] Find whether Claude offers passkey sign-in and whether an AH soft-passkey can use it; report to the manager for an operator decision. (No passkey sign-in exists; the passkey is a Trusted Devices credential. Reported to cloud-mgr 2026-11-26; operator decision pending. Claude-Code-Web.md § Passkeys.)
+    - [X] Find whether Claude offers passkey sign-in and whether an AH soft-passkey can use it; report to the manager for an operator decision. (No passkey sign-in exists; the passkey is a Trusted Devices credential. Operator decision 2026-11-26: no passkey, no trusted device; a trusted-device refusal is the named failure =trusted-device-required= / =trusted_device_required=, never an expired login, and starts no re-login. Claude-Code-Web.md § Passkeys and trusted devices.)
     - [ ] Needs the operator's one-time logins only through =fleet-campaign ask-creds=.
 
 *** Verification

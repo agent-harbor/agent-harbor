@@ -66,6 +66,10 @@ pub const REUSE_DETECTED: &str = "remote_proxy_held_credential_reuse_detected";
 /// `5xx`, an unparseable answer, an interrupted refresh being retried, or the
 /// credential-file lock held too long by another process). Retried later.
 pub const REFRESH_UNAVAILABLE: &str = "remote_proxy_held_credential_refresh_unavailable";
+/// Error code: the provider refused the request because this host is not a
+/// trusted device of the account (Claude's `untrusted_device` or
+/// `no_device_proof`). A new login does not repair it, so no re-login runs.
+pub const TRUSTED_DEVICE_REQUIRED: &str = "remote_proxy_held_credential_trusted_device_required";
 /// The reason of a [`NEEDS_LOGIN`] whose refresh was interrupted (a crash or
 /// an ambiguous transport failure after the grant was sent) and whose retry
 /// was rejected (decision Q24).
@@ -158,6 +162,12 @@ pub fn custody_label(account: &Account) -> Option<String> {
         REUSE_DETECTED => "held: needs login (reuse detected)".to_string(),
         NEEDS_LOGIN => format!("held: needs login ({})", reason("rejected")),
         REFRESH_UNAVAILABLE => format!("held: refresh unavailable ({})", reason("transient")),
+        TRUSTED_DEVICE_REQUIRED => {
+            format!(
+                "held: trusted device required ({})",
+                reason("untrusted device")
+            )
+        }
         other => format!("held: {other}"),
     })
 }
@@ -815,6 +825,14 @@ pub enum HeldFailure {
         /// A short, secret-free reason.
         reason: String,
     },
+    /// The provider refused this host as an untrusted device. Permanent, and
+    /// not repaired by a new login (operator decision 2026-11-26: no trusted
+    /// device is enrolled).
+    TrustedDeviceRequired {
+        /// The provider's refusal code (`untrusted_device`,
+        /// `no_device_proof`).
+        refusal: String,
+    },
 }
 
 impl HeldFailure {
@@ -824,6 +842,7 @@ impl HeldFailure {
             Self::NeedsLogin { .. } => NEEDS_LOGIN,
             Self::ReuseDetected => REUSE_DETECTED,
             Self::RefreshUnavailable { .. } => REFRESH_UNAVAILABLE,
+            Self::TrustedDeviceRequired { .. } => TRUSTED_DEVICE_REQUIRED,
         }
     }
 
@@ -837,6 +856,7 @@ impl HeldFailure {
         match self {
             Self::NeedsLogin { reason } | Self::RefreshUnavailable { reason, .. } => reason,
             Self::ReuseDetected => "refresh_token_reused",
+            Self::TrustedDeviceRequired { refusal } => refusal,
         }
     }
 
@@ -849,6 +869,9 @@ impl HeldFailure {
         let holder = account.holder.as_ref()?;
         Some(match holder.last_refresh_error.as_str() {
             REUSE_DETECTED => Self::ReuseDetected,
+            TRUSTED_DEVICE_REQUIRED => Self::TrustedDeviceRequired {
+                refusal: holder.last_refresh_error_reason.clone(),
+            },
             _ => Self::NeedsLogin {
                 reason: if holder.last_refresh_error_reason.is_empty() {
                     "expired".to_string()
@@ -882,6 +905,11 @@ impl HeldFailure {
                  now ({reason}); retrying in {}s",
                 retry_after.as_secs().max(1)
             ),
+            Self::TrustedDeviceRequired { refusal } => format!(
+                "the provider refused the {agent} login {account:?} because this host is not a \
+                 trusted device of the account ({refusal}); this is not an expired login and a \
+                 new login does not repair it"
+            ),
         }
     }
 }
@@ -901,6 +929,9 @@ pub(crate) enum ExchangeError {
     /// A rejection classified as permanent (`invalid_grant`,
     /// `refresh_token_expired`, `refresh_token_invalidated`, a `401`).
     Permanent(String),
+    /// A refusal of this host as an untrusted device
+    /// ([`crate::claude::trusted_device_refusal`]).
+    TrustedDevice(&'static str),
 }
 
 /// The provider's error code in a rejection body, read as Codex reads it
@@ -923,6 +954,11 @@ fn provider_error_code(body: &[u8]) -> Option<String> {
 /// `refresh_token_expired`, `refresh_token_invalidated`, a `401` and `400
 /// invalid_grant` are permanent; anything else is transient.
 fn classify_rejection(status: u16, body: &[u8]) -> ExchangeError {
+    // Checked first: Claude may send it with a 401, which would otherwise
+    // read as a rejected login.
+    if let Some(refusal) = crate::claude::trusted_device_refusal(body) {
+        return ExchangeError::TrustedDevice(refusal);
+    }
     let code = provider_error_code(body);
     // The code is the provider's; keep only a short token-free identifier.
     let code_label = code
@@ -1476,8 +1512,18 @@ pub async fn refresh_held_login_while_locked(
             record_outcome(config, account, Some(&failure)).await;
             ("unavailable", Some(failure), None)
         }
-        Err(rejection @ (ExchangeError::Reuse | ExchangeError::Permanent(_))) => {
-            let failure = if interrupted {
+        Err(
+            rejection @ (ExchangeError::Reuse
+            | ExchangeError::Permanent(_)
+            | ExchangeError::TrustedDevice(_)),
+        ) => {
+            let failure = if let ExchangeError::TrustedDevice(refusal) = rejection {
+                // Not a verdict on the token, so it wins over an interrupted
+                // refresh's `interrupted_refresh`.
+                HeldFailure::TrustedDeviceRequired {
+                    refusal: refusal.to_string(),
+                }
+            } else if interrupted {
                 HeldFailure::NeedsLogin {
                     reason: INTERRUPTED_REFRESH.into(),
                 }
@@ -1644,7 +1690,7 @@ async fn commit(
 /// The permanent failure the registry on disk records for `account` now, if
 /// any. A registry that cannot be read records none (the next refresh
 /// reports the store failure).
-async fn recorded_failure_on_disk(
+pub(crate) async fn recorded_failure_on_disk(
     config: &CredentialsConfig,
     account: &Account,
 ) -> Option<HeldFailure> {

@@ -164,9 +164,17 @@ impl ConsentTransport for HttpConsent {
         let location = answer.headers()["location"].to_str().unwrap().to_string();
         let mut callback = Url::parse(&location).unwrap();
         if self.behaviour == Behaviour::OtherPathFirst {
+            // Another local user's junk: one byte, then a close.
+            let port = callback.port().expect("the redirect names a port");
+            let mut junk = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            tokio::io::AsyncWriteExt::write_all(&mut junk, b"x").await.unwrap();
+            drop(junk);
             let mut other = callback.clone();
             other.set_path("/favicon.ico");
-            let _ = client.get(other).send().await;
+            let answer = client.get(other).send().await.expect("the listener answers");
+            assert_eq!(answer.status().as_u16(), 404, "ignored, not decisive");
+            let post = client.post(callback.clone()).send().await.expect("answered");
+            assert_eq!(post.status().as_u16(), 404, "a POST is not the callback");
         }
         if self.behaviour == Behaviour::ForgeState {
             let pairs: Vec<(String, String)> = callback
@@ -230,9 +238,14 @@ impl Store {
 }
 
 #[test]
-fn endpoints_must_be_https_or_loopback_http() {
+fn endpoint_overrides_must_be_loopback() {
     let ok = |url: &str| FullLoginEndpoints::with_overrides(None, Some(url), None).is_ok();
-    assert!(ok("https://auth.example.test/v1/oauth/token"));
+    // Review finding 2: a non-loopback https override would receive the held
+    // refresh token on every `materialize` refresh.
+    assert!(!ok("https://auth.example.test/v1/oauth/token"));
+    assert!(!ok("https://example.invalid/v1/oauth/token"));
+    assert!(!ok("https://127.0.0.1.example.test/v1/oauth/token"));
+    assert!(ok("https://127.0.0.1:9/v1/oauth/token"));
     assert!(ok("http://127.0.0.1:9/v1/oauth/token"));
     assert!(ok("http://localhost:9/v1/oauth/token"));
     assert!(ok("http://[::1]:9/v1/oauth/token"));
@@ -242,7 +255,9 @@ fn endpoints_must_be_https_or_loopback_http() {
     assert!(!ok("https://user@auth.example.test/v1/oauth/token"));
     for (authorize, profile) in [
         (Some("http://claude.example.test/authorize"), None),
+        (Some("https://claude.example.test/authorize"), None),
         (None, Some("http://api.example.test/api/oauth/profile")),
+        (None, Some("https://api.example.test/api/oauth/profile")),
     ] {
         let error = FullLoginEndpoints::with_overrides(authorize, None, profile).unwrap_err();
         assert_eq!(error.code(), "config", "{error}");
@@ -564,16 +579,71 @@ async fn a_second_callback_is_never_accepted() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_request_for_another_path_first_fails_closed() {
+async fn requests_for_other_paths_cannot_end_the_mint() {
+    // Review finding 4 of PR 713: a junk connection, a favicon request and a
+    // POST arriving before the redirect are answered 404 and ignored; the
+    // real callback still completes the mint.
     let provider = Provider::start(Some(alice())).await;
-    let error = mint_full_login(
+    let minted = mint_full_login(
         &mut HttpConsent::new(Behaviour::OtherPathFirst),
         &provider.request(),
     )
     .await
-    .unwrap_err();
-    assert_eq!(error.code(), "unexpected-redirect", "{error}");
-    assert_eq!(provider.state.claude_oauth_report().code_exchanges, 0);
+    .expect("the mint completes");
+    assert_eq!(
+        minted.account_fingerprint,
+        account_fingerprint(&alice().account_uuid)
+    );
+    assert_eq!(provider.state.claude_oauth_report().code_exchanges, 1);
+}
+
+/// Review finding 4 of PR 713: the listener holds the redirect port on both
+/// loopback families, so another local user cannot bind `[::1]:<port>` and
+/// receive a redirect a browser sends there first. A port taken on `[::1]`
+/// is given up; a host without IPv6 loopback listens on `127.0.0.1` alone.
+#[tokio::test]
+async fn the_listener_holds_both_loopback_families() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let tries = Arc::new(AtomicUsize::new(0));
+    let counted = tries.clone();
+    let listener = CallbackListener::bind_with(move |_port| {
+        let counted = counted.clone();
+        async move {
+            if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(std::io::Error::from(std::io::ErrorKind::AddrInUse))
+            } else {
+                // Any bound listener stands in for [::1] (some hosts lack it).
+                TcpListener::bind(("127.0.0.1", 0)).await
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        tries.load(Ordering::SeqCst),
+        2,
+        "the squatted port was given up"
+    );
+    assert!(listener.listener_v6.is_some());
+
+    let v4_only = CallbackListener::bind_with(|_| async {
+        Err(std::io::Error::from(std::io::ErrorKind::AddrNotAvailable))
+    })
+    .await
+    .unwrap();
+    assert!(v4_only.listener_v6.is_none());
+
+    let always_taken = CallbackListener::bind_with(|_| async {
+        Err(std::io::Error::from(std::io::ErrorKind::AddrInUse))
+    })
+    .await;
+    assert!(matches!(always_taken, Err(FullLoginError::Store(_))));
+
+    // The real bind: where the host has ::1, a connection there is accepted.
+    let real = CallbackListener::bind().await.unwrap();
+    if real.listener_v6.is_some() {
+        assert!(TcpListener::bind(("::1", real.port())).await.is_err());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -684,6 +754,53 @@ async fn malformed_answers_fail_closed() {
     );
 }
 
+/// Operator decision 2026-11-26: a refusal of this host as an untrusted
+/// device, at the code exchange or the profile, is its own failure, not a
+/// failed exchange or profile, and never a needs-login.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trusted_device_refusal_is_named_and_distinct() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let provider = Provider::start(Some(alice())).await;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(TOKEN_PATH))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "type": "error",
+            "error": { "type": "permission_error", "code": "untrusted_device" },
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/oauth/profile"))
+        .respond_with(
+            ResponseTemplate::new(403).set_body_json(json!({ "error": "no_device_proof" })),
+        )
+        .mount(&server)
+        .await;
+    let mut request = provider.request();
+    request.endpoints.token = Url::parse(&format!("{}{TOKEN_PATH}", server.uri())).unwrap();
+    let error = mint_full_login(&mut HttpConsent::new(Behaviour::Honest), &request)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        FullLoginError::TrustedDeviceRequired("untrusted_device".into())
+    );
+    assert_eq!(error.code(), "trusted-device-required");
+    assert!(!crate::claude_full_relogin::needs_relogin(&error));
+
+    let mut request = provider.request();
+    request.endpoints.profile = Url::parse(&format!("{}/api/oauth/profile", server.uri())).unwrap();
+    let error = mint_full_login(&mut HttpConsent::new(Behaviour::Honest), &request)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        FullLoginError::TrustedDeviceRequired("no_device_proof".into())
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn materialize_refuses_a_login_not_held_here() {
     let provider = Provider::start(Some(alice())).await;
@@ -718,4 +835,202 @@ async fn materialize_refuses_a_login_not_held_here() {
     .unwrap_err();
     assert_eq!(error.code(), "not-held", "{error}");
     assert!(!dir.exists());
+}
+
+/// Review findings 3 and 5 of PR 713: Claude Code refreshes when `expiresAt`
+/// is at most five minutes away, which with a materialized login presents the
+/// placeholder. A margin below [`MIN_LAUNCH_MARGIN`] is raised to it, so a
+/// token eight minutes from expiry is refreshed even with `--margin 0`; and a
+/// launch directory holding a real refresh token (a `/login` there) is
+/// refused without a refresh or an overwrite.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn materialize_keeps_the_placeholder_out_of_claudes_refresh_window() {
+    let provider = Provider::start(Some(alice())).await;
+    let store = Store::new();
+    let minted = mint_full_login(
+        &mut HttpConsent::new(Behaviour::Honest),
+        &provider.request(),
+    )
+    .await
+    .unwrap();
+    let (held, _) = store_full_login(&store.config, "work", &minted, false).await.unwrap();
+    let endpoints = provider.endpoints().refresh_endpoints(None).unwrap();
+
+    // Eight minutes left: outside a zero margin, inside the floor.
+    let mut stored = store.stored("work").await;
+    stored["claudeAiOauth"]["expiresAt"] =
+        json!((Utc::now() + chrono::Duration::minutes(8)).timestamp_millis());
+    crate::storage::write_account_credentials(&store.config, &held, &stored, None, None)
+        .await
+        .unwrap();
+    let dir = store._dir.path().join("claude-config/work");
+    let done = materialize(&store.config, &held, &dir, Duration::ZERO, &endpoints)
+        .await
+        .unwrap();
+    assert!(done.refreshed, "a zero margin is raised to the floor");
+    assert!(
+        done.expires_at > Utc::now() + chrono::Duration::from_std(CLAUDE_REFRESH_TRIGGER).unwrap()
+    );
+    assert_eq!(provider.state.claude_oauth_report().refreshes, 1);
+    for name in ["CLAUDE_SECURESTORAGE_CONFIG_DIR", "ANTHROPIC_BASE_URL"] {
+        assert!(done.env_removals().contains(&name), "{name}");
+    }
+
+    // A real login written into the launch directory is not overwritten.
+    let foreign = json!({ "claudeAiOauth": {
+        "accessToken": "sk-ant-oat01-fake-foreign-access",
+        "refreshToken": "sk-ant-ort01-fake-foreign-refresh",
+        "expiresAt": 1,
+    }})
+    .to_string();
+    std::fs::write(&done.credentials_file, &foreign).unwrap();
+    let error = materialize(
+        &store.config,
+        &held,
+        &dir,
+        Duration::from_secs(24 * 3600),
+        &endpoints,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), "foreign-login", "{error}");
+    assert!(!error.to_string().contains("sk-ant"), "{error}");
+    assert_eq!(
+        std::fs::read_to_string(&done.credentials_file).unwrap(),
+        foreign
+    );
+    assert_eq!(
+        provider.state.claude_oauth_report().refreshes,
+        1,
+        "a refused launch spends no rotation"
+    );
+
+    // A placeholder file, or a torn one, is replaced.
+    std::fs::write(&done.credentials_file, "{\"claudeAiOauth\":").unwrap();
+    materialize(
+        &store.config,
+        &held,
+        &dir,
+        DEFAULT_LAUNCH_MARGIN,
+        &endpoints,
+    )
+    .await
+    .unwrap();
+}
+
+/// Review finding 7 of PR 713: a launcher waiting on the held-login lock
+/// re-reads the recorded failure once it has the lock, so it never presents
+/// a refresh token the launcher before it saw refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn materialize_rechecks_the_recorded_failure_under_the_lock() {
+    let provider = Provider::start(Some(alice())).await;
+    let store = Store::new();
+    let minted = mint_full_login(
+        &mut HttpConsent::new(Behaviour::Honest),
+        &provider.request(),
+    )
+    .await
+    .unwrap();
+    let (held, _) = store_full_login(&store.config, "work", &minted, false).await.unwrap();
+    let endpoints = provider.endpoints().refresh_endpoints(None).unwrap();
+    let dir = store._dir.path().join("claude-config/work");
+
+    // The "first launcher" holds the lock.
+    let lock = lock_account_credentials(&store.config, &held).await.unwrap();
+    let waiting = {
+        let config = store.config.clone();
+        let held = held.clone();
+        let dir = dir.clone();
+        tokio::spawn(async move {
+            materialize(
+                &config,
+                &held,
+                &dir,
+                Duration::from_secs(24 * 3600),
+                &endpoints,
+            )
+            .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !waiting.is_finished(),
+        "the second launcher waits on the lock"
+    );
+    // While holding it, the first launcher's refresh is refused.
+    let mut registry = load_registry(&store.config).await.unwrap();
+    let entry = registry.accounts.iter_mut().find(|a| a.name == "work").unwrap();
+    entry.status = AccountStatus::Expired;
+    let holder = entry.holder.as_mut().unwrap();
+    holder.last_refresh_error = crate::held::NEEDS_LOGIN.into();
+    holder.last_refresh_error_reason = "invalid_grant".into();
+    save_registry(&store.config, &registry).await.unwrap();
+    drop(lock);
+
+    let error = waiting.await.unwrap().unwrap_err();
+    assert_eq!(
+        error,
+        FullLoginError::Refresh(crate::held::HeldFailure::NeedsLogin {
+            reason: "invalid_grant".into()
+        })
+    );
+    assert_eq!(provider.state.claude_oauth_report().refreshes, 0);
+    assert!(!dir.join(CREDENTIALS_FILE).exists());
+}
+
+/// Review finding 6 of PR 713: recording the account's browser profile after
+/// a sign-in that took minutes edits that one key under the registry lock,
+/// so the refusal a held refresh recorded meanwhile survives (writing back
+/// the copy read before the sign-in would erase it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recording_the_browser_profile_keeps_a_concurrent_refresh_outcome() {
+    let provider = Provider::start(Some(alice())).await;
+    let store = Store::new();
+    let minted = mint_full_login(
+        &mut HttpConsent::new(Behaviour::Honest),
+        &provider.request(),
+    )
+    .await
+    .unwrap();
+    store_full_login(&store.config, "work", &minted, false).await.unwrap();
+    let before_sign_in = store.entry("work").await;
+    assert_eq!(before_sign_in.browser_profile, None);
+
+    // Meanwhile a launcher's refresh is refused and recorded.
+    let mut registry = load_registry(&store.config).await.unwrap();
+    let entry = registry.accounts.iter_mut().find(|a| a.name == "work").unwrap();
+    entry.status = AccountStatus::Expired;
+    entry.holder.as_mut().unwrap().last_refresh_error = crate::held::NEEDS_LOGIN.into();
+    save_registry(&store.config, &registry).await.unwrap();
+
+    let found = crate::storage::record_browser_profile(
+        &store.config,
+        &before_sign_in.name,
+        &before_sign_in.agent,
+        "work-claude",
+    )
+    .await
+    .unwrap();
+    assert!(found);
+    let after = store.entry("work").await;
+    assert_eq!(after.browser_profile.as_deref(), Some("work-claude"));
+    assert_eq!(
+        after.status,
+        AccountStatus::Expired,
+        "the recorded refusal survives"
+    );
+    assert_eq!(
+        after.holder.unwrap().last_refresh_error,
+        crate::held::NEEDS_LOGIN
+    );
+    assert!(
+        !crate::storage::record_browser_profile(
+            &store.config,
+            "nobody",
+            &AgentSoftware::Claude,
+            "x"
+        )
+        .await
+        .unwrap()
+    );
 }

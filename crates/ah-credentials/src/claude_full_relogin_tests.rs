@@ -322,4 +322,176 @@ fn only_permanent_refresh_failures_need_a_relogin() {
         reason: "timeout".into(),
     })));
     assert!(!needs_relogin(&FullLoginError::NoVaultDevice));
+    // Operator decision 2026-11-26: no trusted device is enrolled, so a
+    // trusted-device refusal is reported, never answered with a re-login.
+    assert!(!needs_relogin(&refresh(
+        HeldFailure::TrustedDeviceRequired {
+            refusal: "untrusted_device".into()
+        }
+    )));
+    assert!(!needs_relogin(&FullLoginError::TrustedDeviceRequired(
+        "untrusted_device".into()
+    )));
+}
+
+/// Review finding 5 of PR 713 (cloud-mgr's question 6): a re-login that
+/// keeps failing cannot loop against claude.ai or the mail channel. After a
+/// failed attempt the next waits (15 minutes, doubling to 24 hours), the
+/// operator's reset clears the wait but not the mail count, and at most three
+/// login mails are requested per account in any 24 hours.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failing_relogin_backs_off_and_caps_the_login_mail() {
+    assert_eq!(relogin_backoff(0), Duration::ZERO);
+    assert_eq!(relogin_backoff(1), Duration::from_secs(15 * 60));
+    assert_eq!(relogin_backoff(2), Duration::from_secs(30 * 60));
+    assert_eq!(relogin_backoff(7), Duration::from_secs(16 * 3600));
+    assert_eq!(relogin_backoff(8), RELOGIN_BACKOFF_MAX);
+    assert_eq!(relogin_backoff(u32::MAX), RELOGIN_BACKOFF_MAX);
+
+    let provider = Provider::start(Some(alice())).await;
+    let store = Store::new();
+    let (held, _) = dead_held_login(&provider, &store).await;
+    provider.sign_in(None);
+
+    // 1. The first attempt fails at the mail step and is recorded.
+    let mut driver = Scripted::new(&provider, SignIn::Fails("no-login-mail"));
+    let error = relogin(&store.config, "work", &mut driver, &provider.request())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "sign-in-no-login-mail");
+    let attempts = read_relogin_attempts(&store.config, &held).await;
+    assert_eq!(attempts.consecutive_failures, 1);
+    assert_eq!(attempts.email_sign_ins.len(), 1);
+
+    // 2. A launch right after it opens no browser: the backoff refuses it,
+    //    through materialize_or_relogin too.
+    let mut driver = Scripted::new(&provider, SignIn::As(alice()));
+    let error = relogin(&store.config, "work", &mut driver, &provider.request())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, ReloginError::Backoff { failures: 1, .. }),
+        "{error}"
+    );
+    assert_eq!(error.code(), "relogin-backoff");
+    let request = provider.request();
+    let error = materialize_or_relogin(
+        &store.config,
+        &held,
+        &config_dir(&store),
+        ALWAYS_DUE,
+        &provider.endpoints().refresh_endpoints(None).unwrap(),
+        Some((&mut driver, &request)),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), "relogin-backoff");
+    assert!(driver.calls().is_empty(), "no browser, no mail");
+    let path = relogin_attempts_path(&store.config, &held).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("sk-ant"));
+
+    // 3. Three mails already requested today: the reset clears the wait, but
+    //    the cap refuses a fourth mail, and that refusal is not a failure.
+    let mut attempts = read_relogin_attempts(&store.config, &held).await;
+    let now = Utc::now();
+    attempts.email_sign_ins = vec![
+        now - chrono::Duration::hours(25),
+        now - chrono::Duration::hours(3),
+        now - chrono::Duration::hours(2),
+        now - chrono::Duration::hours(1),
+    ];
+    std::fs::write(&path, serde_json::to_vec(&attempts).unwrap()).unwrap();
+    reset_relogin_backoff(&store.config, &held).await.unwrap();
+    let mut driver = Scripted::new(&provider, SignIn::As(alice()));
+    let error = relogin(&store.config, "work", &mut driver, &provider.request())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "relogin-mail-cap", "{error}");
+    assert_eq!(
+        driver.calls(),
+        ["mint"],
+        "the mint saw the profile signed out; no mail"
+    );
+    let after = read_relogin_attempts(&store.config, &held).await;
+    assert_eq!(after.consecutive_failures, 0);
+    assert_eq!(
+        after.email_sign_ins.len(),
+        3,
+        "the 25-hour-old one left the window"
+    );
+
+    // 4. Once a mail slot is free the re-login succeeds and clears the record
+    //    of failures.
+    attempts.email_sign_ins = vec![now - chrono::Duration::hours(1)];
+    attempts.consecutive_failures = 0;
+    attempts.last_failure_at = None;
+    std::fs::write(&path, serde_json::to_vec(&attempts).unwrap()).unwrap();
+    let report = relogin(&store.config, "work", &mut driver, &provider.request())
+        .await
+        .expect("re-login");
+    assert!(report.signed_in_by_email);
+    let after = read_relogin_attempts(&store.config, &held).await;
+    assert_eq!(after.consecutive_failures, 0);
+    assert_eq!(after.email_sign_ins.len(), 2);
+}
+
+/// Review finding 5 of PR 713: two launchers that meet the same dead login at
+/// once run one re-login, not two interleaved ones minting two token
+/// families: the second waits on the account's re-login lock, finds the login
+/// replaced, and only materializes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_launchers_run_one_relogin() {
+    let provider = Provider::start(Some(alice())).await;
+    let store = Store::new();
+    let (held, _) = dead_held_login(&provider, &store).await;
+    provider.sign_in(None);
+    let endpoints = provider.endpoints().refresh_endpoints(None).unwrap();
+    let request = provider.request();
+    let mut first = Scripted::new(&provider, SignIn::As(alice()));
+    let mut second = Scripted::new(&provider, SignIn::As(alice()));
+    let dir_a = store._dir.path().join("claude-config/a");
+    let dir_b = store._dir.path().join("claude-config/b");
+    let (a, b) = tokio::join!(
+        materialize_or_relogin(
+            &store.config,
+            &held,
+            &dir_a,
+            DEFAULT_LAUNCH_MARGIN,
+            &endpoints,
+            Some((&mut first, &request)),
+        ),
+        materialize_or_relogin(
+            &store.config,
+            &held,
+            &dir_b,
+            DEFAULT_LAUNCH_MARGIN,
+            &endpoints,
+            Some((&mut second, &request)),
+        ),
+    );
+    let (_, report_a) = a.expect("first launcher");
+    let (_, report_b) = b.expect("second launcher");
+    assert_eq!(
+        usize::from(report_a.is_some()) + usize::from(report_b.is_some()),
+        1,
+        "exactly one re-login ran"
+    );
+    let sign_ins = [first.calls(), second.calls()]
+        .iter()
+        .flatten()
+        .filter(|call| **call == "sign-in")
+        .count();
+    assert_eq!(sign_ins, 1, "one login mail");
+    assert_eq!(
+        read_relogin_attempts(&store.config, &held).await.email_sign_ins.len(),
+        1
+    );
 }

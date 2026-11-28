@@ -461,11 +461,16 @@ pub async fn sign_in_account(
         &plan.options.account_email,
     )?;
     if local.browser_profile.as_deref() != Some(plan.browser_profile.as_str()) {
-        let mut updated = local.clone();
-        updated.browser_profile = Some(plan.browser_profile.clone());
-        registry.remove_account_by_name_and_agent(&local.name, &local.agent).await?;
-        registry.add_account(updated).await?;
-        registry.save().await?;
+        // One key, edited under the registry lock: `local` was read before a
+        // sign-in that can take minutes, and writing that copy back would
+        // undo what changed meanwhile (a held refresh's recorded outcome).
+        ah_credentials::storage::record_browser_profile(
+            credentials_config,
+            &local.name,
+            &local.agent,
+            &plan.browser_profile,
+        )
+        .await?;
     }
     Ok((plan, outcome))
 }
