@@ -254,7 +254,9 @@ def report(call_dir) -> str:
                              f"\"{leak['text']}\"")
         lines.append("")
     for t in rec.get("timings") or []:
-        lines.append(f"- page timing: turn {t.get('turn')} {t.get('what')} {_secs(t.get('secs'))} s")
+        # An opening's timing says whether it was made while the call rang (question 17, A).
+        how = "" if "prepared" not in t else (" (prepared)" if t["prepared"] else " (live)")
+        lines.append(f"- page timing: turn {t.get('turn')} {t.get('what')} {_secs(t.get('secs'))} s{how}")
     lines.append("")
 
     lines += ["## Playback", ""]

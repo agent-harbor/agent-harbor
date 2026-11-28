@@ -185,6 +185,7 @@ class Ring:
     item_tasks: list = field(default_factory=list)
     next_prepared: asyncio.Task | None = None
     brain_session: asyncio.Task | None = None  # the first item's assistant session, made while it rings
+    opening_prepared: bool = False  # the call's opening was made while it rang (Voice-Channel.md, "The prepared opening")
     item_info: list = field(default_factory=list)
     old_brains: list = field(default_factory=list)
     emit: object = None
@@ -377,7 +378,11 @@ class CallServer:
         if announce:
             ring.warm = warm
             self.warm_log.append(warm)
-            await self._broadcast({"type": "warming", "state": "preparing", "talker": ring.talker})
+            chosen = find(self.talkers, ring.talker)
+            # A cascade makes its opening ahead; a speech-to-speech talker opens live.
+            warm["opening"] = "preparing" if chosen is not None and chosen.kind == "cascade" else "none"
+            await self._broadcast({"type": "warming", "state": "preparing", "talker": ring.talker,
+                                   "opening": warm["opening"]})
         try:
             parts = await self.parts_factory(ring.kind, brief, ring.talker)
             parts.warm = warm
@@ -395,6 +400,8 @@ class CallServer:
             if hasattr(parts.talker, "warm"):
                 warm.update(await parts.talker.warm())
             warm["ok"] = "error" not in warm
+            if announce:
+                await self._prepare_opening(ring, parts, warm, t0)
             return parts
         except Exception as e:
             warm["error"] = f"{type(e).__name__}: {e}"[:300]
@@ -403,10 +410,42 @@ class CallServer:
             warm["secs"] = round(time.monotonic() - t0, 3)
             if announce:
                 state = {"type": "warming", "state": "ready" if warm["ok"] else "failed", "talker": ring.talker,
-                         "secs": warm["secs"]}
+                         "secs": warm["secs"], "opening": warm.get("opening", "none")}
                 if warm.get("error"):
                     state["error"] = warm["error"]
                 asyncio.get_running_loop().create_task(self._broadcast(state))
+
+    def _call_opening(self, ring) -> str:
+        """The system item the call opens with: an inbox call's first item's, else the kind's."""
+        return self._first_item_opening(ring) if ring.items else self._language(ring.talker).opening(ring.kind)
+
+    async def _prepare_opening(self, ring, parts, warm, t0):
+        """Make the call's opening while it rings (Voice-Channel.md, "The prepared opening",
+        approved 2026-11-28): its words and speech, unheard until Answer releases them. A
+        talker that cannot (MiniCPM-o, no separate TTS) opens live, as before. The opening's
+        state goes into `warm` and, once made, to the pages as one more `warming`."""
+        prepare = getattr(parts.talker, "prepare_response", None)
+        if prepare is None or not warm["ok"]:
+            warm["opening"] = "none" if prepare is None else "failed"
+            return
+        await parts.talker.inject_text(self._call_opening(ring), role="system", respond=False)
+        await prepare()
+        ring.opening_prepared = True
+        warm["opening"] = "preparing"
+
+        async def made():
+            while not parts.talker.prepared_done():
+                if parts.talker.prepared is None:  # answered and released before it was made
+                    return
+                await asyncio.sleep(0.05)
+            warm["opening"] = "failed" if parts.talker.prepared_failed() else "ready"
+            warm["opening_secs"] = round(time.monotonic() - t0, 3)
+            if self.ring is ring or ring.conductor is None:
+                await self._broadcast({"type": "warming", "state": "ready", "talker": ring.talker,
+                                       "secs": warm.get("secs"), "opening": warm["opening"],
+                                       "opening_secs": warm["opening_secs"]})
+
+        ring.tasks.append(asyncio.create_task(made()))
 
     @staticmethod
     async def _release_prepared(ring):
@@ -604,7 +643,8 @@ class CallServer:
                                   multi=bool(ring.items),
                                   opening=opening if opening is not None or not ring.items
                                   else self._first_item_opening(ring),
-                                  stitch=stitch)
+                                  stitch=stitch, opening_prepared=ring.opening_prepared and opening is None)
+        ring.opening_prepared = False  # only the call's first opening is made while it rings
         ring.parts = parts
         ring.conductor = conductor
         ws = ring.answered_by

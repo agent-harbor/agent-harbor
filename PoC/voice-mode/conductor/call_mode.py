@@ -401,7 +401,7 @@ class CallConductor(Conductor):
 
     def __init__(self, args, talker, stt, brain, timeline, detector, *, kind, summary, emit,
                  max_duration=DEFAULT_MAX_DURATION_SECS, stt_ids=(), record=None, screen_sources=None,
-                 primed=False, multi=False, opening=None, stitch=None, language=None):
+                 primed=False, multi=False, opening=None, stitch=None, language=None, opening_prepared=False):
         if kind not in KINDS:
             raise ValueError(f"kind {kind!r} is not one of {', '.join(KINDS)}")
         if not summary or not summary.strip():
@@ -422,6 +422,12 @@ class CallConductor(Conductor):
         self.multi = multi
         self.opening = opening
         self.stitch = stitch
+        # The opening was made while the call rang (call_server.py; Voice-Channel.md,
+        # "The prepared opening", approved 2026-11-28): Answer releases it from the
+        # talker (CascadedTalker.release_prepared) instead of asking for it. Whether
+        # it was is reported on the opening's timing as `prepared`.
+        self.opening_prepared = opening_prepared
+        self._opening_was_prepared = False
         self.next_turn = None  # the turn whose words were a "next" phrase
         self.item_decided = False
         self.item_done_sent = False
@@ -501,8 +507,12 @@ class CallConductor(Conductor):
         if self.stitch:
             await self.talker.inject_text(self.stitch, role="system", respond=False)
         self.requests.append({"kind": "opening", "turn": 0})
-        await self.talker.inject_text(self.opening or self.language.opening(self.kind), role="system",
-                                     respond=True)
+        release = getattr(self.talker, "release_prepared", None)
+        released = bool(self.opening_prepared and release is not None and await release())
+        self._opening_was_prepared = released
+        if not released:  # nothing prepared (or not this talker): the opening is asked for now
+            await self.talker.inject_text(self.opening or self.language.opening(self.kind), role="system",
+                                         respond=True)
         if self.max_duration:
             self._timers.append(asyncio.create_task(self._end_after(self.max_duration, "max_duration")))
 
@@ -652,7 +662,9 @@ class CallConductor(Conductor):
             turn, kind = event.get("turn"), event.get("kind")
             if kind == "opening" and self.opening_from:
                 self.emit({"type": "timing", "turn": 0, "what": "opening",
-                           "secs": round(event["t"] - self.opening_from, 3)})
+                           "secs": round(event["t"] - self.opening_from, 3),
+                           "prepared": self._opening_was_prepared})
+                self._opening_was_prepared = False  # a later item's opening is made when it comes
             elif kind in ("reply", "note"):
                 eos = (self.turns.get(turn) or {}).get("eos")
                 if eos:

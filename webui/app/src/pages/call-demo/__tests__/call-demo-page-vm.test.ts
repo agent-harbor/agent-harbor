@@ -144,6 +144,17 @@ describe('createCallDemoPageVM', () => {
     expect(vm.warming()).toEqual({ state: 'preparing', talker: 'cascade' });
     emit({ type: 'warming', state: 'ready', talker: 'cascade', secs: 26.4 });
     expect(vm.warming()).toEqual({ state: 'ready', talker: 'cascade', secs: 26.4 });
+    // Question 17, A (approved 2026-11-28): the opening's own state, made while it rings.
+    emit({
+      type: 'warming',
+      state: 'ready',
+      talker: 'cascade',
+      secs: 2.1,
+      opening: 'ready',
+      opening_secs: 5.4,
+    });
+    expect(vm.warming()?.opening).toBe('ready');
+    expect(vm.warming()?.opening_secs).toBe(5.4);
   });
 
   it('offers the talkers the server is configured with, and labels the one in the call', () => {

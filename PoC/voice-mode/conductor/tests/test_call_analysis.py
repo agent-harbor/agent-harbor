@@ -221,3 +221,19 @@ def test_window_4b_an_inbox_calls_verdict_section_shows_each_items_verdict(tmp_p
     assert "### Item 1: " in section and "Decision: Require the partner role." in section
     assert "### Item 2: " in section and "(no verdict-2.md)" in section
     assert "1 of 1 recorded decisions appear in the verdicts" in section
+
+
+def test_q17_a_the_report_says_whether_the_opening_was_prepared(tmp_path):
+    """The before/after of the prepared opening (question 17, A): each opening's timing
+    says whether it was made while the call rang."""
+    call = tmp_path / "call-5"
+    call.mkdir()
+    rec = inbox_record()
+    rec["timings"] = [{"type": "timing", "turn": 0, "what": "opening", "secs": 0.4, "prepared": True},
+                      {"type": "timing", "turn": 0, "what": "opening", "secs": 3.1, "prepared": False},
+                      {"type": "timing", "turn": 1, "what": "reply", "secs": 1.9}]
+    (call / "call.json").write_text(json.dumps(rec))
+    text = ca.report(call)
+    assert "page timing: turn 0 opening 0.40 s (prepared)" in text
+    assert "page timing: turn 0 opening 3.10 s (live)" in text
+    assert "page timing: turn 1 reply 1.90 s\n" in text

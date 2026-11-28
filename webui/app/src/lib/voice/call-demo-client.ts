@@ -99,6 +99,11 @@ export interface CallDemoWarming {
   talker: CallDemoTalker;
   secs?: number;
   error?: string;
+  /** The call's opening, made while it rings (Voice-Channel.md, "The prepared opening"):
+   * 'none' for a talker that opens live (MiniCPM-o). */
+  opening?: 'preparing' | 'ready' | 'failed' | 'none';
+  /** Seconds from staging until the opening was made. */
+  opening_secs?: number;
 }
 
 export type CallDemoEvent =

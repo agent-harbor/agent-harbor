@@ -647,3 +647,69 @@ def test_q17_b_the_vocabulary_rule_is_the_brief_writers_and_the_talker_prompt_do
     assert "glossary" not in prompt and "the project's own terms" not in prompt
     assert len(prompt) <= 3255
     assert "Do not read out identifiers" in prompt  # the plain-voice rule is unchanged
+
+
+async def _prepared_call(s, prepare=True):
+    """A conductor on the cascade stubs (test_cascade.Stubs) whose talker was primed
+    while it rang, with the opening made ahead when `prepare`."""
+    from call_mode import brief_item
+
+    t = s.talker
+    await t.inject_text(brief_item(SUMMARY), role="system", respond=False)
+    if prepare:
+        await t.inject_text(opening_text("urgent"), role="system", respond=False)
+        await t.prepare_response()
+        async with asyncio.timeout(10):
+            while not t.prepared_done():
+                await asyncio.sleep(0.01)
+    events = []
+    args = parse_args(["--input-wav", "x.wav", "--note-grace", "0.3"])
+    c = CallConductor(args, t, FakeSTT([]), None, Timeline(out=io.StringIO()), ScriptedDetector({}),
+                      kind="urgent", summary=SUMMARY, emit=events.append, primed=True,
+                      opening_prepared=prepare)
+    out = WsOutput(c.player, lambda pcm: None)
+    out.start()
+    tasks = [asyncio.create_task(c.talker_loop()), asyncio.create_task(c.ticker())]
+    return c, events, out, tasks
+
+
+async def test_q17_a_a_prepared_opening_plays_on_answer_without_asking_the_model_again():
+    """Question 17, A (approved 2026-11-28): the opening made while the call rang plays the
+    moment it is answered; its timing says it was prepared."""
+    from test_cascade import Stubs
+
+    async with Stubs(sample=b"\x00\x40") as s:
+        c, events, out, tasks = await _prepared_call(s)
+        assert len(s.chat_bodies) == 1  # made while it rang
+        await c.answer()
+        async with asyncio.timeout(10):
+            while not any(e.get("type") == "timing" for e in events):
+                await asyncio.sleep(0.01)
+        timing = next(e for e in events if e.get("type") == "timing")
+        assert timing["what"] == "opening" and timing["prepared"] is True
+        assert timing["secs"] < 1.0
+        assert len(s.chat_bodies) == 1  # the answer asked the model nothing
+        async with asyncio.timeout(10):
+            while not any(e.get("type") == "transcript" and e.get("kind") == "opening" for e in events):
+                await asyncio.sleep(0.01)
+        out.stop()
+        for task in tasks:
+            task.cancel()
+        await c.close()
+
+
+async def test_q17_a_without_a_prepared_opening_the_call_opens_live():
+    from test_cascade import Stubs
+
+    async with Stubs(sample=b"\x00\x40") as s:
+        c, events, out, tasks = await _prepared_call(s, prepare=False)
+        await c.answer()
+        async with asyncio.timeout(10):
+            while not any(e.get("type") == "timing" for e in events):
+                await asyncio.sleep(0.01)
+        timing = next(e for e in events if e.get("type") == "timing")
+        assert timing["prepared"] is False and len(s.chat_bodies) == 1  # asked at the answer
+        out.stop()
+        for task in tasks:
+            task.cancel()
+        await c.close()

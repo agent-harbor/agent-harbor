@@ -706,3 +706,73 @@ async def test_window_4b_a_shutdown_with_a_page_open_ends_at_once():
             assert h.call_server.pages == set()
         finally:
             await h.http.close()
+
+
+class CascadeHarness(Harness):
+    """A Harness whose talker is the cascade on test_cascade's stubs (local STT, chat and
+    TTS servers), so the call's opening can be made while it rings."""
+
+    def __init__(self, stubs, **kw):
+        super().__init__(None, **kw)
+        self.stubs = stubs
+
+    async def parts(self, kind, _brief, talker_choice):
+        from cascade import CascadedTalker
+
+        self.factory_calls += 1
+        self.talkers_asked.append(talker_choice)
+        base = str(self.stubs.server.make_url("")).rstrip("/")
+        talker = CascadedTalker(stt_url=base, llm_url=f"{base}/v1", tts_url=f"{base}/v1", instructions="x")
+        await talker.connect()
+        args = parse_args(["--note-grace", "0.3"])
+        return Parts(args=args, talker=talker, stt=FakeSTT(self.stt_texts), brain=None,
+                     detector=ScriptedDetector(self.script), timeline=Timeline(out=io.StringIO()))
+
+
+async def test_q17_a_the_opening_is_made_while_it_rings_and_plays_at_the_answer():
+    """Question 17, A (approved 2026-11-28): while the call rings, the engine makes the
+    opening's words and speech; `warming` reports the opening's state, and the opening
+    plays on Answer without the model being asked again; its timing says prepared."""
+    from test_cascade import Stubs
+
+    async with Stubs(sample=b"\x00\x40") as stubs, CascadeHarness(stubs) as h:
+        page = await h.page()
+        await page.send_json({"type": "stage", "kind": "urgent", "talker": "cascade"})
+        first = await next_json(page, "warming")
+        assert first["state"] == "preparing" and first["opening"] == "preparing"
+        ring = await next_json(page, "ring")
+        states = []
+        async with asyncio.timeout(10):
+            while not states or states[-1].get("opening") != "ready":
+                states.append(await next_json(page, "warming"))
+        assert states[-1]["state"] == "ready"
+        assert len(stubs.chat_bodies) == 2  # the warm-up token, then the opening itself
+        opening_prompt = stubs.chat_bodies[1]["messages"][-1]["content"]
+        assert "[call brief]" in opening_prompt and "[call opens]" in opening_prompt
+        await page.send_json({"type": "answer", "call_id": ring["call_id"]})
+        timing = await next_json(page, "timing")
+        assert timing["what"] == "opening" and timing["prepared"] is True and timing["secs"] < 1.0
+        assert len(stubs.chat_bodies) == 2  # nothing more was asked at the answer
+        await page.send_json({"type": "hangup"})
+        await page.close()
+
+
+async def test_q17_a_a_talker_that_cannot_prepare_reports_no_opening_and_opens_live():
+    """MiniCPM-o has no separate TTS: its opening is `none`, and the call opens live."""
+    async with Server("subset") as talker, Harness(talker) as h:
+        page = await h.page()
+        await page.send_json({"type": "stage", "kind": "urgent", "talker": "minicpm"})
+        seen = {}
+        async with asyncio.timeout(10):
+            while "ring" not in seen or seen.get("warming", {}).get("state") != "ready":
+                m = await page.receive_json()
+                if m["type"] == "warming":
+                    assert m["opening"] == "none"
+                if m["type"] in ("warming", "ring"):
+                    seen[m["type"]] = m
+        ring = seen["ring"]
+        await page.send_json({"type": "answer", "call_id": ring["call_id"]})
+        timing = await next_json(page, "timing")
+        assert timing["prepared"] is False
+        await page.send_json({"type": "hangup"})
+        await page.close()

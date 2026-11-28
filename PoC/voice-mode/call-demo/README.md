@@ -119,6 +119,24 @@ It listens on `127.0.0.1:8790` and keeps call records in
 3. Answer. The microphone opens only then. Hang up, or say "goodbye", to
    end the call.
 
+**The cascade is the default talker,** and MiniCPM-o is labelled
+experimental (the operator after window 4b, 2026-11-28).
+
+**The prepared opening** (Voice-Channel.md, "The prepared opening",
+approved 2026-11-28):
+
+- **While the call rings,** the cascade makes the opening's words and speech
+  (`CascadedTalker.prepare_response`), unheard. Answering plays them at once.
+- **The opening's words join the talker's conversation,** so the user's first
+  reply continues from it.
+- **The page's preparing notice says the opening's state:** making, ready
+  (with seconds), or "opens live" when it could not be made. MiniCPM-o
+  always opens live.
+- **The report marks each opening timing** "(prepared)" or "(live)".
+- **Only the call's first opening is made ahead so far.** A reset-arm
+  item's opening is still asked for at the switch, since its "so far"
+  stitch depends on how the item before it ended.
+
 The page shows, per turn, the time from the end of speech to the first
 audible reply, and to the thinking assistant's finding. The transcript sits
 beside the brief, so each answer can be checked against its facts.
